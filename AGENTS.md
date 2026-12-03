@@ -1,0 +1,35 @@
+# hermes-swarm-native — agent instructions
+
+A Hermes-native swarm: coordinator is the chat agent, `delegate_task` is the spawn, the board is SQLite, the desktop
+half is a Hermes desktop plugin. **Never** import, modify or depend on `MAHDI-AQ/antigravity-hermes-bridge` — that
+project bridges Antigravity and is out of scope here.
+
+## Commands
+
+```
+python -m pytest packages/plugin/tests -q          # the bus and hook tests
+python packages/plugin/board_server.py --dev       # serve the board on 127.0.0.1 for browser work
+python scripts/install.py                          # install into ~/.hermes and enable
+python scripts/install.py --uninstall              # remove both halves and disable
+```
+
+## Layout
+
+| path | what |
+|---|---|
+| `packages/plugin/bus.py` | SQLite store: rooms, members, messages, notes, claims. Pure stdlib, no threads, no network |
+| `packages/plugin/tools.py` | the `swarm_*` tool handlers; every one returns a JSON string |
+| `packages/plugin/__init__.py` | hooks: `subagent_start/stop`, `pre_llm_call`, `post_compaction`, `/swarm` command |
+| `packages/plugin/board_server.py` | loopback HTTP: `GET /canvas` (HTML), `GET /state` (JSON) for the desktop half |
+| `packages/desktop/plugin.js` | page `/swarm`, right pane, status chip; embeds the canvas in a `SandboxedFrame` |
+| `docs/BOARD-UI-SPEC.md` | the board's required features and the `/state` shape |
+
+## Invariants
+
+- A plugin loads once per session: a code change needs a new chat, a config change needs a gateway restart.
+- `swarm_id` is the parent session id. Every row is addressed by it; a session never sees another session's rows.
+- Tool handlers never raise — they return `{"ok": false, "error": "…"}`. Hooks never raise and are no-ops without a swarm.
+- The desktop frame is sandboxed (`allow-scripts allow-forms`) and has no app privileges. It talks to the plugin through
+  `plugin.js` and `ctx.rest`, never by importing app code.
+- No network beyond `127.0.0.1`. No Node server. No Bearer tokens — the desktop half runs in-process.
+- Messages are append-only; read marks and departures are separate columns, never edits to the body.
