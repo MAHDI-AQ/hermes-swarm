@@ -527,9 +527,14 @@ def cursor_map(conn: sqlite3.Connection, swarm_id: str) -> dict[str, int]:
 
 
 def _sweep_claims(conn: sqlite3.Connection, swarm_id: str) -> None:
+    """Drop expired claims and commit — see the note inside."""
+    # Committed even when nothing matched: an empty DELETE still opens a write
+    # transaction, which would stay open on a long-lived reader (the board's
+    # SSE connection) and block every other writer in the room.
     conn.execute(
         "DELETE FROM claims WHERE swarm_id=? AND expires_ts<=?", (swarm_id, _now())
     )
+    conn.commit()
 
 
 def claim(
@@ -582,11 +587,18 @@ def release(conn: sqlite3.Connection, swarm_id: str, item: str, holder: str) -> 
     return {"ok": True, "item": item}
 
 
-def open_claims(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
-    _sweep_claims(conn, swarm_id)
+def open_claims(conn: sqlite3.Connection, swarm_id: str, *, sweep: bool = True) -> list[dict]:
+    """Claims that have not expired, oldest first.
+
+    ``sweep=False`` is the reader's door: it filters expired rows in the query
+    instead of deleting them, so a read-only surface (the board's /state) never
+    opens a write transaction.
+    """
+    if sweep:
+        _sweep_claims(conn, swarm_id)
     rows = conn.execute(
-        "SELECT item, holder, expires_ts FROM claims WHERE swarm_id=? ORDER BY ts ASC",
-        (swarm_id,),
+        "SELECT item, holder, expires_ts FROM claims WHERE swarm_id=? AND expires_ts>? ORDER BY ts ASC",
+        (swarm_id, _now()),
     ).fetchall()
     now = _now()
     return [
@@ -726,7 +738,7 @@ def note_list(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def status(conn: sqlite3.Connection, swarm_id: str) -> dict:
+def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True) -> dict:
     members = roster(conn, swarm_id)
     # Active members first (newest join first), then everyone who already left
     # (most recently stopped first): a reader at a glance sees who is live now.
@@ -759,7 +771,7 @@ def status(conn: sqlite3.Connection, swarm_id: str) -> dict:
         "roster": members,
         "slots": plan,
         "recent": recent(conn, swarm_id),
-        "claims": open_claims(conn, swarm_id),
+        "claims": open_claims(conn, swarm_id, sweep=sweep_claims),
         "notes": note_list(conn, swarm_id),
         "unread": unread,
         "cursors": cursors,

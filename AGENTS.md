@@ -20,7 +20,9 @@ python scripts/install.py --uninstall              # remove both halves and disa
 | `packages/plugin/bus.py` | SQLite store: rooms, members, messages, notes, claims. Pure stdlib, no threads, no network |
 | `packages/plugin/tools.py` | the `swarm_*` tool handlers; every one returns a JSON string |
 | `packages/plugin/__init__.py` | hooks: `subagent_start/stop`, `pre_llm_call`, `post_compaction`, `/swarm` command |
-| `packages/plugin/board_server.py` | loopback HTTP: `GET /canvas` (HTML), `GET /state` (JSON) for the desktop half |
+| `packages/plugin/board_server.py` | loopback HTTP: `GET /canvas` (the board page), `GET /state` (JSON), `GET /events` (SSE signal) for the desktop half |
+| `packages/plugin/dashboard/plugin_api.py` | the gateway's `/api/plugins/<name>/` door: `/canvas` URL + `/state` proxy for `ctx.rest` |
+| `packages/board/index.html` | the board itself — one self-contained page, no external assets, no network beyond `/state` and `/events` |
 | `packages/desktop/plugin.js` | page `/swarm`, right pane, status chip; embeds the canvas in a `SandboxedFrame` |
 | `docs/BOARD-UI-SPEC.md` | the board's required features and the `/state` shape |
 

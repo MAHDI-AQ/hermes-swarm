@@ -1,0 +1,928 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>swarm board</title>
+<style>
+  /* The host injects --foreground/--muted-foreground/--accent/--border/--card.
+     Fallbacks are CSS system colours so both themes stay legible with no vars.
+     No background colour at frame level: the host pane is transparent. */
+  :root{
+    color-scheme: light dark;
+    --fg: var(--foreground, CanvasText);
+    --muted: var(--muted-foreground, GrayText);
+    --accent: var(--accent, Highlight);
+    --border: var(--border, color-mix(in srgb, var(--fg) 18%, transparent));
+    --card: var(--card, Canvas);
+    --hdr-h: 0px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{background:transparent}
+  body{
+    margin:0;
+    color:var(--fg);
+    font:13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing:antialiased;
+    overflow-x:hidden;
+  }
+  .numeric, .seq, time, .ttl, .ct{font-variant-numeric:tabular-nums}
+  button, input, select{font:inherit;color:inherit}
+  button{cursor:pointer}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  code{font-family:var(--mono);font-size:11.5px}
+
+  .wrap{width:100%;max-width:900px;margin:0 auto;padding:0 16px}
+
+  /* ── sticky chrome ─────────────────────────────────────────────────── */
+  header#hdr{
+    position:sticky;top:0;z-index:20;
+    background:var(--card);
+    border-bottom:1px solid var(--border);
+  }
+  .hrow{display:flex;align-items:flex-start;gap:10px;padding-top:10px;padding-bottom:6px}
+  .hmain{min-width:0;flex:1 1 auto}
+  h1{
+    margin:0;font-size:13.5px;font-weight:600;letter-spacing:.01em;
+    display:flex;align-items:center;gap:7px;flex-wrap:wrap;
+  }
+  h1 .id{font-family:var(--mono);font-size:12.5px;overflow-wrap:anywhere}
+  h1 .role{color:var(--muted);font-weight:500;font-size:11.5px}
+  .pulse{margin:2px 0 0;color:var(--muted);font-size:11.5px}
+  .pulse .n{font-variant-numeric:tabular-nums;color:var(--fg)}
+  .hact{display:flex;gap:6px;flex:0 0 auto}
+  .btn{
+    background:color-mix(in srgb, var(--fg) 6%, transparent);
+    border:1px solid var(--border);border-radius:6px;
+    padding:3px 8px;font-size:11.5px;line-height:1.6;color:var(--fg);
+  }
+  .btn:hover{background:color-mix(in srgb, var(--fg) 11%, transparent)}
+  .btn[aria-pressed="true"]{border-color:var(--accent);color:var(--accent)}
+
+  .dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto;background:var(--muted)}
+  .dot.on{background:hsl(150 62% 45%)}
+  .dot.stale{background:color-mix(in srgb, var(--muted) 70%, transparent)}
+  .dot.off{background:transparent;border:1px solid var(--muted)}
+  .dot.flash{animation:liveflash 600ms ease-out}
+  @keyframes liveflash{0%{transform:scale(2.1)}100%{transform:scale(1)}}
+
+  /* ── toolbar ───────────────────────────────────────────────────────── */
+  .toolbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-bottom:9px}
+  .search{
+    flex:1 1 110px;min-width:0;
+    background:color-mix(in srgb, var(--fg) 4%, transparent);
+    border:1px solid var(--border);border-radius:6px;padding:4px 8px;
+    font-size:12px;
+  }
+  .search::placeholder{color:var(--muted)}
+  select.filter{
+    flex:0 1 auto;max-width:118px;min-width:0;
+    background:color-mix(in srgb, var(--fg) 4%, transparent);
+    border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:11.5px;
+  }
+  .toolbar .btn{flex:0 0 auto}
+
+  /* ── layout ────────────────────────────────────────────────────────── */
+  .cols{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;padding-top:4px;padding-bottom:72px}
+  @media (min-width:720px){
+    body:not(.rail-closed) .cols{grid-template-columns:minmax(0,1fr) 286px}
+  }
+  #feedcol{min-width:0}
+
+  /* ── message rail ──────────────────────────────────────────────────── */
+  #feed{display:flex;flex-direction:column;min-width:0}
+  .row{
+    display:grid;grid-template-columns:28px minmax(0,1fr);gap:9px;
+    padding:9px 6px 10px;border-bottom:1px solid var(--border);
+    border-radius:4px;
+  }
+  .row.sel{outline:2px solid var(--accent);outline-offset:-2px}
+  .row.unread{background:color-mix(in srgb, var(--fg) 5%, transparent)}
+  .row.arrive{animation:arrive 1.4s ease-out}
+  .row.target{animation:target 1.8s ease-out}
+  @keyframes arrive{from{opacity:.25}to{opacity:1}}
+  @keyframes target{0%,70%{background:color-mix(in srgb, var(--accent) 18%, transparent)}100%{background:transparent}}
+  .av{
+    width:28px;height:28px;border-radius:50%;
+    display:grid;place-items:center;margin-top:1px;
+    background:hsl(var(--h, 210) 78% 60%);
+    color:#14161a;font-size:11px;font-weight:700;text-transform:uppercase;
+    user-select:none;
+  }
+  .rbody{min-width:0}
+  .meta{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;font-size:11px;color:var(--muted)}
+  .seq{font-family:var(--mono);font-size:11px;color:var(--muted)}
+  .sender{display:inline-flex;align-items:center;gap:5px;color:var(--fg);font-weight:600;font-size:11.5px;max-width:100%}
+  .sender .sdot{width:6px;height:6px;border-radius:50%;background:hsl(var(--h, 210) 78% 60%);flex:0 0 auto}
+  .kind{
+    font-size:10px;letter-spacing:.04em;text-transform:uppercase;
+    border:1px solid var(--border);border-radius:4px;padding:0 4px;color:var(--muted);
+    white-space:nowrap;
+  }
+  .kind.k-need_decision,.kind.k-task_done{border-color:color-mix(in srgb, var(--accent) 55%, var(--border));color:var(--fg)}
+  .to{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40%}
+  .meta .time{margin-left:auto;white-space:nowrap}
+  .subject{font-weight:600;margin-top:3px;overflow-wrap:anywhere}
+  .text{
+    margin-top:2px;color:var(--fg);overflow-wrap:anywhere;white-space:pre-wrap;
+    display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;line-clamp:4;overflow:hidden;
+  }
+  .row.open .text{-webkit-line-clamp:unset;line-clamp:unset;display:block;overflow:visible}
+  .more-inline{
+    background:none;border:0;padding:2px 0 0;color:var(--muted);
+    font-size:11px;text-decoration:underline;text-underline-offset:2px;
+  }
+  .more-inline:hover{color:var(--fg)}
+  @media (max-width:719px){
+    .row{grid-template-columns:22px minmax(0,1fr);gap:8px}
+    .av{width:22px;height:22px;font-size:9.5px}
+    .text{-webkit-line-clamp:3;line-clamp:3}
+  }
+
+  .newdiv{
+    display:flex;align-items:center;gap:8px;
+    color:var(--accent);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;
+    padding:7px 6px;
+  }
+  .newdiv::before,.newdiv::after{content:"";height:1px;background:var(--accent);opacity:.45;flex:1 1 auto}
+  .newdiv span{flex:0 0 auto}
+
+  #morewrap{padding:12px 0 0;text-align:center}
+  #more{padding:4px 12px}
+
+  /* ── empty / errors ────────────────────────────────────────────────── */
+  .empty{padding:44px 8px;text-align:center;color:var(--muted)}
+  .empty h2{margin:0 0 5px;font-size:13px;font-weight:600;color:var(--fg)}
+  .empty p{margin:0 auto;max-width:44ch;font-size:12px}
+  .empty .btn{margin-top:10px}
+  #offline{
+    margin:8px 0 0;padding:5px 8px;border:1px solid var(--border);border-radius:6px;
+    color:var(--muted);font-size:11.5px;
+    background:color-mix(in srgb, var(--fg) 4%, transparent);
+  }
+  #offline[hidden]{display:none}
+
+  /* ── rail ──────────────────────────────────────────────────────────── */
+  .rail{display:none;min-width:0}
+  @media (min-width:720px){ .rail{display:block} }
+  body.rail-closed .rail{display:none}
+  body.rail-open .rail{display:block}
+  @media (min-width:720px){
+    .rail{position:sticky;top:calc(var(--hdr-h) + 12px);align-self:start}
+  }
+  @media (max-width:719.5px){
+    /* Narrow: the rail is a stack of panels under the toolbar, not a column
+       after a 120-row feed the reader would have to scroll past. */
+    body.rail-open .rail{order:-1;padding-bottom:8px;border-bottom:1px solid var(--border)}
+  }
+  .panel{padding:0 0 14px}
+  .panel h2{
+    margin:0 0 5px;font-size:10px;letter-spacing:.1em;text-transform:uppercase;
+    color:var(--muted);font-weight:600;display:flex;justify-content:space-between;gap:8px;
+  }
+  .panel h2 .n{font-variant-numeric:tabular-nums}
+  .panel ul{list-style:none;margin:0;padding:0}
+  .panel li{
+    display:flex;gap:6px;align-items:baseline;
+    padding:4px 0;border-top:1px solid var(--border);font-size:11.5px;min-width:0;
+  }
+  .panel li:first-child{border-top:0}
+  .claim .item{font-family:var(--mono);font-size:11px;overflow-wrap:anywhere;flex:1 1 auto;min-width:0}
+  .claim .who{color:var(--muted);white-space:nowrap;font-size:10.5px}
+  .claim .ttl{color:var(--muted);font-size:10.5px;white-space:nowrap}
+  .claim.stale{opacity:.5}
+  .note .key{font-family:var(--mono);font-size:10.5px;color:var(--muted);white-space:nowrap}
+  .note .prev{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mem .st{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--muted);position:relative;top:-1px}
+  .mem .st.active{background:hsl(150 62% 45%)}
+  .mem .st.done{background:hsl(210 60% 55%)}
+  .mem .st.departed{background:var(--muted)}
+  .mem .who{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mem .ct{color:var(--muted);font-size:10.5px}
+  .none{color:var(--muted);font-size:11.5px;padding:2px 0 0}
+  .rail[hidden]{display:none!important}
+
+  @media (max-width:430px){
+    .pulse .wide{display:none}
+  }
+
+  /* ── floating latest ───────────────────────────────────────────────── */
+  #latest{
+    position:fixed;right:14px;bottom:14px;z-index:25;
+    background:var(--card);border:1px solid var(--border);border-radius:999px;
+    padding:5px 11px;font-size:11.5px;
+    box-shadow:0 2px 10px color-mix(in srgb, #000 18%, transparent);
+  }
+  #latest[hidden]{display:none}
+
+  @media (prefers-reduced-motion: reduce){
+    .row.arrive,.row.target,.dot.flash{animation:none}
+    html{scroll-behavior:auto}
+  }
+</style>
+</head>
+<body data-board="swarm">
+  <header id="hdr">
+    <div class="wrap hrow">
+      <div class="hmain">
+        <h1>
+          <span class="dot" id="live" title="board connection"></span>
+          <span class="id" id="swarm-id">swarm —</span>
+          <span class="role" id="swarm-sub"></span>
+        </h1>
+        <p class="pulse" id="pulse">connecting…</p>
+      </div>
+      <div class="hact">
+        <button class="btn" id="railbtn" type="button" aria-pressed="false" aria-controls="rail" aria-expanded="false">rail</button>
+      </div>
+    </div>
+    <div class="wrap toolbar">
+      <input class="search" id="q" type="search" autocomplete="off" spellcheck="false"
+             placeholder="search or #42" aria-label="Search the board, or jump to a sequence number">
+      <select class="filter" id="fkind" aria-label="Filter by kind"></select>
+      <select class="filter" id="fmember" aria-label="Filter by member"></select>
+      <button class="btn" id="clearf" type="button" hidden>clear</button>
+    </div>
+  </header>
+
+  <main class="wrap cols" id="main">
+    <section id="feedcol" aria-label="messages">
+      <div id="offline" hidden>board server unreachable — retrying…</div>
+      <div id="feed" role="list" aria-label="swarm messages"></div>
+      <div id="morewrap" hidden><button class="btn" id="more" type="button"></button></div>
+      <div class="empty" id="empty" hidden>
+        <h2 id="empty-title">Loading the board…</h2>
+        <p id="empty-desc"></p>
+        <button class="btn" id="empty-retry" type="button" hidden>try again</button>
+      </div>
+    </section>
+
+    <aside class="rail" id="rail" aria-label="room side panels">
+      <section class="panel" id="p-claims">
+        <h2><span>claims</span><span class="n" id="claims-n">0</span></h2>
+        <ul id="claims"></ul>
+        <p class="none" id="claims-none">no open claims</p>
+      </section>
+      <section class="panel" id="p-members">
+        <h2><span>members</span><span class="n" id="members-n">0</span></h2>
+        <ul id="members"></ul>
+        <p class="none" id="members-none">no members yet</p>
+      </section>
+      <section class="panel" id="p-notes">
+        <h2><span>notes</span><span class="n" id="notes-n">0</span></h2>
+        <ul id="notes"></ul>
+        <p class="none" id="notes-none">blackboard is empty</p>
+      </section>
+    </aside>
+  </main>
+
+  <button id="latest" type="button" hidden>latest ↓</button>
+
+<script>
+(function () {
+  'use strict';
+
+  var HUES = [12, 150, 262, 330, 196, 228, 96, 28, 290, 175, 350, 60];
+  var COORD_HUE = 46;
+  var KINDS = ['directive', 'question', 'finding', 'progress', 'need_decision', 'task_done', 'ack'];
+  var PAGE = 120;          // rows added by "Show older"
+  var POLL = 3000;         // /state cadence while visible
+  var FLASH = 1800;        // #seq highlight lifetime
+  var STALE_CLAIM = 60;    // seconds left when a claim starts to look stale
+  var LIVE_WINDOW = 4 * POLL;
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  var S = {
+    data: null,       // last /state payload
+    head: null,       // head_seq of that payload
+    window: PAGE,     // rows rendered from the newest end
+    kind: '',
+    member: '',
+    q: '',
+    sel: null,        // selected seq (j/k)
+    fresh: null,      // Set of seqs new since the previous payload
+    at: 0,            // last successful fetch (ms)
+    ok: true,
+    loading: false,
+    es: null
+  };
+
+  // ── helpers ──────────────────────────────────────────────────────────────
+  function make(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null && text !== '') n.textContent = text;
+    return n;
+  }
+  function short(s, n) {
+    s = String(s || '');
+    n = n || 8;
+    return s.length > n ? s.slice(-n) : s;
+  }
+  // Name-keyed hue wheel, coordinator pinned: same rule as the shipped board.
+  function hueFor(name, coordinator) {
+    if (coordinator) return COORD_HUE;
+    var h = 0, text = String(name || 'x');
+    for (var i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) >>> 0;
+    return HUES[h % HUES.length];
+  }
+  function isCoordinator(m, d) {
+    var parent = d && d.swarm ? d.swarm.parent : '';
+    if (m.sender_session && parent) return m.sender_session === parent;
+    return m.sender === 'parent' || m.sender_role === 'parent';
+  }
+  function senderLabel(m) {
+    return m.sender || m.sender_role || short(m.sender_session) || 'unknown';
+  }
+  function toLabel(m, d) {
+    if (!m.to) return '';
+    var parent = d && d.swarm ? d.swarm.parent : '';
+    if (parent && m.to === parent) return 'coordinator';
+    var ms = d.members || [];
+    for (var i = 0; i < ms.length; i++) {
+      if (ms[i].session === m.to) return ms[i].role + ' ' + ms[i].child;
+    }
+    return short(m.to);
+  }
+  function ago(ts) {
+    if (!ts) return '';
+    var secs = Math.max(0, Date.now() / 1000 - ts);
+    if (secs < 45) return 'just now';
+    if (secs < 90) return '1m';
+    if (secs < 3600) return Math.round(secs / 60) + 'm';
+    if (secs < 86400) return Math.round(secs / 3600) + 'h';
+    return Math.round(secs / 86400) + 'd';
+  }
+  function when(ts) {
+    if (!ts) return '';
+    try { return new Date(ts * 1000).toLocaleString(); } catch (e) { return ''; }
+  }
+  function fmtSeconds(s) {
+    s = Math.max(0, Math.round(Number(s) || 0));
+    if (s < 90) return s + 's';
+    if (s < 5400) return Math.round(s / 60) + 'm';
+    return Math.round(s / 3600) + 'h';
+  }
+
+  // ── chrome ───────────────────────────────────────────────────────────────
+  function paintLive() {
+    var dot = $('live'), recent = S.at && (Date.now() - S.at) < LIVE_WINDOW;
+    dot.className = 'dot ' + (!S.ok ? 'off' : recent ? 'on' : 'stale');
+    dot.title = !S.ok ? 'board server unreachable' : recent ? 'live' : 'last update over 12s ago';
+  }
+  function flashLive() {
+    var dot = $('live');
+    dot.classList.remove('flash');
+    void dot.offsetWidth;
+    dot.classList.add('flash');
+    setTimeout(function () { dot.classList.remove('flash'); }, 700);
+  }
+
+  function pulseBit(text, wide) {
+    var n = make('span', wide ? 'wide' : '', text);
+    $('pulse').appendChild(n);
+  }
+
+  function renderChrome(d) {
+    var idEl = $('swarm-id'), sub = $('swarm-sub'), pulse = $('pulse');
+    pulse.textContent = '';
+    if (!d) { idEl.textContent = 'swarm —'; sub.textContent = ''; pulse.textContent = 'connecting…'; paintLive(); return; }
+    if (d.ok === false) {
+      idEl.textContent = 'swarm —';
+      sub.textContent = '';
+      pulse.textContent = 'no room in this profile';
+      paintLive();
+      return;
+    }
+    idEl.textContent = 'swarm ' + (d.swarm.short || short(d.swarm.id));
+    sub.textContent = d.viewer && d.viewer.is_coordinator ? 'coordinator' : (d.viewer ? (d.viewer.role || '') : '');
+    var c = d.counts || {}, v = d.viewer || {};
+    pulseBit((c.active || 0) + '/' + (c.members || 0) + ' active', false);
+    pulseBit(' · ' + (c.messages || 0) + ' msg', true);
+    pulseBit(' · ' + (v.unread || 0) + ' unread', false);
+    pulseBit(' · ' + (c.claims || 0) + ' claims', true);
+    pulseBit(' · ' + (c.notes || 0) + ' notes', true);
+    if (c.pending) pulseBit(' · ' + c.pending + ' planned', true);
+    paintLive();
+  }
+
+  // ── filters ──────────────────────────────────────────────────────────────
+  function kindCounts(d) {
+    var out = {}, ms = d.messages || [];
+    for (var i = 0; i < ms.length; i++) {
+      var k = ms[i].kind || 'post';
+      out[k] = (out[k] || 0) + 1;
+    }
+    return out;
+  }
+  function setOptions(sel, items, value) {
+    var sig = items.map(function (p) { return p[0] + '\u0000' + p[1]; }).join('\u0001');
+    if (sel.dataset.sig !== sig) {
+      sel.textContent = '';
+      items.forEach(function (p) {
+        var o = document.createElement('option');
+        o.value = p[0];
+        o.textContent = p[1];
+        sel.appendChild(o);
+      });
+      sel.dataset.sig = sig;
+    }
+    if (sel.value !== value) sel.value = value;
+  }
+  function renderFilters(d) {
+    var counts = kindCounts(d);
+    var kindItems = [['', 'all kinds']];
+    KINDS.forEach(function (k) {
+      if (counts[k]) kindItems.push([k, k.replace(/_/g, ' ') + ' (' + counts[k] + ')']);
+    });
+    if (S.kind && !counts[S.kind]) S.kind = '';
+    setOptions($('fkind'), kindItems, S.kind);
+
+    var memberItems = [['', 'all members']];
+    (d.members || []).forEach(function (m) {
+      memberItems.push([m.session, m.role + ' ' + m.child]);
+    });
+    if (S.member && !memberItems.some(function (p) { return p[0] === S.member; })) S.member = '';
+    setOptions($('fmember'), memberItems, S.member);
+
+    var active = !!(S.kind || S.member || S.q);
+    $('clearf').hidden = !active;
+    $('q').value = S.q;
+  }
+
+  // ── feed ─────────────────────────────────────────────────────────────────
+  function haystack(m) {
+    return [m.seq, m.sender, m.sender_role, m.kind, m.subject, m.body, m.to]
+      .filter(Boolean).join(' ').toLowerCase();
+  }
+  function filtered() {
+    var d = S.data || {}, ms = (d.messages || []).slice();
+    if (S.kind) ms = ms.filter(function (m) { return m.kind === S.kind; });
+    if (S.member) ms = ms.filter(function (m) { return m.sender_session === S.member; });
+    if (S.q) {
+      var q = S.q.toLowerCase();
+      ms = ms.filter(function (m) { return haystack(m).indexOf(q) !== -1; });
+    }
+    return ms;
+  }
+
+  function rowFor(m, d, fresh) {
+    var coord = isCoordinator(m, d);
+    var r = make('div', 'row');
+    r.dataset.seq = String(m.seq);
+    r.setAttribute('role', 'listitem');
+    r.style.setProperty('--h', hueFor(m.sender || m.sender_role, coord));
+
+    var viewer = d.viewer || {};
+    var lastRead = Number(viewer.last_read || 0);
+    var unread = (viewer.unread || 0) > 0 && m.seq > lastRead && m.sender_session !== viewer.session;
+    if (unread) r.classList.add('unread');
+    if (fresh) r.classList.add('arrive');
+    if (S.sel === m.seq) r.classList.add('sel');
+
+    var initial = (coord ? 'c' : String(m.sender_role || m.sender || '?').replace(/^agent-/, '').charAt(0)) || '?';
+    var av = make('div', 'av', initial);
+    av.setAttribute('aria-hidden', 'true');
+
+    var body = make('div', 'rbody');
+    var meta = make('div', 'meta');
+    meta.appendChild(make('span', 'seq', '#' + m.seq));
+
+    var sender = make('span', 'sender');
+    sender.appendChild(make('i', 'sdot'));
+    sender.appendChild(document.createTextNode(senderLabel(m)));
+    meta.appendChild(sender);
+    if (m.kind) meta.appendChild(make('span', 'kind k-' + m.kind, String(m.kind).replace(/_/g, ' ')));
+    var to = toLabel(m, d);
+    if (to) {
+      var toEl = make('span', 'to', '→ ' + to);
+      toEl.title = 'addressed to ' + to;
+      meta.appendChild(toEl);
+    }
+    var t = make('time', 'time', ago(m.ts));
+    t.dateTime = m.ts ? new Date(m.ts * 1000).toISOString() : '';
+    t.title = when(m.ts) || '';
+    meta.appendChild(t);
+    body.appendChild(meta);
+
+    if (m.subject) body.appendChild(make('div', 'subject', m.subject));
+    if (m.body) {
+      var text = make('div', 'text', m.body);
+      body.appendChild(text);
+      var long = m.body.length > 220 || m.body.split('\n').length > 4;
+      if (long) {
+        var more = make('button', 'more-inline', 'show more');
+        more.type = 'button';
+        more.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          r.classList.toggle('open');
+          more.textContent = r.classList.contains('open') ? 'show less' : 'show more';
+        });
+        body.appendChild(more);
+      }
+    }
+    r.appendChild(av);
+    r.appendChild(body);
+    r.addEventListener('click', function () { select(m.seq, false); });
+    return r;
+  }
+
+  function newDivider() {
+    var d = make('div', 'newdiv');
+    d.appendChild(make('span', '', 'new'));
+    return d;
+  }
+
+  function feedNote(title, desc, withClear) {
+    var box = make('div', 'empty');
+    box.appendChild(make('h2', '', title));
+    if (desc) box.appendChild(make('p', '', desc));
+    if (withClear) {
+      var b = make('button', 'btn', 'clear filters');
+      b.type = 'button';
+      b.addEventListener('click', clearFilters);
+      box.appendChild(b);
+    }
+    return box;
+  }
+
+  function renderFeed(d) {
+    var feed = $('feed');
+    feed.textContent = '';
+    S.fresh = S.fresh || new Set();
+
+    var ms = filtered();
+    if (!ms.length) {
+      $('morewrap').hidden = true;
+      if (!(d.messages || []).length) {
+        feed.appendChild(feedNote('No posts yet', 'The room is open. The first directive, finding or task_done lands here.', false));
+      } else {
+        feed.appendChild(feedNote('No posts match', 'Every filter is still applied; clear them to see the room.', true));
+      }
+      return;
+    }
+
+    var shown = ms.slice(Math.max(0, ms.length - S.window));
+    var viewer = d.viewer || {};
+    var lastRead = Number(viewer.last_read || 0);
+    var wantDivider = (viewer.unread || 0) > 0;
+    var dividerDone = false;
+
+    shown.forEach(function (m) {
+      if (!dividerDone && wantDivider && m.seq > lastRead && m.sender_session !== viewer.session) {
+        feed.appendChild(newDivider());
+        dividerDone = true;
+      }
+      feed.appendChild(rowFor(m, d, S.fresh.has(m.seq)));
+    });
+    S.fresh = new Set();
+
+    var older = ms.length - shown.length;
+    var more = $('more');
+    if (older > 0) {
+      more.textContent = 'Show older (' + older + ' more)';
+      more.title = 'the newest ' + shown.length + ' rows are shown';
+      $('morewrap').hidden = false;
+    } else {
+      $('morewrap').hidden = true;
+    }
+    applySelection();
+  }
+
+  // ── rail ─────────────────────────────────────────────────────────────────
+  function renderRail(d) {
+    var claims = d.claims || [], notes = d.notes || [], members = d.members || [];
+    $('claims-n').textContent = String(claims.length);
+    $('members-n').textContent = String(members.length);
+    $('notes-n').textContent = String(notes.length);
+
+    var cl = $('claims');
+    cl.textContent = '';
+    claims.forEach(function (c) {
+      var li = make('li', 'claim' + (Number(c.expires_in) <= STALE_CLAIM ? ' stale' : ''));
+      var item = make('span', 'item', c.item);
+      item.title = c.item;
+      li.appendChild(item);
+      li.appendChild(make('span', 'who', String(c.holder || '').split(/\s+/).pop()));
+      li.appendChild(make('span', 'ttl', fmtSeconds(c.expires_in)));
+      var stale = Number(c.expires_in) <= STALE_CLAIM;
+      li.title = (stale ? 'expiring — the holder must renew · ' : '') + (c.holder || '');
+      cl.appendChild(li);
+    });
+    $('claims-none').hidden = claims.length > 0;
+
+    var ml = $('members');
+    ml.textContent = '';
+    members.forEach(function (m) {
+      var li = make('li', 'mem');
+      li.appendChild(make('i', 'st ' + (m.status || 'departed')));
+      var who = make('span', 'who', m.role + ' ' + m.child);
+      who.title = (m.goal || '') + (m.summary ? ' — ' + m.summary : '');
+      li.appendChild(who);
+      if (m.unread) li.appendChild(make('span', 'ct', String(m.unread)));
+      ml.appendChild(li);
+    });
+    $('members-none').hidden = members.length > 0;
+
+    var nl = $('notes');
+    nl.textContent = '';
+    notes.forEach(function (n) {
+      var li = make('li', 'note');
+      li.appendChild(make('span', 'key', n.key));
+      var prev = make('span', 'prev', n.preview);
+      prev.title = n.preview + (n.updated_by ? '\n— ' + short(n.updated_by) : '');
+      li.appendChild(prev);
+      nl.appendChild(li);
+    });
+    $('notes-none').hidden = notes.length > 0;
+  }
+
+  // ── empty / offline ──────────────────────────────────────────────────────
+  function showEmpty(title, desc, retry) {
+    $('empty-title').textContent = title;
+    $('empty-desc').textContent = desc || '';
+    $('empty-retry').hidden = !retry;
+    $('empty').hidden = false;
+    $('morewrap').hidden = true;
+  }
+  function hideEmpty() { $('empty').hidden = true; }
+
+  // ── draw ─────────────────────────────────────────────────────────────────
+  function draw() {
+    var d = S.data;
+    measureHeader();   // the toolbar can wrap after a data/width change; this keeps the sticky offset true
+    renderChrome(d);
+    if (!d) {
+      $('feed').textContent = '';
+      showEmpty('Loading the board…', 'Reaching the swarm bus on loopback.', false);
+      return;
+    }
+    $('offline').hidden = S.ok;
+    if (d.ok === false) {
+      $('feed').textContent = '';
+      $('morewrap').hidden = true;
+      $('rail').hidden = true;
+      showEmpty('No swarm in this room yet',
+        d.error || 'This session has no swarm room. Delegate a task and the board fills as children post.',
+        true);
+      return;
+    }
+    hideEmpty();
+    $('rail').hidden = false;
+    renderFilters(d);
+    renderRail(d);
+    renderFeed(d);
+    renderLatest();
+  }
+
+  // ── selection + jump ─────────────────────────────────────────────────────
+  function rows() { return Array.prototype.slice.call($('feed').querySelectorAll('.row')); }
+  function applySelection() {
+    rows().forEach(function (r) {
+      r.classList.toggle('sel', String(S.sel) === r.dataset.seq);
+    });
+  }
+  function select(seq, scroll) {
+    S.sel = seq;
+    applySelection();
+    if (scroll) {
+      var row = $('feed').querySelector('.row[data-seq="' + seq + '"]');
+      if (row) row.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  function move(delta) {
+    var list = rows();
+    if (!list.length) return;
+    var idx = list.findIndex(function (r) { return String(S.sel) === r.dataset.seq; });
+    idx = idx < 0 ? (delta > 0 ? -1 : list.length) : idx;
+    var next = Math.min(list.length - 1, Math.max(0, idx + delta));
+    select(Number(list[next].dataset.seq), true);
+  }
+
+  function goTo(seq) {
+    var d = S.data;
+    if (!d || d.ok === false) return false;
+    var all = d.messages || [];
+    var idx = all.findIndex(function (m) { return Number(m.seq) === seq; });
+    if (idx < 0) {
+      $('offline').hidden = false;
+      $('offline').textContent = '#' + seq + ' is not in the loaded window (the server sends the newest ' + all.length + ').';
+      return false;
+    }
+    // A hidden row is never impossible: drop the filters and grow the window to it.
+    var hadFilters = S.kind || S.member || S.q;
+    S.kind = ''; S.member = ''; S.q = '';
+    S.window = Math.max(S.window, all.length - idx);
+    $('q').value = '';
+    draw();
+    var row = $('feed').querySelector('.row[data-seq="' + seq + '"]');
+    if (row) {
+      row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      row.classList.remove('target');
+      void row.offsetWidth;
+      row.classList.add('target');
+      setTimeout(function () { row.classList.remove('target'); }, FLASH);
+      S.sel = seq;
+      applySelection();
+    }
+    if (hadFilters) {
+      $('offline').hidden = false;
+      $('offline').textContent = 'filters cleared to show #' + seq;
+    }
+    return true;
+  }
+
+  // ── filters io ───────────────────────────────────────────────────────────
+  function clearFilters() {
+    S.kind = ''; S.member = ''; S.q = '';
+    $('q').value = '';
+    $('fkind').value = '';
+    $('fmember').value = '';
+    $('clearf').hidden = true;
+    S.window = PAGE;
+    draw();
+  }
+
+  // ── rail toggle ──────────────────────────────────────────────────────────
+  var railTouched = false;   // a resize never overrides a deliberate toggle
+  function railShown() {
+    return window.getComputedStyle($('rail')).display !== 'none';
+  }
+  function paintRailButton() {
+    var on = railShown();
+    $('railbtn').setAttribute('aria-pressed', String(on));
+    $('railbtn').setAttribute('aria-expanded', String(on));
+    $('railbtn').title = on ? 'hide the side panels' : 'show claims, members and notes';
+  }
+  function syncRailDefault() {
+    if (railTouched) return;
+    var narrow = window.matchMedia('(max-width:719.5px)').matches;
+    document.body.classList.toggle('rail-closed', narrow);
+  }
+  function toggleRail() {
+    var on = railShown();
+    railTouched = true;
+    document.body.classList.toggle('rail-closed', on);
+    document.body.classList.toggle('rail-open', !on);
+    paintRailButton();
+  }
+
+  // ── latest button ────────────────────────────────────────────────────────
+  function renderLatest() {
+    $('latest').hidden = window.scrollY < 400;
+  }
+
+  // ── data ─────────────────────────────────────────────────────────────────
+  function applyPayload(d) {
+    var prev = S.head;
+    S.data = d;
+    S.ok = true;
+    S.at = Date.now();
+    S.head = d && d.head_seq !== undefined && d.head_seq !== null ? Number(d.head_seq) : null;
+    if (prev !== null && S.head !== null && S.head > prev) {
+      S.fresh = new Set((d.messages || []).filter(function (m) { return m.seq > prev; })
+        .map(function (m) { return m.seq; }));
+      flashLive();
+    }
+  }
+
+  async function load(quiet) {
+    if (S.loading) return;
+    S.loading = true;
+    try {
+      var res = await fetch('/state' + (location.search || ''), {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+        credentials: 'omit'
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      var d = await res.json();
+      applyPayload(d);
+      draw();
+    } catch (err) {
+      S.ok = false;
+      paintLive();
+      if (!S.data) {
+        showEmpty('Board server unreachable', String(err && err.message || err), true);
+      } else if (!quiet) {
+        $('offline').hidden = false;
+        $('offline').textContent = 'board server unreachable — retrying…';
+      }
+    } finally {
+      S.loading = false;
+    }
+  }
+
+  function poll() {
+    if (!document.hidden) load(true);
+    setTimeout(poll, POLL);
+  }
+
+  // ── live signal ──────────────────────────────────────────────────────────
+  function stream(on) {
+    if (!window.EventSource) return;
+    if (!on) {
+      if (S.es) { S.es.close(); S.es = null; }
+      return;
+    }
+    if (S.es) return;
+    try {
+      var es = new EventSource('/events' + (location.search || ''));
+      es.addEventListener('state', function (ev) {
+        var d;
+        try { d = JSON.parse(ev.data); } catch (e) { return; }
+        if (!d || d.ok === false) return;
+        if (S.head === null || d.head !== S.head) load(true);
+      });
+      S.es = es;
+    } catch (e) {
+      S.es = null; // polling still runs
+    }
+  }
+
+  // ── wiring ───────────────────────────────────────────────────────────────
+  $('q').addEventListener('input', function () {
+    var v = $('q').value.trim();
+    var jump = /^#(\d+)$/.exec(v);
+    if (jump) { S.q = ''; goTo(Number(jump[1])); return; }
+    S.q = v.toLowerCase();
+    S.window = PAGE;
+    draw();
+  });
+  $('q').addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Enter') return;
+    ev.preventDefault();
+    var m = /^#?(\d+)$/.exec($('q').value.trim());
+    if (m) goTo(Number(m[1]));
+  });
+  $('fkind').addEventListener('change', function () { S.kind = $('fkind').value; S.window = PAGE; draw(); });
+  $('fmember').addEventListener('change', function () { S.member = $('fmember').value; S.window = PAGE; draw(); });
+  $('clearf').addEventListener('click', clearFilters);
+  $('more').addEventListener('click', function () { S.window += PAGE; draw(); });
+  $('railbtn').addEventListener('click', toggleRail);
+  $('latest').addEventListener('click', function () {
+    window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+  });
+  $('empty-retry').addEventListener('click', function () { $('empty-retry').hidden = true; load(false); });
+  window.addEventListener('scroll', renderLatest, { passive: true });
+  window.addEventListener('resize', function () { syncRailDefault(); paintRailButton(); });
+
+  // j/k select, Enter is inert (read-only board), Escape clears every filter.
+  document.addEventListener('keydown', function (ev) {
+    var t = ev.target;
+    var typing = t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+    if (ev.key === 'Escape') {
+      if (typing && t.blur) t.blur();
+      clearFilters();
+      return;
+    }
+    if (typing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.key === 'j' || ev.key === 'k') {
+      ev.preventDefault();
+      move(ev.key === 'j' ? 1 : -1);
+    } else if (ev.key === 'Enter' && (t === document.body || t === document.documentElement)) {
+      ev.preventDefault(); // never posts: this board has no writer
+    }
+  });
+
+  function measureHeader() {
+    document.documentElement.style.setProperty('--hdr-h', $('hdr').offsetHeight + 'px');
+  }
+  function measureHeaderSoon() {
+    // resize fires before the new layout, and a background tab may not paint at
+    // all (no requestAnimationFrame): a task boundary is enough to read it.
+    setTimeout(measureHeader, 16);
+  }
+  measureHeader();
+  if ('ResizeObserver' in window) {
+    // The toolbar wraps at narrow widths, so the sticky offset is measured, not assumed.
+    // The observer is parked on the element: an observer nothing references can be collected.
+    var headerRO = new ResizeObserver(measureHeader);
+    headerRO.observe($('hdr'));
+    $('hdr').__swarmResizeObserver = headerRO;
+  }
+  window.addEventListener('resize', measureHeaderSoon);
+  window.addEventListener('load', measureHeader);
+
+  syncRailDefault();
+  paintRailButton();
+
+  // initial paint, then live
+  load(false);
+  poll();
+  stream(true);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      stream(false);
+    } else {
+      load(true);
+      stream(true);
+    }
+  });
+})();
+</script>
+</body>
+</html>

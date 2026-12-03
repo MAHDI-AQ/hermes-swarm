@@ -39,12 +39,28 @@ file is removed on `stop()`.
 
 | route | body |
 |---|---|
-| `GET /canvas` | HTML shell. Everything under `<!-- TODO(board) -->` is yours. |
+| `GET /canvas` | The board page itself — `packages/board/index.html`, served byte-for-byte. `HERMES_SWARM_BOARD_HTML` overrides the path. |
 | `GET /state` | JSON below. Query: `swarm=<id-or-suffix>` (default: viewer's room, else newest), `viewer=<session>` (default: room parent). |
+| `GET /events` | `text/event-stream`: `retry: 3000`, then one `state` frame (`{ok, v, generated_at, swarm, head, active, members, counts}`) whenever the room's head seq moves, plus a `: ping` comment every 15 s. A change signal, never rows: the page re-reads `/state` on a head change. |
 | `GET /health` | `{ok, pid, port, version}` — no database read. |
 
 All responses are `Cache-Control: no-store`. `/state` is read-only: polls never
 advance a cursor, so a board can sit open without eating the owner's mail.
+`/events` is read-only too — it counts claims with a `SELECT`, it never sweeps
+them. Responses echo `Access-Control-Allow-Origin: null` (and nothing else):
+the desktop host's `SandboxedFrame` has no `allow-same-origin`, so its document
+origin is opaque even though the URL is this server's; a named origin gets no
+grant.
+
+## The desktop half's door
+
+`plugin.js` never dials this server directly. It calls `ctx.rest('/canvas')`
+and `ctx.rest('/state')`, which the gateway routes to
+`packages/plugin/dashboard/plugin_api.py` (`/api/plugins/<name>/…`). That module
+reads the port file above and proxies one loopback GET; it never starts a
+socket itself. With no port file, or a health check that fails, `/canvas`
+answers `{ok: false, url: null, error}` and the desktop shows an `EmptyState`.
+
 
 ## `GET /state`
 

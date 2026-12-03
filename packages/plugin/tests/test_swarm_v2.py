@@ -515,7 +515,8 @@ def test_board_http_state_canvas_and_host_guard(tmp_path, monkeypatch):
 
         status, ctype, html = get("/canvas")
         assert status == 200 and "text/html" in ctype
-        assert "TODO(board)" in html
+        assert 'data-board="swarm"' in html and 'id="feed"' in html
+        assert "TODO(board)" not in html
 
         status, _, health = get("/health")
         assert status == 200 and json.loads(health)["ok"] is True
