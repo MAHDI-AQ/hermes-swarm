@@ -1,0 +1,773 @@
+"""Swarm bus storage: one SQLite file (WAL), no daemon, no network, no threads.
+
+Pure stdlib. Every function takes an explicit ``sqlite3`` connection; the
+plugin layer owns connection lifetime (open per call, short-lived). All
+writers are concurrent delegate children, so every mutation is one small
+transaction and every read uses an indexed query.
+
+Topology: ONE room per parent session (``swarm_id == parent_session``). Every
+descendant of that session — leads and their nested helpers alike — joins the
+same room, so siblings, leads and helpers all cooperate in one place and two
+different sessions never share one. Rows are only ever addressed by
+``swarm_id``; a session's rows are invisible to every other session.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+
+KINDS = (
+    "directive",
+    "question",
+    "finding",
+    "progress",
+    "need_decision",
+    "task_done",
+    "ack",
+)
+
+MAX_SUBJECT = 140
+MAX_BODY = 2000
+MAX_NOTE_VALUE = 4000
+MAX_SLOT_BRIEF = 4000
+MAX_CLAIM_TTL = 3600
+DEFAULT_CLAIM_TTL = 600
+RETAIN_MESSAGES = 500
+DEPART_SUMMARY_CHARS = 500
+# Wake-up previews: how much of a message body travels in a one-line notice.
+PREVIEW_SAMPLE = 3
+PREVIEW_BODY_CHARS = 90
+
+SLOT_STATUSES = ("pending", "active", "done", "departed")
+# Statuses a finished child may report; anything else that is not active is a
+# departure the coordinator did not get to read as success.
+DONE_STATUSES = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS swarms (
+    swarm_id TEXT PRIMARY KEY,
+    parent_session TEXT NOT NULL,
+    parent_turn TEXT NOT NULL,
+    created_ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_swarms_parent ON swarms(parent_session, created_ts);
+CREATE TABLE IF NOT EXISTS roster (
+    swarm_id TEXT NOT NULL,
+    child_session TEXT NOT NULL,
+    child_subagent TEXT,
+    role TEXT,
+    goal TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    summary TEXT,
+    started_ts REAL NOT NULL,
+    stopped_ts REAL,
+    PRIMARY KEY (swarm_id, child_session)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    swarm_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    sender_session TEXT NOT NULL DEFAULT '',
+    sender_role TEXT,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    to_child TEXT,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_swarm ON messages(swarm_id, id);
+CREATE TABLE IF NOT EXISTS cursors (
+    swarm_id TEXT NOT NULL,
+    child_session TEXT NOT NULL,
+    last_read INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (swarm_id, child_session)
+);
+CREATE TABLE IF NOT EXISTS notes (
+    swarm_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    PRIMARY KEY (swarm_id, key)
+);
+CREATE TABLE IF NOT EXISTS claims (
+    swarm_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    expires_ts REAL NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (swarm_id, item)
+);
+CREATE TABLE IF NOT EXISTS slots (
+    swarm_id TEXT NOT NULL,
+    slot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL DEFAULT '',
+    goal TEXT NOT NULL DEFAULT '',
+    brief TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    child_session TEXT,
+    created_ts REAL NOT NULL,
+    claimed_ts REAL
+);
+CREATE INDEX IF NOT EXISTS idx_slots_swarm ON slots(swarm_id, status, slot_id);
+"""
+
+
+def connect(path: str) -> sqlite3.Connection:
+    """Open the bus database: WAL so readers and writers coexist."""
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def _now() -> float:
+    return time.time()
+
+
+def ensure_swarm(conn: sqlite3.Connection, parent_session: str, parent_turn: str = "") -> str:
+    """Return the room id for one parent session, creating it on first use.
+
+    The room IS the session: ``swarm_id == parent_session``. Nested spawns
+    must NOT call this for a parent that is itself a registered member — they
+    join the parent's existing room instead (see the plugin layer)."""
+    if not parent_session:
+        raise ValueError("parent_session is required")
+    swarm_id = parent_session
+    conn.execute(
+        "INSERT OR IGNORE INTO swarms(swarm_id, parent_session, parent_turn, created_ts)"
+        " VALUES(?, ?, ?, ?)",
+        (swarm_id, parent_session, parent_turn or "", _now()),
+    )
+    # The coordinator reads mail too (broadcasts and anything addressed to it),
+    # so it owns a cursor from the moment the room is created. Starting at 0 is
+    # exact here: the room has no messages yet.
+    conn.execute(
+        "INSERT OR IGNORE INTO cursors(swarm_id, child_session, last_read) VALUES(?, ?, 0)",
+        (swarm_id, parent_session),
+    )
+    conn.commit()
+    return swarm_id
+
+
+def parent_session_of(conn: sqlite3.Connection, swarm_id: str) -> str:
+    """The owning (coordinator) session of a room; the room id falls back."""
+    row = conn.execute(
+        "SELECT parent_session FROM swarms WHERE swarm_id=?", (swarm_id,)
+    ).fetchone()
+    return row["parent_session"] if row else swarm_id
+
+
+def latest_swarm_for_parent(conn: sqlite3.Connection, parent_session: str) -> str | None:
+    """The room recorded for this session (one per session; newest wins when
+    legacy per-turn rooms exist from before the one-room topology)."""
+    row = conn.execute(
+        "SELECT swarm_id FROM swarms WHERE parent_session=? ORDER BY created_ts DESC LIMIT 1",
+        (parent_session,),
+    ).fetchone()
+    return row["swarm_id"] if row else None
+
+
+def resolve_swarm_ref(conn: sqlite3.Connection, ref: str) -> str | None:
+    """Resolve a human-provided swarm reference: exact swarm id, exact parent
+    session, or a unique suffix of a parent session (last-8 style).
+
+    A suffix that matches ONE session resolves to that session's newest room —
+    legacy turn-keyed rooms for the same session are not ambiguity. Only two
+    different sessions matching the same suffix refuses."""
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    row = conn.execute("SELECT swarm_id FROM swarms WHERE swarm_id=?", (ref,)).fetchone()
+    if row:
+        return row["swarm_id"]
+    row = conn.execute(
+        "SELECT swarm_id FROM swarms WHERE parent_session=? AND swarm_id=?",
+        (ref, ref),
+    ).fetchone()
+    if row:
+        return row["swarm_id"]
+    count = conn.execute(
+        "SELECT COUNT(DISTINCT parent_session) AS n FROM swarms WHERE parent_session LIKE ?",
+        (f"%{ref}",),
+    ).fetchone()
+    if count["n"] == 1:
+        newest = conn.execute(
+            "SELECT swarm_id FROM swarms WHERE parent_session LIKE ?"
+            " ORDER BY created_ts DESC LIMIT 1",
+            (f"%{ref}",),
+        ).fetchone()
+        return newest["swarm_id"] if newest else None
+    return None
+
+
+def active_members(conn: sqlite3.Connection, swarm_id: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM roster WHERE swarm_id=? AND status='active'",
+        (swarm_id,),
+    ).fetchone()
+    return int(row["n"])
+
+
+def swarm_of_child(conn: sqlite3.Connection, child_session: str) -> str | None:
+    """The active swarm a child belongs to (a child joins exactly one)."""
+    row = conn.execute(
+        "SELECT swarm_id FROM roster WHERE child_session=? AND status='active'"
+        " ORDER BY started_ts DESC LIMIT 1",
+        (child_session,),
+    ).fetchone()
+    return row["swarm_id"] if row else None
+
+
+def register_child(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    child_subagent: str | None,
+    role: str,
+    goal: str | None,
+) -> None:
+    if not child_session:
+        raise ValueError("child_session is required")
+    conn.execute(
+        "INSERT INTO roster(swarm_id, child_session, child_subagent, role, goal, status, started_ts)"
+        " VALUES(?, ?, ?, ?, ?, 'active', ?)"
+        " ON CONFLICT(swarm_id, child_session) DO UPDATE SET"
+        " child_subagent=excluded.child_subagent, role=excluded.role,"
+        " goal=excluded.goal, status='active', summary=NULL, stopped_ts=NULL,"
+        " started_ts=excluded.started_ts",
+        (swarm_id, child_session, child_subagent, role or "", (goal or "")[:1000], _now()),
+    )
+    # A member only ever receives mail sent AFTER it joined: start its cursor at
+    # the room's newest message. INSERT OR IGNORE keeps a re-registered member's
+    # existing progress. Without this, a fresh member of a long-running room
+    # would be handed the whole backlog as "unread" (and nagged about it).
+    conn.execute(
+        "INSERT OR IGNORE INTO cursors(swarm_id, child_session, last_read)"
+        " VALUES(?, ?, COALESCE((SELECT MAX(id) FROM messages WHERE swarm_id=?), 0))",
+        (swarm_id, child_session, swarm_id),
+    )
+    conn.commit()
+
+
+def depart_child(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    status: str,
+    summary: str | None,
+) -> None:
+    cur = conn.execute(
+        "UPDATE roster SET status=?, summary=?, stopped_ts=? WHERE swarm_id=? AND child_session=?",
+        (status or "done", (summary or "")[:1000], _now(), swarm_id, child_session),
+    )
+    if cur.rowcount == 0:
+        # Never registered in this room: no ghost departure note.
+        conn.commit()
+        return
+    trimmed = (summary or "").strip()[:DEPART_SUMMARY_CHARS]
+    if trimmed:
+        role_row = conn.execute(
+            "SELECT role FROM roster WHERE swarm_id=? AND child_session=?",
+            (swarm_id, child_session),
+        ).fetchone()
+        role = (role_row["role"] if role_row else "") or "child"
+        conn.execute(
+            "INSERT INTO notes(swarm_id, key, value, updated_by, ts) VALUES(?, ?, ?, ?, ?)"
+            " ON CONFLICT(swarm_id, key) DO UPDATE SET"
+            " value=excluded.value, updated_by=excluded.updated_by, ts=excluded.ts",
+            (
+                swarm_id,
+                f"departed:{child_session[-8:]}",
+                f"[{role}] {status or 'done'}: {trimmed}",
+                child_session,
+                _now(),
+            ),
+        )
+    conn.commit()
+
+
+def post(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    sender: str,
+    sender_role: str,
+    kind: str,
+    subject: str,
+    body: str,
+    to_child: str | None = None,
+    sender_session: str = "",
+) -> int:
+    if kind not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+    subject = (subject or "").strip()[:MAX_SUBJECT]
+    body = (body or "").strip()
+    if not body:
+        raise ValueError("body is required")
+    if len(body) > MAX_BODY:
+        raise ValueError(f"body exceeds {MAX_BODY} chars ({len(body)})")
+    if (
+        to_child
+        and to_child != parent_session_of(conn, swarm_id)
+        and not _roster_has(conn, swarm_id, to_child)
+    ):
+        raise ValueError(f"addressee {to_child!r} is not an active member of this swarm")
+    cur = conn.execute(
+        "INSERT INTO messages(swarm_id, sender, sender_session, sender_role, kind, subject, body, to_child, ts)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (swarm_id, sender, sender_session or "", sender_role or "", kind, subject, body, to_child, _now()),
+    )
+    msg_id = cur.lastrowid
+    conn.execute(
+        "DELETE FROM messages WHERE swarm_id=? AND id NOT IN"
+        " (SELECT id FROM messages WHERE swarm_id=? ORDER BY id DESC LIMIT ?)",
+        (swarm_id, swarm_id, RETAIN_MESSAGES),
+    )
+    conn.commit()
+    return msg_id
+
+
+def _roster_has(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM roster WHERE swarm_id=? AND child_session=? AND status='active'",
+        (swarm_id, child_session),
+    ).fetchone()
+    return row is not None
+
+
+def _cursor_value(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> int:
+    cursor = conn.execute(
+        "SELECT last_read FROM cursors WHERE swarm_id=? AND child_session=?",
+        (swarm_id, child_session),
+    ).fetchone()
+    return int(cursor["last_read"]) if cursor else 0
+
+
+# One visibility rule for every reader: broadcasts, plus mail addressed to me,
+# never my own posts. ``to_child`` may be a member session or the coordinator's.
+_VISIBLE = (
+    "swarm_id=? AND id>? AND sender_session!=? AND (to_child IS NULL OR to_child=?)"
+)
+
+
+def unread_count(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    kinds: tuple[str, ...] | None = None,
+) -> int:
+    since = _cursor_value(conn, swarm_id, child_session)
+    sql = "SELECT COUNT(*) AS n FROM messages WHERE " + _VISIBLE
+    params: list = [swarm_id, since, child_session, child_session]
+    if kinds:
+        sql += f" AND kind IN ({','.join('?' * len(kinds))})"
+        params.extend(kinds)
+    row = conn.execute(sql, params).fetchone()
+    return int(row["n"])
+
+
+def unread_map(conn: sqlite3.Connection, swarm_id: str) -> dict[str, int]:
+    """Unread counts for every session with a cursor in this room.
+
+    One query for the whole roster: the bus is read on every hook and on every
+    status call, so a per-member round trip would be the wrong shape.
+    """
+    rows = conn.execute(
+        "SELECT c.child_session AS session,"
+        " (SELECT COUNT(*) FROM messages m WHERE m.swarm_id=c.swarm_id"
+        "  AND m.id>c.last_read AND m.sender_session!=c.child_session"
+        "  AND (m.to_child IS NULL OR m.to_child=c.child_session)) AS n"
+        " FROM cursors c WHERE c.swarm_id=?",
+        (swarm_id,),
+    ).fetchall()
+    return {r["session"]: int(r["n"]) for r in rows}
+
+
+def unread_preview(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    sample: int = PREVIEW_SAMPLE,
+) -> dict:
+    """What a wake-up line needs: total, decisions pending, and a few messages.
+
+    Read-only by contract — it never advances the caller's cursor, so the
+    notice can repeat until the agent actually calls ``swarm_inbox``.
+    """
+    since = _cursor_value(conn, swarm_id, child_session)
+    cols = "id, sender, sender_role, kind, subject, body, to_child, ts"
+    total = unread_count(conn, swarm_id, child_session)
+    decisions = unread_count(conn, swarm_id, child_session, kinds=("need_decision",))
+
+    def _trim(row: sqlite3.Row) -> dict:
+        msg = dict(row)
+        body = " ".join((msg.get("body") or "").split())
+        msg["body"] = body[:PREVIEW_BODY_CHARS]
+        return msg
+
+    oldest_decision = None
+    if decisions:
+        row = conn.execute(
+            "SELECT " + cols + " FROM messages WHERE " + _VISIBLE
+            + " AND kind='need_decision' ORDER BY id ASC LIMIT 1",
+            (swarm_id, since, child_session, child_session),
+        ).fetchone()
+        oldest_decision = _trim(row) if row else None
+    rows = conn.execute(
+        "SELECT " + cols + " FROM messages WHERE " + _VISIBLE
+        + " ORDER BY id ASC LIMIT ?",
+        (swarm_id, since, child_session, child_session, max(1, min(int(sample), 10))),
+    ).fetchall()
+    msgs = [_trim(r) for r in rows]
+    return {
+        "unread": total,
+        "needs_decision": decisions,
+        "oldest_decision": oldest_decision,
+        "oldest_unread": msgs[0] if msgs else None,
+        "sample": msgs,
+    }
+
+
+def inbox(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str, limit: int = 20
+) -> dict:
+    limit = max(1, min(int(limit), 50))
+    since = _cursor_value(conn, swarm_id, child_session)
+    rows = conn.execute(
+        "SELECT id, sender, sender_role, kind, subject, body, to_child, ts FROM messages"
+        " WHERE swarm_id=? AND id>? AND sender_session!=? AND (to_child IS NULL OR to_child=?)"
+        " ORDER BY id ASC LIMIT ?",
+        (swarm_id, since, child_session, child_session, limit),
+    ).fetchall()
+    msgs = [dict(r) for r in rows]
+    if msgs:
+        conn.execute(
+            "INSERT INTO cursors(swarm_id, child_session, last_read) VALUES(?, ?, ?)"
+            " ON CONFLICT(swarm_id, child_session) DO UPDATE SET last_read=excluded.last_read",
+            (swarm_id, child_session, msgs[-1]["id"]),
+        )
+        conn.commit()
+    return {"messages": msgs, "count": len(msgs)}
+
+
+def member_status(raw: str) -> str:
+    """Collapse a roster status onto the board's closed set (active/done/departed)."""
+    low = (raw or "").strip().lower()
+    if low in {"active", "pending"}:
+        return low
+    return "done" if low in DONE_STATUSES else "departed"
+
+
+def roster(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT child_session, child_subagent, role, goal, status, started_ts, stopped_ts"
+        " FROM roster WHERE swarm_id=? ORDER BY started_ts ASC",
+        (swarm_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def recent(conn: sqlite3.Connection, swarm_id: str, limit: int = 10) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, sender, sender_role, kind, subject, to_child, ts FROM messages"
+        " WHERE swarm_id=? ORDER BY id DESC LIMIT ?",
+        (swarm_id, max(1, min(int(limit), 50))),
+    ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def messages_window(
+    conn: sqlite3.Connection, swarm_id: str, limit: int = 200
+) -> list[dict]:
+    """Newest ``limit`` messages in ascending order — the board's feed window.
+
+    Read-only and cursor-free: rendering the room must never mark anything read.
+    """
+    rows = conn.execute(
+        'SELECT id AS seq, sender, sender_session, sender_role, kind, subject, body,'
+        ' to_child AS "to", ts FROM messages WHERE swarm_id=? ORDER BY id DESC LIMIT ?',
+        (swarm_id, max(1, min(int(limit), 500))),
+    ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def head_seq(conn: sqlite3.Connection, swarm_id: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE swarm_id=?", (swarm_id,)
+    ).fetchone()
+    return int(row["n"])
+
+
+def message_count(conn: sqlite3.Connection, swarm_id: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM messages WHERE swarm_id=?", (swarm_id,)
+    ).fetchone()
+    return int(row["n"])
+
+
+def last_seen_map(conn: sqlite3.Connection, swarm_id: str) -> dict[str, float]:
+    """Last activity per session: its newest post, else its roster timestamps."""
+    rows = conn.execute(
+        "SELECT sender_session AS session, MAX(ts) AS ts FROM messages"
+        " WHERE swarm_id=? AND sender_session!='' GROUP BY sender_session",
+        (swarm_id,),
+    ).fetchall()
+    return {r["session"]: float(r["ts"]) for r in rows}
+
+
+def cursor_map(conn: sqlite3.Connection, swarm_id: str) -> dict[str, int]:
+    rows = conn.execute(
+        "SELECT child_session, last_read FROM cursors WHERE swarm_id=?", (swarm_id,)
+    ).fetchall()
+    return {r["child_session"]: int(r["last_read"]) for r in rows}
+
+
+def _sweep_claims(conn: sqlite3.Connection, swarm_id: str) -> None:
+    conn.execute(
+        "DELETE FROM claims WHERE swarm_id=? AND expires_ts<=?", (swarm_id, _now())
+    )
+
+
+def claim(
+    conn: sqlite3.Connection, swarm_id: str, item: str, holder: str, ttl: int = DEFAULT_CLAIM_TTL
+) -> dict:
+    item = (item or "").strip()
+    if not item:
+        raise ValueError("item is required")
+    ttl = max(1, min(int(ttl), MAX_CLAIM_TTL))
+    _sweep_claims(conn, swarm_id)
+    now = _now()
+    expires = now + ttl
+    # Atomic take/renew: the conflict branch fires only when the SAME holder
+    # re-claims (renewal) or the existing claim already expired. Two siblings
+    # racing for a free item cannot both win — SQLite serializes the writes and
+    # the loser's WHERE is false, so its rowcount is 0.
+    cur = conn.execute(
+        "INSERT INTO claims(swarm_id, item, holder, expires_ts, ts) VALUES(?, ?, ?, ?, ?)"
+        " ON CONFLICT(swarm_id, item) DO UPDATE SET holder=excluded.holder,"
+        " expires_ts=excluded.expires_ts, ts=excluded.ts"
+        " WHERE claims.holder = excluded.holder OR claims.expires_ts <= ?",
+        (swarm_id, item, holder, expires, now, now),
+    )
+    taken = cur.rowcount > 0
+    if taken:
+        conn.commit()
+        return {"ok": True, "item": item, "holder": holder, "expires_in": ttl}
+    row = conn.execute(
+        "SELECT holder, expires_ts FROM claims WHERE swarm_id=? AND item=?",
+        (swarm_id, item),
+    ).fetchone()
+    conn.commit()
+    if row is None:  # swept between our insert and read: someone else won, retry once
+        return claim(conn, swarm_id, item, holder, ttl)
+    return {
+        "ok": False,
+        "held_by": row["holder"],
+        "expires_in": max(0, int(row["expires_ts"] - now)),
+    }
+
+
+def release(conn: sqlite3.Connection, swarm_id: str, item: str, holder: str) -> dict:
+    cur = conn.execute(
+        "DELETE FROM claims WHERE swarm_id=? AND item=? AND holder=?",
+        (swarm_id, (item or "").strip(), holder),
+    )
+    conn.commit()
+    if cur.rowcount == 0:
+        return {"ok": False, "error": f"{item!r} is not held by you"}
+    return {"ok": True, "item": item}
+
+
+def open_claims(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
+    _sweep_claims(conn, swarm_id)
+    rows = conn.execute(
+        "SELECT item, holder, expires_ts FROM claims WHERE swarm_id=? ORDER BY ts ASC",
+        (swarm_id,),
+    ).fetchall()
+    now = _now()
+    return [
+        {"item": r["item"], "holder": r["holder"], "expires_in": max(0, int(r["expires_ts"] - now))}
+        for r in rows
+    ]
+
+
+# ── spawn slots: the board's plan, claimed by the child that lands in it ─────
+
+
+def register_slot(
+    conn: sqlite3.Connection, swarm_id: str, role: str, goal: str = "", brief: str = ""
+) -> dict:
+    """Record a pending member slot. Spawning is the coordinator's job, not ours."""
+    role = (role or "").strip()[:80]
+    if not role:
+        raise ValueError("role is required")
+    goal = (goal or "").strip()
+    if len(goal) > 1000:
+        raise ValueError("goal exceeds 1000 chars")
+    brief = (brief or "").strip()
+    if len(brief) > MAX_SLOT_BRIEF:
+        raise ValueError(f"brief exceeds {MAX_SLOT_BRIEF} chars ({len(brief)})")
+    cur = conn.execute(
+        "INSERT INTO slots(swarm_id, role, goal, brief, status, created_ts)"
+        " VALUES(?, ?, ?, ?, 'pending', ?)",
+        (swarm_id, role, goal, brief, _now()),
+    )
+    conn.commit()
+    return {
+        "slot_id": cur.lastrowid,
+        "role": role,
+        "goal": goal,
+        "brief": brief,
+        "status": "pending",
+    }
+
+
+def claim_slot(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str, role: str = ""
+) -> dict | None:
+    """Bind a newly started child to a pending slot: role match first, else oldest.
+
+    A child that matches no slot simply runs unregistered-as-planned — the bus
+    never blocks a spawn because the plan was silent about it.
+    """
+    if not child_session:
+        raise ValueError("child_session is required")
+    row = None
+    role = (role or "").strip()
+    if role:
+        row = conn.execute(
+            "SELECT * FROM slots WHERE swarm_id=? AND status='pending'"
+            " AND lower(role)=lower(?) ORDER BY slot_id ASC LIMIT 1",
+            (swarm_id, role),
+        ).fetchone()
+    if row is None:
+        row = conn.execute(
+            "SELECT * FROM slots WHERE swarm_id=? AND status='pending'"
+            " ORDER BY slot_id ASC LIMIT 1",
+            (swarm_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    cur = conn.execute(
+        "UPDATE slots SET status='active', child_session=?, claimed_ts=?"
+        " WHERE slot_id=? AND status='pending'",
+        (child_session, _now(), row["slot_id"]),
+    )
+    if cur.rowcount == 0:  # lost the race to another child: do not fight for it
+        conn.commit()
+        return None
+    conn.commit()
+    slot = dict(row)
+    slot.update(status="active", child_session=child_session)
+    return slot
+
+
+def finish_slot(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str, status: str = "done"
+) -> int:
+    """Close the slot a departing child holds; returns rows touched."""
+    status = status if status in ("done", "departed") else "done"
+    cur = conn.execute(
+        "UPDATE slots SET status=? WHERE swarm_id=? AND child_session=? AND status='active'",
+        (status, swarm_id, child_session),
+    )
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
+def slots(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT slot_id, role, goal, brief, status, child_session, created_ts, claimed_ts"
+        " FROM slots WHERE swarm_id=? ORDER BY slot_id ASC",
+        (swarm_id,),
+    ).fetchall()
+    now = _now()
+    out = []
+    for r in rows:
+        slot = dict(r)
+        slot["age_s"] = max(0, int(now - (r["created_ts"] or now)))
+        out.append(slot)
+    return out
+
+
+def note_set(conn: sqlite3.Connection, swarm_id: str, key: str, value: str, updated_by: str) -> None:
+    key = (key or "").strip()
+    if not key:
+        raise ValueError("key is required")
+    if len(value) > MAX_NOTE_VALUE:
+        raise ValueError(f"value exceeds {MAX_NOTE_VALUE} chars ({len(value)})")
+    conn.execute(
+        "INSERT INTO notes(swarm_id, key, value, updated_by, ts) VALUES(?, ?, ?, ?, ?)"
+        " ON CONFLICT(swarm_id, key) DO UPDATE SET"
+        " value=excluded.value, updated_by=excluded.updated_by, ts=excluded.ts",
+        (swarm_id, key, value, updated_by or "", _now()),
+    )
+    conn.commit()
+
+
+def note_get(conn: sqlite3.Connection, swarm_id: str, key: str) -> dict | None:
+    row = conn.execute(
+        "SELECT key, value, updated_by, ts FROM notes WHERE swarm_id=? AND key=?",
+        (swarm_id, (key or "").strip()),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def note_list(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT key, substr(value, 1, 120) AS preview, updated_by, ts FROM notes"
+        " WHERE swarm_id=? ORDER BY ts ASC",
+        (swarm_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def status(conn: sqlite3.Connection, swarm_id: str) -> dict:
+    members = roster(conn, swarm_id)
+    # Active members first (newest join first), then everyone who already left
+    # (most recently stopped first): a reader at a glance sees who is live now.
+    members.sort(key=lambda m: (m["status"] != "active", -(m["stopped_ts"] or m["started_ts"] or 0)))
+    active = [m for m in members if m["status"] == "active"]
+    # One pass over cursors and one over message timestamps, then every member
+    # carries its own unread count and last activity — the wake-up line, the
+    # digest and the desktop board all read this same shape.
+    unread = unread_map(conn, swarm_id)
+    seen = last_seen_map(conn, swarm_id)
+    cursors = cursor_map(conn, swarm_id)
+    now = _now()
+    parent = parent_session_of(conn, swarm_id)
+    for m in members:
+        sid = m["child_session"]
+        m["unread"] = int(unread.get(sid, 0))
+        last = max(
+            seen.get(sid, 0.0), m["started_ts"] or 0.0, m["stopped_ts"] or 0.0
+        )
+        m["last_seen_ts"] = last or None
+        m["last_seen_s"] = max(0, int(now - last)) if last else None
+        m["last_read"] = int(cursors.get(sid, 0))
+    plan = slots(conn, swarm_id)
+    return {
+        "swarm_id": swarm_id,
+        "parent_session": parent,
+        "members_total": len(members),
+        "members_active": len(active),
+        "members_pending": len([s for s in plan if s["status"] == "pending"]),
+        "roster": members,
+        "slots": plan,
+        "recent": recent(conn, swarm_id),
+        "claims": open_claims(conn, swarm_id),
+        "notes": note_list(conn, swarm_id),
+        "unread": unread,
+        "cursors": cursors,
+        "coordinator": {
+            "session": parent,
+            "unread": int(unread.get(parent, 0)),
+            "last_read": int(cursors.get(parent, 0)),
+        },
+        "head_seq": head_seq(conn, swarm_id),
+        "message_count": message_count(conn, swarm_id),
+    }

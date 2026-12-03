@@ -1,0 +1,27 @@
+name: swarm-bus
+version: "2.0.0"
+description: In-session cooperation bus for delegate_task subagents — one room per session joining leads, nested helpers and siblings with typed messages, a shared blackboard, exclusive work claims, planned spawn slots, single-line wake-ups and a swarm digest. No daemon, no network.
+author: Mahdi Almiskin, Hermes Agent
+license: MIT
+kind: standalone
+requires_hermes: ">=0.21.4"
+provides_tools:
+  - swarm_post
+  - swarm_inbox
+  - swarm_board
+  - swarm_claim
+  - swarm_status
+  - swarm_register
+  - swarm_members
+provides_hooks:
+  - subagent_start
+  - subagent_stop
+  - transform_tool_result
+  - pre_llm_call
+  - post_compaction
+provides_commands:
+  - swarm
+provides_skills:
+  - swarm-cooperation
+requires_env: []
+tags: [multi-agent, subagents, delegation, swarm, cooperation]

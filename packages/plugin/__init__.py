@@ -1,0 +1,690 @@
+"""swarm-bus: in-session cooperation bus for sibling ``delegate_task`` children.
+
+A spawn batch's children start with fresh conversations and no channel to
+each other — the parent is the only router. This plugin adds the missing
+sibling layer without touching Hermes core:
+
+- ``subagent_start`` / ``subagent_stop`` hooks auto-register each child into
+  its session's swarm room, claim the board slot planned for it, and capture
+  its departure summary as a blackboard note. One room per parent session:
+  nested helpers join the room of the lead that spawned them, so leads,
+  helpers and siblings all share one place.
+- Seven tools (inherited by children automatically — none are in
+  ``DELEGATE_BLOCKED_TOOLS``): post / inbox / board / claim / status /
+  register / members. ``swarm_register`` holds a slot and returns the
+  ``delegate_task`` context; it never spawns anything itself.
+- ``transform_tool_result`` appends a bounded one-line mail notice to a
+  child's tool results when it has unread bus mail (and to the parent's when
+  a child is waiting on a ``need_decision``).
+- ``pre_llm_call`` prepends ONE compact wake-up line (unread count, pending
+  decisions, oldest decision) instead of a paragraph of prose.
+- ``post_compaction`` re-arms that line so a compacted coordinator still knows
+  the room, its role, the unread count and the open claims.
+- ``/swarm [ref]`` prints the digest into the chat for the owner.
+
+Storage: one SQLite file (WAL) under the profile's plugin-data dir. Rooms are
+strictly session-scoped — every query carries the swarm id, so two sessions
+never see each other. No daemon, no network, no threads. Fail-open everywhere:
+a bus failure never breaks the agent loop.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from . import bus as _bus
+from . import schemas as _schemas
+from . import tools as _tools
+
+PLUGIN_NAME = "swarm-bus"
+VERSION = "2.0.0"
+TOOLSET = "swarm-bus"
+ROSTER_DISPLAY_CAP = 30
+WAKE_MAX_CHARS = 300
+WAKE_CLAIM_ITEMS = 3
+WAKE_QUOTE_CHARS = 60
+# A compaction line is worth repeating once, then it is the normal unread line
+# again; an arm older than this is stale and dropped.
+REARM_TTL_SECONDS = 900.0
+REARM_CAP = 64
+
+OWN_TOOLS = frozenset(
+    {
+        "swarm_post",
+        "swarm_inbox",
+        "swarm_board",
+        "swarm_claim",
+        "swarm_status",
+        "swarm_register",
+        "swarm_members",
+    }
+)
+
+logger = logging.getLogger(__name__)
+
+# session -> (monotonic ts, line) captured when a compaction committed.
+_REARM_LOCK = threading.Lock()
+_REARM: dict[str, tuple[float, str]] = {}
+
+
+def _open():
+    try:
+        return _bus.connect(_tools._db_path())
+    except Exception as exc:
+        logger.warning("swarm-bus unavailable: %s", exc)
+        return None
+
+
+def _coerce_text(value: Any, limit: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        try:
+            value = json.dumps(value)
+        except Exception:
+            value = str(value)
+    return value[:limit]
+
+
+def _on_subagent_start(
+    *,
+    parent_session_id: str = "",
+    parent_turn_id: str = "",
+    parent_subagent_id: Any = None,
+    child_session_id: Any = None,
+    child_subagent_id: Any = None,
+    child_role: str = "",
+    child_goal: Any = None,
+    **_: Any,
+) -> None:
+    if not parent_session_id or not child_session_id:
+        return
+    conn = _open()
+    if conn is None:
+        return
+    try:
+        # One room per session: if the spawning parent is itself a member of an
+        # existing swarm (an orchestrator lead spawning nested helpers), the
+        # child joins the PARENT's room. Only a session that owns no room yet
+        # (the top-level chat session) creates one.
+        swarm = _bus.swarm_of_child(conn, str(parent_session_id))
+        if not swarm:
+            swarm = _bus.ensure_swarm(conn, str(parent_session_id), str(parent_turn_id or ""))
+        # The board may have planned this lane: bind the child to its slot so
+        # the coordinator can see plan vs reality. A child with no slot (or no
+        # matching role) still joins the room normally.
+        slot = _bus.claim_slot(conn, swarm, str(child_session_id), str(child_role or ""))
+        declared = str(child_role or "").strip()
+        planned = str((slot or {}).get("role") or "")
+        if slot and (not declared or declared.lower() == planned.lower()):
+            role = planned  # the plan's spelling wins for a lane it predicted
+        else:
+            role = declared or planned
+        goal = _coerce_text(child_goal, 1000) or (slot or {}).get("goal") or ""
+        _bus.register_child(
+            conn,
+            swarm,
+            str(child_session_id),
+            str(child_subagent_id or ""),
+            role,
+            goal,
+        )
+    except Exception as exc:
+        logger.warning("swarm-bus register failed: %s", exc)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _on_subagent_stop(
+    *,
+    parent_session_id: str = "",
+    parent_turn_id: str = "",
+    child_session_id: Any = None,
+    child_role: str = "",
+    child_summary: Any = None,
+    child_status: Any = None,
+    **_: Any,
+) -> None:
+    if not child_session_id:
+        return
+    conn = _open()
+    if conn is None:
+        return
+    try:
+        swarm = _bus.swarm_of_child(conn, str(child_session_id))
+        if not swarm:
+            return
+        status = str(child_status or "done")
+        _bus.depart_child(
+            conn,
+            swarm,
+            str(child_session_id),
+            status,
+            _coerce_text(child_summary, 1000),
+        )
+        _bus.finish_slot(
+            conn,
+            swarm,
+            str(child_session_id),
+            "done" if status.lower() in {"done", "completed", "complete", "ok", "success"} else "departed",
+        )
+    except Exception as exc:
+        logger.warning("swarm-bus depart failed: %s", exc)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _pending_mail(conn: Any, session_id: str) -> tuple[int, bool] | None:
+    """Unread bus mail for one caller session, as the tool-result notice sees it.
+
+    A child member sees every kind sent since it joined. The parent wins the
+    richer single-line wake-up via ``pre_llm_call``; this notice stays narrow on
+    purpose — only ``need_decision`` and only while a child is still active, so
+    a finished swarm never appends anything to the chat's tool results.
+    """
+    swarm = _bus.swarm_of_child(conn, session_id)
+    if swarm:
+        return _bus.unread_count(conn, swarm, session_id), False
+    swarm = _bus.latest_swarm_for_parent(conn, session_id)
+    if not swarm or _bus.active_members(conn, swarm) <= 0:
+        return None
+    return _bus.unread_count(conn, swarm, session_id, kinds=("need_decision",)), True
+
+
+def _on_transform_tool_result(
+    *,
+    tool_name: str = "",
+    args: Any = None,
+    result: Any = None,
+    session_id: str = "",
+    status: str = "",
+    **_: Any,
+) -> str | None:
+    if tool_name in OWN_TOOLS:
+        return None
+    if status and status != "ok":
+        return None
+    if not isinstance(result, str) or not session_id:
+        return None
+    conn = _open()
+    if conn is None:
+        return None
+    try:
+        pending = _pending_mail(conn, session_id)
+        if not pending or pending[0] <= 0:
+            return None
+        n, is_parent = pending
+        if is_parent:
+            req = "request" if n == 1 else "requests"
+            return result + (
+                f"\n\n[swarm-bus] {n} unread decision {req} from your subagents — "
+                "call swarm_inbox or /swarm."
+            )
+        noun = "message" if n == 1 else "messages"
+        return result + (
+            f"\n\n[swarm-bus] {n} unread {noun} from sibling agents — "
+            "call swarm_inbox to read."
+        )
+    except Exception as exc:
+        logger.warning("swarm-bus notice failed: %s", exc)
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _rearm_put(session: str, line: str) -> None:
+    """Remember a line to inject after a compaction (never raises)."""
+    if not session or not line:
+        return
+    now = time.monotonic()
+    try:
+        with _REARM_LOCK:
+            if len(_REARM) >= REARM_CAP:
+                oldest = sorted(_REARM.items(), key=lambda kv: kv[1][0])[: REARM_CAP // 4]
+                for key, _ in oldest:
+                    _REARM.pop(key, None)
+            _REARM[session] = (now, line[:WAKE_MAX_CHARS])
+    except Exception:
+        pass
+
+
+def _rearm_take(session: str) -> str | None:
+    """Pop a pending post-compaction line; one shot, TTL-bounded."""
+    if not session:
+        return None
+    try:
+        with _REARM_LOCK:
+            item = _REARM.pop(session, None)
+    except Exception:
+        return None
+    if not item:
+        return None
+    stamped, line = item
+    if time.monotonic() - stamped > REARM_TTL_SECONDS:
+        return None
+    return line
+
+
+def _flat(value: Any, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _role_of(conn: Any, swarm: str, session_id: str) -> str:
+    if session_id == _bus.parent_session_of(conn, swarm):
+        return "coordinator"
+    for member in _bus.roster(conn, swarm):
+        if member["child_session"] == session_id:
+            return member.get("role") or "child"
+    return "child"
+
+
+def _speaker(message: dict) -> str:
+    """`java-1 ab12cd34` -> `java-1`; a bare session id -> its last 8 chars."""
+    sender = (message.get("sender") or "").strip()
+    if not sender:
+        return "?"
+    if " " in sender:
+        return sender.split(" ", 1)[0]
+    return sender[-8:] if len(sender) > 12 else sender
+
+
+def _wake_line(conn: Any, session_id: str, compacted: bool = False) -> str | None:
+    """ONE compact line: unread count, pending decisions, oldest decision.
+
+    ``compacted`` adds the room, the reader's role and the open claims — what a
+    coordinator needs to know the bus still exists after its history shrank.
+    Read-only: nothing here advances a cursor.
+    """
+    swarm = _bus.swarm_of_child(conn, session_id) or _bus.latest_swarm_for_parent(
+        conn, session_id
+    )
+    if not swarm:
+        return None
+    preview = _bus.unread_preview(conn, swarm, session_id)
+    unread = int(preview.get("unread") or 0)
+    decisions = int(preview.get("needs_decision") or 0)
+    if unread <= 0 and not compacted:
+        return None
+
+    parts: list[str] = []
+    if compacted:
+        parts.append(f"room {_short_id(swarm)} · you are {_role_of(conn, swarm, session_id)}")
+        parts.append(
+            f"{unread} unread" + (f" ({decisions} needs decision)" if decisions else "")
+        )
+        claims = _bus.open_claims(conn, swarm)
+        if claims:
+            items = ", ".join(_flat(c["item"], 28) for c in claims[:WAKE_CLAIM_ITEMS])
+            if len(claims) > WAKE_CLAIM_ITEMS:
+                items += f" +{len(claims) - WAKE_CLAIM_ITEMS}"
+            parts.append(f"claims: {items}")
+    else:
+        parts.append(f"{unread} unread")
+        if decisions:
+            parts.append(f"{decisions} needs decision")
+
+    focus = preview.get("oldest_decision") or preview.get("oldest_unread")
+    if focus:
+        quote = _flat(focus.get("subject") or focus.get("body"), WAKE_QUOTE_CHARS)
+        parts.append(
+            f'#{focus.get("id")} {focus.get("kind")} from {_speaker(focus)}: "{quote}"'
+        )
+    line = "[swarm] " + " · ".join(parts)
+    if len(line) > WAKE_MAX_CHARS:
+        line = line[: WAKE_MAX_CHARS - 1].rstrip() + "…"
+    return line
+
+
+def _short_id(session_id: str, n: int = 8) -> str:
+    return session_id[-n:] if len(session_id) > n else session_id
+
+
+def _on_pre_llm_call(*, session_id: str = "", **_: Any) -> dict[str, str] | None:
+    """Prepend the swarm line before the model runs; a no-op without a room."""
+    if not session_id:
+        return None
+    rearmed = _rearm_take(session_id)
+    if rearmed:
+        return {"context": rearmed}
+    conn = _open()
+    if conn is None:
+        return None
+    try:
+        line = _wake_line(conn, session_id)
+        return {"context": line} if line else None
+    except Exception as exc:
+        logger.warning("swarm-bus wake-up failed: %s", exc)
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _on_post_compaction(
+    *,
+    session_id: str = "",
+    old_session_id: str = "",
+    kind: Any = None,
+    reason: Any = None,
+    before_tokens: Any = None,
+    after_tokens: Any = None,
+    messages_removed: Any = None,
+    **_: Any,
+) -> None:
+    """Arm the line the next ``pre_llm_call`` will inject.
+
+    ``post_compaction`` is an observer hook (its return is ignored), so the
+    re-injection rides the next turn: we capture the room, role, unread count
+    and open claims now and hand them to ``pre_llm_call``.
+    """
+    try:
+        targets = [sid for sid in (session_id, old_session_id) if sid]
+        if not targets:
+            return None
+        conn = _open()
+        if conn is None:
+            return None
+        try:
+            for sid in dict.fromkeys(targets):
+                line = _wake_line(conn, sid, compacted=True)
+                if line:
+                    _rearm_put(sid, line)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.warning("swarm-bus compaction rearm failed: %s", exc)
+    return None
+
+
+def _render_digest(data: dict) -> str:
+    roster = data.get("roster") or []
+    lines = [
+        f"Swarm {data.get('swarm_id')} — "
+        f"{data.get('members_active', 0)} active / {data.get('members_total', 0)} total"
+    ]
+    if roster:
+        lines.append("Members:")
+        shown = roster[:ROSTER_DISPLAY_CAP]
+        for m in shown:
+            short = m.get("child") or str(m.get("child_session", ""))[-8:]
+            lines.append(
+                f"  - {short} [{m.get('role') or 'child'}] {m.get('status', '')}"
+            )
+        if len(roster) > ROSTER_DISPLAY_CAP:
+            lines.append(f"  ... +{len(roster) - ROSTER_DISPLAY_CAP} earlier members hidden")
+    else:
+        lines.append("Members: none registered yet")
+    plan = data.get("slots") or []
+    pending = [s for s in plan if s.get("status") == "pending"]
+    if pending:
+        lines.append("Planned (not spawned yet):")
+        for s in pending[:10]:
+            lines.append(
+                f"  - {s.get('role')} (slot {s.get('slot_id')}): {str(s.get('goal') or '')[:80]}"
+            )
+    recent = data.get("recent") or []
+    if recent:
+        lines.append("Recent:")
+        for msg in recent[-10:]:
+            to = f" -> {str(msg.get('to_child', ''))[-8:]}" if msg.get("to_child") else ""
+            lines.append(
+                f"  - [{msg.get('kind')}] {msg.get('sender')}{to}: {msg.get('subject') or '(no subject)'}"
+            )
+    else:
+        lines.append("Recent: no messages")
+    claims = data.get("claims") or []
+    if claims:
+        lines.append("Claims:")
+        for c in claims:
+            lines.append(
+                f"  - {c.get('item')} held by {c.get('holder')} ({c.get('expires_in')}s left)"
+            )
+    else:
+        lines.append("Claims: none open")
+    notes = data.get("notes") or []
+    if notes:
+        lines.append("Board keys: " + ", ".join(str(n.get("key")) for n in notes))
+    else:
+        lines.append("Board: empty")
+    return "\n".join(lines)
+
+
+def _session_env_session() -> str:
+    """The live chat session this plugin command runs for.
+
+    The TUI/desktop binds ``HERMES_SESSION_ID`` (session context) around plugin
+    slash commands; ``HERMES_SESSION_KEY`` and the backend process env are the
+    fallbacks. Reading the agent's durable session id is what lets ``/swarm``
+    resolve the same room the subagent hooks registered.
+    """
+    try:
+        from gateway.session_context import get_session_env
+
+        for name in ("HERMES_SESSION_ID", "HERMES_SESSION_KEY"):
+            value = (get_session_env(name) or "").strip()
+            if value:
+                return value
+    except Exception:
+        pass
+    import os
+
+    return (
+        (os.environ.get("HERMES_SESSION_ID") or "").strip()
+        or (os.environ.get("HERMES_SESSION_KEY") or "").strip()
+    )
+
+
+def _recent_room_ids(limit: int = 3) -> list:
+    """Newest room ids, for the no-room diagnostic line (fail-open)."""
+    try:
+        conn = _open()
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT swarm_id FROM swarms ORDER BY created_ts DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [r["swarm_id"] for r in rows]
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
+_SWARM_REF_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
+
+_SWARM_USAGE = (
+    "swarm-bus usage:\n"
+    "  /swarm           — START a swarm: this session's agent begins orchestrating its work\n"
+    "  /swarm <goal>    — start a swarm for a specific goal\n"
+    "  /swarm status    — show THIS session's swarm (roster, messages, claims, board)\n"
+    "  /swarm <suffix>  — show another session's swarm room"
+)
+
+_SWARM_LAUNCH_TEXT = (
+    "[swarm] Start a cooperating swarm for {target} — load `hermes-swarm-coordination` first, "
+    "then decompose into disjoint worker lanes and spawn the wave with the swarm-bus norms in "
+    "every brief (status once at start, claim before shared writes, post findings/task_done, "
+    "need_decision to you, inbox on mail notices). Keep the review loop in this chat."
+)
+
+
+def _launch_swarm(ctx: Any, goal: str) -> str:
+    """Ask this session's agent to begin a swarm: queue a real turn into the session."""
+    session = _session_env_session()
+    if not session:
+        return (
+            "swarm-bus: cannot resolve this session for launch (session=(unresolved)).\n"
+            "  Send the goal as a normal chat message instead."
+        )
+    inject = getattr(ctx, "inject_message", None)
+    if inject is None:
+        return (
+            "swarm-bus: this host cannot start sessions from a command.\n"
+            "  Send the goal as a normal chat message instead."
+        )
+    target = f"this goal: {goal}" if goal else "this session's current work"
+    content = _SWARM_LAUNCH_TEXT.format(target=target)
+    try:
+        accepted = bool(inject(content, session_key=session))
+    except Exception as exc:
+        logger.warning("swarm-bus launch inject failed: %s", exc)
+        accepted = False
+    if accepted:
+        return (
+            "swarm-bus: swarm launch queued — the session's agent starts the wave now "
+            "(the swarm-bus norms ride in the instruction).\n  watch it: /swarm status"
+        )
+    return (
+        "swarm-bus: launch refused — turn injection is not enabled for this plugin.\n"
+        "  enable once in config.yaml: plugins.entries.swarm-bus.allow_gateway_injection: true\n"
+        "  or send the goal as a normal chat message."
+    )
+
+
+def _make_swarm_handler(ctx: Any):
+    def handler(raw_args: str = "") -> str:
+        ref = (raw_args or "").strip()
+        low = ref.lower()
+        if low in {"help", "?"}:
+            return _SWARM_USAGE
+        if low == "status":
+            ref = ""  # view THIS session's room
+        elif not ref:
+            # bare /swarm → START a swarm for this session's current work
+            return _launch_swarm(ctx, "")
+        if ref and not _SWARM_REF_RE.match(ref):
+            # prose → START a swarm for that goal
+            return _launch_swarm(ctx, ref[:1000])
+        session = "" if ref else _session_env_session()
+        args: dict[str, Any] = {"ref": ref} if ref else {}
+        try:
+            out = ctx.dispatch_tool("swarm_status", args, session_id=session)
+        except Exception as exc:
+            return f"swarm-bus unavailable: {exc}"
+        try:
+            data = json.loads(out) if isinstance(out, str) else out
+        except Exception:
+            return out if isinstance(out, str) else "swarm-bus: unreadable status"
+        if not isinstance(data, dict) or not data.get("ok"):
+            err = (data.get("error") if isinstance(data, dict) else None) or (
+                "no active swarm for this session"
+            )
+            rooms = _recent_room_ids()
+            diag = f" (session={session or '(unresolved)'})"
+            room_line = ("\n  newest rooms: " + " | ".join(rooms)) if rooms else ""
+            return (
+                f"swarm-bus: {err}{diag}\n"
+                "  /swarm starts a swarm in this session; /swarm <session-suffix> shows "
+                f"another session's room.{room_line}"
+            )
+        return _render_digest(data)
+
+    return handler
+
+
+def _maybe_start_board(ctx: Any) -> None:
+    """Start the loopback board server when the owner turned it on.
+
+    Off by default: a plugin must not open a socket because it loaded. The
+    desktop half can also call ``board_server.start()`` itself.
+    """
+    try:
+        enabled = bool(ctx.get_config("board_server", False))
+    except Exception:
+        enabled = False
+    if not enabled:
+        return
+    try:
+        from . import board_server
+
+        started = board_server.start()
+        if not started.get("ok"):
+            logger.warning("swarm-bus board server not started: %s", started.get("error"))
+    except Exception as exc:
+        logger.warning("swarm-bus board server failed: %s", exc)
+
+
+def register(ctx: Any) -> None:
+    """Wire schemas to handlers, subscribe to lifecycle hooks, add /swarm."""
+    ctx.register_tool(
+        name="swarm_post", toolset=TOOLSET, schema=_schemas.SWARM_POST, handler=_tools.swarm_post
+    )
+    ctx.register_tool(
+        name="swarm_inbox",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_INBOX,
+        handler=_tools.swarm_inbox,
+    )
+    ctx.register_tool(
+        name="swarm_board",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_BOARD,
+        handler=_tools.swarm_board,
+    )
+    ctx.register_tool(
+        name="swarm_claim",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_CLAIM,
+        handler=_tools.swarm_claim,
+    )
+    ctx.register_tool(
+        name="swarm_status",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_STATUS,
+        handler=_tools.swarm_status,
+    )
+    ctx.register_tool(
+        name="swarm_register",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_REGISTER,
+        handler=_tools.swarm_register,
+    )
+    ctx.register_tool(
+        name="swarm_members",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_MEMBERS,
+        handler=_tools.swarm_members,
+    )
+    ctx.register_hook("subagent_start", _on_subagent_start)
+    ctx.register_hook("subagent_stop", _on_subagent_stop)
+    ctx.register_hook("transform_tool_result", _on_transform_tool_result)
+    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
+    ctx.register_hook("post_compaction", _on_post_compaction)
+    ctx.register_command(
+        "swarm",
+        _make_swarm_handler(ctx),
+        description=(
+            "Swarm launcher + view. No arg = START a swarm for this session; <goal> = start "
+            "for a goal; status = this session's swarm; <suffix> = another session's room."
+        ),
+        argument_mode="text",
+    )
+    ctx.register_skill(
+        "swarm-cooperation",
+        Path(__file__).parent / "skills" / "swarm-cooperation" / "SKILL.md",
+    )
+    _maybe_start_board(ctx)
