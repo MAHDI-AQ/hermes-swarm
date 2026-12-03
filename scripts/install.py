@@ -23,6 +23,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_SRC = ROOT / "packages" / "plugin"
+BOARD_SRC = ROOT / "packages" / "board"
 DESKTOP_SRC = ROOT / "packages" / "desktop"
 ID = "hermes-swarm"
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.db", "*.db-wal", "*.db-shm", "node_modules")
@@ -166,6 +167,9 @@ def main() -> int:
         return 0
 
     copy_tree(PLUGIN_SRC, plugin_dst, args.dry_run)
+    # the canvas lives beside the plugin in the repo and inside it once installed:
+    # board_server.board_html_candidates() looks for <plugin>/board/index.html first
+    copy_tree(BOARD_SRC, plugin_dst / "board", args.dry_run)
     copy_tree(DESKTOP_SRC, desktop_dst, args.dry_run)
     patch_config(home, enable=True, dry=args.dry_run)
     print("\nNext: open a NEW chat — plugin tools and hooks load at session start.")

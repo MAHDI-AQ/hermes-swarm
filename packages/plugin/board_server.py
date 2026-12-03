@@ -1,23 +1,30 @@
-"""Loopback HTTP server for the desktop board — data plane only, no UI.
+"""Loopback HTTP server for the desktop board.
 
 The desktop half embeds ``GET /canvas`` in a SandboxedFrame. This module owns
-the socket and the JSON; the board's HTML is the other package's job (see the
-TODO in ``CANVAS_HTML``). Everything is stdlib and binds ``127.0.0.1`` on a
-random port; the chosen port and the ready-made URLs are written to
-``board_server.json`` in this plugin's data dir so the embedding side can find
-them without guessing.
+the socket and the JSON; the page served at ``/canvas`` is
+``packages/board/index.html`` (``HERMES_SWARM_BOARD_HTML`` overrides the path).
+Everything is stdlib and binds ``127.0.0.1`` on a random port; the chosen port
+and the ready-made URLs are written to ``board_server.json`` in this plugin's
+data dir so the embedding side can find them without guessing.
 
 Routes:
 
 - ``GET /state``  — the board's whole world: swarm id/short/parent, viewer,
   counts, members (role/status/unread/last-seen), messages with ``seq``,
   claims, notes, pending spawn slots, per-session unread, head seq.
-- ``GET /canvas`` — a minimal HTML shell with a fetch of /state and a TODO
-  where the real board is mounted.
+- ``GET /canvas`` — the board page itself (one self-contained HTML document;
+  it reads ``/state`` and listens on ``/events``).
+- ``GET /events`` — a minimal SSE signal: ``retry:``, a ``state`` frame with
+  ``head``/``counts`` whenever the room's head seq moves, and a ``: ping``
+  comment every 15 s. The page treats it as "something changed" and re-reads
+  ``/state``; rows are never pushed whole.
 - ``GET /health`` — liveness + pid/port, no database read.
 
-No token and no CORS: the boundary is "loopback only, random port", and the
-``Host`` header must name loopback (a DNS-rebinding page cannot pass that).
+No token and no CORS for named origins: the boundary is "loopback only, random
+port", and the ``Host`` header must name loopback (a DNS-rebinding page cannot
+pass that). An opaque origin (``Origin: null`` — what the host's sandboxed
+frame sends, since it has no ``allow-same-origin``) is echoed back because the
+frame's document origin is opaque even though the URL is this server's.
 Read-only by construction: nothing here advances a cursor or writes a row, so
 a polling UI can never mark the owner's mail read.
 """
@@ -26,6 +33,9 @@ from __future__ import annotations
 
 import json
 import os
+import select
+import socket
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -59,36 +69,62 @@ FEED_LIMIT = 200
 API_VERSION = 2
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
-CANVAS_HTML = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>swarm board</title>
-<style>
-  body{margin:0;font:13px/1.45 system-ui,sans-serif;background:#101014;color:#e8e8ef}
-  pre{padding:14px;white-space:pre-wrap;word-break:break-word}
-</style>
-</head>
-<body>
-<!-- TODO(board): mount the swarm board UI here. It reads GET /state as
-     {v, generated_at, swarm, viewer, counts, members, messages[{seq,…}],
-     claims, notes, pending, unread, head_seq}. This file is a placeholder that
-     dumps that JSON so the embed can be proven end to end. -->
-<pre id="dump">loading…</pre>
-<script>
-  fetch("/state" + (location.search || ""), {cache: "no-store"})
-    .then(r => r.json())
-    .then(s => { document.getElementById("dump").textContent = JSON.stringify(s, null, 2); })
-    .catch(e => { document.getElementById("dump").textContent = "state unavailable: " + e; });
-</script>
-</body>
-</html>
-"""
+CANVAS_HTML_ENV = "HERMES_SWARM_BOARD_HTML"
+SSE_RETRY_MS = 3000
+SSE_TICK_S = 1.5
+SSE_PING_S = 15.0
+SSE_MAX_S = 1800.0
 
 _lock = Lock()
 _server: ThreadingHTTPServer | None = None
 _info: dict[str, Any] = {}
+_html_cache: dict[str, Any] = {"key": None, "body": b""}
+
+
+# ── the board document ───────────────────────────────────────────────────────
+
+
+def board_html_candidates() -> list[Path]:
+    """Every place ``index.html`` can live, most specific first.
+
+    Repo layout is ``packages/plugin/board_server.py`` beside ``packages/board``;
+    an install that copies only the plugin directory can carry ``board/`` inside
+    it instead. ``HERMES_SWARM_BOARD_HTML`` wins over both.
+    """
+    here = Path(__file__).resolve()
+    return [
+        here.parent / "board" / "index.html",
+        here.parent.parent / "board" / "index.html",
+        here.parent.parent.parent / "board" / "index.html",
+    ]
+
+
+def board_html_path() -> Path | None:
+    override = os.environ.get(CANVAS_HTML_ENV, "").strip()
+    if override:
+        path = Path(override)
+        return path if path.is_file() else None
+    for path in board_html_candidates():
+        if path.is_file():
+            return path
+    return None
+
+
+def board_html() -> bytes:
+    """The board document, re-read when the file changes (mtime+size keyed)."""
+    path = board_html_path()
+    if path is None:
+        raise FileNotFoundError(
+            f"board page not found; set {CANVAS_HTML_ENV}. looked at: "
+            + ", ".join(str(p) for p in board_html_candidates())
+        )
+    stat = path.stat()
+    key = f"{path}:{stat.st_mtime_ns}:{stat.st_size}"
+    with _lock:
+        if _html_cache["key"] != key:
+            _html_cache["body"] = path.read_bytes()
+            _html_cache["key"] = key
+        return _html_cache["body"]
 
 
 # ── paths ────────────────────────────────────────────────────────────────────
@@ -155,7 +191,7 @@ def state_payload(
     conn: Any, swarm: str, viewer: str = "", feed_limit: int = FEED_LIMIT
 ) -> dict:
     """Everything the board renders, in one read-only pass."""
-    st = _bus.status(conn, swarm)
+    st = _bus.status(conn, swarm, sweep_claims=False)  # read-only: never delete a row
     parent = st.get("parent_session") or swarm
     viewer = viewer or parent
     members = []
@@ -239,6 +275,36 @@ def state_payload(
     }
 
 
+def _stream_payload(conn: Any, room: str, head: int) -> dict:
+    """Counts for one SSE frame — read-only, so the long-lived stream never
+    holds a write transaction (``_bus.status`` sweeps claims, which writes)."""
+    now = time.time()
+    roster = _bus.roster(conn, room)
+    active = len([m for m in roster if m.get("status") == "active"])
+    claims = conn.execute(
+        "SELECT COUNT(*) AS n FROM claims WHERE swarm_id=? AND expires_ts>?", (room, now)
+    ).fetchone()["n"]
+    notes = conn.execute(
+        "SELECT COUNT(*) AS n FROM notes WHERE swarm_id=?", (room,)
+    ).fetchone()["n"]
+    return {
+        "ok": True,
+        "v": API_VERSION,
+        "generated_at": _now_iso(),
+        "swarm": {"id": room, "short": _short(room)},
+        "head": head,
+        "active": active,
+        "members": len(roster),
+        "counts": {
+            "messages": _bus.message_count(conn, room),
+            "members": len(roster),
+            "active": active,
+            "claims": int(claims),
+            "notes": int(notes),
+        },
+    }
+
+
 def _payload_for(query: dict[str, list[str]]) -> dict:
     swarm_ref = (query.get("swarm") or [""])[0].strip()
     viewer = (query.get("viewer") or [""])[0].strip()
@@ -282,12 +348,21 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "swarm-board/2"
     protocol_version = "HTTP/1.1"
 
+    def _cors(self) -> None:
+        """Echo an opaque origin only. The host's SandboxedFrame has no
+        ``allow-same-origin``, so its document origin is ``null`` even though it
+        is loading this server's own URL; a named external origin gets nothing."""
+        if (self.headers.get("Origin") or "").strip().lower() == "null":
+            self.send_header("Access-Control-Allow-Origin", "null")
+            self.send_header("Vary", "Origin")
+
     def _send(self, status: int, content_type: str, body: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._cors()
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -295,6 +370,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send(status, "application/json; charset=utf-8", body)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802 — preflight for a same-URL frame
+        if not _host_ok(self):
+            self._json(403, {"ok": False, "error": "host not allowed"})
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Accept, Last-Event-ID")
+        self.send_header("Access-Control-Max-Age", "600")
+        self._cors()
+        self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802 — http.server API
         if not _host_ok(self):
@@ -321,9 +407,115 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if route == "/canvas":
-            self._send(200, "text/html; charset=utf-8", CANVAS_HTML.encode("utf-8"))
+            try:
+                body = board_html()
+            except FileNotFoundError as exc:
+                self._send(500, "text/plain; charset=utf-8", f"{exc}\n".encode("utf-8"))
+                return
+            except OSError as exc:
+                self._send(500, "text/plain; charset=utf-8", f"board page unreadable: {exc}\n".encode("utf-8"))
+                return
+            self._send(200, "text/html; charset=utf-8", body)
             return
-        self._json(404, {"ok": False, "error": "routes: /canvas, /state, /health"})
+        if route == "/events":
+            self._events(query)
+            return
+        self._json(404, {"ok": False, "error": "routes: /canvas, /state, /events, /health"})
+
+    # ── SSE: a change signal, never rows ─────────────────────────────────────
+
+    def _events(self, query: dict[str, list[str]]) -> None:
+        """``text/event-stream``: `retry`, a `state` frame per head-seq change,
+        a `: ping` every 15 s. Closed by the client or after 30 minutes (the
+        browser reconnects with its own `retry` policy)."""
+        if self.command == "HEAD":
+            self._json(200, {"ok": True, "stream": "/events", "retry_ms": SSE_RETRY_MS})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self._cors()
+        self.end_headers()
+        self.close_connection = True
+
+        out = self.wfile
+
+        def frame(event: str, data: dict, ident: int | None = None) -> None:
+            chunk = ""
+            if ident is not None:
+                chunk += f"id: {ident}\n"
+            chunk += f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            out.write(chunk.encode("utf-8"))
+            out.flush()
+
+        swarm_ref = (query.get("swarm") or [""])[0].strip()
+        viewer = (query.get("viewer") or [""])[0].strip()
+        deadline = time.monotonic() + SSE_MAX_S
+        last_ping = time.monotonic()
+        head: int | None = None
+        conn = None
+        room: str | None = None
+        try:
+            out.write(f"retry: {SSE_RETRY_MS}\n\n".encode("utf-8"))
+            out.flush()
+            while time.monotonic() < deadline:
+                payload = None
+                try:
+                    if conn is None:
+                        conn = _bus.connect(_tools._db_path())
+                        room = resolve_room(conn, swarm_ref, viewer)
+                    current = _bus.head_seq(conn, room) if room else 0
+                    if head is None or current != head:
+                        head = current
+                        if room:
+                            payload = _stream_payload(conn, room, head)
+                        else:
+                            payload = {
+                                "ok": False,
+                                "v": API_VERSION,
+                                "head": 0,
+                                "error": "no swarm room in this profile yet",
+                            }
+                except Exception:
+                    # A locked/busy store is not a broken stream: drop the
+                    # connection, keep the client, retry on the next tick.
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    conn, room = None, None
+                if payload is not None:
+                    try:
+                        frame("state", payload, head)
+                    except OSError:
+                        return
+                if time.monotonic() - last_ping >= SSE_PING_S:
+                    try:
+                        out.write(b": ping\n\n")
+                        out.flush()
+                    except OSError:
+                        return
+                    last_ping = time.monotonic()
+                time.sleep(SSE_TICK_S)
+                # A closed client is an EOF on the socket. Peeking it ends the
+                # handler now instead of on the next failed write.
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0)
+                    if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                        return
+                except (OSError, ValueError):
+                    return
+        except OSError:
+            pass  # client went away mid-write
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
