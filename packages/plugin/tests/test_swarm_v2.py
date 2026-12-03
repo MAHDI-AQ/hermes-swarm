@@ -140,7 +140,7 @@ def test_wake_line_caps_at_300_and_quotes_once(tmp_path, monkeypatch):
     assert "12 unread" in line and "12 needs decision" in line
 
 
-# ── coordinator addressing ───────────────────────────────────────────────────
+# ── addressing: primary and coordinator resolve by name ──────────────────────
 
 
 def test_coordinator_aliases_resolve_to_the_parent(tmp_path, monkeypatch):
@@ -150,7 +150,7 @@ def test_coordinator_aliases_resolve_to_the_parent(tmp_path, monkeypatch):
         parent_session_id=parent, parent_turn_id="t", child_session_id=child,
         child_subagent_id="sa", child_role="java-1", child_goal="work",
     )
-    for alias in ("coordinator", "parent", "lead"):
+    for alias in ("primary", "parent"):
         out = json.loads(
             tools.swarm_post(
                 {"kind": "need_decision", "subject": alias, "body": "decide", "to": alias},
@@ -159,15 +159,15 @@ def test_coordinator_aliases_resolve_to_the_parent(tmp_path, monkeypatch):
         )
         assert out["ok"] is True, out
         assert out["to"] == parent
-        assert out["to_label"] == "coordinator"
+        assert out["to_label"] == "primary"
 
-    # the child never receives its own coordinator-addressed mail
+    # the child never receives its own primary-addressed mail
     box = json.loads(tools.swarm_inbox({}, session_id=child))
     assert box["count"] == 0
-    # the coordinator does
+    # the primary does
     cbox = json.loads(tools.swarm_inbox({}, session_id=parent))
-    assert cbox["count"] == 3
-    assert [m["subject"] for m in cbox["messages"]] == ["coordinator", "parent", "lead"]
+    assert cbox["count"] == 2
+    assert [m["subject"] for m in cbox["messages"]] == ["primary", "parent"]
 
 
 def test_alias_never_resolves_to_a_child_with_a_matching_suffix(tmp_path, monkeypatch):
@@ -183,7 +183,7 @@ def test_alias_never_resolves_to_a_child_with_a_matching_suffix(tmp_path, monkey
             {"kind": "directive", "body": "x", "to": "parent"}, session_id=child
         )
     )
-    assert out["to"] == "sess-root" and out["to_label"] == "coordinator"
+    assert out["to"] == "sess-root" and out["to_label"] == "primary"
     assert json.loads(tools.swarm_inbox({}, session_id=child))["count"] == 0
 
 
@@ -197,7 +197,7 @@ def test_coordinator_mail_is_invisible_to_siblings(tmp_path, monkeypatch):
         )
     out = json.loads(
         tools.swarm_post(
-            {"kind": "need_decision", "body": "pick one", "to": "lead"}, session_id=a
+            {"kind": "need_decision", "body": "pick one", "to": "primary"}, session_id=a
         )
     )
     assert out["ok"] is True and out["to"] == parent
@@ -392,7 +392,7 @@ def test_compaction_reinjects_room_role_unread_and_claims(tmp_path, monkeypatch)
 
     line = init._on_pre_llm_call(session_id=parent)["context"]
     assert "room f3c1a02" in line or "room 9f3c1a02" in line
-    assert "you are coordinator" in line
+    assert "you are primary" in line
     assert "1 unread" in line and "1 needs decision" in line
     assert "claims: Handler.java" in line
     assert len(line) <= init.WAKE_MAX_CHARS
@@ -416,7 +416,7 @@ def test_compaction_line_when_caught_up_still_names_the_room(tmp_path, monkeypat
 
     init._on_post_compaction(session_id=parent, kind="summarize", reason="manual")
     line = init._on_pre_llm_call(session_id=parent)["context"]
-    assert "you are coordinator" in line and "0 unread" in line
+    assert "you are primary" in line and "0 unread" in line
     assert init._on_pre_llm_call(session_id=parent) is None
 
 
@@ -466,7 +466,7 @@ def test_board_state_payload_shape(tmp_path, monkeypatch):
         conn.close()
     assert payload["ok"] is True and payload["v"] == 2
     assert payload["swarm"]["id"] == parent and payload["swarm"]["short"] == parent[-8:]
-    assert payload["viewer"]["is_coordinator"] is True
+    assert payload["viewer"]["is_primary"] is True
     assert payload["counts"]["members"] == 1 and payload["counts"]["pending"] == 1
     assert [m["role"] for m in payload["members"]] == ["java-1"]
     assert payload["members"][0]["status"] == "active"
@@ -549,3 +549,205 @@ def test_board_http_without_a_room_reports_empty(tmp_path, monkeypatch):
         assert payload["ok"] is False and "no swarm room" in payload["error"]
     finally:
         board.stop()
+
+
+# ── topology: primary → coordinator → specialists ───────────────────────────
+
+
+def _tree(tmp_path, monkeypatch):
+    """A live two-level room: primary, its coordinator, one specialist.
+
+    Returns (tools, init, parent, coord, spec) with every member registered the
+    way the host does it — through the tool for the plan, through the spawn
+    hooks for the sessions.
+    """
+    tools, init = _wire(tmp_path, monkeypatch)
+    parent, coord, spec = "sess-primary-root", "sess-coord-0001", "sess-spec-0001"
+    assert json.loads(
+        tools.swarm_register({"role": "coordinator", "goal": "run the wave"}, session_id=parent)
+    )["ok"] is True
+    init._on_subagent_start(
+        parent_session_id=parent, parent_turn_id="t", child_session_id=coord,
+        child_subagent_id="sa-c", child_role="coordinator", child_goal="run the wave",
+    )
+    assert json.loads(
+        tools.swarm_register(
+            {"role": "specialist", "name": "backend", "goal": "build the thing"},
+            session_id=coord,
+        )
+    )["ok"] is True
+    init._on_subagent_start(
+        parent_session_id=coord, parent_turn_id=f"{coord}:t", child_session_id=spec,
+        child_subagent_id="sa-s", child_role="backend", child_goal="build the thing",
+    )
+    return tools, init, parent, coord, spec
+
+
+def test_role_enum_covers_primary_coordinator_specialist(bus):
+    assert bus.ROLE_PRIMARY == "primary"
+    assert bus.DEPTH_LIMIT == 2
+    assert bus.role_kind("Coordinator") == "coordinator"
+    assert bus.role_kind("engineer") == "specialist"  # alias
+    assert bus.role_kind("specialist") == "specialist"
+    # a lane label is not a role of its own: it is a specialist's name
+    assert bus.role_kind("java-1") == ""
+    assert bus.kind_of_member("java-1") == "specialist"
+    assert bus.kind_of_member("", "coordinator") == "coordinator"
+
+
+def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
+    tools, init = _wire(tmp_path, monkeypatch)
+    parent = "sess-wave-root"
+    out = json.loads(
+        tools.swarm_register(
+            {"role": "coordinator", "goal": "run the wave", "brief": "three lanes"}, session_id=parent
+        )
+    )
+    assert out["ok"] is True and out["you_are"] == "coordinator"
+    block = out["delegate_context"]
+    # the coordinator brief: its own status, its specialists, its spawn, its report
+    for needle in (
+        "coordinator",
+        parent,                    # room id
+        "swarm_status()",
+        "swarm_register",
+        "delegate_task",
+        'to="primary"',
+        "task_done",
+        "three lanes",
+    ):
+        assert needle in block, needle
+    assert "You run the wave" in block
+    # a second coordinator is refused — one per room
+    dup = json.loads(
+        tools.swarm_register({"role": "coordinator", "goal": "again"}, session_id=parent)
+    )
+    assert dup["ok"] is False and "already registered" in dup["error"]
+    # the primary cannot register itself
+    self_reg = json.loads(
+        tools.swarm_register({"role": "primary", "goal": "me"}, session_id=parent)
+    )
+    assert self_reg["ok"] is False and "parent session" in self_reg["error"]
+
+
+def test_coordinator_registers_a_specialist_and_specialist_cannot_register(tmp_path, monkeypatch):
+    tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
+    out = json.loads(
+        tools.swarm_register(
+            {"role": "engineer", "name": "frontend", "goal": "ship the screen"}, session_id=coord
+        )
+    )
+    assert out["ok"] is True
+    assert out["you_are"] == "specialist" and out["role_kind"] == "specialist"
+    block = out["delegate_context"]
+    assert "specialist" in block and "You run the wave" not in block
+    assert 'to="coordinator"' in block and "delegate_task" in block
+    assert "Never call `swarm_register`" in block
+
+    # the specialist is the leaf: registration is refused, in one line
+    refused = json.loads(
+        tools.swarm_register({"role": "specialist", "goal": "nested work"}, session_id=spec)
+    )
+    assert refused["ok"] is False
+    assert "delegation depth is 2" in refused["error"]
+    assert "\n" not in refused["error"]
+    # and its refusal did not write a slot
+    members = json.loads(tools.swarm_members({}, session_id=parent))
+    assert members["counts"]["pending"] == 1  # only the frontend lane
+
+
+def test_coordinator_alias_needs_a_registered_coordinator(tmp_path, monkeypatch):
+    tools, init = _wire(tmp_path, monkeypatch)
+    parent, spec = "sess-flat-root", "sess-flat-spec"
+    init._on_subagent_start(
+        parent_session_id=parent, parent_turn_id="t", child_session_id=spec,
+        child_subagent_id="sa", child_role="java-1", child_goal="work",
+    )
+    missing = json.loads(
+        tools.swarm_post(
+            {"kind": "need_decision", "body": "decide", "to": "coordinator"}, session_id=spec
+        )
+    )
+    assert missing["ok"] is False and "no coordinator registered" in missing["error"]
+    # the primary alias still resolves without a coordinator
+    to_primary = json.loads(
+        tools.swarm_post({"kind": "need_decision", "body": "decide", "to": "primary"},
+                         session_id=spec)
+    )
+    assert to_primary["ok"] is True and to_primary["to"] == parent
+
+    # once a coordinator exists, the name resolves to THAT session, not the primary
+    coord = "sess-flat-coord"
+    init._on_subagent_start(
+        parent_session_id=parent, parent_turn_id="t", child_session_id=coord,
+        child_subagent_id="sa-c", child_role="coordinator", child_goal="run",
+    )
+    to_coord = json.loads(
+        tools.swarm_post({"kind": "need_decision", "body": "decide", "to": "coordinator"},
+                         session_id=spec)
+    )
+    assert to_coord["ok"] is True
+    assert to_coord["to"] == coord and to_coord["to_label"] == "coordinator"
+
+
+def test_primary_wakes_on_coordinator_task_done_not_specialist_chatter(tmp_path, monkeypatch):
+    tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
+
+    # specialist progress/findings are broadcast but never wake the primary
+    tools.swarm_post({"kind": "progress", "subject": "halfway", "body": "2 of 4"}, session_id=spec)
+    tools.swarm_post({"kind": "finding", "subject": "fyi", "body": "a path"}, session_id=spec)
+    assert init._on_pre_llm_call(session_id=parent) is None
+
+    # a specialist decision request wakes its COORDINATOR, not the primary
+    tools.swarm_post(
+        {"kind": "need_decision", "subject": "postgres or sqlite?", "body": "pick",
+         "to": "coordinator"},
+        session_id=spec,
+    )
+    assert init._on_pre_llm_call(session_id=parent) is None
+    line = init._on_pre_llm_call(session_id=coord)["context"]
+    assert line.startswith("[swarm] 1 unread · 1 needs decision · ")
+    assert "postgres or sqlite?" in line and len(line) <= init.WAKE_MAX_CHARS
+    json.loads(tools.swarm_inbox({}, session_id=coord))
+
+    # the wave closing is what wakes the primary
+    tools.swarm_post(
+        {"kind": "task_done", "subject": "wave closed", "body": "backend + frontend landed",
+         "to": "primary"},
+        session_id=coord,
+    )
+    done = init._on_pre_llm_call(session_id=parent)["context"]
+    assert "task_done" in done and "wave closed" in done
+    assert "\n" not in done and len(done) <= init.WAKE_MAX_CHARS
+
+    # a coordinator decision also wakes it
+    tools.swarm_post(
+        {"kind": "need_decision", "subject": "ship now?", "body": "yes/no", "to": "primary"},
+        session_id=coord,
+    )
+    both = init._on_pre_llm_call(session_id=parent)["context"]
+    assert "2 unread" in both and "1 needs decision" in both
+
+
+def test_swarm_status_reports_the_tree_with_unread_and_status(tmp_path, monkeypatch):
+    tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
+    tools.swarm_post({"kind": "progress", "subject": "p", "body": "b"}, session_id=spec)
+    status = json.loads(tools.swarm_status({}, session_id=parent))
+    assert status["ok"] is True
+    tree = status["tree"]
+    assert tree["depth"] == 2
+    assert tree["primary"]["session"] == parent and tree["primary"]["role"] == "primary"
+    assert tree["coordinator"]["session"] == coord
+    assert tree["coordinator"]["role"] == "coordinator"
+    assert tree["coordinator"]["status"] == "active"
+    assert [s["session"] for s in tree["specialists"]] == [spec]
+    assert tree["specialists"][0]["role"] == "specialist"
+    assert tree["specialists"][0]["label"] == "backend"
+    assert tree["specialists"][0]["status"] == "active"
+    # per-member unread rides the tree, and the reader is identified by its place
+    assert isinstance(tree["coordinator"]["unread"], int)
+    assert status["viewer"]["role"] == "primary" and status["viewer"]["is_primary"] is True
+    assert status["viewer"]["is_coordinator"] is False
+    coord_view = json.loads(tools.swarm_status({}, session_id=coord))
+    assert coord_view["viewer"]["role"] == "coordinator"
+    assert coord_view["viewer"]["is_coordinator"] is True

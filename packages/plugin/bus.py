@@ -6,16 +6,41 @@ writers are concurrent delegate children, so every mutation is one small
 transaction and every read uses an indexed query.
 
 Topology: ONE room per parent session (``swarm_id == parent_session``). Every
-descendant of that session — leads and their nested helpers alike — joins the
-same room, so siblings, leads and helpers all cooperate in one place and two
-different sessions never share one. Rows are only ever addressed by
-``swarm_id``; a session's rows are invisible to every other session.
+descendant of that session joins the same room, so the whole wave cooperates
+in one place and two different sessions never share one. Rows are only ever
+addressed by ``swarm_id``; a session's rows are invisible to every other
+session.
+
+The tree is exactly two levels deep: ``primary`` (the chat session, always the
+room's parent) spawns one ``coordinator``; that coordinator spawns
+``specialists`` (``engineer`` is an alias). A specialist never registers or
+spawns further members — the depth is enforced by the tool, not by convention.
 """
 
 from __future__ import annotations
 
 import sqlite3
 import time
+
+# ── roles: primary → coordinator → specialist, two levels deep ──────────────
+ROLE_PRIMARY = "primary"
+ROLE_COORDINATOR = "coordinator"
+ROLE_SPECIALIST = "specialist"
+ROLE_ENGINEER = "engineer"  # alias of specialist
+ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_ENGINEER)
+DEPTH_LIMIT = 2
+
+# Enum value (or familiar alias) -> canonical role. Anything else is a lane
+# label (`java-1`, `tester`) and belongs to a specialist.
+ROLE_ALIASES = {
+    "primary": ROLE_PRIMARY,
+    "parent": ROLE_PRIMARY,
+    "coordinator": ROLE_COORDINATOR,
+    "lead": ROLE_COORDINATOR,
+    "orchestrator": ROLE_COORDINATOR,
+    "specialist": ROLE_SPECIALIST,
+    "engineer": ROLE_SPECIALIST,
+}
 
 KINDS = (
     "directive",
@@ -57,6 +82,7 @@ CREATE TABLE IF NOT EXISTS roster (
     child_session TEXT NOT NULL,
     child_subagent TEXT,
     role TEXT,
+    role_kind TEXT,
     goal TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     summary TEXT,
@@ -103,6 +129,7 @@ CREATE TABLE IF NOT EXISTS slots (
     swarm_id TEXT NOT NULL,
     slot_id INTEGER PRIMARY KEY AUTOINCREMENT,
     role TEXT NOT NULL DEFAULT '',
+    role_kind TEXT,
     goal TEXT NOT NULL DEFAULT '',
     brief TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
@@ -122,7 +149,35 @@ def connect(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
+    _ensure_role_columns(conn)
     return conn
+
+
+def _ensure_role_columns(conn: sqlite3.Connection) -> None:
+    """Add ``role_kind`` to rooms created before the role enum existed.
+
+    ``CREATE TABLE IF NOT EXISTS`` never widens an old table, and an installed
+    plugin keeps its database, so the migration rides every connect.
+    """
+    for table in ("roster", "slots"):
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if "role_kind" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN role_kind TEXT")
+    conn.commit()
+
+
+def role_kind(raw: str) -> str:
+    """Canonical role for an enum value or alias, else ``''``.
+
+    An empty answer means ``raw`` is a lane label (``java-1``, ``tester``),
+    which is a specialist's name rather than a role of its own.
+    """
+    return ROLE_ALIASES.get((raw or "").strip().lower(), "")
+
+
+def kind_of_member(role: str, stored: str | None = None) -> str:
+    """Topology role of a member row: stored kind, else the label's alias."""
+    return role_kind(stored or "") or role_kind(role) or ROLE_SPECIALIST
 
 
 def _now() -> float:
@@ -223,6 +278,56 @@ def swarm_of_child(conn: sqlite3.Connection, child_session: str) -> str | None:
     return row["swarm_id"] if row else None
 
 
+def role_of(conn: sqlite3.Connection, swarm_id: str, session_id: str) -> str:
+    """Topology role of one session in a room: primary / coordinator / specialist.
+
+    The room's parent session is ALWAYS ``primary`` — that is the one rule no
+    roster row can override. An active member is whatever its stored kind says.
+    A session that is not an active member has no role (``''``).
+    """
+    if not session_id:
+        return ""
+    if session_id == parent_session_of(conn, swarm_id):
+        return ROLE_PRIMARY
+    row = conn.execute(
+        "SELECT role, role_kind FROM roster"
+        " WHERE swarm_id=? AND child_session=? AND status='active'",
+        (swarm_id, session_id),
+    ).fetchone()
+    if row is None:
+        return ""
+    return kind_of_member(row["role"] or "", row["role_kind"])
+
+
+def coordinator_session(conn: sqlite3.Connection, swarm_id: str) -> str | None:
+    """The active coordinator member of a room, if one exists.
+
+    At most one is meant to exist; if a legacy room holds several, the oldest
+    active one is the coordinator the room answers to.
+    """
+    rows = conn.execute(
+        "SELECT child_session, role, role_kind FROM roster"
+        " WHERE swarm_id=? AND status='active' ORDER BY started_ts ASC",
+        (swarm_id,),
+    ).fetchall()
+    for row in rows:
+        if kind_of_member(row["role"] or "", row["role_kind"]) == ROLE_COORDINATOR:
+            return row["child_session"]
+    return None
+
+
+def coordinator_pending(conn: sqlite3.Connection, swarm_id: str) -> bool:
+    """True while a coordinator slot is held but no child has claimed it yet."""
+    rows = conn.execute(
+        "SELECT role, role_kind FROM slots WHERE swarm_id=? AND status IN ('pending','active')",
+        (swarm_id,),
+    ).fetchall()
+    for row in rows:
+        if kind_of_member(row["role"] or "", row["role_kind"]) == ROLE_COORDINATOR:
+            return True
+    return False
+
+
 def register_child(
     conn: sqlite3.Connection,
     swarm_id: str,
@@ -230,17 +335,20 @@ def register_child(
     child_subagent: str | None,
     role: str,
     goal: str | None,
+    role_kind_value: str = "",
 ) -> None:
     if not child_session:
         raise ValueError("child_session is required")
+    kind = kind_of_member(role or "", role_kind_value)
     conn.execute(
-        "INSERT INTO roster(swarm_id, child_session, child_subagent, role, goal, status, started_ts)"
-        " VALUES(?, ?, ?, ?, ?, 'active', ?)"
+        "INSERT INTO roster(swarm_id, child_session, child_subagent, role, role_kind, goal, status, started_ts)"
+        " VALUES(?, ?, ?, ?, ?, ?, 'active', ?)"
         " ON CONFLICT(swarm_id, child_session) DO UPDATE SET"
         " child_subagent=excluded.child_subagent, role=excluded.role,"
+        " role_kind=excluded.role_kind,"
         " goal=excluded.goal, status='active', summary=NULL, stopped_ts=NULL,"
         " started_ts=excluded.started_ts",
-        (swarm_id, child_session, child_subagent, role or "", (goal or "")[:1000], _now()),
+        (swarm_id, child_session, child_subagent, role or "", kind, (goal or "")[:1000], _now()),
     )
     # A member only ever receives mail sent AFTER it joined: start its cursor at
     # the room's newest message. INSERT OR IGNORE keeps a re-registered member's
@@ -359,6 +467,7 @@ def unread_count(
     swarm_id: str,
     child_session: str,
     kinds: tuple[str, ...] | None = None,
+    sender_session: str | None = None,
 ) -> int:
     since = _cursor_value(conn, swarm_id, child_session)
     sql = "SELECT COUNT(*) AS n FROM messages WHERE " + _VISIBLE
@@ -366,6 +475,9 @@ def unread_count(
     if kinds:
         sql += f" AND kind IN ({','.join('?' * len(kinds))})"
         params.extend(kinds)
+    if sender_session:
+        sql += " AND sender_session=?"
+        params.append(sender_session)
     row = conn.execute(sql, params).fetchone()
     return int(row["n"])
 
@@ -392,16 +504,22 @@ def unread_preview(
     swarm_id: str,
     child_session: str,
     sample: int = PREVIEW_SAMPLE,
+    kinds: tuple[str, ...] | None = None,
+    sender_session: str | None = None,
 ) -> dict:
     """What a wake-up line needs: total, decisions pending, and a few messages.
 
     Read-only by contract — it never advances the caller's cursor, so the
-    notice can repeat until the agent actually calls ``swarm_inbox``.
+    notice can repeat until the agent actually calls ``swarm_inbox``. ``kinds``
+    and ``sender_session`` narrow the count to what is allowed to wake this
+    session (the primary hears its coordinator, not every specialist).
     """
     since = _cursor_value(conn, swarm_id, child_session)
     cols = "id, sender, sender_role, kind, subject, body, to_child, ts"
-    total = unread_count(conn, swarm_id, child_session)
-    decisions = unread_count(conn, swarm_id, child_session, kinds=("need_decision",))
+    total = unread_count(conn, swarm_id, child_session, kinds=kinds, sender_session=sender_session)
+    decisions = unread_count(
+        conn, swarm_id, child_session, kinds=("need_decision",), sender_session=sender_session
+    ) if not kinds or "need_decision" in kinds else 0
 
     def _trim(row: sqlite3.Row) -> dict:
         msg = dict(row)
@@ -409,18 +527,28 @@ def unread_preview(
         msg["body"] = body[:PREVIEW_BODY_CHARS]
         return msg
 
+    scope = ""
+    scope_params: list = []
+    if kinds:
+        scope += f" AND kind IN ({','.join('?' * len(kinds))})"
+        scope_params.extend(kinds)
+    if sender_session:
+        scope += " AND sender_session=?"
+        scope_params.append(sender_session)
+
     oldest_decision = None
     if decisions:
         row = conn.execute(
             "SELECT " + cols + " FROM messages WHERE " + _VISIBLE
-            + " AND kind='need_decision' ORDER BY id ASC LIMIT 1",
-            (swarm_id, since, child_session, child_session),
+            + " AND kind='need_decision'" + scope + " ORDER BY id ASC LIMIT 1",
+            (swarm_id, since, child_session, child_session, *scope_params),
         ).fetchone()
         oldest_decision = _trim(row) if row else None
     rows = conn.execute(
         "SELECT " + cols + " FROM messages WHERE " + _VISIBLE
-        + " ORDER BY id ASC LIMIT ?",
-        (swarm_id, since, child_session, child_session, max(1, min(int(sample), 10))),
+        + scope + " ORDER BY id ASC LIMIT ?",
+        (swarm_id, since, child_session, child_session, *scope_params,
+         max(1, min(int(sample), 10))),
     ).fetchall()
     msgs = [_trim(r) for r in rows]
     return {
@@ -464,7 +592,7 @@ def member_status(raw: str) -> str:
 
 def roster(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
     rows = conn.execute(
-        "SELECT child_session, child_subagent, role, goal, status, started_ts, stopped_ts"
+        "SELECT child_session, child_subagent, role, role_kind, goal, status, started_ts, stopped_ts"
         " FROM roster WHERE swarm_id=? ORDER BY started_ts ASC",
         (swarm_id,),
     ).fetchall()
@@ -611,12 +739,18 @@ def open_claims(conn: sqlite3.Connection, swarm_id: str, *, sweep: bool = True) 
 
 
 def register_slot(
-    conn: sqlite3.Connection, swarm_id: str, role: str, goal: str = "", brief: str = ""
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    role: str,
+    goal: str = "",
+    brief: str = "",
+    role_kind_value: str = "",
 ) -> dict:
     """Record a pending member slot. Spawning is the coordinator's job, not ours."""
     role = (role or "").strip()[:80]
     if not role:
         raise ValueError("role is required")
+    kind = kind_of_member(role, role_kind_value)
     goal = (goal or "").strip()
     if len(goal) > 1000:
         raise ValueError("goal exceeds 1000 chars")
@@ -624,14 +758,15 @@ def register_slot(
     if len(brief) > MAX_SLOT_BRIEF:
         raise ValueError(f"brief exceeds {MAX_SLOT_BRIEF} chars ({len(brief)})")
     cur = conn.execute(
-        "INSERT INTO slots(swarm_id, role, goal, brief, status, created_ts)"
-        " VALUES(?, ?, ?, ?, 'pending', ?)",
-        (swarm_id, role, goal, brief, _now()),
+        "INSERT INTO slots(swarm_id, role, role_kind, goal, brief, status, created_ts)"
+        " VALUES(?, ?, ?, ?, ?, 'pending', ?)",
+        (swarm_id, role, kind, goal, brief, _now()),
     )
     conn.commit()
     return {
         "slot_id": cur.lastrowid,
         "role": role,
+        "role_kind": kind,
         "goal": goal,
         "brief": brief,
         "status": "pending",
@@ -693,7 +828,7 @@ def finish_slot(
 
 def slots(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
     rows = conn.execute(
-        "SELECT slot_id, role, goal, brief, status, child_session, created_ts, claimed_ts"
+        "SELECT slot_id, role, role_kind, goal, brief, status, child_session, created_ts, claimed_ts"
         " FROM slots WHERE swarm_id=? ORDER BY slot_id ASC",
         (swarm_id,),
     ).fetchall()
@@ -754,6 +889,7 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
     parent = parent_session_of(conn, swarm_id)
     for m in members:
         sid = m["child_session"]
+        m["role_kind"] = kind_of_member(m.get("role") or "", m.get("role_kind"))
         m["unread"] = int(unread.get(sid, 0))
         last = max(
             seen.get(sid, 0.0), m["started_ts"] or 0.0, m["stopped_ts"] or 0.0
@@ -762,6 +898,48 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
         m["last_seen_s"] = max(0, int(now - last)) if last else None
         m["last_read"] = int(cursors.get(sid, 0))
     plan = slots(conn, swarm_id)
+
+    def _node(m: dict | None, role: str) -> dict | None:
+        if m is None:
+            return None
+        return {
+            "session": m["child_session"],
+            "role": role,
+            "label": m.get("role") or role,
+            "status": m["status"],
+            "goal": m.get("goal") or "",
+            "unread": int(m.get("unread") or 0),
+            "last_seen_s": m.get("last_seen_s"),
+        }
+
+    # primary → coordinator → specialists: the tree, one level of nesting each.
+    # A finished wave still shows its coordinator, with its real status — the
+    # tree is a record of who ran what, not only who is live.
+    coord_member = next(
+        (m for m in members if m["role_kind"] == ROLE_COORDINATOR and m["status"] == "active"),
+        None,
+    )
+    if coord_member is None:
+        coord_member = max(
+            (m for m in members if m["role_kind"] == ROLE_COORDINATOR),
+            key=lambda m: m["started_ts"] or 0.0,
+            default=None,
+        )
+    specialists = [m for m in members if m["role_kind"] == ROLE_SPECIALIST]
+    tree = {
+        "primary": {
+            "session": parent,
+            "role": ROLE_PRIMARY,
+            "status": "active",
+            "unread": int(unread.get(parent, 0)),
+            "coordinator": coord_member["child_session"] if coord_member else None,
+            "specialists": len(specialists),
+        },
+        "coordinator": _node(coord_member, ROLE_COORDINATOR),
+        "specialists": [_node(m, ROLE_SPECIALIST) for m in specialists],
+        "depth": DEPTH_LIMIT,
+    }
+
     return {
         "swarm_id": swarm_id,
         "parent_session": parent,
@@ -775,11 +953,9 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
         "notes": note_list(conn, swarm_id),
         "unread": unread,
         "cursors": cursors,
-        "coordinator": {
-            "session": parent,
-            "unread": int(unread.get(parent, 0)),
-            "last_read": int(cursors.get(parent, 0)),
-        },
+        "tree": tree,
+        "primary": tree["primary"],
+        "coordinator": tree["coordinator"],
         "head_seq": head_seq(conn, swarm_id),
         "message_count": message_count(conn, swarm_id),
     }

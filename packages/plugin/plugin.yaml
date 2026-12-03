@@ -1,6 +1,6 @@
 name: swarm-bus
-version: "2.0.0"
-description: In-session cooperation bus for delegate_task subagents — one room per session joining leads, nested helpers and siblings with typed messages, a shared blackboard, exclusive work claims, planned spawn slots, single-line wake-ups and a swarm digest. No daemon, no network.
+version: "2.1.0"
+description: In-session cooperation bus for delegate_task trees — primary → coordinator → specialists in one room per session, with typed messages, a shared blackboard, exclusive work claims, planned spawn slots, single-line wake-ups and a swarm digest. Delegation depth is 2. No daemon, no network.
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
