@@ -76,33 +76,46 @@ def _resolve_sender(conn: Any, caller: str) -> tuple[str, str]:
         for m in members:
             if m["child_session"] == caller:
                 short = _short(caller)
-                role = m.get("role") or "child"
+                role = m.get("role") or _bus.kind_of_member(
+                    m.get("role") or "", m.get("role_kind")
+                )
                 return f"{role} {short}", role
-    return "parent", "parent"
+    return "primary", "primary"
 
 
 def _short(session: str, n: int = 8) -> str:
     return session[-n:] if len(session) > n else session
 
 
-# Names a child (or the coordinator) may address the coordinator by. They are
-# resolved BEFORE any roster match, so "to: coordinator" can never land on a
-# child whose session id happens to end with the same letters.
-COORDINATOR_ALIASES = frozenset({"coordinator", "parent", "lead", "orchestrator"})
+# Addressing names are resolved BEFORE any roster match, so "to: primary" can
+# never land on a member whose session id happens to end with the same letters.
+# `primary` is the room's parent session; `coordinator` is the one active
+# coordinator member, and there is no fallback — a room without one says so.
+PRIMARY_ALIASES = frozenset({"primary", "parent", "chat"})
+COORDINATOR_ALIASES = frozenset({"coordinator", "lead", "orchestrator"})
 
 
 def _resolve_addressee(conn: Any, swarm: str, to: str) -> str | None:
     """Resolve ``to`` to one session (or None for broadcast).
 
-    Raises ValueError with a message the model can act on: the coordinator is
-    always the room's parent session, a child is matched by exact id or by a
-    unique suffix among ACTIVE members only.
+    Raises ValueError with a message the model can act on: the primary is
+    always the room's parent session, the coordinator must actually exist, and
+    a member is matched by exact id or by a unique suffix among ACTIVE members.
     """
     to = (to or "").strip()
     if not to:
         return None
-    if to.lower() in COORDINATOR_ALIASES:
+    low = to.lower()
+    if low in PRIMARY_ALIASES:
         return _bus.parent_session_of(conn, swarm)
+    if low in COORDINATOR_ALIASES:
+        coord = _bus.coordinator_session(conn, swarm)
+        if not coord:
+            raise ValueError(
+                "no coordinator registered — address the primary as 'primary', "
+                "or omit 'to' to broadcast"
+            )
+        return coord
     sessions = [
         m["child_session"] for m in _bus.roster(conn, swarm) if m["status"] == "active"
     ]
@@ -118,9 +131,21 @@ def _resolve_addressee(conn: Any, swarm: str, to: str) -> str | None:
             " — use more of the session id, or to: coordinator"
         )
     raise ValueError(
-        f"no active member matching {to!r} (active: {names}; "
-        "address the parent as coordinator, parent or lead; omit to for broadcast)"
+        f"no active member matching {to!r} (active: {names}; address the primary as "
+        "'primary' or the coordinator as 'coordinator'; omit to for broadcast)"
     )
+
+
+def _to_label(conn: Any, swarm: str, to: str | None) -> str:
+    """Name the addressee for the reply: primary, coordinator, or a short id."""
+    if not to:
+        return "broadcast"
+    parent = _bus.parent_session_of(conn, swarm)
+    if to == parent:
+        return "primary"
+    if to == _bus.coordinator_session(conn, swarm):
+        return "coordinator"
+    return _short(to)
 
 
 def swarm_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
@@ -145,10 +170,7 @@ def swarm_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             to,
             sender_session=session_id,
         )
-        delivered = "broadcast"
-        if to:
-            delivered = "coordinator" if to == _bus.parent_session_of(conn, swarm) else _short(to)
-        return _ok(message_id=msg_id, swarm_id=swarm, to=to, to_label=delivered)
+        return _ok(message_id=msg_id, swarm_id=swarm, to=to, to_label=_to_label(conn, swarm, to))
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
@@ -291,6 +313,15 @@ def swarm_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
         for slot in result["slots"]:
             sid = slot.get("child_session")
             slot["child"] = short_sessions.get(sid, _short(sid)) if sid else None
+        # The tree is what a reader needs first: who is the primary, who runs the
+        # wave, which specialists are behind that coordinator (and how much each
+        # still has unread). Short ids here too, so it can be quoted in chat.
+        tree = result.get("tree") or {}
+        for node in (tree.get("coordinator"), *(tree.get("specialists") or [])):
+            if node:
+                node["child"] = short_sessions.get(node["session"], _short(node["session"]))
+        if tree.get("primary"):
+            tree["primary"]["child"] = _short(tree["primary"]["session"])
         result["viewer"] = _viewer_info(conn, swarm, session_id)
         parent = result.get("parent_session") or swarm
         result["parent"] = _short(parent)
@@ -305,30 +336,46 @@ def swarm_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
             pass
 
 
-# ── board-driven spawn: register a slot, the arriving child claims it ────────
+# ── registration: the primary starts a wave, the coordinator runs it ────────
 
 DELEGATE_CONTEXT_MAX = 1400
 
-_DELEGATE_CONTEXT = """You are `{role}` on swarm `{swarm}` (slot {slot_id}, room = the coordinator's session).
+_COORDINATOR_CONTEXT = """You are the `coordinator` on swarm `{swarm}`{lane} — the room is the primary's session; you are its one child for this wave.
+Goal: {goal}
+
+You run the wave; you do not do the lane work yourself:
+1. `swarm_status()` ONCE at the start: tree, open claims, board keys.
+2. For each lane: `swarm_register(role="specialist", name=<lane>, goal=<what it must produce>)`.
+   Each call returns a `delegate_context` block.
+3. `delegate_task` once per specialist, pasting that block unchanged as its context.
+4. When the wave closes: `swarm_post(kind="task_done", to="primary", subject=..., body=<what landed>)`.
+   `swarm_post(kind="need_decision", to="primary", ...)` only for a choice the human must make.
+Specialists never spawn; delegation depth is 2 (`engineer` is an alias of `specialist`).
+{brief}"""
+
+_SPECIALIST_CONTEXT = """You are a `specialist` on swarm `{swarm}` (slot {slot_id}{lane}) — the room is the primary's session.
 Goal: {goal}
 
 Bus norms for this run — follow them without being asked:
-1. Call `swarm_status()` ONCE at the start: roster, open claims, board keys.
-2. Before writing a shared file or starting a task unit: `swarm_claim` action=claim item=<path-or-unit>.
-   If it returns ok:false, pick another item or ask. Release it when done.
+1. `swarm_status()` ONCE at the start: tree, open claims, board keys.
+2. Before a shared write or a task unit: `swarm_claim` action=claim item=<path-or-unit>; release it when done.
 3. `swarm_post` kind=finding for anything a sibling needs (subject <=140 chars).
-4. Before you finish: `swarm_post` kind=task_done with a short subject and what you produced.
-5. Only the coordinator can decide something? `swarm_post` kind=need_decision, to=coordinator.
+4. Before you finish: `swarm_post` kind=task_done, to="coordinator".
+5. Need a decision from the coordinator: `swarm_post` kind=need_decision, to="coordinator".
+Never call `swarm_register` or `delegate_task`: delegation depth is 2.
 {brief}"""
 
 
-def _delegate_context(swarm: str, slot: dict) -> str:
+def _delegate_context(swarm: str, slot: dict, kind: str) -> str:
     """A ready-to-paste delegate_task context block for one pending slot."""
     brief = (slot.get("brief") or "").strip()
-    text = _DELEGATE_CONTEXT.format(
-        role=slot["role"],
+    label = (slot.get("role") or "").strip()
+    lane = f" (lane `{label}`)" if label and label != kind else ""
+    template = _COORDINATOR_CONTEXT if kind == _bus.ROLE_COORDINATOR else _SPECIALIST_CONTEXT
+    text = template.format(
         swarm=swarm,
         slot_id=slot["slot_id"],
+        lane=lane,
         goal=slot.get("goal") or "(as briefed)",
         brief=("\nBrief:\n" + brief) if brief else "",
     )
@@ -336,15 +383,22 @@ def _delegate_context(swarm: str, slot: dict) -> str:
 
 
 def _viewer_info(conn: Any, swarm: str, session_id: str) -> dict:
-    """Who is reading: role label, unread count, whether it is the coordinator."""
+    """Who is reading: role, label, unread count, and its place in the tree."""
     parent = _bus.parent_session_of(conn, swarm)
-    is_parent = bool(session_id) and session_id == parent
-    role = "coordinator" if is_parent else "child"
-    if not is_parent and session_id:
-        for m in _bus.roster(conn, swarm):
-            if m["child_session"] == session_id:
-                role = m.get("role") or "child"
-                break
+    coord = _bus.coordinator_session(conn, swarm)
+    is_primary = bool(session_id) and session_id == parent
+    kind = "primary" if is_primary else ""
+    label = "primary" if is_primary else ""
+    if not kind and session_id:
+        if session_id == coord:
+            kind = _bus.ROLE_COORDINATOR
+            label = kind
+        else:
+            for m in _bus.roster(conn, swarm):
+                if m["child_session"] == session_id:
+                    kind = _bus.kind_of_member(m.get("role") or "", m.get("role_kind"))
+                    label = m.get("role") or kind
+                    break
     try:
         unread = _bus.unread_count(conn, swarm, session_id) if session_id else 0
     except Exception:
@@ -353,16 +407,30 @@ def _viewer_info(conn: Any, swarm: str, session_id: str) -> dict:
     return {
         "session": session_id,
         "child": _short(session_id) if session_id else None,
-        "label": "parent" if is_parent else (role if session_id else "unknown"),
-        "role": role,
-        "is_coordinator": is_parent,
+        "label": label or ("specialist" if session_id else "unknown"),
+        "role": kind or ("specialist" if session_id else ""),
+        "is_primary": is_primary,
+        "is_coordinator": bool(session_id) and session_id == coord,
         "unread": int(unread),
         "last_read": int(cursors.get(session_id, 0)),
     }
 
 
+def _caller_kind(conn: Any, session_id: str) -> str:
+    """Topology role of a tool caller: primary, coordinator or specialist."""
+    swarm = _bus.swarm_of_child(conn, session_id)
+    if swarm:
+        return _bus.role_of(conn, swarm, session_id) or _bus.ROLE_SPECIALIST
+    return _bus.ROLE_PRIMARY
+
+
 def swarm_register(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
-    """Hold a pending member slot and hand back the delegate_task context."""
+    """Hold a pending member slot and hand back the delegate_task context.
+
+    The primary registers the wave's coordinator (first registration when the
+    caller is the primary); the coordinator registers specialists. A specialist
+    is refused: delegation depth is exactly 2.
+    """
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
@@ -371,9 +439,20 @@ def swarm_register(args: dict, session_id: str = "", task_id: str = "", **_: Any
         role = (args.get("role") or "").strip()
         goal = (args.get("goal") or "").strip()
         if not role:
-            return _fail("role is required (a short lane name, e.g. java-1, tester)")
+            return _fail("role is required (coordinator, specialist, or a lane label)")
         if not goal:
             return _fail("goal is required (what the child must accomplish)")
+        kind_in = _bus.role_kind(role)
+        if kind_in == _bus.ROLE_PRIMARY:
+            return _fail(
+                "primary is this room's parent session — it cannot be registered as a member"
+            )
+        caller_kind = _caller_kind(conn, session_id)
+        if caller_kind == _bus.ROLE_SPECIALIST:
+            return _fail(
+                "specialists cannot register members — delegation depth is 2 "
+                "(primary → coordinator → specialists)"
+            )
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
             if not session_id:
@@ -382,12 +461,30 @@ def swarm_register(args: dict, session_id: str = "", task_id: str = "", **_: Any
             # room is keyed by this session, so opening it here is the same room
             # the subagent_start hook would have created a moment later.
             swarm = _bus.ensure_swarm(conn, session_id)
+        coord = _bus.coordinator_session(conn, swarm)
+        if kind_in == _bus.ROLE_COORDINATOR:
+            if coord or _bus.coordinator_pending(conn, swarm):
+                who = f" ({_short(coord)})" if coord else " (slot held)"
+                return _fail(f"a coordinator is already registered{who} — one per room")
+            kind = _bus.ROLE_COORDINATOR
+        elif kind_in == _bus.ROLE_SPECIALIST:
+            kind = _bus.ROLE_SPECIALIST
+        elif caller_kind == _bus.ROLE_PRIMARY and not coord and not _bus.coordinator_pending(
+            conn, swarm
+        ):
+            # The primary's first registration IS the wave coordinator: the brief
+            # tells that child to run the wave and report back with task_done.
+            kind = _bus.ROLE_COORDINATOR
+        else:
+            kind = _bus.ROLE_SPECIALIST
+        lane = (args.get("name") or "").strip() or (role if not kind_in else kind)
         brief = args.get("brief") or ""
-        slot = _bus.register_slot(conn, swarm, role, goal, str(brief))
+        slot = _bus.register_slot(conn, swarm, lane, goal, str(brief), kind)
         return _ok(
             swarm_id=swarm,
             **slot,
-            delegate_context=_delegate_context(swarm, slot),
+            you_are=kind,
+            delegate_context=_delegate_context(swarm, slot, kind),
             note=(
                 "Slot held, nothing spawned. Call delegate_task with delegate_context as the "
                 "child's context; the child claims this slot on subagent_start."
@@ -427,7 +524,10 @@ def swarm_members(args: dict, session_id: str = "", task_id: str = "", **_: Any)
                 {
                     "session": sid,
                     "child": _short(sid),
-                    "role": m.get("role") or "child",
+                    "role": m.get("role") or "specialist",
+                    "role_kind": m.get("role_kind") or _bus.kind_of_member(
+                        m.get("role") or "", m.get("role_kind")
+                    ),
                     "status": _member_status(m.get("status") or ""),
                     "status_raw": m.get("status") or "",
                     "goal": m.get("goal") or "",

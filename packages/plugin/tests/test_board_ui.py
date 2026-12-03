@@ -124,7 +124,7 @@ DOC_STATE = {"ok", "v", "generated_at", "swarm", "viewer", "status", "counts",
              "members", "messages", "claims", "notes", "pending", "slots",
              "unread", "head_seq"}
 DOC_SWARM = {"id", "short", "parent", "parent_short"}
-DOC_VIEWER = {"session", "child", "role", "is_coordinator", "unread", "last_read"}
+DOC_VIEWER = {"session", "child", "role", "is_primary", "is_coordinator", "unread", "last_read"}
 DOC_STATUS = {"members_active", "members_total", "members_pending", "head_seq", "message_count"}
 DOC_COUNTS = {"messages", "members", "active", "pending", "claims", "notes"}
 DOC_MEMBER = {"session", "child", "role", "status", "status_raw", "goal", "unread",
@@ -148,7 +148,8 @@ def test_state_keys_match_the_documented_contract(server):
     assert DOC_COUNTS <= set(payload["counts"])
     assert payload["counts"]["messages"] == payload["status"]["message_count"]
     assert payload["viewer"]["session"] == "sess-parent-board"
-    assert payload["viewer"]["is_coordinator"] is True
+    assert payload["viewer"]["is_primary"] is True
+    assert payload["viewer"]["is_coordinator"] is False
 
     assert payload["members"] and DOC_MEMBER <= set(payload["members"][0])
     assert payload["members"][0]["role"] == "agent-java"
@@ -261,3 +262,54 @@ def test_events_route_is_listed_but_health_and_404_stay(server):
     assert missing.value.code == 404
     listed = json.loads(missing.value.read().decode())["error"]
     assert "/events" in listed
+
+
+# ── dashboard proxy ──────────────────────────────────────────────────────────
+
+
+def _dashboard_api(monkeypatch):
+    """Load packages/plugin/dashboard/plugin_api.py without its HTTP host.
+
+    The dashboard loader only requires ``fastapi.APIRouter``; this suite runs
+    with pytest alone, so a two-line shim stands in when fastapi is absent.
+    """
+    import importlib.util
+    import sys
+    import types
+
+    from _kit import PLUGIN_DIR
+
+    if "fastapi" not in sys.modules:
+        try:
+            import fastapi  # noqa: F401
+        except ModuleNotFoundError:
+            shim = types.ModuleType("fastapi")
+
+            class APIRouter:
+                def get(self, *_args, **_kwargs):
+                    return lambda fn: fn
+
+            shim.APIRouter = APIRouter  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "fastapi", shim)
+
+    path = PLUGIN_DIR / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("swarm_plugin_api_under_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_plugin_api_state_proxies_a_live_board_server(server, monkeypatch):
+    """The desktop half's door (/state) still answers ok for a running board."""
+    board, started = server
+    api = _dashboard_api(monkeypatch)
+    monkeypatch.setattr(api, "_data_dir", lambda: board.state_path().parent)
+
+    payload = api.state()
+
+    assert payload["ok"] is True
+    assert payload["swarm"]["id"] == "sess-parent-board"
+    assert payload["head_seq"] == 2
+    assert payload["counts"]["messages"] == 2
+    assert int(api._published()["port"]) == started["port"]

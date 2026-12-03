@@ -27,8 +27,9 @@ SWARM_POST = {
             "to": {
                 "type": "string",
                 "description": (
-                    "Optional direct addressee: a sibling's child session id (last 8 chars accepted), "
-                    "or the coordinator as 'coordinator' / 'parent' / 'lead'. Omit for broadcast."
+                    "Optional direct addressee: 'primary' (the chat session, never a roster match), "
+                    "'coordinator' (the active coordinator member; fails if none is registered), "
+                    "or a member's child session id (last 8 chars accepted). Omit for broadcast."
                 ),
             },
         },
@@ -97,9 +98,10 @@ SWARM_CLAIM = {
 SWARM_STATUS = {
     "name": "swarm_status",
     "description": _limited(
-        "Digest of the current swarm: member roster with roles and status, the spawn plan and "
-        "its pending slots, recent message subjects, open claims, blackboard keys, and per-member "
-        "unread counts. Call when joining mid-run or before posting, so you know who is doing what."
+        "Digest of the current swarm: the tree (primary → coordinator → specialists) with each "
+        "member's role, status and unread count, the spawn plan and its pending slots, recent "
+        "message subjects, open claims, blackboard keys. Call when joining mid-run or before "
+        "posting, so you know who is doing what and who reports to whom."
     ),
     "parameters": {"type": "object", "properties": {}},
 }
@@ -107,19 +109,27 @@ SWARM_STATUS = {
 SWARM_REGISTER = {
     "name": "swarm_register",
     "description": _limited(
-        "Hold a slot on the swarm board for a worker you are about to spawn. Registers a pending "
-        "member (role, goal, optional brief) and returns a ready-to-paste delegate_context block: "
-        "pass it unchanged to delegate_task. Opens the session's room if this is the first call. "
-        "The child that starts with the matching role claims "
-        "the slot automatically. This never spawns anything — the coordinator still calls "
-        "delegate_task, one call per slot."
+        "Hold a slot on the swarm board for the child you are about to spawn, and get back the "
+        "delegate_context block to pass unchanged to delegate_task. The caller must be the "
+        "primary or the coordinator: the primary registers the wave's coordinator (its first "
+        "registration is the coordinator by default), the coordinator registers specialists. "
+        "A specialist is refused — delegation depth is exactly 2. Nothing is spawned here."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "role": {
                 "type": "string",
-                "description": "Short lane name, e.g. java-1, tester, docs. Matched case-insensitively when the child starts.",
+                "enum": ["coordinator", "specialist", "engineer"],
+                "description": (
+                    "Topology role: coordinator (runs the wave, spawns specialists) or specialist "
+                    "(does one lane of work; 'engineer' is an alias). A lane label is accepted as "
+                    "a specialist's name."
+                ),
+            },
+            "name": {
+                "type": "string",
+                "description": "Optional lane label for the member, e.g. backend, tester, docs.",
             },
             "goal": {"type": "string", "description": "What this member must accomplish (1000 chars max)."},
             "brief": {

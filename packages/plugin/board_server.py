@@ -216,7 +216,7 @@ def state_payload(
         )
     pending = [s for s in st["slots"] if s["status"] == "pending"]
     is_parent = viewer == parent
-    viewer_role = "coordinator" if is_parent else "child"
+    viewer_role = "primary" if is_parent else "child"
     for m in members:
         if m["session"] == viewer:
             viewer_role = m["role"]
@@ -236,7 +236,8 @@ def state_payload(
             "session": viewer,
             "child": _short(viewer),
             "role": viewer_role,
-            "is_coordinator": is_parent,
+            "is_primary": is_parent,
+            "is_coordinator": viewer_role == "coordinator",
             "unread": int(unread.get(viewer, 0)),
             "last_read": int((st.get("cursors") or {}).get(viewer, 0)),
         },

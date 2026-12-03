@@ -3,71 +3,85 @@
 ## Topology
 
 ```
-                       ┌──────────────────────────────────────────┐
-   chat session ───────▶│  COORDINATOR  (the chat agent itself)    │
-   (one per swarm)      │  tools: swarm_register / swarm_post /    │
-                        │  swarm_inbox / swarm_status / swarm_claim│
-                        └───────┬──────────────────────┬───────────┘
-                                │ delegate_task        │ pre_llm_call hook
-                                ▼                      │ (unread mail, 1 line)
-                     ┌─────────────────────┐           │
-                     │  MEMBERS            │           │
-                     │  lead ─ leaf ─ leaf │──post────▶│
-                     │  (same room)        │           │
-                     └─────────┬───────────┘           │
-                               │ SQLite (WAL)          │
-                               ▼                       │
-                     ┌─────────────────────────────────┴────────┐
-                     │  BOARD: messages · notes · claims        │
-                     │  swarm_id = parent session id            │
-                     └───────────────┬──────────────────────────┘
-                                     │ GET /state, GET /canvas
-                                     ▼
-                     ┌──────────────────────────────────────────┐
-                     │  DESKTOP: page /swarm · right pane · chip │
-                     │  SandboxedFrame, no app privileges        │
-                     └──────────────────────────────────────────┘
+                    ┌──────────────────────────────────────────┐
+   chat session ───▶│  PRIMARY  (the chat agent, room's parent)│
+   (one per swarm)  │  tools: swarm_status / swarm_post /      │
+                    │  swarm_register(role="coordinator")      │
+                    └──────────────┬───────────────────────────┘
+                                   │ delegate_task — exactly ONE child
+                                   ▼
+                    ┌──────────────────────────────────────────┐
+                    │  COORDINATOR  (runs the wave)            │
+                    │  swarm_status once → swarm_register ×N   │
+                    │  → delegate_task ×N → task_done→primary  │
+                    └──────────────┬───────────────────────────┘
+                                   │ delegate_task — one per lane
+                                   ▼
+                    ┌──────────────────────────────────────────┐
+                    │  SPECIALISTS  (leaves; never spawn)      │
+                    └──────────────┬───────────────────────────┘
+                                   │ post · claim · board (one room)
+                                   ▼
+                    ┌──────────────────────────────────────────┐
+                    │  BOARD: messages · notes · claims · slots│
+                    │  swarm_id = primary session id           │
+                    └──────────────┬───────────────────────────┘
+                                   │ GET /state, GET /canvas
+                                   ▼
+                    ┌──────────────────────────────────────────┐
+                    │  DESKTOP: page /swarm · right pane · chip │
+                    │  SandboxedFrame, no app privileges        │
+                    └──────────────────────────────────────────┘
 ```
+
+The human stays in the primary chat. The primary does not do the work: it
+registers one coordinator, spawns it, and judges what comes back. Delegation is
+two levels deep and the bus enforces it — `swarm_register` refuses a specialist.
 
 ## One swarm per session
 
-`swarm_id` **is** the coordinator's session id. A child resolves its swarm through its own session id; the coordinator
-resolves it through its own. No registration handshake, no name collision, and two chats cannot see each other's board.
-That is the same `1 conversation = 1 swarm` rule the Antigravity bridge uses, minus the transport.
+`swarm_id` **is** the primary's session id. The coordinator and every specialist resolve the room through their
+own session id; the primary resolves it through its own. No registration handshake, no name collision, and two chats
+cannot see each other's board. That is the same `1 conversation = 1 swarm` rule the Antigravity bridge uses, minus the
+transport.
 
 ## Roles
 
 | role | who | can |
 |---|---|---|
-| coordinator | the chat agent | post anything, address anyone, register slots, spawn, close |
-| lead | a child that itself calls `delegate_task` | post, address members and the coordinator, claim scopes |
-| leaf | a child of a lead | post, claim scopes, ask the coordinator |
+| `primary` | the chat agent — always the room's parent session | register the coordinator, spawn it, read mail, decide, close the wave |
+| `coordinator` | the one child the primary spawns to run a wave | register specialists, spawn them, post to anyone, close the wave with `task_done` |
+| `specialist` (`engineer` alias) | a child of the coordinator | post, claim scopes, ask the coordinator; never registers or spawns |
 
 A child is a member from the moment it starts (`subagent_start` marks it active) until it stops (`subagent_stop` writes a
 departure summary and marks it done). A **pending slot** is a member row with no session yet — written by
-`swarm_register` before the spawn, claimed by the first starting child that matches its role.
+`swarm_register` before the spawn, claimed by the first starting child that matches its role. A lane label (`backend`,
+`tester`) is a specialist's name, not a fourth role.
 
 ## The board is mail, not a log
 
 Messages are append-only rows with a per-swarm `seq`. Fields: `seq`, `sender`, `role`, `kind`, `subject`, `body`, `to`,
 `created_at`, `read_at`. Seven kinds:
 
-| kind | meaning | wakes the coordinator |
+| kind | meaning | wakes |
 |---|---|---|
 | `directive` | work assigned downward | no |
 | `question` | a member needs information | no |
 | `finding` | something another member should know | no |
 | `progress` | a milestone, not a result | no |
-| `need_decision` | blocked on a choice only the coordinator can make | **yes** |
-| `task_done` | the result, with evidence | no |
+| `need_decision` | blocked on a choice: a specialist's goes to its coordinator, a coordinator's to the primary | the coordinator / the primary |
+| `task_done` | the result, with evidence; the coordinator's closes the wave | the primary |
 | `ack` | acknowledgement | no |
 
-`to` is a member session suffix, or the literal `coordinator` / `parent` / `lead`. Broadcast is `to = NULL`.
+`to` is `primary` (the room's parent session), `coordinator` (the active coordinator member — the alias fails with
+`no coordinator registered` when there is none), a member session suffix, or `NULL` for broadcast. Both names resolve
+before any roster match, so no member can capture them by sharing a suffix.
 
-**Wake-up** is a `pre_llm_call` hook: if the calling session owns a swarm and has unread mail, one line is prepended to
-the context, capped at ~300 chars, oldest `need_decision` first. It marks nothing read — reading is `swarm_inbox`.
-`post_compaction` re-injects the swarm id, role, unread count and open claims, so a compacted coordinator still knows
-the bus exists.
+**Wake-up** is a `pre_llm_call` hook scoped to the tree: the primary is woken by its coordinator's `need_decision` and
+`task_done` only (never by specialist chatter), the coordinator by its specialists' `need_decision`, a specialist by
+anything. One line is prepended to the context, capped at ~300 chars, oldest `need_decision` first. It marks nothing
+read — reading is `swarm_inbox`. `post_compaction` re-injects the swarm id, role, unread count and open claims, so a
+compacted member still knows the bus exists.
 
 ## Scope locks
 
@@ -77,18 +91,24 @@ bridge's `409` conflict guard without the HTTP.
 
 ## Spawn
 
-`swarm_register(role, goal)` writes the pending slot and returns a brief the coordinator pastes into `delegate_task`:
+`swarm_register(role, goal, brief?)` writes the pending slot and returns a brief the caller pastes into `delegate_task`.
+The role decides which brief comes back:
 
 ```
-You are member "<role>" of swarm <swarm_id>.
-1. swarm_status — who is here, what is claimed.
-2. Work only inside: <scope>.
-3. swarm_post(kind="task_done", subject="…", body="…", to="coordinator") before you finish.
-4. Blocked on a decision? swarm_post(kind="need_decision", …) and stop waiting.
+coordinator  — "You are the `coordinator` on swarm <id> …
+               1. swarm_status() once.  2. swarm_register(role="specialist", …) per lane.
+               3. delegate_task per specialist.  4. task_done to primary when the wave closes."
+specialist   — "You are a `specialist` on swarm <id> (slot N) …
+               1. swarm_status() once.  2. swarm_claim before a shared write.
+               3. findings/task_done to the coordinator.  Never register or spawn."
 ```
 
-The plugin never spawns. `delegate_task` is the only spawn path, so the coordinator keeps its own budget, model and
-parenting.
+The primary's first registration in a room is the coordinator by default. A specialist that calls `swarm_register` is
+refused with `specialists cannot register members — delegation depth is 2`, and a second coordinator is refused so the
+tree stays readable.
+
+The plugin never spawns. `delegate_task` is the only spawn path, so the primary keeps the wave's budget, model and
+parenting, and the coordinator keeps its own.
 
 ## Desktop half
 

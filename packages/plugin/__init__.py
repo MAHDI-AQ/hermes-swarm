@@ -6,19 +6,22 @@ sibling layer without touching Hermes core:
 
 - ``subagent_start`` / ``subagent_stop`` hooks auto-register each child into
   its session's swarm room, claim the board slot planned for it, and capture
-  its departure summary as a blackboard note. One room per parent session:
-  nested helpers join the room of the lead that spawned them, so leads,
-  helpers and siblings all share one place.
+  its departure summary as a blackboard note. One room per parent session.
+- The tree is ``primary → coordinator → specialists`` (depth 2): the chat
+  session is always the primary; the one child it spawns to run a wave is the
+  coordinator; the children of that coordinator are specialists. A specialist
+  cannot register or spawn further members — ``swarm_register`` refuses.
 - Seven tools (inherited by children automatically — none are in
   ``DELEGATE_BLOCKED_TOOLS``): post / inbox / board / claim / status /
   register / members. ``swarm_register`` holds a slot and returns the
   ``delegate_task`` context; it never spawns anything itself.
 - ``transform_tool_result`` appends a bounded one-line mail notice to a
-  child's tool results when it has unread bus mail (and to the parent's when
-  a child is waiting on a ``need_decision``).
+  child's tool results when it has unread bus mail.
 - ``pre_llm_call`` prepends ONE compact wake-up line (unread count, pending
-  decisions, oldest decision) instead of a paragraph of prose.
-- ``post_compaction`` re-arms that line so a compacted coordinator still knows
+  decisions, oldest decision) instead of a paragraph of prose. Wake scope is
+  the tree: the primary is woken by its coordinator's ``need_decision`` and
+  ``task_done``, the coordinator by its specialists' ``need_decision``.
+- ``post_compaction`` re-arms that line so a compacted member still knows
   the room, its role, the unread count and the open claims.
 - ``/swarm [ref]`` prints the digest into the chat for the owner.
 
@@ -43,7 +46,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -127,6 +130,11 @@ def _on_subagent_start(
         else:
             role = declared or planned
         goal = _coerce_text(child_goal, 1000) or (slot or {}).get("goal") or ""
+        # Topology role: the slot's plan wins for the lane it predicted, then
+        # the host-declared role, then specialist. A blank role is a specialist
+        # — never an implied permission to spawn further members.
+        planned_kind = (slot or {}).get("role_kind") or ""
+        kind = planned_kind or _bus.role_kind(declared) or _bus.ROLE_SPECIALIST
         _bus.register_child(
             conn,
             swarm,
@@ -134,6 +142,7 @@ def _on_subagent_start(
             str(child_subagent_id or ""),
             role,
             goal,
+            kind,
         )
     except Exception as exc:
         logger.warning("swarm-bus register failed: %s", exc)
@@ -186,21 +195,43 @@ def _on_subagent_stop(
             pass
 
 
-def _pending_mail(conn: Any, session_id: str) -> tuple[int, bool] | None:
-    """Unread bus mail for one caller session, as the tool-result notice sees it.
+def _wake_scope(conn: Any, swarm: str, session_id: str) -> tuple[tuple[str, ...] | None, str | None]:
+    """Which mail may wake this session — the tree decides, not the volume.
 
-    A child member sees every kind sent since it joined. The parent wins the
-    richer single-line wake-up via ``pre_llm_call``; this notice stays narrow on
-    purpose — only ``need_decision`` and only while a child is still active, so
-    a finished swarm never appends anything to the chat's tool results.
+    primary      → its coordinator's ``need_decision`` and ``task_done`` only;
+                   with no coordinator (a flat room), its direct children's
+                   ``need_decision`` (the legacy single-wave shape).
+    coordinator  → its specialists' ``need_decision``.
+    specialist   → everything: siblings' findings are its working material.
+    """
+    role = _bus.role_of(conn, swarm, session_id)
+    if role == _bus.ROLE_PRIMARY:
+        coord = _bus.coordinator_session(conn, swarm)
+        if coord:
+            return ("need_decision", "task_done"), coord
+        return ("need_decision",), None
+    if role == _bus.ROLE_COORDINATOR:
+        return ("need_decision",), None
+    return None, None
+
+
+def _pending_mail(conn: Any, session_id: str) -> tuple[int, bool, bool] | None:
+    """Unread mail the tool-result notice may mention for one caller session.
+
+    Returns ``(count, is_primary, from_coordinator)``. A child member sees every
+    kind sent since it joined; the primary sees only what its coordinator sent
+    (``need_decision`` / ``task_done``), and nothing once no member is active —
+    a finished swarm never appends to the chat's tool results.
     """
     swarm = _bus.swarm_of_child(conn, session_id)
     if swarm:
-        return _bus.unread_count(conn, swarm, session_id), False
+        return _bus.unread_count(conn, swarm, session_id), False, False
     swarm = _bus.latest_swarm_for_parent(conn, session_id)
     if not swarm or _bus.active_members(conn, swarm) <= 0:
         return None
-    return _bus.unread_count(conn, swarm, session_id, kinds=("need_decision",)), True
+    kinds, sender = _wake_scope(conn, swarm, session_id)
+    n = _bus.unread_count(conn, swarm, session_id, kinds=kinds, sender_session=sender)
+    return n, True, bool(sender)
 
 
 def _on_transform_tool_result(
@@ -225,8 +256,14 @@ def _on_transform_tool_result(
         pending = _pending_mail(conn, session_id)
         if not pending or pending[0] <= 0:
             return None
-        n, is_parent = pending
-        if is_parent:
+        n, is_primary, from_coordinator = pending
+        if is_primary and from_coordinator:
+            noun = "message" if n == 1 else "messages"
+            return result + (
+                f"\n\n[swarm-bus] {n} unread {noun} from your coordinator — "
+                "call swarm_inbox or /swarm."
+            )
+        if is_primary:
             req = "request" if n == 1 else "requests"
             return result + (
                 f"\n\n[swarm-bus] {n} unread decision {req} from your subagents — "
@@ -234,7 +271,7 @@ def _on_transform_tool_result(
             )
         noun = "message" if n == 1 else "messages"
         return result + (
-            f"\n\n[swarm-bus] {n} unread {noun} from sibling agents — "
+            f"\n\n[swarm-bus] {n} unread {noun} from the swarm — "
             "call swarm_inbox to read."
         )
     except Exception as exc:
@@ -288,12 +325,15 @@ def _flat(value: Any, limit: int) -> str:
 
 
 def _role_of(conn: Any, swarm: str, session_id: str) -> str:
+    """Display role for a session: `primary`, a member's lane label, or kind."""
     if session_id == _bus.parent_session_of(conn, swarm):
-        return "coordinator"
+        return _bus.ROLE_PRIMARY
     for member in _bus.roster(conn, swarm):
         if member["child_session"] == session_id:
-            return member.get("role") or "child"
-    return "child"
+            return member.get("role") or _bus.kind_of_member(
+                member.get("role") or "", member.get("role_kind")
+            )
+    return _bus.ROLE_SPECIALIST
 
 
 def _speaker(message: dict) -> str:
@@ -318,7 +358,10 @@ def _wake_line(conn: Any, session_id: str, compacted: bool = False) -> str | Non
     )
     if not swarm:
         return None
-    preview = _bus.unread_preview(conn, swarm, session_id)
+    kinds, sender = _wake_scope(conn, swarm, session_id)
+    preview = _bus.unread_preview(
+        conn, swarm, session_id, kinds=kinds, sender_session=sender
+    )
     unread = int(preview.get("unread") or 0)
     decisions = int(preview.get("needs_decision") or 0)
     if unread <= 0 and not compacted:
@@ -421,10 +464,20 @@ def _on_post_compaction(
 
 def _render_digest(data: dict) -> str:
     roster = data.get("roster") or []
+    tree = data.get("tree") or {}
     lines = [
         f"Swarm {data.get('swarm_id')} — "
         f"{data.get('members_active', 0)} active / {data.get('members_total', 0)} total"
     ]
+    if tree:
+        coord = tree.get("coordinator") or {}
+        primary = tree.get("primary") or {}
+        lines.append(
+            "Tree: primary "
+            f"{primary.get('child') or '?'} → coordinator "
+            f"{coord.get('child') or 'none'} → "
+            f"{len(tree.get('specialists') or [])} specialists"
+        )
     if roster:
         lines.append("Members:")
         shown = roster[:ROSTER_DISPLAY_CAP]
@@ -525,10 +578,12 @@ _SWARM_USAGE = (
 )
 
 _SWARM_LAUNCH_TEXT = (
-    "[swarm] Start a cooperating swarm for {target} — load `hermes-swarm-coordination` first, "
-    "then decompose into disjoint worker lanes and spawn the wave with the swarm-bus norms in "
-    "every brief (status once at start, claim before shared writes, post findings/task_done, "
-    "need_decision to you, inbox on mail notices). Keep the review loop in this chat."
+    "[swarm] Start a cooperating swarm for {target} — load `swarm-cooperation` first. You are the "
+    "PRIMARY: do not do the work yourself. Split the goal into disjoint lanes, call "
+    "`swarm_register(role=\"coordinator\", goal=...)`, then spawn exactly that ONE child with "
+    "`delegate_task`, pasting the returned `delegate_context` unchanged. The coordinator registers "
+    "and spawns the specialists and closes the wave with `task_done` to you; keep the review and "
+    "the decisions in this chat."
 )
 
 
