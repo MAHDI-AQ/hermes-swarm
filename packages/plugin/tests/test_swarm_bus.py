@@ -542,6 +542,8 @@ def test_parent_poke_is_need_decision_only_and_active_gated(tmp_path, monkeypatc
 
 def test_swarm_command_launch_status_and_ref(tmp_path, monkeypatch):
     init = _load("__init__")
+    # the launch now opens this session's room: keep it out of the real profile
+    monkeypatch.setattr(_load("tools"), "_db_path", lambda: str(tmp_path / "t.db"))
     calls: list[dict] = []
     injected: list[dict] = []
 

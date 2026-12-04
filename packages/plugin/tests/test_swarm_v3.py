@@ -55,73 +55,81 @@ def _state(tmp_path, session: str) -> str:
 
 
 def _wave(tmp_path, monkeypatch):
-    """The v3 shape: the PRIMARY spawns one coordinator and two specialist peers.
+    """The v4 shape: the PRIMARY spawns one coordinator, which spawns the workers.
 
-    Every member's ``parent_session`` is the primary's session, so they are
-    siblings; nothing here is owned by the coordinator.
+    The coordinator's children are the workers (depth 2); the primary is silent
+    and is reached only by the coordinator.
     """
     tools, init = _wire(tmp_path, monkeypatch)
     parent, coord = "sess-primary-v3", "sess-coord-v3"
     backend, tester = "sess-backend-v3", "sess-tester-v3"
+    assert init._ensure_room(parent) is True
     assert json.loads(
         tools.hive_register(
             {"role": "coordinator", "name": "lead", "goal": "plan and close the wave"},
             session_id=parent,
         )
     )["ok"] is True
-    for lane, goal in (("backend", "build the endpoint"), ("tester", "prove it works")):
+    _spawn(init, parent, coord, "lead")
+    for lane, session, goal in (
+        ("backend", backend, "build the endpoint"),
+        ("tester", tester, "prove it works"),
+    ):
         assert json.loads(
             tools.hive_register(
-                {"role": "specialist", "name": lane, "goal": goal}, session_id=parent
+                {"role": "worker", "name": lane, "goal": goal}, session_id=coord
             )
         )["ok"] is True
-    _spawn(init, parent, coord, "lead")
-    _spawn(init, parent, backend, "backend")
-    _spawn(init, parent, tester, "tester")
+        _spawn(init, coord, session, lane)
     return tools, init, parent, coord, backend, tester
 
 
-# ── lineage: every peer is a direct child of the primary ────────────────────
+# ── lineage: the coordinator owns the workers ────────────────────────────────
 
 
 def test_roster_records_who_spawned_each_member(tmp_path, monkeypatch):
     tools, init, parent, coord, backend, tester = _wave(tmp_path, monkeypatch)
     members = json.loads(tools.hive_members({}, session_id=parent))["members"]
     by_session = {m["session"]: m for m in members}
-    for sid in (coord, backend, tester):
-        assert by_session[sid]["parent"] == parent, sid
-        assert by_session[sid]["depth"] == 1
+    # the coordinator is the primary's only child
+    assert by_session[coord]["parent"] == parent
+    assert by_session[coord]["depth"] == 1
+    assert by_session[coord]["role_kind"] == "coordinator"
+    # the workers are the coordinator's children, one rank down
+    for sid in (backend, tester):
+        assert by_session[sid]["parent"] == coord, sid
+        assert by_session[sid]["depth"] == 2
         assert by_session[sid]["state"] == "active"
         assert by_session[sid]["subagent_id"]  # the host supplied one at start
+        assert by_session[sid]["role_kind"] == "leaf"
     # the primary is the room's parent, never a roster row
     assert parent not in by_session
-    kinds = {by_session[s]["role_kind"] for s in (coord, backend, tester)}
-    assert kinds == {"coordinator", "specialist"}
-    assert json.loads(tools.hive_status({}, session_id=parent))["tree"]["model"] == "peers"
+    assert json.loads(tools.hive_status({}, session_id=parent))["tree"]["model"] == "coordinator"
 
 
 def test_coordinator_is_elected_among_the_primarys_children(tmp_path, monkeypatch):
     tools, init, parent, coord, backend, tester = _wave(tmp_path, monkeypatch)
     tree = json.loads(tools.hive_status({}, session_id=parent))["tree"]
     assert tree["coordinator"]["session"] == coord
-    assert {p["session"] for p in tree["peers"]} == {coord, backend, tester}
-    assert {p["session"] for p in tree["specialists"]} == {backend, tester}
-    assert tree["primary"]["children"] == 3 and tree["primary"]["coordinator"] == coord
+    assert {p["session"] for p in tree["peers"]} == {coord}
+    assert tree["specialists"] == []
+    assert {w["session"] for w in tree["leaves"]} == {backend, tester}
+    assert tree["primary"]["children"] == 1 and tree["primary"]["coordinator"] == coord
     # the election is a fact of the room, not of who is talking
     status = json.loads(tools.hive_status({}, session_id=backend))
-    assert status["viewer"]["role"] == "specialist"
+    assert status["viewer"]["role"] == "leaf"
     assert status["tree"]["coordinator"]["session"] == coord
     # the primary's session is never a member candidate
     assert json.loads(tools.hive_status({}, session_id=parent))["viewer"]["is_primary"] is True
 
 
-# ── peer addressing: any direction, by name ────────────────────────────────
+# ── worker addressing: siblings by name, up to the coordinator ──────────────
 
 
-def test_peers_address_each_other_both_ways(tmp_path, monkeypatch):
+def test_workers_address_each_other_and_the_coordinator(tmp_path, monkeypatch):
     tools, init, parent, coord, backend, tester = _wave(tmp_path, monkeypatch)
 
-    # specialist → specialist, by name
+    # worker → worker, by name
     first = json.loads(
         tools.hive_post(
             {"kind": "finding", "subject": "route", "body": "POST /x is live", "to": "tester"},
@@ -129,7 +137,7 @@ def test_peers_address_each_other_both_ways(tmp_path, monkeypatch):
         )
     )
     assert first["ok"] is True and first["to"] == tester and first["to_label"] == "tester"
-    # specialist → specialist, the other way
+    # worker → worker, the other way
     second = json.loads(
         tools.hive_post(
             {"kind": "finding", "subject": "fixture", "body": "seed added", "to": "backend"},
@@ -140,10 +148,10 @@ def test_peers_address_each_other_both_ways(tmp_path, monkeypatch):
 
     assert [m["subject"] for m in json.loads(tools.hive_inbox({}, session_id=tester))["messages"]] == ["route"]
     assert [m["subject"] for m in json.loads(tools.hive_inbox({}, session_id=backend))["messages"]] == ["fixture"]
-    # neither peer sees the other's direct mail twice
+    # neither worker sees the other's direct mail twice
     assert json.loads(tools.hive_inbox({}, session_id=backend))["count"] == 0
 
-    # specialist → coordinator, by name and by alias
+    # worker → coordinator, by name and by alias
     to_coord = json.loads(
         tools.hive_post(
             {"kind": "need_decision", "subject": "ship?", "body": "yes/no", "to": "lead"},
@@ -158,18 +166,29 @@ def test_peers_address_each_other_both_ways(tmp_path, monkeypatch):
         )
     )
     assert alias["to"] == coord and alias["to_label"] == "coordinator"
-    # anyone → primary
+
+    # worker → primary is refused: the chat is not a worker's to address
     up = json.loads(
         tools.hive_post(
             {"kind": "task_done", "subject": "backend done", "body": "endpoint landed", "to": "primary"},
             session_id=backend,
         )
     )
-    assert up["to"] == parent and up["to_label"] == "primary"
-    box = json.loads(tools.hive_inbox({}, session_id=parent))
-    assert [m["subject"] for m in box["messages"]] == ["backend done"]
+    assert up["ok"] is False and "coordinator" in up["error"]
+    assert json.loads(tools.hive_inbox({}, session_id=parent))["count"] == 0
 
-    # to="all" is an explicit broadcast, and a peer cannot eavesdrop on direct mail
+    # the coordinator is the one that reports up
+    closed = json.loads(
+        tools.hive_post(
+            {"kind": "task_done", "subject": "wave closed", "body": "both lanes landed", "to": "primary"},
+            session_id=coord,
+        )
+    )
+    assert closed["to"] == parent and closed["to_label"] == "primary"
+    box = json.loads(tools.hive_inbox({}, session_id=parent))
+    assert [m["subject"] for m in box["messages"]] == ["wave closed"]
+
+    # the coordinator's 'all' is a real broadcast: the chat and every worker
     every = json.loads(
         tools.hive_post({"kind": "directive", "body": "stand by", "to": "all"}, session_id=coord)
     )
@@ -178,33 +197,32 @@ def test_peers_address_each_other_both_ways(tmp_path, monkeypatch):
         assert json.loads(tools.hive_inbox({}, session_id=sid))["count"] >= 1
 
 
-def test_a_leaf_cannot_address_a_sibling_specialist(tmp_path, monkeypatch):
+def test_a_worker_cannot_address_the_primary_or_spawn(tmp_path, monkeypatch):
     tools, init, parent, coord, backend, tester = _wave(tmp_path, monkeypatch)
-    leaf = "sess-leaf-v3"
-    # backend (a peer) spawns its own helper: one level down, a leaf
-    assert json.loads(
-        tools.hive_register(
-            {"role": "leaf", "name": "helper", "goal": "grep the fixtures"}, session_id=backend
-        )
-    )["ok"] is True
-    _spawn(init, backend, leaf, "helper")
-    members = {m["session"]: m for m in json.loads(tools.hive_members({}, session_id=parent))["members"]}
-    assert members[leaf]["role_kind"] == "leaf" and members[leaf]["parent"] == backend
-    assert members[leaf]["depth"] == 2
+    worker = tester
 
-    # sideways is refused: a leaf does not assign work inside another lane
-    sideways = json.loads(
-        tools.hive_post({"kind": "directive", "body": "do this", "to": "tester"}, session_id=leaf)
+    # by alias, by raw session id: neither reaches the chat
+    for target in ("primary", "parent", parent):
+        refused = json.loads(
+            tools.hive_post({"kind": "need_decision", "body": "decide", "to": target}, session_id=worker)
+        )
+        assert refused["ok"] is False, target
+        assert "worker does not address the primary" in refused["error"]
+        assert "coordinator" in refused["error"]
+    assert json.loads(tools.hive_inbox({}, session_id=parent))["count"] == 0
+
+    # a broadcast is fenced too: coordinator + siblings only
+    fenced = json.loads(
+        tools.hive_post({"kind": "directive", "body": "do this"}, session_id=worker)
     )
-    assert sideways["ok"] is False and "leaf" in sideways["error"]
-    assert json.loads(tools.hive_inbox({}, session_id=tester))["count"] == 0
+    assert fenced["ok"] is True and parent not in fenced["to_sessions"]
+    assert set(fenced["to_sessions"]) == {coord, backend}
 
-    # up is allowed: parent, coordinator, primary
-    for target, expected in (("backend", backend), ("coordinator", coord), ("primary", parent)):
-        out = json.loads(
-            tools.hive_post({"kind": "finding", "body": "found it", "to": target}, session_id=leaf)
-        )
-        assert out["ok"] is True and out["to"] == expected, target
+    # and a worker is the bottom rank: it registers nobody
+    refused = json.loads(
+        tools.hive_register({"role": "worker", "goal": "nested"}, session_id=worker)
+    )
+    assert refused["ok"] is False and "delegation depth is 2" in refused["error"]
 
 
 # ── lifecycle: active → idle → sleeping → retired ──────────────────────────
@@ -218,14 +236,14 @@ def test_lifecycle_moves_active_idle_sleeping_retired(tmp_path, monkeypatch):
     # a completion notice makes it idle, not gone: the row and slot stay
     assert json.loads(
         tools.hive_post(
-            {"kind": "task_done", "subject": "done", "body": "endpoint landed", "to": "primary"},
+            {"kind": "task_done", "subject": "done", "body": "endpoint landed", "to": "coordinator"},
             session_id=backend,
         )
     )["ok"] is True
     assert _state(tmp_path, backend) == "idle"
     members = {m["session"]: m for m in json.loads(tools.hive_members({}, session_id=parent))["members"]}
     assert members[backend]["state"] == "idle" and members[backend]["wakeable"] is True
-    # an idle peer can still post (a wake-up writes nothing yet)
+    # an idle member can still post (a wake-up writes nothing yet)
     assert json.loads(
         tools.hive_post({"kind": "ack", "body": "still here"}, session_id=backend)
     )["ok"] is True
@@ -239,9 +257,10 @@ def test_lifecycle_moves_active_idle_sleeping_retired(tmp_path, monkeypatch):
     finally:
         conn.close()
     assert _state(tmp_path, backend) == "sleeping"
-    # the sweep is room-wide: every member that has been quiet that long naps
+    # only the idle member naps: the coordinator and the other worker are still
+    # executing, and declaring them asleep is how the same lane runs twice
     counts = json.loads(tools.hive_members({}, session_id=parent))["counts"]
-    assert counts["sleeping"] == 3 and counts["active"] == 0
+    assert counts["sleeping"] == 1 and counts["active"] == 2
 
     # explicit retirement is the only way out for good
     out = json.loads(tools.hive_retire({"member": "backend", "reason": "lane dropped"}, session_id=parent))
@@ -253,11 +272,12 @@ def test_lifecycle_moves_active_idle_sleeping_retired(tmp_path, monkeypatch):
     }
     assert kept[backend]["state"] == "retired" and kept[backend]["wakeable"] is False
     assert json.loads(tools.hive_members({}, session_id=parent))["counts"]["retired"] == 1
-    # a failed session retires too, without being asked
+    # a failed session keeps its slot for the grace window (it can be woken)
     init._on_subagent_stop(
-        parent_session_id=parent, child_session_id=tester, child_status="failed"
+        parent_session_id=coord, child_session_id=tester, child_status="failed"
     )
-    assert _state(tmp_path, tester) == "retired"
+    assert _state(tmp_path, tester) == "idle"
+    assert json.loads(tools.hive_members({}, session_id=parent))["counts"]["retired"] == 1
 
 
 # ── wake: the exact call, and the reasons it cannot ────────────────────────
@@ -266,11 +286,11 @@ def test_lifecycle_moves_active_idle_sleeping_retired(tmp_path, monkeypatch):
 def test_wake_returns_the_exact_continue_call(tmp_path, monkeypatch):
     tools, init, parent, coord, backend, tester = _wave(tmp_path, monkeypatch)
     tools.hive_post(
-        {"kind": "task_done", "subject": "done", "body": "shipped", "to": "primary"},
+        {"kind": "task_done", "subject": "done", "body": "shipped", "to": "coordinator"},
         session_id=backend,
     )
     out = json.loads(
-        tools.hive_wake({"member": "backend", "message": "one more file"}, session_id=parent)
+        tools.hive_wake({"member": "backend", "message": "one more file"}, session_id=coord)
     )
     assert out["ok"] is True
     assert out["subagent_id"] == "sa-3-v3" or out["subagent_id"]  # as the hook supplied it
@@ -283,10 +303,10 @@ def test_wake_returns_the_exact_continue_call(tmp_path, monkeypatch):
         },
     }
     assert "action='continue'" in out["instruction"]
-    assert out["state"] == "idle"
+    assert out["state"] == "active"
     assert "Nothing was resumed here" in out["note"]
-    # waking does not change the state by itself: the host re-registers on resume
-    assert _state(tmp_path, backend) == "idle"
+    # waking puts it back to work: the roster agrees with the call handed over
+    assert _state(tmp_path, backend) == "active"
 
 
 def test_wake_refuses_retired_primary_and_missing_subagent_id(tmp_path, monkeypatch):
@@ -311,38 +331,43 @@ def test_wake_refuses_retired_primary_and_missing_subagent_id(tmp_path, monkeypa
     assert json.loads(tools.hive_retire({"member": "primary"}, session_id=parent))["ok"] is False
 
 
-# ── budget: visible, arithmetic adds up, nothing enforced ──────────────────
+# ── budget: visible, arithmetic adds up, pending counts ────────────────────
 
 
 def test_budget_numbers_add_up(tmp_path, monkeypatch):
     tools, init, parent, coord, backend, tester = _wave(tmp_path, monkeypatch)
     bud = json.loads(tools.hive_status({}, session_id=parent))["budget"]
-    assert bud["children_max"] == 5
-    assert bud["active"] == 3 and bud["free"] == 2
-    assert bud["active"] + bud["free"] == bud["children_max"]
-    assert bud["leaves"] == 0
+    assert bud["children_max"] == 6  # 1 coordinator + 5 workers
+    assert bud["active"] == 3 and bud["free"] == 3
+    assert bud["active"] + bud["pending"] + bud["free"] == bud["children_max"]
+    assert bud["leaves"] == 2  # the two workers
 
-    # a leaf spends a slot like anyone else
-    leaf = "sess-leaf-budget"
-    assert json.loads(
-        tools.hive_register({"role": "leaf", "name": "grep", "goal": "search"}, session_id=coord)
-    )["ok"] is True
-    _spawn(init, coord, leaf, "grep")
+    # a planned-but-unspawned lane spends budget before it spends a child
+    planned = json.loads(
+        tools.hive_register({"role": "worker", "name": "grep", "goal": "search"}, session_id=coord)
+    )
+    assert planned["ok"] is True
     bud = json.loads(tools.hive_status({}, session_id=parent))["budget"]
-    assert bud["active"] == 4 and bud["leaves"] == 1 and bud["free"] == 1
-    assert bud["active"] + bud["free"] == 5
+    assert bud["pending"] == 1 and bud["free"] == bud["children_max"] - 3 - bud["pending"]
 
-    # a third peer plus its leaf reach the ceiling: free is 0, and the number
-    # is published rather than enforced (the plugin cannot count the host's children)
-    extra = "sess-extra-v3"
-    _spawn(init, parent, extra, "extra")
+    # once it lands, the same slot is live
+    _spawn(init, coord, "sess-grep-budget", "grep")
     bud = json.loads(tools.hive_status({}, session_id=parent))["budget"]
-    assert bud["active"] == 5 and bud["free"] == 0
-    assert bud["active"] + bud["free"] == bud["children_max"]
+    assert bud["active"] == 4 and bud["pending"] == 0 and bud["free"] == 2
+    assert bud["active"] + bud["pending"] + bud["free"] == bud["children_max"]
+
+    # two more workers reach the ceiling exactly
+    for lane in ("docs", "infra"):
+        assert json.loads(
+            tools.hive_register({"role": "worker", "name": lane, "goal": lane}, session_id=coord)
+        )["ok"] is True
+        _spawn(init, coord, f"sess-{lane}-v3", lane)
+    bud = json.loads(tools.hive_status({}, session_id=parent))["budget"]
+    assert bud["active"] == 6 and bud["free"] == 0
 
     # retiring frees the slot back
-    assert json.loads(tools.hive_retire({"member": "tester"}, session_id=parent))["ok"] is True
+    assert json.loads(tools.hive_retire({"member": "tester"}, session_id=coord))["ok"] is True
     bud = json.loads(tools.hive_status({}, session_id=parent))["budget"]
-    assert bud["active"] == 4 and bud["free"] == 1 and bud["retired"] == 1
+    assert bud["active"] == 5 and bud["free"] == 1 and bud["retired"] == 1
     members_budget = json.loads(tools.hive_members({}, session_id=parent))["budget"]
     assert members_budget == bud

@@ -11,17 +11,19 @@ in one place and two different sessions never share one. Rows are only ever
 addressed by ``swarm_id``; a session's rows are invisible to every other
 session.
 
-The tree is the primary's, not the coordinator's: the chat session spawns
-every member of the first rank (one ``coordinator`` plus any number of
-``specialist`` peers), so they are siblings and address each other directly.
-The coordinator is first among equals — it plans the wave and closes it, it
-does not own the others' sessions. A peer at depth 1 may spawn its own
-``leaf``; that leaf is one level down (``DEPTH_LIMIT`` 2) and cannot spawn or
-address its parent's peers.
+One chat session is ONE wave: the ``primary`` (the chat) spawns exactly one
+``coordinator``, and the coordinator spawns the ``worker`` lanes itself — so
+workers are depth 2, siblings of each other, children of the coordinator
+(``DEPTH_LIMIT`` 2). The primary is silent: it is woken by its coordinator
+only, and no worker may address it; escalation goes up through the
+coordinator. A worker never spawns. If the primary deliberately skips a
+coordinator it registers ``specialist`` peers directly (depth 1); they may
+address the primary, and they do not spawn.
 
-Lifecycle (``roster.state``): ``active`` → ``idle`` (posted ``task_done``) →
-``sleeping`` (quiet for ``SLEEP_AFTER_SECONDS``) → ``retired`` (explicit
-``hive_retire``, or a failed session). An idle member keeps its slot and can
+Lifecycle (``roster.state``): ``active`` → ``idle`` (any host departure,
+``task_done`` and failures alike) → ``sleeping`` (quiet for
+``SLEEP_AFTER_SECONDS``) → ``retired`` (explicit ``hive_retire``, or a failed
+member past ``FAILED_GRACE_SECONDS``). An idle member keeps its slot and can
 be woken with ``delegate_task(action='continue', subagent_id=…)``; ``status``
 still carries the host's raw departure word for older readers.
 """
@@ -29,20 +31,23 @@ still carries the host's raw departure word for older readers.
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
+from pathlib import Path
 
-# ── roles: primary → peers (coordinator + specialists) → leaves ─────────────
+# ── roles: primary (chat) → coordinator → workers ──────────────────────────
 ROLE_PRIMARY = "primary"
 ROLE_COORDINATOR = "coordinator"
-ROLE_SPECIALIST = "specialist"
-ROLE_LEAF = "leaf"  # spawned by a peer, one level down; never spawns
+ROLE_SPECIALIST = "specialist"  # a peer the primary spawns only by skipping a coordinator
+ROLE_LEAF = "leaf"  # a WORKER: spawned by the coordinator, one level down, never spawns
 ROLE_ENGINEER = "engineer"  # alias of specialist
 ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER)
 DEPTH_LIMIT = 2
-# Hermes' hard ceiling on concurrent children (leaves included). The plugin
-# cannot count the host's children; it publishes the number so the primary can
-# see how many slots a wave would spend before spawning.
-CHILDREN_MAX = 5
+# Hermes' hard ceiling on concurrent children: one coordinator plus the five
+# workers it spawns. The plugin cannot count the host's children; it publishes
+# the number so the primary can see how many slots a wave would spend.
+CHILDREN_MAX = 6
+WORKERS_MAX = 5
 
 # ── lifecycle: a member is never silently gone ──────────────────────────────
 STATE_ACTIVE = "active"
@@ -54,6 +59,16 @@ STATES = (STATE_ACTIVE, STATE_IDLE, STATE_SLEEPING, STATE_RETIRED)
 LIVE_STATES = frozenset({STATE_ACTIVE, STATE_IDLE, STATE_SLEEPING})
 # Quiet for this long and the member is asleep, not merely idle.
 SLEEP_AFTER_SECONDS = 600
+# A failed member keeps its slot this long before the sweep retires it: long
+# enough to be woken with a corrected brief, short enough not to brick a room.
+FAILED_GRACE_SECONDS = 3600
+# A pending slot nobody claimed is a plan mistake, not a promise: after this
+# long the sweep closes it so the room is not held hostage by a stale plan.
+PENDING_SLOT_TTL = 1800
+# Pending-slot and note caps for one status payload: 306 planned slots used to
+# come back as 1.26 MB of tool result, which is worse than a summary.
+SLOT_CAP = 20
+NOTE_CAP = 20
 
 # Enum value (or familiar alias) -> canonical role. Anything else is a lane
 # label (`java-1`, `tester`) and belongs to a specialist.
@@ -66,6 +81,8 @@ ROLE_ALIASES = {
     "specialist": ROLE_SPECIALIST,
     "engineer": ROLE_SPECIALIST,
     "leaf": ROLE_LEAF,
+    "worker": ROLE_LEAF,  # the coordinator's lane is the leaf rank
+    "helper": ROLE_LEAF,
 }
 
 KINDS = (
@@ -119,6 +136,7 @@ CREATE TABLE IF NOT EXISTS roster (
     last_seen_ts REAL,
     PRIMARY KEY (swarm_id, child_session)
 );
+CREATE INDEX IF NOT EXISTS idx_roster_child ON roster(child_session);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     swarm_id TEXT NOT NULL,
@@ -170,15 +188,74 @@ CREATE INDEX IF NOT EXISTS idx_slots_swarm ON slots(swarm_id, status, slot_id);
 """
 
 
+# The WAL switch, the schema and the migration are a ONE-TIME, per-process job
+# per database file: running ``PRAGMA journal_mode=WAL`` + ``executescript`` on
+# every connect makes concurrent children race the same write lock, and the
+# losers get "database is locked" at exactly the moment a child is starting.
+_INIT_LOCK = threading.Lock()
+_INITIALIZED: set[str] = set()
+_INIT_ATTEMPTS = 6
+
+
+def _ephemeral(path: str) -> bool:
+    """An in-memory database has no shared file: every connection is its own."""
+    return not path or path in (":memory:", "file::memory:") or ":memory:" in path
+
+
+def _init_key(path: str) -> str:
+    try:
+        return str(Path(path).resolve())
+    except Exception:
+        return path
+
+
+def _initialize(conn: sqlite3.Connection) -> None:
+    """WAL + schema + migration, retried while another writer holds the lock."""
+    last: Exception | None = None
+    for attempt in range(_INIT_ATTEMPTS):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+            _ensure_role_columns(conn)
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) and "busy" not in str(exc):
+                raise
+            last = exc
+            time.sleep(0.02 * (attempt + 1))
+    raise last if last else sqlite3.OperationalError("bus initialization failed")
+
+
 def connect(path: str) -> sqlite3.Connection:
-    """Open the bus database: WAL so readers and writers coexist."""
+    """Open the bus database; the first open of a file also prepares it.
+
+    ``connect`` itself only sets the per-connection pragmas. WAL switching,
+    schema creation and the column migration happen once per process per
+    resolved path, under a lock, so a spawn burst cannot contend for the write
+    lock (see ``_INIT_LOCK``).
+    """
     conn = sqlite3.connect(path, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(SCHEMA)
-    _ensure_role_columns(conn)
+    if _ephemeral(path):
+        _initialize(conn)
+        return conn
+    key = _init_key(path)
+    if key not in _INITIALIZED:
+        with _INIT_LOCK:
+            if key not in _INITIALIZED:
+                _initialize(conn)
+                _INITIALIZED.add(key)
+                return conn
+    # A cached path still has to be a usable bus: if the file was deleted or
+    # replaced behind the cache, repair it once instead of trusting the cache.
+    try:
+        conn.execute("SELECT 1 FROM swarms LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        with _INIT_LOCK:
+            _initialize(conn)
+            _INITIALIZED.add(key)
     return conn
 
 
@@ -514,12 +591,13 @@ def touch_member(conn: sqlite3.Connection, swarm_id: str, child_session: str) ->
 
 
 def effective_state(state: str, last_seen_ts: float | None, now: float | None = None) -> str:
-    """The state a reader should see: quiet long enough counts as sleeping.
+    """The state a reader should see: a QUIET IDLE member counts as sleeping.
 
     Derived, not stored, so a read-only surface (the board) can show a nap
-    without opening a write transaction. ``sweep_lifecycle`` persists it.
+    without opening a write transaction. ``sweep_lifecycle`` persists it. An
+    ``active`` member is never reported asleep: it is executing.
     """
-    if state in (STATE_ACTIVE, STATE_IDLE) and last_seen_ts:
+    if state == STATE_IDLE and last_seen_ts:
         if (now or _now()) - float(last_seen_ts) > SLEEP_AFTER_SECONDS:
             return STATE_SLEEPING
     return state
@@ -528,23 +606,55 @@ def effective_state(state: str, last_seen_ts: float | None, now: float | None = 
 def sweep_lifecycle(
     conn: sqlite3.Connection, swarm_id: str, now: float | None = None
 ) -> int:
-    """Persist the idle/sleep transition for members quiet > SLEEP_AFTER_SECONDS."""
+    """Persist the three lifecycle transitions a clock can make.
+
+    1. ``idle`` → ``sleeping`` after ``SLEEP_AFTER_SECONDS`` of quiet. Never
+       ``active``: a lane that is working is not asleep, and calling it asleep
+       is how the same lane gets run twice.
+    2. A failed/interrupted departure → ``retired`` after
+       ``FAILED_GRACE_SECONDS``: the slot is kept for a while (a corrected
+       brief can wake it), then released.
+    3. A pending slot nobody claimed → ``departed`` after ``PENDING_SLOT_TTL``,
+       so a plan mistake cannot hold a child slot or the coordinator election.
+    """
     now = now or _now()
-    cur = conn.execute(
-        "UPDATE roster SET state='sleeping'"
-        " WHERE swarm_id=? AND state IN ('active','idle')"
+    quiet = (
         " AND COALESCE(last_seen_ts, started_ts) IS NOT NULL"
-        " AND ? - COALESCE(last_seen_ts, started_ts) > ?",
-        (swarm_id, now, SLEEP_AFTER_SECONDS),
+        " AND ? - COALESCE(last_seen_ts, started_ts) > ?"
     )
+    moved = conn.execute(
+        "UPDATE roster SET state='sleeping' WHERE swarm_id=? AND state='idle'" + quiet,
+        (swarm_id, now, SLEEP_AFTER_SECONDS),
+    ).rowcount or 0
+    failed = ",".join("?" * len(FAILED_STATUSES))
+    moved += conn.execute(
+        "UPDATE roster SET state='retired', status='departed', stopped_ts=?"
+        " WHERE swarm_id=? AND state IN ('idle','sleeping')"
+        f" AND lower(status) IN ({failed})" + quiet,
+        (now, swarm_id, *tuple(FAILED_STATUSES), now, FAILED_GRACE_SECONDS),
+    ).rowcount or 0
+    moved += conn.execute(
+        "UPDATE slots SET status='departed' WHERE swarm_id=? AND status='pending'"
+        " AND ? - created_ts > ?",
+        (swarm_id, now, PENDING_SLOT_TTL),
+    ).rowcount or 0
     conn.commit()
-    return int(cur.rowcount or 0)
+    return int(moved)
 
 
 def retire_member(
-    conn: sqlite3.Connection, swarm_id: str, child_session: str, summary: str | None = None
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    summary: str | None = None,
+    holders: tuple[str, ...] | list[str] = (),
 ) -> bool:
-    """Retire one member explicitly: its slot is released, its session is gone."""
+    """Retire one member explicitly: its slot, its claims and its session are gone.
+
+    ``holders`` are the sender labels this session may have claimed under
+    (``"backend ab12cd34"``); deleting them in the same transaction means a
+    retired lane never leaves an hour-long lock behind on the files it held.
+    """
     row = member_row(conn, swarm_id, child_session)
     if row is None:
         return False
@@ -554,8 +664,39 @@ def retire_member(
         " WHERE swarm_id=? AND child_session=?",
         (_now(), _now(), (summary or "")[:1000] or None, swarm_id, child_session),
     )
+    names = tuple(h for h in holders if h)
+    if names:
+        conn.execute(
+            "DELETE FROM claims WHERE swarm_id=? AND holder IN"
+            f" ({','.join('?' * len(names))})",
+            (swarm_id, *names),
+        )
     conn.commit()
     return bool(cur.rowcount)
+
+
+def cancel_slot(conn: sqlite3.Connection, swarm_id: str, slot_id: int) -> dict | None:
+    """Close a pending slot that will never be spawned.
+
+    Only ``pending`` slots can be cancelled: an ``active`` one already has a
+    child session, and that is retired by session, not by slot.
+    """
+    row = conn.execute(
+        "SELECT slot_id, role, role_kind, status FROM slots WHERE swarm_id=? AND slot_id=?",
+        (swarm_id, int(slot_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    if row["status"] != "pending":
+        return {"slot_id": row["slot_id"], "role": row["role"], "status": row["status"],
+                "cancelled": False}
+    conn.execute(
+        "UPDATE slots SET status='departed' WHERE swarm_id=? AND slot_id=? AND status='pending'",
+        (swarm_id, row["slot_id"]),
+    )
+    conn.commit()
+    return {"slot_id": row["slot_id"], "role": row["role"],
+            "role_kind": row["role_kind"], "status": "departed", "cancelled": True}
 
 
 def budget(conn: sqlite3.Connection, swarm_id: str) -> dict:
@@ -563,8 +704,9 @@ def budget(conn: sqlite3.Connection, swarm_id: str) -> dict:
 
     ``active`` counts every member that still holds a slot (running, idle or
     asleep) — the ceiling is about children the tree has, and an idle peer is
-    exactly the slot the owner's rule says not to waste. ``free`` is what is
-    left to spawn with; the plugin only publishes it, it cannot enforce it.
+    exactly the slot the owner's rule says not to waste. ``pending`` is the
+    planned-but-not-spawned slots: they are not spent yet, but they are
+    accounted for, so ``free`` is what is left after BOTH.
     """
     rows = conn.execute(
         "SELECT role, role_kind, state FROM roster WHERE swarm_id=?", (swarm_id,)
@@ -576,11 +718,18 @@ def budget(conn: sqlite3.Connection, swarm_id: str) -> dict:
         if kind_of_member(r["role"] or "", r["role_kind"]) == ROLE_LEAF
     )
     running = sum(1 for r in live if r["state"] == STATE_ACTIVE)
+    pending = int(
+        conn.execute(
+            "SELECT COUNT(*) AS n FROM slots WHERE swarm_id=? AND status='pending'",
+            (swarm_id,),
+        ).fetchone()["n"]
+    )
     return {
         "children_max": CHILDREN_MAX,
         "active": len(live),
+        "pending": pending,
         "leaves": leaves,
-        "free": max(0, CHILDREN_MAX - len(live)),
+        "free": max(0, CHILDREN_MAX - len(live) - pending),
         "running": running,
         "idle": sum(1 for r in live if r["state"] == STATE_IDLE),
         "sleeping": sum(1 for r in live if r["state"] == STATE_SLEEPING),
@@ -588,18 +737,34 @@ def budget(conn: sqlite3.Connection, swarm_id: str) -> dict:
     }
 
 
-# Departure is a lifecycle event, not a deletion: a child that finished (or
-# was interrupted) is `idle` — its slot is kept and it can be woken with
-# delegate_task(continue). A child that failed never returned: `retired`.
+# Departure is a lifecycle event, not a deletion: every departure — finished,
+# failed, interrupted, cancelled — lands in `idle`, which keeps the slot and
+# can be woken with delegate_task(continue). `retired` is reached by an
+# explicit hive_retire or by the grace window in sweep_lifecycle, never because
+# a host word looked terminal.
 FAILED_STATUSES = frozenset(
-    {"failed", "error", "errored", "timeout", "timed_out", "cancelled", "canceled", "killed"}
+    {
+        "failed",
+        "error",
+        "errored",
+        "timeout",
+        "timed_out",
+        "cancelled",
+        "canceled",
+        "killed",
+        "interrupted",
+    }
 )
 
 
 def departure_state(status: str) -> str:
-    """Lifecycle state a host departure word maps to."""
-    low = (status or "").strip().lower()
-    return STATE_RETIRED if low in FAILED_STATUSES else STATE_IDLE
+    """Lifecycle state a host departure word maps to: always ``idle``.
+
+    The host's word rides in ``roster.status`` (the board and ``hive_members``
+    still show it); the slot is kept either way, so a failed child can be
+    corrected and resumed instead of leaving a hole in a 5-slot wave.
+    """
+    return STATE_IDLE
 
 
 def depart_child(
@@ -1091,12 +1256,27 @@ def finish_slot(
     return int(cur.rowcount or 0)
 
 
-def slots(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
-    rows = conn.execute(
+def slots(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    status: str | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """The room's spawn plan, oldest first; ``status``/``limit`` narrow it."""
+    sql = (
         "SELECT slot_id, role, role_kind, goal, brief, status, child_session, created_ts, claimed_ts"
-        " FROM slots WHERE swarm_id=? ORDER BY slot_id ASC",
-        (swarm_id,),
-    ).fetchall()
+        " FROM slots WHERE swarm_id=?"
+    )
+    params: list = [swarm_id]
+    if status:
+        sql += " AND status=?"
+        params.append(status)
+    sql += " ORDER BY slot_id ASC"
+    if limit:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    rows = conn.execute(sql, params).fetchall()
     now = _now()
     out = []
     for r in rows:
@@ -1138,9 +1318,18 @@ def note_list(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True) -> dict:
-    # A read-only surface (the desktop board) passes sweep_claims=False: the
-    # sleep transition is then derived per row instead of written.
+def note_count(conn: sqlite3.Connection, swarm_id: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM notes WHERE swarm_id=?", (swarm_id,)
+    ).fetchone()
+    return int(row["n"])
+
+
+def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = False) -> dict:
+    # Reads are reads: sweeping deletes expired claims and moves lifecycle
+    # states, so it belongs to the write paths (claim, register, retire) and to
+    # an explicit ``sweep_claims=True``. Defaulting to False is what stops
+    # hive_status/hive_members from deleting rows a caller only asked to see.
     if sweep_claims:
         sweep_lifecycle(conn, swarm_id)
     members = roster(conn, swarm_id)
@@ -1171,7 +1360,13 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
     members.sort(key=lambda m: (order.get(m["state"], 2), -(m["started_ts"] or 0)))
     active = [m for m in members if m["state"] == STATE_ACTIVE]
     live = [m for m in members if m["state"] != STATE_RETIRED]
-    plan = slots(conn, swarm_id)
+    pending_plan = slots(conn, swarm_id, status="pending", limit=SLOT_CAP)
+    pending_total = int(
+        conn.execute(
+            "SELECT COUNT(*) AS n FROM slots WHERE swarm_id=? AND status='pending'",
+            (swarm_id,),
+        ).fetchone()["n"]
+    )
 
     def _node(m: dict | None, role: str) -> dict | None:
         if m is None:
@@ -1194,12 +1389,16 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
     # them the elected coordinator), and each peer may have leaves of its own.
     peers = [m for m in members if m.get("depth") == 1 and m["state"] != STATE_RETIRED]
     leaves = [m for m in members if m.get("depth") == 2 and m["state"] != STATE_RETIRED]
-    coord_member = next(
-        (m for m in peers if m["role_kind"] == ROLE_COORDINATOR and m["state"] == STATE_ACTIVE),
-        None,
-    ) or next((m for m in peers if m["role_kind"] == ROLE_COORDINATOR), None)
+    # ONE election rule for the whole payload: the room's coordinator is
+    # ``coordinator_session`` (oldest live direct child of the primary), not
+    # "any active coordinator row" — otherwise the tree and the wake scope can
+    # name two different sessions.
+    coord_id = coordinator_session(conn, swarm_id)
+    coord_member = next((m for m in peers if m["child_session"] == coord_id), None)
     specialists = [
-        m for m in peers if m["role_kind"] == ROLE_SPECIALIST and m is not coord_member
+        m
+        for m in peers
+        if m["child_session"] != coord_id and m["role_kind"] == ROLE_SPECIALIST
     ]
     tree = {
         "primary": {
@@ -1219,22 +1418,28 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
         "specialists": [_node(m, ROLE_SPECIALIST) for m in specialists],
         "leaves": [_node(m, ROLE_LEAF) for m in leaves],
         "depth": DEPTH_LIMIT,
-        "model": "peers",  # the coordinator is first among equals, not a hub
+        "model": "coordinator",  # the coordinator owns the wave; the primary is silent
     }
 
+    notes = note_list(conn, swarm_id)
     return {
         "swarm_id": swarm_id,
         "parent_session": parent,
         "members_total": len(members),
         "members_active": len(active),
         "members_live": len(live),
-        "members_pending": len([s for s in plan if s["status"] == "pending"]),
+        "members_pending": pending_total,
         "budget": budget(conn, swarm_id),
         "roster": members,
-        "slots": plan,
+        # Bounded: a status payload is read by a model, so a 306-slot plan must
+        # not become 1.26 MB. Pending slots only, capped, with the true total.
+        "slots": pending_plan,
+        "slots_total": pending_total,
+        "slots_truncated": max(0, pending_total - len(pending_plan)),
         "recent": recent(conn, swarm_id),
         "claims": open_claims(conn, swarm_id, sweep=sweep_claims),
-        "notes": note_list(conn, swarm_id),
+        "notes": notes[:NOTE_CAP],
+        "notes_total": len(notes),
         "unread": unread,
         "cursors": cursors,
         "tree": tree,

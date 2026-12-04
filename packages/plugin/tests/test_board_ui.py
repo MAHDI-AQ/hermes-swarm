@@ -69,10 +69,19 @@ def server(room):
         board.stop()
 
 
-def _get(port: int, path: str, headers: dict | None = None):
-    req = urllib.request.Request(  # noqa: S310 — loopback only
-        f"http://127.0.0.1:{port}{path}", headers=headers or {}
-    )
+def _token() -> str:
+    """The running server's per-start token (the fixture starts it in-process)."""
+    return str(_load("board_server").info().get("token") or "")
+
+
+def _get(port: int, path: str, headers: dict | None = None, token: str | None = None):
+    """One authenticated GET; ``token=None`` means "the running server's"."""
+    key = _token() if token is None else token
+    sep = "&" if "?" in path else "?"
+    url = f"http://127.0.0.1:{port}{path}"
+    if key:
+        url += f"{sep}k={key}"
+    req = urllib.request.Request(url, headers=headers or {})  # noqa: S310 — loopback only
     with urllib.request.urlopen(req, timeout=6) as resp:
         return resp.status, resp.headers, resp.read().decode("utf-8")
 
@@ -109,9 +118,10 @@ def test_canvas_sends_no_store_and_survives_head(server):
     _, started = server
     conn = http.client.HTTPConnection("127.0.0.1", started["port"], timeout=5)
     try:
-        conn.request("HEAD", "/canvas")
+        conn.request("HEAD", f"/canvas?k={_token()}")
         resp = conn.getresponse()
         assert resp.status == 200
+        assert resp.getheader("Cache-Control") == "no-store"
         assert resp.read() == b""
     finally:
         conn.close()
@@ -127,8 +137,9 @@ DOC_SWARM = {"id", "short", "parent", "parent_short"}
 DOC_VIEWER = {"session", "child", "role", "is_primary", "is_coordinator", "unread", "last_read"}
 DOC_STATUS = {"members_active", "members_total", "members_pending", "head_seq", "message_count"}
 DOC_COUNTS = {"messages", "members", "active", "pending", "claims", "notes"}
-DOC_MEMBER = {"session", "child", "role", "status", "status_raw", "goal", "unread",
-              "last_read", "last_seen_s", "last_seen_ts", "started_ts", "stopped_ts", "summary"}
+DOC_MEMBER = {"session", "child", "role", "status", "status_raw", "state", "parent_session",
+              "goal", "unread", "last_read", "last_seen_s", "last_seen_ts", "started_ts",
+              "stopped_ts", "summary"}
 DOC_MESSAGE = {"seq", "sender", "sender_session", "sender_role", "kind", "subject",
                "body", "to", "ts"}
 DOC_CLAIM = {"item", "holder", "expires_in"}
@@ -170,15 +181,98 @@ def test_state_refuses_a_non_loopback_host(server):
     assert denied.value.code == 403
 
 
-def test_opaque_origin_is_echoed_for_the_sandboxed_frame(server):
-    """"SandboxedFrame has no allow-same-origin: its fetch carries Origin: null."""
+def test_no_cors_grant_for_any_origin(server):
+    """Loopback is reachable by any web page, so CORS never grants a read.
+
+    ``Origin: null`` (what a sandboxed frame on another site sends) used to be
+    echoed; it is not any more. The token, not the browser's origin, is the
+    authorisation.
+    """
     _, started = server
     status, headers, _ = _get(started["port"], "/state", headers={"Origin": "null"})
     assert status == 200
-    assert headers.get("Access-Control-Allow-Origin") == "null"
-    # a named external origin gets no grant
+    assert headers.get("Access-Control-Allow-Origin") is None
+    assert headers.get("Access-Control-Allow-Credentials") is None
     _, plain, _ = _get(started["port"], "/state", headers={"Origin": "https://evil.example"})
     assert plain.get("Access-Control-Allow-Origin") is None
+
+
+def test_canvas_refuses_to_be_framed(server):
+    _, started = server
+    _, headers, _ = _get(started["port"], "/canvas")
+
+    assert headers.get("X-Frame-Options") == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in (headers.get("Content-Security-Policy") or "")
+
+
+# ── token gate ───────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("path", ["/state", "/canvas", "/health", "/events"])
+def test_every_route_requires_the_token(server, path):
+    """A page that scans loopback finds the port and still gets nothing."""
+    _, started = server
+    for supplied in ("", "not-the-token"):
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _get(started["port"], path, token=supplied)
+        assert denied.value.code == 403
+        body = json.loads(denied.value.read().decode("utf-8"))
+        assert body["ok"] is False and "token" in body["error"]
+
+
+def test_token_is_accepted_as_a_header(server):
+    _, started = server
+    status, _, body = _get(
+        started["port"], "/state", headers={"X-Swarm-Token": _token()}, token=""
+    )
+    assert status == 200
+    assert json.loads(body)["ok"] is True
+
+
+def test_host_header_cannot_smuggle_a_second_name(server):
+    """``127.0.0.1:PORT, evil.example`` used to rsplit down to a loopback name."""
+    _, started = server
+    port = started["port"]
+    for hostile in (
+        f"127.0.0.1:{port}, evil.example",
+        f"127.0.0.1:{port} evil.example",
+        f"127.0.0.1:{port}:80",
+        f"[::1]:{port}]evil",
+        "evil.example",
+    ):
+        with pytest.raises(urllib.error.HTTPError) as denied:
+            _get(port, "/state", headers={"Host": hostile})
+        assert denied.value.code == 403
+
+
+def test_health_carries_pid_port_started_at_version(server):
+    _, started = server
+    status, _, body = _get(started["port"], "/health")
+    payload = json.loads(body)
+
+    assert status == 200
+    assert set(payload) == {"ok", "pid", "port", "started_at", "version"}
+    assert payload["ok"] is True
+    assert payload["port"] == started["port"]
+    assert payload["pid"] == started["pid"]
+    assert payload["started_at"] == started["started_at"]
+    assert payload["version"] == _load("board_server").API_VERSION
+
+
+def test_port_file_is_published_with_the_token_and_removed_on_stop(room):
+    board = _load("board_server")
+    started = board.start()
+    try:
+        published = json.loads(board.state_path().read_text(encoding="utf-8"))
+        assert published["pid"] == started["pid"]
+        assert published["port"] == started["port"]
+        assert published["token"] == started["token"]
+        assert published["started_at"] == started["started_at"]
+        for key in ("canvas_url", "state_url", "events_url"):
+            assert f"k={started['token']}" in published[key]
+    finally:
+        board.stop()
+    assert not board.state_path().exists()
 
 
 # ── /events ──────────────────────────────────────────────────────────────────
@@ -208,7 +302,7 @@ def test_events_streams_a_state_frame_when_head_moves(server):
     board, started = server
     conn = http.client.HTTPConnection("127.0.0.1", started["port"], timeout=6)
     try:
-        conn.request("GET", "/events")
+        conn.request("GET", f"/events?k={_token()}")
         resp = conn.getresponse()
         assert resp.status == 200
         assert "text/event-stream" in resp.getheader("Content-Type", "")
@@ -244,7 +338,7 @@ def test_events_head_does_not_stream_rows(server):
     _, started = server
     conn = http.client.HTTPConnection("127.0.0.1", started["port"], timeout=6)
     try:
-        conn.request("GET", "/events")
+        conn.request("GET", f"/events?k={_token()}")
         resp = conn.getresponse()
         frame = _frames(resp, 1)[0][1]
         assert "messages" not in frame

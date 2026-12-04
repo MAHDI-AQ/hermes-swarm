@@ -26,11 +26,11 @@
               │  BOARD: messages · notes · claims · slots    │
               │  swarm_id = primary session id               │
               └──────────────────┬───────────────────────────┘
-                                 │ GET /state, GET /canvas
+                                 │ GET /state?k=<token>
                                  ▼
               ┌──────────────────────────────────────────────┐
               │  DESKTOP: page /swarm · right pane · chip    │
-              │  SandboxedFrame, no app privileges           │
+              │  reads /state natively, no embedded frame     │
               └──────────────────────────────────────────────┘
 ```
 
@@ -153,12 +153,17 @@ parenting, and every peer keeps its own.
 ## Desktop half
 
 `packages/desktop/plugin.js` registers three things: a route `/swarm`, a right pane docked 560 px, and a status chip.
-All three embed the same canvas — `GET /canvas` from `board_server.py`, served on `127.0.0.1` with a random port written
-to plugin-data, inside a `SandboxedFrame` with `allow-scripts allow-forms` and no app privileges. The chip polls
-`GET /state` every 3 s for `{ running, working, run }`.
+All three render **native** Hermes UI over one proxied read: `ctx.rest('/state')`, which the gateway routes to
+`packages/plugin/dashboard/plugin_api.py`, which in turn makes one authenticated loopback GET against
+`board_server.py`. Nothing is embedded in a frame.
 
-The frame cannot read the app, write the clipboard and open windows on its own: any such action travels as a
-`postMessage` that `plugin.js` performs only on a real click.
+The board page at `GET /canvas` still exists, but only as a dev/browser surface (`python
+packages/plugin/board_server.py --dev` opens it): the desktop does not mount it, it refuses to be framed
+(`frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`), and it is served under the same per-start token as every
+other route. See `docs/BOARD-API.md` for the wire and the token model.
+
+Anything the desktop performs on the user's behalf (clipboard, opening a link) is a real UI action in `plugin.js`, not
+a capability granted to a page.
 
 ## What we take from the Antigravity swarm, and what we drop
 
@@ -174,7 +179,7 @@ The frame cannot read the app, write the clipboard and open windows on its own: 
 
 | drop | why |
 |---|---|
-| MCP control plane + Node sidecar | Hermes calls its own tools in-process; two transports is two bugs |
-| Bearer capability tokens, `403` fences | the bus is a file on one machine, not a network service |
+| MCP **control plane** (HTTP, 7 tools) + Node sidecar | the in-process tools are the swarm's only transport: one auth model, one error shape. A **minimal stdio MCP** (`packages/mcp`, 8 tools) ships for external clients that cannot call Hermes tools — no HTTP, no control plane, no sidecar, and nothing in the swarm depends on it |
+| Bearer `cap_v1.*` capability tokens | no capability model to carry: the loopback server mints one per-start token for its own reads (`docs/BOARD-API.md` §Security), and the board is a file on one machine, not a network service |
 | Antigravity as coordinator | this project exists because Hermes is the coordinator |
 | token/TPS telemetry in v1 | the data exists in `state.db`; it lands after the board is honest |
