@@ -78,20 +78,32 @@ def enable_plugin(text: str) -> str:
         raise SystemExit("plugins.enabled and plugins.disabled must both exist")
     en_i, en_j = en
     entry = f"    - {ID}\n"
-    if entry in lines[en_i + 1:en_j]:
-        return text
-    lines.insert(en_j, entry)
+    if entry not in lines[en_i + 1:en_j]:
+        lines.insert(en_j, entry)
     # remove from disabled, if present
     dis = _list_bounds(lines, "disabled")
     if dis is not None:
         dis_i, dis_j = dis
         lines = [l for k, l in enumerate(lines) if not (dis_i < k < dis_j and l.strip() == f"- {ID}")]
-    # entries.hermes-swarm.board_server: true
+    # entries.<id>.board_server: true — the desktop half has no board without it.
+    # This must run whether or not the plugin was already enabled.
     ent = _entries_bounds(lines)
     if ent is not None:
         e_i, e_j = ent
         if not any(l.startswith(f"    {ID}:") for l in lines[e_i + 1:e_j]):
             lines.insert(e_j, f"    {ID}:\n      board_server: true\n")
+        else:
+            for k in range(e_i + 1, e_j):
+                if lines[k].startswith(f"    {ID}:"):
+                    m = k + 1
+                    while m < e_j and lines[m].startswith("      ") and not lines[m].strip().startswith("board_server:"):
+                        m += 1
+                    if m < e_j and lines[m].strip().startswith("board_server:"):
+                        if lines[m].strip() != "board_server: true":
+                            lines[m] = "      board_server: true\n"
+                    else:
+                        lines.insert(m, "      board_server: true\n")
+                    break
     return "".join(lines)
 
 
