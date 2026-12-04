@@ -320,15 +320,15 @@ def test_registration_declares_manifest_surface():
     init.register(Ctx())
     tool_names = [t[0] for t in recorded["tools"]]
     assert tool_names == [
-        "swarm_post",
-        "swarm_inbox",
-        "swarm_board",
-        "swarm_claim",
-        "swarm_status",
-        "swarm_register",
-        "swarm_members",
-        "swarm_retire",
-        "swarm_wake",
+        "hive_post",
+        "hive_inbox",
+        "hive_board",
+        "hive_claim",
+        "hive_status",
+        "hive_register",
+        "hive_members",
+        "hive_retire",
+        "hive_wake",
     ]
     assert all(t[1] == "swarm-bus" for t in recorded["tools"])
     assert all(callable(t[3]) for t in recorded["tools"])
@@ -344,15 +344,15 @@ def test_registration_declares_manifest_surface():
 
     # schemas match the registered handlers one-to-one
     by_name = {
-        "swarm_post": schemas.SWARM_POST,
-        "swarm_inbox": schemas.SWARM_INBOX,
-        "swarm_board": schemas.SWARM_BOARD,
-        "swarm_claim": schemas.SWARM_CLAIM,
-        "swarm_status": schemas.SWARM_STATUS,
-        "swarm_register": schemas.SWARM_REGISTER,
-        "swarm_members": schemas.SWARM_MEMBERS,
-        "swarm_retire": schemas.SWARM_RETIRE,
-        "swarm_wake": schemas.SWARM_WAKE,
+        "hive_post": schemas.SWARM_POST,
+        "hive_inbox": schemas.SWARM_INBOX,
+        "hive_board": schemas.SWARM_BOARD,
+        "hive_claim": schemas.SWARM_CLAIM,
+        "hive_status": schemas.SWARM_STATUS,
+        "hive_register": schemas.SWARM_REGISTER,
+        "hive_members": schemas.SWARM_MEMBERS,
+        "hive_retire": schemas.SWARM_RETIRE,
+        "hive_wake": schemas.SWARM_WAKE,
     }
     for name, _, schema, _ in recorded["tools"]:
         assert schema is by_name[name]
@@ -364,7 +364,7 @@ def test_registration_declares_manifest_surface():
 
 def test_handlers_resolve_roles_without_swarm():
     tools = _load("tools")
-    out = json.loads(tools.swarm_status({}, session_id="ghost-session"))
+    out = json.loads(tools.hive_status({}, session_id="ghost-session"))
     assert out["ok"] is False and "no active swarm" in out["error"]
 
 
@@ -402,10 +402,10 @@ def test_helper_joins_the_parent_room(tmp_path, monkeypatch):
         c.close()
     # the lead can post and its helper can read it — same room end to end
     posted = json.loads(
-        tools.swarm_post({"kind": "directive", "body": "build the parser"}, session_id=lead)
+        tools.hive_post({"kind": "directive", "body": "build the parser"}, session_id=lead)
     )
     assert posted["ok"] is True and posted["swarm_id"] == parent
-    box = json.loads(tools.swarm_inbox({}, session_id="sess-helper-1"))
+    box = json.loads(tools.hive_inbox({}, session_id="sess-helper-1"))
     assert box["ok"] is True and box["count"] == 1
 
 
@@ -423,23 +423,23 @@ def test_handler_flow_parent_and_children(tmp_path, monkeypatch):
         child_subagent_id="sub-b", child_role="writer", child_goal="record",
     )
     posted = json.loads(
-        tools.swarm_post(
+        tools.hive_post(
             {"kind": "finding", "subject": "Ore", "body": "vein found"}, session_id=child_a
         )
     )
     assert posted["ok"] is True
-    box = json.loads(tools.swarm_inbox({}, session_id=child_b))
+    box = json.loads(tools.hive_inbox({}, session_id=child_b))
     assert box["ok"] is True and box["count"] == 1
-    assert json.loads(tools.swarm_inbox({}, session_id=child_b))["count"] == 0
-    claimed = json.loads(tools.swarm_claim({"action": "claim", "item": "north"}, session_id=child_a))
+    assert json.loads(tools.hive_inbox({}, session_id=child_b))["count"] == 0
+    claimed = json.loads(tools.hive_claim({"action": "claim", "item": "north"}, session_id=child_a))
     assert claimed["ok"] is True
-    rival = json.loads(tools.swarm_claim({"action": "claim", "item": "north"}, session_id=child_b))
+    rival = json.loads(tools.hive_claim({"action": "claim", "item": "north"}, session_id=child_b))
     assert rival["ok"] is False
     noted = json.loads(
-        tools.swarm_board({"action": "set", "key": "route", "value": "north"}, session_id=child_a)
+        tools.hive_board({"action": "set", "key": "route", "value": "north"}, session_id=child_a)
     )
     assert noted["ok"] is True
-    status = json.loads(tools.swarm_status({}, session_id=parent))
+    status = json.loads(tools.hive_status({}, session_id=parent))
     assert status["ok"] is True and status["members_active"] == 2
     assert sorted(m["child"] for m in status["roster"]) == ["ion-aaaa", "ion-bbbb"]
     # mail notice appended to a plain tool result for the child with unread mail
@@ -460,7 +460,7 @@ def test_handler_flow_parent_and_children(tmp_path, monkeypatch):
     # own tools never get the notice
     assert (
         init._on_transform_tool_result(
-            tool_name="swarm_post", args={}, result="ok", session_id=child_b, status="ok"
+            tool_name="hive_post", args={}, result="ok", session_id=child_b, status="ok"
         )
         is None
     )
@@ -469,7 +469,7 @@ def test_handler_flow_parent_and_children(tmp_path, monkeypatch):
         parent_session_id=parent, child_session_id=child_a,
         child_role="scout", child_summary="mapped north", child_status="completed",
     )
-    status2 = json.loads(tools.swarm_status({}, session_id=parent))
+    status2 = json.loads(tools.hive_status({}, session_id=parent))
     assert status2["members_active"] == 1
     assert any(str(n.get("key", "")).startswith("departed:") for n in status2["notes"])
 
@@ -513,7 +513,7 @@ def test_parent_poke_is_need_decision_only_and_active_gated(tmp_path, monkeypatc
     assert line.startswith("[swarm] ") and "\n" not in line and len(line) <= 300
     assert "1 needs decision" in line and "need_decision" in line
     # once the parent reads, both notices go quiet
-    box = json.loads(tools.swarm_inbox({}, session_id=parent))
+    box = json.loads(tools.hive_inbox({}, session_id=parent))
     assert box["ok"] is True and box["count"] >= 1
     assert (
         init._on_transform_tool_result(

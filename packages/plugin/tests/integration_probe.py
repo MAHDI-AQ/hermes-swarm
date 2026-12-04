@@ -54,11 +54,11 @@ def main() -> None:
         from tools.registry import registry
 
         scope = manager.scope_key
-        for tool in ("swarm_post", "swarm_inbox", "swarm_board", "swarm_claim", "swarm_status"):
+        for tool in ("hive_post", "hive_inbox", "hive_board", "hive_claim", "hive_status"):
             entry = registry.get_entry(tool, scope=scope)
             assert entry is not None, f"tool missing: {tool}"
         assert {
-            "swarm_post", "swarm_inbox", "swarm_board", "swarm_claim", "swarm_status"
+            "hive_post", "hive_inbox", "hive_board", "hive_claim", "hive_status"
         } <= set(manager._plugin_tool_names)
         for hook in ("subagent_start", "subagent_stop", "transform_tool_result", "pre_llm_call"):
             assert manager._hooks.get(hook), f"hook missing: {hook}"
@@ -81,7 +81,7 @@ def main() -> None:
 
         posted = json.loads(
             registry.dispatch(
-                "swarm_post",
+                "hive_post",
                 {"kind": "finding", "subject": "Ore vein", "body": "north wall"},
                 session_id="probe-child-a",
                 task_id="task-a",
@@ -91,7 +91,7 @@ def main() -> None:
         assert posted.get("swarm_id") == "probe-parent", posted
 
         box = json.loads(
-            registry.dispatch("swarm_inbox", {}, session_id="probe-child-b", task_id="task-b")
+            registry.dispatch("hive_inbox", {}, session_id="probe-child-b", task_id="task-b")
         )
         assert box.get("ok") is True and box.get("count") == 1, box
         assert box["messages"][0]["subject"] == "Ore vein"
@@ -104,56 +104,56 @@ def main() -> None:
             child_role="leaf", child_goal="nested helper work",
         )
         status_grand = json.loads(
-            registry.dispatch("swarm_status", {}, session_id="probe-grand", task_id="task-g")
+            registry.dispatch("hive_status", {}, session_id="probe-grand", task_id="task-g")
         )
         assert status_grand.get("ok") is True, status_grand
         assert status_grand.get("swarm_id") == "probe-parent", status_grand
         assert json.loads(
-            registry.dispatch("swarm_inbox", {}, session_id="probe-grand", task_id="task-g")
+            registry.dispatch("hive_inbox", {}, session_id="probe-grand", task_id="task-g")
         ).get("count") == 0, "grandchild must not inherit pre-join backlog"
         # mail sent after it joined does arrive
         registry.dispatch(
-            "swarm_post",
+            "hive_post",
             {"kind": "directive", "subject": "Helper", "body": "build the parser"},
             session_id="probe-child-a", task_id="task-a",
         )
         grand_box = json.loads(
-            registry.dispatch("swarm_inbox", {}, session_id="probe-grand", task_id="task-g")
+            registry.dispatch("hive_inbox", {}, session_id="probe-grand", task_id="task-g")
         )
         assert grand_box.get("count") == 1, grand_box
 
         claimed = json.loads(
             registry.dispatch(
-                "swarm_claim", {"action": "claim", "item": "north-wall"},
+                "hive_claim", {"action": "claim", "item": "north-wall"},
                 session_id="probe-child-a", task_id="task-a",
             )
         )
         assert claimed.get("ok") is True, claimed
         rival = json.loads(
             registry.dispatch(
-                "swarm_claim", {"action": "claim", "item": "north-wall"},
+                "hive_claim", {"action": "claim", "item": "north-wall"},
                 session_id="probe-child-b", task_id="task-b",
             )
         )
         assert rival.get("ok") is False, rival
         renew = json.loads(
             registry.dispatch(
-                "swarm_claim", {"action": "claim", "item": "north-wall"},
+                "hive_claim", {"action": "claim", "item": "north-wall"},
                 session_id="probe-child-a", task_id="task-a",
             )
         )
         assert renew.get("ok") is True, renew
 
         status = json.loads(
-            registry.dispatch("swarm_status", {}, session_id="probe-parent", task_id="task-p")
+            registry.dispatch("hive_status", {}, session_id="probe-parent", task_id="task-p")
         )
         assert status.get("ok") is True and status.get("members_active") == 3, status
 
         # mail notice on an unrelated tool result for the child with unread mail
         # (drain first so the following post is the only unread item)
-        registry.dispatch("swarm_inbox", {}, session_id="probe-child-b", task_id="task-b")
+        registry.dispatch("hive_inbox", {}, session_id="probe-child-b", task_id="task-b")
         registry.dispatch(
-            "swarm_post",
+            "hive_post",
             {"kind": "directive", "subject": "Move", "body": "go south"},
             session_id="probe-parent", task_id="task-p",
         )
@@ -168,7 +168,7 @@ def main() -> None:
         # parent poke: findings stay silent, need_decision taps the orchestrator,
         # reading clears it
         registry.dispatch(
-            "swarm_post",
+            "hive_post",
             {"kind": "finding", "subject": "FYI", "body": "just informing"},
             session_id="probe-child-b", task_id="task-b",
         )
@@ -177,7 +177,7 @@ def main() -> None:
             session_id="probe-parent", status="ok",
         ), "parent must not be poked for findings"
         registry.dispatch(
-            "swarm_post",
+            "hive_post",
             {"kind": "need_decision", "subject": "Decide", "body": "pick A or B"},
             session_id="probe-child-b", task_id="task-b",
         )
@@ -186,7 +186,7 @@ def main() -> None:
             session_id="probe-parent", status="ok",
         )
         assert parent_notice and "1 unread decision request" in parent_notice[0], parent_notice
-        registry.dispatch("swarm_inbox", {}, session_id="probe-parent", task_id="task-p")
+        registry.dispatch("hive_inbox", {}, session_id="probe-parent", task_id="task-p")
         assert not manager.invoke_hook(
             "transform_tool_result", tool_name="terminal", args={}, result="x",
             session_id="probe-parent", status="ok",
@@ -220,7 +220,7 @@ def main() -> None:
             tool_call_history=[], duration_ms=1200,
         )
         after = json.loads(
-            registry.dispatch("swarm_status", {}, session_id="probe-parent", task_id="task-p")
+            registry.dispatch("hive_status", {}, session_id="probe-parent", task_id="task-p")
         )
         assert after.get("members_active") == 2, after
         assert any(

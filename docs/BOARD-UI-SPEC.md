@@ -2,7 +2,7 @@
 
 Buildable spec for one self-contained HTML document, rendered either with `::preview{file=…}` (single file, no
 network) or served by a loopback Python plugin at `/swarm` and embedded by a Hermes desktop plugin in a
-`SandboxedFrame`. Source of truth: `hermes-swarm/packages/antigravity-plugin/sidecars/swarm_board/ui/{index.html,
+`SandboxedFrame`. Source of truth: `hermes-swarm/packages/antigravity-plugin/sidecars/hive_board/ui/{index.html,
 app.js,hive.js,styles.css}` and `main.mjs`; data contract: `plugins/swarm-bus/{tools.py,bus.py}`.
 Every row below was read from that code — line refs are the evidence, not decoration.
 
@@ -28,8 +28,8 @@ Every row below was read from that code — line refs are the evidence, not deco
 | 16 | Refresh | Conditional GET `api/swarm?etag=…&omitRaw=1&tail=200`; 1 s active, 3 s idle, paused on `document.hidden`, resync on `visibilitychange`, 304 → `unchanged` (`app.js:685-782`, `main.mjs:316-358`) | snapshot for the file mode; SSE for the served mode (§7) |
 | 17 | Empty states | Skeleton on load; "No swarm in this conversation"; "No posts match" + *Clear filters* (`index.html:15-31,210-226`; `app.js:1261-1263`) | generator result |
 | 18 | Kind pills | `kind` rendered as a pill only when ≠ `post` (`app.js:1109`) | `messages[*].kind` ∈ 7 `KINDS` |
-| 19 | Claims | **absent from the board UI** — `claims` appears once, in the Raw-tab fallback JSON (`app.js:1605`). Bus has them, so v1 surfaces them as a chip row, not a tab | `swarm_status.claims[]` |
-| 20 | Notes / blackboard | absent from the board UI; bus `notes[]` is the honest analogue of its "departed:" notes | `swarm_status.notes[]` |
+| 19 | Claims | **absent from the board UI** — `claims` appears once, in the Raw-tab fallback JSON (`app.js:1605`). Bus has them, so v1 surfaces them as a chip row, not a tab | `hive_status.claims[]` |
+| 20 | Notes / blackboard | absent from the board UI; bus `notes[]` is the honest analogue of its "departed:" notes | `hive_status.notes[]` |
 
 ## 2. Panel layout (≤900 px, single column, one document scroll)
 

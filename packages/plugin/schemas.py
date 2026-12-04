@@ -6,14 +6,14 @@ def _limited(desc: str) -> str:
 
 
 SWARM_POST = {
-    "name": "swarm_post",
+    "name": "hive_post",
     "description": _limited(
         "Send a message on the in-session swarm bus so sibling subagents working in the same "
         "session can cooperate. Use for findings a sibling needs, questions to the group, "
         "progress worth sharing, decisions needing the parent, or completion notices. Kinds: "
         "directive, question, finding, progress, need_decision, task_done, ack. "
         "Only visible inside the current swarm room; the session's agents receive it via "
-        "swarm_inbox. Keep the body short (2000 chars max)."
+        "hive_inbox. Keep the body short (2000 chars max)."
     ),
     "parameters": {
         "type": "object",
@@ -39,7 +39,7 @@ SWARM_POST = {
 }
 
 SWARM_INBOX = {
-    "name": "swarm_inbox",
+    "name": "hive_inbox",
     "description": _limited(
         "Read new swarm-bus messages addressed to you (broadcasts plus messages directed at "
         "your child session). Call after a mail notice, or poll occasionally during long work. "
@@ -57,7 +57,7 @@ SWARM_INBOX = {
 }
 
 SWARM_BOARD = {
-    "name": "swarm_board",
+    "name": "hive_board",
     "description": _limited(
         "Shared blackboard notes for the swarm: set a key (a decision, a path, a result) so "
         "siblings and the parent can read it with get/list, without passing it through "
@@ -75,7 +75,7 @@ SWARM_BOARD = {
 }
 
 SWARM_CLAIM = {
-    "name": "swarm_claim",
+    "name": "hive_claim",
     "description": _limited(
         "Claim exclusive work on an item (a file, a task id, a zone) so two siblings do not "
         "duplicate or clobber each other; release it when done. Claims expire automatically "
@@ -97,7 +97,7 @@ SWARM_CLAIM = {
 }
 
 SWARM_STATUS = {
-    "name": "swarm_status",
+    "name": "hive_status",
     "description": _limited(
         "Digest of the current swarm: the primary's children (peers, one of them the elected "
         "coordinator) and their leaves, each with role, lifecycle state and unread count; the "
@@ -109,7 +109,7 @@ SWARM_STATUS = {
 }
 
 SWARM_REGISTER = {
-    "name": "swarm_register",
+    "name": "hive_register",
     "description": _limited(
         "Hold a slot on the swarm board for the child you are about to spawn, and get back the "
         "delegate_context block to pass unchanged to delegate_task. The caller must be the "
@@ -145,7 +145,7 @@ SWARM_REGISTER = {
 }
 
 SWARM_MEMBERS = {
-    "name": "swarm_members",
+    "name": "hive_members",
     "description": _limited(
         "Roster of the current swarm: each member's role, lifecycle state "
         "(active/idle/sleeping/retired), subagent id, parent session, unread count and last-seen "
@@ -158,12 +158,12 @@ SWARM_MEMBERS = {
 
 
 SWARM_RETIRE = {
-    "name": "swarm_retire",
+    "name": "hive_retire",
     "description": _limited(
         "Release a member's slot for good: it becomes 'retired', its spawn slot closes and it "
         "can no longer be woken or addressed. Use it when a lane is abandoned or a failed child "
         "will never return — not for a member that merely finished (that one is 'idle' and can "
-        "be woken with swarm_wake). The primary cannot be retired."
+        "be woken with hive_wake). The primary cannot be retired."
     ),
     "parameters": {
         "type": "object",
@@ -179,7 +179,7 @@ SWARM_RETIRE = {
 }
 
 SWARM_WAKE = {
-    "name": "swarm_wake",
+    "name": "hive_wake",
     "description": _limited(
         "Wake a finished peer instead of spawning a replacement. It does NOT spawn: it returns "
         "the exact call to make — delegate_task(action='continue', subagent_id=..., message=...) "
@@ -196,7 +196,7 @@ SWARM_WAKE = {
             "message": {
                 "type": "string",
                 "description": (
-                    "What to tell it (1000 chars max). Default: read swarm_inbox and continue "
+                    "What to tell it (1000 chars max). Default: read hive_inbox and continue "
                     "the lane."
                 ),
             },

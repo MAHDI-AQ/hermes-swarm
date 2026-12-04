@@ -14,12 +14,12 @@ sibling layer without touching Hermes core:
   peer may spawn a ``leaf`` one level down (depth 2); a leaf never spawns.
 - Nine tools (inherited by children automatically — none are in
   ``DELEGATE_BLOCKED_TOOLS``): post / inbox / board / claim / status /
-  register / members / retire / wake. ``swarm_register`` holds a slot and
-  returns the ``delegate_task`` context; ``swarm_wake`` returns the exact
+  register / members / retire / wake. ``hive_register`` holds a slot and
+  returns the ``delegate_task`` context; ``hive_wake`` returns the exact
   ``delegate_task(continue)`` call for a finished peer. Neither spawns.
 - Lifecycle: ``active | idle | sleeping | retired``. ``task_done`` makes a
   member idle (slot kept, wakable); ``SLEEP_AFTER_SECONDS`` of quiet makes it
-  sleeping; ``swarm_retire`` (or a failed session) retires it for good.
+  sleeping; ``hive_retire`` (or a failed session) retires it for good.
 - ``transform_tool_result`` appends a bounded one-line mail notice to a
   child's tool results when it has unread bus mail.
 - ``pre_llm_call`` prepends ONE compact wake-up line (unread count, pending
@@ -64,15 +64,15 @@ REARM_CAP = 64
 
 OWN_TOOLS = frozenset(
     {
-        "swarm_post",
-        "swarm_inbox",
-        "swarm_board",
-        "swarm_claim",
-        "swarm_status",
-        "swarm_register",
-        "swarm_members",
-        "swarm_retire",
-        "swarm_wake",
+        "hive_post",
+        "hive_inbox",
+        "hive_board",
+        "hive_claim",
+        "hive_status",
+        "hive_register",
+        "hive_members",
+        "hive_retire",
+        "hive_wake",
     }
 )
 
@@ -276,18 +276,18 @@ def _on_transform_tool_result(
             noun = "message" if n == 1 else "messages"
             return result + (
                 f"\n\n[swarm-bus] {n} unread {noun} from your coordinator — "
-                "call swarm_inbox or /swarm."
+                "call hive_inbox or /swarm."
             )
         if is_primary:
             req = "request" if n == 1 else "requests"
             return result + (
                 f"\n\n[swarm-bus] {n} unread decision {req} from your subagents — "
-                "call swarm_inbox or /swarm."
+                "call hive_inbox or /swarm."
             )
         noun = "message" if n == 1 else "messages"
         return result + (
             f"\n\n[swarm-bus] {n} unread {noun} from the swarm — "
-            "call swarm_inbox to read."
+            "call hive_inbox to read."
         )
     except Exception as exc:
         logger.warning("swarm-bus notice failed: %s", exc)
@@ -603,8 +603,8 @@ _SWARM_USAGE = (
 _SWARM_LAUNCH_TEXT = (
     "[swarm] Start a cooperating swarm for {target} — load `swarm-cooperation` first. You are the "
     "PRIMARY: work yourself first, and spawn only for genuine parallel breadth (5 children max, "
-    "leaves included). Split the goal into disjoint lanes; `swarm_register(role=\"coordinator\", "
-    "goal=...)` for the one member who plans and closes the wave, `swarm_register(role=\"specialist\", "
+    "leaves included). Split the goal into disjoint lanes; `hive_register(role=\"coordinator\", "
+    "goal=...)` for the one member who plans and closes the wave, `hive_register(role=\"specialist\", "
     "name=<lane>, goal=...)` for each peer, then one `delegate_task` per registration with its "
     "`delegate_context` pasted unchanged. They are all YOUR direct children and peers of each "
     "other. Keep the review and the decisions in this chat."
@@ -661,7 +661,7 @@ def _make_swarm_handler(ctx: Any):
         session = "" if ref else _session_env_session()
         args: dict[str, Any] = {"ref": ref} if ref else {}
         try:
-            out = ctx.dispatch_tool("swarm_status", args, session_id=session)
+            out = ctx.dispatch_tool("hive_status", args, session_id=session)
         except Exception as exc:
             return f"swarm-bus unavailable: {exc}"
         try:
@@ -710,55 +710,55 @@ def _maybe_start_board(ctx: Any) -> None:
 def register(ctx: Any) -> None:
     """Wire schemas to handlers, subscribe to lifecycle hooks, add /swarm."""
     ctx.register_tool(
-        name="swarm_post", toolset=TOOLSET, schema=_schemas.SWARM_POST, handler=_tools.swarm_post
+        name="hive_post", toolset=TOOLSET, schema=_schemas.SWARM_POST, handler=_tools.hive_post
     )
     ctx.register_tool(
-        name="swarm_inbox",
+        name="hive_inbox",
         toolset=TOOLSET,
         schema=_schemas.SWARM_INBOX,
-        handler=_tools.swarm_inbox,
+        handler=_tools.hive_inbox,
     )
     ctx.register_tool(
-        name="swarm_board",
+        name="hive_board",
         toolset=TOOLSET,
         schema=_schemas.SWARM_BOARD,
-        handler=_tools.swarm_board,
+        handler=_tools.hive_board,
     )
     ctx.register_tool(
-        name="swarm_claim",
+        name="hive_claim",
         toolset=TOOLSET,
         schema=_schemas.SWARM_CLAIM,
-        handler=_tools.swarm_claim,
+        handler=_tools.hive_claim,
     )
     ctx.register_tool(
-        name="swarm_status",
+        name="hive_status",
         toolset=TOOLSET,
         schema=_schemas.SWARM_STATUS,
-        handler=_tools.swarm_status,
+        handler=_tools.hive_status,
     )
     ctx.register_tool(
-        name="swarm_register",
+        name="hive_register",
         toolset=TOOLSET,
         schema=_schemas.SWARM_REGISTER,
-        handler=_tools.swarm_register,
+        handler=_tools.hive_register,
     )
     ctx.register_tool(
-        name="swarm_members",
+        name="hive_members",
         toolset=TOOLSET,
         schema=_schemas.SWARM_MEMBERS,
-        handler=_tools.swarm_members,
+        handler=_tools.hive_members,
     )
     ctx.register_tool(
-        name="swarm_retire",
+        name="hive_retire",
         toolset=TOOLSET,
         schema=_schemas.SWARM_RETIRE,
-        handler=_tools.swarm_retire,
+        handler=_tools.hive_retire,
     )
     ctx.register_tool(
-        name="swarm_wake",
+        name="hive_wake",
         toolset=TOOLSET,
         schema=_schemas.SWARM_WAKE,
-        handler=_tools.swarm_wake,
+        handler=_tools.hive_wake,
     )
     ctx.register_hook("subagent_start", _on_subagent_start)
     ctx.register_hook("subagent_stop", _on_subagent_stop)

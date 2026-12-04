@@ -259,7 +259,7 @@ class Board:
 
     # ── tools ────────────────────────────────────────────────────────────
 
-    def swarm_status(self, args: dict) -> dict:
+    def hive_status(self, args: dict) -> dict:
         conn = self._open()
         try:
             self._ensure_room(conn)
@@ -286,7 +286,7 @@ class Board:
         finally:
             conn.close()
 
-    def swarm_inbox(self, args: dict) -> dict:
+    def hive_inbox(self, args: dict) -> dict:
         conn = self._open()
         try:
             self._ensure_room(conn)
@@ -302,7 +302,7 @@ class Board:
         finally:
             conn.close()
 
-    def swarm_post(self, args: dict) -> dict:
+    def hive_post(self, args: dict) -> dict:
         conn = self._open()
         try:
             self._ensure_room(conn)
@@ -334,7 +334,7 @@ class Board:
         finally:
             conn.close()
 
-    def swarm_claim(self, args: dict) -> dict:
+    def hive_claim(self, args: dict) -> dict:
         conn = self._open()
         try:
             self._ensure_room(conn)
@@ -368,7 +368,7 @@ class Board:
         finally:
             conn.close()
 
-    def swarm_board(self, args: dict) -> dict:
+    def hive_board(self, args: dict) -> dict:
         conn = self._open()
         try:
             self._ensure_room(conn)
@@ -403,7 +403,7 @@ class Board:
         finally:
             conn.close()
 
-    def swarm_members(self, args: dict) -> dict:
+    def hive_members(self, args: dict) -> dict:
         conn = self._open()
         try:
             self._ensure_room(conn)
@@ -521,7 +521,7 @@ class Board:
                 return {}
         return {}
 
-    def swarm_retire(self, args: dict) -> dict:
+    def hive_retire(self, args: dict) -> dict:
         conn = self._open()
         try:
             self._ensure_room(conn)
@@ -596,7 +596,7 @@ class Board:
         finally:
             conn.close()
 
-    def swarm_wake(self, args: dict) -> dict:
+    def hive_wake(self, args: dict) -> dict:
         """Return the delegate_task call text; this server cannot make the call.
 
         With ``member``: mirror the plugin's resume semantics —
@@ -642,7 +642,7 @@ class Board:
                     )
                 mode = "resume"
                 message = message or (
-                    f"Swarm room {self.room}: you were woken. Call swarm_inbox, "
+                    f"Swarm room {self.room}: you were woken. Call hive_inbox, "
                     "then continue your lane and post task_done when it lands."
                 )
                 call = {
@@ -663,12 +663,12 @@ class Board:
                     "primary's session.\n"
                     f"Goal: {goal}\n\n"
                     "Bus norms for this run:\n"
-                    "1. `swarm_status` once at the start: tree, open claims, board keys.\n"
-                    "2. Before a shared write: `swarm_claim` action=claim item=<path-or-unit>; "
+                    "1. `hive_status` once at the start: tree, open claims, board keys.\n"
+                    "2. Before a shared write: `hive_claim` action=claim item=<path-or-unit>; "
                     "release it when done.\n"
-                    "3. `swarm_post` kind=finding for anything a sibling needs.\n"
-                    "4. Before you finish: `swarm_post` kind=task_done.\n"
-                    "5. Need a decision: `swarm_post` kind=need_decision.\n"
+                    "3. `hive_post` kind=finding for anything a sibling needs.\n"
+                    "4. Before you finish: `hive_post` kind=task_done.\n"
+                    "5. Need a decision: `hive_post` kind=need_decision.\n"
                     f"{('Brief: ' + brief) if brief else ''}"
                 ).strip()
                 call = {
@@ -737,17 +737,17 @@ def _obj(props: dict | None = None, required: list[str] | None = None) -> dict:
 
 TOOL_SPECS: list[dict] = [
     {
-        "name": "swarm_status",
+        "name": "hive_status",
         "description": (
             "Digest of the bound swarm room: the primary → coordinator → "
             "specialists tree, each member's role/status/unread count, pending "
             "spawn slots, recent message subjects, open claims and board keys."
         ),
         "inputSchema": _obj(),
-        "handler": "swarm_status",
+        "handler": "hive_status",
     },
     {
-        "name": "swarm_inbox",
+        "name": "hive_inbox",
         "description": (
             "Read new messages on the bound room: broadcasts plus anything "
             "addressed to this MCP member. Reading advances this member's cursor."
@@ -760,10 +760,10 @@ TOOL_SPECS: list[dict] = [
                 }
             }
         ),
-        "handler": "swarm_inbox",
+        "handler": "hive_inbox",
     },
     {
-        "name": "swarm_post",
+        "name": "hive_post",
         "description": (
             "Post a message on the swarm board. Kinds: directive, question, "
             "finding, progress, need_decision, task_done, ack. Address 'primary' "
@@ -794,10 +794,10 @@ TOOL_SPECS: list[dict] = [
             },
             ["kind", "body"],
         ),
-        "handler": "swarm_post",
+        "handler": "hive_post",
     },
     {
-        "name": "swarm_claim",
+        "name": "hive_claim",
         "description": (
             "Exclusive work claim on the room (a file set, task id or topic). "
             "Actions: claim (default TTL 600 s, max 3600), release, list."
@@ -820,10 +820,10 @@ TOOL_SPECS: list[dict] = [
             },
             ["action"],
         ),
-        "handler": "swarm_claim",
+        "handler": "hive_claim",
     },
     {
-        "name": "swarm_board",
+        "name": "hive_board",
         "description": (
             "Shared blackboard notes for the room: set a key so siblings and the "
             "primary can read it, get one, or list all keys. Values up to 4000 chars."
@@ -843,20 +843,20 @@ TOOL_SPECS: list[dict] = [
             },
             ["action"],
         ),
-        "handler": "swarm_board",
+        "handler": "hive_board",
     },
     {
-        "name": "swarm_members",
+        "name": "hive_members",
         "description": (
             "Roster and plan for the bound room: active/done/departed members "
             "with unread counts and last-seen age, plus pending slots that have "
             "no child yet."
         ),
         "inputSchema": _obj(),
-        "handler": "swarm_members",
+        "handler": "hive_members",
     },
     {
-        "name": "swarm_retire",
+        "name": "hive_retire",
         "description": (
             "Release a member's slot for good: it becomes 'retired', its spawn "
             "slot closes and it can no longer be woken or addressed. Target a "
@@ -878,10 +878,10 @@ TOOL_SPECS: list[dict] = [
                 },
             }
         ),
-        "handler": "swarm_retire",
+        "handler": "hive_retire",
     },
     {
-        "name": "swarm_wake",
+        "name": "hive_wake",
         "description": (
             "Wake a finished peer instead of spawning a replacement: returns the "
             "exact delegate_task(action='continue', subagent_id=..., message=...) "
@@ -916,14 +916,14 @@ TOOL_SPECS: list[dict] = [
                 },
             }
         ),
-        "handler": "swarm_wake",
+        "handler": "hive_wake",
     },
 ]
 
 TOOLS_BY_NAME = {spec["name"]: spec for spec in TOOL_SPECS}
 
 # Tools (or actions inside a tool) that a read-only server refuses.
-READ_ONLY_TOOLS = frozenset({"swarm_post", "swarm_retire"})
+READ_ONLY_TOOLS = frozenset({"hive_post", "hive_retire"})
 
 
 def _read_only_refusal(name: str, args: dict) -> str | None:
@@ -932,18 +932,18 @@ def _read_only_refusal(name: str, args: dict) -> str | None:
             f"read-only MCP server: {name} is refused "
             "(restart without --read-only to write)"
         )
-    if name == "swarm_claim":
+    if name == "hive_claim":
         action = str(args.get("action") or "").strip().lower()
         if action in {"claim", "release"}:
             return (
-                f"read-only MCP server: swarm_claim action={action} is refused "
+                f"read-only MCP server: hive_claim action={action} is refused "
                 "(restart without --read-only to write)"
             )
-    if name == "swarm_board":
+    if name == "hive_board":
         action = str(args.get("action") or "").strip().lower()
         if action == "set":
             return (
-                "read-only MCP server: swarm_board action=set is refused "
+                "read-only MCP server: hive_board action=set is refused "
                 "(restart without --read-only to write)"
             )
     return None
@@ -1243,14 +1243,14 @@ def run_selftest() -> int:
             tools = alpha.request("tools/list").get("tools") or []
             names = {t.get("name") for t in tools}
             expected = {
-                "swarm_status",
-                "swarm_inbox",
-                "swarm_post",
-                "swarm_claim",
-                "swarm_board",
-                "swarm_members",
-                "swarm_retire",
-                "swarm_wake",
+                "hive_status",
+                "hive_inbox",
+                "hive_post",
+                "hive_claim",
+                "hive_board",
+                "hive_members",
+                "hive_retire",
+                "hive_wake",
             }
             assert names == expected, f"tool list mismatch: {sorted(names)}"
             for tool in tools:
@@ -1258,7 +1258,7 @@ def run_selftest() -> int:
             _ok(f"tools/list {len(tools)} tools")
 
             post = alpha.tool(
-                "swarm_post",
+                "hive_post",
                 {
                     "kind": "finding",
                     "subject": "selftest round trip",
@@ -1280,13 +1280,13 @@ def run_selftest() -> int:
                 },
             )
             beta.notify("notifications/initialized")
-            inbox = beta.tool("swarm_inbox", {"limit": 10})
+            inbox = beta.tool("hive_inbox", {"limit": 10})
             assert not inbox["isError"], inbox
             bodies = [m.get("body") for m in inbox["payload"].get("messages", [])]
             assert "hello from the MCP server" in bodies, inbox
             _ok(f"inbox beta saw {inbox['payload'].get('count')} message(s)")
 
-            status = alpha.tool("swarm_status", {})
+            status = alpha.tool("hive_status", {})
             assert not status["isError"], status
             assert status["payload"].get("swarm_id") == room, status
             _ok(
@@ -1298,7 +1298,7 @@ def run_selftest() -> int:
             )
 
             claim = alpha.tool(
-                "swarm_claim",
+                "hive_claim",
                 {"action": "claim", "item": "selftest/item", "ttl": 60},
             )
             assert not claim["isError"], claim
@@ -1306,18 +1306,18 @@ def run_selftest() -> int:
             _ok(f"claim selftest/item holder={claim['payload'].get('holder')}")
 
             retire = alpha.tool(
-                "swarm_retire",
+                "hive_retire",
                 {"status": "done", "summary": "selftest complete"},
             )
             assert not retire["isError"], retire
             assert retire["payload"].get("ok") is True, retire
             _ok(f"retire alpha status={retire['payload'].get('status')}")
 
-            board = alpha.tool("swarm_board", {"action": "list"})
+            board = alpha.tool("hive_board", {"action": "list"})
             assert not board["isError"], board
-            members = alpha.tool("swarm_members", {})
+            members = alpha.tool("hive_members", {})
             assert not members["isError"], members
-            wake = alpha.tool("swarm_wake", {"goal": "verify the board"})
+            wake = alpha.tool("hive_wake", {"goal": "verify the board"})
             assert wake["payload"].get("can_spawn") is False, wake
             assert "delegate_task(" in wake["payload"].get("delegate_task_call", ""), wake
             _ok("board/members/wake")
@@ -1358,7 +1358,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--read-only",
         action="store_true",
-        help="refuse swarm_post, swarm_claim, swarm_retire and board writes",
+        help="refuse hive_post, hive_claim, hive_retire and board writes",
     )
     parser.add_argument(
         "--selftest",

@@ -26,14 +26,14 @@ SERVER = MCP_DIR / "server.py"
 PLUGIN_BUS = MCP_DIR.parent / "plugin" / "bus.py"
 
 EXPECTED_TOOLS = {
-    "swarm_status",
-    "swarm_inbox",
-    "swarm_post",
-    "swarm_claim",
-    "swarm_board",
-    "swarm_members",
-    "swarm_retire",
-    "swarm_wake",
+    "hive_status",
+    "hive_inbox",
+    "hive_post",
+    "hive_claim",
+    "hive_board",
+    "hive_members",
+    "hive_retire",
+    "hive_wake",
 }
 
 
@@ -228,7 +228,7 @@ def test_post_inbox_roundtrip_uses_plugin_bus_file(tmp_path, client_factory):
     beta.initialize()
 
     post = alpha.call(
-        "swarm_post",
+        "hive_post",
         {
             "kind": "finding",
             "subject": "MCP round trip",
@@ -260,7 +260,7 @@ def test_post_inbox_roundtrip_uses_plugin_bus_file(tmp_path, client_factory):
     assert rows == [("alpha", "mcp:alpha", "finding", "written by the mcp server")]
 
     # A second MCP member sees the broadcast through its own inbox.
-    inbox = beta.call("swarm_inbox", {"limit": 10})
+    inbox = beta.call("hive_inbox", {"limit": 10})
     assert not inbox["isError"], inbox
     assert inbox["payload"]["count"] == 1
     assert inbox["payload"]["messages"][0]["body"] == "written by the mcp server"
@@ -274,39 +274,39 @@ def test_status_claim_retire_against_temp_db(tmp_path, client_factory):
     c.initialize()
 
     post = c.call(
-        "swarm_post", {"kind": "progress", "body": "starting lifecycle check"}
+        "hive_post", {"kind": "progress", "body": "starting lifecycle check"}
     )
     assert not post["isError"], post
 
-    status = c.call("swarm_status")
+    status = c.call("hive_status")
     assert not status["isError"], status
     assert status["payload"]["swarm_id"] == room
     assert status["payload"]["message_count"] == 1
 
     claim = c.call(
-        "swarm_claim", {"action": "claim", "item": "pkg/file.py", "ttl": 30}
+        "hive_claim", {"action": "claim", "item": "pkg/file.py", "ttl": 30}
     )
     assert not claim["isError"], claim
     assert claim["payload"]["ok"] is True
     assert claim["payload"]["holder"] == "lifecycle"
 
     board = c.call(
-        "swarm_board", {"action": "set", "key": "decision", "value": "ship"}
+        "hive_board", {"action": "set", "key": "decision", "value": "ship"}
     )
     assert not board["isError"], board
-    fetched = c.call("swarm_board", {"action": "get", "key": "decision"})
+    fetched = c.call("hive_board", {"action": "get", "key": "decision"})
     assert fetched["payload"]["value"] == "ship"
 
-    members = c.call("swarm_members")
+    members = c.call("hive_members")
     assert members["payload"]["counts"]["active"] == 1
 
-    retire = c.call("swarm_retire", {"status": "done", "summary": "all clear"})
+    retire = c.call("hive_retire", {"status": "done", "summary": "all clear"})
     assert not retire["isError"], retire
     assert retire["payload"]["ok"] is True
     assert retire["payload"]["was_member"] is True
     assert retire["payload"]["state"] in {"retired", "done"}
 
-    after = c.call("swarm_members")
+    after = c.call("hive_members")
     assert after["payload"]["counts"]["active"] == 0
     assert (
         after["payload"]["counts"]["done"]
@@ -314,7 +314,7 @@ def test_status_claim_retire_against_temp_db(tmp_path, client_factory):
         == 1
     )
 
-    wake = c.call("swarm_wake", {"goal": "check the wake output"})
+    wake = c.call("hive_wake", {"goal": "check the wake output"})
     assert wake["payload"]["can_spawn"] is False
     assert wake["payload"]["mode"] == "spawn_text"
     assert "delegate_task(" in wake["payload"]["delegate_task_call"]
@@ -327,7 +327,7 @@ def test_wake_resume_call_and_retire_targets_member(tmp_path, client_factory):
     c = client_factory(db, room, "mcp-peer")
     c.initialize()
     # Registering this MCP member gives the room a live peer to inspect.
-    assert not c.call("swarm_post", {"kind": "progress", "body": "online"})["isError"]
+    assert not c.call("hive_post", {"kind": "progress", "body": "online"})["isError"]
 
     plugin_bus = _plugin_bus()
     conn = plugin_bus.connect(str(db))
@@ -345,7 +345,7 @@ def test_wake_resume_call_and_retire_targets_member(tmp_path, client_factory):
         conn.close()
 
     wake = c.call(
-        "swarm_wake", {"member": "worker-9", "message": "pick up the review"}
+        "hive_wake", {"member": "worker-9", "message": "pick up the review"}
     )
     assert not wake["isError"], wake
     assert wake["payload"]["mode"] == "resume"
@@ -358,19 +358,19 @@ def test_wake_resume_call_and_retire_targets_member(tmp_path, client_factory):
     assert "delegate_task(action='continue'" in wake["payload"]["delegate_task_call"]
     assert wake["payload"]["can_spawn"] is False
 
-    refused = c.call("swarm_retire", {"member": "primary"})
+    refused = c.call("hive_retire", {"member": "primary"})
     assert refused["isError"] is True
     assert "primary" in refused["payload"]["error"]
 
-    retired = c.call("swarm_retire", {"member": "worker-9", "reason": "done"})
+    retired = c.call("hive_retire", {"member": "worker-9", "reason": "done"})
     assert not retired["isError"], retired
     assert retired["payload"]["member"] == "worker-session-9"
     assert retired["payload"]["state"] in {"retired", "departed"}
 
-    again = c.call("swarm_retire", {"member": "worker-9"})
+    again = c.call("hive_retire", {"member": "worker-9"})
     assert again["payload"]["already"] is True
 
-    dead = c.call("swarm_wake", {"member": "worker-9"})
+    dead = c.call("hive_wake", {"member": "worker-9"})
     assert dead["isError"] is True
     assert "retired" in dead["payload"]["error"]
 
@@ -392,23 +392,23 @@ def test_read_only_refuses_post(tmp_path, client_factory):
     c.initialize()
 
     refused = c.call(
-        "swarm_post", {"kind": "finding", "body": "must not land"}
+        "hive_post", {"kind": "finding", "body": "must not land"}
     )
     assert refused["isError"] is True
     error = refused["payload"]["error"]
     assert "read-only" in error
-    assert "swarm_post" in error
+    assert "hive_post" in error
 
-    claim = c.call("swarm_claim", {"action": "claim", "item": "x"})
+    claim = c.call("hive_claim", {"action": "claim", "item": "x"})
     assert claim["isError"] is True
     assert "read-only" in claim["payload"]["error"]
 
-    retire = c.call("swarm_retire", {})
+    retire = c.call("hive_retire", {})
     assert retire["isError"] is True
 
     # The loop is still alive after refusals, and nothing was written.
     assert c.request("ping").get("result") == {}
-    read = c.call("swarm_status")
+    read = c.call("hive_status")
     assert not read["isError"], read
     assert read["payload"]["message_count"] == 0
 
