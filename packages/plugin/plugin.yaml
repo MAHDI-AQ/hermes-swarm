@@ -6,15 +6,15 @@ license: MIT
 kind: standalone
 requires_hermes: ">=0.21.4"
 provides_tools:
-  - swarm_post
-  - swarm_inbox
-  - swarm_board
-  - swarm_claim
-  - swarm_status
-  - swarm_register
-  - swarm_members
-  - swarm_retire
-  - swarm_wake
+  - hive_post
+  - hive_inbox
+  - hive_board
+  - hive_claim
+  - hive_status
+  - hive_register
+  - hive_members
+  - hive_retire
+  - hive_wake
 provides_hooks:
   - subagent_start
   - subagent_stop

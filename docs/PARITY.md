@@ -11,7 +11,7 @@ target, by design (`docs/ARCHITECTURE.md:137`). Effort: S ≤ 1 day, M ≈ 2–4
 | Topology: primary → peers (coordinator + specialists) → leaves | 3 tiers, IDE specialists + Hermes workers on one board (`docs/ARCHITECTURE.md:9-14`) | have (v3: peers under the primary) | `docs/ARCHITECTURE.md:3-42` | — | same isolation rule, minus the IDE tier |
 | Depth-2 registry (role-tiered roster) | `register_member` (`packages/mcp-server/board.py:513`), tier filter `board.py:827` | have | `packages/plugin/tools.py:427` (refusal), `bus.py:331` | — | a specialist that spawns makes the tree unreadable |
 | Spawn a worker with a role and a goal | `swarm_worker(action="spawn")` (`server.py:959`), prompt built in `runtime.py:556` | have (different mechanism) | `tools.py:369,427` — slot + brief, spawn is `delegate_task` | — | the board shows plan vs reality before anyone runs |
-| resume / switch_model / steer a live worker | `runtime.py:586,607,578` | partial (v3: resume) | `swarm_wake` returns `delegate_task(action="continue", subagent_id=…)`; no switch_model/steer | M | a finished peer is resumed instead of replaced; model switching still needs a fresh spawn |
+| resume / switch_model / steer a live worker | `runtime.py:586,607,578` | partial (v3: resume) | `hive_wake` returns `delegate_task(action="continue", subagent_id=…)`; no switch_model/steer | M | a finished peer is resumed instead of replaced; model switching still needs a fresh spawn |
 | Fan-out `n` and context `fork` | `runtime.py:556` (`n`, `fork_from`), seed at `:296` | missing | — | M | five identical lanes currently cost five hand-written briefs |
 | Board kinds + per-swarm `seq` | `post_message` (`board.py:335`), 7 kinds | have | `bus.py:45,402` | — | the mail model itself |
 | `@peer` / `@all` / `@#channel` addressing | mention scan `db.py:389,411`; routing `board.py:486,850` | have (v3: names + `all`) | `tools.py:113` resolves a peer **name** in every direction; `all` broadcasts; no `#channel` | S | peer addressing needs no session suffix, so agents stop broadcasting instead |
@@ -65,7 +65,7 @@ target, by design (`docs/ARCHITECTURE.md:137`). Effort: S ≤ 1 day, M ≈ 2–4
 7. **Kill / interrupt with fence** (L). *Verify first* whether the host exposes an interrupt for a `delegate_task`
    child — nothing in our tree does. If it does: revoke the member, fence its tools (`403`-equivalent in
    `tools.py`), sweep its slots and claims. Unblocks: bounded failure. Without it a runaway lane outlives the wave.
-8. **Worktree + diff per child** (M). `worktree=True` on spawn, `git diff` per lane folded into `swarm_status`.
+8. **Worktree + diff per child** (M). `worktree=True` on spawn, `git diff` per lane folded into `hive_status`.
    Unblocks: two lanes writing one tree (claims only warn). Cost: worktree lifecycle, cleanup, Windows path cases.
 9. **`set_plan`** (M). Publish `{goal, tasks, threads}`; render it above the feed and in `status()`. Unblocks:
    plan vs reality; the slots half already exists (`bus.py:741`). Cost: schema + one board panel.

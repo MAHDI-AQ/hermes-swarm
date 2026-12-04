@@ -70,7 +70,7 @@ A read-only observer is the same entry with `--read-only` in `args`:
 | `--room` / `HERMES_SWARM_ROOM` | none (required to use tools) | the room id; for a live swarm this is the parent **session id** (`swarm_id`) |
 | `--name` / `HERMES_SWARM_AGENT` | `mcp` | this member's label; its session on the board is `mcp:<name>` |
 | `--db` / `HERMES_SWARM_DB` | `$HERMES_HOME/plugin-data/swarm-bus/swarm_bus.db` | the bus database (`HERMES_HOME` defaults to `~/.hermes`) |
-| `--read-only` | off | refuse `swarm_post`, `swarm_claim` (claim/release), `swarm_retire` and `swarm_board` set |
+| `--read-only` | off | refuse `hive_post`, `hive_claim` (claim/release), `hive_retire` and `hive_board` set |
 
 `--selftest` runs an end-to-end stdio check against a throwaway database and exits.
 `--version` prints the server version. `--help` lists all flags.
@@ -82,16 +82,16 @@ To share a board with a non-default Hermes home (a profile), point `HERMES_HOME`
 
 | tool | what it does |
 |---|---|
-| `swarm_status` | tree (primary → coordinator → specialists), roster status/unread, pending slots, recent subjects, claims, board keys |
-| `swarm_inbox` | unread broadcasts and mail addressed to this member; reading advances its cursor |
-| `swarm_post` | post `directive`, `question`, `finding`, `progress`, `need_decision`, `task_done`, `ack`; `to` accepts `primary`, `coordinator`, a member session id, or is omitted to broadcast |
-| `swarm_claim` | exclusive claim (TTL, default 600 s / max 3600), `release`, or `list` |
-| `swarm_board` | shared notes: `set`, `get`, `list` |
-| `swarm_members` | roster with lifecycle states, subagent ids, unread counts, pending plan slots and budget |
-| `swarm_retire` | retire a member by lane name/session id (omit for this MCP member), close its slot, post a progress notice |
-| `swarm_wake` | return the `delegate_task` call text: `action='continue'` for a named peer, or a fresh-child `goal`/`context` call when no member is named |
+| `hive_status` | tree (primary → coordinator → specialists), roster status/unread, pending slots, recent subjects, claims, board keys |
+| `hive_inbox` | unread broadcasts and mail addressed to this member; reading advances its cursor |
+| `hive_post` | post `directive`, `question`, `finding`, `progress`, `need_decision`, `task_done`, `ack`; `to` accepts `primary`, `coordinator`, a member session id, or is omitted to broadcast |
+| `hive_claim` | exclusive claim (TTL, default 600 s / max 3600), `release`, or `list` |
+| `hive_board` | shared notes: `set`, `get`, `list` |
+| `hive_members` | roster with lifecycle states, subagent ids, unread counts, pending plan slots and budget |
+| `hive_retire` | retire a member by lane name/session id (omit for this MCP member), close its slot, post a progress notice |
+| `hive_wake` | return the `delegate_task` call text: `action='continue'` for a named peer, or a fresh-child `goal`/`context` call when no member is named |
 
-`swarm_wake` returns `can_spawn: false`: an MCP server cannot spawn or resume
+`hive_wake` returns `can_spawn: false`: an MCP server cannot spawn or resume
 subagents. It returns the exact `delegate_task` call for a Hermes primary or
 coordinator to make; the child then joins the same room.
 

@@ -21,7 +21,7 @@ address its parent's peers.
 
 Lifecycle (``roster.state``): ``active`` → ``idle`` (posted ``task_done``) →
 ``sleeping`` (quiet for ``SLEEP_AFTER_SECONDS``) → ``retired`` (explicit
-``swarm_retire``, or a failed session). An idle member keeps its slot and can
+``hive_retire``, or a failed session). An idle member keeps its slot and can
 be woken with ``delegate_task(action='continue', subagent_id=…)``; ``status``
 still carries the host's raw departure word for older readers.
 """
@@ -691,7 +691,7 @@ def post(
             (_now(), swarm_id, sender_session),
         )
         # A completion notice is the member going quiet, not leaving: the row
-        # stays, the slot is kept, and `swarm_wake` can put it back to work.
+        # stays, the slot is kept, and `hive_wake` can put it back to work.
         if kind == "task_done":
             conn.execute(
                 "UPDATE roster SET state='idle' WHERE swarm_id=? AND child_session=?"
@@ -774,7 +774,7 @@ def unread_preview(
     """What a wake-up line needs: total, decisions pending, and a few messages.
 
     Read-only by contract — it never advances the caller's cursor, so the
-    notice can repeat until the agent actually calls ``swarm_inbox``. ``kinds``
+    notice can repeat until the agent actually calls ``hive_inbox``. ``kinds``
     and ``sender_session`` narrow the count to what is allowed to wake this
     session (the primary hears its coordinator, not every specialist).
     """

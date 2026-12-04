@@ -226,7 +226,7 @@ def _to_label(conn: Any, swarm: str, to: str | None, explicit: str = "") -> str:
     return _short(to)
 
 
-def swarm_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
@@ -257,7 +257,7 @@ def swarm_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
-        logger.warning("swarm_post failed: %s", exc)
+        logger.warning("hive_post failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -266,7 +266,7 @@ def swarm_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             pass
 
 
-def swarm_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
@@ -284,7 +284,7 @@ def swarm_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
         result["swarm_id"] = swarm
         return _ok(**result)
     except Exception as exc:
-        logger.warning("swarm_inbox failed: %s", exc)
+        logger.warning("hive_inbox failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -293,7 +293,7 @@ def swarm_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
             pass
 
 
-def swarm_board(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_board(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
@@ -322,7 +322,7 @@ def swarm_board(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
-        logger.warning("swarm_board failed: %s", exc)
+        logger.warning("hive_board failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -331,7 +331,7 @@ def swarm_board(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
             pass
 
 
-def swarm_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
@@ -362,7 +362,7 @@ def swarm_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
-        logger.warning("swarm_claim failed: %s", exc)
+        logger.warning("hive_claim failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -371,7 +371,7 @@ def swarm_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
             pass
 
 
-def swarm_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
@@ -410,7 +410,7 @@ def swarm_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
         result["parent"] = _short(parent)
         return _ok(**result)
     except Exception as exc:
-        logger.warning("swarm_status failed: %s", exc)
+        logger.warning("hive_status failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -426,33 +426,33 @@ DELEGATE_CONTEXT_MAX = 1400
 _COORDINATOR_CONTEXT = """You are the COORDINATOR on swarm `{swarm}`{lane} — the primary spawned you and the specialists in one rank, so you are peers: first among equals, not their owner. You run the wave: you own the plan and the close, never the other sessions.
 Goal: {goal}
 
-1. `swarm_status()` ONCE: the budget ({children_max} concurrent children), who is live, open claims, board keys.
+1. `hive_status()` ONCE: the budget ({children_max} concurrent children), who is live, open claims, board keys.
 2. The primary spawns the specialists. Do not re-spawn them: post `directive` to each peer BY NAME (`to=<lane>`) with its slice, and let it work.
-3. Your own work first. Only for genuine parallel breadth may you `swarm_register(role="leaf", name=..., goal=...)` and `delegate_task` ONE helper; never spend a slot on an idle peer — `swarm_wake` it instead.
+3. Your own work first. Only for genuine parallel breadth may you `hive_register(role="leaf", name=..., goal=...)` and `delegate_task` ONE helper; never spend a slot on an idle peer — `hive_wake` it instead.
 4. Peers are your siblings: `finding` for what they need, `ack` when you consume theirs, `to="all"` to broadcast.
-5. Planning and closing are yours: split the work, keep the board honest, and close with `swarm_post(kind="task_done", to="primary", ...)`. `need_decision` to `primary` only for the human.
+5. Planning and closing are yours: split the work, keep the board honest, and close with `hive_post(kind="task_done", to="primary", ...)`. `need_decision` to `primary` only for the human.
 {lease}
 {brief}"""
 
 _SPECIALIST_CONTEXT = """You are a SPECIALIST PEER on swarm `{swarm}` (slot {slot_id}{lane}). Every peer — the coordinator included — is a direct child of the primary: siblings, not a chain.
 Goal: {goal}
 
-1. `swarm_status()` ONCE: peers, budget, open claims, board keys.
-2. `swarm_claim` action=claim before a shared write or task unit; release it when done.
+1. `hive_status()` ONCE: peers, budget, open claims, board keys.
+2. `hive_claim` action=claim before a shared write or task unit; release it when done.
 3. Address anyone by name (`to="backend"`), the coordinator as `coordinator`, the primary as `primary`, `all` to broadcast. Post `finding` for what a peer needs (subject <=140 chars).
-4. You may spawn ONE leaf (`swarm_register(role="leaf", name=..., goal=...)`) only for genuine parallel breadth and only while `budget.free` > 0. Work yourself first.
-5. Before you finish: `swarm_post(kind="task_done", to="primary", subject=..., body=<what landed>)`. Blocked on a choice a peer owns: `swarm_post(kind="need_decision", to="coordinator", ...)`.
+4. You may spawn ONE leaf (`hive_register(role="leaf", name=..., goal=...)`) only for genuine parallel breadth and only while `budget.free` > 0. Work yourself first.
+5. Before you finish: `hive_post(kind="task_done", to="primary", subject=..., body=<what landed>)`. Blocked on a choice a peer owns: `hive_post(kind="need_decision", to="coordinator", ...)`.
 {lease}
 {brief}"""
 
 _LEAF_CONTEXT = """You are a LEAF on swarm `{swarm}` (slot {slot_id}{lane}), spawned by `{parent}` one level down. You are not a sibling of the specialists.
 Goal: {goal}
 
-1. `swarm_status()` ONCE, for the room and its claims.
+1. `hive_status()` ONCE, for the room and its claims.
 2. Mail your parent (`to="{parent}"`), the coordinator (`to="coordinator"`) or the primary. Other specialists are out of scope — report up, never sideways.
-3. `swarm_claim` before a shared write; release it when done.
+3. `hive_claim` before a shared write; release it when done.
 4. `task_done` to your parent before you finish, with evidence.
-Never call `swarm_register` or `delegate_task`: delegation depth is 2.
+Never call `hive_register` or `delegate_task`: delegation depth is 2.
 {brief}"""
 
 
@@ -550,7 +550,7 @@ def _retired_row(conn: Any, session_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def swarm_register(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """Hold a pending member slot and hand back the delegate_task context.
 
     Two placements only: the primary registers its peers (one coordinator and
@@ -636,7 +636,7 @@ def swarm_register(args: dict, session_id: str = "", task_id: str = "", **_: Any
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
-        logger.warning("swarm_register failed: %s", exc)
+        logger.warning("hive_register failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -649,7 +649,7 @@ def _member_status(raw: str) -> str:
     return _bus.member_status(raw)
 
 
-def swarm_members(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_members(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """Roster + plan: state, subagent id, last-seen age, and who is only planned."""
     try:
         conn = _bus.connect(_db_path())
@@ -750,7 +750,7 @@ def swarm_members(args: dict, session_id: str = "", task_id: str = "", **_: Any)
             head_seq=st.get("head_seq", 0),
         )
     except Exception as exc:
-        logger.warning("swarm_members failed: %s", exc)
+        logger.warning("hive_members failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -789,7 +789,7 @@ def _label(m: dict) -> str:
     return (m.get("role") or "").strip() or _short(m["child_session"])
 
 
-def swarm_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """Release a member's slot for good (explicit retirement)."""
     try:
         conn = _bus.connect(_db_path())
@@ -833,7 +833,7 @@ def swarm_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
-        logger.warning("swarm_retire failed: %s", exc)
+        logger.warning("hive_retire failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -842,7 +842,7 @@ def swarm_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
             pass
 
 
-def swarm_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """Return the exact delegate_task(continue) call that resumes a peer.
 
     It never spawns and never resumes anything itself: the plugin has no
@@ -871,7 +871,7 @@ def swarm_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 "supplied none for it), so it cannot be resumed — spawn a fresh child"
             )
         message = (args.get("message") or "").strip() or (
-            f"Swarm room {swarm}: you were woken. Call swarm_inbox, then continue your lane "
+            f"Swarm room {swarm}: you were woken. Call hive_inbox, then continue your lane "
             f"and post task_done when it lands."
         )
         call = {
@@ -899,7 +899,7 @@ def swarm_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
-        logger.warning("swarm_wake failed: %s", exc)
+        logger.warning("hive_wake failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:

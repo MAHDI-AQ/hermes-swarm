@@ -102,7 +102,7 @@ def test_wake_line_is_one_compact_readonly_line(tmp_path, monkeypatch):
         child_subagent_id="sa", child_role="java-1", child_goal="fix it",
     )
     posted = json.loads(
-        tools.swarm_post(
+        tools.hive_post(
             {"kind": "need_decision", "subject": "Which collation?", "body": "utf8mb4 or cast"},
             session_id=child,
         )
@@ -116,9 +116,9 @@ def test_wake_line_is_one_compact_readonly_line(tmp_path, monkeypatch):
     assert f'#1 need_decision from java-1: "Which collation?"' in line
     assert "\n" not in line and len(line) <= init.WAKE_MAX_CHARS
 
-    # nothing is marked read: the same line comes back until swarm_inbox runs
+    # nothing is marked read: the same line comes back until hive_inbox runs
     assert init._on_pre_llm_call(session_id=parent)["context"] == line
-    box = json.loads(tools.swarm_inbox({}, session_id=parent))
+    box = json.loads(tools.hive_inbox({}, session_id=parent))
     assert box["count"] == 1
     assert init._on_pre_llm_call(session_id=parent) is None
 
@@ -131,7 +131,7 @@ def test_wake_line_caps_at_300_and_quotes_once(tmp_path, monkeypatch):
         child_subagent_id="sa", child_role="r", child_goal="g",
     )
     for i in range(12):
-        tools.swarm_post(
+        tools.hive_post(
             {"kind": "need_decision", "subject": "S" * 140, "body": "B" * 1500},
             session_id=child,
         )
@@ -152,7 +152,7 @@ def test_coordinator_aliases_resolve_to_the_parent(tmp_path, monkeypatch):
     )
     for alias in ("primary", "parent"):
         out = json.loads(
-            tools.swarm_post(
+            tools.hive_post(
                 {"kind": "need_decision", "subject": alias, "body": "decide", "to": alias},
                 session_id=child,
             )
@@ -162,10 +162,10 @@ def test_coordinator_aliases_resolve_to_the_parent(tmp_path, monkeypatch):
         assert out["to_label"] == "primary"
 
     # the child never receives its own primary-addressed mail
-    box = json.loads(tools.swarm_inbox({}, session_id=child))
+    box = json.loads(tools.hive_inbox({}, session_id=child))
     assert box["count"] == 0
     # the primary does
-    cbox = json.loads(tools.swarm_inbox({}, session_id=parent))
+    cbox = json.loads(tools.hive_inbox({}, session_id=parent))
     assert cbox["count"] == 2
     assert [m["subject"] for m in cbox["messages"]] == ["primary", "parent"]
 
@@ -179,12 +179,12 @@ def test_alias_never_resolves_to_a_child_with_a_matching_suffix(tmp_path, monkey
         child_subagent_id="sa", child_role="r", child_goal="g",
     )
     out = json.loads(
-        tools.swarm_post(
+        tools.hive_post(
             {"kind": "directive", "body": "x", "to": "parent"}, session_id=child
         )
     )
     assert out["to"] == "sess-root" and out["to_label"] == "primary"
-    assert json.loads(tools.swarm_inbox({}, session_id=child))["count"] == 0
+    assert json.loads(tools.hive_inbox({}, session_id=child))["count"] == 0
 
 
 def test_coordinator_mail_is_invisible_to_siblings(tmp_path, monkeypatch):
@@ -196,13 +196,13 @@ def test_coordinator_mail_is_invisible_to_siblings(tmp_path, monkeypatch):
             child_subagent_id="sa", child_role="r", child_goal="g",
         )
     out = json.loads(
-        tools.swarm_post(
+        tools.hive_post(
             {"kind": "need_decision", "body": "pick one", "to": "primary"}, session_id=a
         )
     )
     assert out["ok"] is True and out["to"] == parent
-    assert json.loads(tools.swarm_inbox({}, session_id=b))["count"] == 0
-    assert json.loads(tools.swarm_inbox({}, session_id=parent))["count"] == 1
+    assert json.loads(tools.hive_inbox({}, session_id=b))["count"] == 0
+    assert json.loads(tools.hive_inbox({}, session_id=parent))["count"] == 1
 
 
 def test_suffix_still_reaches_one_child_and_unknown_refuses(tmp_path, monkeypatch):
@@ -215,26 +215,26 @@ def test_suffix_still_reaches_one_child_and_unknown_refuses(tmp_path, monkeypatc
             child_subagent_id="sa", child_role="", child_goal="g",
         )
     out = json.loads(
-        tools.swarm_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
+        tools.hive_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
     )
     assert out["to"] == a and out["to_label"] == a[-8:]
-    assert json.loads(tools.swarm_inbox({}, session_id=a))["count"] == 1
-    assert json.loads(tools.swarm_inbox({}, session_id=b))["count"] == 0
+    assert json.loads(tools.hive_inbox({}, session_id=a))["count"] == 1
+    assert json.loads(tools.hive_inbox({}, session_id=b))["count"] == 0
     bad = json.loads(
-        tools.swarm_post({"kind": "finding", "body": "hi", "to": "zzzz"}, session_id=parent)
+        tools.hive_post({"kind": "finding", "body": "hi", "to": "zzzz"}, session_id=parent)
     )
     assert bad["ok"] is False and "coordinator" in bad["error"]
     # v3: a member that finished is idle, not gone — its slot is kept, so it
     # stays addressable (that is how a peer gets woken with more work)
     init._on_subagent_stop(parent_session_id=parent, child_session_id=a, child_status="completed")
     idle = json.loads(
-        tools.swarm_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
+        tools.hive_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
     )
     assert idle["ok"] is True
     # only an explicit retirement closes the door
-    assert json.loads(tools.swarm_retire({"member": a}, session_id=parent))["ok"] is True
+    assert json.loads(tools.hive_retire({"member": a}, session_id=parent))["ok"] is True
     gone = json.loads(
-        tools.swarm_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
+        tools.hive_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
     )
     assert gone["ok"] is False and "retired" in gone["error"]
 
@@ -250,7 +250,7 @@ def test_register_holds_a_slot_and_returns_delegate_context(tmp_path, monkeypatc
         child_subagent_id="sa", child_role="", child_goal="bootstrap",
     )
     out = json.loads(
-        tools.swarm_register(
+        tools.hive_register(
             {"role": "java-1", "goal": "fix the handler", "brief": "touch only Handler.java"},
             session_id=parent,
         )
@@ -259,17 +259,17 @@ def test_register_holds_a_slot_and_returns_delegate_context(tmp_path, monkeypatc
     assert out["status"] == "pending" and out["role"] == "java-1"
     block = out["delegate_context"]
     assert "java-1" in block and "fix the handler" in block
-    assert "swarm_status()" in block and "task_done" in block and "Handler.java" in block
+    assert "hive_status()" in block and "task_done" in block and "Handler.java" in block
     assert "delegate_task" in out["note"]
 
     # the plan is visible but nothing was spawned
-    members = json.loads(tools.swarm_members({}, session_id=parent))
+    members = json.loads(tools.hive_members({}, session_id=parent))
     assert members["counts"]["pending"] == 1
     assert members["pending"][0]["role"] == "java-1"
     # the combined roster carries the planned lane as a pending member
     assert {r["status"] for r in members["roster"]} <= {"pending", "active", "done", "departed"}
     assert [r["role"] for r in members["roster"] if r["status"] == "pending"] == ["java-1"]
-    status = json.loads(tools.swarm_status({}, session_id=parent))
+    status = json.loads(tools.hive_status({}, session_id=parent))
     assert status["members_pending"] == 1 and len(status["slots"]) == 1
 
 
@@ -283,7 +283,7 @@ def test_arriving_child_claims_its_role_slot_then_oldest_pending(tmp_path, monke
     )
     for role in ("java-1", "tester"):
         assert json.loads(
-            tools.swarm_register({"role": role, "goal": f"{role} work"}, session_id=parent)
+            tools.hive_register({"role": role, "goal": f"{role} work"}, session_id=parent)
         )["ok"] is True
 
     # a child that starts as "tester" takes the tester slot, not the first one
@@ -291,7 +291,7 @@ def test_arriving_child_claims_its_role_slot_then_oldest_pending(tmp_path, monke
         parent_session_id=parent, parent_turn_id="t", child_session_id="sess-t",
         child_subagent_id="sa", child_role="Tester", child_goal="",
     )
-    members = json.loads(tools.swarm_members({}, session_id=parent))
+    members = json.loads(tools.hive_members({}, session_id=parent))
     by_role = {m["role"]: m for m in members["members"]}
     assert by_role["tester"]["session"] == "sess-t"
     assert by_role["tester"]["status"] == "active"
@@ -304,7 +304,7 @@ def test_arriving_child_claims_its_role_slot_then_oldest_pending(tmp_path, monke
         parent_session_id=parent, parent_turn_id="t", child_session_id="sess-x",
         child_subagent_id="sa", child_role="something-else", child_goal="",
     )
-    members = json.loads(tools.swarm_members({}, session_id=parent))
+    members = json.loads(tools.hive_members({}, session_id=parent))
     slots = {s["role"]: s for s in members["slots"]}
     assert slots["java-1"]["status"] == "active"
     assert slots["java-1"]["child_session"] == "sess-x"
@@ -315,25 +315,25 @@ def test_arriving_child_claims_its_role_slot_then_oldest_pending(tmp_path, monke
         parent_session_id=parent, parent_turn_id="t", child_session_id="sess-extra",
         child_subagent_id="sa", child_role="extra", child_goal="help",
     )
-    members = json.loads(tools.swarm_members({}, session_id=parent))
+    members = json.loads(tools.hive_members({}, session_id=parent))
     roles = sorted(m["role"] for m in members["members"])
     assert roles == ["boot", "extra", "something-else", "tester"]
     # ...and departure closes the slot it held
     init._on_subagent_stop(
         parent_session_id=parent, child_session_id="sess-t", child_status="completed"
     )
-    members = json.loads(tools.swarm_members({}, session_id=parent))
+    members = json.loads(tools.hive_members({}, session_id=parent))
     assert {s["role"]: s["status"] for s in members["slots"]}["tester"] == "done"
     assert {m["role"]: m["status"] for m in members["members"]}["tester"] == "done"
 
 
 def test_register_requires_role_and_goal(tmp_path, monkeypatch):
     tools, init = _wire(tmp_path, monkeypatch)
-    assert json.loads(tools.swarm_register({"role": ""}, session_id="sess-r"))["ok"] is False
-    assert json.loads(tools.swarm_register({"role": "a"}, session_id="sess-r"))["ok"] is False
-    assert json.loads(tools.swarm_register({"role": "a", "goal": "b"}, session_id=""))["ok"] is False
+    assert json.loads(tools.hive_register({"role": ""}, session_id="sess-r"))["ok"] is False
+    assert json.loads(tools.hive_register({"role": "a"}, session_id="sess-r"))["ok"] is False
+    assert json.loads(tools.hive_register({"role": "a", "goal": "b"}, session_id=""))["ok"] is False
     # planning opens the room: a coordinator can plan before the first child
-    first = json.loads(tools.swarm_register({"role": "a", "goal": "b"}, session_id="sess-new"))
+    first = json.loads(tools.hive_register({"role": "a", "goal": "b"}, session_id="sess-new"))
     assert first["ok"] is True and first["swarm_id"] == "sess-new"
     # and an invalid call did not leave a half-made room behind
     bus = _load("bus")
@@ -384,8 +384,8 @@ def test_compaction_reinjects_room_role_unread_and_claims(tmp_path, monkeypatch)
         parent_session_id=parent, parent_turn_id="t", child_session_id=child,
         child_subagent_id="sa", child_role="java-1", child_goal="fix",
     )
-    tools.swarm_claim({"action": "claim", "item": "Handler.java", "ttl": 600}, session_id=child)
-    tools.swarm_post(
+    tools.hive_claim({"action": "claim", "item": "Handler.java", "ttl": 600}, session_id=child)
+    tools.hive_post(
         {"kind": "need_decision", "subject": "Cast or collation?", "body": "which"},
         session_id=child,
     )
@@ -417,8 +417,8 @@ def test_compaction_line_when_caught_up_still_names_the_room(tmp_path, monkeypat
         parent_session_id=parent, parent_turn_id="t", child_session_id=child,
         child_subagent_id="sa", child_role="lua-2", child_goal="g",
     )
-    tools.swarm_post({"kind": "finding", "body": "fyi"}, session_id=child)
-    json.loads(tools.swarm_inbox({}, session_id=parent))
+    tools.hive_post({"kind": "finding", "body": "fyi"}, session_id=child)
+    json.loads(tools.hive_inbox({}, session_id=parent))
     assert init._on_pre_llm_call(session_id=parent) is None
 
     init._on_post_compaction(session_id=parent, kind="summarize", reason="manual")
@@ -460,10 +460,10 @@ def test_board_state_payload_shape(tmp_path, monkeypatch):
         parent_session_id=parent, parent_turn_id="t", child_session_id=child,
         child_subagent_id="sa", child_role="java-1", child_goal="fix",
     )
-    tools.swarm_post({"kind": "finding", "subject": "S", "body": "b"}, session_id=child)
-    tools.swarm_claim({"action": "claim", "item": "A.java"}, session_id=child)
-    tools.swarm_board({"action": "set", "key": "route", "value": "north"}, session_id=child)
-    tools.swarm_register({"role": "tester", "goal": "verify"}, session_id=parent)
+    tools.hive_post({"kind": "finding", "subject": "S", "body": "b"}, session_id=child)
+    tools.hive_claim({"action": "claim", "item": "A.java"}, session_id=child)
+    tools.hive_board({"action": "set", "key": "route", "value": "north"}, session_id=child)
+    tools.hive_register({"role": "tester", "goal": "verify"}, session_id=parent)
 
     board = _load("board_server")
     conn = _load("bus").connect(str(tmp_path / "t.db"))
@@ -571,14 +571,14 @@ def _tree(tmp_path, monkeypatch):
     tools, init = _wire(tmp_path, monkeypatch)
     parent, coord, spec = "sess-primary-root", "sess-coord-0001", "sess-spec-0001"
     assert json.loads(
-        tools.swarm_register({"role": "coordinator", "goal": "run the wave"}, session_id=parent)
+        tools.hive_register({"role": "coordinator", "goal": "run the wave"}, session_id=parent)
     )["ok"] is True
     init._on_subagent_start(
         parent_session_id=parent, parent_turn_id="t", child_session_id=coord,
         child_subagent_id="sa-c", child_role="coordinator", child_goal="run the wave",
     )
     assert json.loads(
-        tools.swarm_register(
+        tools.hive_register(
             {"role": "specialist", "name": "backend", "goal": "build the thing"},
             session_id=coord,
         )
@@ -606,7 +606,7 @@ def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
     tools, init = _wire(tmp_path, monkeypatch)
     parent = "sess-wave-root"
     out = json.loads(
-        tools.swarm_register(
+        tools.hive_register(
             {"role": "coordinator", "goal": "run the wave", "brief": "three lanes"}, session_id=parent
         )
     )
@@ -616,8 +616,8 @@ def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
     for needle in (
         "coordinator",
         parent,                    # room id
-        "swarm_status()",
-        "swarm_register",
+        "hive_status()",
+        "hive_register",
         "delegate_task",
         'to="primary"',
         "task_done",
@@ -627,12 +627,12 @@ def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
     assert "You run the wave" in block
     # a second coordinator is refused — one per room
     dup = json.loads(
-        tools.swarm_register({"role": "coordinator", "goal": "again"}, session_id=parent)
+        tools.hive_register({"role": "coordinator", "goal": "again"}, session_id=parent)
     )
     assert dup["ok"] is False and "already registered" in dup["error"]
     # the primary cannot register itself
     self_reg = json.loads(
-        tools.swarm_register({"role": "primary", "goal": "me"}, session_id=parent)
+        tools.hive_register({"role": "primary", "goal": "me"}, session_id=parent)
     )
     assert self_reg["ok"] is False and "parent session" in self_reg["error"]
 
@@ -640,7 +640,7 @@ def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
 def test_peer_registers_a_leaf_and_leaf_cannot_register(tmp_path, monkeypatch):
     tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
     # `spec` is coord's child, so it is a leaf: the rank comes from the lineage
-    members = json.loads(tools.swarm_members({}, session_id=parent))
+    members = json.loads(tools.hive_members({}, session_id=parent))
     by_session = {m["session"]: m for m in members["members"]}
     assert by_session[coord]["role_kind"] == "coordinator"
     assert by_session[spec]["role_kind"] == "leaf"
@@ -648,7 +648,7 @@ def test_peer_registers_a_leaf_and_leaf_cannot_register(tmp_path, monkeypatch):
 
     # a peer may add exactly one rank below itself: that child is a leaf
     out = json.loads(
-        tools.swarm_register(
+        tools.hive_register(
             {"role": "engineer", "name": "frontend", "goal": "ship the screen"}, session_id=coord
         )
     )
@@ -661,13 +661,13 @@ def test_peer_registers_a_leaf_and_leaf_cannot_register(tmp_path, monkeypatch):
 
     # the leaf is the bottom: registration is refused, in one line
     refused = json.loads(
-        tools.swarm_register({"role": "leaf", "goal": "nested work"}, session_id=spec)
+        tools.hive_register({"role": "leaf", "goal": "nested work"}, session_id=spec)
     )
     assert refused["ok"] is False
     assert "delegation depth is 2" in refused["error"]
     assert "\n" not in refused["error"]
     # and its refusal did not write a slot
-    members = json.loads(tools.swarm_members({}, session_id=parent))
+    members = json.loads(tools.hive_members({}, session_id=parent))
     assert members["counts"]["pending"] == 1  # only the frontend lane
 
 
@@ -679,14 +679,14 @@ def test_coordinator_alias_needs_a_registered_coordinator(tmp_path, monkeypatch)
         child_subagent_id="sa", child_role="java-1", child_goal="work",
     )
     missing = json.loads(
-        tools.swarm_post(
+        tools.hive_post(
             {"kind": "need_decision", "body": "decide", "to": "coordinator"}, session_id=spec
         )
     )
     assert missing["ok"] is False and "no coordinator registered" in missing["error"]
     # the primary alias still resolves without a coordinator
     to_primary = json.loads(
-        tools.swarm_post({"kind": "need_decision", "body": "decide", "to": "primary"},
+        tools.hive_post({"kind": "need_decision", "body": "decide", "to": "primary"},
                          session_id=spec)
     )
     assert to_primary["ok"] is True and to_primary["to"] == parent
@@ -698,7 +698,7 @@ def test_coordinator_alias_needs_a_registered_coordinator(tmp_path, monkeypatch)
         child_subagent_id="sa-c", child_role="coordinator", child_goal="run",
     )
     to_coord = json.loads(
-        tools.swarm_post({"kind": "need_decision", "body": "decide", "to": "coordinator"},
+        tools.hive_post({"kind": "need_decision", "body": "decide", "to": "coordinator"},
                          session_id=spec)
     )
     assert to_coord["ok"] is True
@@ -709,12 +709,12 @@ def test_primary_wakes_on_coordinator_task_done_not_specialist_chatter(tmp_path,
     tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
 
     # specialist progress/findings are broadcast but never wake the primary
-    tools.swarm_post({"kind": "progress", "subject": "halfway", "body": "2 of 4"}, session_id=spec)
-    tools.swarm_post({"kind": "finding", "subject": "fyi", "body": "a path"}, session_id=spec)
+    tools.hive_post({"kind": "progress", "subject": "halfway", "body": "2 of 4"}, session_id=spec)
+    tools.hive_post({"kind": "finding", "subject": "fyi", "body": "a path"}, session_id=spec)
     assert init._on_pre_llm_call(session_id=parent) is None
 
     # a specialist decision request wakes its COORDINATOR, not the primary
-    tools.swarm_post(
+    tools.hive_post(
         {"kind": "need_decision", "subject": "postgres or sqlite?", "body": "pick",
          "to": "coordinator"},
         session_id=spec,
@@ -723,10 +723,10 @@ def test_primary_wakes_on_coordinator_task_done_not_specialist_chatter(tmp_path,
     line = init._on_pre_llm_call(session_id=coord)["context"]
     assert line.startswith("[swarm] 1 unread · 1 needs decision · ")
     assert "postgres or sqlite?" in line and len(line) <= init.WAKE_MAX_CHARS
-    json.loads(tools.swarm_inbox({}, session_id=coord))
+    json.loads(tools.hive_inbox({}, session_id=coord))
 
     # the wave closing is what wakes the primary
-    tools.swarm_post(
+    tools.hive_post(
         {"kind": "task_done", "subject": "wave closed", "body": "backend + frontend landed",
          "to": "primary"},
         session_id=coord,
@@ -736,7 +736,7 @@ def test_primary_wakes_on_coordinator_task_done_not_specialist_chatter(tmp_path,
     assert "\n" not in done and len(done) <= init.WAKE_MAX_CHARS
 
     # a coordinator decision also wakes it
-    tools.swarm_post(
+    tools.hive_post(
         {"kind": "need_decision", "subject": "ship now?", "body": "yes/no", "to": "primary"},
         session_id=coord,
     )
@@ -744,10 +744,10 @@ def test_primary_wakes_on_coordinator_task_done_not_specialist_chatter(tmp_path,
     assert "2 unread" in both and "1 needs decision" in both
 
 
-def test_swarm_status_reports_the_tree_with_unread_and_status(tmp_path, monkeypatch):
+def test_hive_status_reports_the_tree_with_unread_and_status(tmp_path, monkeypatch):
     tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
-    tools.swarm_post({"kind": "progress", "subject": "p", "body": "b"}, session_id=spec)
-    status = json.loads(tools.swarm_status({}, session_id=parent))
+    tools.hive_post({"kind": "progress", "subject": "p", "body": "b"}, session_id=spec)
+    status = json.loads(tools.hive_status({}, session_id=parent))
     assert status["ok"] is True
     tree = status["tree"]
     assert tree["depth"] == 2
@@ -767,6 +767,6 @@ def test_swarm_status_reports_the_tree_with_unread_and_status(tmp_path, monkeypa
     assert isinstance(tree["coordinator"]["unread"], int)
     assert status["viewer"]["role"] == "primary" and status["viewer"]["is_primary"] is True
     assert status["viewer"]["is_coordinator"] is False
-    coord_view = json.loads(tools.swarm_status({}, session_id=coord))
+    coord_view = json.loads(tools.hive_status({}, session_id=coord))
     assert coord_view["viewer"]["role"] == "coordinator"
     assert coord_view["viewer"]["is_coordinator"] is True

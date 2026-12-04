@@ -6,7 +6,7 @@
                     ┌──────────────────────────────────────────────┐
    chat session ───▶│  PRIMARY  (the chat agent, room's parent)    │
    (one per swarm)  │  work itself first · budget: 5 children max  │
-                    │  swarm_register ×N ─▶ delegate_task ×N       │
+                    │  hive_register ×N ─▶ delegate_task ×N        │
                     └───┬───────────────┬────────────────┬─────────┘
                         │               │                │  every member is a
                         ▼               ▼                ▼  DIRECT child
@@ -61,7 +61,7 @@ transport.
 A member is registered by the session that spawned it: `parent_session` on the
 roster row is that lineage, `primary` has none, and `depth` falls out of it
 (1 = the primary's child, 2 = a leaf). A **pending slot** is a planned member
-with no session yet — written by `swarm_register` before the spawn, claimed by
+with no session yet — written by `hive_register` before the spawn, claimed by
 the first starting child that matches its role. A lane label (`backend`,
 `tester`) is a member's **name**, not a fourth role: it is what `to="backend"`
 matches.
@@ -75,17 +75,17 @@ older readers.
 |---|---|---|
 | `active` | `subagent_start` — the child is running | held |
 | `idle` | it posted `task_done`, or stopped `completed`/`interrupted` | **held** — wake it |
-| `sleeping` | quiet for > `SLEEP_AFTER_SECONDS` (600 s); swept on `swarm_status` | held |
-| `retired` | `swarm_retire`, or a `failed` session that never returned | released |
+| `sleeping` | quiet for > `SLEEP_AFTER_SECONDS` (600 s); swept on `hive_status` | held |
+| `retired` | `hive_retire`, or a `failed` session that never returned | released |
 
-`swarm_wake(member, message)` does not spawn: it returns the exact
+`hive_wake(member, message)` does not spawn: it returns the exact
 `delegate_task(action="continue", subagent_id=…, message=…)` call to make, and
 refuses — naming the reason — when the member is retired, is the primary, or has
-no subagent id on record. `swarm_members` exposes `state`, `subagent_id`,
+no subagent id on record. `hive_members` exposes `state`, `subagent_id`,
 `parent`, `depth` and `last_seen` so a finished peer can be resumed instead of
 replaced.
 
-`swarm_status` publishes `budget: {children_max: 5, active, leaves, free}`:
+`hive_status` publishes `budget: {children_max: 5, active, leaves, free}`:
 `active` counts every member that still holds a slot, `free` what is left to
 spawn. The plugin cannot count Hermes' children, so the number is published and
 the rule ("prefer self-work, never spend a slot on an idle peer") lives in the
@@ -117,35 +117,35 @@ sideways would let a helper assign work inside another lane.
 `need_decision` and `task_done` only, and visibility already limits that to mail addressed to them or broadcast, so peer
 chatter stays quiet. A specialist or a leaf is woken by anything addressed to it — siblings' findings are its working
 material. One line is prepended to the context, capped at ~300 chars, oldest `need_decision` first. It marks nothing
-read — reading is `swarm_inbox`. `post_compaction` re-injects the swarm id, role, unread count and open claims, so a
+read — reading is `hive_inbox`. `post_compaction` re-injects the swarm id, role, unread count and open claims, so a
 compacted member still knows the bus exists.
 
 ## Scope locks
 
-A claim is `(item, owner, expires_at)`. `swarm_claim(item, ttl)` returns `ok` or the current owner and expiry. A claim is
+A claim is `(item, owner, expires_at)`. `hive_claim(item, ttl)` returns `ok` or the current owner and expiry. A claim is
 advisory and self-expiring (default 600 s, max 3600 s); the board shows stale claims dimmed. This is the Antigravity
 bridge's `409` conflict guard without the HTTP.
 
 ## Spawn
 
-`swarm_register(role, goal, brief?)` writes the pending slot and returns a brief the caller pastes into `delegate_task`.
+`hive_register(role, goal, brief?)` writes the pending slot and returns a brief the caller pastes into `delegate_task`.
 The **caller's depth** decides what comes back, and the role is forced to match it:
 
 ```
 from the primary, role=coordinator  — "You are the COORDINATOR … first among equals, not their owner.
-                                       1. swarm_status() once (budget).  2. brief peers by name.
+                                       1. hive_status() once (budget).  2. brief peers by name.
                                        3. close with task_done to primary."
 from the primary, role=specialist   — "You are a SPECIALIST PEER … every peer is a direct child.
-                                       1. swarm_status() once.  2. claim before a shared write.
+                                       1. hive_status() once.  2. claim before a shared write.
                                        3. findings/task_done to primary; one leaf only if budget.free."
 from a peer, any role               — "You are a LEAF … spawned by <parent> one rank down.
-                                       1. swarm_status() once.  2. parent/coordinator/primary only.
+                                       1. hive_status() once.  2. parent/coordinator/primary only.
                                        3. task_done to your parent.  Never register or spawn."
 ```
 
 The primary's first registration in a room is the coordinator by default, and a second coordinator is refused so the
 tree stays readable. A peer's registration always becomes a leaf, whatever label it typed; a leaf that calls
-`swarm_register` is refused with `delegation depth is 2`, and the primary cannot register a leaf directly.
+`hive_register` is refused with `delegation depth is 2`, and the primary cannot register a leaf directly.
 
 The plugin never spawns. `delegate_task` is the only spawn path, so the primary keeps the wave's budget, model and
 parenting, and every peer keeps its own.
