@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from fastapi import APIRouter
@@ -50,11 +51,19 @@ def _published() -> dict[str, Any] | None:
 
 
 def _get(path: str, timeout: float = TIMEOUT_S) -> dict[str, Any]:
-    """One loopback GET against the board server; a dict on both outcomes."""
+    """One loopback GET against the board server; a dict on both outcomes.
+
+    The server mints a per-start token and refuses every route without it, so
+    the token published beside the port is attached here (``?k=``): an
+    unauthenticated proxy would be an open door to the board.
+    """
     info = _published()
     if info is None:
         return {"ok": False, "error": _NOT_RUNNING}
+    token = str(info.get("token") or "")
     url = f"http://127.0.0.1:{int(info['port'])}{path}"
+    if token:
+        url += ("&" if "?" in url else "?") + f"k={quote(token, safe='')}"
     req = Request(url, headers={"Accept": "application/json"})
     try:
         with urlopen(req, timeout=timeout) as resp:  # noqa: S310 — loopback only
@@ -87,6 +96,11 @@ def canvas() -> dict:
 
 
 @router.get("/state")
-def state() -> dict:
-    """The chip's small contract — the board server's own /state, unmodified."""
-    return _get("/state")
+def state(viewer: str = "") -> dict:
+    """The board server's own /state, scoped to the asking session.
+
+    Without ``viewer`` the server falls back to the newest room in the profile —
+    which is some other chat. The desktop half passes the focused session id.
+    """
+    path = f"/state?viewer={quote(viewer, safe='')}" if viewer else "/state"
+    return _get(path)

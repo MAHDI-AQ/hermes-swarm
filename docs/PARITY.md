@@ -1,8 +1,9 @@
 # PARITY — Antigravity swarm (reference) vs Hermes swarm (ours)
 
 Read-only audit, 2026-12-04. Reference paths are relative to `C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm`;
-ours are relative to this repo. `packages/mcp` **does not exist** here — there is no MCP control plane in the
-target, by design (`docs/ARCHITECTURE.md:137`). Effort: S ≤ 1 day, M ≈ 2–4 days, L ≈ 1–2 weeks, `—` = nothing to do.
+ours are relative to this repo. `packages/mcp` **exists** here as a minimal stdio MCP (8 tools, one room, no HTTP);
+what we still do not have is the reference's HTTP **control plane** and Node sidecar (`docs/ARCHITECTURE.md` §drop).
+Effort: S ≤ 1 day, M ≈ 2–4 days, L ≈ 1–2 weeks, `—` = nothing to do.
 
 ## 1. Feature inventory
 
@@ -23,8 +24,8 @@ target, by design (`docs/ARCHITECTURE.md:137`). Effort: S ≤ 1 day, M ≈ 2–4
 | Session binding across compaction | `bind_session` / `unbind_session` RPC (`gateway_client.py:270,275`), `migrate_compaction` (`swarm_tools.py:168`) | partial | `__init__.py:426` re-arms the line | M | ours survives compaction only if the session id is unchanged; no old→new migration |
 | Kill: gateway interrupt + process tree + orphan sweep | `kill_worker` (`runtime.py:653`), sweep (`:704`), `session.interrupt` (`gateway_client.py:343`) | missing | — | L | a runaway lane is currently stoppable only by the human; needs a host interrupt API (unverified) |
 | Kill fence + `403` for stale workers | `http_server.py:338`, fence `swarm_tools.py:558` | missing | — | M | only meaningful once kill exists |
-| Bearer capability tokens (`cap_v1.*`) | `runtime.py:86`, `http_server.py:317` | deliberate drop | Host fence `board_server.py:334` | — | defends a network service we do not have (see §3) |
-| MCP control plane (7 tools) + Node sidecar | `server.py:359-1276`, routes `http_server.py:3072-3092` | deliberate drop | `packages/plugin` (in-process tools) | — | two transports, two bugs |
+| Bearer capability tokens (`cap_v1.*`) | `runtime.py:86`, `http_server.py:317` | deliberate drop (capability model); a per-start loopback token instead | `board_server.py` `_token_ok` | — | the capability model defends a multi-tenant service; we mint one secret per start for one local reader |
+| MCP control plane (7 tools) + Node sidecar | `server.py:359-1276`, routes `http_server.py:3072-3092` | partial: stdio MCP only | `packages/mcp` (8 tools, one room, no HTTP, no sidecar); in-process tools in `packages/plugin` | — | an external client gets in without a second HTTP transport |
 | Per-worker model / provider / reasoning / effort | `server.py:960-975`, `models.py:500` | missing | — | L | blocked on a per-call knob `delegate_task` does not have |
 | Per-worker git worktree | `worktree.py`, `runtime.py:556` (`worktree=`) | missing | — | M | claims are advisory; two lanes in one tree still clobber |
 | Aggregated git status / diff / prune | `swarm_workspace` (`server.py:378`), `diff_worker` | missing | — | M | the coordinator cannot verify a lane's patch from the board |
@@ -83,11 +84,13 @@ target, by design (`docs/ARCHITECTURE.md:137`). Effort: S ≤ 1 day, M ≈ 2–4
 
 1. **MCP control plane + Node sidecar.** The reference spends `http_server.py` 3.3k lines and `server.py` 1.4k
    lines to expose over HTTP what Hermes calls in-process. Two transports means two auth models, two error shapes
-   and two places a message can be lost. If an external client ever needs in, the seam is the JSON contract in
-   `docs/BOARD-API.md`, not a second server.
-2. **Bearer `cap_v1` tokens and `403` fences.** The asset is a SQLite file on one machine; the board server binds
-   `127.0.0.1` and rejects any non-loopback `Host` (`board_server.py:334`). A token changes who can read the file
-   not at all, and adds rotation and leak surface. Revisit only if the server binds off-loopback or is proxied.
+   and two places a message can be lost. What we do ship is `packages/mcp`: stdio, one room, eight tools, no HTTP,
+   no sidecar, nothing in the swarm depending on it. The seam for anything richer stays the JSON contract in
+   `docs/BOARD-API.md`.
+2. **Bearer `cap_v1` capability tokens and per-worker `403` fences.** Those model a multi-tenant gateway; we have one
+   local reader. The board server binds `127.0.0.1`, refuses any non-loopback `Host` header, and mints one token per
+   start that every route requires (`board_server.py` `_token_ok`) — enough to stop a page that scanned the port,
+   without rotation, scope or a revocation list. Revisit only if the server binds off-loopback or is proxied.
 3. **IDE specialist tier and `ide_only_roles` enforcement.** There is no IDE in the loop and one worker tier, so
    the policy has nothing to separate (`docs/CONFIGURATION.md:45` exists to keep frontier models out of execution
    roles in a mixed estate).

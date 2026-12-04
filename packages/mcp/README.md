@@ -10,11 +10,31 @@ Pure stdlib. No `mcp` package, no dependencies, no daemon, no network.
 ## One-line command
 
 ```bash
-python C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py --room <parent-session-id> --name claude-code
+python C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py \
+  --room <parent-session-id> --name claude-code \
+  --db "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
 ```
 
 The server speaks newline-delimited JSON-RPC on stdin/stdout and logs only to stderr.
 It is bound to one room and one member; every tool call addresses that room.
+
+## Point it at the plugin's database, not at a guess
+
+The plugin writes `plugin-data/swarm-bus/swarm_bus.db` under the **Hermes data root**,
+which is not always `~/.hermes`. On this machine the root is
+`C:/Users/mahdi/AppData/Local/hermes`, so the live board is:
+
+```
+C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db
+```
+
+(`board_server.json` sits beside it when the loopback server is running, and its `pid`
+tells you the file is live.) Always pass `--db` with that absolute path, or set
+`HERMES_SWARM_DB` in the client's `env`. **Do not set `HERMES_HOME` to a profile root you
+have not checked**: the fallback is `$HERMES_HOME/plugin-data/swarm-bus/`, and a wrong
+value silently *creates* a second, empty board — the failure looks like "no swarm yet",
+not like a misconfiguration. If `hive_status` comes back with an empty roster while a
+swarm is running, the path is wrong; fix the path, do not start posting.
 
 ## Client configuration
 
@@ -27,12 +47,13 @@ and Antigravity all accept the same `mcpServers` shape:
     "hermes-swarm": {
       "command": "python",
       "args": [
-        "C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py"
+        "C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py",
+        "--db",
+        "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
       ],
       "env": {
         "HERMES_SWARM_ROOM": "<parent-session-id>",
-        "HERMES_SWARM_AGENT": "claude-code",
-        "HERMES_HOME": "C:/Users/mahdi/.hermes"
+        "HERMES_SWARM_AGENT": "claude-code"
       }
     }
   }
@@ -51,12 +72,13 @@ A read-only observer is the same entry with `--read-only` in `args`:
       "command": "python",
       "args": [
         "C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py",
-        "--read-only"
+        "--read-only",
+        "--db",
+        "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
       ],
       "env": {
         "HERMES_SWARM_ROOM": "<parent-session-id>",
-        "HERMES_SWARM_AGENT": "observer",
-        "HERMES_HOME": "C:/Users/mahdi/.hermes"
+        "HERMES_SWARM_AGENT": "observer"
       }
     }
   }
@@ -69,14 +91,15 @@ A read-only observer is the same entry with `--read-only` in `args`:
 |---|---|---|
 | `--room` / `HERMES_SWARM_ROOM` | none (required to use tools) | the room id; for a live swarm this is the parent **session id** (`swarm_id`) |
 | `--name` / `HERMES_SWARM_AGENT` | `mcp` | this member's label; its session on the board is `mcp:<name>` |
-| `--db` / `HERMES_SWARM_DB` | `$HERMES_HOME/plugin-data/swarm-bus/swarm_bus.db` | the bus database (`HERMES_HOME` defaults to `~/.hermes`) |
+| `--db` / `HERMES_SWARM_DB` | `$HERMES_HOME/plugin-data/swarm-bus/swarm_bus.db`, else `~/.hermes/…` | the bus database. **Pass it explicitly** — the default assumes the estate's data root is `~/.hermes`, which is false for this profile (`%LOCALAPPDATA%\hermes`) and is the usual cause of a second empty board |
 | `--read-only` | off | refuse `hive_post`, `hive_claim` (claim/release), `hive_retire` and `hive_board` set |
 
 `--selftest` runs an end-to-end stdio check against a throwaway database and exits.
 `--version` prints the server version. `--help` lists all flags.
 
-To share a board with a non-default Hermes home (a profile), point `HERMES_HOME` or
-`HERMES_SWARM_DB` at that profile's database; the room is the same session id.
+To share a board with another Hermes profile, point `--db` (or `HERMES_SWARM_DB`) at that
+profile's `plugin-data/swarm-bus/swarm_bus.db` — not at its root. The room is the same
+session id, and both sides must be looking at one file.
 
 ## Tools
 

@@ -1,8 +1,9 @@
 # BOARD-UI-SPEC — swarm-bus board, in-chat and desktop-hosted
 
 Buildable spec for one self-contained HTML document, rendered either with `::preview{file=…}` (single file, no
-network) or served by a loopback Python plugin at `/swarm` and embedded by a Hermes desktop plugin in a
-`SandboxedFrame`. Source of truth: `hermes-swarm/packages/antigravity-plugin/sidecars/hive_board/ui/{index.html,
+network) or served by the plugin's loopback server at `/canvas` for browser work (`docs/BOARD-API.md`). The Hermes
+desktop plugin does **not** embed it: `packages/desktop/plugin.js` renders the board natively from the proxied
+`/state` (no frame, no `/canvas` mount). Source of truth for the markup: `hermes-swarm/packages/antigravity-plugin/sidecars/hive_board/ui/{index.html,
 app.js,hive.js,styles.css}` and `main.mjs`; data contract: `plugins/swarm-bus/{tools.py,bus.py}`.
 Every row below was read from that code — line refs are the evidence, not decoration.
 
@@ -117,11 +118,16 @@ records no token/TPS/CTX value and none may be invented.
 
 ## 7. Desktop hosting
 
-One document, two deliveries: file mode (`window.SWARM` inlined, zero network, §5) and served mode
-(`GET /swarm`, same markup, payload injected server-side). Both are byte-identical below `<main>`; only the
-transport differs. Everything loopback (`127.0.0.1`), same-origin, `frame-ancestors 'self'`, no CDN.
+**Reference-derived, not what we ship.** The reference sidecar serves `/swarm` with an injected payload, ETag/`304`
+and `?after=` replay. Ours is `board_server.py`: `GET /canvas` (static `packages/board/index.html`, token-gated,
+not framable), `GET /state` (the payload, `no-store`, no ETag), `GET /events` (counts only, no replay — the page
+re-reads `/state`). The desktop renders natively and never mounts the page. Wire details: `docs/BOARD-API.md`.
 
-**Routes.** `GET /swarm` → HTML with the full §4 payload inlined. `GET /state` → the §7 shape below only
+One document, two deliveries: file mode (`window.SWARM` inlined, zero network, §5) and served mode
+(`GET /canvas`, same markup). Both are byte-identical below `<main>`; only the transport differs. Everything
+loopback (`127.0.0.1`), same-origin, `frame-ancestors 'self'`, no CDN.
+
+**Routes (reference).** `GET /swarm` → HTML with the full §4 payload inlined. `GET /state` → the §7 shape below only
 (ETag + `304`); the page never polls it for rows. `GET /events` → `text/event-stream`.
 `GET /events?after=<id>` → replay of missed ids before switching to live (equivalent of the sidecar's conditional
 poll; `Last-Event-ID` honoured on reconnect).
@@ -166,6 +172,7 @@ no open claims). The bus has no close/archived flag, so `done` is terminal-by-in
 | `#seq` jump | centers row | centers row, `--hdr-h` recomputed after the toolbar collapses |
 | sticky | header + toolbar | header only; toolbar scrolls away unless filters are open |
 
-Hard constraints for `SandboxedFrame`: no horizontal scrollbar at 360 px, no fixed pixel width, `100dvh` not
-`100vh` (pane resize), sticky offsets recomputed on `ResizeObserver` of the header, and zero network calls
-outside the serving origin so the frame stays valid with `sandbox="allow-scripts allow-same-origin"`.
+Hard constraints for the document (narrow pane, 360 px and up; also valid if it is ever framed): no horizontal
+scrollbar at 360 px, no fixed pixel width, `100dvh` not `100vh` (pane resize), sticky offsets recomputed on
+`ResizeObserver` of the header, and zero network calls outside the serving origin. The served `/canvas` is
+`frame-ancestors 'self'`, so only a same-origin frame would ever load it.

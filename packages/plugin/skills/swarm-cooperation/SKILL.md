@@ -1,7 +1,7 @@
 ---
 name: swarm-cooperation
-version: 3.0.0
-description: "Run a wave: peers under the primary, leaves one rank down"
+version: 4.0.0
+description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
 
@@ -11,80 +11,109 @@ license: MIT
 a blackboard, one-line wake-ups — one room per chat session, any project.
 
 ```
-primary (this chat)
-   ├── coordinator    ← elected among the primary's children
-   ├── specialist     ← peer of the coordinator
-   └── specialist     ← peer; each peer may spawn ONE leaf (depth 2)
+primary (this chat — SILENT)
+   └── coordinator            ← subagent #1, the only child the primary spawns
+         ├── worker           ← spawned by the coordinator (depth 2)
+         ├── worker
+         └── worker           ← at most 5 workers; 1 + 5 = 6 children
 ```
 
-The first rank is all **direct children of the primary**: brothers and sisters,
-not a chain. The coordinator is **first among equals** — it owns the plan and
-the close, never the other sessions.
+One wave per room. The **primary** plans nothing and hears only its
+**coordinator**; the **coordinator** owns the wave end to end — it splits the
+work, spawns every worker, and closes. **Workers** are the coordinator's direct
+children, siblings of each other. They report up, never to the chat.
 
-## The primary starts a wave
+## The primary's turn (this chat)
 
-1. **Work yourself first.** Spawn only for genuine parallel breadth.
-2. `hive_status()` — reuse an existing room; read `budget` before spawning.
-3. Split the goal into disjoint lanes; keep the list short and explicit.
-4. `hive_register(role="coordinator", name=<lane>, goal=...)` for the member that
-   plans and closes, then `hive_register(role="specialist", name=<lane>,
-   goal=...)` per peer. Each returns a `delegate_context`.
-5. `delegate_task` once per registration, `delegate_context` pasted unchanged.
-   They are all your children; name them so peers can address each other.
-6. Stay in the chat. A child's `need_decision` or `task_done` wakes you; the
-   decisions that are the human's stay yours.
+1. `/swarm` (or a normal message) opens **this session's room**; no other session
+   can open one for you, and `hive_register` refuses a session with no room.
+2. `hive_register(role="coordinator", goal=...)` — the room's only coordinator.
+   It returns the `delegate_context` block.
+3. `delegate_task` **once**, with that block pasted unchanged. That is the whole
+   spawn: the coordinator spawns the workers itself.
+4. Stay silent and stay available. You are woken by the coordinator's
+   `need_decision` and `task_done` **only** — a worker's mail never reaches you,
+   because a worker may not address you at all.
+5. Judge the close: the coordinator's `task_done` names what landed and what did
+   not. Do not re-brief the wave yourself; send the coordinator a follow-up with
+   `hive_wake`.
 
-## What the coordinator owns
+Only if you deliberately want a wave with **no** coordinator: register
+`role="specialist"` peers instead (depth 1). They are your children, they may
+address you, and they spawn nothing.
 
-- The plan: who does which slice, what "done" means, what is out of scope.
-- The board: `hive_claim` for shared files it touches itself, `hive_board set`
-  for anything that must outlive the turn.
-- The close: one `hive_post(kind="task_done", to="primary", …)` with evidence;
-  `need_decision` to `primary` only for a choice the human must make.
-- **Not** the other sessions: peers are not its children, and it does not
-  re-spawn, re-brief or retire them without the primary's word.
+## The coordinator's job (subagent #1)
 
-## What a peer must post
+- `hive_status()` once: the budget (1 coordinator + 5 workers = 6 children), who
+  is live, open claims, board keys.
+- Split the goal into disjoint lanes. For each lane:
+  `hive_register(role="worker", name=<lane>, goal=...)` → `delegate_task` with
+  its `delegate_context` pasted unchanged. Five is the ceiling; do the hardest
+  slice yourself instead of spending the sixth slot.
+- `hive_claim` before a shared write, release it when done; `hive_board set`
+  for anything that must outlive a turn.
+- You are the **only** channel to the chat: workers escalate to you, and you
+  decide, or you ask the primary with `need_decision`. Close with ONE
+  `hive_post(kind="task_done", to="primary", body=<evidence>)`.
+- You may `hive_retire` or `hive_wake` **your workers**. You may not retire the
+  primary, a sibling, or a lane the human still owns.
+- A worker that failed is **idle**, not gone: its slot is held for an hour and
+  `hive_wake` puts it back to work with a corrected brief. Retire only a lane
+  you are abandoning — that also frees its claims immediately.
 
-- `hive_status()` once at the start: who is here, what is claimed, the budget.
-- `hive_claim` before a shared write or task unit; release it when done.
-- `finding` for anything a sibling needs (≤140 chars); `ack` when you use one.
-- `task_done` to `primary` before you finish: what landed, with evidence; and
-  `need_decision` to `coordinator` when a peer must choose — keep working while
-  you wait.
+## The worker's job
 
-## The leaf rule
+- `hive_status()` once for the room; `hive_claim` before a shared write.
+- Address the **coordinator** (`to="coordinator"`) or a sibling by name.
+  **Never the primary**: `to="primary"` is refused with the reason, and a
+  broadcast (`to="all"`, or no `to` at all) reaches the coordinator and your
+  sibling workers only.
+- `task_done` to the coordinator before you finish: what landed, with evidence.
+  `need_decision` to the coordinator when a choice blocks you; keep working.
+- You never spawn and never register: delegation depth is 2, so
+  `hive_register` answers `delegation depth is 2`, and you cannot retire or wake
+  anyone.
 
-A peer may spawn **one** leaf for a self-contained sub-task
-(`hive_register(role="leaf", …)`; the role is forced to leaf one rank down).
-A leaf addresses its **parent, the coordinator and the primary** — never another
-specialist, which would assign work inside someone else's lane. A leaf never
-spawns: `hive_register` answers `delegation depth is 2`.
+## The 6-child budget
 
-## The 5-slot rule
-
-Hermes runs at most **5 concurrent children** (leaves included) at `depth` **2**;
-`hive_status.budget` shows `{children_max, active, leaves, free}` before you spend a
-slot: prefer your own work, never spend one on an idle peer — `hive_wake` it; a leaf
-costs the same slot as a peer. The plugin publishes the number, not enforces it.
+Hermes runs at most **6 concurrent children** per wave: **1 coordinator + 5
+workers**. `hive_status.budget` is `{children_max, active, pending, leaves,
+free}` and `free = max(0, 6 - live - pending)` — a **plan counts**, so 3 live +
+3 planned is full. `hive_register` refuses at `free == 0`. An idle or sleeping
+member still holds its slot: wake it (`hive_wake`) instead of spawning a
+replacement.
 
 ## Sleep, wake, retire
 
-- `active` — running. `task_done` makes it `idle`: the slot is **kept** and the
-  row stays, so the wave resumes without a new spawn.
-- `sleeping` — quiet for >10 min (`hive_status` sweeps this). Still wakable.
-- `retired` — explicit (`hive_retire`) or a session that failed and never came
-  back. Only retirement frees the slot.
+- `active` — running. `task_done` and any host departure (completed, failed,
+  interrupted) make it `idle`: the slot is **kept**, the row stays.
+- `sleeping` — **idle** for >10 min. A member that is still executing is never
+  declared asleep. Still wakable.
+- `retired` — explicit `hive_retire`, or the 1-hour grace window after a
+  failure. Only retirement frees the slot, and it releases the member's claims
+  with it.
 - `hive_wake(member, message)` does **not** spawn: it returns the exact
-  `delegate_task(action="continue", subagent_id=…, message=…)` call to make, and
-  refuses with the reason when the member is retired, is the primary, or has no
-  subagent id on record.
+  `delegate_task(action="continue", subagent_id=…, message=…)` call, marks the
+  member `active` again, and refuses with the reason when the member is retired,
+  is the primary, has no subagent id, or is outside your rank.
+- A planned slot that never spawned can be cancelled:
+  `hive_retire(member="slot:<id>")`. Stale pending slots age out after 30 minutes.
+
+## Authority, at a glance
+
+| caller | may retire / wake | may register |
+|---|---|---|
+| primary | anyone | coordinator (or specialist, skipping one) |
+| coordinator | its workers | workers (≤5) |
+| specialist (depth 1) | only what it spawned | nobody |
+| worker (depth 2) | nobody | nobody |
 
 ## Reading mail
 
 - Wake line: `[swarm] 3 unread · 1 needs decision · #42 need_decision from backend:
   "…"` — one line, ≤300 chars, marks nothing read. Read with `hive_inbox`.
-- `to` takes any member name (`to="tester"`), the aliases `primary` and `coordinator`,
-  a session suffix, or `all` to broadcast; omit it to broadcast.
+- `to` takes a member's name (`to="tester"`), `coordinator`, `primary` (the
+  coordinator only), a session suffix, or `all`.
 - After a compaction the next turn starts with `[swarm] room <id> · you are
-  primary|coordinator|<lane> · N unread · claims: …`; `/swarm status` shows the budget.
+  primary|coordinator|<lane> · N unread · claims: …`; `/swarm status` shows the
+  budget and the plan.

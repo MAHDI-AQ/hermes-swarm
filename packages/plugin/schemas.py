@@ -8,12 +8,14 @@ def _limited(desc: str) -> str:
 SWARM_POST = {
     "name": "hive_post",
     "description": _limited(
-        "Send a message on the in-session swarm bus so sibling subagents working in the same "
-        "session can cooperate. Use for findings a sibling needs, questions to the group, "
-        "progress worth sharing, decisions needing the parent, or completion notices. Kinds: "
-        "directive, question, finding, progress, need_decision, task_done, ack. "
-        "Only visible inside the current swarm room; the session's agents receive it via "
-        "hive_inbox. Keep the body short (2000 chars max)."
+        "Send a message on the in-session swarm bus so the wave's members can cooperate. Use for "
+        "findings a teammate needs, questions, progress worth sharing, decisions needing the "
+        "coordinator, or completion notices. Kinds: directive, question, finding, progress, "
+        "need_decision, task_done, ack. Addressing: a worker (spawned by the coordinator) reaches "
+        "the coordinator and its sibling workers, never the primary — escalation goes through the "
+        "coordinator, which is the only member that reports up to the chat. "
+        "Only visible inside the current swarm room; members receive it via hive_inbox. "
+        "Keep the body short (2000 chars max)."
     ),
     "parameters": {
         "type": "object",
@@ -27,10 +29,11 @@ SWARM_POST = {
             "to": {
                 "type": "string",
                 "description": (
-                    "Optional addressee. Every member is a peer of every other, so any name works: "
-                    "a member's lane name ('backend'), 'coordinator' (the elected one), 'primary' "
-                    "(the chat session), a session id or its last 8 chars, or 'all' to broadcast. "
-                    "A leaf may only address its own parent, the coordinator and the primary."
+                    "Optional addressee. A member's lane name ('backend'), 'coordinator' (the "
+                    "elected one), a session id or its last 8 chars. 'primary' is the chat session: "
+                    "the coordinator may address it, a worker may not (refused, naming the "
+                    "coordinator to escalate through). 'all' broadcasts: from the coordinator to the "
+                    "whole room, from a worker to its coordinator and sibling workers only."
                 ),
             },
         },
@@ -99,11 +102,11 @@ SWARM_CLAIM = {
 SWARM_STATUS = {
     "name": "hive_status",
     "description": _limited(
-        "Digest of the current swarm: the primary's children (peers, one of them the elected "
-        "coordinator) and their leaves, each with role, lifecycle state and unread count; the "
-        "budget({children_max, active, leaves, free}) so you can see the 5-child ceiling before "
-        "spawning; the spawn plan, recent message subjects, open claims and blackboard keys. "
-        "Call when joining mid-run or before spawning anything."
+        "Digest of the current swarm: the primary's coordinator and the workers it spawned, each "
+        "with role, lifecycle state and unread count; the budget({children_max, active, pending, "
+        "leaves, free}) so you can see the 6-child ceiling (1 coordinator + 5 workers) before "
+        "spawning; the plan still waiting for a child, recent message subjects, open claims and "
+        "blackboard keys. Call when joining mid-run or before spawning anything."
     ),
     "parameters": {"type": "object", "properties": {}},
 }
@@ -112,22 +115,25 @@ SWARM_REGISTER = {
     "name": "hive_register",
     "description": _limited(
         "Hold a slot on the swarm board for the child you are about to spawn, and get back the "
-        "delegate_context block to pass unchanged to delegate_task. The caller must be the "
-        "primary or the coordinator: the primary registers the wave's coordinator (its first "
-        "registration is the coordinator by default), the coordinator registers specialists. "
-        "A specialist is refused — delegation depth is exactly 2. Nothing is spawned here."
+        "delegate_context block to pass unchanged to delegate_task. Placement follows the rank "
+        "matrix: the primary registers the wave's coordinator (its first registration is the "
+        "coordinator by default, or 'specialist' when it deliberately runs a wave with no "
+        "coordinator); the coordinator registers workers. A worker is refused — the coordinator "
+        "owns every spawn below it, and delegation depth is exactly 2. The caller must already "
+        "be in a room (its own, or a member of one); a session with no room is refused instead "
+        "of opening one. Nothing is spawned here."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "role": {
                 "type": "string",
-                "enum": ["coordinator", "specialist", "engineer", "leaf"],
+                "enum": ["coordinator", "specialist", "engineer", "worker", "leaf"],
                 "description": (
-                    "Topology role. From the primary: 'coordinator' (plans and closes the wave) or "
-                    "'specialist' (one lane; 'engineer' is an alias) — both are direct children, so "
-                    "both are peers. From a peer: 'leaf' (one helper one level down; the role is "
-                    "forced to leaf there). A lane label is accepted as a member's name."
+                    "Topology role. From the primary: 'coordinator' (plans, spawns and closes the "
+                    "wave) or 'specialist' (a peer, only when skipping the coordinator). From the "
+                    "coordinator: 'worker' (one lane; 'leaf' is the same rank). A lane label is "
+                    "accepted as the member's name."
                 ),
             },
             "name": {
@@ -150,8 +156,8 @@ SWARM_MEMBERS = {
         "Roster of the current swarm: each member's role, lifecycle state "
         "(active/idle/sleeping/retired), subagent id, parent session, unread count and last-seen "
         "age, plus the budget. ``roster`` also lists slots still waiting for a child; ``members`` "
-        "holds only sessions that exist. An idle peer is still a member: wake it rather than "
-        "spawning a replacement."
+        "holds only sessions that exist. An idle or failed member is still there: wake it rather "
+        "than spawning a replacement."
     ),
     "parameters": {"type": "object", "properties": {}},
 }
@@ -160,17 +166,22 @@ SWARM_MEMBERS = {
 SWARM_RETIRE = {
     "name": "hive_retire",
     "description": _limited(
-        "Release a member's slot for good: it becomes 'retired', its spawn slot closes and it "
-        "can no longer be woken or addressed. Use it when a lane is abandoned or a failed child "
-        "will never return — not for a member that merely finished (that one is 'idle' and can "
-        "be woken with hive_wake). The primary cannot be retired."
+        "Release a member's slot for good: it becomes 'retired', its spawn slot closes, its open "
+        "claims are released at once and it can no longer be woken or addressed. Use it when a "
+        "lane is abandoned — not for a member that merely finished or failed (that one is 'idle' "
+        "and can be woken with hive_wake). Authority follows the rank: the primary retires "
+        "anyone, the coordinator its workers, a worker nobody. 'member' also accepts slot:<id> to "
+        "cancel a plan that never spawned. The primary itself cannot be retired."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "member": {
                 "type": "string",
-                "description": "Member lane name or session id (last 8 chars accepted).",
+                "description": (
+                    "Member lane name or session id (last 8 chars accepted), or slot:<id> to "
+                    "cancel a pending slot."
+                ),
             },
             "reason": {"type": "string", "description": "Optional one-line reason for the record."},
         },
@@ -181,10 +192,12 @@ SWARM_RETIRE = {
 SWARM_WAKE = {
     "name": "hive_wake",
     "description": _limited(
-        "Wake a finished peer instead of spawning a replacement. It does NOT spawn: it returns "
-        "the exact call to make — delegate_task(action='continue', subagent_id=..., message=...) "
-        "— and refuses with the reason when the member is retired, is the primary, or has no "
-        "subagent id on record. Waking keeps the 5-child budget intact."
+        "Wake a finished or failed member instead of spawning a replacement. It does NOT spawn: "
+        "it returns the exact call to make — delegate_task(action='continue', subagent_id=..., "
+        "message=...) — puts the member back to 'active' and refuses with the reason when it is "
+        "retired, is the primary, or has no subagent id on record. Authority follows the rank: "
+        "the primary wakes anyone, the coordinator its workers, a worker nobody. Waking keeps the "
+        "6-child budget intact."
     ),
     "parameters": {
         "type": "object",

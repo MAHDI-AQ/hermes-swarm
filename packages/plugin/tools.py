@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from . import bus as _bus
@@ -50,19 +51,57 @@ def _db_path() -> str:
         return str(Path(home) / "plugin-data" / "swarm-bus" / _DB_FILENAME)
 
 
+def _scrub(text: str) -> str:
+    """Never hand the absolute bus path back to a model.
+
+    An error is actionable when it says what failed; the location of the
+    profile's SQLite file is estate-internal detail, not part of the answer.
+    """
+    out = text or ""
+    try:
+        path = _db_path()
+    except Exception:
+        path = ""
+    for needle in (path, path.replace("\\", "/") if path else ""):
+        if needle:
+            out = out.replace(needle, "<bus-db>")
+    return out
+
+
 def _ok(**fields: Any) -> str:
     return json.dumps({"ok": True, **fields})
 
 
 def _fail(error: str) -> str:
-    return json.dumps({"ok": False, "error": error})
+    return json.dumps({"ok": False, "error": _scrub(error)})
+
+
+def _text(value: Any, field: str, *, limit: int | None = None) -> str:
+    """Coerce one tool argument to text at the handler edge.
+
+    A model that passes ``body=123`` or ``to=["all"]`` got no useful answer
+    from a 500-style "internal bus error": numbers and booleans are stringified,
+    anything structured is refused by name so the model can correct the call.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        value = str(value)
+    elif not isinstance(value, str):
+        raise ValueError(
+            f"{field} must be a string, got {type(value).__name__} — "
+            "pass a single plain value"
+        )
+    return value[:limit] if limit else value
 
 
 def _resolve_swarm(conn: Any, caller: str) -> str | None:
     """Caller session -> swarm id, member-first then parent-owned.
 
-    Membership includes idle and sleeping peers: a woken member that posts
-    again is still in the room, and so is a peer that answered and went quiet.
+    Membership includes idle and sleeping members: a woken lane that posts
+    again is still in the room, and so is a worker that answered and went quiet.
     """
     if not caller:
         return None
@@ -129,10 +168,10 @@ def _matches(conn: Any, swarm: str, ref: str) -> list[dict]:
 def _resolve_member(conn: Any, swarm: str, to: str, caller: str = "") -> dict | None:
     """Resolve ``to`` to one live member row, or None for a broadcast.
 
-    Raises ValueError with a sentence the model can act on. Peers address each
-    other in every direction by name; the two name aliases and ``all`` resolve
-    before any member match. A leaf may only reach its own parent, the
-    coordinator and the primary — that is the one standing restriction.
+    Raises ValueError with a sentence the model can act on. Members address
+    each other by name; the two name aliases and ``all`` resolve before any
+    member match. ONE standing restriction: a worker (depth 2) never addresses
+    the primary — escalation goes up through its coordinator.
     """
     to = (to or "").strip()
     if not to:
@@ -141,15 +180,18 @@ def _resolve_member(conn: Any, swarm: str, to: str, caller: str = "") -> dict | 
     if low in BROADCAST_ALIASES:
         return None
     parent = _bus.parent_session_of(conn, swarm)
-    if low in PRIMARY_ALIASES:
+    worker = bool(caller) and _bus.member_depth(conn, swarm, caller) == 2
+    if low in PRIMARY_ALIASES or (worker and to == parent):
+        if worker:
+            raise ValueError(_primary_fence(conn, swarm))
         return {"child_session": parent, "role": "primary", "role_kind": "primary",
                 "state": "active", "parent_session": None}
     if low in COORDINATOR_ALIASES:
         coord = _bus.coordinator_session(conn, swarm)
         if not coord:
             raise ValueError(
-                "no coordinator registered in this room — address the primary as "
-                "'primary', a peer by name, or omit 'to' to broadcast"
+                "no coordinator registered in this room — address a peer by name, "
+                "or omit 'to' to broadcast"
             )
         return _bus.member_row(conn, swarm, coord)
     hits = _matches(conn, swarm, to)
@@ -157,8 +199,8 @@ def _resolve_member(conn: Any, swarm: str, to: str, caller: str = "") -> dict | 
     if not live:
         if hits:
             raise ValueError(
-                f"{to!r} is retired — its slot was released; wake a live peer or ask "
-                "the primary to spawn a replacement"
+                f"{to!r} is retired — its slot was released; ask the coordinator "
+                "to spawn a replacement"
             )
         names = ", ".join(
             f"{m.get('role') or _short(m['child_session'])}"
@@ -176,37 +218,63 @@ def _resolve_member(conn: Any, swarm: str, to: str, caller: str = "") -> dict | 
             + ") — use a session id, or rename the lane"
         )
     target = live[0]
-    if caller and _bus.member_depth(conn, swarm, caller) == 2:
-        if not _leaf_may_address(conn, swarm, caller, target["child_session"]):
-            spawner = (_bus.member_row(conn, swarm, caller) or {}).get("parent_session") or ""
-            raise ValueError(
-                "a leaf addresses only its parent"
-                f" ({_short(spawner) or '?'}), the coordinator and the primary — "
-                f"{to!r} is not in that scope; report up instead"
-            )
+    if worker and target["child_session"] == parent:
+        raise ValueError(_primary_fence(conn, swarm))
     return target
-
-
-def _leaf_may_address(conn: Any, swarm: str, leaf: str, target: str) -> bool:
-    """A leaf's standing scope: its parent, the coordinator, the primary.
-
-    Leaves are not siblings of their parent's peers — reaching one directly
-    would let a helper assign work inside another lane. Everything else goes
-    up through the parent, which owns the leaf's brief.
-    """
-    row = _bus.member_row(conn, swarm, leaf) or {}
-    allowed = {
-        _bus.parent_session_of(conn, swarm),
-        _bus.coordinator_session(conn, swarm),
-        row.get("parent_session") or "",
-    }
-    return target in allowed
 
 
 def _resolve_addressee(conn: Any, swarm: str, to: str, caller: str = "") -> str | None:
     """Session id for ``to`` (None = broadcast), from :func:`_resolve_member`."""
     target = _resolve_member(conn, swarm, to, caller)
     return target["child_session"] if target else None
+
+
+def _leaf_scope(conn: Any, swarm: str, leaf: str) -> list[str]:
+    """Everyone a worker's broadcast may reach: its coordinator and its siblings.
+
+    A worker never reaches the primary — not by name, not by broadcast — so a
+    broadcast is expanded into explicit addressees instead of the room-wide
+    ``to_child IS NULL`` row. That is why the primary's inbox stays clean no
+    matter how chatty the wave is.
+    """
+    parent = _bus.parent_session_of(conn, swarm)
+    coord = _bus.coordinator_session(conn, swarm)
+    members = [
+        m for m in _bus.roster(conn, swarm) if m.get("state") != _bus.STATE_RETIRED
+    ]
+    ordered = sorted(members, key=lambda m: 0 if m["child_session"] == coord else 1)
+    out = [
+        m["child_session"]
+        for m in ordered
+        if m["child_session"] not in (leaf, parent)
+    ]
+    return out or ([coord] if coord else [])
+
+
+def _primary_fence(conn: Any, swarm: str) -> str:
+    """The one line a worker sees when it tries to reach the chat itself."""
+    coord = _bus.coordinator_session(conn, swarm)
+    who = f"your coordinator ({_short(coord)})" if coord else "your coordinator"
+    return (
+        f"a worker does not address the primary — escalate through {who}, which "
+        "reports up: hive_post(kind='need_decision', to='coordinator', …)"
+    )
+
+
+def _resolve_addressees(conn: Any, swarm: str, to: Any, caller: str = "") -> list[str | None]:
+    """Every session one post lands in: ``[None]`` for a room-wide broadcast.
+
+    The worker rule runs FIRST. A worker that omits ``to`` (or says ``all``) is
+    not broadcasting to the room — the primary is not in its scope — so its
+    message resolves to its coordinator and its sibling workers only.
+    """
+    raw = _text(to, "to").strip()
+    if not caller:
+        return [_resolve_addressee(conn, swarm, raw, caller)]
+    if _bus.member_depth(conn, swarm, caller) == 2:
+        if not raw or raw.lower() in BROADCAST_ALIASES:
+            return [session for session in _leaf_scope(conn, swarm, caller)]
+    return [_resolve_addressee(conn, swarm, raw, caller)]
 
 
 def _to_label(conn: Any, swarm: str, to: str | None, explicit: str = "") -> str:
@@ -236,23 +304,42 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         if not swarm:
             return _fail("no active swarm for this session (no children registered yet)")
         sender, role = _resolve_sender(conn, session_id)
-        to = _resolve_addressee(conn, swarm, args.get("to") or "", session_id)
-        msg_id = _bus.post(
-            conn,
-            swarm,
-            sender,
-            role,
-            (args.get("kind") or "").strip(),
-            args.get("subject") or "",
-            args.get("body") or "",
-            to,
-            sender_session=session_id,
-        )
+        kind = _text(args.get("kind"), "kind").strip()
+        subject = _text(args.get("subject"), "subject", limit=_bus.MAX_SUBJECT)
+        body = _text(args.get("body"), "body")
+        targets = _resolve_addressees(conn, swarm, args.get("to"), session_id)
+        ids = [
+            _bus.post(
+                conn,
+                swarm,
+                sender,
+                role,
+                kind,
+                subject,
+                body,
+                target,
+                sender_session=session_id,
+            )
+            for target in targets
+        ]
+        if len(targets) == 1:
+            return _ok(
+                message_id=ids[0],
+                swarm_id=swarm,
+                to=targets[0],
+                to_label=_to_label(conn, swarm, targets[0], _text(args.get("to"), "to")),
+            )
         return _ok(
-            message_id=msg_id,
+            message_id=ids[0],
+            message_ids=ids,
             swarm_id=swarm,
-            to=to,
-            to_label=_to_label(conn, swarm, to, args.get("to") or ""),
+            to=None,
+            to_sessions=targets,
+            to_label="your coordinator and the other workers",
+            note=(
+                "A worker does not broadcast to the room: this went to your coordinator "
+                "and your sibling workers only — the primary is not in a worker's scope."
+            ),
         )
     except ValueError as exc:
         return _fail(str(exc))
@@ -302,19 +389,20 @@ def hive_board(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
             return _fail("no active swarm for this session")
-        action = (args.get("action") or "").strip().lower()
+        action = _text(args.get("action"), "action").strip().lower()
         if action == "set":
-            key = args.get("key") or ""
+            key = _text(args.get("key"), "key")
             value = args.get("value")
             if value is None:
                 return _fail("value is required for set")
             sender, _ = _resolve_sender(conn, session_id)
-            _bus.note_set(conn, swarm, key, str(value), sender)
+            _bus.note_set(conn, swarm, key, _text(value, "value"), sender)
             return _ok(swarm_id=swarm, key=key.strip())
         if action == "get":
-            note = _bus.note_get(conn, swarm, args.get("key") or "")
+            key = _text(args.get("key"), "key")
+            note = _bus.note_get(conn, swarm, key)
             if note is None:
-                return _fail(f"no note {(args.get('key') or '').strip()!r} in this swarm")
+                return _fail(f"no note {key.strip()!r} in this swarm")
             return _ok(swarm_id=swarm, **note)
         if action == "list":
             return _ok(swarm_id=swarm, notes=_bus.note_list(conn, swarm))
@@ -340,11 +428,11 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
             return _fail("no active swarm for this session")
-        action = (args.get("action") or "").strip().lower()
+        action = _text(args.get("action"), "action").strip().lower()
         if action == "list":
             return _ok(swarm_id=swarm, claims=_bus.open_claims(conn, swarm))
         sender, _ = _resolve_sender(conn, session_id)
-        item = args.get("item") or ""
+        item = _text(args.get("item"), "item")
         if action == "claim":
             ttl = args.get("ttl", _bus.DEFAULT_CLAIM_TTL)
             try:
@@ -377,11 +465,23 @@ def hive_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
-        ref = (args.get("ref") or "").strip()
+        ref = _text(args.get("ref"), "ref").strip()
         if ref:
             swarm = _bus.resolve_swarm_ref(conn, ref)
             if not swarm:
                 return _fail(f"no swarm matches {ref!r}")
+            # A ref names a room, it does not open it: only that room's parent
+            # or one of its members may read it. (An empty caller is the
+            # owner-facing /swarm command, which has no child identity.)
+            if (
+                session_id
+                and session_id != _bus.parent_session_of(conn, swarm)
+                and _bus.member_row(conn, swarm, session_id) is None
+            ):
+                return _fail(
+                    "that room is not yours — hive_status(ref=…) shows a room to its "
+                    "primary and its members only; call hive_status() for your own room"
+                )
         else:
             swarm = _resolve_swarm(conn, session_id)
             if not swarm:
@@ -423,36 +523,37 @@ def hive_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
 
 DELEGATE_CONTEXT_MAX = 1400
 
-_COORDINATOR_CONTEXT = """You are the COORDINATOR on swarm `{swarm}`{lane} — the primary spawned you and the specialists in one rank, so you are peers: first among equals, not their owner. You run the wave: you own the plan and the close, never the other sessions.
+_COORDINATOR_CONTEXT = """You are the COORDINATOR on swarm `{swarm}`{lane} — the primary (the chat) spawned you and only you. You own the wave: it plans nothing itself and spawns nothing but you.
 Goal: {goal}
 
-1. `hive_status()` ONCE: the budget ({children_max} concurrent children), who is live, open claims, board keys.
-2. The primary spawns the specialists. Do not re-spawn them: post `directive` to each peer BY NAME (`to=<lane>`) with its slice, and let it work.
-3. Your own work first. Only for genuine parallel breadth may you `hive_register(role="leaf", name=..., goal=...)` and `delegate_task` ONE helper; never spend a slot on an idle peer — `hive_wake` it instead.
-4. Peers are your siblings: `finding` for what they need, `ack` when you consume theirs, `to="all"` to broadcast.
-5. Planning and closing are yours: split the work, keep the board honest, and close with `hive_post(kind="task_done", to="primary", ...)`. `need_decision` to `primary` only for the human.
+1. `hive_status()` ONCE: budget (1 coordinator + {workers_max} workers = {children_max}), who is live, claims, board keys.
+2. Plan the lanes yourself: `hive_register(role="worker", name=<lane>, goal=...)`, then one `delegate_task` per lane with its `delegate_context` pasted unchanged. Do the hardest slice yourself.
+3. Workers are your children and siblings of each other. They cannot address the primary: every escalation reaches you first, and only you write up.
+4. `hive_claim` before a shared write; `hive_board set` for what must outlive a turn.
+5. Close: ONE `hive_post(kind="task_done", to="primary", body=<evidence>)`; `need_decision` to `primary` only for a choice the human must make.
+6. You may `hive_retire`/`hive_wake` your workers; register only while `budget.free` > 0.
 {lease}
 {brief}"""
 
-_SPECIALIST_CONTEXT = """You are a SPECIALIST PEER on swarm `{swarm}` (slot {slot_id}{lane}). Every peer — the coordinator included — is a direct child of the primary: siblings, not a chain.
+_SPECIALIST_CONTEXT = """You are a SPECIALIST PEER on swarm `{swarm}` (slot {slot_id}{lane}), spawned directly by the primary because it chose to run this wave without a coordinator. You are a peer of the other specialists.
 Goal: {goal}
 
 1. `hive_status()` ONCE: peers, budget, open claims, board keys.
 2. `hive_claim` action=claim before a shared write or task unit; release it when done.
-3. Address anyone by name (`to="backend"`), the coordinator as `coordinator`, the primary as `primary`, `all` to broadcast. Post `finding` for what a peer needs (subject <=140 chars).
-4. You may spawn ONE leaf (`hive_register(role="leaf", name=..., goal=...)`) only for genuine parallel breadth and only while `budget.free` > 0. Work yourself first.
-5. Before you finish: `hive_post(kind="task_done", to="primary", subject=..., body=<what landed>)`. Blocked on a choice a peer owns: `hive_post(kind="need_decision", to="coordinator", ...)`.
+3. Address a peer by name (`to="backend"`), the primary as `primary`, `all` to broadcast. Post `finding` for what a peer needs (subject <=140 chars).
+4. You do not spawn: delegation is the coordinator's job, and this wave has none.
+5. Before you finish: `hive_post(kind="task_done", to="primary", subject=..., body=<what landed>)`. Blocked on a choice: `need_decision` to `primary`.
 {lease}
 {brief}"""
 
-_LEAF_CONTEXT = """You are a LEAF on swarm `{swarm}` (slot {slot_id}{lane}), spawned by `{parent}` one level down. You are not a sibling of the specialists.
+_LEAF_CONTEXT = """You are a WORKER on swarm `{swarm}` (slot {slot_id}{lane}), spawned by the coordinator `{parent}`. You are a sibling of the other workers, not of the primary.
 Goal: {goal}
 
 1. `hive_status()` ONCE, for the room and its claims.
-2. Mail your parent (`to="{parent}"`), the coordinator (`to="coordinator"`) or the primary. Other specialists are out of scope — report up, never sideways.
+2. Mail the coordinator (`to="coordinator"`) or a sibling worker by name. **Never the primary**: the chat is silent in this wave and every escalation goes through the coordinator, which reports up.
 3. `hive_claim` before a shared write; release it when done.
-4. `task_done` to your parent before you finish, with evidence.
-Never call `hive_register` or `delegate_task`: delegation depth is 2.
+4. `task_done` to the coordinator before you finish, with evidence; `need_decision` to the coordinator when a choice blocks you, and keep working meanwhile.
+Never call `hive_register` or `delegate_task`: you are the bottom rank (depth 2).
 {brief}"""
 
 
@@ -472,10 +573,11 @@ def _delegate_context(swarm: str, slot: dict, kind: str, parent: str = "") -> st
         slot_id=slot.get("slot_id"),
         lane=lane,
         goal=slot.get("goal") or "(as briefed)",
-        parent=_short(parent) if parent else "your parent",
+        parent=_short(parent) if parent else "your coordinator",
         children_max=_bus.CHILDREN_MAX,
+        workers_max=_bus.WORKERS_MAX,
         lease=(
-            "You are the elected coordinator for this room; you plan and close the wave."
+            "You are the elected coordinator for this room; you plan, spawn and close the wave."
             if kind == _bus.ROLE_COORDINATOR
             else ""
         ),
@@ -521,21 +623,62 @@ def _viewer_info(conn: Any, swarm: str, session_id: str) -> dict:
     }
 
 
-def _caller_kind(conn: Any, session_id: str) -> str:
-    """Topology role of a tool caller: primary, coordinator, specialist or leaf."""
-    swarm = _bus.swarm_of_child(conn, session_id, include_idle=True)
-    if swarm:
-        return _bus.role_of(conn, swarm, session_id) or _bus.ROLE_SPECIALIST
-    return _bus.ROLE_PRIMARY
+def _caller_kind(conn: Any, swarm: str, session_id: str) -> str:
+    """Topology role of a tool caller inside ONE room.
+
+    ``primary`` for the room's parent, the member's canonical kind otherwise,
+    and ``''`` when the session is not part of this room at all. Every rank
+    decision (register, retire, wake) reads the rank from here and nowhere
+    else, so the three tools cannot disagree about who may act.
+    """
+    if not session_id:
+        return ""
+    if session_id == _bus.parent_session_of(conn, swarm):
+        return _bus.ROLE_PRIMARY
+    return _bus.role_of(conn, swarm, session_id)
 
 
-def _caller_depth(conn: Any, session_id: str) -> int:
-    """0 primary, 1 peer of the primary, 2 leaf. Unknown sessions count as peers."""
-    swarm = _bus.swarm_of_child(conn, session_id, include_idle=True)
-    if not swarm:
-        return 0
-    depth = _bus.member_depth(conn, swarm, session_id)
-    return depth if depth >= 0 else 2
+def _caller_depth(conn: Any, swarm: str, session_id: str) -> int:
+    """0 primary, 1 peer of the primary, 2 leaf, -1 not a member of this room."""
+    if not swarm or not session_id:
+        return -1
+    return _bus.member_depth(conn, swarm, session_id)
+
+
+def _may_manage(conn: Any, swarm: str, caller: str, target: str) -> tuple[bool, str]:
+    """The retire/wake authority matrix, in one place.
+
+    primary → anyone; coordinator → its workers (the depth-2 lanes); a
+    depth-1 specialist → only the members it spawned (normally none); a worker
+    → nobody. Without this a worker could retire its own coordinator, and a
+    peer could wake a lane it has no claim on.
+    """
+    kind = _caller_kind(conn, swarm, caller)
+    target_kind = _caller_kind(conn, swarm, target)
+    target_depth = _caller_depth(conn, swarm, target)
+    if kind == _bus.ROLE_PRIMARY:
+        return True, ""
+    if kind == _bus.ROLE_COORDINATOR:
+        if target_kind == _bus.ROLE_LEAF or target_depth == 2:
+            return True, ""
+        return False, (
+            "a coordinator manages its workers — ask the primary about that member "
+            f"(it is {target_kind or 'not in this room'})"
+        )
+    if kind == _bus.ROLE_SPECIALIST:
+        row = _bus.member_row(conn, swarm, target) or {}
+        if target_depth == 2 and row.get("parent_session") == caller:
+            return True, ""
+        return False, (
+            "a specialist manages only the members it spawned — ask the coordinator "
+            "or the primary for anything else"
+        )
+    if kind == _bus.ROLE_LEAF:
+        return False, (
+            "a worker cannot retire or wake anyone — report up to its coordinator, "
+            "which owns the wave"
+        )
+    return False, "only a member of this room can retire or wake a member"
 
 
 def _retired_row(conn: Any, session_id: str) -> dict | None:
@@ -553,20 +696,23 @@ def _retired_row(conn: Any, session_id: str) -> dict | None:
 def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """Hold a pending member slot and hand back the delegate_task context.
 
-    Two placements only: the primary registers its peers (one coordinator and
-    any number of specialists — all direct children of the primary), and a peer
-    registers a leaf for itself. A leaf is refused: delegation depth is 2.
-    Nothing is spawned here.
+    Two placements only: the primary registers its coordinator (or a specialist
+    when it deliberately skips one), and the coordinator registers workers. A
+    worker is refused: delegation depth is 2.
+
+    The caller must already be in a room — either the session that owns it or a
+    member of it. A session with no room is refused by name instead of quietly
+    becoming the primary of a brand-new one. Nothing is spawned here.
     """
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
-        role = (args.get("role") or "").strip()
-        goal = (args.get("goal") or "").strip()
+        role = _text(args.get("role"), "role").strip()
+        goal = _text(args.get("goal"), "goal").strip()
         if not role:
-            return _fail("role is required (coordinator, specialist, leaf, or a lane label)")
+            return _fail("role is required (coordinator, worker, leaf, or a lane label)")
         if not goal:
             return _fail("goal is required (what the child must accomplish)")
         if _bus.role_kind(role) == _bus.ROLE_PRIMARY:
@@ -578,23 +724,45 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
                 "this session was retired from its room — start a new wave from the "
                 "primary instead of registering members"
             )
-        depth = _caller_depth(conn, session_id)
-        if depth >= _bus.DEPTH_LIMIT:
-            return _fail(
-                "a leaf cannot register members — delegation depth is 2 "
-                "(primary → peers → leaves)"
-            )
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
-            if not session_id:
-                return _fail("no session id — cannot open a swarm room")
-            # A peer plans before the first child exists. The room is keyed by
-            # the primary's session, which for a fresh wave is this caller.
-            swarm = _bus.ensure_swarm(conn, session_id)
+            return _fail(
+                "no swarm room for this session — a room is opened for the primary by its "
+                "first delegate_task (the subagent_start hook) or by /swarm in the chat; "
+                "nothing was registered"
+            )
+        if not _caller_kind(conn, swarm, session_id):
+            return _fail(
+                "this session is not a member of that room — only the room's primary or "
+                "one of its members can register a child"
+            )
+        # A stale plan must not block a new one: age pending slots (and failed
+        # members past their grace window) BEFORE the coordinator election reads
+        # them, or one unspawned coordinator slot bricks the room forever.
+        _bus.sweep_lifecycle(conn, swarm)
+        depth = _caller_depth(conn, swarm, session_id)
+        if depth >= _bus.DEPTH_LIMIT:
+            return _fail(
+                "a member cannot register members — delegation depth is 2 "
+                "(primary → coordinator → workers)"
+            )
+        bud = _bus.budget(conn, swarm)
+        if bud["free"] <= 0:
+            return _fail(
+                f"no free child slot: {bud['active']} live + {bud['pending']} planned of "
+                f"{bud['children_max']} — wake or retire a member (hive_wake / hive_retire) "
+                "before registering another"
+            )
         kind_in = _bus.role_kind(role)
+        child_kind = _caller_kind(conn, swarm, session_id)
         if depth == 1:
-            # A child of a peer is a leaf, whatever it was called: the lineage
-            # decides the role, not the label someone typed.
+            # Only the coordinator spawns. A worker is one rank down whatever it
+            # was called: the lineage decides the role, not the label typed.
+            if child_kind != _bus.ROLE_COORDINATOR:
+                return _fail(
+                    "only the coordinator spawns workers — a specialist works its own "
+                    "slice; ask the primary to add a coordinator for a wider wave"
+                )
             kind = _bus.ROLE_LEAF
         else:
             coord = _bus.coordinator_session(conn, swarm)
@@ -605,20 +773,20 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
                 kind = _bus.ROLE_COORDINATOR
             elif kind_in == _bus.ROLE_LEAF:
                 return _fail(
-                    "the primary does not spawn leaves — register a specialist peer "
-                    "and let it spawn its own helper"
+                    "the primary does not spawn workers — spawn the coordinator "
+                    "(role='coordinator') and let it spawn its own lanes"
                 )
             elif kind_in == _bus.ROLE_SPECIALIST:
                 kind = _bus.ROLE_SPECIALIST
             elif not coord and not _bus.coordinator_pending(conn, swarm):
                 # The first lane the primary plans IS the coordinator: one member
-                # has to own the plan and the close.
+                # has to own the plan, the spawns and the close.
                 kind = _bus.ROLE_COORDINATOR
             else:
                 kind = _bus.ROLE_SPECIALIST
-        lane = (args.get("name") or "").strip() or (role if not kind_in else kind)
-        brief = args.get("brief") or ""
-        slot = _bus.register_slot(conn, swarm, lane, goal, str(brief), kind)
+        lane = _text(args.get("name"), "name").strip() or (role if not kind_in else kind)
+        brief = _text(args.get("brief"), "brief", limit=_bus.MAX_SLOT_BRIEF)
+        slot = _bus.register_slot(conn, swarm, lane, goal, brief, kind)
         parent = _bus.parent_session_of(conn, swarm)
         bud = _bus.budget(conn, swarm)
         return _ok(
@@ -660,6 +828,9 @@ def hive_members(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
         if not swarm:
             return _fail("no active swarm for this session")
         st = _bus.status(conn, swarm)
+        # A reader may ask for the whole plan, but the payload stays bounded: a
+        # 306-slot plan is 1.26 MB of tool result, which crowds out the work.
+        plan = _bus.slots(conn, swarm)
         members = []
         for m in st["roster"]:
             sid = m["child_session"]
@@ -689,6 +860,7 @@ def hive_members(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
                     "summary": m.get("summary"),
                 }
             )
+        pending_all = [s for s in plan if s["status"] == "pending"]
         pending = [
             {
                 "slot_id": s["slot_id"],
@@ -697,8 +869,7 @@ def hive_members(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
                 "status": s["status"],
                 "age_s": s.get("age_s"),
             }
-            for s in st["slots"]
-            if s["status"] == "pending"
+            for s in pending_all[: _bus.SLOT_CAP]
         ]
         counts = {
             "members": len(members),
@@ -708,7 +879,8 @@ def hive_members(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
             "retired": len([m for m in members if m["state"] == _bus.STATE_RETIRED]),
             "done": len([m for m in members if m["status"] == "done"]),
             "departed": len([m for m in members if m["status"] == "departed"]),
-            "pending": len(pending),
+            "pending": len(pending_all),
+            "slots": len(plan),
             "unread": sum(int(m.get("unread") or 0) for m in members),
         }
         # One list with the whole plan: real sessions carry their state, and a
@@ -745,7 +917,8 @@ def hive_members(args: dict, session_id: str = "", task_id: str = "", **_: Any) 
             members=members,
             pending=pending,
             roster=roster_view,
-            slots=st["slots"],
+            slots=plan[: _bus.SLOT_CAP],
+            slots_total=len(plan),
             counts=counts,
             head_seq=st.get("head_seq", 0),
         )
@@ -789,8 +962,74 @@ def _label(m: dict) -> str:
     return (m.get("role") or "").strip() or _short(m["child_session"])
 
 
+def _claim_holders(member: dict) -> tuple[str, ...]:
+    """The claim labels this member may hold: ``"<lane> <last8>"`` and the suffix."""
+    sid = member["child_session"]
+    lane = (member.get("role") or "").strip()
+    return tuple(dict.fromkeys(h for h in (f"{lane} {_short(sid)}".strip(), _short(sid)) if h))
+
+
+_SLOT_REF = re.compile(r"^(?:slot|slot_id|#)\s*:?\s*(\d+)$", re.IGNORECASE)
+
+
+def _slot_ref(raw: str) -> int | None:
+    """``slot:7`` / ``slot 7`` / ``slot_id=7`` / ``#7`` -> 7; anything else -> None."""
+    match = _SLOT_REF.match((raw or "").strip())
+    return int(match.group(1)) if match else None
+
+
+def _retire_slot(conn: Any, swarm: str, session_id: str, slot_id: int, reason: str = "") -> str:
+    """Cancel a planned member that was never spawned (``hive_retire member=slot:7``).
+
+    An unspawned coordinator slot otherwise holds the election forever: nothing
+    else can register a coordinator and nothing could cancel the plan.
+    """
+    row = conn.execute(
+        "SELECT slot_id, role, role_kind, status FROM slots WHERE swarm_id=? AND slot_id=?",
+        (swarm, slot_id),
+    ).fetchone()
+    if row is None:
+        return _fail(f"no slot {slot_id} in this room")
+    kind = _caller_kind(conn, swarm, session_id)
+    own_leaf = kind == _bus.ROLE_SPECIALIST and (row["role_kind"] or "") == _bus.ROLE_LEAF
+    if kind not in (_bus.ROLE_PRIMARY, _bus.ROLE_COORDINATOR) and not own_leaf:
+        return _fail(
+            "only the primary or the coordinator can cancel a planned slot "
+            "(a specialist may cancel the leaf slot it planned)"
+        )
+    if row["status"] != "pending":
+        return _fail(
+            f"slot {slot_id} is {row['status']}, not pending — retire the member by name "
+            f"({row['role']!r}) instead"
+        )
+    out = _bus.cancel_slot(conn, swarm, slot_id) or {}
+    _bus.post(
+        conn,
+        swarm,
+        *_resolve_sender(conn, session_id),
+        "progress",
+        f"slot {slot_id} cancelled",
+        f"Planned {row['role']} (slot {slot_id}) was cancelled before it spawned"
+        + (f": {reason}" if reason else "."),
+        None,
+        sender_session=session_id,
+    )
+    return _ok(
+        swarm_id=swarm,
+        label=row["role"],
+        state="departed",
+        budget=_bus.budget(conn, swarm),
+        **out,
+    )
+
+
 def hive_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
-    """Release a member's slot for good (explicit retirement)."""
+    """Release a member's slot for good — or cancel a slot that never spawned.
+
+    Authority is the room's rank matrix (``_may_manage``): the primary retires
+    anyone, the coordinator its workers, a specialist only what it spawned,
+    a worker nobody.
+    """
     try:
         conn = _bus.connect(_db_path())
     except Exception as exc:
@@ -799,7 +1038,18 @@ def hive_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
             return _fail("no active swarm for this session")
-        member = _target_member(conn, swarm, args.get("member") or args.get("name") or "")
+        ref = _text(args.get("member") or args.get("name"), "member").strip()
+        reason = _text(args.get("reason"), "reason")
+        # Age the plan before acting on it: an expired pending slot or a failed
+        # member past its grace window should not need an explicit retire.
+        _bus.sweep_lifecycle(conn, swarm)
+        slot_id = _slot_ref(ref)
+        if slot_id is not None:
+            return _retire_slot(conn, swarm, session_id, slot_id, reason)
+        member = _target_member(conn, swarm, ref)
+        allowed, why = _may_manage(conn, swarm, session_id, member["child_session"])
+        if not allowed:
+            return _fail(why)
         if (member.get("state") or "") == _bus.STATE_RETIRED:
             return _ok(
                 swarm_id=swarm,
@@ -809,24 +1059,32 @@ def hive_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
                 already=True,
                 budget=_bus.budget(conn, swarm),
             )
-        _bus.retire_member(conn, swarm, member["child_session"], args.get("reason") or "")
+        sender, sender_role = _resolve_sender(conn, session_id)
+        _bus.retire_member(
+            conn,
+            swarm,
+            member["child_session"],
+            reason,
+            holders=_claim_holders(member),
+        )
         _bus.finish_slot(conn, swarm, member["child_session"], "departed")
-        role = (member.get("role") or "child").strip()
+        label = _label(member)
         _bus.post(
             conn,
             swarm,
-            "primary",
-            "primary",
+            sender,
+            sender_role,
             "progress",
-            f"{role} retired",
-            f"{role} was retired from the wave; its slot is free.",
+            f"{label} retired",
+            f"{label} was retired from the wave by {sender}; its slot is free."
+            + (f" Reason: {reason}" if reason else ""),
             None,
             sender_session=session_id,
         )
         return _ok(
             swarm_id=swarm,
             member=member["child_session"],
-            label=_label(member),
+            label=label,
             state=_bus.STATE_RETIRED,
             budget=_bus.budget(conn, swarm),
         )
@@ -843,7 +1101,7 @@ def hive_retire(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
 
 
 def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
-    """Return the exact delegate_task(continue) call that resumes a peer.
+    """Return the exact delegate_task(continue) call that resumes a member.
 
     It never spawns and never resumes anything itself: the plugin has no
     delegate tool, so it hands the caller the one call to make. A member with
@@ -857,12 +1115,17 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
             return _fail("no active swarm for this session")
-        member = _target_member(conn, swarm, args.get("member") or args.get("name") or "")
+        member = _target_member(
+            conn, swarm, _text(args.get("member") or args.get("name"), "member")
+        )
+        allowed, why = _may_manage(conn, swarm, session_id, member["child_session"])
+        if not allowed:
+            return _fail(why)
         label = _label(member)
         if (member.get("state") or "") == _bus.STATE_RETIRED:
             return _fail(
-                f"{label!r} is retired — its session is gone; ask the primary to spawn a "
-                "replacement instead of waking it"
+                f"{label!r} is retired — its session is gone; ask the coordinator to "
+                "spawn a replacement instead of waking it"
             )
         subagent_id = (member.get("child_subagent") or "").strip()
         if not subagent_id:
@@ -870,10 +1133,15 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
                 f"{label!r} has no subagent id on record (the host's subagent_start hook "
                 "supplied none for it), so it cannot be resumed — spawn a fresh child"
             )
-        message = (args.get("message") or "").strip() or (
+        message = _text(args.get("message"), "message").strip() or (
             f"Swarm room {swarm}: you were woken. Call hive_inbox, then continue your lane "
-            f"and post task_done when it lands."
+            f"and post task_done to your coordinator when it lands."
         )
+        # Waking is putting it back to work: the roster says `active` and the
+        # clock is touched, so a reader (and the sleep sweep) agrees with the
+        # host that this lane is running again.
+        _bus.set_state(conn, swarm, member["child_session"], _bus.STATE_ACTIVE, status="active")
+        _bus.touch_member(conn, swarm, member["child_session"])
         call = {
             "name": "delegate_task",
             "arguments": {
@@ -886,7 +1154,7 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             swarm_id=swarm,
             member=member["child_session"],
             label=label,
-            state=member.get("state") or _bus.STATE_ACTIVE,
+            state=_bus.STATE_ACTIVE,
             subagent_id=subagent_id,
             call=call,
             instruction=(

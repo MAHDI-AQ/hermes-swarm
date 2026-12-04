@@ -1,31 +1,38 @@
-"""swarm-bus: in-session cooperation bus for sibling ``delegate_task`` children.
+"""swarm-bus: in-session cooperation bus for the delegate_task wave.
 
 A spawn batch's children start with fresh conversations and no channel to
-each other — the parent is the only router. This plugin adds the missing
-sibling layer without touching Hermes core:
+each other — the parent is the only router. This plugin adds the wave layer
+without touching Hermes core:
 
 - ``subagent_start`` / ``subagent_stop`` hooks auto-register each child into
   its session's swarm room, claim the board slot planned for it, and capture
   its departure summary as a blackboard note. One room per parent session.
-- The tree is flat on purpose: the chat session (``primary``) spawns every
-  member of the first rank, so one ``coordinator`` and any number of
-  ``specialist`` peers are siblings. The coordinator is first among equals —
-  it plans the wave and closes it, it does not own the others' sessions. A
-  peer may spawn a ``leaf`` one level down (depth 2); a leaf never spawns.
+- One wave per room: the chat session (``primary``) spawns ONE ``coordinator``,
+  and the coordinator spawns the ``worker`` lanes itself (depth 2, 1
+  coordinator + 5 workers = 6 children). The primary is silent: it is woken by
+  its coordinator only, and no worker may address it — escalation goes up
+  through the coordinator. Only the coordinator spawns; a worker never does.
+  When the primary deliberately skips a coordinator it registers ``specialist``
+  peers directly (depth 1), which may address it.
 - Nine tools (inherited by children automatically — none are in
   ``DELEGATE_BLOCKED_TOOLS``): post / inbox / board / claim / status /
   register / members / retire / wake. ``hive_register`` holds a slot and
   returns the ``delegate_task`` context; ``hive_wake`` returns the exact
-  ``delegate_task(continue)`` call for a finished peer. Neither spawns.
-- Lifecycle: ``active | idle | sleeping | retired``. ``task_done`` makes a
-  member idle (slot kept, wakable); ``SLEEP_AFTER_SECONDS`` of quiet makes it
-  sleeping; ``hive_retire`` (or a failed session) retires it for good.
+  ``delegate_task(continue)`` call for a finished member. Neither spawns.
+- Lifecycle: ``active | idle | sleeping | retired``. ``task_done`` and every
+  host departure (failed, interrupted, cancelled) make a member ``idle``: the
+  slot is kept and the row stays, so it can be woken. ``SLEEP_AFTER_SECONDS``
+  of quiet makes an IDLE member ``sleeping`` (never a running one);
+  ``hive_retire`` (or the grace window after a failure) retires it for good.
+- Wake/retire authority is the rank matrix: primary → anyone, coordinator → its
+  workers, a specialist → only what it spawned, a worker → nobody. A worker's
+  broadcast is fenced to its coordinator and its siblings, never the primary.
 - ``transform_tool_result`` appends a bounded one-line mail notice to a
   child's tool results when it has unread bus mail.
 - ``pre_llm_call`` prepends ONE compact wake-up line (unread count, pending
   decisions, oldest decision) instead of a paragraph of prose. Wake scope is
   the tree: the primary is woken by its coordinator's ``need_decision`` and
-  ``task_done``, the coordinator by its specialists' ``need_decision``.
+  ``task_done``, the coordinator by its workers'.
 - ``post_compaction`` re-arms that line so a compacted member still knows
   the room, its role, the unread count and the open claims.
 - ``/swarm [ref]`` prints the digest into the chat for the owner.
@@ -51,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -151,6 +158,13 @@ def _on_subagent_start(
             kind = _bus.ROLE_LEAF
         else:
             kind = planned_kind or _bus.role_kind(declared) or _bus.ROLE_SPECIALIST
+        # One coordinator per room, decided by the room rather than by whatever
+        # the host stamped on the child: a second child claiming 'coordinator'
+        # is a specialist peer. Without this two sessions answer to the name.
+        if kind == _bus.ROLE_COORDINATOR:
+            elected = _bus.coordinator_session(conn, swarm)
+            if elected and elected != str(child_session_id):
+                kind = _bus.ROLE_SPECIALIST
         _bus.register_child(
             conn,
             swarm,
@@ -217,15 +231,20 @@ def _on_subagent_stop(
 def _wake_scope(conn: Any, swarm: str, session_id: str) -> tuple[tuple[str, ...] | None, str | None]:
     """Which mail may wake this session — the rank decides, not the volume.
 
-    The primary and the coordinator are woken by ``need_decision`` and
-    ``task_done`` only; visibility already limits that to mail addressed to
-    them or broadcast, so peer chatter stays quiet. A specialist or a leaf is
-    woken by anything addressed to it: siblings' findings are working material.
-    The second element is kept for the callers that narrow by sender; the peer
-    model no longer needs it.
+    The primary is woken by ITS COORDINATOR only (``need_decision`` and
+    ``task_done`` from that one session): a specialist's chatter reaches the
+    coordinator, not the chat. When the room has no coordinator yet the scope
+    widens to every sender, because then nobody else can close the wave.
+
+    The coordinator is woken by any specialist's or leaf's ``need_decision``
+    and ``task_done``. A specialist or a leaf is woken by anything addressed to
+    it: a sibling's findings are working material.
     """
     role = _bus.role_of(conn, swarm, session_id)
-    if role in (_bus.ROLE_PRIMARY, _bus.ROLE_COORDINATOR):
+    if role == _bus.ROLE_PRIMARY:
+        coord = _bus.coordinator_session(conn, swarm)
+        return ("need_decision", "task_done"), (coord or None)
+    if role == _bus.ROLE_COORDINATOR:
         return ("need_decision", "task_done"), None
     return None, None
 
@@ -493,12 +512,11 @@ def _render_digest(data: dict) -> str:
     if tree:
         coord = tree.get("coordinator") or {}
         primary = tree.get("primary") or {}
-        peers = tree.get("peers") or []
+        workers = tree.get("leaves") or []
         lines.append(
             "Tree: primary "
-            f"{primary.get('child') or '?'} → {len(peers)} peers "
-            f"(coordinator {coord.get('child') or 'none'}) · "
-            f"{len(tree.get('leaves') or [])} leaves"
+            f"{primary.get('child') or '?'} → coordinator {coord.get('child') or 'none'} · "
+            f"{len(workers)} workers"
         )
     if roster:
         lines.append("Members:")
@@ -602,13 +620,37 @@ _SWARM_USAGE = (
 
 _SWARM_LAUNCH_TEXT = (
     "[swarm] Start a cooperating swarm for {target} — load `swarm-cooperation` first. You are the "
-    "PRIMARY: work yourself first, and spawn only for genuine parallel breadth (5 children max, "
-    "leaves included). Split the goal into disjoint lanes; `hive_register(role=\"coordinator\", "
-    "goal=...)` for the one member who plans and closes the wave, `hive_register(role=\"specialist\", "
-    "name=<lane>, goal=...)` for each peer, then one `delegate_task` per registration with its "
-    "`delegate_context` pasted unchanged. They are all YOUR direct children and peers of each "
-    "other. Keep the review and the decisions in this chat."
+    "PRIMARY and the chat stays SILENT: you spawn ONE coordinator (`hive_register(role=\"coordinator\", "
+    "goal=...)` + one `delegate_task` with its `delegate_context` pasted unchanged) and it spawns the "
+    "workers itself (1 coordinator + 5 workers = 6 children max). You hear from the wave only through "
+    "the coordinator's `need_decision`/`task_done`; workers never address you. Keep the decisions the "
+    "human must make in this chat."
 )
+
+
+def _ensure_room(session: str) -> bool:
+    """Open this session's room so its first ``hive_register`` has an owner.
+
+    The room is keyed by the primary's session. Opening it here is the owner's
+    explicit "start a swarm in this chat" action, never a side effect of a read
+    or of an unknown session calling a tool.
+    """
+    if not session:
+        return False
+    conn = _open()
+    if conn is None:
+        return False
+    try:
+        _bus.ensure_swarm(conn, session)
+        return True
+    except Exception as exc:
+        logger.warning("swarm-bus room open failed: %s", exc)
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _launch_swarm(ctx: Any, goal: str) -> str:
@@ -633,6 +675,7 @@ def _launch_swarm(ctx: Any, goal: str) -> str:
         logger.warning("swarm-bus launch inject failed: %s", exc)
         accepted = False
     if accepted:
+        _ensure_room(session)
         return (
             "swarm-bus: swarm launch queued — the session's agent starts the wave now "
             "(the swarm-bus norms ride in the instruction).\n  watch it: /swarm status"

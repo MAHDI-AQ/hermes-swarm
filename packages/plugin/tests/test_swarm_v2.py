@@ -332,14 +332,18 @@ def test_register_requires_role_and_goal(tmp_path, monkeypatch):
     assert json.loads(tools.hive_register({"role": ""}, session_id="sess-r"))["ok"] is False
     assert json.loads(tools.hive_register({"role": "a"}, session_id="sess-r"))["ok"] is False
     assert json.loads(tools.hive_register({"role": "a", "goal": "b"}, session_id=""))["ok"] is False
-    # planning opens the room: a coordinator can plan before the first child
-    first = json.loads(tools.hive_register({"role": "a", "goal": "b"}, session_id="sess-new"))
-    assert first["ok"] is True and first["swarm_id"] == "sess-new"
-    # and an invalid call did not leave a half-made room behind
+    # a session that owns no room is refused, and told how a room comes to be
+    stranger = json.loads(tools.hive_register({"role": "a", "goal": "b"}, session_id="sess-new"))
+    assert stranger["ok"] is False
+    assert "no swarm room" in stranger["error"] and "delegate_task" in stranger["error"]
     bus = _load("bus")
     conn = bus.connect(str(tmp_path / "t.db"))
     try:
-        assert bus.latest_swarm_for_parent(conn, "sess-r") is None
+        assert bus.latest_swarm_for_parent(conn, "sess-new") is None  # nothing was opened
+        # the owner's /swarm action opens the room; then planning works
+        assert init._ensure_room("sess-new") is True
+        first = json.loads(tools.hive_register({"role": "a", "goal": "b"}, session_id="sess-new"))
+        assert first["ok"] is True and first["swarm_id"] == "sess-new"
         assert bus.latest_swarm_for_parent(conn, "sess-new") == "sess-new"
     finally:
         conn.close()
@@ -503,14 +507,19 @@ def test_board_http_state_canvas_and_host_guard(tmp_path, monkeypatch):
     try:
         assert started["ok"] is True and started["port"] > 0
         assert started["host"] == "127.0.0.1"
-        assert "token" not in started  # loopback + random port, no capability token
+        assert started["token"]  # every route needs it: loopback is not a boundary
         published = json.loads(board.state_path().read_text(encoding="utf-8"))
         assert published["port"] == started["port"]
-        assert published["canvas_url"] == f"http://127.0.0.1:{started['port']}/canvas"
+        assert published["token"] == started["token"]
+        assert published["canvas_url"] == (
+            f"http://127.0.0.1:{started['port']}/canvas?k={started['token']}"
+        )
 
         def get(path, headers=None):
+            sep = "&" if "?" in path else "?"
             req = urllib.request.Request(  # noqa: S310 — loopback only
-                f"http://127.0.0.1:{started['port']}{path}", headers=headers or {}
+                f"http://127.0.0.1:{started['port']}{path}{sep}k={started['token']}",
+                headers=headers or {},
             )
             with urllib.request.urlopen(req, timeout=5) as resp:
                 return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode()
@@ -550,7 +559,7 @@ def test_board_http_without_a_room_reports_empty(tmp_path, monkeypatch):
     started = board.start()
     try:
         with urllib.request.urlopen(  # noqa: S310
-            f"http://127.0.0.1:{started['port']}/state", timeout=5
+            f"http://127.0.0.1:{started['port']}/state?k={started['token']}", timeout=5
         ) as resp:
             payload = json.loads(resp.read().decode())
         assert payload["ok"] is False and "no swarm room" in payload["error"]
@@ -562,7 +571,7 @@ def test_board_http_without_a_room_reports_empty(tmp_path, monkeypatch):
 
 
 def _tree(tmp_path, monkeypatch):
-    """A live two-level room: primary, its coordinator, one specialist.
+    """A live two-level room: primary → coordinator → one worker.
 
     Returns (tools, init, parent, coord, spec) with every member registered the
     way the host does it — through the tool for the plan, through the spawn
@@ -570,6 +579,7 @@ def _tree(tmp_path, monkeypatch):
     """
     tools, init = _wire(tmp_path, monkeypatch)
     parent, coord, spec = "sess-primary-root", "sess-coord-0001", "sess-spec-0001"
+    assert init._ensure_room(parent) is True
     assert json.loads(
         tools.hive_register({"role": "coordinator", "goal": "run the wave"}, session_id=parent)
     )["ok"] is True
@@ -579,7 +589,7 @@ def _tree(tmp_path, monkeypatch):
     )
     assert json.loads(
         tools.hive_register(
-            {"role": "specialist", "name": "backend", "goal": "build the thing"},
+            {"role": "worker", "name": "backend", "goal": "build the thing"},
             session_id=coord,
         )
     )["ok"] is True
@@ -605,6 +615,7 @@ def test_role_enum_covers_primary_coordinator_specialist(bus):
 def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
     tools, init = _wire(tmp_path, monkeypatch)
     parent = "sess-wave-root"
+    assert init._ensure_room(parent) is True
     out = json.loads(
         tools.hive_register(
             {"role": "coordinator", "goal": "run the wave", "brief": "three lanes"}, session_id=parent
@@ -612,19 +623,19 @@ def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
     )
     assert out["ok"] is True and out["you_are"] == "coordinator"
     block = out["delegate_context"]
-    # the coordinator brief: its own status, its specialists, its spawn, its report
+    # the coordinator brief: its own status, its workers, its spawns, its report
     for needle in (
-        "coordinator",
+        "COORDINATOR",
         parent,                    # room id
         "hive_status()",
-        "hive_register",
+        'hive_register(role="worker"',
         "delegate_task",
         'to="primary"',
         "task_done",
         "three lanes",
     ):
         assert needle in block, needle
-    assert "You run the wave" in block
+    assert "You own the wave" in block
     # a second coordinator is refused — one per room
     dup = json.loads(
         tools.hive_register({"role": "coordinator", "goal": "again"}, session_id=parent)
@@ -637,31 +648,32 @@ def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
     assert self_reg["ok"] is False and "parent session" in self_reg["error"]
 
 
-def test_peer_registers_a_leaf_and_leaf_cannot_register(tmp_path, monkeypatch):
+def test_coordinator_registers_workers_and_a_worker_cannot_register(tmp_path, monkeypatch):
     tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
-    # `spec` is coord's child, so it is a leaf: the rank comes from the lineage
+    # `spec` is coord's child, so it is a worker: the rank comes from the lineage
     members = json.loads(tools.hive_members({}, session_id=parent))
     by_session = {m["session"]: m for m in members["members"]}
     assert by_session[coord]["role_kind"] == "coordinator"
     assert by_session[spec]["role_kind"] == "leaf"
     assert by_session[spec]["parent"] == coord
+    assert by_session[spec]["depth"] == 2
 
-    # a peer may add exactly one rank below itself: that child is a leaf
+    # the coordinator spawns the lanes: that child is a worker
     out = json.loads(
         tools.hive_register(
-            {"role": "engineer", "name": "frontend", "goal": "ship the screen"}, session_id=coord
+            {"role": "worker", "name": "frontend", "goal": "ship the screen"}, session_id=coord
         )
     )
     assert out["ok"] is True
     assert out["you_are"] == "leaf" and out["role_kind"] == "leaf"
     block = out["delegate_context"]
-    assert "LEAF" in block and "delegation depth is 2" in block
+    assert "WORKER" in block and "depth 2" in block
     assert 'to="coordinator"' in block
-    assert "You run the wave" not in block
+    assert "COORDINATOR" not in block
 
-    # the leaf is the bottom: registration is refused, in one line
+    # the worker is the bottom: registration is refused, in one line
     refused = json.loads(
-        tools.hive_register({"role": "leaf", "goal": "nested work"}, session_id=spec)
+        tools.hive_register({"role": "worker", "goal": "nested work"}, session_id=spec)
     )
     assert refused["ok"] is False
     assert "delegation depth is 2" in refused["error"]
@@ -705,15 +717,16 @@ def test_coordinator_alias_needs_a_registered_coordinator(tmp_path, monkeypatch)
     assert to_coord["to"] == coord and to_coord["to_label"] == "coordinator"
 
 
-def test_primary_wakes_on_coordinator_task_done_not_specialist_chatter(tmp_path, monkeypatch):
+def test_primary_wakes_on_coordinator_task_done_not_worker_chatter(tmp_path, monkeypatch):
     tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
 
-    # specialist progress/findings are broadcast but never wake the primary
+    # worker progress/findings go up to the coordinator and never wake the primary
     tools.hive_post({"kind": "progress", "subject": "halfway", "body": "2 of 4"}, session_id=spec)
     tools.hive_post({"kind": "finding", "subject": "fyi", "body": "a path"}, session_id=spec)
     assert init._on_pre_llm_call(session_id=parent) is None
+    json.loads(tools.hive_inbox({}, session_id=coord))  # the coordinator saw them
 
-    # a specialist decision request wakes its COORDINATOR, not the primary
+    # a worker decision request wakes its COORDINATOR, not the primary
     tools.hive_post(
         {"kind": "need_decision", "subject": "postgres or sqlite?", "body": "pick",
          "to": "coordinator"},
@@ -724,6 +737,16 @@ def test_primary_wakes_on_coordinator_task_done_not_specialist_chatter(tmp_path,
     assert line.startswith("[swarm] 1 unread · 1 needs decision · ")
     assert "postgres or sqlite?" in line and len(line) <= init.WAKE_MAX_CHARS
     json.loads(tools.hive_inbox({}, session_id=coord))
+
+    # a worker may not shortcut the coordinator, even for a 'task_done'
+    blocked = json.loads(
+        tools.hive_post(
+            {"kind": "task_done", "subject": "done", "body": "x", "to": "primary"},
+            session_id=spec,
+        )
+    )
+    assert blocked["ok"] is False and "coordinator" in blocked["error"]
+    assert init._on_pre_llm_call(session_id=parent) is None
 
     # the wave closing is what wakes the primary
     tools.hive_post(
@@ -755,14 +778,14 @@ def test_hive_status_reports_the_tree_with_unread_and_status(tmp_path, monkeypat
     assert tree["coordinator"]["session"] == coord
     assert tree["coordinator"]["role"] == "coordinator"
     assert tree["coordinator"]["status"] == "active"
-    # v3: the primary's children are peers; a peer's child is a leaf beneath it
+    # v3: the primary's child is the coordinator; the workers hang beneath it
     assert [s["session"] for s in tree["peers"]] == [coord]
     assert tree["leaves"][0]["session"] == spec
     assert tree["leaves"][0]["role"] == "leaf"
     assert tree["leaves"][0]["label"] == "backend"
     assert tree["leaves"][0]["state"] == "active"
     assert tree["leaves"][0]["parent"] == coord
-    assert status["budget"]["children_max"] == 5 and status["budget"]["leaves"] == 1
+    assert status["budget"]["children_max"] == 6 and status["budget"]["leaves"] == 1
     # per-member unread rides the tree, and the reader is identified by its place
     assert isinstance(tree["coordinator"]["unread"], int)
     assert status["viewer"]["role"] == "primary" and status["viewer"]["is_primary"] is True
