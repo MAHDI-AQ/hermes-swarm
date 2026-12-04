@@ -204,6 +204,8 @@ def state_payload(
                 "role": m.get("role") or "child",
                 "status": _bus.member_status(m.get("status") or ""),
                 "status_raw": m.get("status") or "",
+                "state": m.get("state") or m.get("status") or "",
+                "parent_session": m.get("parent_session") or "",
                 "goal": m.get("goal") or "",
                 "unread": int(m.get("unread") or 0),
                 "last_read": int(m.get("last_read") or 0),

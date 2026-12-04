@@ -7,14 +7,19 @@ sibling layer without touching Hermes core:
 - ``subagent_start`` / ``subagent_stop`` hooks auto-register each child into
   its session's swarm room, claim the board slot planned for it, and capture
   its departure summary as a blackboard note. One room per parent session.
-- The tree is ``primary → coordinator → specialists`` (depth 2): the chat
-  session is always the primary; the one child it spawns to run a wave is the
-  coordinator; the children of that coordinator are specialists. A specialist
-  cannot register or spawn further members — ``swarm_register`` refuses.
-- Seven tools (inherited by children automatically — none are in
+- The tree is flat on purpose: the chat session (``primary``) spawns every
+  member of the first rank, so one ``coordinator`` and any number of
+  ``specialist`` peers are siblings. The coordinator is first among equals —
+  it plans the wave and closes it, it does not own the others' sessions. A
+  peer may spawn a ``leaf`` one level down (depth 2); a leaf never spawns.
+- Nine tools (inherited by children automatically — none are in
   ``DELEGATE_BLOCKED_TOOLS``): post / inbox / board / claim / status /
-  register / members. ``swarm_register`` holds a slot and returns the
-  ``delegate_task`` context; it never spawns anything itself.
+  register / members / retire / wake. ``swarm_register`` holds a slot and
+  returns the ``delegate_task`` context; ``swarm_wake`` returns the exact
+  ``delegate_task(continue)`` call for a finished peer. Neither spawns.
+- Lifecycle: ``active | idle | sleeping | retired``. ``task_done`` makes a
+  member idle (slot kept, wakable); ``SLEEP_AFTER_SECONDS`` of quiet makes it
+  sleeping; ``swarm_retire`` (or a failed session) retires it for good.
 - ``transform_tool_result`` appends a bounded one-line mail notice to a
   child's tool results when it has unread bus mail.
 - ``pre_llm_call`` prepends ONE compact wake-up line (unread count, pending
@@ -46,7 +51,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "2.1.0"
+VERSION = "3.0.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -66,6 +71,8 @@ OWN_TOOLS = frozenset(
         "swarm_status",
         "swarm_register",
         "swarm_members",
+        "swarm_retire",
+        "swarm_wake",
     }
 )
 
@@ -113,12 +120,17 @@ def _on_subagent_start(
         return
     try:
         # One room per session: if the spawning parent is itself a member of an
-        # existing swarm (an orchestrator lead spawning nested helpers), the
-        # child joins the PARENT's room. Only a session that owns no room yet
-        # (the top-level chat session) creates one.
-        swarm = _bus.swarm_of_child(conn, str(parent_session_id))
+        # existing swarm (a peer spawning a leaf), the child joins the PARENT's
+        # room. Only a session that owns no room yet (the top-level chat
+        # session) creates one.
+        swarm = _bus.swarm_of_child(conn, str(parent_session_id), include_idle=True)
         if not swarm:
             swarm = _bus.ensure_swarm(conn, str(parent_session_id), str(parent_turn_id or ""))
+        # Who spawned the child decides its rank, not the label it was given:
+        # anything a member of the room spawns is a leaf one level down; only
+        # the primary's children are peers (coordinator or specialist).
+        spawner = _bus.member_row(conn, swarm, str(parent_session_id))
+        is_peer_child = bool(spawner) and spawner.get("state") != _bus.STATE_RETIRED
         # The board may have planned this lane: bind the child to its slot so
         # the coordinator can see plan vs reality. A child with no slot (or no
         # matching role) still joins the room normally.
@@ -130,11 +142,15 @@ def _on_subagent_start(
         else:
             role = declared or planned
         goal = _coerce_text(child_goal, 1000) or (slot or {}).get("goal") or ""
-        # Topology role: the slot's plan wins for the lane it predicted, then
-        # the host-declared role, then specialist. A blank role is a specialist
-        # — never an implied permission to spawn further members.
+        # Topology role: a member's child is a leaf; otherwise the slot's plan
+        # wins for the lane it predicted, then the host-declared role, then
+        # specialist. A blank role is a specialist — never an implied
+        # permission to spawn further members.
         planned_kind = (slot or {}).get("role_kind") or ""
-        kind = planned_kind or _bus.role_kind(declared) or _bus.ROLE_SPECIALIST
+        if is_peer_child:
+            kind = _bus.ROLE_LEAF
+        else:
+            kind = planned_kind or _bus.role_kind(declared) or _bus.ROLE_SPECIALIST
         _bus.register_child(
             conn,
             swarm,
@@ -143,6 +159,7 @@ def _on_subagent_start(
             role,
             goal,
             kind,
+            parent_session=str(parent_session_id),
         )
     except Exception as exc:
         logger.warning("swarm-bus register failed: %s", exc)
@@ -169,7 +186,9 @@ def _on_subagent_stop(
     if conn is None:
         return
     try:
-        swarm = _bus.swarm_of_child(conn, str(child_session_id))
+        # A sleeping or idle member still belongs to its room: the stop hook
+        # must find it there, or a failed child would linger as "sleeping".
+        swarm = _bus.swarm_of_child(conn, str(child_session_id), include_idle=True)
         if not swarm:
             return
         status = str(child_status or "done")
@@ -196,22 +215,18 @@ def _on_subagent_stop(
 
 
 def _wake_scope(conn: Any, swarm: str, session_id: str) -> tuple[tuple[str, ...] | None, str | None]:
-    """Which mail may wake this session — the tree decides, not the volume.
+    """Which mail may wake this session — the rank decides, not the volume.
 
-    primary      → its coordinator's ``need_decision`` and ``task_done`` only;
-                   with no coordinator (a flat room), its direct children's
-                   ``need_decision`` (the legacy single-wave shape).
-    coordinator  → its specialists' ``need_decision``.
-    specialist   → everything: siblings' findings are its working material.
+    The primary and the coordinator are woken by ``need_decision`` and
+    ``task_done`` only; visibility already limits that to mail addressed to
+    them or broadcast, so peer chatter stays quiet. A specialist or a leaf is
+    woken by anything addressed to it: siblings' findings are working material.
+    The second element is kept for the callers that narrow by sender; the peer
+    model no longer needs it.
     """
     role = _bus.role_of(conn, swarm, session_id)
-    if role == _bus.ROLE_PRIMARY:
-        coord = _bus.coordinator_session(conn, swarm)
-        if coord:
-            return ("need_decision", "task_done"), coord
-        return ("need_decision",), None
-    if role == _bus.ROLE_COORDINATOR:
-        return ("need_decision",), None
+    if role in (_bus.ROLE_PRIMARY, _bus.ROLE_COORDINATOR):
+        return ("need_decision", "task_done"), None
     return None, None
 
 
@@ -465,26 +480,34 @@ def _on_post_compaction(
 def _render_digest(data: dict) -> str:
     roster = data.get("roster") or []
     tree = data.get("tree") or {}
+    budget = data.get("budget") or {}
     lines = [
         f"Swarm {data.get('swarm_id')} — "
-        f"{data.get('members_active', 0)} active / {data.get('members_total', 0)} total"
+        f"{data.get('members_active', 0)} running / {data.get('members_total', 0)} total"
     ]
+    if budget:
+        lines.append(
+            f"Budget: {budget.get('active', 0)}/{budget.get('children_max', 5)} slots held"
+            f" ({budget.get('leaves', 0)} leaves, {budget.get('free', 0)} free)"
+        )
     if tree:
         coord = tree.get("coordinator") or {}
         primary = tree.get("primary") or {}
+        peers = tree.get("peers") or []
         lines.append(
             "Tree: primary "
-            f"{primary.get('child') or '?'} → coordinator "
-            f"{coord.get('child') or 'none'} → "
-            f"{len(tree.get('specialists') or [])} specialists"
+            f"{primary.get('child') or '?'} → {len(peers)} peers "
+            f"(coordinator {coord.get('child') or 'none'}) · "
+            f"{len(tree.get('leaves') or [])} leaves"
         )
     if roster:
         lines.append("Members:")
         shown = roster[:ROSTER_DISPLAY_CAP]
         for m in shown:
             short = m.get("child") or str(m.get("child_session", ""))[-8:]
+            state = m.get("state") or m.get("status", "")
             lines.append(
-                f"  - {short} [{m.get('role') or 'child'}] {m.get('status', '')}"
+                f"  - {short} [{m.get('role') or 'child'}] {state}"
             )
         if len(roster) > ROSTER_DISPLAY_CAP:
             lines.append(f"  ... +{len(roster) - ROSTER_DISPLAY_CAP} earlier members hidden")
@@ -579,11 +602,12 @@ _SWARM_USAGE = (
 
 _SWARM_LAUNCH_TEXT = (
     "[swarm] Start a cooperating swarm for {target} — load `swarm-cooperation` first. You are the "
-    "PRIMARY: do not do the work yourself. Split the goal into disjoint lanes, call "
-    "`swarm_register(role=\"coordinator\", goal=...)`, then spawn exactly that ONE child with "
-    "`delegate_task`, pasting the returned `delegate_context` unchanged. The coordinator registers "
-    "and spawns the specialists and closes the wave with `task_done` to you; keep the review and "
-    "the decisions in this chat."
+    "PRIMARY: work yourself first, and spawn only for genuine parallel breadth (5 children max, "
+    "leaves included). Split the goal into disjoint lanes; `swarm_register(role=\"coordinator\", "
+    "goal=...)` for the one member who plans and closes the wave, `swarm_register(role=\"specialist\", "
+    "name=<lane>, goal=...)` for each peer, then one `delegate_task` per registration with its "
+    "`delegate_context` pasted unchanged. They are all YOUR direct children and peers of each "
+    "other. Keep the review and the decisions in this chat."
 )
 
 
@@ -723,6 +747,18 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET,
         schema=_schemas.SWARM_MEMBERS,
         handler=_tools.swarm_members,
+    )
+    ctx.register_tool(
+        name="swarm_retire",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_RETIRE,
+        handler=_tools.swarm_retire,
+    )
+    ctx.register_tool(
+        name="swarm_wake",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_WAKE,
+        handler=_tools.swarm_wake,
     )
     ctx.register_hook("subagent_start", _on_subagent_start)
     ctx.register_hook("subagent_stop", _on_subagent_stop)
