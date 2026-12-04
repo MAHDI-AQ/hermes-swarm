@@ -142,17 +142,22 @@ function Placeholder({ children, className = '' }) {
   })
 }
 
+const LIFECYCLE = { active: [152, ''], idle: [46, 'idle'], sleeping: [220, 'sleeping'], retired: [0, 'retired'] }
+
 function MemberRow({ member }) {
-  const active = str(member.status).toLowerCase() === 'active'
+  const state = str(member.state || member.status || '').toLowerCase()
+  const [hue = null, tag = ''] = LIFECYCLE[state] || []
+  const active = state === 'active'
   const unread = num(member.unread)
   return jsxs('div', {
     className: `flex min-h-[1.625rem] items-center gap-1.5 px-2 py-0.5 ${ROW_HOVER}`,
     children: [
-      jsx(Dot, { hue: active ? 152 : null }),
+      jsx(Dot, { hue }),
       jsx('span', {
         className: `min-w-0 flex-1 truncate text-[0.6875rem] leading-[1.35] ${active ? 'text-(--ui-text-secondary)' : 'text-(--ui-text-tertiary)'}`,
         children: str(member.role) || 'agent'
       }),
+      tag ? jsx('span', { className: `shrink-0 text-[0.625rem] ${QUATERNARY}`, children: tag }) : null,
       unread > 0 ? jsx('span', { className: 'shrink-0 tabular-nums text-[0.625rem] text-(--ui-text-secondary)', children: unread }) : null,
       jsx('span', { className: `shrink-0 font-mono ${QUATERNARY}`, children: tail(member.child || member.session, 6) })
     ]

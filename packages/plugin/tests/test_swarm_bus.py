@@ -327,6 +327,8 @@ def test_registration_declares_manifest_surface():
         "swarm_status",
         "swarm_register",
         "swarm_members",
+        "swarm_retire",
+        "swarm_wake",
     ]
     assert all(t[1] == "swarm-bus" for t in recorded["tools"])
     assert all(callable(t[3]) for t in recorded["tools"])
@@ -349,6 +351,8 @@ def test_registration_declares_manifest_surface():
         "swarm_status": schemas.SWARM_STATUS,
         "swarm_register": schemas.SWARM_REGISTER,
         "swarm_members": schemas.SWARM_MEMBERS,
+        "swarm_retire": schemas.SWARM_RETIRE,
+        "swarm_wake": schemas.SWARM_WAKE,
     }
     for name, _, schema, _ in recorded["tools"]:
         assert schema is by_name[name]

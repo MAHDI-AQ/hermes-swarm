@@ -11,10 +11,19 @@ in one place and two different sessions never share one. Rows are only ever
 addressed by ``swarm_id``; a session's rows are invisible to every other
 session.
 
-The tree is exactly two levels deep: ``primary`` (the chat session, always the
-room's parent) spawns one ``coordinator``; that coordinator spawns
-``specialists`` (``engineer`` is an alias). A specialist never registers or
-spawns further members — the depth is enforced by the tool, not by convention.
+The tree is the primary's, not the coordinator's: the chat session spawns
+every member of the first rank (one ``coordinator`` plus any number of
+``specialist`` peers), so they are siblings and address each other directly.
+The coordinator is first among equals — it plans the wave and closes it, it
+does not own the others' sessions. A peer at depth 1 may spawn its own
+``leaf``; that leaf is one level down (``DEPTH_LIMIT`` 2) and cannot spawn or
+address its parent's peers.
+
+Lifecycle (``roster.state``): ``active`` → ``idle`` (posted ``task_done``) →
+``sleeping`` (quiet for ``SLEEP_AFTER_SECONDS``) → ``retired`` (explicit
+``swarm_retire``, or a failed session). An idle member keeps its slot and can
+be woken with ``delegate_task(action='continue', subagent_id=…)``; ``status``
+still carries the host's raw departure word for older readers.
 """
 
 from __future__ import annotations
@@ -22,13 +31,29 @@ from __future__ import annotations
 import sqlite3
 import time
 
-# ── roles: primary → coordinator → specialist, two levels deep ──────────────
+# ── roles: primary → peers (coordinator + specialists) → leaves ─────────────
 ROLE_PRIMARY = "primary"
 ROLE_COORDINATOR = "coordinator"
 ROLE_SPECIALIST = "specialist"
+ROLE_LEAF = "leaf"  # spawned by a peer, one level down; never spawns
 ROLE_ENGINEER = "engineer"  # alias of specialist
-ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_ENGINEER)
+ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER)
 DEPTH_LIMIT = 2
+# Hermes' hard ceiling on concurrent children (leaves included). The plugin
+# cannot count the host's children; it publishes the number so the primary can
+# see how many slots a wave would spend before spawning.
+CHILDREN_MAX = 5
+
+# ── lifecycle: a member is never silently gone ──────────────────────────────
+STATE_ACTIVE = "active"
+STATE_IDLE = "idle"
+STATE_SLEEPING = "sleeping"
+STATE_RETIRED = "retired"
+STATES = (STATE_ACTIVE, STATE_IDLE, STATE_SLEEPING, STATE_RETIRED)
+# States that still hold a slot and can be woken with delegate_task(continue).
+LIVE_STATES = frozenset({STATE_ACTIVE, STATE_IDLE, STATE_SLEEPING})
+# Quiet for this long and the member is asleep, not merely idle.
+SLEEP_AFTER_SECONDS = 600
 
 # Enum value (or familiar alias) -> canonical role. Anything else is a lane
 # label (`java-1`, `tester`) and belongs to a specialist.
@@ -40,6 +65,7 @@ ROLE_ALIASES = {
     "orchestrator": ROLE_COORDINATOR,
     "specialist": ROLE_SPECIALIST,
     "engineer": ROLE_SPECIALIST,
+    "leaf": ROLE_LEAF,
 }
 
 KINDS = (
@@ -83,11 +109,14 @@ CREATE TABLE IF NOT EXISTS roster (
     child_subagent TEXT,
     role TEXT,
     role_kind TEXT,
+    parent_session TEXT,
     goal TEXT,
     status TEXT NOT NULL DEFAULT 'active',
+    state TEXT NOT NULL DEFAULT 'active',
     summary TEXT,
     started_ts REAL NOT NULL,
     stopped_ts REAL,
+    last_seen_ts REAL,
     PRIMARY KEY (swarm_id, child_session)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -154,15 +183,31 @@ def connect(path: str) -> sqlite3.Connection:
 
 
 def _ensure_role_columns(conn: sqlite3.Connection) -> None:
-    """Add ``role_kind`` to rooms created before the role enum existed.
+    """Widen rooms created before this version — the migration rides connect.
 
     ``CREATE TABLE IF NOT EXISTS`` never widens an old table, and an installed
-    plugin keeps its database, so the migration rides every connect.
+    plugin keeps its database, so every add is inspected first. Lifecycle
+    states are backfilled once, when the ``state`` column first appears: a
+    legacy ``done`` was "finished, still wakable" (``idle``) and a legacy
+    ``departed`` was a session that never came back (``retired``).
     """
     for table in ("roster", "slots"):
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
         if "role_kind" not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN role_kind TEXT")
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(roster)")}
+    if "parent_session" not in cols:
+        conn.execute("ALTER TABLE roster ADD COLUMN parent_session TEXT")
+    if "last_seen_ts" not in cols:
+        conn.execute("ALTER TABLE roster ADD COLUMN last_seen_ts REAL")
+    if "state" not in cols:
+        conn.execute("ALTER TABLE roster ADD COLUMN state TEXT NOT NULL DEFAULT 'active'")
+        done = ",".join("?" * len(DONE_STATUSES))
+        conn.execute(
+            f"UPDATE roster SET state='idle' WHERE lower(status) IN ({done})",
+            tuple(DONE_STATUSES),
+        )
+        conn.execute("UPDATE roster SET state='retired' WHERE lower(status)='departed'")
     conn.commit()
 
 
@@ -261,59 +306,109 @@ def resolve_swarm_ref(conn: sqlite3.Connection, ref: str) -> str | None:
 
 
 def active_members(conn: sqlite3.Connection, swarm_id: str) -> int:
+    """Members that are executing right now (not idle, asleep or retired)."""
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM roster WHERE swarm_id=? AND status='active'",
+        "SELECT COUNT(*) AS n FROM roster WHERE swarm_id=? AND state='active'",
         (swarm_id,),
     ).fetchone()
     return int(row["n"])
 
 
-def swarm_of_child(conn: sqlite3.Connection, child_session: str) -> str | None:
-    """The active swarm a child belongs to (a child joins exactly one)."""
+def swarm_of_child(
+    conn: sqlite3.Connection, child_session: str, include_idle: bool = False
+) -> str | None:
+    """The room a child belongs to (a child joins exactly one).
+
+    ``include_idle`` widens the lookup to every member that still holds a slot
+    — the tool layer needs that, because an idle or sleeping peer is still a
+    teammate and may post again the moment it is woken. The default is the
+    strict reading (an executing member), which is what "does this session own
+    a room right now" means to a caller.
+    """
+    states = tuple(LIVE_STATES) if include_idle else (STATE_ACTIVE,)
+    marks = ",".join("?" * len(states))
     row = conn.execute(
-        "SELECT swarm_id FROM roster WHERE child_session=? AND status='active'"
+        f"SELECT swarm_id FROM roster WHERE child_session=? AND state IN ({marks})"
         " ORDER BY started_ts DESC LIMIT 1",
-        (child_session,),
+        (child_session, *states),
     ).fetchone()
     return row["swarm_id"] if row else None
 
 
+def member_row(
+    conn: sqlite3.Connection, swarm_id: str, session_id: str
+) -> dict | None:
+    """One roster row, whatever its state (retired included)."""
+    row = conn.execute(
+        "SELECT child_session, child_subagent, role, role_kind, parent_session,"
+        " goal, status, state, summary, started_ts, stopped_ts, last_seen_ts"
+        " FROM roster WHERE swarm_id=? AND child_session=?",
+        (swarm_id, session_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def role_of(conn: sqlite3.Connection, swarm_id: str, session_id: str) -> str:
-    """Topology role of one session in a room: primary / coordinator / specialist.
+    """Topology role of one session in a room: primary / coordinator / specialist / leaf.
 
     The room's parent session is ALWAYS ``primary`` — that is the one rule no
-    roster row can override. An active member is whatever its stored kind says.
-    A session that is not an active member has no role (``''``).
+    roster row can override. A live member is whatever its stored kind says; a
+    retired member has no role (``''``), it is no longer part of the wave.
     """
     if not session_id:
         return ""
     if session_id == parent_session_of(conn, swarm_id):
         return ROLE_PRIMARY
-    row = conn.execute(
-        "SELECT role, role_kind FROM roster"
-        " WHERE swarm_id=? AND child_session=? AND status='active'",
-        (swarm_id, session_id),
-    ).fetchone()
-    if row is None:
+    row = member_row(conn, swarm_id, session_id)
+    if row is None or row["state"] == STATE_RETIRED:
         return ""
     return kind_of_member(row["role"] or "", row["role_kind"])
 
 
-def coordinator_session(conn: sqlite3.Connection, swarm_id: str) -> str | None:
-    """The active coordinator member of a room, if one exists.
+def member_depth(conn: sqlite3.Connection, swarm_id: str, session_id: str) -> int:
+    """Distance from the primary: 0 primary, 1 a peer, 2 a leaf, -1 not a member.
 
-    At most one is meant to exist; if a legacy room holds several, the oldest
-    active one is the coordinator the room answers to.
+    Recorded lineage wins; a legacy row (pre-``parent_session``) is read as a
+    direct child of the primary, which is what it was.
     """
+    parent = parent_session_of(conn, swarm_id)
+    if session_id and session_id == parent:
+        return 0
+    row = member_row(conn, swarm_id, session_id)
+    if row is None:
+        return -1
+    spawner = row["parent_session"] or ""
+    if not spawner or spawner == parent:
+        return 1
+    return 2
+
+
+def coordinator_session(conn: sqlite3.Connection, swarm_id: str) -> str | None:
+    """The room's coordinator: elected among the primary's direct children.
+
+    At most one is meant to exist. Candidates are members the primary spawned
+    itself whose kind is ``coordinator``; the oldest still-live one wins so a
+    wave that ends and resumes keeps answering to the same session. A legacy
+    room (no recorded lineage) falls back to any live coordinator row.
+    """
+    parent = parent_session_of(conn, swarm_id)
     rows = conn.execute(
-        "SELECT child_session, role, role_kind FROM roster"
-        " WHERE swarm_id=? AND status='active' ORDER BY started_ts ASC",
+        "SELECT child_session, role, role_kind, parent_session, state"
+        " FROM roster WHERE swarm_id=? AND state!='retired' ORDER BY started_ts ASC",
         (swarm_id,),
     ).fetchall()
+    direct: list[str] = []
+    legacy: list[str] = []
     for row in rows:
-        if kind_of_member(row["role"] or "", row["role_kind"]) == ROLE_COORDINATOR:
-            return row["child_session"]
-    return None
+        if kind_of_member(row["role"] or "", row["role_kind"]) != ROLE_COORDINATOR:
+            continue
+        spawner = row["parent_session"] or ""
+        if spawner and spawner != parent:
+            continue  # a coordinator inside a subtree is not the room's
+        (direct if spawner == parent else legacy).append(row["child_session"])
+    if direct:
+        return direct[0]
+    return legacy[0] if legacy else None
 
 
 def coordinator_pending(conn: sqlite3.Connection, swarm_id: str) -> bool:
@@ -336,19 +431,38 @@ def register_child(
     role: str,
     goal: str | None,
     role_kind_value: str = "",
+    parent_session: str = "",
 ) -> None:
+    """Record a starting child (or re-record a woken one) as an active member.
+
+    ``parent_session`` is the session that spawned it: the lineage that makes
+    the topology real rather than inferred from roles.
+    """
     if not child_session:
         raise ValueError("child_session is required")
     kind = kind_of_member(role or "", role_kind_value)
+    now = _now()
     conn.execute(
-        "INSERT INTO roster(swarm_id, child_session, child_subagent, role, role_kind, goal, status, started_ts)"
-        " VALUES(?, ?, ?, ?, ?, ?, 'active', ?)"
+        "INSERT INTO roster(swarm_id, child_session, child_subagent, role, role_kind,"
+        " parent_session, goal, status, state, started_ts, last_seen_ts)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, 'active', 'active', ?, ?)"
         " ON CONFLICT(swarm_id, child_session) DO UPDATE SET"
         " child_subagent=excluded.child_subagent, role=excluded.role,"
-        " role_kind=excluded.role_kind,"
-        " goal=excluded.goal, status='active', summary=NULL, stopped_ts=NULL,"
-        " started_ts=excluded.started_ts",
-        (swarm_id, child_session, child_subagent, role or "", kind, (goal or "")[:1000], _now()),
+        " role_kind=excluded.role_kind, parent_session=excluded.parent_session,"
+        " goal=excluded.goal, status='active', state='active', summary=NULL,"
+        " stopped_ts=NULL, started_ts=excluded.started_ts,"
+        " last_seen_ts=excluded.last_seen_ts",
+        (
+            swarm_id,
+            child_session,
+            child_subagent,
+            role or "",
+            kind,
+            parent_session or "",
+            (goal or "")[:1000],
+            now,
+            now,
+        ),
     )
     # A member only ever receives mail sent AFTER it joined: start its cursor at
     # the room's newest message. INSERT OR IGNORE keeps a re-registered member's
@@ -362,6 +476,132 @@ def register_child(
     conn.commit()
 
 
+def set_state(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    state: str,
+    *,
+    status: str | None = None,
+    stopped: bool = False,
+) -> bool:
+    """Move one member to a lifecycle state; ``retired`` also stops it."""
+    if state not in STATES:
+        raise ValueError(f"state must be one of {', '.join(STATES)}")
+    sets = ["state=?", "last_seen_ts=?"]
+    params: list = [state, _now()]
+    if status is not None:
+        sets.insert(0, "status=?")
+        params.insert(0, status)
+    if stopped:
+        sets.append("stopped_ts=?")
+        params.append(_now())
+    cur = conn.execute(
+        f"UPDATE roster SET {', '.join(sets)} WHERE swarm_id=? AND child_session=?",
+        (*params, swarm_id, child_session),
+    )
+    conn.commit()
+    return bool(cur.rowcount)
+
+
+def touch_member(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> None:
+    """Mark a member as seen just now (a post, a read, a wake)."""
+    conn.execute(
+        "UPDATE roster SET last_seen_ts=? WHERE swarm_id=? AND child_session=?",
+        (_now(), swarm_id, child_session),
+    )
+    conn.commit()
+
+
+def effective_state(state: str, last_seen_ts: float | None, now: float | None = None) -> str:
+    """The state a reader should see: quiet long enough counts as sleeping.
+
+    Derived, not stored, so a read-only surface (the board) can show a nap
+    without opening a write transaction. ``sweep_lifecycle`` persists it.
+    """
+    if state in (STATE_ACTIVE, STATE_IDLE) and last_seen_ts:
+        if (now or _now()) - float(last_seen_ts) > SLEEP_AFTER_SECONDS:
+            return STATE_SLEEPING
+    return state
+
+
+def sweep_lifecycle(
+    conn: sqlite3.Connection, swarm_id: str, now: float | None = None
+) -> int:
+    """Persist the idle/sleep transition for members quiet > SLEEP_AFTER_SECONDS."""
+    now = now or _now()
+    cur = conn.execute(
+        "UPDATE roster SET state='sleeping'"
+        " WHERE swarm_id=? AND state IN ('active','idle')"
+        " AND COALESCE(last_seen_ts, started_ts) IS NOT NULL"
+        " AND ? - COALESCE(last_seen_ts, started_ts) > ?",
+        (swarm_id, now, SLEEP_AFTER_SECONDS),
+    )
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
+def retire_member(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str, summary: str | None = None
+) -> bool:
+    """Retire one member explicitly: its slot is released, its session is gone."""
+    row = member_row(conn, swarm_id, child_session)
+    if row is None:
+        return False
+    cur = conn.execute(
+        "UPDATE roster SET state='retired', status='departed', stopped_ts=?,"
+        " last_seen_ts=?, summary=COALESCE(?, summary)"
+        " WHERE swarm_id=? AND child_session=?",
+        (_now(), _now(), (summary or "")[:1000] or None, swarm_id, child_session),
+    )
+    conn.commit()
+    return bool(cur.rowcount)
+
+
+def budget(conn: sqlite3.Connection, swarm_id: str) -> dict:
+    """How many of Hermes' 5 concurrent-child slots this room is spending.
+
+    ``active`` counts every member that still holds a slot (running, idle or
+    asleep) — the ceiling is about children the tree has, and an idle peer is
+    exactly the slot the owner's rule says not to waste. ``free`` is what is
+    left to spawn with; the plugin only publishes it, it cannot enforce it.
+    """
+    rows = conn.execute(
+        "SELECT role, role_kind, state FROM roster WHERE swarm_id=?", (swarm_id,)
+    ).fetchall()
+    live = [r for r in rows if r["state"] != STATE_RETIRED]
+    leaves = sum(
+        1
+        for r in live
+        if kind_of_member(r["role"] or "", r["role_kind"]) == ROLE_LEAF
+    )
+    running = sum(1 for r in live if r["state"] == STATE_ACTIVE)
+    return {
+        "children_max": CHILDREN_MAX,
+        "active": len(live),
+        "leaves": leaves,
+        "free": max(0, CHILDREN_MAX - len(live)),
+        "running": running,
+        "idle": sum(1 for r in live if r["state"] == STATE_IDLE),
+        "sleeping": sum(1 for r in live if r["state"] == STATE_SLEEPING),
+        "retired": len(rows) - len(live),
+    }
+
+
+# Departure is a lifecycle event, not a deletion: a child that finished (or
+# was interrupted) is `idle` — its slot is kept and it can be woken with
+# delegate_task(continue). A child that failed never returned: `retired`.
+FAILED_STATUSES = frozenset(
+    {"failed", "error", "errored", "timeout", "timed_out", "cancelled", "canceled", "killed"}
+)
+
+
+def departure_state(status: str) -> str:
+    """Lifecycle state a host departure word maps to."""
+    low = (status or "").strip().lower()
+    return STATE_RETIRED if low in FAILED_STATUSES else STATE_IDLE
+
+
 def depart_child(
     conn: sqlite3.Connection,
     swarm_id: str,
@@ -369,9 +609,19 @@ def depart_child(
     status: str,
     summary: str | None,
 ) -> None:
+    now = _now()
     cur = conn.execute(
-        "UPDATE roster SET status=?, summary=?, stopped_ts=? WHERE swarm_id=? AND child_session=?",
-        (status or "done", (summary or "")[:1000], _now(), swarm_id, child_session),
+        "UPDATE roster SET status=?, state=?, summary=?, stopped_ts=?, last_seen_ts=?"
+        " WHERE swarm_id=? AND child_session=?",
+        (
+            status or "done",
+            departure_state(status or "done"),
+            (summary or "")[:1000],
+            now,
+            now,
+            swarm_id,
+            child_session,
+        ),
     )
     if cur.rowcount == 0:
         # Never registered in this room: no ghost departure note.
@@ -393,7 +643,7 @@ def depart_child(
                 f"departed:{child_session[-8:]}",
                 f"[{role}] {status or 'done'}: {trimmed}",
                 child_session,
-                _now(),
+                now,
             ),
         )
     conn.commit()
@@ -423,7 +673,7 @@ def post(
         and to_child != parent_session_of(conn, swarm_id)
         and not _roster_has(conn, swarm_id, to_child)
     ):
-        raise ValueError(f"addressee {to_child!r} is not an active member of this swarm")
+        raise ValueError(f"addressee {to_child!r} is not a live member of this swarm")
     cur = conn.execute(
         "INSERT INTO messages(swarm_id, sender, sender_session, sender_role, kind, subject, body, to_child, ts)"
         " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -435,13 +685,27 @@ def post(
         " (SELECT id FROM messages WHERE swarm_id=? ORDER BY id DESC LIMIT ?)",
         (swarm_id, swarm_id, RETAIN_MESSAGES),
     )
+    if sender_session:
+        conn.execute(
+            "UPDATE roster SET last_seen_ts=? WHERE swarm_id=? AND child_session=?",
+            (_now(), swarm_id, sender_session),
+        )
+        # A completion notice is the member going quiet, not leaving: the row
+        # stays, the slot is kept, and `swarm_wake` can put it back to work.
+        if kind == "task_done":
+            conn.execute(
+                "UPDATE roster SET state='idle' WHERE swarm_id=? AND child_session=?"
+                " AND state='active'",
+                (swarm_id, sender_session),
+            )
     conn.commit()
     return msg_id
 
 
 def _roster_has(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> bool:
+    """True for a member that still holds a slot (idle and sleeping included)."""
     row = conn.execute(
-        "SELECT 1 FROM roster WHERE swarm_id=? AND child_session=? AND status='active'",
+        "SELECT 1 FROM roster WHERE swarm_id=? AND child_session=? AND state!='retired'",
         (swarm_id, child_session),
     ).fetchone()
     return row is not None
@@ -592,7 +856,8 @@ def member_status(raw: str) -> str:
 
 def roster(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
     rows = conn.execute(
-        "SELECT child_session, child_subagent, role, role_kind, goal, status, started_ts, stopped_ts"
+        "SELECT child_session, child_subagent, role, role_kind, parent_session,"
+        " goal, status, state, summary, started_ts, stopped_ts, last_seen_ts"
         " FROM roster WHERE swarm_id=? ORDER BY started_ts ASC",
         (swarm_id,),
     ).fetchall()
@@ -874,14 +1139,11 @@ def note_list(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
 
 
 def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True) -> dict:
+    # A read-only surface (the desktop board) passes sweep_claims=False: the
+    # sleep transition is then derived per row instead of written.
+    if sweep_claims:
+        sweep_lifecycle(conn, swarm_id)
     members = roster(conn, swarm_id)
-    # Active members first (newest join first), then everyone who already left
-    # (most recently stopped first): a reader at a glance sees who is live now.
-    members.sort(key=lambda m: (m["status"] != "active", -(m["stopped_ts"] or m["started_ts"] or 0)))
-    active = [m for m in members if m["status"] == "active"]
-    # One pass over cursors and one over message timestamps, then every member
-    # carries its own unread count and last activity — the wake-up line, the
-    # digest and the desktop board all read this same shape.
     unread = unread_map(conn, swarm_id)
     seen = last_seen_map(conn, swarm_id)
     cursors = cursor_map(conn, swarm_id)
@@ -890,13 +1152,25 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
     for m in members:
         sid = m["child_session"]
         m["role_kind"] = kind_of_member(m.get("role") or "", m.get("role_kind"))
-        m["unread"] = int(unread.get(sid, 0))
         last = max(
-            seen.get(sid, 0.0), m["started_ts"] or 0.0, m["stopped_ts"] or 0.0
+            seen.get(sid, 0.0),
+            m.get("last_seen_ts") or 0.0,
+            m["started_ts"] or 0.0,
+            m["stopped_ts"] or 0.0,
         )
         m["last_seen_ts"] = last or None
         m["last_seen_s"] = max(0, int(now - last)) if last else None
+        m["state"] = effective_state(m.get("state") or STATE_ACTIVE, last, now)
+        m["unread"] = int(unread.get(sid, 0))
         m["last_read"] = int(cursors.get(sid, 0))
+        m["depth"] = 1 if not m.get("parent_session") or m["parent_session"] == parent else 2
+        m["subagent_id"] = m.get("child_subagent") or ""
+    # Running first (newest join first), then the ones asleep or idle, then
+    # whoever was retired: a reader at a glance sees who is working now.
+    order = {STATE_ACTIVE: 0, STATE_SLEEPING: 1, STATE_IDLE: 2, STATE_RETIRED: 3}
+    members.sort(key=lambda m: (order.get(m["state"], 2), -(m["started_ts"] or 0)))
+    active = [m for m in members if m["state"] == STATE_ACTIVE]
+    live = [m for m in members if m["state"] != STATE_RETIRED]
     plan = slots(conn, swarm_id)
 
     def _node(m: dict | None, role: str) -> dict | None:
@@ -907,37 +1181,45 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
             "role": role,
             "label": m.get("role") or role,
             "status": m["status"],
+            "state": m.get("state") or STATE_ACTIVE,
             "goal": m.get("goal") or "",
             "unread": int(m.get("unread") or 0),
             "last_seen_s": m.get("last_seen_s"),
+            "parent": m.get("parent_session") or None,
+            "subagent_id": m.get("subagent_id") or "",
+            "depth": m.get("depth", 1),
         }
 
-    # primary → coordinator → specialists: the tree, one level of nesting each.
-    # A finished wave still shows its coordinator, with its real status — the
-    # tree is a record of who ran what, not only who is live.
+    # The tree belongs to the primary: its direct children are peers (one of
+    # them the elected coordinator), and each peer may have leaves of its own.
+    peers = [m for m in members if m.get("depth") == 1 and m["state"] != STATE_RETIRED]
+    leaves = [m for m in members if m.get("depth") == 2 and m["state"] != STATE_RETIRED]
     coord_member = next(
-        (m for m in members if m["role_kind"] == ROLE_COORDINATOR and m["status"] == "active"),
+        (m for m in peers if m["role_kind"] == ROLE_COORDINATOR and m["state"] == STATE_ACTIVE),
         None,
-    )
-    if coord_member is None:
-        coord_member = max(
-            (m for m in members if m["role_kind"] == ROLE_COORDINATOR),
-            key=lambda m: m["started_ts"] or 0.0,
-            default=None,
-        )
-    specialists = [m for m in members if m["role_kind"] == ROLE_SPECIALIST]
+    ) or next((m for m in peers if m["role_kind"] == ROLE_COORDINATOR), None)
+    specialists = [
+        m for m in peers if m["role_kind"] == ROLE_SPECIALIST and m is not coord_member
+    ]
     tree = {
         "primary": {
             "session": parent,
             "role": ROLE_PRIMARY,
             "status": "active",
+            "state": STATE_ACTIVE,
             "unread": int(unread.get(parent, 0)),
             "coordinator": coord_member["child_session"] if coord_member else None,
+            "children": len(peers),
+            "peers": len(peers),
             "specialists": len(specialists),
+            "leaves": len(leaves),
         },
         "coordinator": _node(coord_member, ROLE_COORDINATOR),
+        "peers": [_node(m, m["role_kind"]) for m in peers],
         "specialists": [_node(m, ROLE_SPECIALIST) for m in specialists],
+        "leaves": [_node(m, ROLE_LEAF) for m in leaves],
         "depth": DEPTH_LIMIT,
+        "model": "peers",  # the coordinator is first among equals, not a hub
     }
 
     return {
@@ -945,7 +1227,9 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = True
         "parent_session": parent,
         "members_total": len(members),
         "members_active": len(active),
+        "members_live": len(live),
         "members_pending": len([s for s in plan if s["status"] == "pending"]),
+        "budget": budget(conn, swarm_id),
         "roster": members,
         "slots": plan,
         "recent": recent(conn, swarm_id),

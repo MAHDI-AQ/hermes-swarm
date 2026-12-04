@@ -224,12 +224,19 @@ def test_suffix_still_reaches_one_child_and_unknown_refuses(tmp_path, monkeypatc
         tools.swarm_post({"kind": "finding", "body": "hi", "to": "zzzz"}, session_id=parent)
     )
     assert bad["ok"] is False and "coordinator" in bad["error"]
-    # an exhausted (done) member is not addressable any more
+    # v3: a member that finished is idle, not gone — its slot is kept, so it
+    # stays addressable (that is how a peer gets woken with more work)
     init._on_subagent_stop(parent_session_id=parent, child_session_id=a, child_status="completed")
+    idle = json.loads(
+        tools.swarm_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
+    )
+    assert idle["ok"] is True
+    # only an explicit retirement closes the door
+    assert json.loads(tools.swarm_retire({"member": a}, session_id=parent))["ok"] is True
     gone = json.loads(
         tools.swarm_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
     )
-    assert gone["ok"] is False
+    assert gone["ok"] is False and "retired" in gone["error"]
 
 
 # ── board-driven spawn: slots ────────────────────────────────────────────────
@@ -630,23 +637,31 @@ def test_primary_first_registration_is_the_coordinator(tmp_path, monkeypatch):
     assert self_reg["ok"] is False and "parent session" in self_reg["error"]
 
 
-def test_coordinator_registers_a_specialist_and_specialist_cannot_register(tmp_path, monkeypatch):
+def test_peer_registers_a_leaf_and_leaf_cannot_register(tmp_path, monkeypatch):
     tools, init, parent, coord, spec = _tree(tmp_path, monkeypatch)
+    # `spec` is coord's child, so it is a leaf: the rank comes from the lineage
+    members = json.loads(tools.swarm_members({}, session_id=parent))
+    by_session = {m["session"]: m for m in members["members"]}
+    assert by_session[coord]["role_kind"] == "coordinator"
+    assert by_session[spec]["role_kind"] == "leaf"
+    assert by_session[spec]["parent"] == coord
+
+    # a peer may add exactly one rank below itself: that child is a leaf
     out = json.loads(
         tools.swarm_register(
             {"role": "engineer", "name": "frontend", "goal": "ship the screen"}, session_id=coord
         )
     )
     assert out["ok"] is True
-    assert out["you_are"] == "specialist" and out["role_kind"] == "specialist"
+    assert out["you_are"] == "leaf" and out["role_kind"] == "leaf"
     block = out["delegate_context"]
-    assert "specialist" in block and "You run the wave" not in block
-    assert 'to="coordinator"' in block and "delegate_task" in block
-    assert "Never call `swarm_register`" in block
+    assert "LEAF" in block and "delegation depth is 2" in block
+    assert 'to="coordinator"' in block
+    assert "You run the wave" not in block
 
-    # the specialist is the leaf: registration is refused, in one line
+    # the leaf is the bottom: registration is refused, in one line
     refused = json.loads(
-        tools.swarm_register({"role": "specialist", "goal": "nested work"}, session_id=spec)
+        tools.swarm_register({"role": "leaf", "goal": "nested work"}, session_id=spec)
     )
     assert refused["ok"] is False
     assert "delegation depth is 2" in refused["error"]
@@ -740,10 +755,14 @@ def test_swarm_status_reports_the_tree_with_unread_and_status(tmp_path, monkeypa
     assert tree["coordinator"]["session"] == coord
     assert tree["coordinator"]["role"] == "coordinator"
     assert tree["coordinator"]["status"] == "active"
-    assert [s["session"] for s in tree["specialists"]] == [spec]
-    assert tree["specialists"][0]["role"] == "specialist"
-    assert tree["specialists"][0]["label"] == "backend"
-    assert tree["specialists"][0]["status"] == "active"
+    # v3: the primary's children are peers; a peer's child is a leaf beneath it
+    assert [s["session"] for s in tree["peers"]] == [coord]
+    assert tree["leaves"][0]["session"] == spec
+    assert tree["leaves"][0]["role"] == "leaf"
+    assert tree["leaves"][0]["label"] == "backend"
+    assert tree["leaves"][0]["state"] == "active"
+    assert tree["leaves"][0]["parent"] == coord
+    assert status["budget"]["children_max"] == 5 and status["budget"]["leaves"] == 1
     # per-member unread rides the tree, and the reader is identified by its place
     assert isinstance(tree["coordinator"]["unread"], int)
     assert status["viewer"]["role"] == "primary" and status["viewer"]["is_primary"] is True

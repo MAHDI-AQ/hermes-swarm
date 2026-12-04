@@ -3,40 +3,44 @@
 ## Topology
 
 ```
-                    ┌──────────────────────────────────────────┐
-   chat session ───▶│  PRIMARY  (the chat agent, room's parent)│
-   (one per swarm)  │  tools: swarm_status / swarm_post /      │
-                    │  swarm_register(role="coordinator")      │
-                    └──────────────┬───────────────────────────┘
-                                   │ delegate_task — exactly ONE child
-                                   ▼
-                    ┌──────────────────────────────────────────┐
-                    │  COORDINATOR  (runs the wave)            │
-                    │  swarm_status once → swarm_register ×N   │
-                    │  → delegate_task ×N → task_done→primary  │
-                    └──────────────┬───────────────────────────┘
-                                   │ delegate_task — one per lane
-                                   ▼
-                    ┌──────────────────────────────────────────┐
-                    │  SPECIALISTS  (leaves; never spawn)      │
-                    └──────────────┬───────────────────────────┘
-                                   │ post · claim · board (one room)
-                                   ▼
-                    ┌──────────────────────────────────────────┐
-                    │  BOARD: messages · notes · claims · slots│
-                    │  swarm_id = primary session id           │
-                    └──────────────┬───────────────────────────┘
-                                   │ GET /state, GET /canvas
-                                   ▼
-                    ┌──────────────────────────────────────────┐
-                    │  DESKTOP: page /swarm · right pane · chip │
-                    │  SandboxedFrame, no app privileges        │
-                    └──────────────────────────────────────────┘
+                    ┌──────────────────────────────────────────────┐
+   chat session ───▶│  PRIMARY  (the chat agent, room's parent)    │
+   (one per swarm)  │  work itself first · budget: 5 children max  │
+                    │  swarm_register ×N ─▶ delegate_task ×N       │
+                    └───┬───────────────┬────────────────┬─────────┘
+                        │               │                │  every member is a
+                        ▼               ▼                ▼  DIRECT child
+              ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+              │ COORDINATOR  │◀▶│ SPECIALIST   │◀▶│ SPECIALIST   │  ← peers
+              │ plan + close │  │ one lane     │  │ one lane     │
+              └──────┬───────┘  └──────┬───────┘  └──────────────┘
+                     │ at most ONE leaf│
+                     ▼                 ▼
+              ┌──────────────────────────────────────────────┐
+              │  LEAVES (depth 2) — parent, coordinator and  │
+              │  primary only; never spawn                   │
+              └──────────────────────────────────────────────┘
+                     │ post · claim · board (one room)
+                     ▼
+              ┌──────────────────────────────────────────────┐
+              │  BOARD: messages · notes · claims · slots    │
+              │  swarm_id = primary session id               │
+              └──────────────────┬───────────────────────────┘
+                                 │ GET /state, GET /canvas
+                                 ▼
+              ┌──────────────────────────────────────────────┐
+              │  DESKTOP: page /swarm · right pane · chip    │
+              │  SandboxedFrame, no app privileges           │
+              └──────────────────────────────────────────────┘
 ```
 
-The human stays in the primary chat. The primary does not do the work: it
-registers one coordinator, spawns it, and judges what comes back. Delegation is
-two levels deep and the bus enforces it — `swarm_register` refuses a specialist.
+The human stays in the primary chat. The primary **works itself first** and
+spawns only for genuine parallel breadth: it registers every member of the first
+rank, so the coordinator and the specialists are siblings — brothers and
+sisters, not a chain. The coordinator is **first among equals**: it owns the
+plan and the close of the wave, never the other sessions. A peer may spawn one
+leaf; a leaf spawns nothing. `depth` is 2 and Hermes runs at most 5 concurrent
+children, leaves included.
 
 ## One swarm per session
 
@@ -49,14 +53,43 @@ transport.
 
 | role | who | can |
 |---|---|---|
-| `primary` | the chat agent — always the room's parent session | register the coordinator, spawn it, read mail, decide, close the wave |
-| `coordinator` | the one child the primary spawns to run a wave | register specialists, spawn them, post to anyone, close the wave with `task_done` |
-| `specialist` (`engineer` alias) | a child of the coordinator | post, claim scopes, ask the coordinator; never registers or spawns |
+| `primary` | the chat agent — always the room's parent session | work itself, register its children (one coordinator + peers), spawn them, decide, close the wave |
+| `coordinator` | elected among the primary's **direct children** | plan the wave, brief peers by name, post to anyone, close with `task_done`; spawn at most one leaf. It does not own the other sessions |
+| `specialist` (`engineer` alias) | a direct child of the primary — a peer of the coordinator | work one lane, address any peer by name, claim scopes, spawn at most one leaf |
+| `leaf` | a peer's child, one rank down | its parent's slice; addresses its parent, the coordinator and the primary only; never spawns |
 
-A child is a member from the moment it starts (`subagent_start` marks it active) until it stops (`subagent_stop` writes a
-departure summary and marks it done). A **pending slot** is a member row with no session yet — written by
-`swarm_register` before the spawn, claimed by the first starting child that matches its role. A lane label (`backend`,
-`tester`) is a specialist's name, not a fourth role.
+A member is registered by the session that spawned it: `parent_session` on the
+roster row is that lineage, `primary` has none, and `depth` falls out of it
+(1 = the primary's child, 2 = a leaf). A **pending slot** is a planned member
+with no session yet — written by `swarm_register` before the spawn, claimed by
+the first starting child that matches its role. A lane label (`backend`,
+`tester`) is a member's **name**, not a fourth role: it is what `to="backend"`
+matches.
+
+## Lifecycle
+
+State lives in `roster.state`; `status` keeps the host's raw departure word for
+older readers.
+
+| state | how it is reached | slot |
+|---|---|---|
+| `active` | `subagent_start` — the child is running | held |
+| `idle` | it posted `task_done`, or stopped `completed`/`interrupted` | **held** — wake it |
+| `sleeping` | quiet for > `SLEEP_AFTER_SECONDS` (600 s); swept on `swarm_status` | held |
+| `retired` | `swarm_retire`, or a `failed` session that never returned | released |
+
+`swarm_wake(member, message)` does not spawn: it returns the exact
+`delegate_task(action="continue", subagent_id=…, message=…)` call to make, and
+refuses — naming the reason — when the member is retired, is the primary, or has
+no subagent id on record. `swarm_members` exposes `state`, `subagent_id`,
+`parent`, `depth` and `last_seen` so a finished peer can be resumed instead of
+replaced.
+
+`swarm_status` publishes `budget: {children_max: 5, active, leaves, free}`:
+`active` counts every member that still holds a slot, `free` what is left to
+spawn. The plugin cannot count Hermes' children, so the number is published and
+the rule ("prefer self-work, never spend a slot on an idle peer") lives in the
+skill.
 
 ## The board is mail, not a log
 
@@ -73,13 +106,17 @@ Messages are append-only rows with a per-swarm `seq`. Fields: `seq`, `sender`, `
 | `task_done` | the result, with evidence; the coordinator's closes the wave | the primary |
 | `ack` | acknowledgement | no |
 
-`to` is `primary` (the room's parent session), `coordinator` (the active coordinator member — the alias fails with
-`no coordinator registered` when there is none), a member session suffix, or `NULL` for broadcast. Both names resolve
-before any roster match, so no member can capture them by sharing a suffix.
+`to` is a **peer's name** (`to="backend"`) in every direction — specialist↔specialist,
+specialist→coordinator, anyone→primary — or `primary` (the room's parent session), `coordinator` (the elected one; the
+alias fails with `no coordinator registered` when there is none), a member session id/suffix, `all` for an explicit
+broadcast, or omitted for the same broadcast. Names and aliases resolve before the roster, so no member can capture them
+by sharing a suffix. One restriction stands: a **leaf** addresses only its parent, the coordinator and the primary —
+sideways would let a helper assign work inside another lane.
 
-**Wake-up** is a `pre_llm_call` hook scoped to the tree: the primary is woken by its coordinator's `need_decision` and
-`task_done` only (never by specialist chatter), the coordinator by its specialists' `need_decision`, a specialist by
-anything. One line is prepended to the context, capped at ~300 chars, oldest `need_decision` first. It marks nothing
+**Wake-up** is a `pre_llm_call` hook scoped by rank, not by volume: the primary and the coordinator are woken by
+`need_decision` and `task_done` only, and visibility already limits that to mail addressed to them or broadcast, so peer
+chatter stays quiet. A specialist or a leaf is woken by anything addressed to it — siblings' findings are its working
+material. One line is prepended to the context, capped at ~300 chars, oldest `need_decision` first. It marks nothing
 read — reading is `swarm_inbox`. `post_compaction` re-injects the swarm id, role, unread count and open claims, so a
 compacted member still knows the bus exists.
 
@@ -92,23 +129,26 @@ bridge's `409` conflict guard without the HTTP.
 ## Spawn
 
 `swarm_register(role, goal, brief?)` writes the pending slot and returns a brief the caller pastes into `delegate_task`.
-The role decides which brief comes back:
+The **caller's depth** decides what comes back, and the role is forced to match it:
 
 ```
-coordinator  — "You are the `coordinator` on swarm <id> …
-               1. swarm_status() once.  2. swarm_register(role="specialist", …) per lane.
-               3. delegate_task per specialist.  4. task_done to primary when the wave closes."
-specialist   — "You are a `specialist` on swarm <id> (slot N) …
-               1. swarm_status() once.  2. swarm_claim before a shared write.
-               3. findings/task_done to the coordinator.  Never register or spawn."
+from the primary, role=coordinator  — "You are the COORDINATOR … first among equals, not their owner.
+                                       1. swarm_status() once (budget).  2. brief peers by name.
+                                       3. close with task_done to primary."
+from the primary, role=specialist   — "You are a SPECIALIST PEER … every peer is a direct child.
+                                       1. swarm_status() once.  2. claim before a shared write.
+                                       3. findings/task_done to primary; one leaf only if budget.free."
+from a peer, any role               — "You are a LEAF … spawned by <parent> one rank down.
+                                       1. swarm_status() once.  2. parent/coordinator/primary only.
+                                       3. task_done to your parent.  Never register or spawn."
 ```
 
-The primary's first registration in a room is the coordinator by default. A specialist that calls `swarm_register` is
-refused with `specialists cannot register members — delegation depth is 2`, and a second coordinator is refused so the
-tree stays readable.
+The primary's first registration in a room is the coordinator by default, and a second coordinator is refused so the
+tree stays readable. A peer's registration always becomes a leaf, whatever label it typed; a leaf that calls
+`swarm_register` is refused with `delegation depth is 2`, and the primary cannot register a leaf directly.
 
 The plugin never spawns. `delegate_task` is the only spawn path, so the primary keeps the wave's budget, model and
-parenting, and the coordinator keeps its own.
+parenting, and every peer keeps its own.
 
 ## Desktop half
 
