@@ -26,7 +26,9 @@ PLUGIN_SRC = ROOT / "packages" / "plugin"
 BOARD_SRC = ROOT / "packages" / "board"
 DESKTOP_SRC = ROOT / "packages" / "desktop"
 ID = "hermes-swarm"
-IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.db", "*.db-wal", "*.db-shm", "node_modules")
+IGNORE = shutil.ignore_patterns(
+    "__pycache__", "*.pyc", "*.db", "*.db-wal", "*.db-shm", "node_modules", ".venv-test"
+)
 
 
 def hermes_home() -> Path:
@@ -147,15 +149,31 @@ def patch_config(home: Path, enable: bool, dry: bool) -> None:
 # ---------------------------------------------------------------- file copies
 
 def copy_tree(src: Path, dst: Path, dry: bool) -> None:
+    """Mirror ``src`` into ``dst`` without requiring the directory itself to die.
+
+    The host keeps the installed plugin directory open while the app runs, so
+    ``rmtree(dst)`` fails on Windows with "the process cannot access the file".
+    That used to leave an empty plugin behind — an install that deletes and then
+    cannot copy is worse than no install. So: remove what can be removed, say
+    what could not be, and copy over the top.
+    """
     if not src.is_dir():
         raise SystemExit(f"missing source tree {src}")
     if dry:
         print(f"files: would copy {src} -> {dst}")
         return
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst, ignore=IGNORE)
-    print(f"files: {dst}")
+    dst.mkdir(parents=True, exist_ok=True)
+    kept: list[str] = []
+    for child in list(dst.iterdir()):
+        try:
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        except OSError:
+            kept.append(child.name)
+    shutil.copytree(src, dst, ignore=IGNORE, dirs_exist_ok=True)
+    print(f"files: {dst}" + (f" (left in place: {', '.join(kept)})" if kept else ""))
 
 
 def main() -> int:

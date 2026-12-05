@@ -29,7 +29,20 @@ if not HERMES_PLUGINS.exists():  # Windows layout
         HERMES_PLUGINS = Path(local) / "hermes" / "plugins"
 
 DEFAULT_OURS = HERMES_PLUGINS / "hermes-swarm" / "plugin.yaml"
-DEFAULT_THEIRS = HERMES_PLUGINS / "hermes-swarm-bridge" / "plugin.yaml"
+# The bridge installs under either name (the repo is antigravity-hermes-bridge,
+# the older package name was hermes-swarm-bridge): take whichever is present.
+BRIDGE_DIRS = ("hermes-swarm-bridge", "antigravity-hermes-bridge")
+
+
+def _bridge_manifest() -> Path:
+    for name in BRIDGE_DIRS:
+        path = HERMES_PLUGINS / name / "plugin.yaml"
+        if path.is_file():
+            return path
+    return HERMES_PLUGINS / BRIDGE_DIRS[0] / "plugin.yaml"
+
+
+DEFAULT_THEIRS = _bridge_manifest()
 
 
 def provides_tools(manifest: Path) -> list[str]:
