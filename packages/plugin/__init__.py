@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.0.1"
+VERSION = "4.0.4"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -75,6 +75,7 @@ OWN_TOOLS = frozenset(
         "hive_inbox",
         "hive_board",
         "hive_claim",
+        "hive_release",
         "hive_status",
         "hive_register",
         "hive_members",
@@ -682,7 +683,9 @@ def _launch_swarm(ctx: Any, goal: str) -> str:
         )
     return (
         "swarm-bus: launch refused — turn injection is not enabled for this plugin.\n"
-        "  enable once in config.yaml: plugins.entries.swarm-bus.allow_gateway_injection: true\n"
+        "  enable once in config.yaml, under BOTH names this plugin answers to:\n"
+        "    plugins.entries.hermes-swarm.allow_gateway_injection: true\n"
+        "    plugins.entries.swarm-bus.allow_gateway_injection: true\n"
         "  or send the goal as a normal chat message."
     )
 
@@ -772,6 +775,12 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET,
         schema=_schemas.SWARM_CLAIM,
         handler=_tools.hive_claim,
+    )
+    ctx.register_tool(
+        name="hive_release",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_RELEASE,
+        handler=_tools.hive_release,
     )
     ctx.register_tool(
         name="hive_status",

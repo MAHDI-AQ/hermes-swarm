@@ -441,7 +441,16 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 ttl = _bus.DEFAULT_CLAIM_TTL
             result = _bus.claim(conn, swarm, item, sender, ttl)
             result["swarm_id"] = swarm
-            return _ok(**result) if result.get("ok") else json.dumps({**result, "swarm_id": swarm})
+            if result.get("ok"):
+                return _ok(**result)
+            # A refusal the caller cannot act on is a trap: say who holds it and what to do.
+            holder = result.get("held_by") or "another member"
+            result["hint"] = (
+                "%s holds this claim for about %s more seconds — wait for the release, work a "
+                "different item, or escalate to your coordinator; do not write to it"
+                % (holder, result.get("expires_in"))
+            )
+            return json.dumps(result)
         if action == "release":
             result = _bus.release(conn, swarm, item, sender)
             result["swarm_id"] = swarm
@@ -457,6 +466,16 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             conn.close()
         except Exception:
             pass
+
+
+def hive_release(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Release a claim you hold — the name agents reach for first.
+
+    Identical to hive_claim(action="release"); the alias exists so a caller does not have to know
+    the action form, and accepts item/resource/key because the word used in instructions varies.
+    """
+    item = args.get("item") or args.get("resource") or args.get("key") or ""
+    return hive_claim({"action": "release", "item": item}, session_id=session_id, task_id=task_id)
 
 
 def hive_status(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
@@ -726,11 +745,18 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
             )
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
-            return _fail(
-                "no swarm room for this session — a room is opened for the primary by its "
-                "first delegate_task (the subagent_start hook) or by /swarm in the chat; "
-                "nothing was registered"
-            )
+            # The documented first step is the primary registering its coordinator, and at that
+            # moment nothing has spawned, so no room exists. Open it here instead of forcing the
+            # caller to spawn a throwaway child first (which used to make the coordinator the
+            # child's job and left delegate_context unused).
+            if _bus.role_kind(role) == _bus.ROLE_COORDINATOR:
+                swarm = _bus.ensure_swarm(conn, session_id)
+            else:
+                return _fail(
+                    "no swarm room for this session — a room is opened by the primary registering "
+                    "a coordinator, by its first delegate_task (the subagent_start hook), or by "
+                    "/swarm in the chat; nothing was registered"
+                )
         if not _caller_kind(conn, swarm, session_id):
             return _fail(
                 "this session is not a member of that room — only the room's primary or "

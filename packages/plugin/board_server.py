@@ -609,6 +609,26 @@ class _Handler(BaseHTTPRequestHandler):
 # ── lifecycle ────────────────────────────────────────────────────────────────
 
 
+def _published_state() -> dict[str, Any] | None:
+    """The state file as written by whichever process last started a board."""
+    try:
+        data = json.loads(state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("port") else None
+
+
+def _port_live(port: Any) -> bool:
+    """True when something accepts a TCP connection on loopback at that port."""
+    import socket
+
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.4):
+            return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def start(port: int = 0, host: str = HOST, token: str = "") -> dict:
     """Bind a random loopback port, mint a token, serve, publish the port file.
 
@@ -620,6 +640,11 @@ def start(port: int = 0, host: str = HOST, token: str = "") -> dict:
     with _lock:
         if _server is not None:
             return {"ok": True, "already_running": True, **_info}
+        # Another process may already be serving. Reuse it: a short-lived caller used to bind its own
+        # port and overwrite the state file on the way out, leaving a live board unreachable.
+        stale = _published_state()
+        if stale and stale.get("pid") != os.getpid() and _port_live(stale.get("port")):
+            return {"ok": True, "already_running": True, **stale}
         tok = (token or "").strip() or _new_token()
         try:
             httpd = ThreadingHTTPServer((host, int(port)), _Handler)

@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: 4.0.1
+version: "4.0.4"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -27,6 +27,9 @@ children, siblings of each other. They report up, never to the chat.
 
 1. `/swarm` (or a normal message) opens **this session's room**; no other session
    can open one for you, and `hive_register` refuses a session with no room.
+   **`hive_register` itself opens the room** when the primary registers its
+   coordinator, so the order below works from a cold start — you do not have to
+   spawn a throwaway child first.
 2. `hive_register(role="coordinator", goal=...)` — the room's only coordinator.
    It returns the `delegate_context` block.
 3. `delegate_task` **once**, with that block pasted unchanged. That is the whole
