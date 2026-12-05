@@ -369,7 +369,13 @@ function LanePane({ ctx, session, member, viewer, onBack }) {
       }),
       jsx('span', { className: 'min-w-0 truncate text-[0.75rem] font-semibold text-foreground', children: name }),
       kind ? jsx('span', { className: INFO, children: kind }) : null,
-      model ? jsx('span', { className: `min-w-0 truncate ${INFO}`, title: model, children: model }) : null,
+      model
+        ? jsx('span', {
+            className: `min-w-0 truncate ${INFO}`,
+            title: `inherited from your subagent settings — the swarm never picks a model`,
+            children: `via ${model}`
+          })
+        : null,
       jsx('span', { className: 'flex-1' }),
       jsx('span', { className: INFO, children: data ? `${items.length} events` : 'loading…' })
     ]}),

@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "4.6.0"
+version: "4.6.1"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -122,6 +122,14 @@ subscription with `hive_register(..., channels=["db"])`. Reading filters with
 `hive_read(channel="db")` / `hive_inbox(channel="db")`; a message with no
 channel is `main`, and an unusable channel name falls back to `main` rather than
 failing the post. Channels are a reader's filter — the board is still one room.
+
+## Models are not ours to choose
+
+The swarm never names a model, a provider or a reasoning level — not in a brief,
+not in `hive_register`, not in `delegate_context`. Every child inherits whatever
+Hermes is configured to give subagents (`delegation.model` / `provider`, empty =
+inherit from the parent). The board only *reports* the model a lane actually ran
+on, because that is a fact about the turn, not a decision this plugin makes.
 
 ## The 6-child budget
 

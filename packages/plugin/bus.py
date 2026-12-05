@@ -1600,7 +1600,7 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
         "specialists": [_node(m, ROLE_SPECIALIST) for m in specialists],
         "leaves": [_node(m, ROLE_LEAF) for m in leaves],
         "depth": DEPTH_LIMIT,
-        "model": "coordinator",  # the coordinator owns the wave; the primary is silent
+        "wave_owner": ROLE_COORDINATOR,  # who owns the wave — never a model choice
     }
 
     notes = note_list(conn, swarm_id)
