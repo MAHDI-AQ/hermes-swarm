@@ -73,6 +73,10 @@ def _dashboard_api(monkeypatch):
 
                     return deco
 
+                # the decorator surface the module touches: reads and the owner
+                # actions (say/release/retire/close)
+                post = put = delete = get
+
             shim.APIRouter = _Router
             monkeypatch.setitem(sys.modules, "fastapi", shim)
 
@@ -189,8 +193,9 @@ def test_a_second_board_start_reuses_the_live_one(tmp_path, monkeypatch):
         "host": "127.0.0.1",
         "port": port,
         "pid": os.getpid() + 1,  # somebody else
-        "token": "foreign-token",
         "base": f"http://127.0.0.1:{port}",
+        # 4.9.0: no standalone token key — the URL is where a consumer finds it.
+        "state_url": f"http://127.0.0.1:{port}/state?k=foreign-token",
         "started_at": "2026-12-05T00:00:00+03:00",
         "version": board.API_VERSION,
     }

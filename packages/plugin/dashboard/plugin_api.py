@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
 from fastapi import APIRouter
@@ -28,6 +29,12 @@ router = APIRouter()
 STATE_FILENAME = "board_server.json"
 DATA_DIRNAME = "swarm-bus"
 TIMEOUT_S = 1.5
+AUDIT_FILENAME = "audit.log"
+# A human writing to a lane is still an actor in a shared room: bounded, and
+# every one of them leaves a line behind.
+SAY_KINDS = ("steer", "directive", "question", "ack")
+SAY_MAX_CHARS = 2000
+SAY_PER_MINUTE = 30
 
 _NOT_RUNNING = (
     "the swarm board server is not running: enable the plugin's board_server option "
@@ -50,6 +57,24 @@ def _published() -> dict[str, Any] | None:
     return data if isinstance(data, dict) and data.get("port") else None
 
 
+def _token_of(info: dict[str, Any]) -> str:
+    """The per-start token, read out of the published URL.
+
+    It is not stored as its own key: one copy of a secret is enough, and the URL
+    a consumer has to forward anyway already carries it. An older running board
+    may still publish ``token``, so that is read as a fallback.
+    """
+    raw = str(info.get("state_url") or info.get("canvas_url") or "")
+    if raw:
+        try:
+            found = (parse_qs(urlparse(raw).query).get("k") or [""])[0]
+            if found:
+                return found
+        except ValueError:
+            pass
+    return str(info.get("token") or "")
+
+
 def _get(path: str, timeout: float = TIMEOUT_S) -> dict[str, Any]:
     """One loopback GET against the board server; a dict on both outcomes.
 
@@ -60,7 +85,7 @@ def _get(path: str, timeout: float = TIMEOUT_S) -> dict[str, Any]:
     info = _published()
     if info is None:
         return {"ok": False, "error": _NOT_RUNNING}
-    token = str(info.get("token") or "")
+    token = _token_of(info)
     url = f"http://127.0.0.1:{int(info['port'])}{path}"
     if token:
         url += ("&" if "?" in url else "?") + f"k={quote(token, safe='')}"
@@ -154,6 +179,28 @@ def _room_for(bus, viewer: str) -> str:
     row = bus.execute("SELECT swarm_id FROM swarms ORDER BY created_ts DESC LIMIT 1").fetchone()
     return str(row[0]) if row else ""
 
+
+
+def _room_of(bus, viewer: str) -> str:
+    """The room a session takes part in — as its parent OR as a member.
+
+    ``_room_for`` answers for owners only, which is right for /state. The
+    transcript door needs the other case: a member that names its own room must
+    reach the room and then be refused by name, not be told the room does not
+    exist.
+    """
+    if not viewer:
+        return ""
+    row = bus.execute(
+        "SELECT swarm_id FROM swarms WHERE swarm_id=? OR parent_session=?", (viewer, viewer)
+    ).fetchone()
+    if row:
+        return str(row[0])
+    row = bus.execute(
+        "SELECT swarm_id FROM roster WHERE child_session=? ORDER BY started_ts DESC LIMIT 1",
+        (viewer,),
+    ).fetchone()
+    return str(row[0]) if row else ""
 
 
 def _member_telemetry(state, sessions: list[str]) -> dict:
@@ -292,17 +339,286 @@ def state(viewer: str = "") -> dict:
         out = _get(path)
     return out
 
+@router.get("/events")
+def events(viewer: str = ""):
+    """The board's change signal, proxied for the renderer.
+
+    ``plugin.js`` runs in the app, not in the sandboxed board frame, but a page's
+    CSP still decides what it may connect to: loopback is not in it. So the
+    stream is re-served from the plugin's own origin and the desktop opens one
+    ``EventSource`` per window against this route. Every line the board sends is
+    forwarded as-is (``retry:``, ``data:``, ``: ping``); the frame is never
+    parsed here, which is why this cannot drift from the board's format.
+    """
+    info = _published()
+    if info is None:
+        return {"ok": False, "error": _NOT_RUNNING}
+    try:
+        from fastapi.responses import StreamingResponse
+    except Exception:
+        return {"ok": False, "error": "streaming is unavailable in this host: poll /state"}
+    token = _token_of(info)
+    path = "/events" + (f"?viewer={quote(viewer, safe='')}" if viewer else "")
+    if token:
+        path += ("&" if "?" in path else "?") + f"k={quote(token, safe='')}"
+    url = f"http://127.0.0.1:{int(info['port'])}{path}"
+
+    def piped():
+        try:
+            with urlopen(url, timeout=90) as resp:  # noqa: S310 — loopback only
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith(("data:", "event:", "id:", ":", "retry:")) or not line:
+                        yield (line + "\n") if line else "\n"
+        except Exception:
+            return
+
+    return StreamingResponse(
+        piped(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+# ── the human's door: say something, release, retire, close ────────────────
+
+
+def _bus_module():
+    """Load ``bus.py`` beside this file: the write half of the same store.
+
+    The dashboard API is loaded by the host as a standalone module, so it
+    cannot ``from .. import bus``. ``bus.py`` is stdlib-only and imports nothing
+    from the package, which is what makes this safe.
+    """
+    import importlib.util
+
+    key = "hermes_swarm_bus_for_api"
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().parent.parent / "bus.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _audit(entry: dict) -> None:
+    """One line per human action: who, what, to whom, when. Never raises."""
+    try:
+        folder = _data_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({**entry, "ts": __import__("time").time()}, ensure_ascii=False)
+        with open(folder / AUDIT_FILENAME, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+_SAY_SEEN: dict[str, list[float]] = {}
+
+
+def _rate_ok(viewer: str) -> bool:
+    import time as _time
+
+    now = _time.time()
+    window = [t for t in _SAY_SEEN.get(viewer, []) if now - t < 60.0]
+    if len(window) >= SAY_PER_MINUTE:
+        _SAY_SEEN[viewer] = window
+        return False
+    window.append(now)
+    _SAY_SEEN[viewer] = window
+    return True
+
+
+def _owner_room(bus, viewer: str) -> tuple[str, str]:
+    """``(room, "")`` when the viewer owns that room, else ``("", reason)``.
+
+    The only door that writes into a room from outside it. A member may read its
+    own room; only the primary it belongs to may speak as the primary.
+    """
+    if not viewer:
+        return "", "viewer is required (the chat session id that owns the room)"
+    row = bus.execute(
+        "SELECT swarm_id, parent_session FROM swarms WHERE swarm_id=? OR parent_session=?"
+        " ORDER BY created_ts DESC LIMIT 1",
+        (viewer, viewer),
+    ).fetchone()
+    if row is None:
+        # A member still resolves to its room, so the refusal names the rank
+        # instead of pretending the room does not exist.
+        row = bus.execute(
+            "SELECT swarm_id FROM roster WHERE child_session=?"
+            " ORDER BY started_ts DESC LIMIT 1",
+            (viewer,),
+        ).fetchone()
+        if row is None:
+            return "", "no swarm room for this viewer"
+        return "", "only the room's primary session may act on it from here"
+    room, parent = str(row[0]), str(row[1] or "")
+    if viewer != parent:
+        return "", "only the room's primary session may act on it from here"
+    return room, ""
+
+
+def _write_room(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Open the bus for one owner action and run it. Never raises."""
+    viewer = str(payload.get("viewer") or "").strip()
+    try:
+        bus_mod = _bus_module()
+    except Exception as exc:  # pragma: no cover - only if the file is missing
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(str(_bus_db()))
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        room, why = _owner_room(conn, viewer)
+        if not room:
+            return {"ok": False, "error": why}
+        if action == "say":
+            to = str(payload.get("to") or "").strip()
+            kind = str(payload.get("kind") or "steer").strip().lower()
+            body = str(payload.get("body") or "").strip()
+            if kind not in SAY_KINDS:
+                return {"ok": False, "error": f"kind must be one of: {', '.join(SAY_KINDS)}"}
+            if not to:
+                return {"ok": False, "error": "to is required (a lane name or session id)"}
+            if not body:
+                return {"ok": False, "error": "body is required"}
+            if len(body) > SAY_MAX_CHARS:
+                return {"ok": False, "error": f"body exceeds {SAY_MAX_CHARS} chars"}
+            row = conn.execute(
+                "SELECT child_session, role FROM roster WHERE swarm_id=?"
+                " AND (lower(role)=lower(?) OR child_session=?) AND state!='retired'",
+                (room, to, to),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"no live lane matching {to!r} in this room"}
+            if conn.execute("SELECT 1 FROM swarms WHERE swarm_id=? AND closed_ts IS NOT NULL", (room,)).fetchone():
+                return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
+            if not _rate_ok(viewer):
+                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} messages a minute"}
+            message_id = bus_mod.post(
+                conn, room, "primary", bus_mod.ROLE_PRIMARY, kind,
+                f"from the owner: {kind}", body, row["child_session"],
+                sender_session=viewer,
+            )
+            _audit({"action": "say", "room": room, "viewer": viewer,
+                    "to": row["child_session"], "kind": kind, "chars": len(body)})
+            return {"ok": True, "message_id": message_id, "room": room,
+                    "to": row["child_session"], "to_label": row["role"], "kind": kind}
+        if action == "release":
+            item = str(payload.get("item") or "").strip()
+            if not item:
+                return {"ok": False, "error": "item is required"}
+            row = conn.execute(
+                "SELECT holder FROM claims WHERE swarm_id=? AND item=?", (room, item)
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"{item!r} is not claimed"}
+            out = bus_mod.release(conn, room, item, str(row["holder"]))
+            _audit({"action": "release", "room": room, "viewer": viewer, "item": item,
+                    "holder": row["holder"], "ok": bool(out.get("ok"))})
+            return {"ok": bool(out.get("ok")), "item": item, "holder": row["holder"]}
+        if action == "retire":
+            member = str(payload.get("member") or "").strip()
+            if not member:
+                return {"ok": False, "error": "member is required"}
+            row = conn.execute(
+                "SELECT child_session, role FROM roster WHERE swarm_id=?"
+                " AND (lower(role)=lower(?) OR child_session=? OR child_session LIKE ?)",
+                (room, member, member, f"%{member}"),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"no member matching {member!r}"}
+            out = bus_mod.retire_member(
+                conn, room, str(row["child_session"]),
+                summary=str(payload.get("reason") or "retired by the owner"),
+            )
+            _audit({"action": "retire", "room": room, "viewer": viewer,
+                    "member": row["child_session"], "ok": bool(out)})
+            return {"ok": bool(out), "member": row["child_session"], "label": row["role"]}
+        if action == "close":
+            out = bus_mod.close_room(conn, room, "primary")
+            gate = bus_mod.verdict_gate(conn, room)
+            if not gate["ok"] and not payload.get("force"):
+                return {"ok": False, "error": f"refused: {gate['reason']} (pass force to close unverified)"}
+            digest = bus_mod.closure_digest(conn, room, "primary")
+            _audit({"action": "close", "room": room, "viewer": viewer,
+                    "verified": bool(gate["ok"]), "already": bool(out.get("already"))})
+            return {"ok": True, "closed": True, "verified": bool(gate["ok"]),
+                    "already": bool(out.get("already")), "digest": digest["text"]}
+        return {"ok": False, "error": f"unknown action {action!r}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"{action} failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@router.post("/say")
+def say(payload: dict) -> dict:
+    """Speak into the room as its primary: the human's half of "steering is a message".
+
+    Restricted to the room's parent session, rate-limited, and audited: an owner
+    action is still an action in a shared room, and the lanes deserve to know it
+    came from outside.
+    """
+    return _write_room("say", payload or {})
+
+
+@router.post("/release")
+def release_claim(payload: dict) -> dict:
+    """Release a claim on the owner's behalf (a lane that died holding one)."""
+    return _write_room("release", payload or {})
+
+
+@router.post("/retire")
+def retire(payload: dict) -> dict:
+    """Retire a lane from the panel: the owner's version of hive_retire."""
+    return _write_room("retire", payload or {})
+
+
+@router.post("/close")
+def close_wave(payload: dict) -> dict:
+    """Close the wave from the panel, with the same verdict gate as the tool."""
+    return _write_room("close", payload or {})
+
+
 @router.get("/transcript")
-def transcript(viewer: str = "", member: str = "", limit: int = 40, after: int = 0) -> dict:
+def transcript(
+    viewer: str = "",
+    member: str = "",
+    limit: int = 40,
+    after: int = 0,
+    include_tools: bool = False,
+    max_bytes: int = 120_000,
+) -> dict:
     """One lane's actual conversation, read straight out of Hermes' own store.
 
     This is the difference between a board of messages and a swarm you can
-    inspect: the child's session already exists — prompts, replies, tool calls,
-    reasoning — inside ``state.db``. The plugin does not record any of it; it
-    reads the rows Hermes wrote, read-only, and hands back a bounded window.
+    inspect: the child's session already exists — prompts, replies, tool calls —
+    inside Hermes' ``state.db``. The plugin does not record any of it; it reads
+    the rows Hermes wrote, read-only, and hands back a bounded window.
 
-    Tool results are truncated hard on purpose: one `read_file` of a 4,000-line
-    file is 130 KB, and a pane that pastes that is unreadable.
+    Three limits, because a conversation is other people's context:
+
+    - **owner only** — ``viewer`` must be the room's parent session. A member
+      cannot read a sibling's conversation through the same door it uses to
+      read the board.
+    - **tool output is off by default** — ``include_tools=true`` opts in, and
+      each tool result is cut at 600 chars: one ``read_file`` of a 4,000-line
+      file is 130 KB.
+    - **a hard total cap** — ``max_bytes`` bounds the whole answer, so the
+      window is truncated by size as well as by count.
     """
     import sqlite3
 
@@ -320,9 +636,22 @@ def transcript(viewer: str = "", member: str = "", limit: int = 40, after: int =
         return {"ok": False, "error": f"transcript unavailable: {exc}"}
 
     try:
-        room = _room_for(bus, viewer)
+        room = _room_of(bus, viewer)
         if not room:
             return {"ok": False, "error": "no swarm room for this viewer"}
+        owner_row = bus.execute(
+            "SELECT parent_session FROM swarms WHERE swarm_id=?", (room,)
+        ).fetchone()
+        owner = str(owner_row[0] or "") if owner_row else ""
+        if not viewer or viewer != owner:
+            return {
+                "ok": False,
+                "error": (
+                    "owner only: a lane's conversation is readable by the room's primary "
+                    "session, not by a member. Pass viewer=<the chat session that owns the room>."
+                ),
+                "source": "hermes state.db",
+            }
         row = bus.execute(
             "SELECT child_session, role, role_kind, state, goal FROM roster"
             " WHERE swarm_id=? AND child_session=?",
@@ -336,6 +665,7 @@ def transcript(viewer: str = "", member: str = "", limit: int = 40, after: int =
         ).fetchone()
         model = str(model_row[0] or "") if model_row else ""
         limit = max(1, min(int(limit or 40), 120))
+        budget = max(2000, min(int(max_bytes or 120_000), 400_000))
         rows = list(
             state.execute(
                 "SELECT id, role, tool_name, content, tool_calls, timestamp FROM messages"
@@ -344,7 +674,11 @@ def transcript(viewer: str = "", member: str = "", limit: int = 40, after: int =
             )
         )
         items = []
+        spent = 0
+        truncated_by = ""
         for mid, role, tool, content, calls, ts in reversed(rows):
+            if str(role or "") == "tool" and not include_tools:
+                continue
             text = str(content or "")
             if not text and calls:
                 # An assistant turn that only called tools carries the intent in
@@ -358,14 +692,25 @@ def transcript(viewer: str = "", member: str = "", limit: int = 40, after: int =
                 except Exception:
                     text = ""
             cap = 600 if role == "tool" else 4000
+            text = text[:cap]
+            if spent + len(text) > budget:
+                cut = max(0, budget - spent)
+                if cut < 200:
+                    truncated_by = "max_bytes"
+                    break
+                text = text[:cut]
+                truncated_by = "max_bytes"
+            spent += len(text.encode("utf-8"))
             items.append({
                 "id": int(mid),
                 "role": str(role or ""),
                 "tool": str(tool or ""),
-                "text": text[:cap],
-                "truncated": len(text) > cap,
+                "text": text,
+                "truncated": len(str(content or "")) > len(text),
                 "ts": ts,
             })
+            if truncated_by:
+                break
         head = int(state.execute(
             "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (member,)
         ).fetchone()[0])
@@ -380,10 +725,18 @@ def transcript(viewer: str = "", member: str = "", limit: int = 40, after: int =
             "model": model,
             "head": head,
             "count": len(items),
+            "bytes": spent,
+            "max_bytes": budget,
+            "include_tools": bool(include_tools),
+            "truncated": bool(truncated_by),
+            "truncated_by": truncated_by,
             "items": items,
+            "source": "hermes state.db",
             "note": (
-                "Read-only view of the session Hermes wrote. Tool results are cut at 600 "
-                "chars; reasoning is not included."
+                "Read-only view of the session Hermes wrote: this reads Hermes' own "
+                "state.db, not a copy the plugin keeps. Tool results are off unless "
+                "include_tools=true, cut at 600 chars, and the whole answer is capped "
+                "at max_bytes."
             ),
         }
     except sqlite3.Error as exc:

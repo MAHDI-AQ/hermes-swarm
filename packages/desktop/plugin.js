@@ -48,6 +48,7 @@ const K = (...items) =>
     )
 
 const ID = 'hermes-swarm'
+const EVENTS_PATH = '/events'
 const STATE_MS = 4000
 const STATE_SLOW_MS = 20000
 const LANE_MS = 8000
@@ -139,13 +140,55 @@ const label = m => String(m.name || m.role || m.child || m.session || '').trim()
 
 // ── data ───────────────────────────────────────────────────────────────────
 
-function useSwarm(ctx, viewer, expanded) {
+// One stream per window drives the refresh; polling stays as the fallback for a
+// host that refuses EventSource (the frame is sandboxed) or a gateway restart.
+function useSwarmEvents(ctx, viewer, alive) {
+  const [n, setN] = useState(0)
+  const [live, setLive] = useState(false)
+  const src = useRef(null)
+  useEffect(() => {
+    if (!alive || !viewer || typeof EventSource === 'undefined' || !ctx?.rest) {
+      setLive(false)
+      return undefined
+    }
+    let closed = false
+    try {
+      const stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}`)
+      src.current = stream
+      stream.onopen = () => !closed && setLive(true)
+      stream.onmessage = () => !closed && setN(v => v + 1)
+      stream.onerror = () => !closed && setLive(false)
+    } catch {
+      setLive(false)
+    }
+    return () => {
+      closed = true
+      setLive(false)
+      try {
+        src.current?.close()
+      } catch {
+        /* already gone */
+      }
+      src.current = null
+    }
+  }, [ctx, viewer, alive])
+  return { tick: n, live }
+}
+
+function useSwarm(ctx, viewer, expanded, tick = 0, streaming = false) {
   return useQuery({
-    queryKey: [ID, 'state', viewer],
+    queryKey: [ID, 'state', viewer, tick],
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}`),
     enabled: Boolean(viewer),
+    // With a live stream the poll is only a safety net: the stream says when.
     refetchInterval: () =>
-      typeof document !== 'undefined' && document.hidden ? false : expanded ? STATE_MS : STATE_SLOW_MS,
+      typeof document !== 'undefined' && document.hidden
+        ? false
+        : streaming
+          ? STATE_SLOW_MS * 3
+          : expanded
+            ? STATE_MS
+            : STATE_SLOW_MS,
     refetchOnWindowFocus: true,
     staleTime: 1500,
     retry: 0,
@@ -312,6 +355,60 @@ function Foot({ t, data, telemetry, now }) {
 
 // ── agents ────────────────────────────────────────────────────────────────
 
+function LaneSay({ t, ctx, viewer, member }) {
+  const [text, setText] = useState('')
+  const [state, setState] = useState('') // '' | 'sending' | 'sent' | an error
+  const send = useCallback(async () => {
+    const body = text.trim()
+    if (!body || !viewer) return
+    setState('sending')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: { viewer, to: member.session || label(member), kind: 'steer', body }
+      })
+      if (out && out.ok) {
+        setText('')
+        setState('sent')
+      } else {
+        setState(String((out && out.error) || t('say.failed')))
+      }
+    } catch (err) {
+      setState(String(err && err.message ? err.message : t('say.failed')))
+    }
+  }, [ctx, viewer, member, text, t])
+
+  return jsxs('div', {
+    className: 'hsw-say',
+    children: K(
+      jsx('input', {
+        className: 'hsw-say-input',
+        value: text,
+        placeholder: t('say.placeholder'),
+        'aria-label': t('say.placeholder'),
+        onChange: event => {
+          setText(event.target.value)
+          if (state && state !== 'sending') setState('')
+        },
+        onKeyDown: event => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault()
+            send()
+          }
+        }
+      }),
+      jsx('button', {
+        type: 'button',
+        className: 'hsw-say-send',
+        onClick: send,
+        disabled: state === 'sending' || !text.trim(),
+        children: t('say.send')
+      }),
+      state ? jsx('span', { className: 'hsw-say-state', children: state === 'sent' ? t('say.sent') : state }) : null
+    )
+  })
+}
+
 function LaneDetail({ t, ctx, viewer, member, telemetry, onBack, onAsk, onOpenSession }) {
   const q = useLane(ctx, viewer, member.session, true)
   const items = ((q.data || {}).items || []).slice().reverse()
@@ -358,6 +455,7 @@ function LaneDetail({ t, ctx, viewer, member, telemetry, onBack, onAsk, onOpenSe
         )
       }),
       (q.data || {}).goal ? jsx('p', { className: 'hsw-lane-goal', children: (q.data || {}).goal }) : null,
+      jsx(LaneSay, { t, ctx, viewer, member }),
       jsx('div', {
         className: 'hsw-lane-body',
         children: q.isError
@@ -815,7 +913,8 @@ function SwarmSurface({ ctx }) {
   const expanded = Boolean(uiKey && uiAt(ui, uiKey, 'expanded'))
   const tab = uiAt(ui, uiKey, 'tab') || 'agents'
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
-  const query = useSwarm(ctx, viewer, expanded)
+  const events = useSwarmEvents(ctx, viewer, Boolean(viewer))
+  const query = useSwarm(ctx, viewer, expanded, events.tick, events.live)
   const data = query.data && query.data.ok === true ? query.data : null
   const telemetry = useTelemetry(ctx, viewer, expanded && Boolean(data))
   const tele = telemetry.data && telemetry.data.ok === true ? telemetry.data : null
@@ -936,6 +1035,12 @@ const CSS = `
 .hsw-lane{display:flex;min-width:0;flex:1;flex-direction:column;padding-left:8px;border-left:1px solid var(--ui-stroke-tertiary)}
 .hsw-lane-head{display:flex;align-items:center;gap:7px;min-height:28px;font-size:.72rem;color:var(--ui-text-secondary)}
 .hsw-lane-name{font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-say{display:flex;align-items:center;gap:6px;padding:6px 10px;border-top:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-card)}
+.hsw-say-input{flex:1;min-width:0;height:24px;padding:0 8px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-base,#0b0b0c);color:var(--ui-text-primary);font-size:.72rem}
+.hsw-say-input:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-say-send{flex:none;height:24px;padding:0 10px;border:0;border-radius:6px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.7rem;font-weight:650;cursor:pointer}
+.hsw-say-send:disabled{opacity:.45;cursor:default}
+.hsw-say-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-lane-goal{margin:0 0 6px;font-size:.7rem;line-height:1.4;color:var(--ui-text-tertiary);max-height:2.8em;overflow:hidden}
 .hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:6px;overflow-y:auto;overscroll-behavior:contain;padding:2px 2px 8px}
 .hsw-msg{display:flex;flex-direction:column;gap:2px;padding:5px 7px;border-radius:7px;background:var(--ui-bg-secondary)}
@@ -1043,6 +1148,12 @@ const EN = {
     ask: 'Ask this lane (puts @name in the composer)',
     open: 'Open this lane as its own session'
   },
+  say: {
+    placeholder: 'Message this lane — it lands in its next step',
+    send: 'Send',
+    sent: 'sent',
+    failed: 'could not send'
+  },
   feed: {
     search: 'Filter messages',
     sender: 'Sender',
@@ -1119,6 +1230,12 @@ const AR = {
     errorHint: 'يُقرأ النص من مخزن الجلسات؛ حاول بعد لحظة.',
     ask: 'سؤال هذا المسار (يضع @الاسم في المحرر)',
     open: 'فتح هذا المسار كجلسة مستقلة'
+  },
+  say: {
+    placeholder: 'أرسل رسالة إلى هذا المسار — تصل في خطوته التالية',
+    send: 'إرسال',
+    sent: 'أُرسلت',
+    failed: 'تعذّر الإرسال'
   },
   feed: {
     search: 'تصفية الرسائل',

@@ -11,12 +11,66 @@ Pure stdlib. No `mcp` package, no dependencies, no daemon, no network.
 
 ```bash
 python C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py \
-  --room <parent-session-id> --name claude-code \
+  --room <parent-session-id> --room-token <token> --name claude-code \
   --db "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
 ```
 
 The server speaks newline-delimited JSON-RPC on stdin/stdout and logs only to stderr.
 It is bound to one room and one member; every tool call addresses that room.
+
+## Joining a room is granted, never guessed
+
+A room id **is** a session id, and session ids are printed in status output, logs and
+board listings. So the id alone is not access: a `--room` request must name a room on
+the owner's allowlist **and** present that room's token.
+
+The allowlist is `mcp_rooms.json`, a sibling of `swarm_bus.db` (so `--db` selects both
+the board and its grants — a client cannot read one board's roster against another
+board's allowlist):
+
+```json
+{
+  "rooms": [
+    {"room": "<parent-session-id>", "token": "<secret>", "created_ts": 1.0, "note": ""}
+  ]
+}
+```
+
+The owner mints an entry; nothing mints one automatically:
+
+```bash
+# mint a token for one room (the room must already exist — see below)
+python .../packages/mcp/server.py --grant-room <parent-session-id> \
+  --db "…/plugin-data/swarm-bus/swarm_bus.db"
+# → prints the JSON stanza and appends it to mcp_rooms.json (mode 0600 on POSIX;
+#   on Windows it rewrites the ACL with icacls, best effort, never fatal)
+
+# which rooms are granted? ids only — tokens are never printed
+python .../packages/mcp/server.py --list-rooms --db "…/swarm_bus.db"
+```
+
+Carry the token any one of three ways:
+
+1. `--room-token <token>` in `args` (or `HERMES_SWARM_ROOM_TOKEN` in the client's `env`);
+2. `HERMES_SWARM_ROOM_TOKEN` in the environment;
+3. a `room_token` field on the individual tool call.
+
+Tokens are compared with `hmac.compare_digest`. The allowlist is re-read on every tool
+call, so editing `mcp_rooms.json` (or removing an entry) takes effect without a restart.
+Every refusal is a normal MCP result with `isError: true` and a sentence saying what to
+do; none of them falls back to "some other room":
+
+| what you asked for | answer |
+|---|---|
+| a room that is not in `mcp_rooms.json` | refused — the owner must `--grant-room` it |
+| a granted room with no token | refused — pass `--room-token` / `HERMES_SWARM_ROOM_TOKEN` |
+| a granted room with a wrong token | refused — ask the owner to re-grant |
+| `mcp_rooms.json` missing entirely | every join is refused; `initialize`, `tools/list` and `ping` still answer |
+
+**The server never opens a room.** If the id is not in `swarms` it refuses and tells you
+to start the swarm in its own chat (`hive_register` there opens the room for that
+session), then grant the MCP client a token. Only the owning chat creates rooms; an MCP
+client that could would be able to bind a session id it does not own.
 
 ## Point it at the plugin's database, not at a guess
 
@@ -53,6 +107,7 @@ and Antigravity all accept the same `mcpServers` shape:
       ],
       "env": {
         "HERMES_SWARM_ROOM": "<parent-session-id>",
+        "HERMES_SWARM_ROOM_TOKEN": "<token from --grant-room>",
         "HERMES_SWARM_AGENT": "claude-code"
       }
     }
@@ -78,6 +133,7 @@ A read-only observer is the same entry with `--read-only` in `args`:
       ],
       "env": {
         "HERMES_SWARM_ROOM": "<parent-session-id>",
+        "HERMES_SWARM_ROOM_TOKEN": "<token from --grant-room>",
         "HERMES_SWARM_AGENT": "observer"
       }
     }
@@ -89,10 +145,13 @@ A read-only observer is the same entry with `--read-only` in `args`:
 
 | setting | default | meaning |
 |---|---|---|
-| `--room` / `HERMES_SWARM_ROOM` | none (required to use tools) | the room id; for a live swarm this is the parent **session id** (`swarm_id`) |
+| `--room` / `HERMES_SWARM_ROOM` | none (required to use tools) | the room id; for a live swarm this is the parent **session id** (`swarm_id`). Must be granted in `mcp_rooms.json` |
+| `--room-token` / `HERMES_SWARM_ROOM_TOKEN` | none | the room's token from that allowlist; also accepted as a `room_token` field on a tool call. Without it every tool call is refused |
 | `--name` / `HERMES_SWARM_AGENT` | `mcp` | this member's label; its session on the board is `mcp:<name>` |
-| `--db` / `HERMES_SWARM_DB` | `$HERMES_HOME/plugin-data/swarm-bus/swarm_bus.db`, else `~/.hermes/…` | the bus database. **Pass it explicitly** — the default assumes the estate's data root is `~/.hermes`, which is false for this profile (`%LOCALAPPDATA%\hermes`) and is the usual cause of a second empty board |
+| `--db` / `HERMES_SWARM_DB` | `$HERMES_HOME/plugin-data/swarm-bus/swarm_bus.db`, else `~/.hermes/…` | the bus database **and** the directory holding `mcp_rooms.json`. **Pass it explicitly** — the default assumes the estate's data root is `~/.hermes`, which is false for this profile (`%LOCALAPPDATA%\hermes`) and is the usual cause of a second empty board |
 | `--read-only` | off | refuse `hive_post`, `hive_claim` (claim/release), `hive_retire` and `hive_board` set |
+| `--grant-room <swarm_id>` | — | owner side, no server: mint a token, append the stanza to `mcp_rooms.json`, print it, exit |
+| `--list-rooms` | — | owner side, no server: print granted room ids (never tokens), exit |
 
 `--selftest` runs an end-to-end stdio check against a throwaway database and exits.
 `--version` prints the server version. `--help` lists all flags.
@@ -131,4 +190,8 @@ uv run --no-project --with pytest python -m pytest packages/mcp -q
 
 The test suite spawns the server as a subprocess, checks the handshake and the
 eight-tool catalogue, posts through MCP and reads the row back through the
-plugin's own `bus.py`, and proves `--read-only` refuses a post without writing.
+plugin's own `bus.py`, and proves `--read-only` refuses a post without writing. It
+also proves the door: a join with no token, a wrong token, an ungranted room or a
+room that does not exist is refused (and never creates the room), a missing
+`mcp_rooms.json` refuses every join while `ping`/`tools/list` still answer, and a
+granted token — as flag, env var or `room_token` field — opens the room.

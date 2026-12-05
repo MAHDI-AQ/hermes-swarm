@@ -101,6 +101,9 @@ def test_an_active_lane_with_no_activity_is_flagged_stalled(tmp_path, monkeypatc
         # quiet past the stall window but short of the sleep window: an active
         # lane that stopped working, not one that has gone to bed
         quiet = time.time() - (bus.STALL_AFTER_SECONDS + 60)
+        # 4.9.0: tool events are batched in process, so land the buffer before
+        # rewriting the clock — otherwise the flush re-inserts a fresh event.
+        bus.flush_events(conn)
         conn.execute("UPDATE events SET ts = ? WHERE child_session = ?", (quiet, worker))
         conn.execute(
             "UPDATE roster SET started_ts = ?, last_seen_ts = ? WHERE child_session = ?",

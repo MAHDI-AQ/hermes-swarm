@@ -10,11 +10,14 @@ SWARM_POST = {
     "description": _limited(
         "Send a message on the in-session swarm bus so the wave's members can cooperate. Use for "
         "findings a teammate needs, questions, progress worth sharing, decisions needing the "
-        "coordinator, or completion notices. Kinds: directive, question, finding, progress, "
-        "need_decision, task_done, ack. Addressing: a worker (spawned by the coordinator) reaches "
-        "the coordinator and its sibling workers, never the primary — escalation goes through the "
-        "coordinator, which is the only member that reports up to the chat. "
-        "Only visible inside the current swarm room; members receive it via hive_inbox. "
+        "coordinator, completion notices, or a verdict on a teammate's report. Kinds: directive, "
+        "question, finding, progress, need_decision, task_done, verdict, steer, ack. Addressing: a "
+        "worker (spawned by the coordinator) reaches the coordinator and its sibling workers, never "
+        "the primary — escalation goes through the coordinator, which is the only member that "
+        "reports up to the chat. A steer goes to exactly one lane and is injected into its next "
+        "step. A verdict says what it decided: subject PASS or FAIL, body 'of=<task_done seq>'; a "
+        "FAIL blocks hive_close with its text, and a PASS about an older report does not unlock a "
+        "newer one. Only visible inside the current swarm room; members receive it via hive_inbox. "
         "Keep the body short (2000 chars max)."
     ),
     "parameters": {
@@ -22,10 +25,22 @@ SWARM_POST = {
         "properties": {
             "kind": {
                 "type": "string",
-                "description": "Message kind: directive, question, finding, progress, need_decision, task_done, ack.",
+                "description": (
+                    "Message kind: directive, question, finding, progress, need_decision, "
+                    "task_done, verdict (subject PASS|FAIL + body 'of=<seq>'), steer (one addressee), "
+                    "ack."
+                ),
             },
             "subject": {"type": "string", "description": "Short subject line (140 chars max)."},
             "body": {"type": "string", "description": "Message body, markdown-safe (2000 chars max)."},
+            "channel": {
+                "type": "string",
+                "description": (
+                    "Optional topic channel (lowercase, 1-24 chars: letters, digits, - or _). A "
+                    "post lands in 'main' unless you name one; hive_inbox(channel=...) reads only "
+                    "that channel without marking the others read."
+                ),
+            },
             "to": {
                 "type": "string",
                 "description": (
@@ -46,7 +61,8 @@ SWARM_INBOX = {
     "description": _limited(
         "Read new swarm-bus messages addressed to you (broadcasts plus messages directed at "
         "your child session). Call after a mail notice, or poll occasionally during long work. "
-        "Reading marks them read; already-read messages are not returned again."
+        "Reading marks them read; already-read messages are not returned again. A channel read "
+        "moves that channel's cursor only, so unread mail in the other channels stays unread."
     ),
     "parameters": {
         "type": "object",
@@ -55,6 +71,13 @@ SWARM_INBOX = {
                 "type": "integer",
                 "description": "Max messages to return (1-50, default 20).",
             },
+            "channel": {
+                "type": "string",
+                "description": (
+                    "Read one channel (e.g. 'db'). Omit for everything, including every channel. "
+                    "A steered message that was already injected is never re-delivered."
+                ),
+            },
         },
     },
 }
@@ -62,12 +85,12 @@ SWARM_INBOX = {
 SWARM_READ = {
     "name": "hive_read",
     "description": _limited(
-        "Read the room's board without consuming mail: a cursor-free view of every message, "
-        "oldest first, with paging and search. hive_inbox is the mailbox (it marks messages "
-        "read and only shows what is addressed to you); this is the shared board, so use it "
-        "to re-read history, to check what a sibling posted before acting, or to search for "
-        "a subject. Pass 'since' or 'before' with a seq to page, or 'query' for a substring. "
-        "Nothing here is marked read."
+        "Read the board without consuming mail: a cursor-free view, oldest first, with paging "
+        "and search. hive_inbox is the mailbox (it marks messages read); this reads history "
+        "without moving a cursor. It shows what YOU may see — broadcasts, mail addressed to you "
+        "and your own posts — and the room-wide view is reserved for the primary and the "
+        "coordinator (all=true). Pass 'since' or 'before' with a seq to page, 'query' for a "
+        "substring, or 'channel' for one topic. Nothing here is marked read."
     ),
     "parameters": {
         "type": "object",
@@ -84,6 +107,17 @@ SWARM_READ = {
             "query": {
                 "type": "string",
                 "description": "Substring to match against subject, body and sender.",
+            },
+            "channel": {
+                "type": "string",
+                "description": "Only messages posted in this channel (e.g. 'db').",
+            },
+            "all": {
+                "type": "boolean",
+                "description": (
+                    "Room-wide view, including mail between other members. Primary and "
+                    "coordinator only; a worker is refused and told to read its own scope."
+                ),
             },
         },
         "required": [],
@@ -113,8 +147,9 @@ SWARM_CLAIM = {
     "description": _limited(
         "Claim exclusive work on an item (a file, a task id, a zone) so two siblings do not "
         "duplicate or clobber each other; release it when done. Claims expire automatically "
-        "(default 600 s, max 3600 s). A claim held by someone else returns ok:false with the "
-        "holder's id — wait or pick another item."
+        "(default 600 s, max 3600 s). The claim is keyed by your session, so renaming your lane "
+        "does not lose it. A claim held by someone else returns ok:false with the holder's "
+        "session and lane label (holder_label) — wait or pick another item."
     ),
     "parameters": {
         "type": "object",
@@ -153,9 +188,22 @@ SWARM_STATUS = {
         "with role, lifecycle state and unread count; the budget({children_max, active, pending, "
         "leaves, free}) so you can see the 6-child ceiling (1 coordinator + 5 workers) before "
         "spawning; the plan still waiting for a child, recent message subjects, open claims and "
-        "blackboard keys. Call when joining mid-run or before spawning anything."
+        "blackboard keys. Call when joining mid-run or before spawning anything. Pass 'ref' "
+        "(room id or its last 8 chars) to read a room you are a primary or a member of."
     ),
-    "parameters": {"type": "object", "properties": {}},
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "ref": {
+                "type": "string",
+                "description": (
+                    "A room reference: the swarm id, its parent session, or the last 8 chars. "
+                    "Only that room's primary and its members may read it."
+                ),
+            },
+        },
+        "required": [],
+    },
 }
 
 SWARM_REGISTER = {
@@ -192,8 +240,30 @@ SWARM_REGISTER = {
                 "type": "string",
                 "description": "Optional extra context appended to the child's delegate_context (4000 chars max).",
             },
+            "channels": {
+                "type": "string",
+                "description": (
+                    "Optional channel subscription for the lane, e.g. 'db,schema' (or '*' for "
+                    "everything, the default). It is what the lane is expected to follow; "
+                    "hive_inbox(channel=...) reads one of them without touching the others."
+                ),
+            },
+            "n": {
+                "type": "integer",
+                "description": (
+                    "Fan-out: hold N sibling slots in one call and get N delegate_context "
+                    "blocks (names lane, lane-2, …). Refused when the room has fewer free slots."
+                ),
+            },
+            "fork_from": {
+                "type": "string",
+                "description": (
+                    "Copy another lane's goal, brief and channels (a lane name or session). "
+                    "'Clone what that one was told' — goal may then be omitted."
+                ),
+            },
         },
-        "required": ["role", "goal"],
+        "required": ["role"],
     },
 }
 
@@ -300,14 +370,19 @@ SWARM_DIFF = {
     "name": "hive_diff",
     "description": _limited(
         "The working tree, now: `git status --short` and `git diff --stat` in the repo that "
-        "contains workdir (default: the current directory), plus the scope claims and the "
-        "files a named lane has mentioned. A chat child shares the workspace, so this is "
-        "evidence rather than per-worker attribution — say so when you report it."
+        "contains workdir (default: the current directory), plus the claims and the files a "
+        "named lane has mentioned. workdir must resolve inside the session's cwd or "
+        "HERMES_SWARM_DIFF_ROOTS; git runs with --no-textconv and no external diff or hooks, so "
+        "a repository cannot name a program to run. A chat child shares the workspace, so this "
+        "is evidence rather than per-worker attribution — say so when you report it."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "workdir": {"type": "string", "description": "Any path inside the project (default: cwd)."},
+            "workdir": {
+                "type": "string",
+                "description": "A path inside an allowed root (default: cwd). Outside it is refused.",
+            },
             "member": {"type": "string", "description": "Attribute claims/files to this lane."},
             "max_bytes": {"type": "integer", "description": "Cap per section (default 8000)."},
         },
@@ -343,7 +418,9 @@ SWARM_CLOSE = {
         "of an inference from inactivity. Only the primary or the coordinator may close. "
         "Closing wakes nobody again and refuses new registrations, but keeps the whole "
         "history readable and still accepts a post-mortem message. Idempotent — a second "
-        "close returns the first stamp. Do it once the coordinator's task_done has landed."
+        "close returns the first stamp. Refused while a reported task_done has no PASS verdict "
+        "from a member that did not do the work, or while a FAIL stands; force=true closes "
+        "unverified and the board records that. Do it once the coordinator's task_done has landed."
     ),
     "parameters": {
         "type": "object",
@@ -385,5 +462,27 @@ SWARM_WAKE = {
             },
         },
         "required": ["member"],
+    },
+}
+
+SWARM_BOARD_SERVER = {
+    "name": "hive_board_server",
+    "description": _limited(
+        "The loopback board server's lifecycle: status (is it serving, on which port, since "
+        "when), start (spawn it DETACHED — the agent process would die with the turn), stop "
+        "(shut a serving board down). The board is what the desktop pane reads; it binds "
+        "127.0.0.1 only, requires a per-start token, and stops itself after 20 minutes with no "
+        "reader and no stream. Named hive_board_server, not swarm_board: this plugin owns hive_*, "
+        "the bridge owns swarm_*."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "description": "status | start | stop (default status).",
+            },
+        },
+        "required": [],
     },
 }

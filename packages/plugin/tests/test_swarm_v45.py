@@ -52,6 +52,10 @@ def _dashboard_api(monkeypatch):
 
                     return deco
 
+                # the decorator surface the module touches: reads and the owner
+                # actions (say/release/retire/close)
+                post = put = delete = get
+
             shim.APIRouter = _Router
             monkeypatch.setitem(sys.modules, "fastapi", shim)
 
@@ -123,7 +127,8 @@ def test_transcript_truncates_a_tool_result_hard(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_bus_db", lambda: tmp_path / "bus.db")
     monkeypatch.setattr(api, "_state_db", lambda: state)
 
-    out = api.transcript(viewer=parent, member=worker, limit=10)
+    # 4.9.0: tool rows are opt-in — the default transcript is what the model said.
+    out = api.transcript(viewer=parent, member=worker, limit=10, include_tools=True)
     first, second = out["items"]
 
     assert len(first["text"]) == 600 and first["truncated"] is True

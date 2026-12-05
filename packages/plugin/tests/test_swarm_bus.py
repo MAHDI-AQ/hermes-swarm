@@ -337,10 +337,12 @@ def test_registration_declares_manifest_surface():
         "hive_members",
         "hive_retire",
         "hive_wake",
+        "hive_board_server",
     ]
     assert all(t[1] == "swarm-bus" for t in recorded["tools"])
     assert all(callable(t[3]) for t in recorded["tools"])
     assert {h[0] for h in recorded["hooks"]} == {
+        "pre_tool_call",
         "subagent_start",
         "subagent_stop",
         "transform_tool_result",
@@ -369,6 +371,7 @@ def test_registration_declares_manifest_surface():
         "hive_retire": schemas.SWARM_RETIRE,
         "hive_wake": schemas.SWARM_WAKE,
         "hive_kill": schemas.SWARM_KILL,
+        "hive_board_server": schemas.SWARM_BOARD_SERVER,
     }
     for name, _, schema, _ in recorded["tools"]:
         assert schema is by_name[name]
@@ -526,7 +529,7 @@ def test_parent_poke_is_need_decision_only_and_active_gated(tmp_path, monkeypatc
     poked = init._on_pre_llm_call(session_id=parent)
     assert poked is not None
     line = poked["context"]
-    assert line.startswith("[swarm] ") and "\n" not in line and len(line) <= 300
+    assert line.startswith(_load("__init__").DATA_PREFIX) and "\n" not in line and len(line) <= 300
     assert "1 needs decision" in line and "need_decision" in line
     # once the parent reads, both notices go quiet
     box = json.loads(tools.hive_inbox({}, session_id=parent))
