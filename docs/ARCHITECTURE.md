@@ -1,6 +1,6 @@
 # Architecture
 
-Version 4.1.0. This document describes the code as shipped, not as once planned:
+Version 5.0.0. This document describes the code as shipped, not as once planned:
 `bus.py`, `tools.py`, `__init__.py` and `board_server.py` are the authority, and
 a line here that the code does not do is a bug in the document.
 
@@ -36,7 +36,7 @@ a line here that the code does not do is a bug in the document.
                                         v
                     +----------------------------------------------+
                     |  DESKTOP: composer.top band per session      |
-                    |  native SDK UI, one proxied read, no frame   |
+                    |  native SDK UI, proxied reads, no frame      |
                     +----------------------------------------------+
 ```
 
@@ -193,20 +193,22 @@ Wake scope is decided by rank, not by volume:
 
 | reader | woken by | from |
 |---|---|---|
-| primary | `need_decision`, `task_done` | its coordinator only |
-| coordinator | `need_decision`, `task_done` | anyone below it |
-| specialist / worker | anything addressed to it | siblings' findings are working material |
+| primary | `need_decision`, `task_done`, `steer` | its coordinator only |
+| coordinator | `need_decision`, `task_done`, `steer` | anyone below it |
+| specialist / worker | anything addressed to it, a `steer` included | siblings' findings are working material |
 
 The line is injected by `pre_llm_call`, capped at ~300 characters, oldest
 decision first, and it **marks nothing read** - reading is `hive_inbox`. A
-child's tool results carry a one-line unread notice instead of a paragraph.
+`steer` is the one exception to that: its text travels in the line, so that
+single message is acked and the rest stay unread. A child's tool results carry a
+one-line unread notice instead of a paragraph.
 `post_compaction` re-arms the line with the room, the reader's role, the unread
 count and the open claims, so a compacted member still knows the bus exists. A
 closed room wakes nobody.
 
 ## The board is mail, not a log
 
-Messages are append-only rows with a per-room `seq`. Seven kinds:
+Messages are append-only rows with a per-room `seq`. Nine kinds:
 
 | kind | meaning | wakes |
 |---|---|---|
@@ -216,7 +218,7 @@ Messages are append-only rows with a per-room `seq`. Seven kinds:
 | `progress` | a milestone, not a result | no |
 | `need_decision` | blocked on a choice | the coordinator / the primary |
 | `task_done` | the result, with evidence | the coordinator / the primary |
-| `verdict` | PASS/FAIL on somebody else's `task_done`; unlocks `hive_close` | the coordinator / the primary |
+| `verdict` | PASS/FAIL on one `task_done`, by its `of=<seq>`; unlocks `hive_close` | no |
 | `steer` | an instruction to ONE running lane, injected into its next step | that lane |
 | `ack` | acknowledgement | no |
 
@@ -227,12 +229,20 @@ files.
 
 Two reads, deliberately different:
 
-- **`hive_inbox` is the mailbox.** It advances the caller's cursor and returns
-  only broadcasts plus mail addressed to that member. Reading it is receiving.
-- **`hive_read` is the board.** Room-wide, ordered by `seq`, pageable with
-  `since`/`before`, searchable with `query`, and it **writes nothing** - no
-  cursor, no row. An agent can re-read history or check a sibling's finding
-  without eating anybody's mail.
+- **`hive_inbox` is the mailbox.** It returns only broadcasts plus mail
+  addressed to that member, and reading it is receiving: it advances a cursor
+  keyed `(member, channel)`. `hive_inbox(channel="db")` moves the `db` row alone;
+  the `*` row is the unfiltered read, "everything through #N". Unread is past the
+  `*` row **and** past that message's channel row, so a filtered read cannot
+  swallow the other channels. A room written by an older version keeps its read
+  state: the single cursor becomes the `*` row on connect.
+- **`hive_read` is the board, scoped.** Ordered by `seq`, pageable with
+  `since`/`before`, searchable with `query`, filterable with `channel`, and it
+  **writes nothing** - no cursor, no row. It defaults to the caller's
+  visibility (broadcasts, mail to it, its own posts); `all=true` is the
+  room-wide view and is refused below the coordinator, because the two ranks
+  that own the wave are the two allowed to read every lane's mail. The reply
+  names the scope that answered (`scope: mailbox|room`).
 
 **Closing is a stamp, not an inference.** `hive_close(reason?)` - primary or
 coordinator only - records `closed_ts`/`closed_by` on the room. After that
@@ -242,7 +252,7 @@ stamp wins, so a close has one author and one time.
 
 ## Activity, plan, and the gate
 
-Three things the bus derives instead of storing as claims about itself.
+The bus derives these instead of storing them as claims about itself.
 
 **Activity is observed, not inferred.** Every tool call a child makes passes
 through `transform_tool_result` in-process, so the bus records
@@ -258,48 +268,126 @@ done, `need_decision` → blocked, otherwise `active` while the owner works and
 `pending` before that. An explicit `state="done"` sticks, because closing a
 thread early is a decision. A hand-maintained plan drifts; this one cannot.
 
-**"Done" needs a second pair of eyes.** `verdict` is a message kind. When any
-member has reported `task_done`, `hive_close` refuses until a member that posted
-no `task_done` posts a `verdict`. `force=true` closes anyway and the close
-message records that it was unverified. The console's `[VERIFIER: PASS|FAIL]`
-is prose nothing parses; this is the same rule as data.
+**"Done" needs a second pair of eyes.** `verdict` is a message kind, and what it
+says is what counts. Its subject is `PASS` or `FAIL` (the body is the fallback),
+and its body carries the report it is about: `of=<task_done seq>` (also `re #12`,
+`about 12`). A verdict with no `of=` binds at post time to the newest
+`task_done`, so a sign-off cannot float free and certify whatever finished last.
+An unparseable verdict, or one about a seq that is not a `task_done`, is refused
+at post. The gate then reads the latest verdict per report **from somebody who
+did not author that report**: a `FAIL` blocks `hive_close` and the refusal
+carries the verifier's text, a `PASS` about an older report does not unlock a
+newer one, and a later `PASS` supersedes an earlier `FAIL`. `force=true` closes
+anyway and the close message records that it was unverified. The console's
+`[VERIFIER: PASS|FAIL]` is prose nothing parses; this is the same rule as data.
 
 **Steering is a message, not an interrupt.** `hive_post(kind="steer", to="<lane>")`
 writes one row; `pre_llm_call` injects its text into that child's next LLM step —
-between the tool calls of the same turn — and marks it read *on injection*, so a
-later `hive_inbox` cannot double-deliver an instruction already in the context
-window. `hive_wake` on a still-running member becomes a steer automatically, and
-on an idle one still returns the `delegate_task(action="continue", …)` call. A
-steer takes exactly one addressee: a broadcast steer is refused, because it
-would redirect a whole room at once. The worker fence applies unchanged — a
-worker may steer a sibling, never the chat.
+between the tool calls of the same turn — and acknowledges *that one message*
+(`acked(swarm_id, child_session, seq)`), so a later `hive_inbox` cannot
+double-deliver an instruction already in the context window while every earlier
+unread message stays unread. The bulk `ack_through` still means "everything up
+to here"; a steer is the one message that never takes that door. `hive_wake` on a
+still-running member becomes a steer automatically, and on an idle one still
+returns the `delegate_task(action="continue", …)` call. A steer takes exactly one
+addressee: a broadcast steer is refused, because it would redirect a whole room
+at once. The worker fence applies unchanged — a worker may steer a sibling, never
+the chat.
 
 **Channels are a filter, not a second room.** A message carries a `channel`
-(default `main`); a member carries a subscription (default `*`), planned through
-`hive_register(channels=[...])`. `hive_read`/`hive_inbox` filter by it and the
-board shows the chip. Wakes stay rank-scoped — a topic never decides who is
-interrupted.
+(default `main`; a name that does not match `^[a-z0-9][a-z0-9_-]{0,23}$` falls
+back to `main` rather than failing the post). A member carries a subscription
+(default `*`), planned through `hive_register(channels=[...])`, recorded on its
+roster row and emitted as `members[].channels` on `/state`; filtering itself is
+explicit per call — `hive_read(channel=…)` / `hive_inbox(channel=…)` — and the
+per-channel cursors above are what make a filtered read safe. Wakes stay
+rank-scoped: a topic never decides who is interrupted, and the board page does
+not draw a channel chip.
 
-**Replay needs no storage.** Every message has a `seq` and a `ts`, and the board
-already holds a window of them, so the desktop's replay control is a seq cutoff:
-the feed renders as it stood at `#N`. It is a read of data that exists.
+**Replay needs no storage, and none is built.** Every message has a `seq` and a
+`ts`, and the board already holds a window of them, so a replay control would be
+a seq cutoff — the feed as it stood at `#N`. Nothing ships one: the canvas has a
+`#seq` jump (scroll to one row), the desktop pane has search and a sender filter,
+and neither has a scrubber.
 
 **`hive_diff` is evidence, and says so.** A chat child shares the workspace, so
 there is no per-worker worktree and git cannot diff by time. The tool runs
 `git status --short` and `git diff --stat` in the repo that contains `workdir`
 and adds the lane's claims and the files it named. Attribution is the claims,
-not the diff.
+not the diff. It is also confined and disarmed: `workdir` must resolve inside the
+session's cwd or a root listed in `HERMES_SWARM_DIFF_ROOTS` (`os.pathsep`-
+separated), and every git call carries `--no-textconv`, `-c diff.external=` and
+`-c core.hooksPath=` — a repository cannot name a program for the board to run.
 
 ## Claims
 
-A claim is `(item, holder, expires_at)`. `hive_claim(action="claim", item, ttl)`
-is an atomic upsert: two siblings racing for a free item cannot both win, and a
-refusal names the holder and the seconds left so the caller can act.
-`hive_release` (or `action="release"`) is the one-word exit; `action="list"` is
-the room's open work. Claims are advisory and self-expiring - default 600 s, max
-3600 s - and the board dims one that is about to lapse. Retiring a member drops
-its claims in the same transaction. This is the Antigravity bridge's `409`
-conflict guard without the HTTP.
+A claim is `(item, holder, expires_at)`, keyed by the **holder's session id**, not
+its label: `hive_rename` must not orphan a claim. The lane label is rendered
+beside it from the roster as `holder_label` — on `hive_claim`, on
+`hive_claim(action="list")` and on `/state` — and a name that no longer exists
+falls back to the session id. `hive_claim(action="claim", item, ttl)` is an
+atomic upsert: two siblings racing for a free item cannot both win, and a
+refusal names the holder, its seconds left and what to do instead. `hive_release`
+(or `action="release"`) is the one-word exit; `action="list"` is the room's open
+work. Claims are advisory and self-expiring - default 600 s, max 3600 s - and
+the board dims one that is about to lapse. Retiring a member drops its claims in
+the same transaction. This is the Antigravity bridge's `409` conflict guard
+without the HTTP.
+
+## What 4.9 and 5.0 changed
+
+**Cost.** Tool events are buffered in process and written in one transaction at
+20 rows or 2 s (every read of the ring flushes first), so a child's tool call no
+longer pays a write + commit: measured 9.99 ms → 1.74 ms on this box. The store
+runs `synchronous=NORMAL` with an 8 MB journal cap — an application crash (a
+killed turn) is still safe, which is the failure that happens here. `budget`
+reads `delegation.max_concurrent_children` / `max_spawn_depth` from the host and
+reports `limits_source: config|fallback` instead of assuming 6/2.
+
+**Retention.** A room past `SWARM_ROOM_TTL_DAYS` (default 30) is archived to
+`plugin-data/swarm-bus/archive/<room>.jsonl` and then trimmed; the room row
+survives. Notes keep the newest 50 per room, a retired lane's event ring is
+dropped with it, and the pass runs on write paths (spawn, close, retire), at
+most once an hour. `VACUUM` runs only when more than a fifth of the file is free
+pages, because it needs an exclusive lock a live stream would block.
+
+**Per-rank toolsets: not shipped, and why.** The registry keys a tool by name
+inside one scope, so the same handler cannot live under both `swarm-bus` and a
+narrower `swarm-leaf`; the second registration replaces the first. A child's
+toolset must also be a subset of the parent's *tools*, which is satisfied only
+if every tool sits in the parent's toolset. There is therefore no way, from the
+plugin API, to give a worker eight of eighteen schemas. The measured cost is
+kept visible instead: the union is 15,833 bytes (~4.0k tokens) and the eight a
+leaf actually uses are 7,312 (~1.8k) — 46% of it. `_delegate_context` now names
+`toolsets=["swarm-bus"]` explicitly, so a child asks for the bus rather than
+inheriting whatever the parent had.
+
+**The owner's door.** `plugin.js` can now message a lane from the panel
+(`POST /say`), release a claim, retire a lane and close the wave — each as the
+primary, rate-limited (30/min), audited, and refused for a member session. The
+panel keeps "ask this lane" (composer insert) *and* the real send.
+
+**The stream.** `plugin_api` proxies the board's `/events` SSE as
+`GET /api/plugins/hermes-swarm/events`; `plugin.js` opens one `EventSource` per
+window and invalidates its queries on each frame, with polling kept as the
+fallback when the host has no `EventSource` or the stream errors.
+
+**A wave closes with an artifact.** `hive_close` writes a `handoff` note — one
+lane per line: state, its `task_done` seq and subject, the verdict and who gave
+it, the claims it still held — and returns the same text as `digest`. The
+primary summarises from that instead of re-reading the room.
+
+**Fan-out and fork.** `hive_register(n=…, fork_from=<lane>)` holds `n` sibling
+slots in one call and returns one `delegate_context` per lane, optionally
+copying another lane's goal, brief and channels. Nothing is spawned; the
+6-child ceiling still applies, and `n` is refused when the room cannot hold it.
+
+**Enforced claims.** `claims_enforce: off|warn|refuse` (default `warn`). The
+`pre_tool_call` hook reads the file paths a write tool names and compares them
+with the room's claims: `warn` lets the write land and tells the writer on the
+next tool result, `refuse` blocks it with the holder's name. The board is
+advisory until the owner says otherwise, because a stale claim must never stop
+work.
 
 ## Storage
 
@@ -313,12 +401,16 @@ race the write lock.
 | table | holds |
 |---|---|
 | `swarms` | one row per room: parent session, parent turn, `created_ts`, and the close stamp (`closed_ts`, `closed_by`) |
-| `roster` | members: role, `role_kind`, `parent_session` (lineage), goal, raw `status`, lifecycle `state`, subagent id, summary, timestamps |
-| `messages` | the board: sender, sender session, kind, subject, body, `to_child`, ts |
-| `cursors` | per-session `last_read` seq - the mailbox pointer |
+| `roster` | members: role, `role_kind`, `parent_session` (lineage), goal, raw `status`, lifecycle `state`, subagent id, summary, channel subscription, timestamps |
+| `messages` | the board: sender, sender session, kind, subject, body, `to_child`, ts, `channel`, and for a verdict its parsed `verdict` and `verdict_of` |
+| `cursors` | `(member, channel, last_read)` - one mailbox pointer per channel, `*` for the unfiltered read |
+| `acked` | `(member, seq)` - the one message a steer injection consumed; pruned as a cursor passes it |
+| `wakes` | `(member, seq, first_ts, last_ts, times)` - the wake ledger behind "still unread (wake N)" |
+| `events` | the activity ring: member, tool, target, status, ts, newest 50 per member |
+| `threads` | the plan's threads: `(thread_id, title, owner, state, updated_ts)` |
 | `notes` | blackboard keys: value, `updated_by`, ts |
-| `claims` | `(item, holder, expires_ts, ts)` |
-| `slots` | the spawn plan: role, kind, goal, brief, status (`pending`/`active`/`done`/`departed`), the child that claimed it |
+| `claims` | `(item, holder, expires_ts, ts)` - `holder` is a session id |
+| `slots` | the spawn plan: role, kind, goal, brief, status (`pending`/`active`/`done`/`departed`), channel subscription, the child that claimed it |
 
 ## Desktop half
 
@@ -330,7 +422,7 @@ window-level pane, no status-bar chip: a pane in the layout tree exists once per
 window, so it can only ever show one chat's swarm and has to guess which.
 
 ```
-plugin.js  ->  ctx.rest('/state?viewer=<focused session>')
+plugin.js  ->  ctx.rest('/state?viewer=<composer session>')
            ->  gateway: /api/plugins/hermes-swarm/state
            ->  dashboard/plugin_api.py  (adds the published ?k=<token>)
            ->  board_server.py  GET /state   (loopback, read-only)
@@ -341,7 +433,8 @@ window's focused session: in a four-way split every pane has its own composer,
 so every pane reads its own room and no pane can render another chat's swarm. A
 session with no room gets `ok:false` and the surface renders nothing at all.
 Nothing is embedded in a frame; the panel carries the roster with a per-lane
-transcript, the feed with sender and text filters, claims and notes.
+transcript, the feed with a text search and a sender filter, and a tasks tab with
+threads, open claims and the pending plan.
 
 `GET /canvas` still exists - the same data as one self-contained page - but only
 as a dev/browser surface (`python packages/plugin/board_server.py --dev`). The
@@ -366,7 +459,18 @@ Loopback is a reachability hint, not a boundary - any page can scan
    `frame-ancestors 'self'`) and a strict `Host` check (one loopback name,
    optionally one numeric port) that defeats DNS rebinding.
 
-Read-only by construction: no route advances a cursor or writes a row, so a
+4. **A scoped read.** `/state?swarm=<other room>` is refused unless the viewer
+   is that room's primary and says `owner=1`; the port file carries one copy of
+   the token (inside the URLs) and is restricted to its owner.
+5. **An owner-only write door.** `POST /say|/release|/retire|/close` in
+   `plugin_api` act as the room's primary, rate-limited and audited to
+   `plugin-data/swarm-bus/audit.log`. A member session is refused by name.
+
+`/transcript` is the owner's door for the same reason: it reads Hermes' own
+`state.db`, so it answers only the room's parent session, hides tool rows unless
+`include_tools=true`, and caps the whole answer at `max_bytes`.
+
+Read-only by construction: no board route advances a cursor or writes a row, so a
 board left open never eats the owner's mail. The wire contract is
 `docs/BOARD-API.md`.
 
@@ -376,7 +480,8 @@ board left open never eats the owner's mail. The wire contract is
 |---|---|
 | `subagent_start` | auto-join the child into its parent's room, claim the planned slot, adopt the plan's role spelling |
 | `subagent_stop` | record the departure summary as a note and move the member to `idle` |
-| `transform_tool_result` | append the one-line unread notice to a child's tool result |
+| `pre_tool_call` | refuse (or warn about) a write into an item another lane has claimed, per `claims_enforce` |
+| `transform_tool_result` | append the one-line unread notice to a child's tool result, and the claim warning |
 | `pre_llm_call` | inject the wake line (and the post-compaction re-arm) |
 | `post_compaction` | arm that re-arm; the hook itself is an observer, so the line rides the next turn |
 
@@ -408,7 +513,7 @@ declare a version at all. `tests/test_versions.py` enforces both rules.
 | MCP **control plane** (HTTP + 7 tools) and the Node sidecar | the in-process tools are this swarm's only transport: one auth model, one error shape. A **minimal stdio MCP** (`packages/mcp`, 8 tools) ships for external clients - no HTTP, no control plane, no sidecar, and nothing in the swarm depends on it |
 | Bearer `cap_v1.*` capability tokens | no multi-tenant surface to carry: one per-start token for one local reader |
 | Antigravity as coordinator | this project exists because Hermes is the coordinator |
-| per-worker model / worktree / kill | they need a spawn RPC `delegate_task` does not have; deferred, not refused |
+| per-worker model / worktree, and a process-level kill | they need a spawn RPC `delegate_task` does not have; deferred, not refused. `hive_kill` is the stop the host does expose, and a stopped lane stays wakeable |
 
 ## Not decided yet
 

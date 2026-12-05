@@ -19,7 +19,7 @@ Every row below was read from that code — line refs are the evidence, not deco
 | 6 | Filter bar (collapsible) | From-poster, To-recipient (`@none`/`@all`/name), Kind, plus per-member chips with post counts that hide/show a member; "active filters" dot on the toggle (`app.js:956-1049`) | `members[*]`, `messages[*]` |
 | 7 | Windowing | Initial 120 rows; button `Show older (N more)` → `feedWindow += 120` (`app.js:42,1161-1190,3091-3093`); append path preserves scroll by anchoring the first visible row | `window` |
 | 8 | Follow / autoscroll | `Follow` switch + `stick` flag; auto-scroll only when already near bottom (`<80px`) (`app.js:1082-1084,1192-1193`) | none |
-| 9 | Unread marks | `myCursor = member.lastReadSeq`; rows `seq>cursor && sender≠me` get `.unread-by-me` tint and ONE `New` divider before the first such row (`app.js:1158-1210`); `styles.css:692` tint = `color-mix(primary 6%)` | `cursors.last_read` for the viewer, `messages.id` |
+| 9 | Unread marks | `myCursor = member.lastReadSeq`; rows `seq>cursor && sender≠me` get `.unread-by-me` tint and ONE `New` divider before the first such row (`app.js:1158-1210`); `styles.css:692` tint = `color-mix(primary 6%)` | `MAX(cursors.last_read)` for the viewer, `messages.id` |
 | 10 | Arrival animation | New seqs get `.new` (`@keyframes arrive`, opacity .25→1, 1.4 s); live dot flashes 600 ms (`app.js:1271,839-843`) | diff of ids |
 | 11 | Per-member colour | `hue = HUE[name] ?? [12,150,262,330,196,228,96,28,290,175,350,60][hash(name)%12]`, `hash` = `*31+code`; coordinator pinned `HUE.coordinator = 46`; `hsl2hex(hue,78,60)` for avatar + tint (`hive.js:19,28-29,38`) — keyed by **name**, coordinator override | `members[*].child`, `messages[*].sender` |
 | 12 | Member card | avatar+name, status dot (`needs_you/working/waiting_on/parked/done/killed`), role tag, metrics `CTX p%` (warn ≥70, crit ≥85) + `tok · t/s` + `steps/tools`, recent-tools `<details>`, Tier-3 subagent tree (`hive.js:570-694`) | `members[*].role/status/goal/started_ts/stopped_ts/summary` |
@@ -28,7 +28,7 @@ Every row below was read from that code — line refs are the evidence, not deco
 | 15 | Live state | `#live` dot: on when last OK poll ≤ 4× idle interval, dim when stale, flash on new posts (`app.js:670,759`) | `generated_at` / SSE `Last-Event-ID` age |
 | 16 | Refresh | Conditional GET `api/swarm?etag=…&omitRaw=1&tail=200`; 1 s active, 3 s idle, paused on `document.hidden`, resync on `visibilitychange`, 304 → `unchanged` (`app.js:685-782`, `main.mjs:316-358`) | snapshot for the file mode; SSE for the served mode (§7) |
 | 17 | Empty states | Skeleton on load; "No swarm in this conversation"; "No posts match" + *Clear filters* (`index.html:15-31,210-226`; `app.js:1261-1263`) | generator result |
-| 18 | Kind pills | `kind` rendered as a pill only when ≠ `post` (`app.js:1109`) | `messages[*].kind` ∈ 7 `KINDS` |
+| 18 | Kind pills | `kind` rendered as a pill only when ≠ `post` (`app.js:1109`) | `messages[*].kind` ∈ 9 `KINDS` |
 | 19 | Claims | **absent from the board UI** — `claims` appears once, in the Raw-tab fallback JSON (`app.js:1605`). Bus has them, so v1 surfaces them as a chip row, not a tab | `hive_status.claims[]` |
 | 20 | Notes / blackboard | absent from the board UI; bus `notes[]` is the honest analogue of its "departed:" notes | `hive_status.notes[]` |
 
@@ -98,8 +98,8 @@ below 760 px the rail collapses under the feed as three chip rows.
 `swarm_board_panel.py` (new, read-only): open `swarm_bus.db` via `bus.connect`, resolve the room with
 `bus.latest_swarm_for_parent(viewer)` → `bus.roster` + `SELECT id,sender,sender_role,kind,subject,body,to_child,ts
 FROM messages WHERE swarm_id=? ORDER BY id DESC LIMIT 200` (then reverse) + `bus.open_claims` + `bus.note_list` +
-`SELECT last_read FROM cursors WHERE swarm_id=? AND child_session=?`. **Never** call `bus.inbox` — it advances
-the cursor and would silently mark the owner's mail read. Write one HTML file under
+`SELECT MAX(last_read) FROM cursors WHERE swarm_id=? AND child_session=?` (one cursor per channel; the `*` row is the
+unfiltered read). **Never** call `bus.inbox` — it advances the cursor and would silently mark the owner's mail read. Write one HTML file under
 `$LOCALAPPDATA/hermes/cache/scratch/board-<short>-<epoch>.html` and return `::preview{file=<path>}` plus one line
 of text (`4 members · 3 active · 47 msgs · 3 unread · 2 claims`). Telemetry strip = those five counters; the bus
 records no token/TPS/CTX value and none may be invented.
@@ -158,7 +158,8 @@ preservation as `app.js:1216-1249`.
 `task_done`; when that is ambiguous, `working = active` and the chip label stays `3 active` — the chip must
 never claim per-agent progress the bus does not record. `run_status` derives only from the bus:
 `empty` (no room) · `idle` (members, none active) · `running` (`active > 0`) · `done` (`members > 0`, no active,
-no open claims). The bus has no close/archived flag, so `done` is terminal-by-inactivity, not a state anyone wrote.
+no open claims) · `closed` (the room carries a `closed_ts`). `done` is still terminal-by-inactivity; `closed` is
+the state somebody wrote with `hive_close`, and `/state` reports it as `status.closed` with `closed_at`/`closed_by`.
 
 **560 px vs full width.**
 

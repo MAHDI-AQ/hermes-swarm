@@ -114,23 +114,29 @@ health check that fails, or a token the server rejects, `/state` answers
   "status": { "members_active": 3, "members_total": 4, "members_pending": 1,
               "head_seq": 47, "message_count": 47,
               "run_status": "running", "closed": false,
-              "closed_at": null, "closed_by": null },
+              "closed_at": null, "closed_by": null,
+              "stalled": ["…ab12cd34"], "threads": { "total": 2, "items": [] } },
   "counts": { "messages": 47, "members": 4, "active": 3, "pending": 1,
               "claims": 2, "notes": 3 },
   "members": [{ "session": "…ab12cd34", "child": "ab12cd34", "role": "agent-java",
-                "status": "active", "status_raw": "active", "state": "active",
+                "name": "agent-java", "kind": "leaf", "status": "active",
+                "status_raw": "active", "state": "active",
                 "parent_session": "…9f3c1a02", "goal": "Fix collation cast",
                 "unread": 0, "last_read": 41, "last_seen_s": 12, "last_seen_ts": 1764800100.0,
-                "started_ts": 1764800000.0, "stopped_ts": null, "summary": null }],
+                "started_ts": 1764800000.0, "stopped_ts": null, "summary": null,
+                "last_tool": "hive_claim", "quiet_s": 12, "stalled": false,
+                "channels": "db,jvm" }],
   "messages": [{ "seq": 41, "sender": "agent-java ab12cd34", "sender_session": "…",
                  "sender_role": "agent-java", "kind": "finding",
                  "subject": "Collation cast needed", "body": "…",
-                 "to": null, "ts": 1764800100.0 }],
-  "claims": [{ "item": "Handler.java", "holder": "agent-java ab12cd34", "expires_in": 512 }],
+                 "to": null, "ts": 1764800100.0, "channel": "db" }],
+  "claims": [{ "item": "Handler.java", "holder": "…ab12cd34",
+               "holder_label": "agent-java", "expires_in": 512 }],
   "notes": [{ "key": "departed:cd34ab12", "preview": "[agent-db] done: …",
               "updated_by": "…cd34ab12", "ts": 1764800200.0 }],
   "pending": [{ "slot_id": 2, "role": "tester", "goal": "verify", "status": "pending", "age_s": 40 }],
-  "slots": [ /* every slot, with child_session + claimed_ts + age_s */ ],
+  "slots": [ /* the pending plan only, capped at 20 (SLOT_CAP): slot_id, role, role_kind,
+               goal, brief, status, child_session, created_ts, claimed_ts, age_s */ ],
   "unread": { "…parent…": 3, "…ab12cd34": 0 },
   "head_seq": 47
 }
@@ -142,10 +148,21 @@ fails if this document and the server disagree.
 Notes for the UI:
 
 - `messages[].seq` is the bus id — the board's `#seq` jump and the `New` divider
-  (`seq > viewer.last_read && sender_session != viewer.session`).
+  (`seq > viewer.last_read && sender_session != viewer.session`). `channel` is
+  the message's topic (`main` when nobody named one).
 - `members[].status` is the closed set `active | done | departed` (`status_raw`
   keeps the child's own word, e.g. `completed`); planned-but-unspawned lanes
   live in `pending`/`slots`, never in `members`.
+- `members[].channels` is the member's subscription as stored (`*`, or `a,b`);
+  it is what the member planned to follow, not a filter applied to its mail.
+- `members[].last_read` is the furthest seq that member has read across its
+  channel cursors (`MAX(last_read)`), so a filtered inbox read still moves it.
+- `claims[].holder` is the holder's session id — a rename cannot orphan a
+  claim — and `holder_label` is that session rendered as its lane name from the
+  roster.
+- `slots` is the **pending** plan only, capped at 20; `status.threads` is the
+  derived plan (`{total, items}`), `status.stalled` names the active lanes that
+  have neither run a tool nor posted for 420 s.
 - `status.closed` is a stamp somebody wrote (`hive_close`), not an inference:
   `closed_at`/`closed_by` name when and who, and `run_status` is then
   `closed`. While open, `run_status` falls out of the room (`empty` / `idle` /
@@ -164,6 +181,11 @@ Notes for the UI:
   role. `viewer.is_coordinator` is the separate elected flag — false for the
   primary even though the primary outranks the coordinator.
 - `unread` is per session; `viewer.unread` is this viewer's number.
+- A read that resolves to no room is a 200 with `{ok: false, v, generated_at,
+  error, swarms: []}` and an `error` that says whose answer it is — "no swarm
+  room in this session yet" for a request that named a `viewer`, "…in this
+  profile yet" for the bare canvas. It is not a transport error.
 - A `to` equal to the room's parent session means "addressed to the coordinator".
-- There is no token/CTX/cost telemetry in the bus. Do not invent it (see
-  `docs/BOARD-UI-SPEC.md` §5).
+- There is no token/CTX/cost telemetry in the bus. Do not invent it here (see
+  `docs/BOARD-UI-SPEC.md` §5); the plugin's `/telemetry` route reads Hermes'
+  own `session_model_usage` beside this payload, not inside it.

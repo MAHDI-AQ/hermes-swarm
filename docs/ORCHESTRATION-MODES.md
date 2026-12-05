@@ -26,7 +26,7 @@ two ever intersect. Neither imports the other; neither reads the other's data.
       ▼
  ┌──────────┐   owns the wave: plans it, spawns it, closes it
  │COORDINA- │   the only member that may address the primary
- │  TOR     │   woken by its workers' need_decision
+ │  TOR     │   woken by its workers' need_decision, task_done and steer
  └────┬─────┘
       │ delegate_task (up to 5 children, depth 2)
       ▼
@@ -42,15 +42,18 @@ context — the exact noise the split exists to remove.
 
 **The numbers.** `delegation.max_concurrent_children: 6` and `delegation.max_spawn_depth: 2`. Six subagents in total:
 one coordinator plus five workers. The plugin publishes the same ceiling as
-`budget = {children_max: 6, active, leaves, free}` and refuses a registration when `free` is 0.
+`budget = {children_max: 6, active, pending, leaves, free, running, idle, sleeping, retired}`, where
+`free = max(0, 6 - active - pending)` — a plan counts — and `hive_register` refuses when it is 0.
 
-**Silence is a feature.** The primary is woken only by the coordinator, and only for `need_decision` or `task_done`.
-Worker chatter never reaches it; escalation has exactly one road. If the owner wants to talk to a worker directly, he
-talks to the primary, and the primary mails the coordinator.
+**Silence is a feature.** The primary is woken only by the coordinator, and only for `need_decision`, `task_done` or a
+`steer` it sends. Worker chatter never reaches it; escalation has exactly one road. If the owner wants to talk to a
+worker directly, he talks to the primary, and the primary mails the coordinator.
 
-**Lifecycle.** `active → idle` when a member posts `task_done` (slot held, wakeable), `→ sleeping` after ten quiet
-minutes while idle, `→ retired` on explicit retire or a failed unit. `hive_wake` returns the exact
-`delegate_task(action='continue', subagent_id=…)` call — it never spawns.
+**Lifecycle.** `active → idle` when a member posts `task_done` or the host reports any departure (completed, failed,
+interrupted, cancelled), slot held and wakeable; `→ sleeping` after ten quiet minutes while idle; `→ retired` on an
+explicit retire, or a failed member after the one-hour grace window. Only retirement frees the slot. `hive_wake`
+returns the exact `delegate_task(action='continue', subagent_id=…)` call — it never spawns — and on a lane that is
+still running it posts a `steer` instead.
 
 ## The interface a mode implements
 
