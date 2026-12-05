@@ -141,14 +141,19 @@ def _state_db() -> Path:
 
 
 def _room_for(bus, viewer: str) -> str:
-    """The room this viewer owns, else the newest room in the profile."""
-    row = None
+    """The room this viewer owns, else the newest room for an unscoped read.
+
+    A viewer that owns no room gets ``""``: the caller answers "no room for this
+    viewer". Falling through to the newest room here would show a fresh chat
+    somebody else's retired room — the exact leak the board server had.
+    """
     if viewer:
         row = bus.execute("SELECT swarm_id FROM swarms WHERE swarm_id=? OR parent_session=?",
                           (viewer, viewer)).fetchone()
-    if not row:
-        row = bus.execute("SELECT swarm_id FROM swarms ORDER BY created_ts DESC LIMIT 1").fetchone()
+        return str(row[0]) if row else ""
+    row = bus.execute("SELECT swarm_id FROM swarms ORDER BY created_ts DESC LIMIT 1").fetchone()
     return str(row[0]) if row else ""
+
 
 
 def _member_telemetry(state, sessions: list[str]) -> dict:
@@ -276,8 +281,10 @@ def canvas() -> dict:
 def state(viewer: str = "") -> dict:
     """The board server's own /state, scoped to the asking session.
 
-    Without ``viewer`` the server falls back to the newest room in the profile —
-    which is some other chat. The desktop half passes the focused session id.
+    Without ``viewer`` the server answers for the newest room in the profile,
+    which is only correct for the bare canvas. The desktop half always passes
+    the focused session id, so a chat that never started a swarm gets "no room"
+    instead of another chat's retired board.
     """
     path = f"/state?viewer={quote(viewer, safe='')}" if viewer else "/state"
     out = _get(path)

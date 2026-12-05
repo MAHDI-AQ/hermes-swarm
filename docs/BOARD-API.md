@@ -77,7 +77,7 @@ Every route takes `?k=<token>` (or `X-Swarm-Token`). All responses are
 | route | body |
 |---|---|
 | `GET /canvas` | The board page itself — `packages/board/index.html`, served byte-for-byte. `HERMES_SWARM_BOARD_HTML` overrides the path. **Dev/browser surface only**: the desktop half does not embed it (see "The desktop half's door"). The page forwards its own `?k=` to `/state` and `/events`. |
-| `GET /state` | JSON below. Query: `swarm=<id-or-suffix>` (default: viewer's room, else newest), `viewer=<session>` (default: room parent). |
+| `GET /state` | JSON below. Query: `swarm=<id-or-suffix>` (default: the viewer's own room — the newest room in the profile is served only for a read that names no `viewer`, i.e. the bare canvas page), `viewer=<session>` (default: room parent). |
 | `GET /events` | `text/event-stream`: `retry: 3000`, then one `state` frame (`{ok, v, generated_at, swarm, head, active, members, counts}`) whenever the room's head seq moves, plus a `: ping` comment every 15 s. A change signal, never rows: the page re-reads `/state` on a head change. |
 | `GET /health` | `{ok, pid, port, started_at, version}` — no database read. `pid`/`started_at` are what a consumer compares against the port file. |
 

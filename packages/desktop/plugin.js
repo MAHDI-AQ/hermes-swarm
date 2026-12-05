@@ -154,12 +154,19 @@ function useBoard(ctx, interval, quiet = false) {
   // A failed poll must not swap a board that is still on screen for an error,
   // and a board cached under another viewer must never survive a session
   // switch — that is exactly the cross-room leak this read is scoped to stop.
+  //
+  // A no-room answer is neither: it is this session's definitive state, so it
+  // CLEARS the cache. Leaving the cached board up under an "offline" badge is
+  // how a fresh chat kept showing a retired room's agents and notes.
+  const noRoom = isNoRoom(query.data)
   const cached = useRef(null)
   if (live) cached.current = { viewer, board: live }
+  else if (noRoom) cached.current = null
   const board = live || (cached.current && cached.current.viewer === viewer ? cached.current.board : null)
   // Either shape of failure — a transport error or an ok:false payload — means
   // the board on screen is the last one we could read, not the current one.
-  const degraded = Boolean(query.isError) || Boolean(query.data && query.data.ok === false)
+  const degraded =
+    !noRoom && (Boolean(query.isError) || Boolean(query.data && query.data.ok === false))
 
   return { viewer, query, board, offline: Boolean(board) && degraded }
 }
