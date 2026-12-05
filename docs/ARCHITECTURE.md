@@ -86,6 +86,15 @@ spawns is a leaf, and `hive_register` refuses a worker outright
 (`delegation depth is 2`). A lane label (`backend`, `tester`) is a member's
 **name**, not a fourth role - it is what `to="backend"` and `@backend` match.
 
+## Models belong to the host
+
+The plugin never picks a model, provider or reasoning level: `hive_register` and
+its `delegate_context` carry the lane, the goal and the rank, nothing else. Every
+child inherits the subagent settings Hermes already has (`delegation.model` /
+`delegation.provider`; empty means inherit from the parent). The pane and
+`/transcript` report the model a lane actually ran on — a fact read from
+`sessions`, not a choice made here.
+
 ## The 6-child budget
 
 `hive_status.budget` is:

@@ -104,7 +104,8 @@ def test_roster_records_who_spawned_each_member(tmp_path, monkeypatch):
         assert by_session[sid]["role_kind"] == "leaf"
     # the primary is the room's parent, never a roster row
     assert parent not in by_session
-    assert json.loads(tools.hive_status({}, session_id=parent))["tree"]["model"] == "coordinator"
+    # the tree names who owns the wave; it never names a model
+    assert json.loads(tools.hive_status({}, session_id=parent))["tree"]["wave_owner"] == "coordinator"
 
 
 def test_coordinator_is_elected_among_the_primarys_children(tmp_path, monkeypatch):
