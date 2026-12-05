@@ -2000,9 +2000,12 @@ def archive_room(conn: sqlite3.Connection, swarm_id: str) -> Path | None:
 def prune_notes(conn: sqlite3.Connection, swarm_id: str, keep: int = NOTE_RETAIN) -> int:
     """Keep the newest ``keep`` notes per room — a working set, not an archive."""
     keep = max(1, int(keep))
+    # ``rowid`` is the tiebreak, not decoration: notes written in the same
+    # millisecond share a ``ts``, and without it "the newest 50" is whatever
+    # SQLite happens to walk first — which silently dropped the note just set.
     cur = conn.execute(
         "DELETE FROM notes WHERE swarm_id=? AND key NOT IN ("
-        " SELECT key FROM notes WHERE swarm_id=? ORDER BY ts DESC LIMIT ?)",
+        " SELECT key FROM notes WHERE swarm_id=? ORDER BY ts DESC, rowid DESC LIMIT ?)",
         (swarm_id, swarm_id, keep),
     )
     return cur.rowcount or 0
