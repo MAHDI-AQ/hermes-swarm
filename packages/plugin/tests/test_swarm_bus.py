@@ -322,6 +322,8 @@ def test_registration_declares_manifest_surface():
     assert tool_names == [
         "hive_post",
         "hive_inbox",
+        "hive_read",
+        "hive_close",
         "hive_board",
         "hive_claim",
         "hive_release",
@@ -347,6 +349,8 @@ def test_registration_declares_manifest_surface():
     by_name = {
         "hive_post": schemas.SWARM_POST,
         "hive_inbox": schemas.SWARM_INBOX,
+        "hive_read": schemas.SWARM_READ,
+        "hive_close": schemas.SWARM_CLOSE,
         "hive_board": schemas.SWARM_BOARD,
         "hive_claim": schemas.SWARM_CLAIM,
         "hive_release": schemas.SWARM_RELEASE,

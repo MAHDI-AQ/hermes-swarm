@@ -112,7 +112,9 @@ health check that fails, or a token the server rejects, `/state` answers
   "viewer": { "session": "…", "child": "9f3c1a02", "role": "coordinator",
               "is_primary": false, "is_coordinator": true, "unread": 3, "last_read": 38 },
   "status": { "members_active": 3, "members_total": 4, "members_pending": 1,
-              "head_seq": 47, "message_count": 47 },
+              "head_seq": 47, "message_count": 47,
+              "run_status": "running", "closed": false,
+              "closed_at": null, "closed_by": null },
   "counts": { "messages": 47, "members": 4, "active": 3, "pending": 1,
               "claims": 2, "notes": 3 },
   "members": [{ "session": "…ab12cd34", "child": "ab12cd34", "role": "agent-java",
@@ -144,6 +146,11 @@ Notes for the UI:
 - `members[].status` is the closed set `active | done | departed` (`status_raw`
   keeps the child's own word, e.g. `completed`); planned-but-unspawned lanes
   live in `pending`/`slots`, never in `members`.
+- `status.closed` is a stamp somebody wrote (`hive_close`), not an inference:
+  `closed_at`/`closed_by` name when and who, and `run_status` is then
+  `closed`. While open, `run_status` falls out of the room (`empty` / `idle` /
+  `running` / `done`). A closed room keeps its history and still accepts a
+  post-mortem post; it just refuses new members and wakes nobody.
 - `members[].state` is the **lifecycle** the roster actually holds:
   `active | idle | sleeping | retired` (`docs/ARCHITECTURE.md` §Lifecycle). Draw
   who is running, asleep or gone from this; `status` is only the coarse

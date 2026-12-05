@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.0.4"
+VERSION = "4.1.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -73,6 +73,7 @@ OWN_TOOLS = frozenset(
     {
         "hive_post",
         "hive_inbox",
+        "hive_read",
         "hive_board",
         "hive_claim",
         "hive_release",
@@ -81,6 +82,7 @@ OWN_TOOLS = frozenset(
         "hive_members",
         "hive_retire",
         "hive_wake",
+        "hive_close",
     }
 )
 
@@ -260,6 +262,8 @@ def _pending_mail(conn: Any, session_id: str) -> tuple[int, bool, bool] | None:
     """
     swarm = _bus.swarm_of_child(conn, session_id)
     if swarm:
+        if _bus.room_closed(conn, swarm):
+            return None  # a closed wave wakes nobody
         return _bus.unread_count(conn, swarm, session_id), False, False
     swarm = _bus.latest_swarm_for_parent(conn, session_id)
     if not swarm or _bus.active_members(conn, swarm) <= 0:
@@ -393,6 +397,8 @@ def _wake_line(conn: Any, session_id: str, compacted: bool = False) -> str | Non
     )
     if not swarm:
         return None
+    if _bus.room_closed(conn, swarm) and not compacted:
+        return None
     kinds, sender = _wake_scope(conn, swarm, session_id)
     preview = _bus.unread_preview(
         conn, swarm, session_id, kinds=kinds, sender_session=sender
@@ -504,6 +510,8 @@ def _render_digest(data: dict) -> str:
     lines = [
         f"Swarm {data.get('swarm_id')} — "
         f"{data.get('members_active', 0)} running / {data.get('members_total', 0)} total"
+        + (" · CLOSED" + (f" by {data.get('closed_by')}" if data.get('closed_by') else "")
+           if data.get("closed") else "")
     ]
     if budget:
         lines.append(
@@ -763,6 +771,18 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET,
         schema=_schemas.SWARM_INBOX,
         handler=_tools.hive_inbox,
+    )
+    ctx.register_tool(
+        name="hive_read",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_READ,
+        handler=_tools.hive_read,
+    )
+    ctx.register_tool(
+        name="hive_close",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_CLOSE,
+        handler=_tools.hive_close,
     )
     ctx.register_tool(
         name="hive_board",

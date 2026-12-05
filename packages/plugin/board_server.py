@@ -304,6 +304,12 @@ def state_payload(
             "members_pending": st.get("members_pending", 0),
             "head_seq": st.get("head_seq", 0),
             "message_count": st.get("message_count", 0),
+            # A close is a statement someone made, not an inference: the board
+            # shows it instead of guessing "done" from silence.
+            "run_status": st.get("run_status") or "empty",
+            "closed": bool(st.get("closed")),
+            "closed_at": st.get("closed_at"),
+            "closed_by": st.get("closed_by"),
         },
         "counts": {
             # notes_total survives the status cap; len(st["notes"]) is the window
