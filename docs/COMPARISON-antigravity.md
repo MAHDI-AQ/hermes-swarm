@@ -10,7 +10,7 @@ behaviour, the UI, the agent instructions, and the loop.
 | process model | Python MCP server on :9910 + Node sidecar + Antigravity IDE conversations + gateway WS clients | one plugin inside the chat process; SQLite on disk; a loopback board for the desktop |
 | code | 16,923 lines (mcp-server) + 5,612 (bridge + sidecar UI) | 4,169 lines (plugin) + 807 + 928 (desktop + canvas) |
 | orchestration driver | a coordinator **loop** that long-polls `swarm_wait` | a coordinator **agent** woken by hook-injected lines |
-| tool count | 7 MCP tools / ~30 actions | 12 tools, one job each |
+| tool count | 7 MCP tools / ~30 actions | 13 tools, one job each |
 | isolation key | `swarm_id` (a created row, many per workspace) | `swarm_id` = the primary's session id (one per chat) |
 | per-worker isolation | own model, worktree, branch, toolsets, skills, budget | none — `delegate_task` decides |
 | streaming | `message.delta`/`tool.start`/`session.usage` per turn | none; the parent sees the final summary |
@@ -43,10 +43,10 @@ behaviour, the UI, the agent instructions, and the loop.
 |---|---|---|
 | `spawn` | starts a Hermes session over the gateway WS (or a child process), streams the turn, records artifacts; params include `n`, `tasks[]`, `fork`, `worktree`, `model`, `provider`, `base_url`, `reasoning`, `profile`, `toolsets`, `skills`, `max_turns`, `run_budget_seconds`, `role_prompt`, `return_immediately`, `wait_seconds`, `include_patch` | `hive_register` + `delegate_task`. The plugin picks the **brief**, not the model, the tools or the transport |
 | `resume` | re-enters a warm session with a new prompt, reusing the task id | `hive_wake` — returns the exact `delegate_task(action="continue", subagent_id=…)` call and marks the member active. Honest: the host does the resuming |
-| `switch_model` | changes the model on a live worker, lossless (warm context kept), used for quota fallback | **no equivalent** — model choice belongs to `delegate_task`/config; the plugin cannot mutate a running child |
+| `switch_model` | changes the model on a live worker, lossless (warm context kept), used for quota fallback | **the one real host gap.** `delegation.model`/`provider` exist only at config level and a child's model is fixed at spawn. What a plugin can do: refuse to guess (report the wave's real model from config), and make quota fallback a *lane* move — retire, re-register with a note, wake — which keeps the roster honest instead of pretending a live swap happened |
 | `status` | per-worker telemetry (tokens, tps, context bar) + task snapshot | `hive_members` + `hive_status` — lifecycle only; token telemetry lives on the desktop `/telemetry` |
-| `diff` | per-turn `status --short` + `diff --stat` + bounded patch, `truncated` flag | **no equivalent** — no worktrees, nothing to diff |
-| `kill` | task cancel → prompt.cancel → session.interrupt → optional detach → remote pgid kill → orphan sweep; `killed` true only when every abort verified | **no equivalent.** A member can be retired from the roster, but a running child cannot be interrupted from inside the chat. Structural, not an omission |
+| `diff` | per-turn `status --short` + `diff --stat` + bounded patch, `truncated` flag | **not built, not blocked**: the board server is a real process in the workspace, so it can run `git status --short` / `git diff --stat` itself and window the result by claim time — `hive_diff` gives evidence without worktrees. What is genuinely absent is *isolation*, not the diff |
+| `kill` | task cancel → prompt.cancel → session.interrupt → optional detach → remote pgid kill → orphan sweep; `killed` true only when every abort verified | **not built, but not impossible**: `delegate_task(action="stop", subagent_id=…)` does interrupt a child, and the plugin already keeps `subagent_id` on every roster row. `hive_kill` returning that exact call closes this. It was mis-called a structural gap |
 
 ### 1.3 The rest
 
@@ -201,13 +201,46 @@ one's rules are mechanical but it gives up everything that needs a process.
 9. **`[done]` closeout convention** — the UI understands it; here `task_done` is
    a kind but nothing marks a thread finished.
 
-## 12. What cannot exist in a chat, and should not be imitated
+## 12. What a chat-native swarm can build instead
 
-`swarm_wait` long-polling, SSE fan-out, ETag snapshots, steering a busy
-session, lease/ack delivery, per-turn artifacts, crash-recovery demotion,
-transcript tailing of another IDE, gateway reconnect. Every one of those exists
-because the executor is a *different process*. Re-implementing them here would
-add a daemon to fix a problem this design does not have.
+The first draft of this document called most of the console's features
+"impossible in a chat". That was wrong, and it was lazy: what is impossible is
+the *process* machinery, not the *capability*. Three of the console's features
+exist because it cannot see inside a worker — it tails a transcript and regexes
+conversation ids to guess. Here the hook is in the same process as the child,
+so the same capabilities come cheaper and, in one case, better.
+
+| capability | how the console gets it | how it can be got here | status |
+|---|---|---|---|
+| live activity per member | tail the Antigravity transcript, parse `currentTool`/`recentTools` (`transcripts.py:392-406`) | `transform_tool_result` already receives `tool_name, args, result, status, session_id` for **every** child tool call (`__init__.py:276-290`). Record a bounded ring per member → "what each lane is doing right now" | not built; the hook is already there |
+| stall detection | transcript mtime vs 60 s/120 s budget (`transcripts.py:19`) | no tool event and no message for N minutes → `stalled` in `hive_status`, computed from the same ring | falls out of the above |
+| a plan someone can read | `set_plan` — hand-maintained `goal`/`threads`/`tasks` JSON | a `threads` table; `blocked` **derived** from an open `need_decision` on the owner, `done` derived from that member's `task_done`. Nobody maintains it, so it cannot drift | not built; cheap |
+| per-lane diff evidence | per-turn worktree diff (`workers.py:233-268`) | the board server is a real process in the workspace: `git status --short` + `git diff --stat`, windowed by claim time → `hive_diff(member=…)` | not built; no worktrees needed |
+| a verification gate | prose: `[VERIFIER: PASS|FAIL]`, parsed by nothing (`models.py:65` only names the role) | a `verdict` message kind + `hive_close` refusing while a `task_done` has no verdict from a member that did not do the work | not built; the gate would be real |
+| at-least-once wake | delivery outbox, 60 s leases, ack (`db.py:2568-2649`) | a `(member, seq, injected_ts)` row: a message stays unwoken until that member's cursor passes it, so the next `pre_llm_call` repeats the oldest unacked line. A dropped turn is retried, no daemon | not built |
+| channels / topic filters | `messages.channel` + `channels_json` + `@#topic` | one column + a subscription set; wake scope adds "subscribed channels". Needed above ~6 lanes | not built |
+| replay | graph replay player over board history (`app.js:1518-1573`) | every message has `ts` and every member has `joined/left`; a scrubber in the pane needs no new storage | not built |
+| model discovery | `swarm_catalog` shells `hermes` for live models | read `config.yaml` read-only: providers, `delegation.model`, `max_concurrent_children` → a brief that names a model that exists | not built |
+| mid-flight stop | `session.interrupt` + tree kill + orphan sweep | `delegate_task(action='stop', subagent_id=…)` — **shipped in 4.2.0 as `hive_kill`**, which returns the call and leaves the lane wakeable | **done** |
+
+### 12.1 The two that really are host-only
+
+- **Per-child worktree isolation.** `delegate_task` has no worktree parameter;
+  children share the workspace. What the plugin can give instead is attribution
+  (claims + time-windowed diffs), not isolation.
+- **Mid-flight model switch.** `delegation.model`/`provider` are config-level and
+  a child's model is fixed at spawn. The honest substitute is a *lane* move:
+  retire, re-register with the model named in the brief, wake — and have
+  `hive_status` report the wave's real model so a mismatch is visible instead of
+  assumed away.
+
+### 12.2 Why this is not just imitation
+
+The console's observability is forensic: it reads another process's log files
+after the fact. Here the same information is produced by the child itself, in
+process, at the moment of the tool call — which means the *desktop pane can show
+a live tool trace the console would have to reconstruct*. Copying the machinery
+would be a mistake; copying the capability is the whole point.
 
 ## 13. Where the two agree, and that is worth knowing
 

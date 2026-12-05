@@ -851,7 +851,9 @@ def _caller_depth(conn: Any, swarm: str, session_id: str) -> int:
     return _bus.member_depth(conn, swarm, session_id)
 
 
-def _may_manage(conn: Any, swarm: str, caller: str, target: str) -> tuple[bool, str]:
+def _may_manage(
+    conn: Any, swarm: str, caller: str, target: str, *, verb: str = "retire or wake"
+) -> tuple[bool, str]:
     """The retire/wake authority matrix, in one place.
 
     primary → anyone; coordinator → its workers (the depth-2 lanes); a
@@ -881,8 +883,8 @@ def _may_manage(conn: Any, swarm: str, caller: str, target: str) -> tuple[bool, 
         )
     if kind == _bus.ROLE_LEAF:
         return False, (
-            "a worker cannot retire or wake anyone — report up to its coordinator, "
-            "which owns the wave"
+            f"a worker cannot {verb} anyone — report up to its coordinator, which "
+            "owns the wave"
         )
     return False, "only a member of this room can retire or wake a member"
 
@@ -1160,7 +1162,10 @@ def _target_member(conn: Any, swarm: str, ref: str) -> dict:
         raise ValueError("member is required (a lane name or a session id)")
     parent = _bus.parent_session_of(conn, swarm)
     if ref.lower() in PRIMARY_ALIASES or ref == parent:
-        raise ValueError("the primary is the room's parent session — it cannot be woken or retired")
+        raise ValueError(
+            "the primary is the room's parent session — it is not a child, so it cannot "
+            "be woken, stopped or retired"
+        )
     hits = _matches(conn, swarm, ref)
     if not hits:
         names = ", ".join(
@@ -1386,6 +1391,91 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         return _fail(str(exc))
     except Exception as exc:
         logger.warning("hive_wake failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_kill(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Stop a running member: hand the caller the one delegate call that does it.
+
+    The Antigravity console's kill is a process operation — interrupt the
+    session, kill the tree, sweep the orphans — because it owns the process.
+    Here the host owns it, and Hermes exposes exactly that as
+    ``delegate_task(action='stop', subagent_id=...)``. So this refuses to
+    pretend: it checks the rank, checks there is a subagent id to stop, and
+    returns the call.
+
+    Stopping is not abandoning: the member is left as it is, the host's
+    ``subagent_stop`` hook lands it in ``idle``, and the slot stays wakeable.
+    Call ``hive_retire`` when the lane itself is dead.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no active swarm for this session")
+        ref = _text(args.get("member") or args.get("name"), "member").strip()
+        member = _target_member(conn, swarm, ref)
+        target = member["child_session"]
+        allowed, why = _may_manage(conn, swarm, session_id, target, verb="stop")
+        if not allowed:
+            return _fail(why)
+        label = _label(member)
+        if (member.get("state") or "") == _bus.STATE_RETIRED:
+            return _fail(f"{label!r} is already retired — there is nothing running to stop")
+        subagent_id = (member.get("child_subagent") or "").strip()
+        if not subagent_id:
+            return _fail(
+                f"{label!r} has no subagent id on record, so the host has nothing to "
+                "stop; if the lane is finished, retire it"
+            )
+        reason = _text(args.get("reason"), "reason").strip() or "stopped by the wave"
+        sender, sender_role = _resolve_sender(conn, session_id)
+        _bus.post(
+            conn,
+            swarm,
+            sender,
+            sender_role,
+            "progress",
+            f"stop requested: {label}",
+            f"{sender} asked the host to stop {label}. Reason: {reason}. The lane "
+            "becomes idle when it stops and stays wakeable.",
+            None,
+            sender_session=session_id,
+        )
+        call = {
+            "name": "delegate_task",
+            "arguments": {
+                "action": "stop",
+                "subagent_id": subagent_id,
+                "message": reason[:400],
+            },
+        }
+        return _ok(
+            swarm_id=swarm,
+            member=target,
+            label=label,
+            subagent_id=subagent_id,
+            call=call,
+            instruction=f"delegate_task(action='stop', subagent_id='{subagent_id}')",
+            note=(
+                "Nothing was stopped here: make that call yourself. The host marks it "
+                "idle on its way out, so the slot stays and hive_wake can put it back "
+                "to work; hive_retire is the one that gives the slot up."
+            ),
+            budget=_bus.budget(conn, swarm),
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_kill failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
