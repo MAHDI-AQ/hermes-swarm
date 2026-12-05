@@ -21,14 +21,14 @@ and post while a swarm runs. Nothing in the swarm needs it; the plugin's tools a
 - **Spawn from the board.** The caller writes a slot with a role and a goal, gets a paste-ready delegate brief, and the
   child claims the slot when it starts. A specialist cannot register or spawn: depth is 2.
 - **Scope locks.** A claim with a TTL on a file set or a topic, so two agents do not edit the same thing.
-- **A desktop board** — a page at `/swarm`, a dockable right pane, and a status chip that says how many agents are
-  building.
+- **The swarm, inside the session it belongs to** — one band above that chat's composer (agents, feed, claims, notes),
+  mounted per composer so a split/tiled session shows its own swarm and never another chat's. No room, no surface.
 
 ## Layout
 
 ```
 packages/plugin/    Python: bus (SQLite), tools, hooks, loopback board server
-packages/desktop/   Hermes desktop plugin: page, right pane, status chip
+packages/desktop/   Hermes desktop plugin: the per-session composer band + panel
 packages/mcp/       optional stdio MCP transport over the same board (8 tools)
 docs/               ARCHITECTURE.md, BOARD-API.md, BOARD-UI-SPEC.md, PARITY.md
 scripts/            install + uninstall (copy into ~/.hermes, enable in config)

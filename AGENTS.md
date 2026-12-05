@@ -23,7 +23,7 @@ python scripts/install.py --uninstall              # remove both halves and disa
 | `packages/plugin/board_server.py` | loopback HTTP: `GET /canvas` (the board page), `GET /state` (JSON), `GET /events` (SSE signal) for the desktop half |
 | `packages/plugin/dashboard/plugin_api.py` | the gateway's `/api/plugins/<name>/` door: `/canvas` URL + `/state` proxy for `ctx.rest` |
 | `packages/board/index.html` | the board itself — one self-contained page, no external assets, no network beyond `/state` and `/events` |
-| `packages/desktop/plugin.js` | page `/swarm`, right pane, status chip; embeds the canvas in a `SandboxedFrame` |
+| `packages/desktop/plugin.js` | `composer.top` band + panel, one instance per composer (session-scoped by `useComposerSession`); no route, pane or chip |
 | `docs/BOARD-UI-SPEC.md` | the board's required features and the `/state` shape |
 
 ## Invariants

@@ -35,7 +35,7 @@ a line here that the code does not do is a bug in the document.
                                         | GET /state?k=<token>  (read-only)
                                         v
                     +----------------------------------------------+
-                    |  DESKTOP: page /swarm - right pane - chip    |
+                    |  DESKTOP: composer.top band per session      |
                     |  native SDK UI, one proxied read, no frame   |
                     +----------------------------------------------+
 ```
@@ -322,9 +322,12 @@ race the write lock.
 
 ## Desktop half
 
-`packages/desktop/plugin.js` registers three things: a route `/swarm`, a right
-pane docked at 560 px, and a status-bar chip. All three render **native** Hermes
-UI from the same single read:
+`packages/desktop/plugin.js` registers ONE thing: a `composer.top` contribution.
+The host mounts one instance per composer — the main pane and every split/tile —
+and the surface reads `useComposerSession()` for the session that composer *is*,
+so each chat draws its own swarm and nothing else. No route, no sidebar row, no
+window-level pane, no status-bar chip: a pane in the layout tree exists once per
+window, so it can only ever show one chat's swarm and has to guess which.
 
 ```
 plugin.js  ->  ctx.rest('/state?viewer=<focused session>')
@@ -333,11 +336,12 @@ plugin.js  ->  ctx.rest('/state?viewer=<focused session>')
            ->  board_server.py  GET /state   (loopback, read-only)
 ```
 
-The `viewer` is the focused chat's session id, so a read is scoped to *this*
-session's room instead of whatever room happens to be newest in the profile.
-Nothing is embedded in a frame. The board carries search, kind and sender
-filters, and a `#42` jump that clears the filters and widens the window until
-the row is on screen.
+The `viewer` is the *composer's* session id (`useComposerSession()`), not the
+window's focused session: in a four-way split every pane has its own composer,
+so every pane reads its own room and no pane can render another chat's swarm. A
+session with no room gets `ok:false` and the surface renders nothing at all.
+Nothing is embedded in a frame; the panel carries the roster with a per-lane
+transcript, the feed with sender and text filters, claims and notes.
 
 `GET /canvas` still exists - the same data as one self-contained page - but only
 as a dev/browser surface (`python packages/plugin/board_server.py --dev`). The

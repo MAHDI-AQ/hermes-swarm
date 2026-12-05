@@ -1,1074 +1,972 @@
 /**
- * Hermes Swarm — desktop half.
+ * hermes-swarm — the swarm, inside the session it belongs to.
  *
- * One native board, mounted three ways: a page at /swarm, a right pane docked
- * at 560 px, and a status-bar chip. Nothing is embedded and no frame is
- * created: the board is built from the plugin SDK's own controls and the
- * app's Tailwind tokens, so it reads like a first-party surface in every
- * theme.
+ * One surface, one owner: a `composer.top` contribution. The host mounts one
+ * instance per composer (the main pane and every split/tiled session), and
+ * `useComposerSession()` answers for the session that composer *is*. So the
+ * swarm of a session is drawn above that session's input, and nowhere else.
  *
- * Data: ctx.rest('/state?viewer=<focused session>'), proxied by the Python
- * dashboard API (packages/plugin/dashboard/plugin_api.py) from the plugin's
- * loopback server. The viewer is the focused chat's session id, so a board
- * read is scoped to THIS session's room instead of whatever room happens to
- * be newest in the profile. Shape: docs/BOARD-API.md. /canvas is still served
- * for browser work; this file no longer uses it.
+ * Deliberately NOT registered: a /swarm route, a sidebar item, a status-bar
+ * chip and a docked pane. A pane in the layout tree is window-level — one
+ * instance for the whole window — so it can only ever show one session's swarm
+ * and has to guess which one. The session surface has no such guess to make.
  *
- * Plain ESM, loaded uncompiled: jsx() calls, never JSX syntax, and only
- * @hermes/plugin-sdk, react and react/jsx-runtime resolve.
+ * Rules this file follows (apps/desktop/DESIGN.md + the desktop plugin SDK):
+ *   - tokens, never literals; one primitive per concern (PanelList/Row,
+ *     StatusDot, SearchField, PanelEmpty, Button);
+ *   - no Tailwind class names — a disk plugin is not scanned by Tailwind, so
+ *     the layout lives in the injected style element below;
+ *   - React Query for the read (shared client, dedupe, one poll per session);
+ *   - plugin-owned strings through ctx.i18n;
+ *   - a hidden surface is better than a dishonest one: with no room in this
+ *     session, this component renders nothing at all.
+ *
+ * Data: ctx.rest('/state?viewer=<session>') and '/transcript?viewer=&member=',
+ * proxied by the plugin's Python half to the loopback board server.
  */
 
 import {
-  Button,
-  EmptyState,
-  PANES_AREA,
-  ROUTES_AREA,
-  SIDEBAR_NAV_AREA,
-  STATUSBAR_AREAS,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
+  atom,
+  PanelEmpty,
+  PanelList,
+  PanelListRow,
+  PALETTE_AREA,
+  KEYBINDS_AREA,
   SearchField,
-  Separator,
-  Skeleton,
-  haptic,
+  StatusDot,
+  cn,
   host,
-  profileColor,
+  useComposerSession,
+  usePluginI18n,
   useQuery,
   useValue
 } from '@hermes/plugin-sdk'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
+// JSX children given as an array need keys; this stamps them in one place.
+const K = (...items) =>
+  items
+    .flat()
+    .filter(item => item !== null && item !== undefined && item !== false)
+    .map((item, index) =>
+      item && typeof item === 'object' ? { ...item, key: item.key ?? `hsw-${index}` } : item
+    )
+
 const ID = 'hermes-swarm'
-const ROUTE = '/swarm'
-const POLL_MS = 2500
-const CHIP_MS = 3000
-const PAGE_SIZE = 40
-// board_server.FEED_LIMIT — /state returns only the newest 200 messages, so
-// "show older" cannot walk past that window however far the button is pressed.
-const FEED_LIMIT = 200
+const STATE_MS = 5000 // the SDK's floor for polling is "a few seconds"
+const LANE_MS = 8000
+const FEED_LIMIT = 60
+const UI_KEY = 'ui.v1'
+const UI_CAP = 40 // sessions whose expanded state we remember
 
-const NO_ROOM = /no swarm room|no room in this session/i
+const TABS = ['agents', 'feed', 'claims', 'notes']
 
-// 11px information sits at secondary; quaternary (2.3:1 on the light theme)
-// is reserved for rules and non-text chrome.
-const PREVIEW = 'text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)'
-const INFO = 'text-[0.625rem] text-(--ui-text-secondary)'
-const MICRO = 'text-[0.64rem] font-semibold uppercase tracking-[0.12em] text-(--ui-text-secondary)'
-const HAIRLINE = 'border-(--ui-stroke-secondary)'
-const ROW_HOVER = 'hover:bg-(--ui-control-hover-background)'
-// One focus treatment for every control here, and it is deliberately NOT the
-// hover fill: an app-token outline still reads as "keyboard is here" when the
-// pointer is nowhere near the row.
-const FOCUS = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-(--ui-accent)'
+// ── plugin-owned UI state, persisted through ctx.storage ────────────────────
+// Keyed by the DURABLE session id: runtime ids rotate on resume, and a panel
+// that forgets it was open after a reconnect is worse than one that never was.
 
-// ---------------------------------------------------------------------------
-// Small readers. Every field is read defensively: a board from an older bus
-// may carry a short row, and a missing field must never blank the surface.
-// ---------------------------------------------------------------------------
+const $ui = atom({ expanded: {}, tab: {} })
 
-const str = value => (value === null || value === undefined ? '' : String(value))
-const num = value => {
-  const n = Number(value)
-  return Number.isFinite(n) ? n : 0
-}
-const tail = (value, n = 8) => {
-  const text = str(value)
-  return text.length > n ? text.slice(-n) : text
-}
-const has = value => str(value).trim().length > 0
-
-function clock(value) {
-  const text = str(value)
-  if (/T\d\d:\d\d:\d\d/.test(text)) return text.slice(11, 19)
-  const seconds = num(value)
-  if (!seconds) return '—'
-  const date = new Date(seconds > 1e12 ? seconds : seconds * 1000)
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+const prune = state => {
+  const keys = Object.keys(state.expanded || {})
+  if (keys.length <= UI_CAP) return state
+  const keep = new Set(keys.slice(-UI_CAP))
+  const grab = src => Object.fromEntries(Object.entries(src || {}).filter(([k]) => keep.has(k)))
+  return { expanded: grab(state.expanded), tab: grab(state.tab) }
 }
 
-function ttl(value) {
-  const seconds = Math.max(0, Math.round(num(value)))
-  if (seconds <= 0) return 'expired'
-  if (seconds < 60) return `${seconds}s`
-  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`
+const setExpanded = (key, value) => {
+  const cur = $ui.get()
+  $ui.set(prune({ ...cur, expanded: { ...cur.expanded, [key]: value } }))
 }
 
-/** Stable identity tint for a sender — the app's own, not a local hash. */
-function senderColor(message) {
-  return profileColor(str(message && message.sender))
+const setTab = (key, tab) => {
+  const cur = $ui.get()
+  $ui.set(prune({ ...cur, tab: { ...cur.tab, [key]: tab } }))
 }
 
-const isLive = data => Boolean(data && data.ok !== false && data.swarm)
+// ── small, locale-correct formatters (Intl, not string slicing) ─────────────
 
-function isNoRoom(data) {
-  return Boolean(data && data.ok === false && NO_ROOM.test(str(data.error)))
+const ago = seconds => {
+  const n = Number(seconds)
+  if (!Number.isFinite(n) || n < 0) return ''
+  if (n < 45) return `${Math.round(n)}s`
+  if (n < 3600) return `${Math.round(n / 60)}m`
+  if (n < 86400) return `${Math.round(n / 3600)}h`
+  return `${Math.round(n / 86400)}d`
 }
 
-// ---------------------------------------------------------------------------
-// Member state. `state` is the roster's own vocabulary
-// (active | idle | sleeping | retired); `status` is the board's collapsed set
-// (active | pending | done | departed) and arrives when `state` is missing.
-// ---------------------------------------------------------------------------
-
-const stateOf = member => str(member && (member.state || member.status)).toLowerCase()
-const GONE = new Set(['done', 'departed', 'retired'])
-const isGone = member => GONE.has(stateOf(member))
-/** counts.members counts retired rows; a denominator for "active" must not. */
-const living = members => members.filter(member => !isGone(member)).length
-const working = members => members.filter(member => stateOf(member) === 'active').length
-
-// ---------------------------------------------------------------------------
-// One read, one cache entry. The page, the pane and the status-bar chip all
-// mount this hook, so they share `[ID, 'state', viewer]`: one poll, one
-// payload, and a session switch is a new entry rather than a new observer on
-// somebody else's room.
-// ---------------------------------------------------------------------------
-
-function useViewer() {
-  // Runtime id of the focused chat — the id the bus records as a room's
-  // parent_session / a member's child_session.
-  return str(useValue(host.state.focusedSessionId)).trim()
+const count = n => {
+  const v = Number(n) || 0
+  if (v < 1000) return String(v)
+  try {
+    return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(v)
+  } catch {
+    return `${Math.round(v / 100) / 10}k`
+  }
 }
 
-const stateUrl = viewer => (viewer ? `/state?viewer=${encodeURIComponent(viewer)}` : '/state')
+const clockOf = ts => {
+  const ms = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  try {
+    return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(ms))
+  } catch {
+    return ''
+  }
+}
 
-function useBoard(ctx, interval, quiet = false) {
-  const viewer = useViewer()
-  const query = useQuery({
+// ── the state vocabulary, mapped onto the app's four status tones ───────────
+// StatusDot is the one status primitive — a plugin-local dot inverts the app's
+// colour vocabulary the moment core moves. The WORD stays beside it.
+
+const TONE = { active: 'good', pending: 'warn', failed: 'bad' }
+
+const toneOf = member => {
+  const state = String(member.state || member.status || '').toLowerCase()
+  return state === 'active' || state === 'pending' || state === 'failed' ? TONE[state] : 'muted'
+}
+
+const stateWord = (t, member) => {
+  const state = String(member.state || '').toLowerCase()
+  const status = String(member.status || '').toLowerCase()
+  if (state === 'active') return t('state.active')
+  if (status === 'done') return t('state.done')
+  if (state === 'idle') return t('state.idle')
+  if (state === 'sleeping') return t('state.sleeping')
+  if (status === 'departed' || state === 'retired') return t('state.departed')
+  return status || state || t('state.unknown')
+}
+
+const label = member => String(member.name || member.role || member.child || member.session || '').trim()
+
+// ── data ────────────────────────────────────────────────────────────────────
+
+function useSwarm(ctx, viewer) {
+  return useQuery({
     queryKey: [ID, 'state', viewer],
-    queryFn: () => ctx.rest(stateUrl(viewer)),
-    refetchInterval: interval,
-    // `quiet` is the reading state: no poll, and no window-focus/reconnect
-    // refetch either — every one of them would re-slice the feed mid-read.
-    refetchOnWindowFocus: !quiet,
-    refetchOnReconnect: !quiet,
+    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}`),
+    enabled: Boolean(viewer),
+    refetchInterval: STATE_MS,
+    refetchOnWindowFocus: true,
+    staleTime: 2000,
     retry: 0,
-    staleTime: 1000
-  })
-
-  const live = isLive(query.data) ? query.data : null
-  // A failed poll must not swap a board that is still on screen for an error,
-  // and a board cached under another viewer must never survive a session
-  // switch — that is exactly the cross-room leak this read is scoped to stop.
-  //
-  // A no-room answer is neither: it is this session's definitive state, so it
-  // CLEARS the cache. Leaving the cached board up under an "offline" badge is
-  // how a fresh chat kept showing a retired room's agents and notes.
-  const noRoom = isNoRoom(query.data)
-  const cached = useRef(null)
-  if (live) cached.current = { viewer, board: live }
-  else if (noRoom) cached.current = null
-  const board = live || (cached.current && cached.current.viewer === viewer ? cached.current.board : null)
-  // Either shape of failure — a transport error or an ok:false payload — means
-  // the board on screen is the last one we could read, not the current one.
-  const degraded =
-    !noRoom && (Boolean(query.isError) || Boolean(query.data && query.data.ok === false))
-
-  return { viewer, query, board, offline: Boolean(board) && degraded }
-}
-
-// ---------------------------------------------------------------------------
-// Telemetry — the token economy of this room, from Hermes' own billable
-// counters (session_model_usage) through the plugin API. Its own cache entry
-// and a slower poll: these move once per API call, not once per message.
-// ---------------------------------------------------------------------------
-
-const telemetryUrl = viewer => `/telemetry?viewer=${encodeURIComponent(viewer)}`
-
-function useTelemetry(ctx, viewer, interval = 8000) {
-  const query = useQuery({
-    queryKey: [ID, 'telemetry', viewer],
-    queryFn: () => ctx.rest(telemetryUrl(viewer)),
-    refetchInterval: interval,
-    refetchOnWindowFocus: false,
-    retry: 0,
-    staleTime: 4000
-  })
-  const data = query.data
-  return data && data.ok === true ? data : null
-}
-
-// 1.2M / 340k / 980 — read at a glance, never wider than five characters.
-const compact = value => {
-  const n = Number(value) || 0
-  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
-  if (n >= 1e3) return `${Math.round(n / 1e3)}k`
-  return String(n)
-}
-
-const pct = value => `${Math.round((Number(value) || 0) * 100)}%`
-
-function Stat({ label, value, title, tone = '' }) {
-  return jsxs('span', {
-    className: 'inline-flex items-baseline gap-1 whitespace-nowrap',
-    title,
-    children: [
-      jsx('span', { className: MICRO, children: label }),
-      jsx('span', { className: `tabular-nums font-mono text-[0.6875rem] ${tone || 'text-foreground'}`, children: value })
-    ]
+    // Switching sessions swaps the key; a previous board may never survive it.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery && prevQuery.queryKey[2] === viewer ? prev : undefined
   })
 }
 
-function TelemetryStrip({ telemetry, dense = false }) {
-  if (!telemetry || !telemetry.totals) return null
-  const t = telemetry.totals
-  const calls = Number(t.calls) || 0
-  if (!calls) return null
-  // The reference's two alerts, on the data we actually have: a cache that is
-  // not earning its keep, and a lane that has burned a lot of context.
-  const lowCache = t.cacheHitRate < 0.5 && t.proc > 100000
-  return jsxs('div', {
-    className: `flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b ${HAIRLINE} ${dense ? 'px-2.5 py-1' : 'px-4 py-1.5'}`,
-    'aria-label': 'swarm telemetry',
-    children: [
-      jsx(Stat, { label: 'proc', value: compact(t.proc), title: `processed tokens (pure input + cached input + cache write + output)` }),
-      jsx(Stat, { label: 'pure', value: compact(t.pure), title: 'uncached prompt input tokens' }),
-      jsx(Stat, {
-        label: 'cached',
-        value: `${compact(t.cached)} · ${pct(t.cacheHitRate)}`,
-        title: `prompt cache hits (${pct(t.cacheHitRate)} of input)`,
-        tone: lowCache ? 'text-(--ui-warning)' : ''
-      }),
-      jsx(Stat, { label: 'out', value: compact(t.out), title: 'generated output tokens' }),
-      jsx(Stat, { label: 'calls', value: compact(calls), title: 'billable API calls' }),
-      Number(t.cost) > 0
-        ? jsx(Stat, { label: 'cost', value: `$${Number(t.cost).toFixed(2)}`, title: 'estimated cost' })
-        : null,
-      lowCache ? jsx('span', { className: 'text-[0.64rem] font-semibold uppercase tracking-[0.12em] text-(--ui-warning)', children: 'low cache' }) : null,
-      jsx('span', { className: 'flex-1' }),
-      jsx('span', { className: INFO, title: telemetry.note, children: 'ctx: not exposed by Hermes' })
-    ]
-  })
-}
-
-// ---------------------------------------------------------------------------
-// Primitives. Rows use the sidebar's own measurements: 1.625rem minimum
-// height, 0.5rem vertical padding, a 0.875rem lead cell.
-// ---------------------------------------------------------------------------
-
-function Dot({ tone = '', color = null, className = '' }) {
-  return jsx('span', {
-    'aria-hidden': 'true',
-    className: `size-1.5 shrink-0 rounded-full ${tone || (color ? '' : 'bg-(--ui-text-quaternary)')} ${className}`,
-    style: color ? { backgroundColor: color } : undefined
-  })
-}
-
-function Count({ children }) {
-  return jsx('span', { className: `tabular-nums ${INFO}`, children })
-}
-
-function SectionHead({ label, count, className = '' }) {
-  return jsxs('div', {
-    className: `flex shrink-0 items-center gap-1.5 px-2 pb-1 pt-2 ${className}`,
-    children: [jsx('span', { className: MICRO, children: label }), count === undefined ? null : jsx(Count, { children: count })]
-  })
-}
-
-function KindChip({ kind }) {
-  const label = str(kind).trim() || 'note'
-  return jsx('span', {
-    className: `shrink-0 rounded-[2px] border ${HAIRLINE} px-1 py-px text-[0.5625rem] font-medium uppercase tracking-[0.06em] text-(--ui-text-secondary)`,
-    children: label
-  })
-}
-
-function Placeholder({ children, className = '' }) {
-  return jsx('p', {
-    className: `px-2 py-1 text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary) ${className}`,
-    children
-  })
-}
-
-// Every state carries a word, not just a tint: the dot is aria-hidden, so the
-// word is the only status a screen reader — or a colour-blind reader — gets.
-// Tones are app tokens (--ui-success / --ui-accent / the text ramp), never a
-// raw hue, so they follow the theme and stay legible on the light palette.
-const LIFECYCLE = {
-  active: { dot: 'bg-(--ui-success)', word: 'active' },
-  idle: { dot: 'bg-(--ui-text-quaternary)', word: 'idle' },
-  sleeping: { dot: 'bg-(--ui-accent)', word: 'sleeping' },
-  retired: { dot: 'bg-(--ui-text-quaternary)', word: 'retired' },
-  // The bus's collapsed status set, used when a row has no `state`.
-  pending: { dot: 'bg-(--ui-text-quaternary)', word: 'pending' },
-  done: { dot: 'bg-(--ui-text-tertiary)', word: 'done' },
-  departed: { dot: 'bg-(--ui-text-tertiary)', word: 'departed' }
-}
-
-function MemberRow({ member, tel, onOpen }) {
-  const state = stateOf(member)
-  const look = LIFECYCLE[state]
-  const unread = num(member.unread)
-  const session = str(member.session) || str(member.child)
-  return jsxs('button', {
-    type: 'button',
-    onClick: onOpen,
-    title: 'Open this lane\'s transcript',
-    className: `flex w-full min-h-[1.625rem] items-center gap-1.5 px-2 py-0.5 text-left ${ROW_HOVER} ${FOCUS}`,
-    children: [
-      jsx(Dot, { tone: look ? look.dot : '' }),
-      jsxs('span', {
-        className: 'min-w-0 flex-1 truncate text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)',
-        title: `${str(member.name) || str(member.role) || 'agent'}${member.kind ? ` · ${member.kind}` : ''}`,
-        children: [
-          str(member.name) || str(member.role) || 'agent',
-          // The rank is context, not the headline: 'leaf' next to every name is noise.
-          member.kind && member.kind !== (str(member.name) || str(member.role))
-            ? jsx('span', { className: `ml-1 ${INFO}`, children: str(member.kind) })
-            : null
-        ]
-      }),
-      member.stalled
-        ? jsx('span', {
-            className: 'shrink-0 text-[0.625rem] font-semibold uppercase tracking-[0.12em] text-(--ui-warning)',
-            title: `no tool, no post for ${num(member.quiet_s)}s`,
-            children: 'stalled'
-          })
-        : null,
-      jsx('span', { className: `shrink-0 ${INFO}`, children: look ? look.word : state || 'unknown' }),
-      tel && Number(tel.proc) > 0
-        ? jsx('span', {
-            className: `shrink-0 font-mono tabular-nums ${INFO}`,
-            title: `processed ${tel.proc} · out ${tel.out} · cache ${pct(tel.cacheHitRate)} · ${tel.calls} calls`,
-            children: compact(tel.proc)
-          })
-        : null,
-      unread > 0 ? jsx('span', { className: `shrink-0 tabular-nums ${INFO}`, children: unread }) : null,
-      jsx('span', { className: `shrink-0 font-mono ${INFO}`, title: session, children: tail(session) })
-    ]
-  })
-}
-
-const transcriptUrl = (viewer, member, limit) =>
-  `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}&limit=${limit}`
-
-/**
- * One lane's real conversation: prompts, replies and tool calls as Hermes wrote
- * them into `state.db`. This is the thing a board of messages cannot show —
- * opening the agent and reading what it actually did.
- */
-function LanePane({ ctx, session, member, viewer, onBack }) {
-  const query = useQuery({
-    queryKey: [ID, 'transcript', viewer, session],
-    queryFn: () => ctx.rest(transcriptUrl(viewer, session, 60)),
-    refetchInterval: 3000,
-    refetchOnWindowFocus: false,
+function useLane(ctx, viewer, member) {
+  return useQuery({
+    queryKey: [ID, 'lane', viewer, member],
+    queryFn: () =>
+      ctx.rest(
+        `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}&limit=${FEED_LIMIT}`
+      ),
+    enabled: Boolean(viewer && member),
+    refetchInterval: LANE_MS,
+    staleTime: 4000,
     retry: 0
   })
-  const data = query.data && query.data.ok ? query.data : null
-  const items = data ? data.items || [] : []
-  const name = str(data && data.name) || str(member && member.name) || tail(session)
-  const kind = str(data && data.kind) || str(member && member.kind)
-  const model = str(data && data.model)
-
-  return jsxs('div', { className: 'flex min-h-0 flex-1 flex-col', children: [
-    jsxs('div', { className: `flex items-center gap-1.5 border-b px-2 py-1.5 ${HAIRLINE}`, children: [
-      jsx('button', {
-        type: 'button',
-        className: `rounded px-1 text-[0.6875rem] text-(--ui-text-secondary) ${FOCUS}`,
-        onClick: onBack,
-        children: '← board'
-      }),
-      jsx('span', { className: 'min-w-0 truncate text-[0.75rem] font-semibold text-foreground', children: name }),
-      kind ? jsx('span', { className: INFO, children: kind }) : null,
-      model
-        ? jsx('span', {
-            className: `min-w-0 truncate ${INFO}`,
-            title: `inherited from your subagent settings — the swarm never picks a model`,
-            children: `via ${model}`
-          })
-        : null,
-      jsx('span', { className: 'flex-1' }),
-      jsx('span', { className: INFO, children: data ? `${items.length} events` : 'loading…' })
-    ]}),
-    jsx('div', {
-      className: 'min-h-0 flex-1 overflow-y-auto px-2 py-1.5',
-      children: !data
-        ? jsx(EmptyState, { title: 'No transcript', description: str(query.error && query.error.message) || 'This lane has not written anything yet.' })
-        : items.map(item =>
-            jsxs('div', { className: `border-b py-1 ${HAIRLINE}`, children: [
-              jsxs('div', { className: 'flex min-w-0 items-center gap-1.5', children: [
-                jsx('span', {
-                  className: `shrink-0 ${INFO}`,
-                  children: item.role === 'assistant' ? 'agent' : item.role === 'tool' ? 'tool' : item.role
-                }),
-                item.tool ? jsx('span', { className: `min-w-0 truncate ${INFO}`, children: item.tool }) : null,
-                jsx('span', { className: 'flex-1' }),
-                jsx('span', { className: `shrink-0 tabular-nums ${INFO}`, children: clock(item.ts) })
-              ]}),
-              jsx('div', {
-                className: 'mt-0.5 whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-[1.45] text-(--ui-text-secondary)',
-                children: str(item.text) || '(empty)'
-              })
-            ]}, String(item.id))
-          )
-    })
-  ]})
 }
 
-function ClaimRow({ claim }) {
-  return jsxs('div', {
-    className: `flex min-h-[1.625rem] items-start gap-1.5 px-2 py-1 ${ROW_HOVER}`,
-    children: [
-      jsx('span', {
-        className: 'min-w-0 flex-1 truncate text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)',
-        title: str(claim.item),
-        children: str(claim.item) || 'unnamed item'
-      }),
-      jsx('span', { className: `shrink-0 tabular-nums ${INFO}`, children: ttl(claim.expires_in) })
-    ]
-  })
-}
+// ── the band: one line, always the same one line ────────────────────────────
 
-function NoteRow({ note }) {
-  return jsxs('div', {
-    className: `px-2 py-1 ${ROW_HOVER}`,
-    children: [
-      jsx('div', { className: `truncate font-mono ${INFO}`, children: str(note.key) || 'note' }),
-      jsx('div', {
-        className: 'line-clamp-2 text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)',
-        children: str(note.preview)
-      })
-    ]
-  })
-}
-
-// ---------------------------------------------------------------------------
-// The feed row. Clicking it expands the body in place; there is no clipboard
-// path anywhere on this surface.
-// ---------------------------------------------------------------------------
-
-function MessageRow({ message, viewer, expanded, onToggle }) {
-  const seq = num(message.seq)
-  const unread = seq > num(viewer.last_read) && str(message.sender_session) !== str(viewer.session)
-  const subject = str(message.subject)
-  const body = str(message.body)
-  const to = str(message.to)
-  const channel = str(message.channel)
-  const preview = !subject && body ? body.replace(/\s+/g, ' ').slice(0, 140) : ''
-
-  return jsxs('div', {
-    'data-seq': seq,
-    className: `border-b ${HAIRLINE}`,
-    children: [
-      jsxs('button', {
-        type: 'button',
-        'aria-expanded': expanded,
-        'aria-label': `Message ${seq} from ${str(message.sender) || 'unknown sender'}`,
-        onClick: onToggle,
-        className: `flex w-full min-w-0 items-start gap-2 px-2.5 py-1.5 text-left ${ROW_HOVER} ${FOCUS}`,
-        children: [
-          jsx('span', { className: `w-7 shrink-0 pt-px text-right font-mono tabular-nums ${INFO}`, children: `#${seq}` }),
-          jsx(Dot, { color: senderColor(message), className: 'mt-1.5' }),
-          jsxs('span', {
-            className: 'min-w-0 flex-1',
-            children: [
-              jsxs('span', {
-                className: 'flex min-w-0 items-center gap-1.5',
-                children: [
-                  jsx(KindChip, { kind: message.kind }),
-                  channel && channel !== 'main'
-                    ? jsx('span', {
-                        className: `shrink-0 rounded-full border px-1 ${HAIRLINE} ${INFO}`,
-                        title: `channel #${channel}`,
-                        children: `#${channel}`
-                      })
-                    : null,
-                  jsx('span', {
-                    className: 'min-w-0 truncate text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)',
-                    children: str(message.sender) || 'unknown'
-                  }),
-                  to ? jsx('span', { className: `shrink-0 ${INFO}`, title: to, children: `→ ${tail(to)}` }) : null,
-                  jsxs('span', {
-                    className: 'ml-auto flex shrink-0 items-center gap-1',
-                    children: [
-                      jsx('span', { className: `tabular-nums ${INFO}`, children: clock(message.ts || message.created_at) }),
-                      unread ? jsx(Dot, { tone: 'bg-(--ui-accent)' }) : null
-                    ]
-                  })
-                ]
-              }),
-              subject
-                ? jsx('span', { className: 'mt-0.5 block truncate text-[0.8125rem] leading-[1.35] text-foreground', children: subject })
-                : null,
-              preview ? jsx('span', { className: `mt-0.5 block truncate ${PREVIEW}`, children: preview }) : null
-            ]
-          })
-        ]
-      }),
-      expanded
-        ? jsx('div', {
-            className: 'pb-2 pl-[3.375rem] pr-3',
-            children: jsx('div', {
-              className: 'whitespace-pre-wrap break-words text-xs leading-[1.5] text-(--ui-text-secondary)',
-              children: body || 'This message has no body.'
-            })
-          })
-        : null
-    ]
-  })
-}
-
-// ---------------------------------------------------------------------------
-// The rail: agents, claims and notes — the board's side column.
-// ---------------------------------------------------------------------------
-
-function Rail({ board, dense, telemetry, onOpenLane }) {
-  const members = Array.isArray(board && board.members) ? board.members : []
-  const claims = Array.isArray(board && board.claims) ? board.claims : []
-  const notes = Array.isArray(board && board.notes) ? board.notes : []
-  // Per-member token economy, keyed the way the roster names a session.
-  const telFor = {}
-  if (telemetry && Array.isArray(telemetry.members)) {
-    for (const entry of telemetry.members) if (entry.session) telFor[entry.session] = entry.telemetry
-  }
-
-  return jsxs('aside', {
-    className: `${dense ? 'w-[10.75rem]' : 'w-[14rem]'} flex shrink-0 flex-col overflow-y-auto border-r ${HAIRLINE}`,
-    children: [
-      jsx(SectionHead, { label: 'agents', count: members.length }),
-      members.length === 0
-        ? jsx(Placeholder, { children: 'No agents yet' })
-        : members.map((member, index) =>
-            jsx(MemberRow, {
-              member,
-              tel: telFor[str(member.session) || str(member.child)],
-              onOpen: () => onOpenLane && onOpenLane(str(member.session) || str(member.child))
-            }, `${str(member.session) || str(member.child) || 'member'}:${index}`)
-          ),
-      jsx(Separator, { className: 'my-1' }),
-      jsx(SectionHead, { label: 'claims', count: claims.length }),
-      claims.length === 0
-        ? jsx(Placeholder, { children: 'No work claimed' })
-        : claims.map((claim, index) => jsx(ClaimRow, { claim }, str(claim.item) || `claim-${index}`)),
-      jsx(Separator, { className: 'my-1' }),
-      jsx(SectionHead, { label: 'notes', count: notes.length }),
-      notes.length === 0
-        ? jsx(Placeholder, { children: 'No notes yet' })
-        : notes.map((note, index) => jsx(NoteRow, { note }, str(note.key) || `note-${index}`))
-    ]
-  })
-}
-
-// ---------------------------------------------------------------------------
-// Feed toolbar: the two native filters and the shown count.
-// ---------------------------------------------------------------------------
-
-function FilterSelect({ label, value, onChange, options, width }) {
-  return jsxs(Select, {
-    value,
-    onValueChange: onChange,
-    children: [
-      jsx(SelectTrigger, { size: 'xs', 'aria-label': label, className: width, children: jsx(SelectValue, {}) }),
-      jsx(SelectContent, {
-        children: options.map(option => jsx(SelectItem, { value: option.value, children: option.label }, option.value))
-      })
-    ]
-  })
-}
-
-// ---------------------------------------------------------------------------
-// Footer: head seq and the moment the payload was generated.
-// ---------------------------------------------------------------------------
-
-function Footer({ board }) {
-  return jsxs('footer', {
-    className: `flex shrink-0 flex-wrap items-center gap-x-1.5 border-t ${HAIRLINE} px-2.5 py-1 ${INFO}`,
-    children: [
-      jsx('span', { className: 'tabular-nums', children: board ? `head #${num(board.head_seq)}` : 'head —' }),
-      jsx('span', { className: 'text-(--ui-text-quaternary)', children: '·' }),
-      jsx('span', { className: 'tabular-nums', children: board ? `updated ${clock(board.generated_at)}` : 'last update —' }),
-      jsx('span', {
-        className: 'ml-auto tabular-nums',
-        children: board ? `${num(board.counts && board.counts.messages)} messages` : 'no room in this session'
-      })
-    ]
-  })
-}
-
-// ---------------------------------------------------------------------------
-// The board itself. It always draws its chrome: header, rail, feed and footer
-// exist even when there is no room, no agent and no message.
-// ---------------------------------------------------------------------------
-
-function Board({ ctx, dense = false }) {
-  const [kind, setKind] = useState('all')
-  const [member, setMember] = useState('all')
-  const [q, setQ] = useState('')
-  const [older, setOlder] = useState(PAGE_SIZE)
-  const [expanded, setExpanded] = useState(null)
-  // A `#42` jump is two steps: widen the window in this render, then centre the
-  // row in the next one (the row does not exist until the feed has drawn it).
-  const [jump, setJump] = useState(null)
-  const [note, setNote] = useState('')
-  // null = live. A number is a seq cutoff: the board as it stood then, which is
-  // all a replay needs because every message carries its seq and its time.
-  const [replayAt, setReplayAt] = useState(null)
-  const [lane, setLane] = useState(null)
-  const feedRef = useRef(null)
-
-  // Reading a body is a still activity: a poll that re-slices the feed under
-  // the reader is worse than a board that is a few seconds old. Polling is
-  // paused for as long as a body is open and resumes the moment it closes.
-  const paused = Boolean(expanded)
-  const { viewer: focusedSession, query, board, offline } = useBoard(ctx, paused ? false : POLL_MS, paused)
-  const telemetry = useTelemetry(ctx, focusedSession)
-
-  // A session switch is a different room: drop the reading position with it,
-  // and never leave the poll paused on a row that belongs to the old board.
-  useEffect(() => {
-    setExpanded(null)
-    setOlder(PAGE_SIZE)
-    setQ('')
-    setJump(null)
-    setNote('')
-    setReplayAt(null)
-    setLane(null)
-  }, [focusedSession])
-
-  // Filters narrow the feed, so an open body can belong to a row they hide.
-  const changeKind = value => {
-    setKind(value)
-    setExpanded(null)
-  }
-  const changeMember = value => {
-    setMember(value)
-    setExpanded(null)
-  }
-
-  const data = query.data
-  // A transient poll failure must not erase a board that is still on screen
-  // (useBoard keeps it); the error surface is only for a board we never had.
-  const failed = !board && (Boolean(query.isError) || Boolean(data && data.ok === false && !isNoRoom(data)))
-  const loading = query.isLoading && !data
-
-  const members = Array.isArray(board && board.members) ? board.members : []
-  const messages = Array.isArray(board && board.messages) ? board.messages : []
-  const viewer = (board && board.viewer) || {}
-  const swarmId = str(board && board.swarm && board.swarm.id)
-  const messageKey = message => `${swarmId}:${num(message.seq)}`
-
-  const kinds = useMemo(() => {
-    const seen = new Set()
-    for (const message of messages) if (has(message.kind)) seen.add(str(message.kind))
-    return [{ value: 'all', label: 'all kinds' }, ...Array.from(seen).sort().map(value => ({ value, label: value }))]
-  }, [messages])
-
-  const senders = useMemo(() => {
-    const seen = new Set()
-    const rows = []
-    for (const entry of members) {
-      // An empty value would give SelectItem a value it cannot represent and
-      // two members with no session would collide on one key.
-      const session = str(entry.session).trim()
-      if (!session || seen.has(session)) continue
-      seen.add(session)
-      rows.push({ value: session, label: `${str(entry.role) || 'agent'} ${tail(session)}` })
-    }
-    return [{ value: 'all', label: 'all senders' }, ...rows]
-  }, [members])
-
-  const memberValue = senders.some(option => option.value === member) ? member : 'all'
-
-  const head = num(board && board.status && board.status.head_seq) || (messages.length ? num(messages[messages.length - 1].seq) : 0)
-  const inView = replayAt === null ? messages : messages.filter(message => num(message.seq) <= replayAt)
-  const needle = q.trim().toLowerCase()
-  const filtered = inView.filter(message => {
-    if (kind !== 'all' && str(message.kind) !== kind) return false
-    if (memberValue !== 'all' && str(message.sender_session) !== memberValue) return false
-    if (needle) {
-      // The same haystack the canvas searches, so `finding` or a file path both
-      // hit: seq, sender, kind, subject, body, addressee.
-      const hay = [message.seq, message.sender, message.kind, message.subject, message.body, message.to]
-        .map(str)
-        .join(' ')
-        .toLowerCase()
-      if (!hay.includes(needle)) return false
-    }
-    return true
-  })
-  const shown = filtered.slice(-older).reverse()
-  const olderCount = Math.max(0, filtered.length - older)
-  // /state hands back the newest FEED_LIMIT rows and counts.messages counts
-  // every row the room ever had. Past the limit "show older" has nothing left
-  // to fetch, so it says so instead of silently doing nothing.
-  const total = num(board && board.counts && board.counts.messages)
-  const windowed = messages.length >= FEED_LIMIT && total > messages.length
-  const closed = Boolean(board && board.status && board.status.closed)
-  const threads = (board && board.status && board.status.threads) || { items: [] }
-  const stalled = (board && board.status && board.status.stalled) || []
-
-  // `#42` (or a bare 42) is a jump, not a filter: the row may sit outside the
-  // kind/sender/text filters, so all three clear and the window grows to cover
-  // it. A seq the feed no longer carries says so instead of doing nothing.
-  function goTo(raw) {
-    const match = /^#?(\d+)$/.exec(str(raw).trim())
-    if (!match) return false
-    const seq = num(match[1])
-    if (!messages.some(message => num(message.seq) === seq)) {
-      setNote(`#${seq} is not in the newest ${messages.length} messages the board carries`)
-      return true
-    }
-    setQ('')
-    setKind('all')
-    setMember('all')
-    setOlder(Math.max(older, messages.length))
-    setExpanded(`${swarmId}:${seq}`)
-    setJump(seq)
-    setNote('')
-    return true
-  }
-
-  // Centre a jumped-to row once the feed has drawn it; if the payload no longer
-  // carries that seq, stop waiting and say so.
-  useEffect(() => {
-    if (jump === null || !board) return
-    const host = feedRef.current
-    const row = host && host.querySelector(`[data-seq="${jump}"]`)
-    if (row) {
-      row.scrollIntoView({ block: 'center' })
-      setJump(null)
-      return
-    }
-    if (!messages.some(message => num(message.seq) === jump)) {
-      setNote(`#${jump} is no longer in the board's window`)
-      setJump(null)
-    }
-  }, [jump, board, older, messages])
-
-  const subtitle = board
-    ? `${str(board.swarm.short)} · ${working(members)}/${living(members)} active${closed ? ' · closed' : ''}${stalled.length ? ` · ${stalled.length} stalled` : ''}${paused ? ' · paused' : ''}${offline ? ' · offline' : ''}`
-    : failed
-      ? 'board unavailable'
-      : loading
-        ? 'reading the board…'
-        : 'no room in this session'
-
-  const header = jsxs('header', {
-    className: `flex shrink-0 items-center gap-2 border-b ${HAIRLINE} ${dense ? 'h-8 px-2.5' : 'h-11 px-4'}`,
-    children: [
-      jsx('span', { className: `${dense ? 'text-[0.8125rem]' : 'text-sm'} font-medium text-foreground`, children: 'swarm' }),
-      jsx('span', { className: 'min-w-0 truncate text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)', children: subtitle }),
-      jsx('span', { className: 'flex-1' }),
-      board && head > 0 && !dense
-        ? jsxs('span', {
-            className: 'flex shrink-0 items-center gap-1',
-            children: [
-              jsx('button', {
-                type: 'button',
-                className: `rounded px-1 text-[0.625rem] font-semibold uppercase tracking-[0.12em] ${FOCUS} ${
-                  replayAt === null ? 'text-(--ui-text-secondary)' : 'text-(--ui-accent)'
-                }`,
-                title: replayAt === null ? 'Replay the board from a point in time' : 'Back to live',
-                onClick: () => setReplayAt(replayAt === null ? head : null),
-                children: replayAt === null ? 'replay' : 'live'
-              }),
-              replayAt === null
-                ? null
-                : jsxs('span', {
-                    className: 'flex items-center gap-1',
-                    children: [
-                      jsx('input', {
-                        type: 'range',
-                        min: 1,
-                        max: Math.max(1, head),
-                        value: replayAt,
-                        'aria-label': 'Replay position',
-                        className: 'h-1 w-24 accent-(--ui-accent)',
-                        onChange: event => setReplayAt(Math.max(1, num(event.target.value)))
-                      }),
-                      jsx('span', {
-                        className: `tabular-nums ${INFO}`,
-                        children: `#${replayAt}/${head}`
-                      })
-                    ]
-                  })
-            ]
-          })
-        : null,
-      board && num(viewer.unread) > 0
-        ? jsxs('span', {
-            className: 'flex shrink-0 items-center gap-1 text-[0.6875rem] text-(--ui-text-secondary)',
-            children: [jsx(Dot, { tone: 'bg-(--ui-accent)' }), `${num(viewer.unread)} unread`]
-          })
-        : null
-    ]
-  })
-
-  if (lane) {
-    const member = members.find(m => (str(m.session) || str(m.child)) === lane) || null
-    return jsx(LanePane, { ctx, session: lane, member, viewer, onBack: () => setLane(null) })
-  }
-
-  let body
-
-  if (failed) {
-    body = jsxs('div', {
-      className: 'flex min-h-0 flex-1 flex-col',
-      children: [
-        jsxs('div', {
-          className: 'flex flex-1 flex-col items-center justify-center gap-3 p-4',
-          children: [
-            jsx(EmptyState, {
-              title: 'Swarm board unavailable',
-              description:
-                'The plugin could not read its board server. Enable the swarm plugin’s board_server option, open a new chat, then try again.'
-            }),
-            jsx(Button, { size: 'xs', variant: 'secondary', onClick: () => query.refetch(), children: 'Try again' })
-          ]
-        }),
-        jsx(Footer, { board: null })
-      ]
-    })
-  } else {
-    body = jsxs('div', {
-      className: 'flex min-h-0 flex-1',
-      children: [
-        jsx(Rail, { board, dense, telemetry, onOpenLane: setLane }),
-        jsxs('div', {
-          className: 'flex min-w-0 flex-1 flex-col',
-          children: [
-            jsxs('div', {
-              className: `flex shrink-0 flex-wrap items-center gap-1.5 border-b ${HAIRLINE} px-2.5 py-1.5`,
-              children: [
-                jsx(SearchField, {
-                  'aria-label': 'Search the board, or type #42 to jump to a message',
-                  placeholder: dense ? 'search or #42' : 'search, or #42 to jump',
-                  value: q,
-                  className: dense ? 'h-6 w-[8rem]' : 'h-7 w-[14rem]',
-                  onChange: value => {
-                    setQ(value)
-                    setOlder(PAGE_SIZE)
-                    setExpanded(null)
-                    setNote('')
-                  },
-                  onKeyDown: event => {
-                    if (event.key === 'Enter' && goTo(q)) event.preventDefault()
-                  }
-                }),
-                jsx(FilterSelect, {
-                  label: 'Filter by message kind',
-                  value: kind,
-                  onChange: changeKind,
-                  options: kinds,
-                  width: dense ? 'w-[6.5rem]' : 'w-[8rem]'
-                }),
-                jsx(FilterSelect, {
-                  label: 'Filter by sender',
-                  value: memberValue,
-                  onChange: changeMember,
-                  options: senders,
-                  width: dense ? 'w-[7.5rem]' : 'w-[9rem]'
-                }),
-                jsx('span', { className: 'flex-1' }),
-                note
-                  ? jsx('span', {
-                      className: `min-w-0 truncate ${INFO} text-(--ui-warning)`,
-                      title: note,
-                      children: note
-                    })
-                  : null,
-                jsx('span', {
-                  className: `shrink-0 tabular-nums ${INFO}`,
-                  children: board ? `${shown.length} of ${filtered.length}` : '0 messages'
-                })
-              ]
-            }),
-            threads.items && threads.items.length
-              ? jsx('div', {
-                  className: `flex flex-wrap items-center gap-1 border-b px-2 ${HAIRLINE} ${dense ? 'py-1' : 'py-1.5'}`,
-                  'aria-label': 'Plan threads',
-                  children: threads.items.slice(0, 8).map(thread =>
-                    jsxs('span', {
-                      key: thread.id,
-                      title: `${thread.title || thread.id} · ${thread.owner || 'unowned'} · ${thread.state}`,
-                      className: `inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 ${HAIRLINE}`,
-                      children: [
-                        jsx('span', {
-                          className: `size-1.5 shrink-0 rounded-full ${
-                            thread.state === 'done'
-                              ? 'bg-(--ui-success)'
-                              : thread.state === 'blocked'
-                                ? 'bg-(--ui-warning)'
-                                : thread.state === 'active'
-                                  ? 'bg-(--ui-accent)'
-                                  : 'bg-(--ui-text-tertiary)'
-                          }`
-                        }),
-                        jsx('span', {
-                          className: `max-w-[9rem] truncate ${INFO}`,
-                          children: thread.title || thread.id
-                        })
-                      ]
-                    }, thread.id)
-                  )
-                })
-              : null,
-            jsxs('div', {
-              ref: feedRef,
-              className: 'min-h-0 flex-1 overflow-y-auto',
-              children: [
-                olderCount > 0
-                  ? jsx('button', {
-                      type: 'button',
-                      onClick: () => setOlder(value => value + PAGE_SIZE),
-                      className: `w-full border-b ${HAIRLINE} px-2.5 py-1 text-left text-[0.6875rem] text-(--ui-text-secondary) ${ROW_HOVER} hover:text-foreground ${FOCUS}`,
-                      children: `show older (${olderCount})`
-                    })
-                  : windowed
-                    ? jsx('button', {
-                        type: 'button',
-                        disabled: true,
-                        title: `the board feed carries its newest ${FEED_LIMIT} messages`,
-                        className: `w-full cursor-not-allowed border-b ${HAIRLINE} px-2.5 py-1 text-left text-[0.6875rem] text-(--ui-text-secondary)`,
-                        children: `newest ${messages.length} of ${total} · older messages are on the board page`
-                      })
-                    : null,
-                loading
-                  ? jsxs('div', {
-                      className: 'flex flex-col gap-2 px-2.5 py-3',
-                      children: [
-                        jsx(Skeleton, { className: 'h-2.5 w-3/4' }),
-                        jsx(Skeleton, { className: 'h-2.5 w-1/2' }),
-                        jsx(Skeleton, { className: 'h-2.5 w-2/3' })
-                      ]
-                    })
-                  : shown.length > 0
-                    ? shown.map(message => {
-                        const id = messageKey(message)
-                        return jsx(
-                          MessageRow,
-                          {
-                            message,
-                            viewer,
-                            expanded: expanded === id,
-                            onToggle: () => setExpanded(value => (value === id ? null : id))
-                          },
-                          id
-                        )
-                      })
-                    : jsxs('div', {
-                        className: 'px-2.5 py-6',
-                        children: [
-                          jsx('p', {
-                            className: 'text-[0.6875rem] leading-[1.5] text-(--ui-text-secondary)',
-                            children:
-                              messages.length > 0
-                                ? 'No messages match this search and these filters'
-                                : 'Messages appear here when the coordinator and specialists start mailing'
-                          }),
-                          messages.length === 0
-                            ? jsxs('p', {
-                                className: `mt-2 flex items-center gap-1.5 ${INFO}`,
-                                children: [
-                                  jsx('span', { className: 'size-1 rounded-full bg-(--ui-text-tertiary)' }),
-                                  'ask the primary agent to run a wave'
-                                ]
-                              })
-                            : null
-                        ]
-                      })
-              ]
-            }),
-            jsx(Footer, { board })
-          ]
-        })
-      ]
-    })
-  }
-
-  return jsxs('section', {
-    'aria-label': 'Swarm board',
-    className: 'flex h-full min-h-0 flex-col text-foreground',
-    children: [header, jsx(TelemetryStrip, { telemetry, dense }), body]
-  })
-}
-
-// ---------------------------------------------------------------------------
-// Status-bar chip — the same read, one component smaller. It mounts the same
-// hook as the page, so it shares one cache entry (and one poll) with the board
-// instead of opening a third observer on its own key.
-// ---------------------------------------------------------------------------
-
-function Chip({ ctx }) {
-  const { query, board, offline } = useBoard(ctx, CHIP_MS)
-
-  const data = query.data
-  const members = Array.isArray(board && board.members) ? board.members : []
-  const off = !board && (Boolean(query.isError) || Boolean(data && data.ok === false && !isNoRoom(data)))
-  const active = working(members)
-  const unread = num(board && board.viewer && board.viewer.unread)
-  const label = off ? 'swarm off' : !board ? 'swarm idle' : active > 0 ? `${active} working` : 'swarm idle'
-  const detail = off
-    ? 'no swarm state, or the board server is not running'
-    : board
-      ? `swarm ${str(board.swarm.short)} · ${active}/${living(members)} active · ${unread} unread${offline ? ' · offline' : ''}`
-      : 'no room in this session'
+function Band({ t, data, expanded, onToggle, offline }) {
+  const counts = data.counts || {}
+  const active = Number(counts.active) || 0
+  const total = Number(counts.members) || 0
+  const unread = Number((data.viewer || {}).unread) || 0
+  const short = (data.swarm || {}).short || ''
 
   return jsxs('button', {
     type: 'button',
-    title: detail,
-    'aria-label': `Swarm: ${detail}`,
-    className: `inline-flex h-full items-center gap-1 px-1.5 text-[0.6875rem] text-(--ui-text-tertiary) hover:text-foreground ${FOCUS}`,
-    onClick: () => {
-      haptic('tap')
-      if (typeof host.navigate === 'function') host.navigate(ROUTE)
-    },
-    children: [
-      jsx(Dot, {
-        tone: off
-          ? 'bg-(--ui-text-quaternary)'
-          : active > 0
-            ? 'bg-(--ui-success)'
-            : unread > 0
-              ? 'bg-(--ui-accent)'
-              : 'bg-(--ui-text-quaternary)'
+    className: 'hsw-band',
+    'aria-expanded': expanded,
+    'aria-controls': `hsw-panel-${short}`,
+    'aria-label': t('band.label', short, active, total),
+    onClick: onToggle,
+    'data-state': expanded ? 'open' : 'closed',
+    children: K(
+
+      jsx(StatusDot, { tone: active > 0 ? 'good' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }),
+      jsx('span', { className: 'hsw-band-title', children: t('band.title') }),
+      jsx('span', { className: 'hsw-mono hsw-band-room', children: short }),
+      jsx('span', {
+        className: 'hsw-band-count',
+        children: active > 0 ? t('band.active', active, total) : t('band.idle', total)
       }),
-      jsx('span', { children: unread > 0 && board ? `${label} · ${unread}` : label })
-    ]
+      unread > 0 ? jsx('span', { className: 'hsw-pill', title: t('band.unread', unread), children: unread }) : null,
+      offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }) : null,
+      jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' })
+    
+      )
   })
 }
+
+// ── panel chrome ────────────────────────────────────────────────────────────
+
+function Head({ t, data, tab, onTab, onClose }) {
+  const counts = data.counts || {}
+  const n = name =>
+    Number(counts[name === 'agents' ? 'members' : name === 'feed' ? 'messages' : name]) || 0
+
+  return jsxs('header', {
+    className: 'hsw-head',
+    children: K(
+
+      jsx(StatusDot, {
+        tone: Number(counts.active) > 0 ? 'good' : 'muted',
+        className: 'hsw-head-dot',
+        'aria-hidden': 'true'
+      }),
+      jsx('span', { className: 'hsw-head-title', children: t('panel.title') }),
+      jsx('span', { className: 'hsw-mono', children: (data.swarm || {}).short || '' }),
+      jsxs('span', {
+        className: 'hsw-head-counts',
+        children: K(
+          t('panel.counts', Number(counts.active) || 0, Number(counts.members) || 0),
+          jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }),
+          t('panel.messages', count(counts.messages))
+        
+      )
+      }),
+      jsx('div', {
+        className: 'hsw-tabs',
+        role: 'tablist',
+        'aria-label': t('panel.tabs'),
+        children: TABS.map(name =>
+          jsx(
+            'button',
+            {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': tab === name,
+              className: cn('hsw-tab', tab === name && 'is-on'),
+              onClick: () => onTab(name),
+              children: K(
+                jsx('span', { children: t(`tab.${name}`) }),
+                n(name) ? jsx('span', { className: 'hsw-tab-n', children: count(n(name)) }) : null
+              
+      )
+            },
+            name
+          )
+        )
+      }),
+      jsx('button', {
+        type: 'button',
+        className: 'hsw-icon-btn',
+        onClick: onClose,
+        'aria-label': t('panel.close'),
+        title: t('panel.close'),
+        children: '✕'
+      })
+    
+      )
+  })
+}
+
+function Foot({ t, data, updatedAt }) {
+  const status = data.status || {}
+  return jsxs('footer', {
+    className: 'hsw-foot',
+    children: K(
+
+      jsx('span', { children: t('foot.head', Number(data.head_seq) || 0) }),
+      jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }),
+      jsx('span', { children: t('foot.updated', updatedAt) }),
+      jsx('span', { className: 'hsw-foot-right', children: t('foot.status', status.run_status || 'empty') })
+    
+      )
+  })
+}
+
+// ── agents: the roster, and one lane's own conversation ────────────────────
+
+function LaneDetail({ t, ctx, viewer, member, onBack }) {
+  const q = useLane(ctx, viewer, member.session)
+  const items = ((q.data || {}).items || []).slice().reverse()
+  const name = (q.data || {}).name || label(member)
+
+  return jsxs('section', {
+    className: 'hsw-lane',
+    'aria-label': name,
+    children: K(
+
+      jsxs('div', {
+        className: 'hsw-lane-head',
+        children: K(
+          jsx('button', {
+            type: 'button',
+            className: 'hsw-icon-btn',
+            onClick: onBack,
+            'aria-label': t('lane.back'),
+            title: t('lane.back'),
+            children: '‹'
+          }),
+          jsx('span', { className: 'hsw-lane-name', children: name }),
+          jsx(StatusDot, { tone: toneOf(member), 'aria-hidden': 'true' }),
+          jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }),
+          (q.data || {}).model ? jsx('span', { className: 'hsw-mono hsw-muted', children: (q.data || {}).model }) : null
+        
+      )
+      }),
+      (q.data || {}).goal ? jsx('p', { className: 'hsw-lane-goal', children: (q.data || {}).goal }) : null,
+      jsx('div', {
+        className: 'hsw-lane-body',
+        children: q.isError
+          ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: t('lane.errorHint') })
+          : items.length
+            ? items.map(item =>
+                jsxs(
+                  'div',
+                  {
+                    className: cn('hsw-msg', item.role === 'user' && 'is-user'),
+                    children: K(
+                      jsxs('div', {
+                        className: 'hsw-msg-meta',
+                        children: K(
+                          jsx('span', { className: 'hsw-msg-role', children: item.tool || item.role || '' }),
+                          jsx('span', { className: 'hsw-muted', children: clockOf(item.ts) })
+                        
+      )
+                      }),
+                      jsx('div', { className: 'hsw-msg-text', children: String(item.text || '') })
+                    
+      )
+                  },
+                  String(item.id)
+                )
+              )
+            : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') })
+      })
+    
+      )
+  })
+}
+
+function Agents({ t, ctx, viewer, data, selected, onSelect }) {
+  const [query, setQuery] = useState('')
+  const members = data.members || []
+  const q = query.trim().toLowerCase()
+
+  const rows = useMemo(() => {
+    if (!q) return members
+    return members.filter(m =>
+      [label(m), m.role, m.kind, m.goal].some(v => String(v || '').toLowerCase().includes(q))
+    )
+  }, [members, q])
+
+  const member = members.find(m => m.session === selected) || null
+
+  return jsx('div', {
+    className: 'hsw-agents',
+    children: K(
+
+      jsx(PanelList, {
+        className: 'hsw-list',
+        searchValue: query,
+        onSearchChange: setQuery,
+        searchPlaceholder: t('agents.search'),
+        searchLabel: t('agents.search'),
+        children: rows.length
+          ? rows.map(m =>
+              jsx(
+                PanelListRow,
+                {
+                  active: m.session === selected,
+                  lead: jsx(StatusDot, { tone: toneOf(m), 'aria-hidden': 'true' }),
+                  title: jsxs('span', {
+                    className: 'hsw-row-title',
+                    children: K(
+                      jsx('span', { className: 'hsw-row-name', children: label(m) }),
+                      m.kind ? jsx('span', { className: 'hsw-row-kind', children: m.kind }) : null
+                    
+      )
+                  }),
+                  meta: jsxs('span', {
+                    className: 'hsw-row-meta',
+                    children: K(
+                      Number(m.unread) > 0 ? jsx('span', { className: 'hsw-pill', children: Number(m.unread) }) : null,
+                      jsx('span', { children: m.last_seen_s != null ? ago(m.last_seen_s) : '' })
+                    
+      )
+                  }),
+                  onSelect: () => onSelect(m),
+                  rowKey: m.session
+                },
+                m.session
+              )
+            )
+          : jsx(PanelEmpty, { icon: 'search', title: t('agents.noMatch'), description: t('agents.noMatchHint') })
+      }),
+      member
+        ? jsx(LaneDetail, { t, ctx, viewer, member, onBack: () => onSelect(null) })
+        : jsx('div', {
+            className: 'hsw-detail',
+            children: jsx(PanelEmpty, { icon: 'person', title: t('agents.pick'), description: t('agents.pickHint') })
+          })
+    
+      )
+  })
+}
+
+// ── feed / claims / notes ───────────────────────────────────────────────────
+
+function Feed({ t, data }) {
+  const [query, setQuery] = useState('')
+  const [sender, setSender] = useState('all')
+  const messages = data.messages || []
+
+  const senders = useMemo(() => {
+    const seen = new Map()
+    for (const m of messages) {
+      const sid = String(m.sender_session || '')
+      if (!sid || seen.has(sid)) continue
+      seen.set(sid, String(m.sender_role || m.sender || sid.slice(-6)))
+    }
+    return [...seen.entries()]
+  }, [messages])
+
+  const q = query.trim().toLowerCase()
+  const rows = messages.filter(m => {
+    if (sender !== 'all' && String(m.sender_session || '') !== sender) return false
+    if (!q) return true
+    return `${m.sender_role || ''} ${m.sender || ''} ${m.subject || ''} ${m.body || ''}`.toLowerCase().includes(q)
+  })
+
+  return jsxs('div', {
+    className: 'hsw-feed',
+    children: K(
+
+      jsxs('div', {
+        className: 'hsw-toolbar',
+        children: K(
+          jsx(SearchField, {
+            value: query,
+            onChange: setQuery,
+            placeholder: t('feed.search'),
+            'aria-label': t('feed.search'),
+            containerClassName: 'hsw-search'
+          }),
+          jsx('label', {
+            className: 'hsw-filter',
+            children: K(
+              jsx('span', { className: 'hsw-sr', children: t('feed.sender') }),
+              jsxs('select', {
+                className: 'hsw-select',
+                value: sender,
+                onChange: e => setSender(e.target.value),
+                children: K(
+                  jsx('option', { value: 'all', children: t('feed.all') }),
+                  senders.map(([sid, name]) => jsx('option', { value: sid, children: name }, sid))
+                
+      )
+              })
+            
+      )
+          })
+        
+      )
+      }),
+      jsx('div', {
+        className: 'hsw-feed-body',
+        children: rows.length
+          ? rows
+              .slice()
+              .reverse()
+              .map(m =>
+                jsxs(
+                  'article',
+                  {
+                    className: cn('hsw-feed-row', `is-${String(m.kind || 'message')}`),
+                    children: K(
+                      jsxs('div', {
+                        className: 'hsw-feed-meta',
+                        children: K(
+                          jsx('span', { className: 'hsw-feed-from', children: String(m.sender_role || m.sender || '') }),
+                          m.to ? jsx('span', { className: 'hsw-muted', children: `→ ${m.to}` }) : null,
+                          m.kind ? jsx('span', { className: 'hsw-chip', children: String(m.kind) }) : null,
+                          jsx('span', { className: 'hsw-muted hsw-feed-time', children: clockOf(m.ts) })
+                        
+      )
+                      }),
+                      m.subject ? jsx('div', { className: 'hsw-feed-subject', children: String(m.subject) }) : null,
+                      jsx('div', { className: 'hsw-feed-text', children: String(m.body || '') })
+                    
+      )
+                  },
+                  String(m.seq)
+                )
+              )
+          : jsx(PanelEmpty, { icon: 'comment', title: t('feed.empty'), description: t('feed.emptyHint') })
+      }),
+      jsx('div', { className: 'hsw-sr', 'aria-live': 'polite', children: t('feed.live', rows.length) })
+    
+      )
+  })
+}
+
+function Claims({ t, data }) {
+  const claims = data.claims || []
+  if (!claims.length)
+    return jsx(PanelEmpty, { icon: 'lock', title: t('claims.empty'), description: t('claims.emptyHint') })
+  return jsx('div', {
+    className: 'hsw-rows',
+    children: claims.map(c =>
+      jsxs(
+        'div',
+        {
+          className: 'hsw-row',
+          children: K(
+
+            jsx('span', { className: 'hsw-row-name', children: String(c.item || '') }),
+            jsx('span', { className: 'hsw-muted', children: String(c.holder || '') }),
+            jsx('span', { className: 'hsw-row-meta', children: ago(c.expires_in) })
+          
+      )
+        },
+        String(c.item)
+      )
+    )
+  })
+}
+
+function Notes({ t, data }) {
+  const notes = data.notes || []
+  if (!notes.length)
+    return jsx(PanelEmpty, { icon: 'note', title: t('notes.empty'), description: t('notes.emptyHint') })
+  return jsx('div', {
+    className: 'hsw-rows',
+    children: notes
+      .slice()
+      .reverse()
+      .map(n =>
+        jsxs(
+          'div',
+          {
+            className: 'hsw-row hsw-row-block',
+            children: K(
+
+              jsxs('div', {
+                className: 'hsw-row-head',
+                children: K(
+                  jsx('span', { className: 'hsw-mono', children: String(n.key || '') }),
+                  jsx('span', { className: 'hsw-muted', children: clockOf(n.ts) })
+                
+      )
+              }),
+              jsx('div', { className: 'hsw-row-text', children: String(n.preview || '') })
+            
+      )
+          },
+          String(n.key)
+        )
+      )
+  })
+}
+
+// ── the panel ───────────────────────────────────────────────────────────────
+
+function Panel({ t, ctx, viewer, data, tab, onTab, onClose }) {
+  const [selected, setSelected] = useState(null)
+  const ref = useRef(null)
+
+  // Esc closes, and from a lane it returns to the roster first: one cancel
+  // gesture does one thing.
+  useEffect(() => {
+    const onKey = event => {
+      if (event.key !== 'Escape') return
+      if (selected) {
+        event.stopPropagation()
+        setSelected(null)
+        return
+      }
+      onClose()
+    }
+    const node = ref.current
+    if (!node) return undefined
+    node.addEventListener('keydown', onKey)
+    return () => node.removeEventListener('keydown', onKey)
+  }, [selected, onClose])
+
+  const body =
+    tab === 'agents'
+      ? jsx(Agents, { t, ctx, viewer, data, selected, onSelect: m => setSelected(m ? m.session : null) })
+      : tab === 'feed'
+        ? jsx(Feed, { t, data })
+        : tab === 'claims'
+          ? jsx(Claims, { t, data })
+          : jsx(Notes, { t, data })
+
+  return jsxs('section', {
+    ref,
+    id: `hsw-panel-${(data.swarm || {}).short || 'room'}`,
+    className: 'hsw-panel',
+    role: 'region',
+    'aria-label': t('panel.label'),
+    children: K(
+
+      jsx(Head, { t, data, tab, onTab, onClose }),
+      jsx('div', { className: 'hsw-body', children: body }),
+      jsx(Foot, { t, data, updatedAt: 0 })
+    
+      )
+  })
+}
+
+// ── the contribution itself ────────────────────────────────────────────────
+
+function SwarmSurface({ ctx }) {
+  const t = usePluginI18n(ID)
+  const { sessionId, storedSessionId } = useComposerSession()
+  const viewer = sessionId || ''
+  const uiKey = storedSessionId || viewer
+  const ui = useValue($ui)
+  const expanded = Boolean(uiKey && ui.expanded[uiKey])
+  const tab = (uiKey && ui.tab[uiKey]) || 'agents'
+  const query = useSwarm(ctx, viewer)
+  const data = query.data && query.data.ok === true ? query.data : null
+
+  const onToggle = useCallback(() => {
+    if (!uiKey) return
+    setExpanded(uiKey, !expanded)
+  }, [uiKey, expanded])
+
+  const onClose = useCallback(() => {
+    if (!uiKey) return
+    setExpanded(uiKey, false)
+  }, [uiKey])
+
+  // No session (fresh draft), no room in this session, or no board answering:
+  // the surface does not exist. A truthful empty chat beats a dead widget.
+  if (!viewer || !data) return null
+
+  return jsxs('div', {
+    className: 'hsw-root',
+    'data-swarm-surface': (data.swarm || {}).short || '',
+    children: K(
+
+      expanded
+        ? jsx(Panel, { t, ctx, viewer, data, tab, onTab: name => setTab(uiKey, name), onClose })
+        : null,
+      jsx(Band, { t, data, expanded, onToggle, offline: Boolean(query.isError) })
+    
+      )
+  })
+}
+
+// ── styles: disk plugins are not Tailwind-scanned, so the layout ships here ──
+
+const CSS = `
+.hsw-root{display:flex;flex-direction:column;gap:6px;width:100%}
+.hsw-mono{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.72rem;color:var(--ui-text-tertiary)}
+.hsw-muted{color:var(--ui-text-tertiary)}
+.hsw-sep{color:var(--ui-text-quaternary)}
+.hsw-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+
+.hsw-band{display:flex;align-items:center;gap:8px;width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;text-align:left;cursor:pointer;transition:background-color .1s ease,color .1s ease,border-color .1s ease}
+.hsw-band:hover{background:var(--ui-row-hover-background);color:var(--ui-text-secondary)}
+.hsw-band:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-band[data-state="open"]{background:var(--ui-bg-elevated);border-color:var(--ui-stroke-tertiary);color:var(--ui-text-primary)}
+.hsw-band-dot{flex:none}
+.hsw-band-title{font-weight:600;letter-spacing:.01em;color:var(--ui-text-secondary)}
+.hsw-band[data-state="open"] .hsw-band-title{color:var(--ui-text-primary)}
+.hsw-band-room{flex:none}
+.hsw-band-count{flex:none;color:var(--ui-text-tertiary)}
+.hsw-band-offline{color:var(--ui-yellow,#d9a441)}
+.hsw-band-caret{margin-left:auto;color:var(--ui-text-quaternary);font-size:.8rem}
+
+.hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .3rem;border-radius:999px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.62rem;font-weight:700;line-height:1}
+
+.hsw-panel{display:flex;flex-direction:column;min-height:0;max-height:min(46vh,420px);border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:var(--ui-bg-elevated);box-shadow:var(--shadow-nous,0 12px 32px rgba(0,0,0,.28));overflow:hidden;container-type:inline-size}
+.hsw-head{display:flex;align-items:center;gap:8px;min-height:34px;padding:0 8px 0 10px;border-bottom:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-card)}
+.hsw-head-dot{flex:none}
+.hsw-head-title{font-size:.76rem;font-weight:650;color:var(--ui-text-primary)}
+.hsw-head-counts{font-size:.7rem;color:var(--ui-text-tertiary);white-space:nowrap}
+.hsw-tabs{display:flex;align-items:center;gap:2px;margin-left:auto;padding:2px;border-radius:8px;background:var(--ui-bg-tertiary)}
+.hsw-tab{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.7rem;font-weight:550;cursor:pointer}
+.hsw-tab:hover{color:var(--ui-text-secondary)}
+.hsw-tab.is-on{background:var(--ui-bg-elevated);color:var(--ui-text-primary);box-shadow:0 1px 2px rgba(0,0,0,.18)}
+.hsw-tab:focus-visible{outline:2px solid var(--ui-accent);outline-offset:-1px}
+.hsw-tab-n{padding:0 .28rem;border-radius:5px;background:var(--ui-bg-quaternary);font-size:.62rem;color:var(--ui-text-tertiary)}
+.hsw-tab.is-on .hsw-tab-n{background:var(--ui-bg-tertiary);color:var(--ui-text-secondary)}
+.hsw-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.72rem;cursor:pointer}
+.hsw-icon-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-icon-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+
+.hsw-body{display:flex;min-height:0;flex:1;overflow:hidden}
+.hsw-agents{display:flex;min-height:0;flex:1;gap:8px;padding:6px 8px}
+.hsw-list{min-height:0}
+.hsw-detail{display:flex;min-width:0;flex:1;align-items:center;justify-content:center;border-left:1px solid var(--ui-stroke-tertiary)}
+.hsw-row-title{display:flex;align-items:baseline;gap:6px;min-width:0}
+.hsw-row-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-primary)}
+.hsw-row-kind{flex:none;font-size:.62rem;color:var(--ui-text-quaternary)}
+.hsw-row-meta{display:inline-flex;align-items:center;gap:5px;font-size:.64rem;color:var(--ui-text-tertiary)}
+
+.hsw-lane{display:flex;min-width:0;flex:1;flex-direction:column;padding-left:8px;border-left:1px solid var(--ui-stroke-tertiary)}
+.hsw-lane-head{display:flex;align-items:center;gap:7px;min-height:28px;font-size:.72rem;color:var(--ui-text-secondary)}
+.hsw-lane-name{font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-lane-goal{margin:0 0 6px;font-size:.7rem;line-height:1.4;color:var(--ui-text-tertiary);max-height:2.8em;overflow:hidden}
+.hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:6px;overflow-y:auto;overscroll-behavior:contain;padding:2px 2px 8px}
+.hsw-msg{display:flex;flex-direction:column;gap:2px;padding:5px 7px;border-radius:7px;background:var(--ui-bg-secondary)}
+.hsw-msg.is-user{background:var(--ui-bg-tertiary)}
+.hsw-msg-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:.62rem;color:var(--ui-text-quaternary)}
+.hsw-msg-role{font-family:var(--dt-font-mono,monospace);color:var(--ui-text-tertiary)}
+.hsw-msg-text{font-size:.7rem;line-height:1.45;color:var(--ui-text-secondary);white-space:pre-wrap;word-break:break-word;max-height:12em;overflow:hidden}
+
+.hsw-feed{display:flex;min-height:0;flex:1;flex-direction:column}
+.hsw-toolbar{display:flex;align-items:center;gap:6px;padding:6px 8px;border-bottom:1px solid var(--ui-stroke-tertiary)}
+.hsw-search{flex:1;min-width:0}
+.hsw-filter{display:inline-flex;flex:none}
+.hsw-select{height:24px;max-width:11rem;padding:0 6px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-input);color:var(--ui-text-secondary);font-size:.7rem}
+.hsw-select:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-feed-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:4px;overflow-y:auto;overscroll-behavior:contain;padding:6px 8px 10px}
+.hsw-feed-row{display:flex;flex-direction:column;gap:2px;padding:5px 7px;border-radius:7px;background:var(--ui-bg-secondary)}
+.hsw-feed-meta{display:flex;align-items:center;gap:6px;font-size:.62rem;color:var(--ui-text-tertiary)}
+.hsw-feed-from{font-family:var(--dt-font-mono,monospace);color:var(--ui-text-secondary)}
+.hsw-chip{padding:0 .3rem;border-radius:4px;background:var(--ui-bg-quaternary);font-size:.58rem;letter-spacing:.02em;text-transform:uppercase;color:var(--ui-text-tertiary)}
+.hsw-feed-time{margin-left:auto}
+.hsw-feed-subject{font-size:.7rem;font-weight:600;color:var(--ui-text-primary)}
+.hsw-feed-text{font-size:.7rem;line-height:1.4;color:var(--ui-text-secondary);white-space:pre-wrap;word-break:break-word;max-height:6.5em;overflow:hidden}
+
+.hsw-rows{display:flex;min-height:0;flex:1;flex-direction:column;gap:2px;overflow-y:auto;overscroll-behavior:contain;padding:6px 8px 10px}
+.hsw-row{display:flex;align-items:center;gap:8px;min-height:26px;padding:0 7px;border-radius:6px;font-size:.72rem;color:var(--ui-text-secondary)}
+.hsw-row:hover{background:var(--ui-row-hover-background)}
+.hsw-row-block{flex-direction:column;align-items:stretch;gap:2px;padding:6px 7px}
+.hsw-row-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.hsw-row-text{font-size:.7rem;line-height:1.4;color:var(--ui-text-tertiary);max-height:4.5em;overflow:hidden;white-space:pre-wrap;word-break:break-word}
+
+.hsw-foot{display:flex;align-items:center;gap:6px;min-height:24px;padding:0 10px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.64rem;color:var(--ui-text-quaternary);background:var(--ui-bg-card)}
+.hsw-foot-right{margin-left:auto}
+
+@container (max-width: 460px){
+  .hsw-agents{flex-direction:column;gap:6px}
+  .hsw-list{max-height:38%}
+  .hsw-lane{border-left:0;padding-left:0}
+  .hsw-head-counts{display:none}
+  .hsw-tab{padding:0 6px}
+  .hsw-tab-n{display:none}
+}
+@media (prefers-reduced-motion: reduce){
+  .hsw-band{transition:none}
+}
+`
+
+const STYLE_ID = 'hermes-swarm-surface'
+
+function ensureStyle(onDispose) {
+  if (typeof document === 'undefined') return
+  if (document.getElementById(STYLE_ID)) return
+  const el = document.createElement('style')
+  el.id = STYLE_ID
+  el.textContent = CSS
+  document.head.appendChild(el)
+  onDispose(() => el.remove())
+}
+
+// ── strings ────────────────────────────────────────────────────────────────
+
+const EN = {
+  band: {
+    title: 'Swarm',
+    label: (room, active, total) => `Swarm ${room}: ${active} of ${total} agents active. Open the swarm panel.`,
+    active: (active, total) => `${active}/${total} active`,
+    idle: total => `${total} idle`,
+    unread: n => `${n} unread`,
+    offline: 'offline'
+  },
+  panel: {
+    title: 'Swarm',
+    label: 'Swarm panel for this session',
+    tabs: 'Swarm views',
+    counts: (active, total) => `${active}/${total} agents`,
+    messages: n => `${n} messages`,
+    close: 'Close the swarm panel'
+  },
+  tab: { agents: 'Agents', feed: 'Feed', claims: 'Claims', notes: 'Notes' },
+  state: {
+    active: 'working',
+    idle: 'idle',
+    sleeping: 'asleep',
+    done: 'done',
+    departed: 'departed',
+    unknown: 'unknown'
+  },
+  agents: {
+    search: 'Filter agents',
+    noMatch: 'No agent matches',
+    noMatchHint: 'Clear the filter to see every lane in this swarm.',
+    pick: 'Pick a lane',
+    pickHint: 'A lane opens its own conversation — prompts, replies and tool calls.'
+  },
+  lane: {
+    back: 'Back to the roster',
+    empty: 'Nothing on this lane yet',
+    emptyHint: 'The lane has not written a message.',
+    error: 'This lane could not be read',
+    errorHint: 'The transcript is read from the session store; try again in a moment.'
+  },
+  feed: {
+    search: 'Filter messages',
+    sender: 'Sender',
+    all: 'Everyone',
+    empty: 'No messages',
+    emptyHint: 'Agents report here as the wave runs.',
+    live: n => `${n} messages in view`
+  },
+  claims: {
+    empty: 'No work claimed',
+    emptyHint: 'Claims appear when a lane takes exclusive ownership of an item.'
+  },
+  notes: {
+    empty: 'No notes yet',
+    emptyHint: 'Shared blackboard notes land here.'
+  },
+  foot: {
+    head: seq => `seq ${seq}`,
+    updated: ago => `updated ${ago}s ago`,
+    status: status => String(status)
+  },
+  cmd: {
+    toggle: 'Swarm: show or hide the panel',
+    toggleKeywords: 'swarm agents lanes board panel'
+  }
+}
+
+const AR = {
+  band: {
+    title: 'السرب',
+    label: (room, active, total) => `السرب ${room}: ${active} من ${total} وكلاء نشطون. افتح لوحة السرب.`,
+    active: (active, total) => `${active}/${total} نشط`,
+    idle: total => `${total} خامل`,
+    unread: n => `${n} غير مقروء`,
+    offline: 'غير متصل'
+  },
+  panel: {
+    title: 'السرب',
+    label: 'لوحة السرب لهذه الجلسة',
+    tabs: 'عروض السرب',
+    counts: (active, total) => `${active}/${total} وكلاء`,
+    messages: n => `${n} رسالة`,
+    close: 'إغلاق لوحة السرب'
+  },
+  tab: { agents: 'الوكلاء', feed: 'التدفق', claims: 'المهام', notes: 'الملاحظات' },
+  state: {
+    active: 'يعمل',
+    idle: 'خامل',
+    sleeping: 'نائم',
+    done: 'انتهى',
+    departed: 'غادر',
+    unknown: 'غير معروف'
+  },
+  agents: {
+    search: 'تصفية الوكلاء',
+    noMatch: 'لا وكيل مطابق',
+    noMatchHint: 'امسح التصفية لعرض كل المسارات.',
+    pick: 'اختر مساراً',
+    pickHint: 'المسار يفتح محادثته: الأوامر والردود واستدعاءات الأدوات.'
+  },
+  lane: {
+    back: 'رجوع إلى القائمة',
+    empty: 'لا شيء في هذا المسار بعد',
+    emptyHint: 'لم يكتب هذا المسار أي رسالة.',
+    error: 'تعذّرت قراءة هذا المسار',
+    errorHint: 'يُقرأ النص من مخزن الجلسات؛ حاول بعد لحظة.'
+  },
+  feed: {
+    search: 'تصفية الرسائل',
+    sender: 'المرسل',
+    all: 'الجميع',
+    empty: 'لا رسائل',
+    emptyHint: 'يبلّغ الوكلاء هنا أثناء عمل الموجة.',
+    live: n => `${n} رسالة في العرض`
+  },
+  claims: {
+    empty: 'لا عمل محجوز',
+    emptyHint: 'يظهر الحجز عندما يتملك مسار عنصراً بشكل حصري.'
+  },
+  notes: {
+    empty: 'لا ملاحظات بعد',
+    emptyHint: 'ملاحظات اللوحة المشتركة تظهر هنا.'
+  },
+  foot: {
+    head: seq => `تسلسل ${seq}`,
+    updated: ago => `حُدّث قبل ${ago} ثانية`,
+    status: status => String(status)
+  },
+  cmd: {
+    toggle: 'السرب: إظهار أو إخفاء اللوحة',
+    toggleKeywords: 'سرب وكلاء مسارات لوحة'
+  }
+}
+
+// ── registration ───────────────────────────────────────────────────────────
 
 export default {
   id: ID,
-  name: 'Swarm',
+  name: 'Hermes Swarm',
+  description:
+    'The swarm of this session, above this session’s composer: agents, feed, claims and notes for the room this chat owns.',
   defaultEnabled: true,
+
   register(ctx) {
-    ctx.registerMany([
-      {
-        id: 'page',
-        area: ROUTES_AREA,
-        data: { path: ROUTE },
-        render: () => jsx(Board, { ctx })
-      },
-      {
-        id: 'nav',
-        area: SIDEBAR_NAV_AREA,
-        data: { path: ROUTE, label: 'Swarm', codicon: 'organization' }
-      },
-      {
-        id: 'pane',
-        area: PANES_AREA,
-        title: 'swarm',
-        data: {
-          placement: 'right',
-          dock: { pane: 'workspace', pos: 'right' },
-          width: '560px',
-          minWidth: '360px'
+    ensureStyle(fn => ctx.onDispose(fn))
+
+    ctx.i18n.register({ en: EN, ar: AR })
+
+    // Rehydrate the panel's own memory; write it back on every change.
+    const saved = ctx.storage.get(UI_KEY, null)
+    if (saved && typeof saved === 'object') $ui.set(prune(saved))
+    const stopPersist = $ui.listen(state => ctx.storage.set(UI_KEY, state))
+    ctx.onDispose(stopPersist)
+
+    const toggleFocused = () => {
+      const key = host.state.focusedStoredSessionId.get() || host.state.focusedSessionId.get()
+      if (!key) return
+      setExpanded(key, !$ui.get().expanded[key])
+    }
+
+    const labels = () =>
+      ctx.registerMany([
+        {
+          id: 'toggle',
+          area: PALETTE_AREA,
+          data: {
+            id: 'hermes-swarm.toggle',
+            action: 'hermes-swarm.toggle',
+            label: ctx.i18n.t('cmd.toggle'),
+            keywords: ctx.i18n.t('cmd.toggleKeywords').split(' '),
+            run: toggleFocused
+          }
         },
-        render: () => jsx(Board, { ctx, dense: true })
-      },
-      {
-        id: 'chip',
-        area: STATUSBAR_AREAS.right,
-        order: 142,
-        render: () => jsx(Chip, { ctx })
-      }
-    ])
+        {
+          id: 'toggle-key',
+          area: KEYBINDS_AREA,
+          data: {
+            id: 'hermes-swarm.toggle',
+            category: 'view',
+            defaults: ['mod+alt+s'],
+            label: ctx.i18n.t('cmd.toggle'),
+            run: toggleFocused
+          }
+        }
+      ])
+
+    ctx.register({
+      id: 'surface',
+      area: 'composer.top',
+      render: () => jsx(SwarmSurface, { ctx })
+    })
+
+    let dispose = labels()
+    ctx.i18n.onLocaleChange(() => {
+      dispose()
+      dispose = labels()
+    })
+    ctx.onDispose(() => dispose())
   }
 }
