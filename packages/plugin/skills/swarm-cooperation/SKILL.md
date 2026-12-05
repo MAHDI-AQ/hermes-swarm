@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "4.5.0"
+version: "4.6.0"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -75,6 +75,12 @@ address you, and they spawn nothing.
   **Close needs a verdict**: if a member reported `task_done`, somebody who did
   not do the work must post `hive_post(kind="verdict", subject="PASS|FAIL", …)`.
   `force=true` closes unverified and the board says so.
+- **Steering a running lane is a message**: `hive_post(kind="steer", to="<lane>",
+  body="…")`. Its text is injected into that child's next step — between its tool
+  calls, in the same turn — and acknowledged on injection. `hive_wake` on a lane
+  that is still running becomes a steer automatically; on an idle lane it still
+  returns the `delegate_task(action="continue", …)` call. Steers go one-to-one:
+  a broadcast steer is refused, because it would interrupt a whole room.
 - `hive_kill(member)` stops a lane that is running away with itself (a hung
   command, a loop). It returns the `delegate_task(action="stop", …)` call — make
   it. Stopping is reversible: the lane goes idle and `hive_wake` resumes it;

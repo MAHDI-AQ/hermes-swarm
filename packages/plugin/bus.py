@@ -101,6 +101,7 @@ KINDS = (
     "need_decision",
     "task_done",
     "verdict",
+    "steer",
     "ack",
 )
 
@@ -1972,3 +1973,21 @@ def mark_woken(conn: sqlite3.Connection, swarm_id: str, child_session: str, seq:
     )
     conn.commit()
     return int(row["times"]) if row else 1
+
+
+def ack_through(conn: sqlite3.Connection, swarm_id: str, child_session: str, seq: int) -> None:
+    """Advance a member's cursor to ``seq`` — "I have read everything up to here".
+
+    Used for a steer, and only for a steer: its text was injected straight into
+    the child's context, so a later ``hive_inbox`` re-delivering it would be a
+    double instruction. Ordinary mail is still acknowledged by reading it.
+    """
+    if not (swarm_id and child_session and seq):
+        return
+    conn.execute(
+        "INSERT INTO cursors(swarm_id, child_session, last_read) VALUES(?,?,?)"
+        " ON CONFLICT(swarm_id, child_session) DO UPDATE SET"
+        "  last_read=MAX(cursors.last_read, excluded.last_read)",
+        (swarm_id, child_session, int(seq)),
+    )
+    conn.commit()

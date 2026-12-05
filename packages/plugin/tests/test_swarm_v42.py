@@ -66,9 +66,20 @@ def test_the_coordinator_stops_a_worker_by_handing_back_the_stop_call(tmp_path, 
 
 
 def test_a_stopped_lane_stays_wakeable(tmp_path, monkeypatch):
-    """stop is reversible: the host lands it idle, so wake still has a subagent id."""
+    """stop is reversible: the host lands it idle, so wake still has a subagent id.
+
+    ``hive_kill`` only *asks* the host to stop, so the roster stays `active`
+    until ``subagent_stop`` fires — and while it is active, ``hive_wake`` steers
+    instead of resuming. This test is the moment after the host has landed it.
+    """
     tools, init, parent, coord, worker = _wave(tmp_path, monkeypatch)
     json.loads(tools.hive_kill({"member": "backend"}, session_id=coord))
+    bus = _load("bus")
+    conn = bus.connect(str(tmp_path / "t.db"))
+    try:
+        bus.set_state(conn, "sess-parent", worker, bus.STATE_IDLE, status="idle")
+    finally:
+        conn.close()
 
     woken = json.loads(tools.hive_wake({"member": "backend", "message": "back on it"}, session_id=coord))
     assert woken["ok"] is True

@@ -374,6 +374,11 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             mentioned = _mentions(body)
             if mentioned:
                 targets = _mention_targets(conn, swarm, body, session_id)
+        if kind == "steer" and (not explicit_to or len(targets) != 1 or targets[0] is None):
+            return _fail(
+                "a steer goes to one member: pass to='<lane>' (or its session). A "
+                "broadcast steer would interrupt a whole room at once"
+            )
         ids = [
             _bus.post(
                 conn,
@@ -1383,8 +1388,37 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             f"Swarm room {swarm}: you were woken. Call hive_inbox, then continue your lane "
             f"and post task_done to your coordinator when it lands."
         )
-        # Waking is putting it back to work: the roster says `active` and the
-        # clock is touched, so a reader (and the sleep sweep) agrees with the
+        # A member that is still running cannot be "continued" — it is mid-turn.
+        # Steering is the honest verb: the message is injected into its next LLM
+        # step (pre_llm_call), so it lands between tool calls of the same turn.
+        if (member.get("state") or "") == _bus.STATE_ACTIVE:
+            sender, sender_role = _resolve_sender(conn, session_id)
+            _bus.post(
+                conn,
+                swarm,
+                sender,
+                sender_role,
+                "steer",
+                f"steer to {label}",
+                message,
+                member["child_session"],
+                sender_session=session_id,
+            )
+            return _ok(
+                swarm_id=swarm,
+                member=member["child_session"],
+                label=label,
+                delivered="steer",
+                state=_bus.STATE_ACTIVE,
+                note=(
+                    "It is running, so nothing is spawned or resumed: the text is "
+                    "injected at its next step and marked read on injection. Use "
+                    "hive_kill if it must stop instead."
+                ),
+                budget=_bus.budget(conn, swarm),
+            )
+        # Idle: waking is putting it back to work. The roster says `active` and
+        # the clock is touched, so a reader (and the sleep sweep) agrees with the
         # host that this lane is running again.
         _bus.set_state(conn, swarm, member["child_session"], _bus.STATE_ACTIVE, status="active")
         _bus.touch_member(conn, swarm, member["child_session"])

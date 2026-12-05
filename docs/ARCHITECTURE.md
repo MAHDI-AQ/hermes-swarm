@@ -208,6 +208,7 @@ Messages are append-only rows with a per-room `seq`. Seven kinds:
 | `need_decision` | blocked on a choice | the coordinator / the primary |
 | `task_done` | the result, with evidence | the coordinator / the primary |
 | `verdict` | PASS/FAIL on somebody else's `task_done`; unlocks `hive_close` | the coordinator / the primary |
+| `steer` | an instruction to ONE running lane, injected into its next step | that lane |
 | `ack` | acknowledgement | no |
 
 Retention is the newest **500 messages per room** (`RETAIN_MESSAGES`): a long
@@ -253,6 +254,16 @@ member has reported `task_done`, `hive_close` refuses until a member that posted
 no `task_done` posts a `verdict`. `force=true` closes anyway and the close
 message records that it was unverified. The console's `[VERIFIER: PASS|FAIL]`
 is prose nothing parses; this is the same rule as data.
+
+**Steering is a message, not an interrupt.** `hive_post(kind="steer", to="<lane>")`
+writes one row; `pre_llm_call` injects its text into that child's next LLM step —
+between the tool calls of the same turn — and marks it read *on injection*, so a
+later `hive_inbox` cannot double-deliver an instruction already in the context
+window. `hive_wake` on a still-running member becomes a steer automatically, and
+on an idle one still returns the `delegate_task(action="continue", …)` call. A
+steer takes exactly one addressee: a broadcast steer is refused, because it
+would redirect a whole room at once. The worker fence applies unchanged — a
+worker may steer a sibling, never the chat.
 
 **Channels are a filter, not a second room.** A message carries a `channel`
 (default `main`); a member carries a subscription (default `*`), planned through
