@@ -236,6 +236,27 @@ SWARM_RETIRE = {
     },
 }
 
+SWARM_KILL = {
+    "name": "hive_kill",
+    "description": _limited(
+        "Stop a member that is running away with its lane — a hung command, a loop, a "
+        "worker that will never finish. Returns the exact delegate_task(action='stop', "
+        "subagent_id=...) call for you to make; it cannot interrupt anything itself. The "
+        "lane becomes idle when it stops and stays wakeable, so this is reversible: "
+        "hive_wake resumes it, hive_retire is the one that gives the slot up. Allowed to "
+        "the primary (anyone) and the coordinator (its workers)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "member": {"type": "string", "description": "Member name, session id or its last 8."},
+            "name": {"type": "string", "description": "Alias for member."},
+            "reason": {"type": "string", "description": "Recorded on the board."},
+        },
+        "required": ["member"],
+    },
+}
+
 SWARM_CLOSE = {
     "name": "hive_close",
     "description": _limited(

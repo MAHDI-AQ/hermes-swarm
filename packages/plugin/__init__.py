@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -82,6 +82,7 @@ OWN_TOOLS = frozenset(
         "hive_members",
         "hive_retire",
         "hive_wake",
+        "hive_kill",
         "hive_close",
     }
 )
@@ -777,6 +778,12 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET,
         schema=_schemas.SWARM_READ,
         handler=_tools.hive_read,
+    )
+    ctx.register_tool(
+        name="hive_kill",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_KILL,
+        handler=_tools.hive_kill,
     )
     ctx.register_tool(
         name="hive_close",

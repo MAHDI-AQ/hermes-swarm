@@ -119,6 +119,12 @@ plan cannot hold a child slot or the coordinator election.
 and refuses - naming the reason - when the member is retired, is the primary, or
 has no subagent id on record.
 
+`hive_kill(member)` is its mirror for a lane that will not finish: it returns
+`delegate_task(action="stop", subagent_id=...)` and marks nothing. The host's
+`subagent_stop` hook lands the member in `idle`, so stopping is reversible -
+the slot stays and `hive_wake` resumes it; retiring is the one that frees it.
+The plugin cannot interrupt a child itself, and says so in the reply.
+
 ## Spawn
 
 `hive_register(role, name?, goal, brief?)` writes a pending slot and returns the

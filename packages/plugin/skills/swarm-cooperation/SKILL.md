@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "4.1.0"
+version: "4.2.0"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -69,6 +69,10 @@ address you, and they spawn nothing.
   you are abandoning — that also frees its claims immediately.
 - When the wave is over, `hive_close(reason=...)` **after** your `task_done`
   has landed: after that nobody is woken and no new member can be registered.
+- `hive_kill(member)` stops a lane that is running away with itself (a hung
+  command, a loop). It returns the `delegate_task(action="stop", …)` call — make
+  it. Stopping is reversible: the lane goes idle and `hive_wake` resumes it;
+  `hive_retire` is what gives the slot up.
 
 ## The worker's job
 
@@ -114,9 +118,9 @@ replacement.
 
 ## Authority, at a glance
 
-| caller | may retire / wake | may register | may close |
+| caller | may retire / wake / stop | may register | may close |
 |---|---|---|---|
-| primary | anyone | coordinator (or specialist, skipping one) | yes |
+| primary | anyone except itself | coordinator (or specialist, skipping one) | yes |
 | coordinator | its workers | workers (≤5) | yes |
 | specialist (depth 1) | only what it spawned | nobody | no |
 | worker (depth 2) | nobody | nobody | no |
