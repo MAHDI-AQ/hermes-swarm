@@ -97,6 +97,19 @@ def _text(value: Any, field: str, *, limit: int | None = None) -> str:
     return value[:limit] if limit else value
 
 
+def _int(value: Any, default: int, *, low: int | None = None, high: int | None = None) -> int:
+    """An integer argument, clamped — a model that sends ``20`` as a string works."""
+    try:
+        out = int(value)
+    except (TypeError, ValueError):
+        out = default
+    if low is not None:
+        out = max(low, out)
+    if high is not None:
+        out = min(high, out)
+    return out
+
+
 def _resolve_swarm(conn: Any, caller: str) -> str | None:
     """Caller session -> swarm id, member-first then parent-owned.
 
@@ -261,6 +274,49 @@ def _primary_fence(conn: Any, swarm: str) -> str:
     )
 
 
+# `@lane` / `@coordinator` / `@all` in the body is the same addressing as
+# `to=`, one character shorter. Matched with a boundary so an e-mail address or
+# a decorator-looking token is not mistaken for a recipient.
+_MENTION_RE = re.compile(r"(?<![\w@])@([A-Za-z0-9_.:-]{1,64})")
+
+
+def _mentions(body: str) -> list[str]:
+    """Distinct ``@names`` in one body, in the order they were written."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _MENTION_RE.finditer(body or ""):
+        name = match.group(1).rstrip(".,;:!?)]")
+        key = name.lower()
+        if name and key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
+def _mention_targets(conn: Any, swarm: str, body: str, caller: str) -> list[str | None]:
+    """Who a body's ``@names`` address, resolved by the same rules as ``to=``.
+
+    Every mention goes through ``_resolve_addressee``, so the aliases, the
+    member labels, the session suffixes and the worker fence all apply
+    unchanged. A mention that resolves to nobody refuses the whole post: a
+    message that silently reached no one is worse than a refused one. If any
+    mention is a broadcast, the post is one room-wide row rather than a
+    broadcast plus duplicates.
+    """
+    targets: list[str | None] = []
+    for ref in _mentions(body):
+        if ref.lower() in BROADCAST_ALIASES:
+            resolved = _resolve_addressees(conn, swarm, "all", caller)
+        else:
+            resolved = [_resolve_addressee(conn, swarm, ref, caller)]
+        for session in resolved:
+            if session not in targets:
+                targets.append(session)
+    if None in targets:
+        return [None]
+    return targets
+
+
 def _resolve_addressees(conn: Any, swarm: str, to: Any, caller: str = "") -> list[str | None]:
     """Every session one post lands in: ``[None]`` for a room-wide broadcast.
 
@@ -307,7 +363,15 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         kind = _text(args.get("kind"), "kind").strip()
         subject = _text(args.get("subject"), "subject", limit=_bus.MAX_SUBJECT)
         body = _text(args.get("body"), "body")
-        targets = _resolve_addressees(conn, swarm, args.get("to"), session_id)
+        explicit_to = _text(args.get("to"), "to").strip()
+        mentioned: list[str] = []
+        if explicit_to:
+            targets = _resolve_addressees(conn, swarm, explicit_to, session_id)
+        else:
+            targets = _resolve_addressees(conn, swarm, "", session_id)
+            mentioned = _mentions(body)
+            if mentioned:
+                targets = _mention_targets(conn, swarm, body, session_id)
         ids = [
             _bus.post(
                 conn,
@@ -327,7 +391,24 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
                 message_id=ids[0],
                 swarm_id=swarm,
                 to=targets[0],
-                to_label=_to_label(conn, swarm, targets[0], _text(args.get("to"), "to")),
+                to_label=_to_label(conn, swarm, targets[0], explicit_to),
+                **({"mentions": mentioned} if mentioned else {}),
+            )
+        if mentioned and None not in targets:
+            return _ok(
+                message_id=ids[0],
+                message_ids=ids,
+                swarm_id=swarm,
+                to=None,
+                to_sessions=targets,
+                mentions=mentioned,
+                to_label=", ".join(
+                    _to_label(conn, swarm, session, "") for session in targets
+                ),
+                note=(
+                    "Routed by the @mentions in the body: one row per addressee, in "
+                    "one transaction. 'to' would have overridden them."
+                ),
             )
         return _ok(
             message_id=ids[0],
@@ -372,6 +453,112 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
         return _ok(**result)
     except Exception as exc:
         logger.warning("hive_inbox failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_read(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Read the board without consuming mail: cursor-free, pageable, searchable.
+
+    ``hive_inbox`` is the mailbox — it advances the caller's cursor and shows
+    only what is addressed to it. This is the board: room-wide, ordered by
+    ``seq``, and it writes nothing, so an agent can re-read the room as often as
+    it likes without eating anybody's mail. Page with ``next_since`` (or
+    ``before``); narrow with ``query``; ``full=False`` still returns whole
+    bodies, because a reader that has to fetch twice has not been helped.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no active swarm for this session")
+        query = _text(args.get("query") or args.get("search"), "query")[:200]
+        before = args.get("before")
+        window = _bus.read_window(
+            conn,
+            swarm,
+            since=_int(args.get("since"), 0, low=0),
+            limit=_int(args.get("limit"), 50, low=1, high=200),
+            query=query.strip(),
+            before=_int(before, 0, low=0) or None,
+        )
+        window["swarm_id"] = swarm
+        window["viewer"] = _viewer_info(conn, swarm, session_id)
+        window["closed"] = bool(_bus.room_closed(conn, swarm))
+        window["note"] = (
+            "cursor-free: nothing here was marked read. hive_inbox is the mailbox; "
+            "this is the board."
+        )
+        return _ok(**window)
+    except Exception as exc:
+        logger.warning("hive_read failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Close the wave: stamp the room done so 'finished' stops being inferred.
+
+    Allowed to the primary and to its coordinator — the two ranks that own a
+    wave. Closing does not delete anything and does not block a post-mortem
+    post, but it refuses new registrations and stops the wake-ups: no member is
+    pulled back into a wave that is over. Idempotent; the first stamp wins.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no active swarm for this session")
+        kind = _caller_kind(conn, swarm, session_id)
+        if kind not in (_bus.ROLE_PRIMARY, _bus.ROLE_COORDINATOR):
+            return _fail(
+                "only the primary or the coordinator closes a wave — a worker reports "
+                "hive_post(kind='task_done', to='coordinator') and lets it decide"
+            )
+        reason = _text(args.get("reason"), "reason")
+        sender, sender_role = _resolve_sender(conn, session_id)
+        out = _bus.close_room(conn, swarm, sender)
+        if not out["already"]:
+            _bus.post(
+                conn,
+                swarm,
+                sender,
+                sender_role,
+                "progress",
+                "wave closed",
+                f"{sender} closed the wave." + (f" Reason: {reason}" if reason else ""),
+                None,
+                sender_session=session_id,
+            )
+        return _ok(
+            swarm_id=swarm,
+            closed=True,
+            already=bool(out["already"]),
+            closed_at=_iso(out["closed_ts"]),
+            closed_by=out["closed_by"],
+            run_status="closed",
+            budget=_bus.budget(conn, swarm),
+            note=(
+                "The wave is closed: no member will be woken again and a new "
+                "registration is refused. The history stays readable."
+            ),
+        )
+    except Exception as exc:
+        logger.warning("hive_close failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:
@@ -761,6 +948,11 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
             return _fail(
                 "this session is not a member of that room — only the room's primary or "
                 "one of its members can register a child"
+            )
+        if _bus.room_closed(conn, swarm):
+            return _fail(
+                "this wave is closed — a closed room refuses new members; start a new "
+                "wave from the primary (/swarm or a fresh chat)"
             )
         # A stale plan must not block a new one: age pending slots (and failed
         # members past their grace window) BEFORE the coordinator election reads

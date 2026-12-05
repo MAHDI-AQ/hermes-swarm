@@ -59,6 +59,37 @@ SWARM_INBOX = {
     },
 }
 
+SWARM_READ = {
+    "name": "hive_read",
+    "description": _limited(
+        "Read the room's board without consuming mail: a cursor-free view of every message, "
+        "oldest first, with paging and search. hive_inbox is the mailbox (it marks messages "
+        "read and only shows what is addressed to you); this is the shared board, so use it "
+        "to re-read history, to check what a sibling posted before acting, or to search for "
+        "a subject. Pass 'since' or 'before' with a seq to page, or 'query' for a substring. "
+        "Nothing here is marked read."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "since": {
+                "type": "integer",
+                "description": "Return messages with seq greater than this (default 0 = from the start).",
+            },
+            "before": {
+                "type": "integer",
+                "description": "Return messages with seq lower than this — page backwards.",
+            },
+            "limit": {"type": "integer", "description": "Max rows (1-200, default 50)."},
+            "query": {
+                "type": "string",
+                "description": "Substring to match against subject, body and sender.",
+            },
+        },
+        "required": [],
+    },
+}
+
 SWARM_BOARD = {
     "name": "hive_board",
     "description": _limited(
@@ -202,6 +233,24 @@ SWARM_RETIRE = {
             "reason": {"type": "string", "description": "Optional one-line reason for the record."},
         },
         "required": ["member"],
+    },
+}
+
+SWARM_CLOSE = {
+    "name": "hive_close",
+    "description": _limited(
+        "Close the wave: stamp the room done, so 'finished' is a fact someone wrote instead "
+        "of an inference from inactivity. Only the primary or the coordinator may close. "
+        "Closing wakes nobody again and refuses new registrations, but keeps the whole "
+        "history readable and still accepts a post-mortem message. Idempotent — a second "
+        "close returns the first stamp. Do it once the coordinator's task_done has landed."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string", "description": "Optional one-line reason for the record."},
+        },
+        "required": [],
     },
 }
 

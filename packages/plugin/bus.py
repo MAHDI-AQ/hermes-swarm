@@ -117,7 +117,9 @@ CREATE TABLE IF NOT EXISTS swarms (
     swarm_id TEXT PRIMARY KEY,
     parent_session TEXT NOT NULL,
     parent_turn TEXT NOT NULL,
-    created_ts REAL NOT NULL
+    created_ts REAL NOT NULL,
+    closed_ts REAL,
+    closed_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_swarms_parent ON swarms(parent_session, created_ts);
 CREATE TABLE IF NOT EXISTS roster (
@@ -272,6 +274,11 @@ def _ensure_role_columns(conn: sqlite3.Connection) -> None:
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
         if "role_kind" not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN role_kind TEXT")
+    close_cols = {r["name"] for r in conn.execute("PRAGMA table_info(swarms)")}
+    if "closed_ts" not in close_cols:
+        conn.execute("ALTER TABLE swarms ADD COLUMN closed_ts REAL")
+    if "closed_by" not in close_cols:
+        conn.execute("ALTER TABLE swarms ADD COLUMN closed_by TEXT")
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(roster)")}
     if "parent_session" not in cols:
         conn.execute("ALTER TABLE roster ADD COLUMN parent_session TEXT")
@@ -337,6 +344,44 @@ def parent_session_of(conn: sqlite3.Connection, swarm_id: str) -> str:
         "SELECT parent_session FROM swarms WHERE swarm_id=?", (swarm_id,)
     ).fetchone()
     return row["parent_session"] if row else swarm_id
+
+
+def close_room(conn: sqlite3.Connection, swarm_id: str, closed_by: str = "") -> dict:
+    """Stamp a room closed: the wave is over and a reader can say so truthfully.
+
+    Closing is a statement, not a lock: messages may still arrive (a post-mortem
+    note is useful), but a closed room refuses new registrations and stops
+    waking anyone. It is idempotent — the first stamp wins so the close has one
+    author and one time.
+    """
+    row = conn.execute(
+        "SELECT closed_ts, closed_by FROM swarms WHERE swarm_id=?", (swarm_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError("no such swarm room")
+    if row["closed_ts"]:
+        return {
+            "already": True,
+            "closed_ts": float(row["closed_ts"]),
+            "closed_by": row["closed_by"] or "",
+        }
+    now = _now()
+    conn.execute(
+        "UPDATE swarms SET closed_ts=?, closed_by=? WHERE swarm_id=?",
+        (now, closed_by or "", swarm_id),
+    )
+    conn.commit()
+    return {"already": False, "closed_ts": now, "closed_by": closed_by or ""}
+
+
+def room_closed(conn: sqlite3.Connection, swarm_id: str) -> dict | None:
+    """The close stamp for a room, or None while the wave is still open."""
+    row = conn.execute(
+        "SELECT closed_ts, closed_by FROM swarms WHERE swarm_id=?", (swarm_id,)
+    ).fetchone()
+    if row is None or not row["closed_ts"]:
+        return None
+    return {"closed_ts": float(row["closed_ts"]), "closed_by": row["closed_by"] or ""}
 
 
 def latest_swarm_for_parent(conn: sqlite3.Connection, parent_session: str) -> str | None:
@@ -1011,6 +1056,53 @@ def inbox(
     return {"messages": msgs, "count": len(msgs)}
 
 
+def read_window(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    since: int = 0,
+    limit: int = 50,
+    query: str = "",
+    before: int | None = None,
+) -> dict:
+    """A cursor-free view of the room: read the board without eating mail.
+
+    ``inbox`` is the mailbox — it advances the caller's cursor and is scoped to
+    broadcasts plus mail addressed to that member. This is the board: room-wide,
+    ordered by ``seq``, and it never writes. A reading agent can page it with
+    ``next_since`` / ``before`` or search it with ``query`` as often as it likes.
+
+    One extra row is fetched to answer "is there more?" without a second query.
+    """
+    limit = max(1, min(int(limit or 50), 200))
+    since = max(0, int(since or 0))
+    sql = (
+        'SELECT id AS seq, sender, sender_session, sender_role, kind, subject, body,'
+        ' to_child AS "to", ts FROM messages WHERE swarm_id=? AND id>?'
+    )
+    params: list = [swarm_id, since]
+    if before:
+        sql += " AND id<?"
+        params.append(int(before))
+    if query:
+        sql += " AND (subject LIKE ? OR body LIKE ? OR sender LIKE ?)"
+        like = f"%{query}%"
+        params.extend((like, like, like))
+    sql += " ORDER BY id ASC LIMIT ?"
+    params.append(limit + 1)
+    rows = conn.execute(sql, params).fetchall()
+    more = len(rows) > limit
+    msgs = [dict(r) for r in rows[:limit]]
+    return {
+        "messages": msgs,
+        "count": len(msgs),
+        "more": more,
+        "next_since": msgs[-1]["seq"] if msgs else since,
+        "head_seq": head_seq(conn, swarm_id),
+        "message_count": message_count(conn, swarm_id),
+    }
+
+
 def member_status(raw: str) -> str:
     """Collapse a roster status onto the board's closed set (active/done/departed)."""
     low = (raw or "").strip().lower()
@@ -1422,8 +1514,22 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
     }
 
     notes = note_list(conn, swarm_id)
+    closed = room_closed(conn, swarm_id)
+    pending_total_int = pending_total
+    if closed:
+        run_status = "closed"
+    elif not members:
+        run_status = "empty"
+    elif active:
+        run_status = "running"
+    else:
+        run_status = "done"
     return {
         "swarm_id": swarm_id,
+        "run_status": run_status,
+        "closed": bool(closed),
+        "closed_at": (closed or {}).get("closed_ts"),
+        "closed_by": (closed or {}).get("closed_by"),
         "parent_session": parent,
         "members_total": len(members),
         "members_active": len(active),

@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "4.0.4"
+version: "4.1.0"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -39,7 +39,8 @@ children, siblings of each other. They report up, never to the chat.
    because a worker may not address you at all.
 5. Judge the close: the coordinator's `task_done` names what landed and what did
    not. Do not re-brief the wave yourself; send the coordinator a follow-up with
-   `hive_wake`.
+   `hive_wake`, and when the wave is actually over call `hive_close` — that
+   stamps the room done instead of leaving readers to infer it from silence.
 
 Only if you deliberately want a wave with **no** coordinator: register
 `role="specialist"` peers instead (depth 1). They are your children, they may
@@ -53,8 +54,11 @@ address you, and they spawn nothing.
   `hive_register(role="worker", name=<lane>, goal=...)` → `delegate_task` with
   its `delegate_context` pasted unchanged. Five is the ceiling; do the hardest
   slice yourself instead of spending the sixth slot.
-- `hive_claim` before a shared write, release it when done; `hive_board set`
-  for anything that must outlive a turn.
+- `hive_claim` before a shared write, release it when done (`hive_release` is
+  the one-word form); `hive_board set` for anything that must outlive a turn.
+- Address workers by name in the body with `@lane` — a mention routes exactly
+  like `to=` and lets one post reach two lanes without repeating yourself. An
+  explicit `to=` always wins over a mention.
 - You are the **only** channel to the chat: workers escalate to you, and you
   decide, or you ask the primary with `need_decision`. Close with ONE
   `hive_post(kind="task_done", to="primary", body=<evidence>)`.
@@ -63,6 +67,8 @@ address you, and they spawn nothing.
 - A worker that failed is **idle**, not gone: its slot is held for an hour and
   `hive_wake` puts it back to work with a corrected brief. Retire only a lane
   you are abandoning — that also frees its claims immediately.
+- When the wave is over, `hive_close(reason=...)` **after** your `task_done`
+  has landed: after that nobody is woken and no new member can be registered.
 
 ## The worker's job
 
@@ -71,6 +77,10 @@ address you, and they spawn nothing.
   **Never the primary**: `to="primary"` is refused with the reason, and a
   broadcast (`to="all"`, or no `to` at all) reaches the coordinator and your
   sibling workers only.
+- `hive_read` re-reads the room without consuming mail: it is the board, not
+  the mailbox, and it is how you check what a sibling already posted or page
+  back through history. `hive_inbox` stays the thing you call when you mean
+  "deliver my mail".
 - `task_done` to the coordinator before you finish: what landed, with evidence.
   `need_decision` to the coordinator when a choice blocks you; keep working.
 - You never spawn and never register: delegation depth is 2, so
@@ -104,19 +114,24 @@ replacement.
 
 ## Authority, at a glance
 
-| caller | may retire / wake | may register |
-|---|---|---|
-| primary | anyone | coordinator (or specialist, skipping one) |
-| coordinator | its workers | workers (≤5) |
-| specialist (depth 1) | only what it spawned | nobody |
-| worker (depth 2) | nobody | nobody |
+| caller | may retire / wake | may register | may close |
+|---|---|---|---|
+| primary | anyone | coordinator (or specialist, skipping one) | yes |
+| coordinator | its workers | workers (≤5) | yes |
+| specialist (depth 1) | only what it spawned | nobody | no |
+| worker (depth 2) | nobody | nobody | no |
 
 ## Reading mail
 
 - Wake line: `[swarm] 3 unread · 1 needs decision · #42 need_decision from backend:
   "…"` — one line, ≤300 chars, marks nothing read. Read with `hive_inbox`.
 - `to` takes a member's name (`to="tester"`), `coordinator`, `primary` (the
-  coordinator only), a session suffix, or `all`.
+  coordinator only), a session suffix, or `all`. Omitting `to` is a broadcast —
+  and a body's `@name` mentions become the addressees when `to` is absent.
+- `hive_read` is the cursor-free read: room-wide, pageable with `since` /
+  `before`, searchable with `query`, and it never marks anything read.
+- A **closed** room (`hive_close`) wakes nobody and refuses new registrations;
+  its history, claims and notes stay readable.
 - After a compaction the next turn starts with `[swarm] room <id> · you are
   primary|coordinator|<lane> · N unread · claims: …`; `/swarm status` shows the
   budget and the plan.

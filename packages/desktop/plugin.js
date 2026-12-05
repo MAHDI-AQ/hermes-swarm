@@ -30,6 +30,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  SearchField,
   Separator,
   Skeleton,
   haptic,
@@ -360,6 +361,7 @@ function MessageRow({ message, viewer, expanded, onToggle }) {
   const preview = !subject && body ? body.replace(/\s+/g, ' ').slice(0, 140) : ''
 
   return jsxs('div', {
+    'data-seq': seq,
     className: `border-b ${HAIRLINE}`,
     children: [
       jsxs('button', {
@@ -494,8 +496,14 @@ function Footer({ board }) {
 function Board({ ctx, dense = false }) {
   const [kind, setKind] = useState('all')
   const [member, setMember] = useState('all')
+  const [q, setQ] = useState('')
   const [older, setOlder] = useState(PAGE_SIZE)
   const [expanded, setExpanded] = useState(null)
+  // A `#42` jump is two steps: widen the window in this render, then centre the
+  // row in the next one (the row does not exist until the feed has drawn it).
+  const [jump, setJump] = useState(null)
+  const [note, setNote] = useState('')
+  const feedRef = useRef(null)
 
   // Reading a body is a still activity: a poll that re-slices the feed under
   // the reader is worse than a board that is a few seconds old. Polling is
@@ -509,6 +517,9 @@ function Board({ ctx, dense = false }) {
   useEffect(() => {
     setExpanded(null)
     setOlder(PAGE_SIZE)
+    setQ('')
+    setJump(null)
+    setNote('')
   }, [focusedSession])
 
   // Filters narrow the feed, so an open body can belong to a row they hide.
@@ -555,9 +566,19 @@ function Board({ ctx, dense = false }) {
 
   const memberValue = senders.some(option => option.value === member) ? member : 'all'
 
+  const needle = q.trim().toLowerCase()
   const filtered = messages.filter(message => {
     if (kind !== 'all' && str(message.kind) !== kind) return false
     if (memberValue !== 'all' && str(message.sender_session) !== memberValue) return false
+    if (needle) {
+      // The same haystack the canvas searches, so `finding` or a file path both
+      // hit: seq, sender, kind, subject, body, addressee.
+      const hay = [message.seq, message.sender, message.kind, message.subject, message.body, message.to]
+        .map(str)
+        .join(' ')
+        .toLowerCase()
+      if (!hay.includes(needle)) return false
+    }
     return true
   })
   const shown = filtered.slice(-older).reverse()
@@ -567,9 +588,48 @@ function Board({ ctx, dense = false }) {
   // to fetch, so it says so instead of silently doing nothing.
   const total = num(board && board.counts && board.counts.messages)
   const windowed = messages.length >= FEED_LIMIT && total > messages.length
+  const closed = Boolean(board && board.status && board.status.closed)
+
+  // `#42` (or a bare 42) is a jump, not a filter: the row may sit outside the
+  // kind/sender/text filters, so all three clear and the window grows to cover
+  // it. A seq the feed no longer carries says so instead of doing nothing.
+  function goTo(raw) {
+    const match = /^#?(\d+)$/.exec(str(raw).trim())
+    if (!match) return false
+    const seq = num(match[1])
+    if (!messages.some(message => num(message.seq) === seq)) {
+      setNote(`#${seq} is not in the newest ${messages.length} messages the board carries`)
+      return true
+    }
+    setQ('')
+    setKind('all')
+    setMember('all')
+    setOlder(Math.max(older, messages.length))
+    setExpanded(`${swarmId}:${seq}`)
+    setJump(seq)
+    setNote('')
+    return true
+  }
+
+  // Centre a jumped-to row once the feed has drawn it; if the payload no longer
+  // carries that seq, stop waiting and say so.
+  useEffect(() => {
+    if (jump === null || !board) return
+    const host = feedRef.current
+    const row = host && host.querySelector(`[data-seq="${jump}"]`)
+    if (row) {
+      row.scrollIntoView({ block: 'center' })
+      setJump(null)
+      return
+    }
+    if (!messages.some(message => num(message.seq) === jump)) {
+      setNote(`#${jump} is no longer in the board's window`)
+      setJump(null)
+    }
+  }, [jump, board, older, messages])
 
   const subtitle = board
-    ? `${str(board.swarm.short)} · ${working(members)}/${living(members)} active${paused ? ' · paused' : ''}${offline ? ' · offline' : ''}`
+    ? `${str(board.swarm.short)} · ${working(members)}/${living(members)} active${closed ? ' · closed' : ''}${paused ? ' · paused' : ''}${offline ? ' · offline' : ''}`
     : failed
       ? 'board unavailable'
       : loading
@@ -622,6 +682,21 @@ function Board({ ctx, dense = false }) {
             jsxs('div', {
               className: `flex shrink-0 flex-wrap items-center gap-1.5 border-b ${HAIRLINE} px-2.5 py-1.5`,
               children: [
+                jsx(SearchField, {
+                  'aria-label': 'Search the board, or type #42 to jump to a message',
+                  placeholder: dense ? 'search or #42' : 'search, or #42 to jump',
+                  value: q,
+                  className: dense ? 'h-6 w-[8rem]' : 'h-7 w-[14rem]',
+                  onChange: value => {
+                    setQ(value)
+                    setOlder(PAGE_SIZE)
+                    setExpanded(null)
+                    setNote('')
+                  },
+                  onKeyDown: event => {
+                    if (event.key === 'Enter' && goTo(q)) event.preventDefault()
+                  }
+                }),
                 jsx(FilterSelect, {
                   label: 'Filter by message kind',
                   value: kind,
@@ -637,13 +712,21 @@ function Board({ ctx, dense = false }) {
                   width: dense ? 'w-[7.5rem]' : 'w-[9rem]'
                 }),
                 jsx('span', { className: 'flex-1' }),
+                note
+                  ? jsx('span', {
+                      className: `min-w-0 truncate ${INFO} text-(--ui-warning)`,
+                      title: note,
+                      children: note
+                    })
+                  : null,
                 jsx('span', {
-                  className: `tabular-nums ${INFO}`,
+                  className: `shrink-0 tabular-nums ${INFO}`,
                   children: board ? `${shown.length} of ${filtered.length}` : '0 messages'
                 })
               ]
             }),
             jsxs('div', {
+              ref: feedRef,
               className: 'min-h-0 flex-1 overflow-y-auto',
               children: [
                 olderCount > 0
@@ -692,7 +775,7 @@ function Board({ ctx, dense = false }) {
                             className: 'text-[0.6875rem] leading-[1.5] text-(--ui-text-secondary)',
                             children:
                               messages.length > 0
-                                ? 'No messages match these filters'
+                                ? 'No messages match this search and these filters'
                                 : 'Messages appear here when the coordinator and specialists start mailing'
                           }),
                           messages.length === 0

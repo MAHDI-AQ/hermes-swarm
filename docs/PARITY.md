@@ -40,9 +40,16 @@ Effort: S ≤ 1 day, M ≈ 2–4 days, L ≈ 1–2 weeks, `—` = nothing to do.
 | `pre_verify` unreleased-claim warning | `swarm_tools.py:604`, hook `hermes-bridge/__init__.py:46` | missing | — | S | a lane finishing while holding a lock is invisible until the next claim conflicts |
 | `role_policy` (ide-only roles, reject) | `role_policy.py`, `docs/CONFIGURATION.md:45` | n/a | — | — | policy for a mixed IDE/Hermes estate; we have one worker tier |
 
+## 1b. Shipped since this audit (4.1.0)
+
+Rows 18, 19, 33 and 36 above are done — `hive_read` (cursor-free, pageable,
+searchable), `@mention` routing in a post body, `hive_close` with its stamp on
+`/state`, and search plus `#seq` jump in the desktop board. Each has tests in
+`packages/plugin/tests/test_swarm_v41.py`.
+
 ## 2. Ranked build order — next three waves
 
-**Wave 1 — close the cheap asymmetries (≈ 1 week, no new subsystem)**
+**Wave 1 — shipped in 4.1.0** (kept for the reasoning, not as a to-do)
 
 1. **Cursor-free `swarm_read`** (S). Add `since/limit/search/seqs` over `messages_window`, no cursor write.
    Unblocks: any agent re-reading the board without consuming mail — today only the UI can (`bus.py:611`).
