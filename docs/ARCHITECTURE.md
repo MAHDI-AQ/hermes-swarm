@@ -201,6 +201,7 @@ Messages are append-only rows with a per-room `seq`. Seven kinds:
 | `progress` | a milestone, not a result | no |
 | `need_decision` | blocked on a choice | the coordinator / the primary |
 | `task_done` | the result, with evidence | the coordinator / the primary |
+| `verdict` | PASS/FAIL on somebody else's `task_done`; unlocks `hive_close` | the coordinator / the primary |
 | `ack` | acknowledgement | no |
 
 Retention is the newest **500 messages per room** (`RETAIN_MESSAGES`): a long
@@ -222,6 +223,36 @@ coordinator only - records `closed_ts`/`closed_by` on the room. After that
 nobody is woken and no new member can be registered, while history, claims and
 notes stay readable and a post-mortem post still lands. Idempotent: the first
 stamp wins, so a close has one author and one time.
+
+## Activity, plan, and the gate
+
+Three things the bus derives instead of storing as claims about itself.
+
+**Activity is observed, not inferred.** Every tool call a child makes passes
+through `transform_tool_result` in-process, so the bus records
+`(member, tool, target, status, ts)` into a bounded ring of 50 per member.
+`hive_trace` reads it; `hive_status` and the board carry each member's newest
+tool and a `stalled` flag — an **active** lane that has neither run a tool nor
+posted for `STALL_AFTER_SECONDS` (420 s). This is what the Antigravity console
+buys by tailing a transcript and regexing conversation ids; here it is a hook.
+
+**The plan derives itself.** `hive_plan` stores threads as `{id, title, owner}`.
+A thread's state is computed from its owner's newest message: `task_done` →
+done, `need_decision` → blocked, otherwise `active` while the owner works and
+`pending` before that. An explicit `state="done"` sticks, because closing a
+thread early is a decision. A hand-maintained plan drifts; this one cannot.
+
+**"Done" needs a second pair of eyes.** `verdict` is a message kind. When any
+member has reported `task_done`, `hive_close` refuses until a member that posted
+no `task_done` posts a `verdict`. `force=true` closes anyway and the close
+message records that it was unverified. The console's `[VERIFIER: PASS|FAIL]`
+is prose nothing parses; this is the same rule as data.
+
+**`hive_diff` is evidence, and says so.** A chat child shares the workspace, so
+there is no per-worker worktree and git cannot diff by time. The tool runs
+`git status --short` and `git diff --stat` in the repo that contains `workdir`
+and adds the lane's claims and the files it named. Attribution is the claims,
+not the diff.
 
 ## Claims
 
