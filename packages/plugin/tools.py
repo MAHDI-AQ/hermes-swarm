@@ -580,6 +580,7 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 None,
                 sender_session=session_id,
             )
+        digest = _bus.closure_digest(conn, swarm, sender)
         return _ok(
             swarm_id=swarm,
             closed=True,
@@ -589,10 +590,15 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             run_status="closed",
             verified=bool(gate["ok"]),
             verdicts=gate["verifiers"],
+            failed_verdicts=gate["failed"],
+            unverified=gate["unverified"],
+            handoff_key="handoff",
+            digest=digest["text"],
             budget=_bus.budget(conn, swarm),
             note=(
                 "The wave is closed: no member will be woken again and a new "
-                "registration is refused. The history stays readable."
+                "registration is refused. The digest above is also note 'handoff' "
+                "on the board — summarise from it instead of re-reading the room."
             ),
         )
     except Exception as exc:
@@ -776,7 +782,7 @@ _COORDINATOR_CONTEXT = """You are the COORDINATOR on swarm `{swarm}`{lane} — t
 Goal: {goal}
 
 1. `hive_status()` ONCE: budget (1 coordinator + {workers_max} workers = {children_max}), who is live, claims, board keys.
-2. Plan the lanes yourself: `hive_register(role="worker", name=<lane>, goal=...)`, then one `delegate_task` per lane with its `delegate_context` pasted unchanged. Do the hardest slice yourself.
+2. Plan the lanes yourself: `hive_register(role="worker", name=<lane>, goal=...)`, then one `delegate_task` per lane with its `delegate_context` pasted unchanged. Pass `toolsets=["swarm-bus"]` so the child gets the bus and nothing it does not need. Do the hardest slice yourself.
 3. Workers are your children and siblings of each other. They cannot address the primary: every escalation reaches you first, and only you write up.
 4. `hive_claim` before a shared write; `hive_board set` for what must outlive a turn.
 5. Close: ONE `hive_post(kind="task_done", to="primary", body=<evidence>)`; `need_decision` to `primary` only for a choice the human must make.
@@ -798,7 +804,7 @@ Goal: {goal}
 _LEAF_CONTEXT = """You are a WORKER on swarm `{swarm}` (slot {slot_id}{lane}), spawned by the coordinator `{parent}`. You are a sibling of the other workers, not of the primary.
 Goal: {goal}
 
-1. `hive_status()` ONCE, for the room and its claims.
+1. `hive_status()` ONCE, for the room and its claims. You were spawned with `toolsets=["swarm-bus"]`; that is the whole bus surface.
 2. Mail the coordinator (`to="coordinator"`) or a sibling worker by name. **Never the primary**: the chat is silent in this wave and every escalation goes through the coordinator, which reports up.
 3. `hive_claim` before a shared write; release it when done.
 4. `task_done` to the coordinator before you finish, with evidence; `need_decision` to the coordinator when a choice blocks you, and keep working meanwhile.
@@ -962,9 +968,14 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
     try:
         role = _text(args.get("role"), "role").strip()
         goal = _text(args.get("goal"), "goal").strip()
+        # Fan-out: n siblings in one call, each with its own context block. Fork:
+        # copy another lane's brief/goal/channels, so a peer can be cloned
+        # without pasting the same paragraph n times.
+        count = _int(args.get("n"), 1, low=1, high=max(1, _bus.WORKERS_MAX))
+        fork_from = _text(args.get("fork_from"), "fork_from").strip()
         if not role:
             return _fail("role is required (coordinator, worker, leaf, or a lane label)")
-        if not goal:
+        if not goal and not fork_from:
             return _fail("goal is required (what the child must accomplish)")
         if _bus.role_kind(role) == _bus.ROLE_PRIMARY:
             return _fail(
@@ -1016,6 +1027,13 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
                 f"{bud['children_max']} — wake or retire a member (hive_wake / hive_retire) "
                 "before registering another"
             )
+        if count > 1 and _bus.role_kind(role) == _bus.ROLE_COORDINATOR:
+            return _fail("one coordinator per room — n>1 is for worker lanes, not coordinators")
+        if count > bud["free"]:
+            return _fail(
+                f"n={count} needs {count} free slots and the room has {bud['free']} of "
+                f"{bud['children_max']} — register fewer, or retire a lane first"
+            )
         kind_in = _bus.role_kind(role)
         child_kind = _caller_kind(conn, swarm, session_id)
         if depth == 1:
@@ -1049,21 +1067,44 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
                 kind = _bus.ROLE_SPECIALIST
         lane = _text(args.get("name"), "name").strip() or (role if not kind_in else kind)
         brief = _text(args.get("brief"), "brief", limit=_bus.MAX_SLOT_BRIEF)
-        slot = _bus.register_slot(
-            conn, swarm, lane, goal, brief, kind, channels=args.get("channels")
-        )
+        channels = args.get("channels")
+        if fork_from:
+            src_goal, src_row = _fork_source(conn, swarm, fork_from)
+            goal = goal or src_goal
+            if not brief and src_row:
+                brief = src_row["brief"] or ""
+            if channels in (None, "") and src_row:
+                channels = src_row["channels"] or "*"
+            if not goal:
+                return _fail(f"{fork_from!r} has no goal on record to fork from — pass goal")
+        slots: list[dict] = []
+        for index in range(count):
+            slot_name = lane if index == 0 else f"{lane}-{index + 1}"
+            slot = _bus.register_slot(conn, swarm, slot_name, goal, brief, kind, channels=channels)
+            slots.append({**slot, "name": slot_name, "delegate_context": _delegate_context(swarm, slot, kind, parent=session_id)})
         parent = _bus.parent_session_of(conn, swarm)
         bud = _bus.budget(conn, swarm)
-        return _ok(
+        first = slots[0]
+        common = dict(
             swarm_id=swarm,
-            **slot,
             you_are=kind,
             parent=parent if depth == 0 else session_id,
             budget=bud,
-            delegate_context=_delegate_context(swarm, slot, kind, parent=session_id),
+            delegate_context=first["delegate_context"],
+        )
+        one = (
+            "Slot held, nothing spawned. Call delegate_task with delegate_context as the "
+            "child's context; the child claims this slot on subagent_start."
+        )
+        if count == 1:
+            return _ok(**{**first, **common}, note=one)
+        return _ok(
+            **common,
+            count=count,
+            contexts=slots,
             note=(
-                "Slot held, nothing spawned. Call delegate_task with delegate_context as the "
-                "child's context; the child claims this slot on subagent_start."
+                f"{count} slots held, nothing spawned: one delegate_task per context block, "
+                "each with toolsets=['swarm-bus']. They are siblings — give each its own item."
             ),
         )
     except ValueError as exc:
@@ -1076,6 +1117,34 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
             conn.close()
         except Exception:
             pass
+
+
+def _fork_source(conn: Any, swarm: str, ref: str) -> tuple[str, dict | None]:
+    """The goal and planned brief/channels a fork copies.
+
+    A lane may be a live member or still only a planned slot — forking a plan is
+    the common case (fan out before spawning anything), so both are resolved.
+    """
+    ref = (ref or "").strip()
+    try:
+        member = _target_member(conn, swarm, ref)
+        sid = member["child_session"]
+        row = conn.execute(
+            "SELECT brief, channels FROM slots WHERE swarm_id=? AND child_session=?"
+            " ORDER BY slot_id DESC LIMIT 1",
+            (swarm, sid),
+        ).fetchone()
+        return member.get("goal") or "", (dict(row) if row else None)
+    except ValueError:
+        row = conn.execute(
+            "SELECT brief, channels, goal FROM slots WHERE swarm_id=?"
+            " AND (lower(role)=lower(?) OR child_session=?)"
+            " ORDER BY slot_id DESC LIMIT 1",
+            (swarm, ref, ref),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"no lane or planned slot matching {ref!r} to fork from")
+        return row["goal"] or "", {"brief": row["brief"], "channels": row["channels"]}
 
 
 def _member_status(raw: str) -> str:
@@ -1908,3 +1977,35 @@ def hive_rename(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
             conn.close()
         except Exception:
             pass
+
+
+def hive_board_server(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """The loopback board's lifecycle: is it serving, start it, stop it.
+
+    Named ``hive_board_server`` rather than ``swarm_board`` on purpose: this
+    plugin owns the ``hive_*`` namespace and the bridge owns ``swarm_*``, so a
+    lifecycle tool that lives here must not borrow the bridge's prefix.
+
+    ``start`` spawns the board DETACHED — the agent process that answers this
+    call ends with the turn, and a port owned by a dead process is exactly the
+    stale-board bug this replaces.
+    """
+    action = _text(args.get("action"), "action").strip().lower() or "status"
+    try:
+        try:
+            from . import board_server as _board
+        except ImportError:  # loaded as a bare module (the --dev path)
+            import board_server as _board  # type: ignore[no-redef]
+    except Exception as exc:
+        return _fail(f"board server unavailable: {exc}")
+    try:
+        if action == "status":
+            return _ok(action=action, **_board.status())
+        if action == "start":
+            return _ok(action=action, **_board.spawn_detached())
+        if action == "stop":
+            return _ok(action=action, **_board.stop_remote())
+        return _fail("action must be one of: status, start, stop")
+    except Exception as exc:
+        logger.warning("hive_board_server failed: %s", exc)
+        return _fail("board server error")

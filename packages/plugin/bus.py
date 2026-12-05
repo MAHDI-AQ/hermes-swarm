@@ -30,6 +30,8 @@ still carries the host's raw departure word for older readers.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import sqlite3
 import threading
@@ -50,6 +52,12 @@ DEPTH_LIMIT = 2
 # the number so the primary can see how many slots a wave would spend.
 CHILDREN_MAX = 6
 WORKERS_MAX = 5
+LIMITS_SOURCE = "fallback"  # "config" once register() has read the host's delegation block
+# claims_enforce: "off" (advisory only), "warn" (the writer is told), "refuse"
+# (the write does not happen). Advisory by default: a claim is a coordination
+# device, and refusing work over a stale one would be worse than a collision.
+CLAIM_ENFORCEMENT = "warn"
+CLAIM_MODES = ("off", "warn", "refuse")
 
 # ── lifecycle: a member is never silently gone ──────────────────────────────
 STATE_ACTIVE = "active"
@@ -90,6 +98,24 @@ ROLE_ALIASES = {
 DEFAULT_CHANNEL = "main"  # where a post lands when nobody names one
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 EVENT_RING = 50  # tool events kept per member: enough for "what is it doing now"
+JOURNAL_SIZE_LIMIT = 8 * 1024 * 1024  # WAL beyond this is truncated at checkpoint
+# Tool events are the hottest write in the plugin (one per child tool call), so
+# they are batched in process instead of committed one at a time.
+EVENT_FLUSH_AT = 20
+EVENT_FLUSH_AFTER_S = 2.0
+_EVENT_BUF: list[tuple] = []
+_EVENT_BUF_LOCK = threading.Lock()
+_EVENT_BUF_SINCE = 0.0
+
+# Retention: a room's history is archived, then trimmed. Notes are a working
+# set, not an archive, so the newest fifty survive and the rest go.
+ROOM_TTL_DAYS_ENV = "SWARM_ROOM_TTL_DAYS"
+DEFAULT_ROOM_TTL_DAYS = 30
+NOTE_RETAIN = 50
+ARCHIVE_DIRNAME = "archive"
+_FREELIST_VACUUM_RATIO = 0.20
+_RETAIN_EVERY_S = 3600.0
+_RETAIN_LAST = 0.0
 STALL_AFTER_SECONDS = 420  # active but silent (no tool, no post) for 7 minutes
 THREAD_STATES = ("pending", "active", "blocked", "done")
 
@@ -287,6 +313,13 @@ def connect(path: str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
+    # Durability for a message bus, not for a ledger: WAL + NORMAL survives an
+    # application crash (the failure that actually happens here — a killed turn)
+    # and costs one fsync per checkpoint instead of one per commit. The write
+    # rate is a child tool call every few hundred milliseconds, so FULL bought
+    # latency, not safety. The WAL is capped so it does not grow without bound.
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT}")
     if _ephemeral(path):
         _initialize(conn)
         return conn
@@ -836,6 +869,12 @@ def retire_member(
             f" ({','.join('?' * len(names))})",
             (swarm_id, *names),
         )
+    # A retired member's tool-event ring is dead weight: the lane cannot run
+    # again, and its ring would sit on disk holding the room's payload size up.
+    conn.execute(
+        "DELETE FROM events WHERE swarm_id=? AND child_session=?",
+        (swarm_id, child_session),
+    )
     conn.commit()
     return bool(cur.rowcount)
 
@@ -864,8 +903,53 @@ def cancel_slot(conn: sqlite3.Connection, swarm_id: str, slot_id: int) -> dict |
             "role_kind": row["role_kind"], "status": "departed", "cancelled": True}
 
 
+def set_limits(
+    children_max: int | None = None,
+    spawn_depth: int | None = None,
+    workers_max: int | None = None,
+    source: str = "config",
+) -> dict:
+    """Publish the host's delegation ceiling instead of assuming 6 / 2.
+
+    The plugin cannot count Hermes' children, so it repeats the ceiling the host
+    enforces. Repeating a hardcoded 6 is right only until the owner edits
+    ``delegation.max_concurrent_children``; this is called from ``register()``
+    with whatever the config says, and ``budget`` reports which source won.
+    """
+    global CHILDREN_MAX, WORKERS_MAX, DEPTH_LIMIT, LIMITS_SOURCE
+    # No usable value in the config block means the documented default, not
+    # "whatever the last call left behind" — a budget that says fallback while
+    # quoting a stale number is worse than either.
+    CHILDREN_MAX = max(1, int(children_max)) if children_max and int(children_max) > 0 else 6
+    if workers_max and int(workers_max) > 0:
+        WORKERS_MAX = max(0, int(workers_max))
+    else:
+        WORKERS_MAX = max(0, CHILDREN_MAX - 1)
+    DEPTH_LIMIT = max(1, int(spawn_depth)) if spawn_depth and int(spawn_depth) > 0 else 2
+    LIMITS_SOURCE = source or "config"
+    return limits()
+
+
+def set_claim_enforcement(mode: Any) -> str:
+    """Configure what a claim does to a write by somebody else (off|warn|refuse)."""
+    global CLAIM_ENFORCEMENT
+    text = str(mode or "").strip().lower()
+    CLAIM_ENFORCEMENT = text if text in CLAIM_MODES else "warn"
+    return CLAIM_ENFORCEMENT
+
+
+def limits() -> dict:
+    """The ceiling in force, and whether it came from config or the fallback."""
+    return {
+        "children_max": CHILDREN_MAX,
+        "workers_max": WORKERS_MAX,
+        "spawn_depth": DEPTH_LIMIT,
+        "source": LIMITS_SOURCE,
+    }
+
+
 def budget(conn: sqlite3.Connection, swarm_id: str) -> dict:
-    """How many of Hermes' 5 concurrent-child slots this room is spending.
+    """How many of Hermes' concurrent-child slots this room is spending.
 
     ``active`` counts every member that still holds a slot (running, idle or
     asleep) — the ceiling is about children the tree has, and an idle peer is
@@ -891,6 +975,9 @@ def budget(conn: sqlite3.Connection, swarm_id: str) -> dict:
     )
     return {
         "children_max": CHILDREN_MAX,
+        "workers_max": WORKERS_MAX,
+        "spawn_depth": DEPTH_LIMIT,
+        "limits_source": LIMITS_SOURCE,
         "active": len(live),
         "pending": pending,
         "leaves": leaves,
@@ -1454,6 +1541,34 @@ def release(conn: sqlite3.Connection, swarm_id: str, item: str, holder: str) -> 
     return {"ok": True, "item": item}
 
 
+def claim_conflicts(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str, items: list[str]
+) -> list[dict]:
+    """Claims on ``items`` held by somebody else (a live team, not a lock table)."""
+    wanted = [i.strip() for i in items if i and i.strip()]
+    if not wanted or not child_session:
+        return []
+    marks = ",".join("?" * len(wanted))
+    rows = conn.execute(
+        f"SELECT item, holder, expires_ts FROM claims WHERE swarm_id=? AND item IN ({marks})"
+        " AND expires_ts>? AND holder!=?",
+        (swarm_id, *wanted, _now(), child_session),
+    ).fetchall()
+    labels = {
+        m["child_session"]: (m.get("role") or m["child_session"][-8:])
+        for m in roster(conn, swarm_id)
+    }
+    return [
+        {
+            "item": r["item"],
+            "holder": r["holder"],
+            "holder_label": labels.get(r["holder"], ""),
+            "expires_in": max(0, int(r["expires_ts"] - _now())),
+        }
+        for r in rows
+    ]
+
+
 def open_claims(conn: sqlite3.Connection, swarm_id: str, *, sweep: bool = True) -> list[dict]:
     """Claims that have not expired, oldest first.
 
@@ -1626,6 +1741,9 @@ def note_set(conn: sqlite3.Connection, swarm_id: str, key: str, value: str, upda
         " value=excluded.value, updated_by=excluded.updated_by, ts=excluded.ts",
         (swarm_id, key, value, updated_by or "", _now()),
     )
+    # Notes are a working set, not an archive: an unbounded key space is how a
+    # 3.9 MB bus became 3.9 MB in the first place. Newest NOTE_RETAIN survive.
+    prune_notes(conn, swarm_id)
     conn.commit()
 
 
@@ -1813,6 +1931,163 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
     }
 
 
+# ── retention: a room's history is archived before it is trimmed ───────────
+
+
+def _db_file(conn: sqlite3.Connection) -> Path | None:
+    """The file this connection is writing, from SQLite itself (no extra state)."""
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row["name"] == "main" and row["file"]:
+                return Path(row["file"])
+    except sqlite3.Error:
+        return None
+    return None
+
+
+def room_ttl_days() -> int:
+    """``SWARM_ROOM_TTL_DAYS``, default 30. 0 or less disables the age rule."""
+    raw = os.environ.get(ROOM_TTL_DAYS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_ROOM_TTL_DAYS
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        return DEFAULT_ROOM_TTL_DAYS
+
+
+def archive_room(conn: sqlite3.Connection, swarm_id: str) -> Path | None:
+    """Append a room's messages and notes to ``<data>/archive/<room>.jsonl``.
+
+    Written before anything is deleted, with fsync, so a retention pass can be
+    answered with "it is in the archive" instead of "it is gone". One JSON
+    object per line: appendable, greppable, and readable without this plugin.
+    """
+    db = _db_file(conn)
+    if db is None:
+        return None
+    folder = db.parent / ARCHIVE_DIRNAME
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{swarm_id}.jsonl"
+    rows: list[dict] = []
+    for row in conn.execute(
+        "SELECT id AS seq, sender, sender_session, sender_role, kind, subject, body,"
+        " to_child, ts, channel FROM messages WHERE swarm_id=? ORDER BY id",
+        (swarm_id,),
+    ):
+        rows.append({"type": "message", **dict(row)})
+    for row in conn.execute(
+        "SELECT key, value, updated_by, ts FROM notes WHERE swarm_id=? ORDER BY ts",
+        (swarm_id,),
+    ):
+        rows.append({"type": "note", **dict(row)})
+    for row in conn.execute(
+        "SELECT child_session, role, role_kind, goal, status, state, started_ts, stopped_ts"
+        " FROM roster WHERE swarm_id=?",
+        (swarm_id,),
+    ):
+        rows.append({"type": "member", **dict(row)})
+    if not rows:
+        return target if target.exists() else None
+    with open(target, "a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return target
+
+
+def prune_notes(conn: sqlite3.Connection, swarm_id: str, keep: int = NOTE_RETAIN) -> int:
+    """Keep the newest ``keep`` notes per room — a working set, not an archive."""
+    keep = max(1, int(keep))
+    cur = conn.execute(
+        "DELETE FROM notes WHERE swarm_id=? AND key NOT IN ("
+        " SELECT key FROM notes WHERE swarm_id=? ORDER BY ts DESC LIMIT ?)",
+        (swarm_id, swarm_id, keep),
+    )
+    return cur.rowcount or 0
+
+
+def vacuum_if_bloated(conn: sqlite3.Connection) -> bool:
+    """VACUUM when more than a fifth of the file is free pages.
+
+    Called from the retention pass only, never from a read: VACUUM rewrites the
+    whole file and needs an exclusive lock, which a live SSE reader would block.
+    """
+    try:
+        free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        total = int(conn.execute("PRAGMA page_count").fetchone()[0])
+    except sqlite3.Error:
+        return False
+    if not total or free / total <= _FREELIST_VACUUM_RATIO:
+        return False
+    try:
+        conn.execute("VACUUM")
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def retention_pass(conn: sqlite3.Connection, *, force: bool = False) -> dict:
+    """Archive and trim rooms past their TTL, cap notes, compact if bloated.
+
+    At most once an hour per process unless ``force``: this runs on the write
+    paths a wave already takes (spawn, close, retire), so it must be cheap when
+    there is nothing to do.
+    """
+    global _RETAIN_LAST
+    now = time.monotonic()
+    if not force and _RETAIN_LAST and now - _RETAIN_LAST < _RETAIN_EVERY_S:
+        return {"ok": True, "skipped": "recently run", "archived": [], "rooms": 0}
+    _RETAIN_LAST = now
+    ttl_days = room_ttl_days()
+    done: list[dict] = []
+    notes_trimmed = 0
+    if ttl_days > 0:
+        cutoff = _now() - ttl_days * 86400
+        rows = conn.execute(
+            "SELECT swarm_id, created_ts FROM swarms WHERE created_ts < ?", (cutoff,)
+        ).fetchall()
+        for row in rows:
+            swarm_id = row["swarm_id"]
+            messages = conn.execute(
+                "SELECT COUNT(*) AS n FROM messages WHERE swarm_id=?", (swarm_id,)
+            ).fetchone()["n"]
+            if not messages:
+                continue
+            path = archive_room(conn, swarm_id)
+            conn.execute("DELETE FROM messages WHERE swarm_id=?", (swarm_id,))
+            conn.execute("DELETE FROM notes WHERE swarm_id=?", (swarm_id,))
+            conn.execute("DELETE FROM events WHERE swarm_id=?", (swarm_id,))
+            conn.execute("DELETE FROM wakes WHERE swarm_id=?", (swarm_id,))
+            conn.execute("DELETE FROM acked WHERE swarm_id=?", (swarm_id,))
+            conn.execute("DELETE FROM cursors WHERE swarm_id=?", (swarm_id,))
+            done.append(
+                {
+                    "room": swarm_id,
+                    "messages": int(messages),
+                    "archive": str(path) if path else None,
+                }
+            )
+        if done:
+            conn.commit()
+    for row in conn.execute("SELECT swarm_id FROM swarms").fetchall():
+        notes_trimmed += prune_notes(conn, row["swarm_id"])
+    if notes_trimmed:
+        conn.commit()
+    vacuumed = vacuum_if_bloated(conn)
+    return {
+        "ok": True,
+        "ttl_days": ttl_days,
+        "rooms": len(done),
+        "archived": done,
+        "notes_trimmed": int(notes_trimmed),
+        "vacuumed": vacuumed,
+        "ran_at": now,
+    }
+
+
 # ── tool events: what each lane is doing, without tailing a transcript ──────
 
 
@@ -1831,33 +2106,75 @@ def record_event(
     doing; here the child's own tool result passes through the process, so the
     board learns the truth at the moment it happens. The ring is bounded per
     member — history that matters belongs in messages, not here.
+
+    Buffered, not committed per call: a child tool call is the hottest path in
+    the plugin (every ``read_file``, every ``terminal``), and a write+commit per
+    event cost 7-14 ms of the child's turn. Events collect in process and land
+    in one transaction at ``EVENT_FLUSH_AT`` rows or ``EVENT_FLUSH_AFTER_S``
+    seconds, whichever comes first; every read of the ring flushes first, so a
+    reader never sees a stale window.
     """
     if not (swarm_id and child_session and tool):
         return
-    conn.execute(
-        "INSERT INTO events(swarm_id, child_session, tool, target, status, ts) VALUES(?,?,?,?,?,?)",
-        (
-            swarm_id,
-            child_session,
-            str(tool)[:60],
-            str(target or "")[:200],
-            str(status or "")[:20],
-            _now(),
-        ),
-    )
-    conn.execute(
-        "DELETE FROM events WHERE swarm_id=? AND child_session=? AND id <= ("
-        " SELECT id FROM events WHERE swarm_id=? AND child_session=?"
-        " ORDER BY id DESC LIMIT 1 OFFSET ?)",
-        (swarm_id, child_session, swarm_id, child_session, EVENT_RING),
-    )
-    conn.commit()
+    global _EVENT_BUF_SINCE
+    with _EVENT_BUF_LOCK:
+        if not _EVENT_BUF:
+            _EVENT_BUF_SINCE = time.monotonic()
+        _EVENT_BUF.append(
+            (
+                swarm_id,
+                child_session,
+                str(tool)[:60],
+                str(target or "")[:200],
+                str(status or "")[:20],
+                _now(),
+            )
+        )
+        due = len(_EVENT_BUF) >= EVENT_FLUSH_AT or (
+            time.monotonic() - _EVENT_BUF_SINCE
+        ) >= EVENT_FLUSH_AFTER_S
+    if due:
+        flush_events(conn)
+
+
+def flush_events(conn: sqlite3.Connection) -> int:
+    """Write every buffered tool event in one transaction; returns how many."""
+    global _EVENT_BUF_SINCE
+    with _EVENT_BUF_LOCK:
+        rows = _EVENT_BUF[:]
+        _EVENT_BUF.clear()
+        _EVENT_BUF_SINCE = 0.0
+    if not rows:
+        return 0
+    try:
+        conn.executemany(
+            "INSERT INTO events(swarm_id, child_session, tool, target, status, ts)"
+            " VALUES(?,?,?,?,?,?)",
+            rows,
+        )
+        # One ring trim per (swarm, member) touched, not per row.
+        for swarm_id, child_session in {(r[0], r[1]) for r in rows}:
+            conn.execute(
+                "DELETE FROM events WHERE swarm_id=? AND child_session=? AND id <= ("
+                " SELECT id FROM events WHERE swarm_id=? AND child_session=?"
+                " ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (swarm_id, child_session, swarm_id, child_session, EVENT_RING),
+            )
+        conn.commit()
+    except sqlite3.Error:
+        # A failed flush must not lose the events silently or raise into the
+        # hook: put them back (bounded) and let the next flush try again.
+        with _EVENT_BUF_LOCK:
+            _EVENT_BUF[:0] = rows[: EVENT_FLUSH_AT * 2]
+        return 0
+    return len(rows)
 
 
 def trace_for(
     conn: sqlite3.Connection, swarm_id: str, child_session: str = "", limit: int = 20
 ) -> list[dict]:
     """The newest tool calls, for one member or the whole room."""
+    flush_events(conn)  # a reader never sees only what was committed
     limit = max(1, min(int(limit or 20), EVENT_RING))
     sql = "SELECT id, child_session, tool, target, status, ts FROM events WHERE swarm_id=?"
     params: list = [swarm_id]
@@ -1875,6 +2192,7 @@ def trace_for(
 
 def latest_events(conn: sqlite3.Connection, swarm_id: str) -> dict[str, dict]:
     """``{session: {tool, ts, n}}`` — the newest event per member, in one query."""
+    flush_events(conn)
     rows = conn.execute(
         "SELECT e.child_session AS session, e.tool AS tool, e.ts AS ts,"
         " (SELECT COUNT(*) FROM events x WHERE x.swarm_id=e.swarm_id"
@@ -2030,7 +2348,7 @@ def parse_verdict(subject: Any, body: Any) -> tuple[str, int | None]:
 def task_done_seqs(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
     """Every reported completion, in order: ``{seq, sender_session, subject}``."""
     rows = conn.execute(
-        "SELECT id AS seq, sender_session, subject FROM messages"
+        "SELECT id AS seq, sender_session, subject, body FROM messages"
         " WHERE swarm_id=? AND kind='task_done' ORDER BY id ASC",
         (swarm_id,),
     ).fetchall()
@@ -2085,22 +2403,29 @@ def verdict_gate(conn: sqlite3.Connection, swarm_id: str) -> dict:
                 }
             )
     by_seq = {int(d["seq"]): d for d in done}
+    # A report is (author, subject, body), not one row: a worker's ``task_done``
+    # is fanned out to its coordinator and siblings, so one report can be two
+    # rows. Verifying one row of it verifies the report; a duplicate row with no
+    # verdict of its own is not a second, unverified piece of work.
+    groups: dict[tuple, list[int]] = {}
+    for d in done:
+        key = (d["sender_session"], d["subject"] or "", d["body"] or "")
+        groups.setdefault(key, []).append(int(d["seq"]))
+    seq_group = {seq: key for key, seqs in groups.items() for seq in seqs}
     # The latest verdict from somebody who did not do the work is the state of
     # that report: a verifier that said FAIL and then PASS (after the fix) has
     # changed its mind; a FAIL that is never superseded still blocks.
-    latest: dict[int, dict] = {}
+    latest: dict[tuple, dict] = {}
     for v in parsed:
         target = by_seq.get(v["of"])
         if target is None:
             continue  # a verdict about nothing in this room proves nothing
         if v["sender"] and v["sender"] == target["sender_session"]:
             continue  # an author verifying itself is not a second pair of eyes
-        latest[v["of"]] = v
-    passed = {seq: v for seq, v in latest.items() if v["verdict"] == "PASS"}
-    failed = {seq: v for seq, v in latest.items() if v["verdict"] == "FAIL"}
-    unverified = [
-        d for d in done if int(d["seq"]) not in passed or int(d["seq"]) in failed
-    ]
+        latest[seq_group[v["of"]]] = v
+    passed = {key: v for key, v in latest.items() if v["verdict"] == "PASS"}
+    failed = {key: v for key, v in latest.items() if v["verdict"] == "FAIL"}
+    unverified = [key for key in groups if key not in passed or key in failed]
     fails = list(failed.values())
     authors = sorted({d["sender_session"] for d in done if d["sender_session"]})
     if fails:
@@ -2112,7 +2437,7 @@ def verdict_gate(conn: sqlite3.Connection, swarm_id: str) -> dict:
         )
     elif unverified:
         reason = "no PASS verdict yet for " + ", ".join(
-            f"#{d['seq']} ({d['subject'] or d['sender_session'][-8:]})" for d in unverified[:3]
+            f"#{groups[key][0]} ({key[1] or key[0][-8:]})" for key in unverified[:3]
         )
     else:
         reason = "verified"
@@ -2123,11 +2448,77 @@ def verdict_gate(conn: sqlite3.Connection, swarm_id: str) -> dict:
         "verifiers": sorted({v["sender"] for v in passed.values()}),
         "failed": fails,
         "unverified": [
-            {"seq": int(d["seq"]), "subject": d["subject"] or "", "author": d["sender_session"]}
-            for d in done
-            if int(d["seq"]) not in passed
+            {"seq": groups[key][0], "subject": key[1], "author": key[0]} for key in unverified
         ],
         "pending": [],
+    }
+
+
+def closure_digest(conn: sqlite3.Connection, swarm_id: str, closed_by: str = "") -> dict:
+    """The wave, in one artifact: who did what, what was verified, what is claimed.
+
+    Written into the ``handoff`` note at close so the primary summarises from one
+    read instead of re-reading the room. Bounded on purpose (``DIGEST_MAX``): a
+    digest that needs paging is not a digest.
+    """
+    gate = verdict_gate(conn, swarm_id)
+    members = roster(conn, swarm_id)
+    claims = open_claims(conn, swarm_id, sweep=False)
+    done = task_done_seqs(conn, swarm_id)
+    verdict_rows = conn.execute(
+        "SELECT verdict, verdict_of, sender_session FROM messages"
+        " WHERE swarm_id=? AND kind='verdict' ORDER BY id",
+        (swarm_id,),
+    ).fetchall()
+    by_lane: dict[str, dict] = {}
+    for d in done:
+        lane = d["sender_session"] or ""
+        by_lane.setdefault(lane, {}).update(
+            {"task_done": int(d["seq"]), "subject": d["subject"] or ""}
+        )
+    for v in verdict_rows:
+        if not v["verdict_of"]:
+            continue
+        author = next((d["sender_session"] for d in done if int(d["seq"]) == int(v["verdict_of"])), "")
+        entry = by_lane.setdefault(author, {})
+        entry["verdict"] = v["verdict"]
+        entry["verifier"] = v["sender_session"] or ""
+    lines = [
+        f"Wave {swarm_id} closed by {closed_by or 'the primary'}"
+        + (" — verified." if gate["ok"] else " — NOT fully verified."),
+        f"Lanes: {len(members)} ({sum(1 for m in members if kind_of_member(m.get('role') or '', m.get('role_kind')) == ROLE_LEAF)} workers); "
+        f"reports: {len(done)}; open claims: {len(claims)}.",
+    ]
+    for m in members:
+        sid = m["child_session"]
+        info = by_lane.get(sid) or {}
+        held = [c["item"] for c in claims if c["holder"] == sid]
+        bits = [f"- {m.get('role') or sid[-8:]} [{m.get('state')}]"]
+        if info.get("task_done"):
+            bits.append(f"task_done #{info['task_done']} ({info.get('subject') or 'no subject'})")
+        if info.get("verdict"):
+            bits.append(f"{info['verdict']} by {info.get('verifier', '')[-8:]}")
+        if held:
+            bits.append("claims: " + ", ".join(held[:5]))
+        if m.get("goal"):
+            bits.append(f"goal: {m['goal'][:120]}")
+        lines.append(" · ".join(bits))
+    if not gate["ok"]:
+        lines.append("Unverified: " + gate["reason"])
+    text = "\n".join(lines)[:4000]
+    conn.execute(
+        "INSERT INTO notes(swarm_id, key, value, updated_by, ts) VALUES(?,?,?,?,?)"
+        " ON CONFLICT(swarm_id, key) DO UPDATE SET"
+        " value=excluded.value, updated_by=excluded.updated_by, ts=excluded.ts",
+        (swarm_id, "handoff", text, closed_by or "", _now()),
+    )
+    conn.commit()
+    return {
+        "text": text,
+        "lanes": len(members),
+        "reports": len(done),
+        "verified": bool(gate["ok"]),
+        "open_claims": len(claims),
     }
 
 

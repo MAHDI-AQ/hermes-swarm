@@ -112,7 +112,7 @@ def test_wake_line_is_one_compact_readonly_line(tmp_path, monkeypatch):
     first = init._on_pre_llm_call(session_id=parent)
     assert first is not None
     line = first["context"]
-    assert line.startswith("[swarm] 1 unread · 1 needs decision · ")
+    assert line.startswith(f"{init.DATA_PREFIX} 1 unread · 1 needs decision · ")
     assert f'#1 need_decision from java-1: "Which collation?"' in line
     assert "\n" not in line and len(line) <= init.WAKE_MAX_CHARS
 
@@ -397,7 +397,7 @@ def test_compaction_reinjects_room_role_unread_and_claims(tmp_path, monkeypatch)
         {"kind": "need_decision", "subject": "Cast or collation?", "body": "which"},
         session_id=child,
     )
-    assert init._on_pre_llm_call(session_id=parent)["context"].startswith("[swarm] 1 unread")
+    assert init._on_pre_llm_call(session_id=parent)["context"].startswith(f"{init.DATA_PREFIX} 1 unread")
 
     # compaction commits: nothing is emitted by the observer, the next turn is
     assert init._on_post_compaction(
@@ -414,7 +414,7 @@ def test_compaction_reinjects_room_role_unread_and_claims(tmp_path, monkeypatch)
 
     # one shot: the following turn is the plain unread line again
     after = init._on_pre_llm_call(session_id=parent)["context"]
-    assert "you are coordinator" not in after and after.startswith("[swarm] 1 unread")
+    assert "you are coordinator" not in after and after.startswith(f"{init.DATA_PREFIX} 1 unread")
 
 
 def test_compaction_line_when_caught_up_still_names_the_room(tmp_path, monkeypatch):
@@ -514,7 +514,9 @@ def test_board_http_state_canvas_and_host_guard(tmp_path, monkeypatch):
         assert started["token"]  # every route needs it: loopback is not a boundary
         published = json.loads(board.state_path().read_text(encoding="utf-8"))
         assert published["port"] == started["port"]
-        assert published["token"] == started["token"]
+        # 4.9.0: the file carries the URLs; the token is read out of state_url.
+        assert "token" not in published
+        assert _load("board_server")._token_from_urls(published) == started["token"]
         assert published["canvas_url"] == (
             f"http://127.0.0.1:{started['port']}/canvas?k={started['token']}"
         )
@@ -738,7 +740,7 @@ def test_primary_wakes_on_coordinator_task_done_not_worker_chatter(tmp_path, mon
     )
     assert init._on_pre_llm_call(session_id=parent) is None
     line = init._on_pre_llm_call(session_id=coord)["context"]
-    assert line.startswith("[swarm] 1 unread · 1 needs decision · ")
+    assert line.startswith(f"{init.DATA_PREFIX} 1 unread · 1 needs decision · ")
     assert "postgres or sqlite?" in line and len(line) <= init.WAKE_MAX_CHARS
     json.loads(tools.hive_inbox({}, session_id=coord))
 

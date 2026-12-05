@@ -266,7 +266,9 @@ def test_port_file_is_published_with_the_token_and_removed_on_stop(room):
         published = json.loads(board.state_path().read_text(encoding="utf-8"))
         assert published["pid"] == started["pid"]
         assert published["port"] == started["port"]
-        assert published["token"] == started["token"]
+        # 4.9.0: one copy of the token, inside the URLs a consumer forwards anyway.
+        assert "token" not in published
+        assert board._token_from_urls(published) == started["token"]
         assert published["started_at"] == started["started_at"]
         for key in ("canvas_url", "state_url", "events_url"):
             assert f"k={started['token']}" in published[key]
@@ -382,6 +384,9 @@ def _dashboard_api(monkeypatch):
             class APIRouter:
                 def get(self, *_args, **_kwargs):
                     return lambda fn: fn
+
+                # the owner actions are POSTs; the stub needs the same surface
+                post = put = delete = get
 
             shim.APIRouter = APIRouter  # type: ignore[attr-defined]
             monkeypatch.setitem(sys.modules, "fastapi", shim)

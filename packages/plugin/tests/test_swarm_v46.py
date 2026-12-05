@@ -56,7 +56,7 @@ def test_a_steer_is_injected_inline_and_acknowledged_on_injection(tmp_path, monk
     assert posted["ok"] is True
 
     line = init._on_pre_llm_call(session_id=worker)["context"]
-    assert line.startswith("[swarm]")
+    assert line.startswith(init.DATA_PREFIX)
     assert "STEER #1 from coordinator" in line
     assert "do the zone table first" in line
     assert "go and read" not in line.lower()

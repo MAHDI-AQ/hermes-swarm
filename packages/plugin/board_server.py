@@ -11,8 +11,10 @@ can scan ``127.0.0.1`` ports, so a random port alone authenticates nothing:
 
 - every start mints a fresh token (``secrets.token_urlsafe``) and every route
   requires it as ``?k=<token>`` or ``X-Swarm-Token: <token>``; without it the
-  answer is ``403``. The token lives in ``board_server.json`` and in the
-  returned URLs, and dies with the process.
+  answer is ``403``. The token lives in the returned URLs, and dies with the
+  process. ``board_server.json`` carries those URLs (a consumer reads the token
+  out of ``state_url``) and never a second copy of the token as its own key;
+  the file is restricted to its owner.
 - no CORS headers are ever sent, not even for ``Origin: null``: a sandboxed
   frame on another site cannot read a response it is not allowed to see.
 - ``/canvas`` is denied to framers (``X-Frame-Options: SAMEORIGIN`` and
@@ -20,6 +22,8 @@ can scan ``127.0.0.1`` ports, so a random port alone authenticates nothing:
   cross-site frame.
 - the ``Host`` header must name loopback exactly (no comma-joined list, no
   whitespace, no extra colon), which defeats DNS rebinding.
+- ``/state?swarm=…`` is scoped to the viewer: a room that is not the viewer's
+  own is refused unless the caller is that room's primary AND says ``owner=1``.
 
 Routes:
 
@@ -35,6 +39,13 @@ Routes:
 - ``GET /health`` — liveness plus ``pid``/``port``/``started_at``/``version``,
   no database read. Consumers must compare ``pid`` with the file's publisher:
   a port file can outlive the process that wrote it.
+- ``GET /stop`` — authenticated shutdown, for ``swarm_board(action="stop")`` and
+  ``--stop``.
+
+Lifecycle: one start at a time (``board_server.lock``, ``O_EXCL``), a stale lock
+or a stale port file is reaped when its pid is gone, and the server exits by
+itself after ``IDLE_SHUTDOWN_S`` with no SSE client and no ``/state`` read — a
+board nobody is looking at does not deserve a process.
 
 Read-only by construction: nothing here advances a cursor or writes a row, so
 a polling UI can never mark the owner's mail read.
@@ -77,6 +88,7 @@ else:  # `python packages/plugin/board_server.py --dev`
 
 HOST = "127.0.0.1"
 STATE_FILENAME = "board_server.json"
+LOCK_FILENAME = "board_server.lock"
 FEED_LIMIT = 200
 API_VERSION = 2
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
@@ -88,12 +100,18 @@ SSE_RETRY_MS = 3000
 SSE_TICK_S = 1.5
 SSE_PING_S = 15.0
 SSE_MAX_S = 1800.0
+# A board nobody reads and nobody streams is a stray process: 20 minutes.
+IDLE_SHUTDOWN_S = 1200.0
+IDLE_TICK_S = 30.0
 
 _lock = Lock()
 _server: ThreadingHTTPServer | None = None
 _info: dict[str, Any] = {}
 _token = ""  # minted per start(); never reused, never written anywhere else
 _html_cache: dict[str, Any] = {"key": None, "body": b""}
+_sse_clients = 0  # streams currently attached; an idle shutdown waits for zero
+_last_state_ts = 0.0  # monotonic time of the newest /state read
+_started_ts = 0.0
 
 
 # ── the board document ───────────────────────────────────────────────────────
@@ -159,21 +177,142 @@ def _write_state_file(info: dict[str, Any]) -> None:
     """Publish the port file atomically: a reader never sees a half-written JSON.
 
     Write a sibling temp file, fsync it, then ``os.replace`` — the only rename a
-    reader can observe is the complete document.
+    reader can observe is the complete document. The token is *not* written as
+    its own key: the three URLs already carry it, and a second copy is a second
+    thing to leak. The file itself is restricted to its owner.
     """
     target = state_path()
     tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    payload = {k: v for k, v in info.items() if k != "token"}
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(info, indent=2) + "\n")
+            fh.write(json.dumps(payload, indent=2) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        _restrict_to_owner(tmp)
         os.replace(tmp, target)
+        _restrict_to_owner(target)
     finally:
         try:
             tmp.unlink()
         except OSError:
             pass
+
+
+def _restrict_to_owner(path: Path) -> None:
+    """Best effort: only the owner may read the port file. Never fatal.
+
+    POSIX gets ``0600``. Windows has no mode bits worth the name, so the DACL is
+    rewritten with ``icacls`` (inheritance off, the current user full control) —
+    and if that tool is missing or refuses, startup continues: an unprotected
+    port file is better than a plugin that cannot start.
+    """
+    try:
+        if os.name == "nt":
+            import subprocess
+
+            user = os.environ.get("USERNAME") or ""
+            if not user:
+                return
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            os.chmod(path, 0o600)
+    except Exception:
+        return
+
+
+def _pid_alive(pid: Any) -> bool:
+    """Is that process still there? No signals sent, nothing terminated."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            kernel32.CloseHandle(handle)
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def lock_path() -> Path:
+    return _data_dir() / LOCK_FILENAME
+
+
+def _lease_running() -> dict[str, Any] | None:
+    """The live lease, if some *other* process still holds the start lock."""
+    try:
+        pid = int(json.loads(lock_path().read_text(encoding="utf-8")).get("pid") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if pid and pid != os.getpid() and _pid_alive(pid):
+        return {"pid": pid}
+    return None
+
+
+def _release_lease() -> None:
+    try:
+        path = lock_path()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if int(data.get("pid") or 0) not in (os.getpid(),):
+            return  # somebody else's lease now
+        path.unlink()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return
+
+
+def _acquire_lease() -> tuple[bool, str]:
+    """Single-flight start: one process creates the lock, the rest stand down.
+
+    ``O_EXCL`` is the whole mechanism — no read-then-write race. A lock whose
+    pid is gone (a killed process, a reboot) is reaped once and retried, so a
+    crash cannot leave the board permanently unstartable.
+    """
+    path = lock_path()
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            lease = _lease_running()
+            if lease:
+                return False, f"another board start is in flight (pid {lease['pid']})"
+            try:
+                path.unlink()  # stale: its owner is gone
+            except OSError:
+                return False, "a stale board lock could not be cleared"
+            continue
+        except OSError as exc:
+            return False, f"board lock unavailable: {exc}"
+        try:
+            os.write(fd, json.dumps({"pid": os.getpid(), "ts": _now_iso()}).encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True, ""
+    return False, "could not acquire the board lock"
 
 
 def _remove_state_file(pid: int | None = None) -> None:
@@ -213,6 +352,18 @@ def _token_ok(supplied: str) -> bool:
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _touch_state() -> None:
+    """Record that somebody read the board: it is what the idle timer measures."""
+    global _last_state_ts
+    _last_state_ts = time.monotonic()
+
+
+def _idle_for() -> float:
+    """Seconds since the last read, or since start when nothing has read yet."""
+    since = max(_last_state_ts, _started_ts)
+    return time.monotonic() - since if since else 0.0
 
 
 def _short(session: str, n: int = 8) -> str:
@@ -381,9 +532,22 @@ def _stream_payload(conn: Any, room: str, head: int) -> dict:
     }
 
 
+def _refused(reason: str) -> dict:
+    """A read the caller may not make: a refusal the UI can render, not an error dump."""
+    return {
+        "ok": False,
+        "refused": True,
+        "v": API_VERSION,
+        "generated_at": _now_iso(),
+        "error": reason,
+        "swarms": [],
+    }
+
+
 def _payload_for(query: dict[str, list[str]]) -> dict:
     swarm_ref = (query.get("swarm") or [""])[0].strip()
     viewer = (query.get("viewer") or [""])[0].strip()
+    owner = (query.get("owner") or [""])[0].strip().lower() in ("1", "true", "yes")
     conn = _bus.connect(_tools._db_path())
     try:
         room = resolve_room(conn, swarm_ref, viewer)
@@ -402,6 +566,18 @@ def _payload_for(query: dict[str, list[str]]) -> dict:
                 ),
                 "swarms": [],
             }
+        if swarm_ref and viewer:
+            # Naming a room does not open it: the viewer sees its own room, or it
+            # is the primary of the named room and says so explicitly. Otherwise
+            # /state?swarm=<other chat> would be a board of somebody else's wave.
+            own = _bus.swarm_of_child(conn, viewer, include_idle=True) or _bus.latest_swarm_for_parent(
+                conn, viewer
+            )
+            if own != room and not (owner and _bus.parent_session_of(conn, room) == viewer):
+                return _refused(
+                    "that room is not yours: /state answers for the viewer's own room, "
+                    "or for a room the viewer is the primary of when owner=1"
+                )
         return state_payload(conn, room, viewer)
     finally:
         try:
@@ -488,10 +664,19 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if route == "/state":
+            _touch_state()
             try:
-                self._json(200, _payload_for(query))
+                payload = _payload_for(query)
             except Exception as exc:  # never crash the server on one bad read
                 self._json(500, {"ok": False, "error": f"state read failed: {exc}"})
+                return
+            self._json(403 if payload.get("refused") else 200, payload)
+            return
+        if route == "/stop":
+            self._json(200, {"ok": True, "stopping": True, "pid": os.getpid()})
+            # Answer first, then stop: the caller needs the response, not a
+            # severed connection that looks like a failure.
+            Thread(target=stop, name="swarm-board-stop", daemon=True).start()
             return
         if route == "/health":
             info = _info or {}
@@ -550,6 +735,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
         out = self.wfile
+        global _sse_clients
+        _sse_clients += 1
 
         def frame(event: str, data: dict, ident: int | None = None) -> None:
             chunk = ""
@@ -620,6 +807,7 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # client went away mid-write
         finally:
+            _sse_clients = max(0, _sse_clients - 1)
             if conn is not None:
                 try:
                     conn.close()
@@ -656,14 +844,41 @@ def _port_live(port: Any) -> bool:
         return False
 
 
+def _token_from_urls(info: dict[str, Any]) -> str:
+    """Recover the per-start token from a published URL (it is not its own key)."""
+    raw = str(info.get("state_url") or info.get("canvas_url") or "")
+    if not raw:
+        return ""
+    try:
+        return (parse_qs(urlparse(raw).query).get(TOKEN_PARAM) or [""])[0]
+    except ValueError:
+        return ""
+
+
+def _watchdog() -> None:
+    """Stop the server after ``IDLE_SHUTDOWN_S`` with nobody reading or streaming."""
+    while True:
+        time.sleep(IDLE_TICK_S)
+        if _server is None:
+            return
+        if _sse_clients > 0:
+            continue
+        if _idle_for() >= IDLE_SHUTDOWN_S:
+            stop()
+            return
+
+
 def start(port: int = 0, host: str = HOST, token: str = "") -> dict:
     """Bind a random loopback port, mint a token, serve, publish the port file.
 
     Idempotent: a second call returns the running server's info (and its token).
-    The token is fresh per start unless one is passed (tests); it is the only
-    thing that authorises a request, so it never survives the process.
+    A start is single-flight (``board_server.lock``): two callers racing for the
+    board produce one server and one "already running" answer, not two ports
+    fighting over one port file. The token is fresh per start unless one is
+    passed (tests); it is the only thing that authorises a request, so it never
+    survives the process.
     """
-    global _server, _info, _token
+    global _server, _info, _token, _started_ts, _last_state_ts
     with _lock:
         if _server is not None:
             return {"ok": True, "already_running": True, **_info}
@@ -671,7 +886,17 @@ def start(port: int = 0, host: str = HOST, token: str = "") -> dict:
         # port and overwrite the state file on the way out, leaving a live board unreachable.
         stale = _published_state()
         if stale and stale.get("pid") != os.getpid() and _port_live(stale.get("port")):
-            return {"ok": True, "already_running": True, **stale}
+            return {
+                "ok": True,
+                "already_running": True,
+                **stale,
+                "token": _token_from_urls(stale),
+            }
+        if stale and not _pid_alive(stale.get("pid")):
+            _remove_state_file()  # the publisher is gone: reap its port file
+        allowed, why = _acquire_lease()
+        if not allowed:
+            return {"ok": False, "error": why}
         tok = (token or "").strip() or _new_token()
         try:
             httpd = ThreadingHTTPServer((host, int(port)), _Handler)
@@ -681,6 +906,8 @@ def start(port: int = 0, host: str = HOST, token: str = "") -> dict:
             thread = Thread(target=httpd.serve_forever, name="swarm-board-http", daemon=True)
             thread.start()
             _server = httpd
+            _started_ts = time.monotonic()
+            _last_state_ts = 0.0
             base = f"http://{host}:{bound}"
             key = quote(tok, safe="")
             _info = {
@@ -695,10 +922,13 @@ def start(port: int = 0, host: str = HOST, token: str = "") -> dict:
                 "events_url": f"{base}/events?{TOKEN_PARAM}={key}",
                 "started_at": _now_iso(),
                 "version": API_VERSION,
+                "idle_shutdown_s": IDLE_SHUTDOWN_S,
             }
             _write_state_file(_info)
+            Thread(target=_watchdog, name="swarm-board-idle", daemon=True).start()
             return dict(_info)
         except Exception as exc:
+            _release_lease()
             return {"ok": False, "error": str(exc)}
 
 
@@ -716,10 +946,11 @@ def info() -> dict:
 
 def stop() -> dict:
     """Shut the server down and remove the port file this process published."""
-    global _server, _info, _token
+    global _server, _info, _token, _started_ts, _last_state_ts
     with _lock:
         if _server is None:
             _remove_state_file(os.getpid())
+            _release_lease()
             return {"ok": True, "stopped": False}
         try:
             _server.shutdown()
@@ -728,8 +959,106 @@ def stop() -> dict:
             pass
         _server, _info = None, {}
         _token = ""
+        _started_ts = _last_state_ts = 0.0
         _remove_state_file(os.getpid())
+        _release_lease()
         return {"ok": True, "stopped": True}
+
+
+def status() -> dict:
+    """What ``swarm_board(action="status")`` answers: is a board serving, and whose?"""
+    published = _published_state()
+    local = dict(_info) if _server is not None else {}
+    holder = local or published or {}
+    live = bool(holder) and _port_live(holder.get("port"))
+    lease = _lease_running()
+    return {
+        "ok": True,
+        "running": live,
+        "pid": holder.get("pid") if live else None,
+        "port": int(holder["port"]) if live and holder.get("port") else None,
+        "started_at": holder.get("started_at") if live else None,
+        "idle_shutdown_s": IDLE_SHUTDOWN_S,
+        "idle_for_s": int(_idle_for()) if _server is not None else None,
+        "sse_clients": int(_sse_clients) if _server is not None else 0,
+        "start_in_flight": bool(lease),
+        "state_file": str(state_path()) if holder else None,
+        "version": API_VERSION,
+        "note": (
+            "The board is local to this profile: loopback only, a token per start, and it "
+            "stops itself after 20 minutes with no reader and no stream."
+        ),
+    }
+
+
+def stop_remote(timeout: float = 3.0) -> dict:
+    """Stop a board another process is serving, through its own authenticated /stop."""
+    info = _published_state()
+    if not info or not _port_live(info.get("port")):
+        _remove_state_file()
+        return {"ok": True, "stopped": False, "note": "no board was serving"}
+    token = _token_from_urls(info)
+    url = f"http://127.0.0.1:{int(info['port'])}/stop"
+    if token:
+        url += f"?{TOKEN_PARAM}={quote(token, safe='')}"
+    import urllib.error
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 — loopback
+            resp.read()
+    except (urllib.error.URLError, OSError) as exc:
+        # Fall back to a pid kill: the route may predate this version.
+        pid = info.get("pid")
+        if pid and _pid_alive(pid):
+            try:
+                os.kill(int(pid), 15)
+            except OSError as kill_exc:
+                return {"ok": False, "error": f"could not stop the board: {exc} / {kill_exc}"}
+    for _ in range(20):
+        if not _port_live(info.get("port")):
+            _remove_state_file()
+            return {"ok": True, "stopped": True, "pid": info.get("pid")}
+        time.sleep(0.1)
+    return {"ok": False, "error": f"the board on port {info.get('port')} is still answering"}
+
+
+def spawn_detached(wait_s: float = 8.0) -> dict:
+    """Start the board in its own process — an agent process does not outlive a turn.
+
+    ``hive_board_server(action="start")`` runs inside the agent, so binding the
+    socket there would publish a port owned by a process that is about to exit.
+    This starts ``board_server.py --dev`` detached and waits for ``/health``.
+    """
+    import subprocess
+    import sys
+
+    current = status()
+    if current["running"]:
+        return {"ok": True, "already_running": True, **current}
+    script = Path(__file__).resolve()
+    flags = 0
+    if os.name == "nt":
+        flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
+    try:
+        subprocess.Popen(
+            [sys.executable, str(script), "--dev"],
+            cwd=str(script.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+    except OSError as exc:
+        return {"ok": False, "error": f"could not spawn the board: {exc}"}
+    deadline = time.monotonic() + max(1.0, float(wait_s))
+    while time.monotonic() < deadline:
+        time.sleep(0.15)
+        now = status()
+        if now["running"]:
+            return {"ok": True, "started": True, **now}
+    return {"ok": False, "error": "the board did not answer /health within the wait"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -740,11 +1069,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the swarm board state on loopback.")
     parser.add_argument("--dev", action="store_true", help="run in the foreground (browser work)")
     parser.add_argument("--port", type=int, default=0, help="0 = pick a random free port")
+    parser.add_argument("--stop", action="store_true", help="stop the board that is serving")
+    parser.add_argument("--status", action="store_true", help="print the board's state as JSON")
     args = parser.parse_args(argv)
+    if args.status:
+        print(json.dumps(status(), indent=2))
+        return 0
+    if args.stop:
+        print(json.dumps(stop_remote(), indent=2))
+        return 0
     started = start(port=args.port)
     print(json.dumps(started, indent=2))
     if not started.get("ok"):
         return 1
+    if started.get("already_running"):
+        print("\na board is already serving; use --stop to end it.")
+        return 0
     print(f"\nboard canvas: {started['canvas_url']}")
     print(f"state JSON:   {started['state_url']}")
     print(f"token header: {TOKEN_HEADER}: {started['token']}   (or keep ?{TOKEN_PARAM}= in the URL)")
