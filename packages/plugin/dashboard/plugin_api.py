@@ -3,9 +3,9 @@
 The desktop half never talks to the loopback board server directly: it calls
 ``ctx.rest('/canvas')`` for the frame URL and ``ctx.rest('/state')`` for the
 status chip, and this module answers both from the port file the server
-publishes (``board_server.json`` next to ``swarm_bus.db``). Nothing is started
-here — a dashboard request must not open a socket; the plugin's own
-``register()`` starts the board when ``board_server: true`` is configured.
+publishes (``board_server.json`` next to ``swarm_bus.db``). When no
+live board answers, ``_ensure_board()`` starts a DETACHED one: ``register()`` runs in short-lived
+agent processes, so a board started there dies with the turn and leaves the dashboard blank.
 
 Stdlib only (``urllib``) plus ``fastapi.APIRouter``, which is the one thing the
 dashboard loader requires of a plugin API file.
@@ -78,10 +78,187 @@ def _get(path: str, timeout: float = TIMEOUT_S) -> dict[str, Any]:
     return payload
 
 
+def _board_alive() -> bool:
+    return _get("/health", timeout=0.75).get("ok") is True
+
+
+def _spawn_board() -> bool:
+    """Start board_server.py as a detached process and wait for it to answer."""
+    import subprocess
+    import sys
+    import time
+
+    script = Path(__file__).resolve().parent.parent / "board_server.py"
+    if not script.exists():
+        return False
+    flags = 0
+    if os.name == "nt":
+        flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
+    subprocess.Popen(
+        [sys.executable, str(script), "--dev"],
+        cwd=str(script.parent),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
+    for _ in range(40):
+        time.sleep(0.1)
+        if _board_alive():
+            return True
+    return False
+
+
+def _ensure_board() -> bool:
+    """A live board, starting a detached one if the published port is a corpse."""
+    if _board_alive():
+        return True
+    try:
+        return _spawn_board()
+    except Exception:
+        return False
+
+
+_TELEMETRY_SQL_USAGE = """
+SELECT session_id, model,
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+       COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(api_call_count),0),
+       COALESCE(SUM(estimated_cost_usd),0.0),
+       MIN(first_seen), MAX(last_seen)
+FROM session_model_usage WHERE session_id IN ({marks}) GROUP BY session_id, model
+"""
+
+
+def _bus_db() -> Path:
+    return _data_dir() / "swarm_bus.db"
+
+
+def _state_db() -> Path:
+    # plugin-data/swarm-bus -> up two levels is the Hermes home
+    return _data_dir().parent.parent / "state.db"
+
+
+def _room_for(bus, viewer: str) -> str:
+    """The room this viewer owns, else the newest room in the profile."""
+    row = None
+    if viewer:
+        row = bus.execute("SELECT swarm_id FROM swarms WHERE swarm_id=? OR parent_session=?",
+                          (viewer, viewer)).fetchone()
+    if not row:
+        row = bus.execute("SELECT swarm_id FROM swarms ORDER BY created_ts DESC LIMIT 1").fetchone()
+    return str(row[0]) if row else ""
+
+
+def _member_telemetry(state, sessions: list[str]) -> dict:
+    if not sessions:
+        return {}
+    marks = ",".join("?" * len(sessions))
+    out: dict[str, dict] = {}
+    for sid, model, pure, cached, cwrite, out_tok, reasoning, calls, cost, first, last in state.execute(
+            _TELEMETRY_SQL_USAGE.format(marks=marks), sessions):
+        proc = pure + cached + cwrite + out_tok
+        hit = (cached / (pure + cached)) if (pure + cached) else 0.0
+        span = max(0.0, float(last or 0) - float(first or 0))
+        entry = out.setdefault(str(sid), {
+            "session": sid, "models": [], "pure": 0, "cached": 0, "cacheWrite": 0,
+            "out": 0, "reasoning": 0, "calls": 0, "cost": 0.0, "proc": 0,
+            "first": first, "last": last,
+        })
+        entry["models"].append(model)
+        entry["pure"] += int(pure)
+        entry["cached"] += int(cached)
+        entry["cacheWrite"] += int(cwrite)
+        entry["out"] += int(out_tok)
+        entry["reasoning"] += int(reasoning)
+        entry["calls"] += int(calls)
+        entry["cost"] += float(cost or 0.0)
+        entry["proc"] += proc
+        entry["first"] = min(x for x in (entry["first"], first) if x is not None)
+        entry["last"] = max(x for x in (entry["last"], last) if x is not None)
+    for entry in out.values():
+        span = max(0.0, float(entry["last"] or 0) - float(entry["first"] or 0))
+        denom = entry["pure"] + entry["cached"]
+        entry["cacheHitRate"] = (entry["cached"] / denom) if denom else 0.0
+        # mean throughput over the session span; the reference's turn-delta needs per-call
+        # timestamps Hermes does not store, so this is labelled as a mean, not a live rate.
+        entry["tpsMean"] = (entry["out"] / span) if span > 0 else 0.0
+        entry["spanSeconds"] = span
+    return out
+
+
+@router.get("/telemetry")
+def telemetry(viewer: str = "") -> dict:
+    """Token economy for this room: processed / pure / cached / output, per member and swarm-wide.
+
+    Source of truth is Hermes' own `session_model_usage` (the billable counters), joined to the bus
+    roster by `child_session`. Context-window usage is NOT reported: Hermes does not store a per-call
+    context size (`messages.token_count` is null throughout), so inventing one would be a lie.
+    """
+    import sqlite3
+
+    bus_path, state_path = _bus_db(), _state_db()
+    for path in (bus_path, state_path):
+        if not path.exists():
+            return {"ok": False, "error": f"telemetry unavailable: {path.name} not found"}
+
+    try:
+        bus = sqlite3.connect(f"file:{bus_path.as_posix()}?mode=ro", uri=True)
+        state = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"telemetry unavailable: {exc}"}
+
+    try:
+        room = _room_for(bus, viewer)
+        if not room:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+        rows = list(bus.execute(
+            "SELECT role, child_session, status, state FROM roster WHERE swarm_id=?", (room,)))
+        members = [
+            {"role": str(r[0] or "agent"), "session": str(r[1] or ""),
+             "status": str(r[2] or ""), "state": str(r[3] or "")}
+            for r in rows
+        ]
+        sessions = [m["session"] for m in members if m["session"]]
+        if viewer:
+            sessions.append(viewer)
+        tele = _member_telemetry(state, sorted(set(sessions)))
+
+        swarm_totals = {"pure": 0, "cached": 0, "cacheWrite": 0, "out": 0,
+                        "proc": 0, "calls": 0, "cost": 0.0}
+        for m in members:
+            t = tele.get(m["session"])
+            m["telemetry"] = t
+            if t:
+                for key in ("pure", "cached", "cacheWrite", "out", "proc", "calls", "cost"):
+                    swarm_totals[key] += t[key]
+        primary = tele.get(viewer)
+        if primary:
+            for key in ("pure", "cached", "cacheWrite", "out", "proc", "calls", "cost"):
+                swarm_totals[key] += primary[key]
+
+        denom = swarm_totals["pure"] + swarm_totals["cached"]
+        swarm_totals["cacheHitRate"] = (swarm_totals["cached"] / denom) if denom else 0.0
+        return {
+            "ok": True,
+            "swarm_id": room,
+            "totals": swarm_totals,
+            "primary": primary,
+            "members": members,
+            "note": "context usage is not reported: Hermes stores no per-call context size",
+        }
+    finally:
+        bus.close()
+        state.close()
+
+
 @router.get("/canvas")
 def canvas() -> dict:
     """The absolute loopback URL a SandboxedFrame may embed, or why there is none."""
     health = _get("/health", timeout=0.75)
+    if health.get("ok") is not True and _ensure_board():
+        health = _get("/health", timeout=0.75)
     info = _published()
     if not info or health.get("ok") is not True:
         return {"ok": False, "url": None, "error": health.get("error") or _NOT_RUNNING}
@@ -103,4 +280,7 @@ def state(viewer: str = "") -> dict:
     which is some other chat. The desktop half passes the focused session id.
     """
     path = f"/state?viewer={quote(viewer, safe='')}" if viewer else "/state"
-    return _get(path)
+    out = _get(path)
+    if out.get("ok") is not True and _ensure_board():
+        out = _get(path)
+    return out

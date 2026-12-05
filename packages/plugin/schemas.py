@@ -99,6 +99,22 @@ SWARM_CLAIM = {
     },
 }
 
+SWARM_RELEASE = {
+    "name": "hive_release",
+    "description": _limited(
+        "Release a claim you hold so a sibling can take it. Same effect as hive_claim with "
+        "action='release'. Retiring a member releases its claims automatically."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "item": {"type": "string", "description": "Item to release."},
+            "resource": {"type": "string", "description": "Alias for item."},
+        },
+        "required": [],
+    },
+}
+
 SWARM_STATUS = {
     "name": "hive_status",
     "description": _limited(

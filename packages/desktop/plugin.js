@@ -164,6 +164,81 @@ function useBoard(ctx, interval, quiet = false) {
 }
 
 // ---------------------------------------------------------------------------
+// Telemetry — the token economy of this room, from Hermes' own billable
+// counters (session_model_usage) through the plugin API. Its own cache entry
+// and a slower poll: these move once per API call, not once per message.
+// ---------------------------------------------------------------------------
+
+const telemetryUrl = viewer => `/telemetry?viewer=${encodeURIComponent(viewer)}`
+
+function useTelemetry(ctx, viewer, interval = 8000) {
+  const query = useQuery({
+    queryKey: [ID, 'telemetry', viewer],
+    queryFn: () => ctx.rest(telemetryUrl(viewer)),
+    refetchInterval: interval,
+    refetchOnWindowFocus: false,
+    retry: 0,
+    staleTime: 4000
+  })
+  const data = query.data
+  return data && data.ok === true ? data : null
+}
+
+// 1.2M / 340k / 980 — read at a glance, never wider than five characters.
+const compact = value => {
+  const n = Number(value) || 0
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
+  if (n >= 1e3) return `${Math.round(n / 1e3)}k`
+  return String(n)
+}
+
+const pct = value => `${Math.round((Number(value) || 0) * 100)}%`
+
+function Stat({ label, value, title, tone = '' }) {
+  return jsxs('span', {
+    className: 'inline-flex items-baseline gap-1 whitespace-nowrap',
+    title,
+    children: [
+      jsx('span', { className: MICRO, children: label }),
+      jsx('span', { className: `tabular-nums font-mono text-[0.6875rem] ${tone || 'text-foreground'}`, children: value })
+    ]
+  })
+}
+
+function TelemetryStrip({ telemetry, dense = false }) {
+  if (!telemetry || !telemetry.totals) return null
+  const t = telemetry.totals
+  const calls = Number(t.calls) || 0
+  if (!calls) return null
+  // The reference's two alerts, on the data we actually have: a cache that is
+  // not earning its keep, and a lane that has burned a lot of context.
+  const lowCache = t.cacheHitRate < 0.5 && t.proc > 100000
+  return jsxs('div', {
+    className: `flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b ${HAIRLINE} ${dense ? 'px-2.5 py-1' : 'px-4 py-1.5'}`,
+    'aria-label': 'swarm telemetry',
+    children: [
+      jsx(Stat, { label: 'proc', value: compact(t.proc), title: `processed tokens (pure input + cached input + cache write + output)` }),
+      jsx(Stat, { label: 'pure', value: compact(t.pure), title: 'uncached prompt input tokens' }),
+      jsx(Stat, {
+        label: 'cached',
+        value: `${compact(t.cached)} · ${pct(t.cacheHitRate)}`,
+        title: `prompt cache hits (${pct(t.cacheHitRate)} of input)`,
+        tone: lowCache ? 'text-(--ui-warning)' : ''
+      }),
+      jsx(Stat, { label: 'out', value: compact(t.out), title: 'generated output tokens' }),
+      jsx(Stat, { label: 'calls', value: compact(calls), title: 'billable API calls' }),
+      Number(t.cost) > 0
+        ? jsx(Stat, { label: 'cost', value: `$${Number(t.cost).toFixed(2)}`, title: 'estimated cost' })
+        : null,
+      lowCache ? jsx('span', { className: 'text-[0.64rem] font-semibold uppercase tracking-[0.12em] text-(--ui-warning)', children: 'low cache' }) : null,
+      jsx('span', { className: 'flex-1' }),
+      jsx('span', { className: INFO, title: telemetry.note, children: 'ctx: not exposed by Hermes' })
+    ]
+  })
+}
+
+// ---------------------------------------------------------------------------
 // Primitives. Rows use the sidebar's own measurements: 1.625rem minimum
 // height, 0.5rem vertical padding, a 0.875rem lead cell.
 // ---------------------------------------------------------------------------
@@ -217,7 +292,7 @@ const LIFECYCLE = {
   departed: { dot: 'bg-(--ui-text-tertiary)', word: 'departed' }
 }
 
-function MemberRow({ member }) {
+function MemberRow({ member, tel }) {
   const state = stateOf(member)
   const look = LIFECYCLE[state]
   const unread = num(member.unread)
@@ -231,6 +306,13 @@ function MemberRow({ member }) {
         children: str(member.role) || 'agent'
       }),
       jsx('span', { className: `shrink-0 ${INFO}`, children: look ? look.word : state || 'unknown' }),
+      tel && Number(tel.proc) > 0
+        ? jsx('span', {
+            className: `shrink-0 font-mono tabular-nums ${INFO}`,
+            title: `processed ${tel.proc} · out ${tel.out} · cache ${pct(tel.cacheHitRate)} · ${tel.calls} calls`,
+            children: compact(tel.proc)
+          })
+        : null,
       unread > 0 ? jsx('span', { className: `shrink-0 tabular-nums ${INFO}`, children: unread }) : null,
       jsx('span', { className: `shrink-0 font-mono ${INFO}`, title: session, children: tail(session) })
     ]
@@ -335,10 +417,15 @@ function MessageRow({ message, viewer, expanded, onToggle }) {
 // The rail: agents, claims and notes — the board's side column.
 // ---------------------------------------------------------------------------
 
-function Rail({ board, dense }) {
+function Rail({ board, dense, telemetry }) {
   const members = Array.isArray(board && board.members) ? board.members : []
   const claims = Array.isArray(board && board.claims) ? board.claims : []
   const notes = Array.isArray(board && board.notes) ? board.notes : []
+  // Per-member token economy, keyed the way the roster names a session.
+  const telFor = {}
+  if (telemetry && Array.isArray(telemetry.members)) {
+    for (const entry of telemetry.members) if (entry.session) telFor[entry.session] = entry.telemetry
+  }
 
   return jsxs('aside', {
     className: `${dense ? 'w-[10.75rem]' : 'w-[14rem]'} flex shrink-0 flex-col overflow-y-auto border-r ${HAIRLINE}`,
@@ -347,7 +434,7 @@ function Rail({ board, dense }) {
       members.length === 0
         ? jsx(Placeholder, { children: 'No agents yet' })
         : members.map((member, index) =>
-            jsx(MemberRow, { member }, `${str(member.session) || str(member.child) || 'member'}:${index}`)
+            jsx(MemberRow, { member, tel: telFor[str(member.session) || str(member.child)] }, `${str(member.session) || str(member.child) || 'member'}:${index}`)
           ),
       jsx(Separator, { className: 'my-1' }),
       jsx(SectionHead, { label: 'claims', count: claims.length }),
@@ -415,6 +502,7 @@ function Board({ ctx, dense = false }) {
   // paused for as long as a body is open and resumes the moment it closes.
   const paused = Boolean(expanded)
   const { viewer: focusedSession, query, board, offline } = useBoard(ctx, paused ? false : POLL_MS, paused)
+  const telemetry = useTelemetry(ctx, focusedSession)
 
   // A session switch is a different room: drop the reading position with it,
   // and never leave the poll paused on a row that belongs to the old board.
@@ -527,7 +615,7 @@ function Board({ ctx, dense = false }) {
     body = jsxs('div', {
       className: 'flex min-h-0 flex-1',
       children: [
-        jsx(Rail, { board, dense }),
+        jsx(Rail, { board, dense, telemetry }),
         jsxs('div', {
           className: 'flex min-w-0 flex-1 flex-col',
           children: [
@@ -630,7 +718,7 @@ function Board({ ctx, dense = false }) {
   return jsxs('section', {
     'aria-label': 'Swarm board',
     className: 'flex h-full min-h-0 flex-col text-foreground',
-    children: [header, body]
+    children: [header, jsx(TelemetryStrip, { telemetry, dense }), body]
   })
 }
 

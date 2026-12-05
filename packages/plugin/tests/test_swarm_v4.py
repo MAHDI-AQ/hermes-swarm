@@ -437,18 +437,30 @@ def test_a_failed_child_stays_idle_and_wakeable(tmp_path, monkeypatch):
 # ── 11. an unknown session owns nothing ────────────────────────────────────
 
 
-def test_an_unknown_session_cannot_open_or_read_a_room(tmp_path, monkeypatch):
+def test_an_unknown_session_opens_only_its_own_room(tmp_path, monkeypatch):
+    """v4: registering a coordinator bootstraps the caller's OWN room.
+
+    Opening a room is not a way into another one. The stranger gets a room
+    keyed by its own session, holding only its own planned coordinator slot —
+    no roster row, no membership, nothing of anybody else's — and its first
+    read of a room that belongs to someone else is still refused.
+    """
     tools, init = _wire(tmp_path, monkeypatch)
     bus = _load("bus")
 
     out = json.loads(
-        tools.hive_register({"role": "coordinator", "goal": "sneak"}, session_id="sess-stranger")
+        tools.hive_register({"role": "coordinator", "goal": "bootstrap"}, session_id="sess-stranger")
     )
-    assert out["ok"] is False
-    assert "no swarm room" in out["error"] and "delegate_task" in out["error"]
+    assert out["ok"] is True
+    assert out["swarm_id"] == "sess-stranger"
+    assert out["you_are"] == "coordinator"
+    assert out["slot_id"] and out["delegate_context"]
     conn = _room(tmp_path)
     try:
-        assert bus.latest_swarm_for_parent(conn, "sess-stranger") is None
+        assert bus.latest_swarm_for_parent(conn, "sess-stranger") == "sess-stranger"
+        # a planned slot is not a member: the room has no roster row for it
+        assert bus.swarm_of_child(conn, "sess-stranger") is None
+        assert bus.roster(conn, "sess-stranger") == []
     finally:
         conn.close()
 
