@@ -284,3 +284,106 @@ def state(viewer: str = "") -> dict:
     if out.get("ok") is not True and _ensure_board():
         out = _get(path)
     return out
+
+@router.get("/transcript")
+def transcript(viewer: str = "", member: str = "", limit: int = 40, after: int = 0) -> dict:
+    """One lane's actual conversation, read straight out of Hermes' own store.
+
+    This is the difference between a board of messages and a swarm you can
+    inspect: the child's session already exists — prompts, replies, tool calls,
+    reasoning — inside ``state.db``. The plugin does not record any of it; it
+    reads the rows Hermes wrote, read-only, and hands back a bounded window.
+
+    Tool results are truncated hard on purpose: one `read_file` of a 4,000-line
+    file is 130 KB, and a pane that pastes that is unreadable.
+    """
+    import sqlite3
+
+    bus_path, state_path = _bus_db(), _state_db()
+    for path in (bus_path, state_path):
+        if not path.exists():
+            return {"ok": False, "error": f"transcript unavailable: {path.name} not found"}
+    if not member:
+        return {"ok": False, "error": "member is required (a roster session id)"}
+
+    try:
+        bus = sqlite3.connect(f"file:{bus_path.as_posix()}?mode=ro", uri=True)
+        state = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"transcript unavailable: {exc}"}
+
+    try:
+        room = _room_for(bus, viewer)
+        if not room:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+        row = bus.execute(
+            "SELECT child_session, role, role_kind, state, goal FROM roster"
+            " WHERE swarm_id=? AND child_session=?",
+            (room, member),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "that member is not in this room"}
+        name, kind, life, goal = row[1], row[2], row[3], row[4] or ""
+        model_row = state.execute(
+            "SELECT model FROM sessions WHERE id=?", (member,)
+        ).fetchone()
+        model = str(model_row[0] or "") if model_row else ""
+        limit = max(1, min(int(limit or 40), 120))
+        rows = list(
+            state.execute(
+                "SELECT id, role, tool_name, content, tool_calls, timestamp FROM messages"
+                " WHERE session_id=? AND id>? ORDER BY id DESC LIMIT ?",
+                (member, int(after or 0), limit),
+            )
+        )
+        items = []
+        for mid, role, tool, content, calls, ts in reversed(rows):
+            text = str(content or "")
+            if not text and calls:
+                # An assistant turn that only called tools carries the intent in
+                # tool_calls, not in content — name them instead of showing blank.
+                try:
+                    names = [
+                        str((c.get("function") or {}).get("name") or "")
+                        for c in json.loads(calls) if isinstance(c, dict)
+                    ]
+                    text = " → ".join(n for n in names if n)
+                except Exception:
+                    text = ""
+            cap = 600 if role == "tool" else 4000
+            items.append({
+                "id": int(mid),
+                "role": str(role or ""),
+                "tool": str(tool or ""),
+                "text": text[:cap],
+                "truncated": len(text) > cap,
+                "ts": ts,
+            })
+        head = int(state.execute(
+            "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (member,)
+        ).fetchone()[0])
+        return {
+            "ok": True,
+            "swarm_id": room,
+            "member": member,
+            "name": name,
+            "kind": kind,
+            "state": life,
+            "goal": goal,
+            "model": model,
+            "head": head,
+            "count": len(items),
+            "items": items,
+            "note": (
+                "Read-only view of the session Hermes wrote. Tool results are cut at 600 "
+                "chars; reasoning is not included."
+            ),
+        }
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"transcript unavailable: {exc}"}
+    finally:
+        try:
+            bus.close()
+            state.close()
+        except Exception:
+            pass

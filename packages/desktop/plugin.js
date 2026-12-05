@@ -293,13 +293,16 @@ const LIFECYCLE = {
   departed: { dot: 'bg-(--ui-text-tertiary)', word: 'departed' }
 }
 
-function MemberRow({ member, tel }) {
+function MemberRow({ member, tel, onOpen }) {
   const state = stateOf(member)
   const look = LIFECYCLE[state]
   const unread = num(member.unread)
   const session = str(member.session) || str(member.child)
-  return jsxs('div', {
-    className: `flex min-h-[1.625rem] items-center gap-1.5 px-2 py-0.5 ${ROW_HOVER}`,
+  return jsxs('button', {
+    type: 'button',
+    onClick: onOpen,
+    title: 'Open this lane\'s transcript',
+    className: `flex w-full min-h-[1.625rem] items-center gap-1.5 px-2 py-0.5 text-left ${ROW_HOVER} ${FOCUS}`,
     children: [
       jsx(Dot, { tone: look ? look.dot : '' }),
       jsxs('span', {
@@ -332,6 +335,67 @@ function MemberRow({ member, tel }) {
       jsx('span', { className: `shrink-0 font-mono ${INFO}`, title: session, children: tail(session) })
     ]
   })
+}
+
+const transcriptUrl = (viewer, member, limit) =>
+  `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}&limit=${limit}`
+
+/**
+ * One lane's real conversation: prompts, replies and tool calls as Hermes wrote
+ * them into `state.db`. This is the thing a board of messages cannot show —
+ * opening the agent and reading what it actually did.
+ */
+function LanePane({ ctx, session, member, viewer, onBack }) {
+  const query = useQuery({
+    queryKey: [ID, 'transcript', viewer, session],
+    queryFn: () => ctx.rest(transcriptUrl(viewer, session, 60)),
+    refetchInterval: 3000,
+    refetchOnWindowFocus: false,
+    retry: 0
+  })
+  const data = query.data && query.data.ok ? query.data : null
+  const items = data ? data.items || [] : []
+  const name = str(data && data.name) || str(member && member.name) || tail(session)
+  const kind = str(data && data.kind) || str(member && member.kind)
+  const model = str(data && data.model)
+
+  return jsxs('div', { className: 'flex min-h-0 flex-1 flex-col', children: [
+    jsxs('div', { className: `flex items-center gap-1.5 border-b px-2 py-1.5 ${HAIRLINE}`, children: [
+      jsx('button', {
+        type: 'button',
+        className: `rounded px-1 text-[0.6875rem] text-(--ui-text-secondary) ${FOCUS}`,
+        onClick: onBack,
+        children: '← board'
+      }),
+      jsx('span', { className: 'min-w-0 truncate text-[0.75rem] font-semibold text-foreground', children: name }),
+      kind ? jsx('span', { className: INFO, children: kind }) : null,
+      model ? jsx('span', { className: `min-w-0 truncate ${INFO}`, title: model, children: model }) : null,
+      jsx('span', { className: 'flex-1' }),
+      jsx('span', { className: INFO, children: data ? `${items.length} events` : 'loading…' })
+    ]}),
+    jsx('div', {
+      className: 'min-h-0 flex-1 overflow-y-auto px-2 py-1.5',
+      children: !data
+        ? jsx(EmptyState, { title: 'No transcript', description: str(query.error && query.error.message) || 'This lane has not written anything yet.' })
+        : items.map(item =>
+            jsxs('div', { className: `border-b py-1 ${HAIRLINE}`, children: [
+              jsxs('div', { className: 'flex min-w-0 items-center gap-1.5', children: [
+                jsx('span', {
+                  className: `shrink-0 ${INFO}`,
+                  children: item.role === 'assistant' ? 'agent' : item.role === 'tool' ? 'tool' : item.role
+                }),
+                item.tool ? jsx('span', { className: `min-w-0 truncate ${INFO}`, children: item.tool }) : null,
+                jsx('span', { className: 'flex-1' }),
+                jsx('span', { className: `shrink-0 tabular-nums ${INFO}`, children: clock(item.ts) })
+              ]}),
+              jsx('div', {
+                className: 'mt-0.5 whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-[1.45] text-(--ui-text-secondary)',
+                children: str(item.text) || '(empty)'
+              })
+            ]}, String(item.id))
+          )
+    })
+  ]})
 }
 
 function ClaimRow({ claim }) {
@@ -441,7 +505,7 @@ function MessageRow({ message, viewer, expanded, onToggle }) {
 // The rail: agents, claims and notes — the board's side column.
 // ---------------------------------------------------------------------------
 
-function Rail({ board, dense, telemetry }) {
+function Rail({ board, dense, telemetry, onOpenLane }) {
   const members = Array.isArray(board && board.members) ? board.members : []
   const claims = Array.isArray(board && board.claims) ? board.claims : []
   const notes = Array.isArray(board && board.notes) ? board.notes : []
@@ -458,7 +522,11 @@ function Rail({ board, dense, telemetry }) {
       members.length === 0
         ? jsx(Placeholder, { children: 'No agents yet' })
         : members.map((member, index) =>
-            jsx(MemberRow, { member, tel: telFor[str(member.session) || str(member.child)] }, `${str(member.session) || str(member.child) || 'member'}:${index}`)
+            jsx(MemberRow, {
+              member,
+              tel: telFor[str(member.session) || str(member.child)],
+              onOpen: () => onOpenLane && onOpenLane(str(member.session) || str(member.child))
+            }, `${str(member.session) || str(member.child) || 'member'}:${index}`)
           ),
       jsx(Separator, { className: 'my-1' }),
       jsx(SectionHead, { label: 'claims', count: claims.length }),
@@ -528,6 +596,7 @@ function Board({ ctx, dense = false }) {
   // null = live. A number is a seq cutoff: the board as it stood then, which is
   // all a replay needs because every message carries its seq and its time.
   const [replayAt, setReplayAt] = useState(null)
+  const [lane, setLane] = useState(null)
   const feedRef = useRef(null)
 
   // Reading a body is a still activity: a poll that re-slices the feed under
@@ -546,6 +615,7 @@ function Board({ ctx, dense = false }) {
     setJump(null)
     setNote('')
     setReplayAt(null)
+    setLane(null)
   }, [focusedSession])
 
   // Filters narrow the feed, so an open body can belong to a row they hide.
@@ -717,6 +787,11 @@ function Board({ ctx, dense = false }) {
     ]
   })
 
+  if (lane) {
+    const member = members.find(m => (str(m.session) || str(m.child)) === lane) || null
+    return jsx(LanePane, { ctx, session: lane, member, viewer, onBack: () => setLane(null) })
+  }
+
   let body
 
   if (failed) {
@@ -741,7 +816,7 @@ function Board({ ctx, dense = false }) {
     body = jsxs('div', {
       className: 'flex min-h-0 flex-1',
       children: [
-        jsx(Rail, { board, dense, telemetry }),
+        jsx(Rail, { board, dense, telemetry, onOpenLane: setLane }),
         jsxs('div', {
           className: 'flex min-w-0 flex-1 flex-col',
           children: [

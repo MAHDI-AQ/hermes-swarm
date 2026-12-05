@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "4.4.0"
+version: "4.5.0"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
