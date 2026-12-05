@@ -1,6 +1,6 @@
 {
   "package": "hermes-swarm",
   "name": "Hermes Swarm",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "The swarm board as native Hermes UI: a /swarm page, a right-hand pane and a status chip over the plugin's loopback board server."
 }

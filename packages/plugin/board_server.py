@@ -223,23 +223,28 @@ def _short(session: str, n: int = 8) -> str:
 
 
 def resolve_room(conn: Any, swarm_ref: str = "", viewer: str = "") -> str | None:
-    """Pick the room a request is about: explicit ref, the viewer's room, else newest.
+    """Pick the room a request is about: explicit ref, else the viewer's own room.
 
-    An explicit ref that matches nothing is an error (None), never a silent
-    fall-through to some other session's room.
+    A request that names a room or a session is answered for that room only: an
+    unknown ref, or a viewer that owns no room, is ``None`` — never a silent
+    fall-through to whichever room happens to be newest. Without that rule a
+    fresh chat that never started a swarm rendered somebody else's retired room
+    (its agents, its notes) as if it were live.
+
+    The newest-room default is only for a read that names no session at all:
+    the bare ``/canvas`` page, which has no chat of its own.
     """
     if swarm_ref:
         return _bus.resolve_swarm_ref(conn, swarm_ref)
     if viewer:
-        room = _bus.swarm_of_child(conn, viewer, include_idle=True) or _bus.latest_swarm_for_parent(
+        return _bus.swarm_of_child(conn, viewer, include_idle=True) or _bus.latest_swarm_for_parent(
             conn, viewer
         )
-        if room:
-            return room
     row = conn.execute(
         "SELECT swarm_id FROM swarms ORDER BY created_ts DESC LIMIT 1"
     ).fetchone()
     return row["swarm_id"] if row else None
+
 
 
 def state_payload(
@@ -387,7 +392,14 @@ def _payload_for(query: dict[str, list[str]]) -> dict:
                 "ok": False,
                 "v": API_VERSION,
                 "generated_at": _now_iso(),
-                "error": "no swarm room in this profile yet",
+                # A scoped read that found nothing is this session's answer, not
+                # the profile's: saying so keeps the pane honest and matches the
+                # desktop's no-room state instead of looking like a transport error.
+                "error": (
+                    "no swarm room in this session yet"
+                    if viewer
+                    else "no swarm room in this profile yet"
+                ),
                 "swarms": [],
             }
         return state_payload(conn, room, viewer)
