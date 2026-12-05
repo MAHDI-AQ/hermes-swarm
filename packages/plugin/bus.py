@@ -165,8 +165,16 @@ CREATE INDEX IF NOT EXISTS idx_messages_swarm ON messages(swarm_id, id);
 CREATE TABLE IF NOT EXISTS cursors (
     swarm_id TEXT NOT NULL,
     child_session TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '*',
     last_read INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (swarm_id, child_session)
+    PRIMARY KEY (swarm_id, child_session, channel)
+);
+CREATE TABLE IF NOT EXISTS acked (
+    swarm_id TEXT NOT NULL,
+    child_session TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (swarm_id, child_session, seq)
 );
 CREATE TABLE IF NOT EXISTS notes (
     swarm_id TEXT NOT NULL,
@@ -340,7 +348,71 @@ def _ensure_role_columns(conn: sqlite3.Connection) -> None:
             tuple(DONE_STATUSES),
         )
         conn.execute("UPDATE roster SET state='retired' WHERE lower(status)='departed'")
+    _ensure_cursor_channels(conn)
+    _ensure_message_columns(conn)
+    _migrate_claim_holders(conn)
     conn.commit()
+
+
+# One cursor per (member, channel); the ``*`` row is the unfiltered cursor.
+# Legacy rooms had a single row per member, which is exactly the ``*`` row, so
+# the rebuild is a copy with ``'*'`` stamped on — no read state is lost.
+_CURSORS_V2 = """
+CREATE TABLE IF NOT EXISTS cursors (
+    swarm_id TEXT NOT NULL,
+    child_session TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '*',
+    last_read INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (swarm_id, child_session, channel)
+)
+"""
+
+
+def _ensure_cursor_channels(conn: sqlite3.Connection) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(cursors)")}
+    if not cols or "channel" in cols:
+        return
+    conn.execute("ALTER TABLE cursors RENAME TO cursors_legacy")
+    conn.execute(_CURSORS_V2)
+    conn.execute(
+        "INSERT INTO cursors(swarm_id, child_session, channel, last_read)"
+        " SELECT swarm_id, child_session, '*', last_read FROM cursors_legacy"
+    )
+    conn.execute("DROP TABLE cursors_legacy")
+
+
+def _ensure_message_columns(conn: sqlite3.Connection) -> None:
+    """``verdict`` carries what a sign-off decided, ``verdict_of`` what about."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
+    if "verdict" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN verdict TEXT")
+    if "verdict_of" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN verdict_of INTEGER")
+
+
+def _migrate_claim_holders(conn: sqlite3.Connection) -> None:
+    """Claims moved from ``"<lane> <last8>"`` labels to the holder's session id.
+
+    A rename used to orphan a claim because the label *was* the key. Rows
+    written by an older version are matched by their trailing short id, once.
+    """
+    rows = conn.execute(
+        "SELECT swarm_id, item, holder FROM claims"
+        " WHERE holder NOT IN (SELECT child_session FROM roster WHERE swarm_id=claims.swarm_id)"
+    ).fetchall()
+    for row in rows:
+        tail = str(row["holder"] or "").strip().split(" ")[-1]
+        if len(tail) < 4:
+            continue
+        match = conn.execute(
+            "SELECT child_session FROM roster WHERE swarm_id=? AND child_session LIKE ?",
+            (row["swarm_id"], f"%{tail}"),
+        ).fetchone()
+        if match:
+            conn.execute(
+                "UPDATE claims SET holder=? WHERE swarm_id=? AND item=?",
+                (match["child_session"], row["swarm_id"], row["item"]),
+            )
 
 
 def role_kind(raw: str) -> str:
@@ -934,12 +1006,34 @@ def post(
     ):
         raise ValueError(f"addressee {to_child!r} is not a live member of this swarm")
     channel = normalise_channel(channel)
+    verdict, verdict_of = "", None
+    if kind == "verdict":
+        # A verdict is a decision about one report, or it is noise. Binding it
+        # at post time (rather than at close time) is what stops a stale PASS
+        # from certifying whatever was finished last.
+        verdict, verdict_of = parse_verdict(subject, body)
+        if verdict not in ("PASS", "FAIL"):
+            raise ValueError(
+                "a verdict says what it decided: subject PASS or FAIL (for example "
+                "subject='PASS', body='of=12 re-ran the suite')"
+            )
+        done = {int(r["seq"]) for r in task_done_seqs(conn, swarm_id)}
+        if verdict_of is None:
+            verdict_of = max(done) if done else None
+        if verdict_of is None:
+            raise ValueError("a verdict answers a task_done, and nothing here was reported done")
+        if int(verdict_of) not in done:
+            raise ValueError(
+                f"verdict of={verdict_of} names no task_done in this room "
+                f"(reported: {', '.join(f'#{s}' for s in sorted(done)) or 'none'})"
+            )
     cur = conn.execute(
-        "INSERT INTO messages(swarm_id, sender, sender_session, sender_role, kind, subject, body, to_child, ts, channel)"
-        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages(swarm_id, sender, sender_session, sender_role, kind, subject, body,"
+        " to_child, ts, channel, verdict, verdict_of)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             swarm_id, sender, sender_session or "", sender_role or "", kind, subject, body,
-            to_child, _now(), channel,
+            to_child, _now(), channel, verdict or None, verdict_of,
         ),
     )
     msg_id = cur.lastrowid
@@ -974,10 +1068,15 @@ def _roster_has(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> 
     return row is not None
 
 
-def _cursor_value(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> int:
+CURSOR_ALL = "*"  # the unfiltered cursor row: "I have read everything through seq N"
+
+
+def _cursor_value(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str, channel: str = CURSOR_ALL
+) -> int:
     cursor = conn.execute(
-        "SELECT last_read FROM cursors WHERE swarm_id=? AND child_session=?",
-        (swarm_id, child_session),
+        "SELECT last_read FROM cursors WHERE swarm_id=? AND child_session=? AND channel=?",
+        (swarm_id, child_session, channel),
     ).fetchone()
     return int(cursor["last_read"]) if cursor else 0
 
@@ -985,8 +1084,44 @@ def _cursor_value(conn: sqlite3.Connection, swarm_id: str, child_session: str) -
 # One visibility rule for every reader: broadcasts, plus mail addressed to me,
 # never my own posts. ``to_child`` may be a member session or the coordinator's.
 _VISIBLE = (
-    "swarm_id=? AND id>? AND sender_session!=? AND (to_child IS NULL OR to_child=?)"
+    "m.swarm_id=? AND m.sender_session!=? AND (m.to_child IS NULL OR m.to_child=?)"
 )
+
+# Unread is three conditions, not one number: past the channel's own cursor,
+# past the unfiltered cursor, and not individually acknowledged (a steered
+# message is acked on its own, never by moving a cursor over its neighbours).
+_UNREAD = _VISIBLE + """
+  AND m.id > COALESCE((SELECT MAX(c.last_read) FROM cursors c
+        WHERE c.swarm_id=m.swarm_id AND c.child_session=?
+          AND (c.channel='*' OR c.channel=m.channel)), 0)
+  AND NOT EXISTS (SELECT 1 FROM acked a
+        WHERE a.swarm_id=m.swarm_id AND a.child_session=? AND a.seq=m.id)
+"""
+
+
+def _advance(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    channel: str,
+    seq: int,
+) -> None:
+    """Move one cursor forward and drop the per-message acks it now covers."""
+    if not (swarm_id and child_session and seq):
+        return
+    channel = channel or CURSOR_ALL
+    conn.execute(
+        "INSERT INTO cursors(swarm_id, child_session, channel, last_read) VALUES(?,?,?,?)"
+        " ON CONFLICT(swarm_id, child_session, channel) DO UPDATE SET"
+        "  last_read=MAX(cursors.last_read, excluded.last_read)",
+        (swarm_id, child_session, channel, int(seq)),
+    )
+    floor = _cursor_value(conn, swarm_id, child_session, CURSOR_ALL)
+    chan_floor = _cursor_value(conn, swarm_id, child_session, channel)
+    conn.execute(
+        "DELETE FROM acked WHERE swarm_id=? AND child_session=? AND seq<=?",
+        (swarm_id, child_session, max(floor, chan_floor)),
+    )
 
 
 def unread_count(
@@ -996,14 +1131,13 @@ def unread_count(
     kinds: tuple[str, ...] | None = None,
     sender_session: str | None = None,
 ) -> int:
-    since = _cursor_value(conn, swarm_id, child_session)
-    sql = "SELECT COUNT(*) AS n FROM messages WHERE " + _VISIBLE
-    params: list = [swarm_id, since, child_session, child_session]
+    sql = "SELECT COUNT(*) AS n FROM messages m WHERE " + _UNREAD
+    params: list = [swarm_id, child_session, child_session, child_session, child_session]
     if kinds:
-        sql += f" AND kind IN ({','.join('?' * len(kinds))})"
+        sql += f" AND m.kind IN ({','.join('?' * len(kinds))})"
         params.extend(kinds)
     if sender_session:
-        sql += " AND sender_session=?"
+        sql += " AND m.sender_session=?"
         params.append(sender_session)
     row = conn.execute(sql, params).fetchone()
     return int(row["n"])
@@ -1013,14 +1147,21 @@ def unread_map(conn: sqlite3.Connection, swarm_id: str) -> dict[str, int]:
     """Unread counts for every session with a cursor in this room.
 
     One query for the whole roster: the bus is read on every hook and on every
-    status call, so a per-member round trip would be the wrong shape.
+    status call, so a per-member round trip would be the wrong shape. The
+    floor is ``MAX`` of the member's ``*`` cursor and its channel cursor —
+    which is why a channel read no longer hides the other channels.
     """
     rows = conn.execute(
-        "SELECT c.child_session AS session,"
-        " (SELECT COUNT(*) FROM messages m WHERE m.swarm_id=c.swarm_id"
-        "  AND m.id>c.last_read AND m.sender_session!=c.child_session"
-        "  AND (m.to_child IS NULL OR m.to_child=c.child_session)) AS n"
-        " FROM cursors c WHERE c.swarm_id=?",
+        "SELECT s.child_session AS session,"
+        " (SELECT COUNT(*) FROM messages m WHERE m.swarm_id=s.swarm_id"
+        "  AND m.sender_session!=s.child_session"
+        "  AND (m.to_child IS NULL OR m.to_child=s.child_session)"
+        "  AND m.id > COALESCE((SELECT MAX(c.last_read) FROM cursors c"
+        "        WHERE c.swarm_id=m.swarm_id AND c.child_session=s.child_session"
+        "          AND (c.channel='*' OR c.channel=m.channel)), 0)"
+        "  AND NOT EXISTS (SELECT 1 FROM acked a WHERE a.swarm_id=m.swarm_id"
+        "        AND a.child_session=s.child_session AND a.seq=m.id)) AS n"
+        " FROM (SELECT DISTINCT swarm_id, child_session FROM cursors WHERE swarm_id=?) s",
         (swarm_id,),
     ).fetchall()
     return {r["session"]: int(r["n"]) for r in rows}
@@ -1041,15 +1182,14 @@ def unread_preview(
     and ``sender_session`` narrow the count to what is allowed to wake this
     session (the primary hears its coordinator, not every specialist).
     """
-    since = _cursor_value(conn, swarm_id, child_session)
-    cols = "id, sender, sender_role, kind, subject, body, to_child, ts"
+    cols = "m.id, m.sender, m.sender_role, m.kind, m.subject, m.body, m.to_child, m.ts"
     total = unread_count(conn, swarm_id, child_session, kinds=kinds, sender_session=sender_session)
     decisions = unread_count(
         conn, swarm_id, child_session, kinds=("need_decision",), sender_session=sender_session
     ) if not kinds or "need_decision" in kinds else 0
 
     def _trim(row: sqlite3.Row) -> dict:
-        msg = dict(row)
+        msg = {k: row[k] for k in row.keys()}
         body = " ".join((msg.get("body") or "").split())
         msg["body"] = body[:PREVIEW_BODY_CHARS]
         return msg
@@ -1057,25 +1197,25 @@ def unread_preview(
     scope = ""
     scope_params: list = []
     if kinds:
-        scope += f" AND kind IN ({','.join('?' * len(kinds))})"
+        scope += f" AND m.kind IN ({','.join('?' * len(kinds))})"
         scope_params.extend(kinds)
     if sender_session:
-        scope += " AND sender_session=?"
+        scope += " AND m.sender_session=?"
         scope_params.append(sender_session)
 
+    base_params = [swarm_id, child_session, child_session, child_session, child_session]
     oldest_decision = None
     if decisions:
         row = conn.execute(
-            "SELECT " + cols + " FROM messages WHERE " + _VISIBLE
-            + " AND kind='need_decision'" + scope + " ORDER BY id ASC LIMIT 1",
-            (swarm_id, since, child_session, child_session, *scope_params),
+            "SELECT " + cols + " FROM messages m WHERE " + _UNREAD
+            + " AND m.kind='need_decision'" + scope + " ORDER BY m.id ASC LIMIT 1",
+            (*base_params, *scope_params),
         ).fetchone()
         oldest_decision = _trim(row) if row else None
     rows = conn.execute(
-        "SELECT " + cols + " FROM messages WHERE " + _VISIBLE
-        + scope + " ORDER BY id ASC LIMIT ?",
-        (swarm_id, since, child_session, child_session, *scope_params,
-         max(1, min(int(sample), 10))),
+        "SELECT " + cols + " FROM messages m WHERE " + _UNREAD
+        + scope + " ORDER BY m.id ASC LIMIT ?",
+        (*base_params, *scope_params, max(1, min(int(sample), 10))),
     ).fetchall()
     msgs = [_trim(r) for r in rows]
     return {
@@ -1095,22 +1235,23 @@ def inbox(
     channel: str = "",
 ) -> dict:
     limit = max(1, min(int(limit), 50))
-    since = _cursor_value(conn, swarm_id, child_session)
     chan = normalise_channel(channel) if channel else ""
-    rows = conn.execute(
-        "SELECT id, sender, sender_role, kind, subject, body, to_child, ts, channel FROM messages"
-        " WHERE swarm_id=? AND id>? AND sender_session!=? AND (to_child IS NULL OR to_child=?)"
-        " AND (? = '' OR channel = ?)"
-        " ORDER BY id ASC LIMIT ?",
-        (swarm_id, since, child_session, child_session, chan, chan, limit),
-    ).fetchall()
+    sql = (
+        "SELECT m.id, m.sender, m.sender_role, m.kind, m.subject, m.body, m.to_child,"
+        " m.ts, m.channel FROM messages m WHERE " + _UNREAD
+    )
+    params: list = [swarm_id, child_session, child_session, child_session, child_session]
+    if chan:
+        sql += " AND m.channel=?"
+        params.append(chan)
+    sql += " ORDER BY m.id ASC LIMIT ?"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
     msgs = [dict(r) for r in rows]
     if msgs:
-        conn.execute(
-            "INSERT INTO cursors(swarm_id, child_session, last_read) VALUES(?, ?, ?)"
-            " ON CONFLICT(swarm_id, child_session) DO UPDATE SET last_read=excluded.last_read",
-            (swarm_id, child_session, msgs[-1]["id"]),
-        )
+        # Only this channel's cursor moves. The ``*`` row is the unfiltered
+        # read: a filtered read that moved it would eat the other channels.
+        _advance(conn, swarm_id, child_session, chan or CURSOR_ALL, msgs[-1]["id"])
         conn.commit()
     return {"messages": msgs, "count": len(msgs)}
 
@@ -1124,13 +1265,19 @@ def read_window(
     query: str = "",
     before: int | None = None,
     channel: str = "",
+    scope_session: str = "",
 ) -> dict:
     """A cursor-free view of the room: read the board without eating mail.
 
     ``inbox`` is the mailbox — it advances the caller's cursor and is scoped to
-    broadcasts plus mail addressed to that member. This is the board: room-wide,
-    ordered by ``seq``, and it never writes. A reading agent can page it with
-    ``next_since`` / ``before`` or search it with ``query`` as often as it likes.
+    broadcasts plus mail addressed to that member. This is the board: ordered
+    by ``seq`` and it never writes, so a reading agent can page it with
+    ``next_since`` / ``before`` or search it with ``query`` as often as it
+    likes.
+
+    ``scope_session`` narrows the window to what that session may see — the
+    same rule the mailbox uses. An empty scope is the room-wide view, which the
+    two ranks that own the wave may ask for and a worker may not.
 
     One extra row is fetched to answer "is there more?" without a second query.
     """
@@ -1141,6 +1288,9 @@ def read_window(
         ' to_child AS "to", ts, channel FROM messages WHERE swarm_id=? AND id>?'
     )
     params: list = [swarm_id, since]
+    if scope_session:
+        sql += " AND (to_child IS NULL OR to_child=? OR sender_session=?)"
+        params.extend((scope_session, scope_session))
     if channel:
         sql += " AND channel=?"
         params.append(normalise_channel(channel))
@@ -1234,8 +1384,11 @@ def last_seen_map(conn: sqlite3.Connection, swarm_id: str) -> dict[str, float]:
 
 
 def cursor_map(conn: sqlite3.Connection, swarm_id: str) -> dict[str, int]:
+    """The furthest seq each member has read, across its channel cursors."""
     rows = conn.execute(
-        "SELECT child_session, last_read FROM cursors WHERE swarm_id=?", (swarm_id,)
+        "SELECT child_session, MAX(last_read) AS last_read FROM cursors"
+        " WHERE swarm_id=? GROUP BY child_session",
+        (swarm_id,),
     ).fetchall()
     return {r["child_session"]: int(r["last_read"]) for r in rows}
 
@@ -1307,6 +1460,9 @@ def open_claims(conn: sqlite3.Connection, swarm_id: str, *, sweep: bool = True) 
     ``sweep=False`` is the reader's door: it filters expired rows in the query
     instead of deleting them, so a read-only surface (the board's /state) never
     opens a write transaction.
+
+    The key is the holder's session id — a rename cannot orphan a claim. The
+    lane label is rendered alongside it, from the roster, for humans.
     """
     if sweep:
         _sweep_claims(conn, swarm_id)
@@ -1314,9 +1470,18 @@ def open_claims(conn: sqlite3.Connection, swarm_id: str, *, sweep: bool = True) 
         "SELECT item, holder, expires_ts FROM claims WHERE swarm_id=? AND expires_ts>? ORDER BY ts ASC",
         (swarm_id, _now()),
     ).fetchall()
+    labels = {
+        m["child_session"]: (m.get("role") or m["child_session"][-8:])
+        for m in roster(conn, swarm_id)
+    }
     now = _now()
     return [
-        {"item": r["item"], "holder": r["holder"], "expires_in": max(0, int(r["expires_ts"] - now))}
+        {
+            "item": r["item"],
+            "holder": r["holder"],
+            "holder_label": labels.get(r["holder"], str(r["holder"]).split(" ")[0]),
+            "expires_in": max(0, int(r["expires_ts"] - now)),
+        }
         for r in rows
     ]
 
@@ -1841,34 +2006,128 @@ def threads_summary(conn: sqlite3.Connection, swarm_id: str) -> dict:
 
 # ── the verdict gate: "done" needs a second pair of eyes ──────────────────
 
+_VERDICT_WORD = re.compile(r"\b(PASS|FAIL)\b", re.IGNORECASE)
+_VERDICT_OF = re.compile(r"\b(?:of|re|about)\s*[:=#]?\s*#?(\d+)", re.IGNORECASE)
 
-def verdict_gate(conn: sqlite3.Connection, swarm_id: str) -> dict:
-    """Has anybody who did not do the work signed off on what was reported?
 
-    The console asks for ``[VERIFIER: PASS|FAIL]`` in prose and parses nothing.
-    Here it is a ``verdict`` message: a wave that reported a ``task_done`` is
-    not closable until somebody else posted a verdict. A one-member wave has
-    nobody to ask and passes.
+def parse_verdict(subject: Any, body: Any) -> tuple[str, int | None]:
+    """``("PASS", 42)`` from a verdict message — the word and what it is about.
+
+    The word is read from the subject first (that is where a poster puts it) and
+    then the body; ``of=<seq>`` / ``re #<seq>`` binds it to one ``task_done``.
+    An unparseable verdict is no verdict, which is why the gate can no longer be
+    satisfied by the mere existence of a message of that kind.
     """
+    head = str(subject or "")
+    word = _VERDICT_WORD.search(head) or _VERDICT_WORD.search(str(body or ""))
+    of = _VERDICT_OF.search(head) or _VERDICT_OF.search(str(body or ""))
+    return (
+        word.group(1).upper() if word else "",
+        int(of.group(1)) if of else None,
+    )
+
+
+def task_done_seqs(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
+    """Every reported completion, in order: ``{seq, sender_session, subject}``."""
     rows = conn.execute(
-        "SELECT sender_session, kind, ts FROM messages"
-        " WHERE swarm_id=? AND kind IN ('task_done','verdict') ORDER BY id",
+        "SELECT id AS seq, sender_session, subject FROM messages"
+        " WHERE swarm_id=? AND kind='task_done' ORDER BY id ASC",
         (swarm_id,),
     ).fetchall()
-    authors = {r["sender_session"] for r in rows if r["kind"] == "task_done"}
-    if not authors:
-        return {"ok": True, "reason": "nothing was reported done", "authors": [], "verifiers": []}
-    first_done = min(r["ts"] for r in rows if r["kind"] == "task_done")
-    verifiers = {
-        r["sender_session"]
-        for r in rows
-        if r["kind"] == "verdict" and r["ts"] >= first_done and r["sender_session"] not in authors
-    }
+    return [dict(r) for r in rows]
+
+
+def latest_task_done(conn: sqlite3.Connection, swarm_id: str) -> int | None:
+    rows = task_done_seqs(conn, swarm_id)
+    return int(rows[-1]["seq"]) if rows else None
+
+
+def verdict_gate(conn: sqlite3.Connection, swarm_id: str) -> dict:
+    """Has somebody who did not do the work signed off on THAT report, in words?
+
+    A verdict is only worth anything if it says what it decided and what it is
+    about: ``PASS``/``FAIL`` plus the ``task_done`` seq it answers. A PASS about
+    an older report does not unlock a newer one — that was the hole where a
+    stale sign-off certified work nobody had looked at. A FAIL blocks the close
+    and its text travels with the refusal, because "it is broken" is the useful
+    part.
+    """
+    done = task_done_seqs(conn, swarm_id)
+    if not done:
+        return {
+            "ok": True,
+            "reason": "nothing was reported done",
+            "authors": [],
+            "verifiers": [],
+            "failed": [],
+            "unverified": [],
+        }
+    rows = conn.execute(
+        "SELECT id, sender_session, subject, body, verdict, verdict_of"
+        " FROM messages WHERE swarm_id=? AND kind='verdict' ORDER BY id ASC",
+        (swarm_id,),
+    ).fetchall()
+    parsed = []
+    for r in rows:
+        word, of = r["verdict"], r["verdict_of"]
+        if not word:
+            word, of_from_text = parse_verdict(r["subject"], r["body"])
+            of = of if of is not None else of_from_text
+        if word in ("PASS", "FAIL") and of:
+            parsed.append(
+                {
+                    "seq": int(r["id"]),
+                    "of": int(of),
+                    "verdict": word,
+                    "sender": r["sender_session"] or "",
+                    "subject": r["subject"] or "",
+                    "body": (r["body"] or "").strip(),
+                }
+            )
+    by_seq = {int(d["seq"]): d for d in done}
+    # The latest verdict from somebody who did not do the work is the state of
+    # that report: a verifier that said FAIL and then PASS (after the fix) has
+    # changed its mind; a FAIL that is never superseded still blocks.
+    latest: dict[int, dict] = {}
+    for v in parsed:
+        target = by_seq.get(v["of"])
+        if target is None:
+            continue  # a verdict about nothing in this room proves nothing
+        if v["sender"] and v["sender"] == target["sender_session"]:
+            continue  # an author verifying itself is not a second pair of eyes
+        latest[v["of"]] = v
+    passed = {seq: v for seq, v in latest.items() if v["verdict"] == "PASS"}
+    failed = {seq: v for seq, v in latest.items() if v["verdict"] == "FAIL"}
+    unverified = [
+        d for d in done if int(d["seq"]) not in passed or int(d["seq"]) in failed
+    ]
+    fails = list(failed.values())
+    authors = sorted({d["sender_session"] for d in done if d["sender_session"]})
+    if fails:
+        first = fails[0]
+        where = by_seq.get(first["of"], {}).get("subject") or f"#{first['of']}"
+        reason = (
+            f"a verifier posted FAIL about {where!r}: "
+            f"{(first['subject'] + ' — ' if first['subject'] else '')}{first['body']}"
+        )
+    elif unverified:
+        reason = "no PASS verdict yet for " + ", ".join(
+            f"#{d['seq']} ({d['subject'] or d['sender_session'][-8:]})" for d in unverified[:3]
+        )
+    else:
+        reason = "verified"
     return {
-        "ok": bool(verifiers),
-        "reason": "verified" if verifiers else "no verdict from a member that did not do the work",
-        "authors": sorted(authors),
-        "verifiers": sorted(verifiers),
+        "ok": not fails and not unverified,
+        "reason": reason,
+        "authors": authors,
+        "verifiers": sorted({v["sender"] for v in passed.values()}),
+        "failed": fails,
+        "unverified": [
+            {"seq": int(d["seq"]), "subject": d["subject"] or "", "author": d["sender_session"]}
+            for d in done
+            if int(d["seq"]) not in passed
+        ],
+        "pending": [],
     }
 
 
@@ -1975,19 +2234,31 @@ def mark_woken(conn: sqlite3.Connection, swarm_id: str, child_session: str, seq:
     return int(row["times"]) if row else 1
 
 
-def ack_through(conn: sqlite3.Connection, swarm_id: str, child_session: str, seq: int) -> None:
-    """Advance a member's cursor to ``seq`` — "I have read everything up to here".
+def ack_message(conn: sqlite3.Connection, swarm_id: str, child_session: str, seq: int) -> None:
+    """Acknowledge exactly one message — "this is in my context, do not repeat it".
 
-    Used for a steer, and only for a steer: its text was injected straight into
-    the child's context, so a later ``hive_inbox`` re-delivering it would be a
-    double instruction. Ordinary mail is still acknowledged by reading it.
+    Used for a steer and only for a steer: its text was injected into the
+    child's context, so a later ``hive_inbox`` re-delivering it would be a
+    double instruction. A cursor cannot express that without also claiming that
+    every earlier message was read — which is exactly the bug this replaces.
     """
     if not (swarm_id and child_session and seq):
         return
     conn.execute(
-        "INSERT INTO cursors(swarm_id, child_session, last_read) VALUES(?,?,?)"
-        " ON CONFLICT(swarm_id, child_session) DO UPDATE SET"
-        "  last_read=MAX(cursors.last_read, excluded.last_read)",
-        (swarm_id, child_session, int(seq)),
+        "INSERT INTO acked(swarm_id, child_session, seq, ts) VALUES(?,?,?,?)"
+        " ON CONFLICT(swarm_id, child_session, seq) DO NOTHING",
+        (swarm_id, child_session, int(seq), _now()),
     )
+    conn.commit()
+
+
+def ack_through(conn: sqlite3.Connection, swarm_id: str, child_session: str, seq: int) -> None:
+    """Advance a member's unfiltered cursor to ``seq`` — "everything up to here".
+
+    The bulk door, used when a read really did consume everything (an inbox
+    paging through the room). A single injected message uses ``ack_message``.
+    """
+    if not (swarm_id and child_session and seq):
+        return
+    _advance(conn, swarm_id, child_session, CURSOR_ALL, int(seq))
     conn.commit()

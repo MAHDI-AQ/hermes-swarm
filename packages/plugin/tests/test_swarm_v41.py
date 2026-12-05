@@ -93,7 +93,10 @@ def test_hive_release_frees_a_claim_and_takes_the_alias_words(tmp_path, monkeypa
         tools.hive_claim({"action": "claim", "item": "Handler.java", "ttl": 600}, session_id=worker)
     )
     assert held["ok"] is True
-    assert held["holder"].split()[0] == "backend"  # "<lane> <last8>" label, not a bare session
+    # 4.8.0: the claim key is the holder's session id, so a rename cannot
+    # orphan it; the lane label is rendered from the roster instead.
+    assert held["holder"] == worker
+    assert held["holder_label"] == "backend"
     # nobody else can drop a claim they do not hold
     other = json.loads(tools.hive_release({"item": "Handler.java"}, session_id=coord))
     assert other["ok"] is False and "not held by you" in other["error"]
