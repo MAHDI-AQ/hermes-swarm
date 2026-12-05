@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.5.0"
+VERSION = "4.6.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -268,9 +268,11 @@ def _wake_scope(conn: Any, swarm: str, session_id: str) -> tuple[tuple[str, ...]
     role = _bus.role_of(conn, swarm, session_id)
     if role == _bus.ROLE_PRIMARY:
         coord = _bus.coordinator_session(conn, swarm)
-        return ("need_decision", "task_done"), (coord or None)
+        # A steer may go upward too: the coordinator correcting the chat's
+        # direction is the same instruction, one rank up.
+        return ("need_decision", "task_done", "steer"), (coord or None)
     if role == _bus.ROLE_COORDINATOR:
-        return ("need_decision", "task_done"), None
+        return ("need_decision", "task_done", "steer"), None
     return None, None
 
 
@@ -489,20 +491,38 @@ def _wake_line(conn: Any, session_id: str, compacted: bool = False) -> str | Non
 
     focus = preview.get("oldest_decision") or preview.get("oldest_unread")
     if focus:
-        quote = _flat(focus.get("subject") or focus.get("body"), WAKE_QUOTE_CHARS)
-        # The ledger is what makes this at-least-once: the cursor is the ack, so
-        # a message keeps waking until it is read. Counting the wakes lets the
-        # line say "again" instead of repeating itself silently.
-        repeat = 0
-        if not compacted:
+        seq = int(focus.get("id") or 0)
+        speaker = _speaker(focus)
+        # A steer is the one message that does not say "go and read"; its text is
+        # injected here, into the same context the model is about to use, which
+        # is what steering a running member means in a chat-shaped swarm.
+        if focus.get("kind") == "steer" and session_id != _bus.parent_session_of(conn, swarm):
+            order = _flat(focus.get("body") or focus.get("subject"), 220)
+            parts.append(
+                f'STEER #{seq} from {speaker}: "{order}" — do this now, then post '
+                "progress or task_done"
+            )
             try:
-                repeat = _bus.mark_woken(conn, swarm, session_id, int(focus.get("id") or 0))
-            except Exception:
-                repeat = 0
-        parts.append(
-            f'#{focus.get("id")} {focus.get("kind")} from {_speaker(focus)}: "{quote}"'
-            + (f" · still unread (wake {repeat})" if repeat > 1 else "")
-        )
+                # Injecting it IS receiving it: a later inbox must not repeat an
+                # instruction that is already in the context window.
+                _bus.ack_through(conn, swarm, session_id, seq)
+            except Exception as exc:
+                logger.debug("swarm-bus steer ack failed: %s", exc)
+        else:
+            quote = _flat(focus.get("subject") or focus.get("body"), WAKE_QUOTE_CHARS)
+            # The ledger is what makes this at-least-once: the cursor is the ack,
+            # so a message keeps waking until it is read. Counting the wakes lets
+            # the line say "again" instead of repeating itself silently.
+            repeat = 0
+            if not compacted:
+                try:
+                    repeat = _bus.mark_woken(conn, swarm, session_id, seq)
+                except Exception:
+                    repeat = 0
+            parts.append(
+                f'#{seq} {focus.get("kind")} from {speaker}: "{quote}"'
+                + (f" · still unread (wake {repeat})" if repeat > 1 else "")
+            )
     line = "[swarm] " + " · ".join(parts)
     if len(line) > WAKE_MAX_CHARS:
         line = line[: WAKE_MAX_CHARS - 1].rstrip() + "…"

@@ -378,8 +378,9 @@ SWARM_WAKE = {
             "message": {
                 "type": "string",
                 "description": (
-                    "What to tell it (1000 chars max). Default: read hive_inbox and continue "
-                    "the lane."
+                    "What to tell it (1000 chars max). If the member is still RUNNING this "
+                    "is delivered as a steer, injected at its next step between tool calls; "
+                    "if it is idle it is the message the continue call carries."
                 ),
             },
         },
