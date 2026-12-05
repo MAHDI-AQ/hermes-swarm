@@ -1,6 +1,6 @@
 {
   "package": "hermes-swarm",
   "name": "Hermes Swarm",
-  "version": "2.3.0",
-  "description": "The swarm of a session, inside that session: a composer band that expands into agents, feed, claims and notes for the room this chat owns."
+  "version": "4.7.0",
+  "description": "The swarm of a session, inside that session: agents with live telemetry, inbox, tasks and notes, a resizable panel and keyboard control."
 }
