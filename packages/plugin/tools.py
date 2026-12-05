@@ -492,6 +492,15 @@ def hive_read(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             return _fail("no active swarm for this session")
         query = _text(args.get("query") or args.get("search"), "query")[:200]
         before = args.get("before")
+        kind = _caller_kind(conn, swarm, session_id)
+        wants_all = bool(args.get("all"))
+        if wants_all and kind not in (_bus.ROLE_PRIMARY, _bus.ROLE_COORDINATOR):
+            return _fail(
+                "all=true is the room-wide board, and only the primary or the coordinator "
+                "owns the room — a worker reads what is addressed to it (and its own posts). "
+                "Call hive_read() without all for your mailbox view."
+            )
+        scope = "" if wants_all else session_id
         window = _bus.read_window(
             conn,
             swarm,
@@ -500,13 +509,16 @@ def hive_read(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             query=query.strip(),
             before=_int(before, 0, low=0) or None,
             channel=_text(args.get("channel"), "channel"),
+            scope_session=scope,
         )
         window["swarm_id"] = swarm
         window["viewer"] = _viewer_info(conn, swarm, session_id)
         window["closed"] = bool(_bus.room_closed(conn, swarm))
+        window["scope"] = "room" if wants_all else "mailbox"
         window["note"] = (
             "cursor-free: nothing here was marked read. hive_inbox is the mailbox; "
-            "this is the board."
+            "this is the board — scoped to what you may see unless the caller owns "
+            "the room and asked for all=true."
         )
         return _ok(**window)
     except Exception as exc:
@@ -545,12 +557,12 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
         force = bool(args.get("force"))
         gate = _bus.verdict_gate(conn, swarm)
         if not gate["ok"] and not force:
-            names = ", ".join(_short(a) for a in gate["authors"]) or "a member"
             return _fail(
-                f"this wave reported task_done ({names}) and nobody else posted a "
-                "verdict — close is refused while 'done' is only the author's word. "
-                "Ask a member that did not do the work for one, or pass force=true to "
-                "close unverified (the board will say so)."
+                "close is refused while 'done' is not verified: "
+                + gate["reason"]
+                + ". Ask a member that did not do the work for `hive_post(kind='verdict', "
+                "subject='PASS', body='of=<seq> …')`, or pass force=true to close "
+                "unverified (the board will say so)."
             )
         sender, sender_role = _resolve_sender(conn, session_id)
         out = _bus.close_room(conn, swarm, sender)
@@ -645,6 +657,9 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
         if action == "list":
             return _ok(swarm_id=swarm, claims=_bus.open_claims(conn, swarm))
         sender, _ = _resolve_sender(conn, session_id)
+        # The claim key is the holder's session, not its label: a rename must
+        # not orphan a claim (the label is rendered from the roster instead).
+        holder = session_id or sender
         item = _text(args.get("item"), "item")
         if action == "claim":
             ttl = args.get("ttl", _bus.DEFAULT_CLAIM_TTL)
@@ -652,20 +667,22 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 ttl = int(ttl)
             except (TypeError, ValueError):
                 ttl = _bus.DEFAULT_CLAIM_TTL
-            result = _bus.claim(conn, swarm, item, sender, ttl)
+            result = _bus.claim(conn, swarm, item, holder, ttl)
             result["swarm_id"] = swarm
             if result.get("ok"):
+                result["holder_label"] = _holder_label(conn, swarm, holder)
                 return _ok(**result)
             # A refusal the caller cannot act on is a trap: say who holds it and what to do.
-            holder = result.get("held_by") or "another member"
+            holder = _holder_label(conn, swarm, result.get("held_by") or "")
+            result["held_by_label"] = holder
             result["hint"] = (
                 "%s holds this claim for about %s more seconds — wait for the release, work a "
                 "different item, or escalate to your coordinator; do not write to it"
-                % (holder, result.get("expires_in"))
+                % (holder or "another member", result.get("expires_in"))
             )
             return json.dumps(result)
         if action == "release":
-            result = _bus.release(conn, swarm, item, sender)
+            result = _bus.release(conn, swarm, item, holder)
             result["swarm_id"] = swarm
             return _ok(**result) if result.get("ok") else json.dumps({**result, "swarm_id": swarm})
         return _fail("action must be one of: claim, release, list")
@@ -1214,10 +1231,22 @@ def _label(m: dict) -> str:
 
 
 def _claim_holders(member: dict) -> tuple[str, ...]:
-    """The claim labels this member may hold: ``"<lane> <last8>"`` and the suffix."""
-    sid = member["child_session"]
-    lane = (member.get("role") or "").strip()
-    return tuple(dict.fromkeys(h for h in (f"{lane} {_short(sid)}".strip(), _short(sid)) if h))
+    """The claim key this member holds: its session id.
+
+    It used to be ``"<lane> <last8>"``, which a rename silently invalidated.
+    """
+    sid = member.get("child_session") or ""
+    return (sid,) if sid else ()
+
+
+def _holder_label(conn: Any, swarm: str, holder: str) -> str:
+    """Render a claim holder (a session id) as its lane label, for a human."""
+    if not holder:
+        return ""
+    for m in _bus.roster(conn, swarm):
+        if m["child_session"] == holder:
+            return (m.get("role") or "").strip() or _short(holder)
+    return _short(holder)
 
 
 _SLOT_REF = re.compile(r"^(?:slot|slot_id|#)\s*:?\s*(\d+)$", re.IGNORECASE)
@@ -1677,14 +1706,61 @@ def hive_plan(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             pass
 
 
+def _allowed_diff_roots() -> list[str]:
+    """Where ``hive_diff`` may look: the session's cwd and an explicit allowlist.
+
+    ``HERMES_SWARM_DIFF_ROOTS`` is ``os.pathsep``-separated (``;`` on Windows).
+    A relative root is resolved against ``os.getcwd()``.
+    """
+    raw = os.environ.get("HERMES_SWARM_DIFF_ROOTS", "")
+    roots = [p for p in raw.split(os.pathsep) if p.strip()]
+    roots.append(os.getcwd())
+    out: list[str] = []
+    for root in roots:
+        try:
+            out.append(os.path.realpath(os.path.abspath(root)))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _confine(path: str) -> tuple[str | None, str]:
+    """Resolve ``path`` and accept it only inside an allowed root."""
+    try:
+        real = os.path.realpath(os.path.abspath(path))
+    except (OSError, ValueError) as exc:
+        return None, f"{path!r} is not a usable path: {exc}"
+    roots = _allowed_diff_roots()
+    for root in roots:
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return real, ""
+    return None, (
+        f"{path!r} is outside the paths this tool may read. Allowed: "
+        + ", ".join(roots)
+        + ". Set HERMES_SWARM_DIFF_ROOTS to extend it (os.pathsep-separated)."
+    )
+
+
 def _git(root: str, *argv: str, timeout: float = 10.0) -> tuple[int, str]:
-    """One bounded git call with no pager, no hooks, and no window on Windows."""
+    """One bounded git call with no pager, no hooks, no external drivers, no window.
+
+    A repository can name a program git will run (``diff.external``,
+    ``core.hooksPath``, a textconv driver in ``.gitattributes``). A board read
+    is not a reason to execute one, so all three are neutralised on the command
+    line rather than trusted from the repo's config.
+    """
     env = {**os.environ, "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"}
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.run(
-        ["git", "--no-pager", "-C", root, *argv],
+        [
+            "git", "--no-pager",
+            "-c", "diff.external=",
+            "-c", "core.hooksPath=",
+            "-C", root,
+            *argv,
+        ],
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -1711,19 +1787,25 @@ def hive_diff(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
             return _fail("no active swarm for this session")
-        workdir = _text(args.get("workdir") or args.get("path"), "workdir").strip() or os.getcwd()
+        asked = _text(args.get("workdir") or args.get("path"), "workdir").strip() or os.getcwd()
+        workdir, why = _confine(asked)
+        if workdir is None:
+            return _fail(why)
         try:
             rc, out = _git(workdir, "rev-parse", "--show-toplevel")
         except (OSError, subprocess.SubprocessError) as exc:
             return _fail(f"git is not usable here: {exc}")
         if rc != 0:
             return _fail(
-                f"{workdir!r} is not inside a git repository ({out.strip()[:160]}). "
+                f"{asked!r} is not inside a git repository ({out.strip()[:160]}). "
                 "Pass workdir=<project root>."
             )
         root = out.strip().splitlines()[-1] if out.strip() else workdir
+        root, why = _confine(root)
+        if root is None:
+            return _fail(why)
         _rc, status = _git(root, "status", "--short")
-        _rc, stat = _git(root, "diff", "--stat")
+        _rc, stat = _git(root, "diff", "--no-textconv", "--stat")
         cap = _int(args.get("max_bytes"), 8000, low=500, high=60000)
         ref = _text(args.get("member") or args.get("name"), "member").strip()
         claims: list[str] = []

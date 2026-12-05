@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.7.0"
+VERSION = "4.8.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -504,8 +504,10 @@ def _wake_line(conn: Any, session_id: str, compacted: bool = False) -> str | Non
             )
             try:
                 # Injecting it IS receiving it: a later inbox must not repeat an
-                # instruction that is already in the context window.
-                _bus.ack_through(conn, swarm, session_id, seq)
+                # instruction that is already in the context window. Only THIS
+                # message is acknowledged — a cursor here would claim every
+                # earlier unread message had been read too.
+                _bus.ack_message(conn, swarm, session_id, seq)
             except Exception as exc:
                 logger.debug("swarm-bus steer ack failed: %s", exc)
         else:
