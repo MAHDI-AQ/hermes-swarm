@@ -185,11 +185,13 @@ SWARM_STATUS = {
     "name": "hive_status",
     "description": _limited(
         "Digest of the current swarm: the primary's coordinator and the workers it spawned, each "
-        "with role, lifecycle state and unread count; the budget({children_max, active, pending, "
-        "leaves, free}) so you can see the 6-child ceiling (1 coordinator + 5 workers) before "
-        "spawning; the plan still waiting for a child, recent message subjects, open claims and "
-        "blackboard keys. Call when joining mid-run or before spawning anything. Pass 'ref' "
-        "(room id or its last 8 chars) to read a room you are a primary or a member of."
+        "with role, lifecycle state and unread count; the budget({children_max, workers_max, "
+        "spawn_depth, active, pending, leaves, free, running, idle, sleeping, retired, "
+        "limits_source}) so you can see the ceiling before spawning — children_max comes from the "
+        "host's delegation config, not from this plugin; the plan still waiting for a child, recent "
+        "message subjects, open claims and blackboard keys. Call when joining mid-run or before "
+        "spawning anything. Pass 'ref' (room id or its last 8 chars) to read a room you are a "
+        "primary or a member of."
     ),
     "parameters": {
         "type": "object",
@@ -272,9 +274,10 @@ SWARM_MEMBERS = {
     "description": _limited(
         "Roster of the current swarm: each member's role, lifecycle state "
         "(active/idle/sleeping/retired), subagent id, parent session, unread count and last-seen "
-        "age, plus the budget. ``roster`` also lists slots still waiting for a child; ``members`` "
-        "holds only sessions that exist. An idle or failed member is still there: wake it rather "
-        "than spawning a replacement."
+        "age, plus the budget ({children_max, active, pending, free, running, idle, sleeping, "
+        "retired}). ``roster`` also lists slots still waiting for a child; ``members`` holds only "
+        "sessions that exist. An idle or failed member is still there: wake it rather than "
+        "spawning a replacement."
     ),
     "parameters": {"type": "object", "properties": {}},
 }
