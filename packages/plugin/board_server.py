@@ -269,6 +269,10 @@ def state_payload(
                 "started_ts": m.get("started_ts"),
                 "stopped_ts": m.get("stopped_ts"),
                 "summary": m.get("summary"),
+                # Observed, not inferred: the child's own newest tool call.
+                "last_tool": m.get("last_tool") or "",
+                "quiet_s": m.get("quiet_s"),
+                "stalled": bool(m.get("stalled")),
             }
         )
     pending = [s for s in st["slots"] if s["status"] == "pending"]
@@ -310,6 +314,8 @@ def state_payload(
             "closed": bool(st.get("closed")),
             "closed_at": st.get("closed_at"),
             "closed_by": st.get("closed_by"),
+            "stalled": list(st.get("stalled") or []),
+            "threads": st.get("threads") or {"total": 0, "items": []},
         },
         "counts": {
             # notes_total survives the status cap; len(st["notes"]) is the window

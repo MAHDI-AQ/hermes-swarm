@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "4.2.0"
+version: "4.3.0"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -67,8 +67,14 @@ address you, and they spawn nothing.
 - A worker that failed is **idle**, not gone: its slot is held for an hour and
   `hive_wake` puts it back to work with a corrected brief. Retire only a lane
   you are abandoning — that also frees its claims immediately.
+- Publish the shape of the wave with `hive_plan(action="set", threads=[{id,
+  title, owner}])` — a thread's state derives itself from its owner's newest post
+  (`task_done` → done, `need_decision` → blocked), so nobody maintains it.
 - When the wave is over, `hive_close(reason=...)` **after** your `task_done`
   has landed: after that nobody is woken and no new member can be registered.
+  **Close needs a verdict**: if a member reported `task_done`, somebody who did
+  not do the work must post `hive_post(kind="verdict", subject="PASS|FAIL", …)`.
+  `force=true` closes unverified and the board says so.
 - `hive_kill(member)` stops a lane that is running away with itself (a hung
   command, a loop). It returns the `delegate_task(action="stop", …)` call — make
   it. Stopping is reversible: the lane goes idle and `hive_wake` resumes it;
@@ -85,6 +91,9 @@ address you, and they spawn nothing.
   the mailbox, and it is how you check what a sibling already posted or page
   back through history. `hive_inbox` stays the thing you call when you mean
   "deliver my mail".
+- `hive_trace` is what a lane is *doing*: the tool calls it actually made, newest
+  first. Silence there means the lane is running nothing — the first thing to
+  check before you stop it with `hive_kill`.
 - `task_done` to the coordinator before you finish: what landed, with evidence.
   `need_decision` to the coordinator when a choice blocks you; keep working.
 - You never spawn and never register: delegation depth is 2, so

@@ -85,6 +85,10 @@ ROLE_ALIASES = {
     "helper": ROLE_LEAF,
 }
 
+EVENT_RING = 50  # tool events kept per member: enough for "what is it doing now"
+STALL_AFTER_SECONDS = 420  # active but silent (no tool, no post) for 7 minutes
+THREAD_STATES = ("pending", "active", "blocked", "done")
+
 KINDS = (
     "directive",
     "question",
@@ -92,6 +96,7 @@ KINDS = (
     "progress",
     "need_decision",
     "task_done",
+    "verdict",
     "ack",
 )
 
@@ -173,6 +178,25 @@ CREATE TABLE IF NOT EXISTS claims (
     expires_ts REAL NOT NULL,
     ts REAL NOT NULL,
     PRIMARY KEY (swarm_id, item)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    swarm_id TEXT NOT NULL,
+    child_session TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_member ON events(swarm_id, child_session, id DESC);
+CREATE TABLE IF NOT EXISTS threads (
+    swarm_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT '',
+    updated_ts REAL NOT NULL,
+    PRIMARY KEY (swarm_id, thread_id)
 );
 CREATE TABLE IF NOT EXISTS slots (
     swarm_id TEXT NOT NULL,
@@ -1428,6 +1452,7 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
     unread = unread_map(conn, swarm_id)
     seen = last_seen_map(conn, swarm_id)
     cursors = cursor_map(conn, swarm_id)
+    ev_map = latest_events(conn, swarm_id)
     now = _now()
     parent = parent_session_of(conn, swarm_id)
     for m in members:
@@ -1446,6 +1471,19 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
         m["last_read"] = int(cursors.get(sid, 0))
         m["depth"] = 1 if not m.get("parent_session") or m["parent_session"] == parent else 2
         m["subagent_id"] = m.get("child_subagent") or ""
+        # Activity is evidence, not a guess: the child's own tool calls pass
+        # through the hook, so "quiet" means nothing ran and nothing was said.
+        ev = ev_map.get(sid) or {}
+        m["last_tool"] = ev.get("tool") or ""
+        quiet = now - last
+        if ev.get("ts"):
+            quiet = min(quiet, now - float(ev["ts"]))
+        m["quiet_s"] = max(0, int(quiet)) if (last or ev) else None
+        m["stalled"] = bool(
+            m["state"] == STATE_ACTIVE
+            and m["quiet_s"] is not None
+            and m["quiet_s"] > STALL_AFTER_SECONDS
+        )
     # Running first (newest join first), then the ones asleep or idle, then
     # whoever was retired: a reader at a glance sees who is working now.
     order = {STATE_ACTIVE: 0, STATE_SLEEPING: 1, STATE_IDLE: 2, STATE_RETIRED: 3}
@@ -1530,6 +1568,8 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
         "closed": bool(closed),
         "closed_at": (closed or {}).get("closed_ts"),
         "closed_by": (closed or {}).get("closed_by"),
+        "threads": threads_summary(conn, swarm_id),
+        "stalled": [m["child_session"] for m in members if m.get("stalled")],
         "parent_session": parent,
         "members_total": len(members),
         "members_active": len(active),
@@ -1553,4 +1593,228 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
         "coordinator": tree["coordinator"],
         "head_seq": head_seq(conn, swarm_id),
         "message_count": message_count(conn, swarm_id),
+    }
+
+
+# ── tool events: what each lane is doing, without tailing a transcript ──────
+
+
+def record_event(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    tool: str,
+    target: str = "",
+    status: str = "",
+) -> None:
+    """One tool call, observed from inside the child that made it.
+
+    This is the whole reason the hook exists: the console has to tail an
+    Antigravity transcript and regex conversation ids to guess what a worker is
+    doing; here the child's own tool result passes through the process, so the
+    board learns the truth at the moment it happens. The ring is bounded per
+    member — history that matters belongs in messages, not here.
+    """
+    if not (swarm_id and child_session and tool):
+        return
+    conn.execute(
+        "INSERT INTO events(swarm_id, child_session, tool, target, status, ts) VALUES(?,?,?,?,?,?)",
+        (
+            swarm_id,
+            child_session,
+            str(tool)[:60],
+            str(target or "")[:200],
+            str(status or "")[:20],
+            _now(),
+        ),
+    )
+    conn.execute(
+        "DELETE FROM events WHERE swarm_id=? AND child_session=? AND id <= ("
+        " SELECT id FROM events WHERE swarm_id=? AND child_session=?"
+        " ORDER BY id DESC LIMIT 1 OFFSET ?)",
+        (swarm_id, child_session, swarm_id, child_session, EVENT_RING),
+    )
+    conn.commit()
+
+
+def trace_for(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str = "", limit: int = 20
+) -> list[dict]:
+    """The newest tool calls, for one member or the whole room."""
+    limit = max(1, min(int(limit or 20), EVENT_RING))
+    sql = "SELECT id, child_session, tool, target, status, ts FROM events WHERE swarm_id=?"
+    params: list = [swarm_id]
+    if child_session:
+        sql += " AND child_session=?"
+        params.append(child_session)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    now = _now()
+    rows = [dict(r) for r in conn.execute(sql, params)]
+    for row in rows:
+        row["age_s"] = max(0, int(now - row["ts"]))
+    return rows
+
+
+def latest_events(conn: sqlite3.Connection, swarm_id: str) -> dict[str, dict]:
+    """``{session: {tool, ts, n}}`` — the newest event per member, in one query."""
+    rows = conn.execute(
+        "SELECT e.child_session AS session, e.tool AS tool, e.ts AS ts,"
+        " (SELECT COUNT(*) FROM events x WHERE x.swarm_id=e.swarm_id"
+        "  AND x.child_session=e.child_session) AS n"
+        " FROM events e JOIN (SELECT MAX(id) AS id FROM events WHERE swarm_id=?"
+        "  GROUP BY child_session) m ON e.id = m.id",
+        (swarm_id,),
+    ).fetchall()
+    return {r["session"]: {"tool": r["tool"], "ts": float(r["ts"]), "n": int(r["n"])} for r in rows}
+
+
+def latest_kind_by_session(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str
+) -> tuple[str, float]:
+    """The newest message kind a member posted — the one fact a plan derives from."""
+    row = conn.execute(
+        "SELECT kind, ts FROM messages WHERE swarm_id=? AND sender_session=?"
+        " ORDER BY id DESC LIMIT 1",
+        (swarm_id, child_session),
+    ).fetchone()
+    return (row["kind"], float(row["ts"])) if row else ("", 0.0)
+
+
+def _member_state(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> str:
+    row = conn.execute(
+        "SELECT state FROM roster WHERE swarm_id=? AND child_session=?",
+        (swarm_id, child_session),
+    ).fetchone()
+    return row["state"] if row else ""
+
+
+# ── threads: the plan, derived instead of hand-maintained ──────────────────
+
+
+def threads_set(conn: sqlite3.Connection, swarm_id: str, threads: list[dict]) -> list[dict]:
+    """Upsert the room's thread list. ``id`` is the key; nothing else is required."""
+    now = _now()
+    for raw in threads or []:
+        thread = raw if isinstance(raw, dict) else {"id": raw}
+        tid = str(thread.get("id") or thread.get("thread_id") or "").strip()[:40]
+        if not tid:
+            continue
+        conn.execute(
+            "INSERT INTO threads(swarm_id, thread_id, title, owner, state, updated_ts)"
+            " VALUES(?,?,?,?,?,?)"
+            " ON CONFLICT(swarm_id, thread_id) DO UPDATE SET"
+            "  title=excluded.title, owner=excluded.owner, state=excluded.state,"
+            "  updated_ts=excluded.updated_ts",
+            (
+                swarm_id,
+                tid,
+                str(thread.get("title") or "")[:120],
+                str(thread.get("owner") or "")[:64],
+                str(thread.get("state") or "")[:16],
+                now,
+            ),
+        )
+    conn.commit()
+    return threads_list(conn, swarm_id)
+
+
+def threads_clear(conn: sqlite3.Connection, swarm_id: str) -> int:
+    cur = conn.execute("DELETE FROM threads WHERE swarm_id=?", (swarm_id,))
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
+def _thread_state(conn: sqlite3.Connection, swarm_id: str, thread: dict) -> str:
+    """Derive a thread's state from its owner instead of trusting a field.
+
+    A hand-maintained plan drifts the moment somebody forgets. This one cannot:
+    ``done`` when the owner's newest post is a ``task_done``, ``blocked`` when it
+    is a ``need_decision``, ``active`` while the owner is working and has posted,
+    ``pending`` before that. An explicit ``state="done"`` sticks — closing a
+    thread early is a decision, and decisions are allowed to be recorded.
+    """
+    explicit = (thread.get("state") or "").strip()
+    if explicit == "done":
+        return "done"
+    owner = (thread.get("owner") or "").strip()
+    if not owner:
+        return explicit if explicit in THREAD_STATES else "pending"
+    kind, _ts = latest_kind_by_session(conn, swarm_id, owner)
+    if kind == "task_done":
+        return "done"
+    if kind == "need_decision":
+        return "blocked"
+    state = _member_state(conn, swarm_id, owner)
+    if state == STATE_RETIRED:
+        return "done" if kind else "pending"
+    if state == STATE_ACTIVE and kind:
+        return "active"
+    return explicit if explicit in THREAD_STATES else ("active" if kind else "pending")
+
+
+def threads_list(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT thread_id, title, owner, state, updated_ts FROM threads"
+        " WHERE swarm_id=? ORDER BY rowid",
+        (swarm_id,),
+    ).fetchall()
+    out = []
+    for row in rows:
+        thread = dict(row)
+        thread["derived"] = _thread_state(conn, swarm_id, thread)
+        out.append(thread)
+    return out
+
+
+def threads_summary(conn: sqlite3.Connection, swarm_id: str) -> dict:
+    items = threads_list(conn, swarm_id)
+    counts = {state: 0 for state in THREAD_STATES}
+    for item in items:
+        counts[item["derived"]] = counts.get(item["derived"], 0) + 1
+    return {
+        "total": len(items),
+        **counts,
+        "items": [
+            {
+                "id": t["thread_id"],
+                "title": t["title"],
+                "owner": t["owner"],
+                "state": t["derived"],
+            }
+            for t in items[:SLOT_CAP]
+        ],
+    }
+
+
+# ── the verdict gate: "done" needs a second pair of eyes ──────────────────
+
+
+def verdict_gate(conn: sqlite3.Connection, swarm_id: str) -> dict:
+    """Has anybody who did not do the work signed off on what was reported?
+
+    The console asks for ``[VERIFIER: PASS|FAIL]`` in prose and parses nothing.
+    Here it is a ``verdict`` message: a wave that reported a ``task_done`` is
+    not closable until somebody else posted a verdict. A one-member wave has
+    nobody to ask and passes.
+    """
+    rows = conn.execute(
+        "SELECT sender_session, kind, ts FROM messages"
+        " WHERE swarm_id=? AND kind IN ('task_done','verdict') ORDER BY id",
+        (swarm_id,),
+    ).fetchall()
+    authors = {r["sender_session"] for r in rows if r["kind"] == "task_done"}
+    if not authors:
+        return {"ok": True, "reason": "nothing was reported done", "authors": [], "verifiers": []}
+    first_done = min(r["ts"] for r in rows if r["kind"] == "task_done")
+    verifiers = {
+        r["sender_session"]
+        for r in rows
+        if r["kind"] == "verdict" and r["ts"] >= first_done and r["sender_session"] not in authors
+    }
+    return {
+        "ok": bool(verifiers),
+        "reason": "verified" if verifiers else "no verdict from a member that did not do the work",
+        "authors": sorted(authors),
+        "verifiers": sorted(verifiers),
     }

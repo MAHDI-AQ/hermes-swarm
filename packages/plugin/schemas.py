@@ -236,6 +236,67 @@ SWARM_RETIRE = {
     },
 }
 
+SWARM_TRACE = {
+    "name": "hive_trace",
+    "description": _limited(
+        "What each lane is doing right now: the newest tool calls a member actually made, "
+        "recorded in-process as they happened (tool, target, age). Use it when a lane looks "
+        "quiet — 'stalled' means an active member has neither run a tool nor posted for a "
+        "while. Optionally one member; default is the whole room. This is activity, not "
+        "tokens."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "member": {"type": "string", "description": "Member name, session id or its last 8."},
+            "limit": {"type": "integer", "description": "Events per read (1-50, default 20)."},
+        },
+        "required": [],
+    },
+}
+
+SWARM_PLAN = {
+    "name": "hive_plan",
+    "description": _limited(
+        "The wave's threads — a plan that maintains itself. action='set' takes a list of "
+        "{id, title, owner}; action='show' returns them with a derived state (done when the "
+        "owner's newest post is task_done, blocked when it is need_decision, active while it "
+        "works); action='clear' empties it. Owner may be a lane name or 'primary'. Nobody "
+        "has to remember to update it, which is the point."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "description": "set | show | clear (default show)."},
+            "threads": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "For set: [{id, title, owner}].",
+            },
+        },
+        "required": [],
+    },
+}
+
+SWARM_DIFF = {
+    "name": "hive_diff",
+    "description": _limited(
+        "The working tree, now: `git status --short` and `git diff --stat` in the repo that "
+        "contains workdir (default: the current directory), plus the scope claims and the "
+        "files a named lane has mentioned. A chat child shares the workspace, so this is "
+        "evidence rather than per-worker attribution — say so when you report it."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "workdir": {"type": "string", "description": "Any path inside the project (default: cwd)."},
+            "member": {"type": "string", "description": "Attribute claims/files to this lane."},
+            "max_bytes": {"type": "integer", "description": "Cap per section (default 8000)."},
+        },
+        "required": [],
+    },
+}
+
 SWARM_KILL = {
     "name": "hive_kill",
     "description": _limited(
@@ -270,6 +331,10 @@ SWARM_CLOSE = {
         "type": "object",
         "properties": {
             "reason": {"type": "string", "description": "Optional one-line reason for the record."},
+            "force": {
+                "type": "boolean",
+                "description": "Close even though nobody verified the reported work; the board records it as unverified.",
+            },
         },
         "required": [],
     },

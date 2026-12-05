@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import subprocess
 from typing import Any
 
 from . import bus as _bus
@@ -530,6 +532,16 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 "hive_post(kind='task_done', to='coordinator') and lets it decide"
             )
         reason = _text(args.get("reason"), "reason")
+        force = bool(args.get("force"))
+        gate = _bus.verdict_gate(conn, swarm)
+        if not gate["ok"] and not force:
+            names = ", ".join(_short(a) for a in gate["authors"]) or "a member"
+            return _fail(
+                f"this wave reported task_done ({names}) and nobody else posted a "
+                "verdict — close is refused while 'done' is only the author's word. "
+                "Ask a member that did not do the work for one, or pass force=true to "
+                "close unverified (the board will say so)."
+            )
         sender, sender_role = _resolve_sender(conn, session_id)
         out = _bus.close_room(conn, swarm, sender)
         if not out["already"]:
@@ -540,7 +552,9 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 sender_role,
                 "progress",
                 "wave closed",
-                f"{sender} closed the wave." + (f" Reason: {reason}" if reason else ""),
+                f"{sender} closed the wave."
+                + (f" Reason: {reason}" if reason else "")
+                + ("" if gate["ok"] else " Closed WITHOUT verification (force=true)."),
                 None,
                 sender_session=session_id,
             )
@@ -551,6 +565,8 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             closed_at=_iso(out["closed_ts"]),
             closed_by=out["closed_by"],
             run_status="closed",
+            verified=bool(gate["ok"]),
+            verdicts=gate["verifiers"],
             budget=_bus.budget(conn, swarm),
             note=(
                 "The wave is closed: no member will be woken again and a new "
@@ -1476,6 +1492,234 @@ def hive_kill(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         return _fail(str(exc))
     except Exception as exc:
         logger.warning("hive_kill failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_trace(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """What each lane is doing right now — observed, not inferred.
+
+    Every tool call a child makes passes through the plugin's
+    ``transform_tool_result`` hook in-process, so the bus records the tool, its
+    target and whether it succeeded. That is the whole live view: no token
+    stream, no transcript tailing, and "quiet" means literally nothing ran.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no active swarm for this session")
+        ref = _text(args.get("member") or args.get("name"), "member").strip()
+        target = ""
+        label = ""
+        if ref:
+            member = _target_member(conn, swarm, ref)
+            target, label = member["child_session"], _label(member)
+        rows = _bus.trace_for(conn, swarm, target, _int(args.get("limit"), 20, low=1, high=50))
+        labels = {m["child_session"]: _label(m) for m in _bus.roster(conn, swarm)}
+        events = [
+            {
+                "seq": row["id"],
+                "member": labels.get(row["child_session"], _short(row["child_session"])),
+                "session": row["child_session"],
+                "tool": row["tool"],
+                "target": row["target"],
+                "status": row["status"],
+                "age_s": row["age_s"],
+            }
+            for row in rows
+        ]
+        newest = events[0]["age_s"] if events else None
+        stalled = bool(
+            target
+            and newest is not None
+            and newest > _bus.STALL_AFTER_SECONDS
+        )
+        return _ok(
+            swarm_id=swarm,
+            member=target or None,
+            label=label or None,
+            count=len(events),
+            events=events,
+            newest_age_s=newest,
+            stalled=stalled,
+            ring=_bus.EVENT_RING,
+            note=(
+                "Tool-level and in-process: the child's own calls, recorded as they "
+                "happen. 'stalled' means an ACTIVE lane has neither run a tool nor "
+                f"posted for {_bus.STALL_AFTER_SECONDS}s — check hive_status before "
+                "stopping it with hive_kill."
+            ),
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_trace failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_plan(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Set or read the wave's threads — a plan that derives its own state.
+
+    A hand-maintained plan drifts the first time somebody forgets to update it.
+    Here a thread's state is computed from its owner: ``done`` when that member's
+    newest post is ``task_done``, ``blocked`` when it is ``need_decision``,
+    ``active`` while it works, ``pending`` before it starts. An explicit
+    ``state="done"`` sticks, because closing a thread early is a decision.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no active swarm for this session")
+        action = _text(args.get("action"), "action").strip().lower() or "show"
+        if action in ("show", "list", "get"):
+            return _ok(swarm_id=swarm, threads=_bus.threads_list(conn, swarm), summary=_bus.threads_summary(conn, swarm))
+        if action in ("clear", "reset"):
+            removed = _bus.threads_clear(conn, swarm)
+            return _ok(swarm_id=swarm, removed=removed, summary=_bus.threads_summary(conn, swarm))
+        if action not in ("set", "add", "update"):
+            return _fail(f"unknown action {action!r} — use set, show or clear")
+        raw = args.get("threads")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                return _fail("threads must be a list of {id, title, owner} objects")
+        if not isinstance(raw, list) or not raw:
+            return _fail("threads is required for action='set' (a list of {id, title, owner})")
+        resolved: list[dict] = []
+        for item in raw[:12]:
+            thread = dict(item) if isinstance(item, dict) else {"id": str(item)}
+            owner = _text(thread.get("owner"), "owner").strip()
+            if owner and owner.lower() in PRIMARY_ALIASES:
+                thread["owner"] = swarm
+            elif owner:
+                try:
+                    hits = _matches(conn, swarm, owner)
+                except Exception:
+                    hits = []
+                if len(hits) == 1:
+                    thread["owner"] = hits[0]["child_session"]
+            resolved.append(thread)
+        _bus.threads_set(conn, swarm, resolved)
+        return _ok(
+            swarm_id=swarm,
+            threads=_bus.threads_list(conn, swarm),
+            summary=_bus.threads_summary(conn, swarm),
+            note="States are derived from each owner's newest post; nobody has to maintain them.",
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_plan failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _git(root: str, *argv: str, timeout: float = 10.0) -> tuple[int, str]:
+    """One bounded git call with no pager, no hooks, and no window on Windows."""
+    env = {**os.environ, "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"}
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        ["git", "--no-pager", "-C", root, *argv],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+        **kwargs,
+    )
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+def hive_diff(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """What the working tree looks like now, attributed to a lane where it can be.
+
+    A chat child shares the workspace, so there is no per-worker worktree and no
+    per-turn artifact. Git also cannot diff by wall-clock time. So this is
+    honest about what it is: the repository's current status and diffstat, plus
+    the claims that lane holds and the files it has named on the board. That is
+    evidence, not attribution.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no active swarm for this session")
+        workdir = _text(args.get("workdir") or args.get("path"), "workdir").strip() or os.getcwd()
+        try:
+            rc, out = _git(workdir, "rev-parse", "--show-toplevel")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return _fail(f"git is not usable here: {exc}")
+        if rc != 0:
+            return _fail(
+                f"{workdir!r} is not inside a git repository ({out.strip()[:160]}). "
+                "Pass workdir=<project root>."
+            )
+        root = out.strip().splitlines()[-1] if out.strip() else workdir
+        _rc, status = _git(root, "status", "--short")
+        _rc, stat = _git(root, "diff", "--stat")
+        cap = _int(args.get("max_bytes"), 8000, low=500, high=60000)
+        ref = _text(args.get("member") or args.get("name"), "member").strip()
+        claims: list[str] = []
+        files: list[str] = []
+        if ref:
+            member = _target_member(conn, swarm, ref)
+            holders = _claim_holders(member)
+            held = conn.execute(
+                "SELECT item, holder FROM claims WHERE swarm_id=?", (swarm,)
+            ).fetchall()
+            claims = [r["item"] for r in held if r["holder"] in holders]
+            for msg in conn.execute(
+                "SELECT body FROM messages WHERE swarm_id=? AND sender_session=? ORDER BY id DESC LIMIT 20",
+                (swarm, member["child_session"]),
+            ):
+                for token in str(msg["body"] or "").replace("`", " ").split():
+                    if "." in token and len(token) < 120 and "/" not in token[:1]:
+                        files.append(token.strip(",;:()[]"))
+        return _ok(
+            swarm_id=swarm,
+            root=root,
+            member=ref or None,
+            status=status[:cap],
+            diffstat=stat[:cap],
+            truncated=len(status) > cap or len(stat) > cap,
+            claims=claims[:20],
+            named_files=sorted({f for f in files if len(f) > 2})[:20],
+            note=(
+                "Working tree as it is now. Git cannot diff by time and a chat child "
+                "has no worktree, so this is evidence, not per-lane attribution — the "
+                "claims and the files the lane named are the only attribution there is."
+            ),
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_diff failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:

@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.2.0"
+VERSION = "4.3.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -74,6 +74,9 @@ OWN_TOOLS = frozenset(
         "hive_post",
         "hive_inbox",
         "hive_read",
+        "hive_trace",
+        "hive_plan",
+        "hive_diff",
         "hive_board",
         "hive_claim",
         "hive_release",
@@ -274,6 +277,43 @@ def _pending_mail(conn: Any, session_id: str) -> tuple[int, bool, bool] | None:
     return n, True, bool(sender)
 
 
+_EVENT_TARGET_KEYS = (
+    "command", "file_path", "path", "pattern", "query", "url", "prompt",
+    "task", "goal", "name", "search_query", "question",
+)
+
+
+def _event_target(args: Any) -> str:
+    """The most informative argument of a tool call, short enough to read at a glance."""
+    payload = args
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return payload[:120]
+    if not isinstance(payload, dict):
+        return ""
+    for key in _EVENT_TARGET_KEYS:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().replace("\n", " ")[:120]
+    for value in payload.values():
+        if isinstance(value, str) and value.strip():
+            return value.strip().replace("\n", " ")[:120]
+    return ""
+
+
+def _record_tool_event(conn: Any, session_id: str, tool_name: str, args: Any, status: str) -> None:
+    """Write one observed tool call. Never raises: a bus hiccup must not touch the loop."""
+    try:
+        swarm = _bus.swarm_of_child(conn, session_id)
+        if not swarm:
+            return
+        _bus.record_event(conn, swarm, session_id, tool_name, _event_target(args), status or "ok")
+    except Exception as exc:
+        logger.debug("swarm-bus event record failed: %s", exc)
+
+
 def _on_transform_tool_result(
     *,
     tool_name: str = "",
@@ -283,16 +323,19 @@ def _on_transform_tool_result(
     status: str = "",
     **_: Any,
 ) -> str | None:
-    if tool_name in OWN_TOOLS:
-        return None
-    if status and status != "ok":
-        return None
-    if not isinstance(result, str) or not session_id:
+    if tool_name in OWN_TOOLS or not session_id:
         return None
     conn = _open()
     if conn is None:
         return None
     try:
+        # Record first: a failed tool is exactly what a reader wants to see, so
+        # this happens before any early return that only guards the notice.
+        _record_tool_event(conn, session_id, tool_name, args, status)
+        if status and status != "ok":
+            return None
+        if not isinstance(result, str):
+            return None
         pending = _pending_mail(conn, session_id)
         if not pending or pending[0] <= 0:
             return None
@@ -778,6 +821,24 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET,
         schema=_schemas.SWARM_READ,
         handler=_tools.hive_read,
+    )
+    ctx.register_tool(
+        name="hive_trace",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_TRACE,
+        handler=_tools.hive_trace,
+    )
+    ctx.register_tool(
+        name="hive_plan",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_PLAN,
+        handler=_tools.hive_plan,
+    )
+    ctx.register_tool(
+        name="hive_diff",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_DIFF,
+        handler=_tools.hive_diff,
     )
     ctx.register_tool(
         name="hive_kill",

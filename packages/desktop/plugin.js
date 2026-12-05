@@ -589,6 +589,8 @@ function Board({ ctx, dense = false }) {
   const total = num(board && board.counts && board.counts.messages)
   const windowed = messages.length >= FEED_LIMIT && total > messages.length
   const closed = Boolean(board && board.status && board.status.closed)
+  const threads = (board && board.status && board.status.threads) || { items: [] }
+  const stalled = (board && board.status && board.status.stalled) || []
 
   // `#42` (or a bare 42) is a jump, not a filter: the row may sit outside the
   // kind/sender/text filters, so all three clear and the window grows to cover
@@ -629,7 +631,7 @@ function Board({ ctx, dense = false }) {
   }, [jump, board, older, messages])
 
   const subtitle = board
-    ? `${str(board.swarm.short)} · ${working(members)}/${living(members)} active${closed ? ' · closed' : ''}${paused ? ' · paused' : ''}${offline ? ' · offline' : ''}`
+    ? `${str(board.swarm.short)} · ${working(members)}/${living(members)} active${closed ? ' · closed' : ''}${stalled.length ? ` · ${stalled.length} stalled` : ''}${paused ? ' · paused' : ''}${offline ? ' · offline' : ''}`
     : failed
       ? 'board unavailable'
       : loading
@@ -725,6 +727,36 @@ function Board({ ctx, dense = false }) {
                 })
               ]
             }),
+            threads.items && threads.items.length
+              ? jsx('div', {
+                  className: `flex flex-wrap items-center gap-1 border-b px-2 ${HAIRLINE} ${dense ? 'py-1' : 'py-1.5'}`,
+                  'aria-label': 'Plan threads',
+                  children: threads.items.slice(0, 8).map(thread =>
+                    jsxs('span', {
+                      key: thread.id,
+                      title: `${thread.title || thread.id} · ${thread.owner || 'unowned'} · ${thread.state}`,
+                      className: `inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 ${HAIRLINE}`,
+                      children: [
+                        jsx('span', {
+                          className: `size-1.5 shrink-0 rounded-full ${
+                            thread.state === 'done'
+                              ? 'bg-(--ui-success)'
+                              : thread.state === 'blocked'
+                                ? 'bg-(--ui-warning)'
+                                : thread.state === 'active'
+                                  ? 'bg-(--ui-accent)'
+                                  : 'bg-(--ui-text-tertiary)'
+                          }`
+                        }),
+                        jsx('span', {
+                          className: `max-w-[9rem] truncate ${INFO}`,
+                          children: thread.title || thread.id
+                        })
+                      ]
+                    }, thread.id)
+                  )
+                })
+              : null,
             jsxs('div', {
               ref: feedRef,
               className: 'min-h-0 flex-1 overflow-y-auto',
