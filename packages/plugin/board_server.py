@@ -257,6 +257,8 @@ def state_payload(
                 "session": sid,
                 "child": _short(sid),
                 "role": m.get("role") or "child",
+                "name": m.get("role") or _short(sid),
+                "kind": m.get("role_kind") or "",
                 "status": _bus.member_status(m.get("status") or ""),
                 "status_raw": m.get("status") or "",
                 "state": m.get("state") or m.get("status") or "",
@@ -273,6 +275,7 @@ def state_payload(
                 "last_tool": m.get("last_tool") or "",
                 "quiet_s": m.get("quiet_s"),
                 "stalled": bool(m.get("stalled")),
+                "channels": m.get("channels") or "*",
             }
         )
     pending = [s for s in st["slots"] if s["status"] == "pending"]

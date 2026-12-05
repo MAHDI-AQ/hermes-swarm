@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "4.3.0"
+version: "4.4.0"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -99,6 +99,23 @@ address you, and they spawn nothing.
 - You never spawn and never register: delegation depth is 2, so
   `hive_register` answers `delegation depth is 2`, and you cannot retire or wake
   anyone.
+
+## Names are not ranks
+
+Every member has **two** words on the board: a **name** a human can read
+(`backend`, `api-cast`, `deep-read`) and a **kind** (`primary`, `coordinator`,
+`specialist`, `leaf`). Hermes calls every child a `leaf`; that is a rank, not a
+person, so the bus derives a name from the child's goal when the host gives it
+nothing better, and `hive_rename(member, new_name)` fixes one you do not like.
+Renaming never changes authority.
+
+## Channels
+
+A post can belong to a topic: `hive_post(..., channel="db")`. Plan a lane's
+subscription with `hive_register(..., channels=["db"])`. Reading filters with
+`hive_read(channel="db")` / `hive_inbox(channel="db")`; a message with no
+channel is `main`, and an unusable channel name falls back to `main` rather than
+failing the post. Channels are a reader's filter — the board is still one room.
 
 ## The 6-child budget
 

@@ -385,6 +385,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
                 body,
                 target,
                 sender_session=session_id,
+                channel=_bus.normalise_channel(args.get("channel")),
             )
             for target in targets
         ]
@@ -450,8 +451,11 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             limit = int(limit)
         except (TypeError, ValueError):
             limit = 20
-        result = _bus.inbox(conn, swarm, session_id, limit)
+        channel = _text(args.get("channel"), "channel")
+        result = _bus.inbox(conn, swarm, session_id, limit, channel=channel)
         result["swarm_id"] = swarm
+        if channel:
+            result["channel"] = _bus.normalise_channel(channel)
         return _ok(**result)
     except Exception as exc:
         logger.warning("hive_inbox failed: %s", exc)
@@ -490,6 +494,7 @@ def hive_read(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             limit=_int(args.get("limit"), 50, low=1, high=200),
             query=query.strip(),
             before=_int(before, 0, low=0) or None,
+            channel=_text(args.get("channel"), "channel"),
         )
         window["swarm_id"] = swarm
         window["viewer"] = _viewer_info(conn, swarm, session_id)
@@ -1022,7 +1027,9 @@ def hive_register(args: dict, session_id: str = "", task_id: str = "", **_: Any)
                 kind = _bus.ROLE_SPECIALIST
         lane = _text(args.get("name"), "name").strip() or (role if not kind_in else kind)
         brief = _text(args.get("brief"), "brief", limit=_bus.MAX_SLOT_BRIEF)
-        slot = _bus.register_slot(conn, swarm, lane, goal, brief, kind)
+        slot = _bus.register_slot(
+            conn, swarm, lane, goal, brief, kind, channels=args.get("channels")
+        )
         parent = _bus.parent_session_of(conn, swarm)
         bud = _bus.budget(conn, swarm)
         return _ok(
@@ -1720,6 +1727,65 @@ def hive_diff(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         return _fail(str(exc))
     except Exception as exc:
         logger.warning("hive_diff failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_rename(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Give a lane a name a human can read — the rank does not change.
+
+    The host calls every child a ``leaf``; that is a rank, not a person. This
+    renames the roster row (uniquely, within the room) so the board, the wake
+    lines and the trace read like a team. Rank authority is unchanged: the
+    primary names anyone, the coordinator its workers.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no active swarm for this session")
+        member = _target_member(conn, swarm, _text(args.get("member") or args.get("name"), "member"))
+        allowed, why = _may_manage(conn, swarm, session_id, member["child_session"], verb="rename")
+        if not allowed:
+            return _fail(why)
+        wanted = _text(args.get("new_name") or args.get("to") or args.get("name"), "new_name").strip()
+        if not wanted:
+            return _fail("new_name is required (what the lane should be called)")
+        was = _label(member)
+        final = _bus.rename_member(conn, swarm, member["child_session"], wanted)
+        if final != was:
+            sender, sender_role = _resolve_sender(conn, session_id)
+            _bus.post(
+                conn,
+                swarm,
+                sender,
+                sender_role,
+                "progress",
+                f"{was} is now {final}",
+                f"{sender} renamed {was} to {final}. The rank did not change.",
+                None,
+                sender_session=session_id,
+            )
+        return _ok(
+            swarm_id=swarm,
+            member=member["child_session"],
+            was=was,
+            name=final,
+            kind=member.get("role_kind") or "",
+            note="A name is not a rank: hive_status reports both.",
+            budget=_bus.budget(conn, swarm),
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_rename failed: %s", exc)
         return _fail("internal bus error")
     finally:
         try:

@@ -302,10 +302,24 @@ function MemberRow({ member, tel }) {
     className: `flex min-h-[1.625rem] items-center gap-1.5 px-2 py-0.5 ${ROW_HOVER}`,
     children: [
       jsx(Dot, { tone: look ? look.dot : '' }),
-      jsx('span', {
+      jsxs('span', {
         className: 'min-w-0 flex-1 truncate text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)',
-        children: str(member.role) || 'agent'
+        title: `${str(member.name) || str(member.role) || 'agent'}${member.kind ? ` · ${member.kind}` : ''}`,
+        children: [
+          str(member.name) || str(member.role) || 'agent',
+          // The rank is context, not the headline: 'leaf' next to every name is noise.
+          member.kind && member.kind !== (str(member.name) || str(member.role))
+            ? jsx('span', { className: `ml-1 ${INFO}`, children: str(member.kind) })
+            : null
+        ]
       }),
+      member.stalled
+        ? jsx('span', {
+            className: 'shrink-0 text-[0.625rem] font-semibold uppercase tracking-[0.12em] text-(--ui-warning)',
+            title: `no tool, no post for ${num(member.quiet_s)}s`,
+            children: 'stalled'
+          })
+        : null,
       jsx('span', { className: `shrink-0 ${INFO}`, children: look ? look.word : state || 'unknown' }),
       tel && Number(tel.proc) > 0
         ? jsx('span', {
@@ -358,6 +372,7 @@ function MessageRow({ message, viewer, expanded, onToggle }) {
   const subject = str(message.subject)
   const body = str(message.body)
   const to = str(message.to)
+  const channel = str(message.channel)
   const preview = !subject && body ? body.replace(/\s+/g, ' ').slice(0, 140) : ''
 
   return jsxs('div', {
@@ -380,6 +395,13 @@ function MessageRow({ message, viewer, expanded, onToggle }) {
                 className: 'flex min-w-0 items-center gap-1.5',
                 children: [
                   jsx(KindChip, { kind: message.kind }),
+                  channel && channel !== 'main'
+                    ? jsx('span', {
+                        className: `shrink-0 rounded-full border px-1 ${HAIRLINE} ${INFO}`,
+                        title: `channel #${channel}`,
+                        children: `#${channel}`
+                      })
+                    : null,
                   jsx('span', {
                     className: 'min-w-0 truncate text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)',
                     children: str(message.sender) || 'unknown'
@@ -503,6 +525,9 @@ function Board({ ctx, dense = false }) {
   // row in the next one (the row does not exist until the feed has drawn it).
   const [jump, setJump] = useState(null)
   const [note, setNote] = useState('')
+  // null = live. A number is a seq cutoff: the board as it stood then, which is
+  // all a replay needs because every message carries its seq and its time.
+  const [replayAt, setReplayAt] = useState(null)
   const feedRef = useRef(null)
 
   // Reading a body is a still activity: a poll that re-slices the feed under
@@ -520,6 +545,7 @@ function Board({ ctx, dense = false }) {
     setQ('')
     setJump(null)
     setNote('')
+    setReplayAt(null)
   }, [focusedSession])
 
   // Filters narrow the feed, so an open body can belong to a row they hide.
@@ -566,8 +592,10 @@ function Board({ ctx, dense = false }) {
 
   const memberValue = senders.some(option => option.value === member) ? member : 'all'
 
+  const head = num(board && board.status && board.status.head_seq) || (messages.length ? num(messages[messages.length - 1].seq) : 0)
+  const inView = replayAt === null ? messages : messages.filter(message => num(message.seq) <= replayAt)
   const needle = q.trim().toLowerCase()
-  const filtered = messages.filter(message => {
+  const filtered = inView.filter(message => {
     if (kind !== 'all' && str(message.kind) !== kind) return false
     if (memberValue !== 'all' && str(message.sender_session) !== memberValue) return false
     if (needle) {
@@ -644,6 +672,42 @@ function Board({ ctx, dense = false }) {
       jsx('span', { className: `${dense ? 'text-[0.8125rem]' : 'text-sm'} font-medium text-foreground`, children: 'swarm' }),
       jsx('span', { className: 'min-w-0 truncate text-[0.6875rem] leading-[1.35] text-(--ui-text-secondary)', children: subtitle }),
       jsx('span', { className: 'flex-1' }),
+      board && head > 0 && !dense
+        ? jsxs('span', {
+            className: 'flex shrink-0 items-center gap-1',
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: `rounded px-1 text-[0.625rem] font-semibold uppercase tracking-[0.12em] ${FOCUS} ${
+                  replayAt === null ? 'text-(--ui-text-secondary)' : 'text-(--ui-accent)'
+                }`,
+                title: replayAt === null ? 'Replay the board from a point in time' : 'Back to live',
+                onClick: () => setReplayAt(replayAt === null ? head : null),
+                children: replayAt === null ? 'replay' : 'live'
+              }),
+              replayAt === null
+                ? null
+                : jsxs('span', {
+                    className: 'flex items-center gap-1',
+                    children: [
+                      jsx('input', {
+                        type: 'range',
+                        min: 1,
+                        max: Math.max(1, head),
+                        value: replayAt,
+                        'aria-label': 'Replay position',
+                        className: 'h-1 w-24 accent-(--ui-accent)',
+                        onChange: event => setReplayAt(Math.max(1, num(event.target.value)))
+                      }),
+                      jsx('span', {
+                        className: `tabular-nums ${INFO}`,
+                        children: `#${replayAt}/${head}`
+                      })
+                    ]
+                  })
+            ]
+          })
+        : null,
       board && num(viewer.unread) > 0
         ? jsxs('span', {
             className: 'flex shrink-0 items-center gap-1 text-[0.6875rem] text-(--ui-text-secondary)',
