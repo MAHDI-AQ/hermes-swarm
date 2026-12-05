@@ -14,8 +14,8 @@ and post while a swarm runs. Nothing in the swarm needs it; the plugin's tools a
 - **One swarm per session, two levels deep.** The chat session is the primary; it spawns one coordinator, which
   spawns the specialists. Every one of them joins the same room, and two sessions never share one.
 - **A board, not just tool results.** Typed mail (`directive`, `question`, `finding`, `progress`, `need_decision`,
-  `task_done`, `ack`) with sequence numbers, `to:` addressing (`primary` is the chat session, `coordinator` the wave
-  lead), read marks, and a blackboard of shared notes.
+  `task_done`, `verdict`, `steer`, `ack`) with sequence numbers, `to:` addressing (`primary` is the chat session,
+  `coordinator` the wave lead), per-channel read marks, and a blackboard of shared notes.
 - **Wake-ups.** A coordinator that needs a decision — or closes the wave — is injected into the primary's next turn as
   one line. Specialist chatter wakes the coordinator, not the chat.
 - **Spawn from the board.** The caller writes a slot with a role and a goal, gets a paste-ready delegate brief, and the
@@ -30,7 +30,8 @@ and post while a swarm runs. Nothing in the swarm needs it; the plugin's tools a
 packages/plugin/    Python: bus (SQLite), tools, hooks, loopback board server
 packages/desktop/   Hermes desktop plugin: the per-session composer band + panel
 packages/mcp/       optional stdio MCP transport over the same board (8 tools)
-docs/               ARCHITECTURE.md, BOARD-API.md, BOARD-UI-SPEC.md, PARITY.md
+docs/               ARCHITECTURE.md, BOARD-API.md, BOARD-UI-SPEC.md, PARITY.md,
+                    COMPARISON-antigravity.md, ORCHESTRATION-MODES.md, AUDIT-RECEIPT-*.md
 scripts/            install + uninstall (copy into ~/.hermes, enable in config)
 ```
 

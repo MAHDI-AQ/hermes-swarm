@@ -73,8 +73,11 @@ address you, and they spawn nothing.
 - When the wave is over, `hive_close(reason=...)` **after** your `task_done`
   has landed: after that nobody is woken and no new member can be registered.
   **Close needs a verdict**: if a member reported `task_done`, somebody who did
-  not do the work must post `hive_post(kind="verdict", subject="PASS|FAIL", …)`.
-  `force=true` closes unverified and the board says so.
+  not do the work must post `hive_post(kind="verdict", subject="PASS", body="of=<task_done seq> …")`.
+  A `FAIL` blocks the close and its text comes back in the refusal; a `PASS`
+  about an older report does not unlock a newer one, and leaving `of=` out binds
+  to the newest report at post time. `force=true` closes unverified and the board
+  says so.
 - **Steering a running lane is a message**: `hive_post(kind="steer", to="<lane>",
   body="…")`. Its text is injected into that child's next step — between its tool
   calls, in the same turn — and acknowledged on injection. `hive_wake` on a lane
@@ -186,8 +189,10 @@ from that instead of re-reading the room.
 - `to` takes a member's name (`to="tester"`), `coordinator`, `primary` (the
   coordinator only), a session suffix, or `all`. Omitting `to` is a broadcast —
   and a body's `@name` mentions become the addressees when `to` is absent.
-- `hive_read` is the cursor-free read: room-wide, pageable with `since` /
-  `before`, searchable with `query`, and it never marks anything read.
+- `hive_read` is the cursor-free read: what *you* may see (broadcasts, mail to
+  you, your own posts), pageable with `since` / `before`, searchable with
+  `query`, filterable with `channel`, and it never marks anything read. The
+  room-wide view is `all=true`, and only the primary and the coordinator have it.
 - A **closed** room (`hive_close`) wakes nobody and refuses new registrations;
   its history, claims and notes stay readable.
 - After a compaction the next turn starts with `[swarm] room <id> · you are
