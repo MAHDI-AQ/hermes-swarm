@@ -1,6 +1,6 @@
 {
   "package": "hermes-swarm",
   "name": "Hermes Swarm",
-  "version": "4.7.0",
+  "version": "4.8.0",
   "description": "The swarm of a session, inside that session: agents with live telemetry, inbox, tasks and notes, a resizable panel and keyboard control."
 }
