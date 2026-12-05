@@ -30,10 +30,12 @@ still carries the host's raw departure word for older readers.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 # ── roles: primary (chat) → coordinator → workers ──────────────────────────
 ROLE_PRIMARY = "primary"
@@ -85,6 +87,8 @@ ROLE_ALIASES = {
     "helper": ROLE_LEAF,
 }
 
+DEFAULT_CHANNEL = "main"  # where a post lands when nobody names one
+CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 EVENT_RING = 50  # tool events kept per member: enough for "what is it doing now"
 STALL_AFTER_SECONDS = 420  # active but silent (no tool, no post) for 7 minutes
 THREAD_STATES = ("pending", "active", "blocked", "done")
@@ -179,6 +183,15 @@ CREATE TABLE IF NOT EXISTS claims (
     ts REAL NOT NULL,
     PRIMARY KEY (swarm_id, item)
 );
+CREATE TABLE IF NOT EXISTS wakes (
+    swarm_id TEXT NOT NULL,
+    child_session TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    first_ts REAL NOT NULL,
+    last_ts REAL NOT NULL,
+    times INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (swarm_id, child_session, seq)
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     swarm_id TEXT NOT NULL,
@@ -208,7 +221,8 @@ CREATE TABLE IF NOT EXISTS slots (
     status TEXT NOT NULL DEFAULT 'pending',
     child_session TEXT,
     created_ts REAL NOT NULL,
-    claimed_ts REAL
+    claimed_ts REAL,
+    channels TEXT NOT NULL DEFAULT '*'
 );
 CREATE INDEX IF NOT EXISTS idx_slots_swarm ON slots(swarm_id, status, slot_id);
 """
@@ -298,6 +312,15 @@ def _ensure_role_columns(conn: sqlite3.Connection) -> None:
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
         if "role_kind" not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN role_kind TEXT")
+    slot_cols = {r["name"] for r in conn.execute("PRAGMA table_info(slots)")}
+    if "channels" not in slot_cols:
+        conn.execute("ALTER TABLE slots ADD COLUMN channels TEXT NOT NULL DEFAULT '*'")
+    msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
+    if "channel" not in msg_cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'main'")
+    roster_cols2 = {r["name"] for r in conn.execute("PRAGMA table_info(roster)")}
+    if "channels" not in roster_cols2:
+        conn.execute("ALTER TABLE roster ADD COLUMN channels TEXT NOT NULL DEFAULT '*'")
     close_cols = {r["name"] for r in conn.execute("PRAGMA table_info(swarms)")}
     if "closed_ts" not in close_cols:
         conn.execute("ALTER TABLE swarms ADD COLUMN closed_ts REAL")
@@ -893,6 +916,7 @@ def post(
     body: str,
     to_child: str | None = None,
     sender_session: str = "",
+    channel: str = DEFAULT_CHANNEL,
 ) -> int:
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}")
@@ -908,10 +932,14 @@ def post(
         and not _roster_has(conn, swarm_id, to_child)
     ):
         raise ValueError(f"addressee {to_child!r} is not a live member of this swarm")
+    channel = normalise_channel(channel)
     cur = conn.execute(
-        "INSERT INTO messages(swarm_id, sender, sender_session, sender_role, kind, subject, body, to_child, ts)"
-        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (swarm_id, sender, sender_session or "", sender_role or "", kind, subject, body, to_child, _now()),
+        "INSERT INTO messages(swarm_id, sender, sender_session, sender_role, kind, subject, body, to_child, ts, channel)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            swarm_id, sender, sender_session or "", sender_role or "", kind, subject, body,
+            to_child, _now(), channel,
+        ),
     )
     msg_id = cur.lastrowid
     conn.execute(
@@ -1059,15 +1087,21 @@ def unread_preview(
 
 
 def inbox(
-    conn: sqlite3.Connection, swarm_id: str, child_session: str, limit: int = 20
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    child_session: str,
+    limit: int = 20,
+    channel: str = "",
 ) -> dict:
     limit = max(1, min(int(limit), 50))
     since = _cursor_value(conn, swarm_id, child_session)
+    chan = normalise_channel(channel) if channel else ""
     rows = conn.execute(
-        "SELECT id, sender, sender_role, kind, subject, body, to_child, ts FROM messages"
+        "SELECT id, sender, sender_role, kind, subject, body, to_child, ts, channel FROM messages"
         " WHERE swarm_id=? AND id>? AND sender_session!=? AND (to_child IS NULL OR to_child=?)"
+        " AND (? = '' OR channel = ?)"
         " ORDER BY id ASC LIMIT ?",
-        (swarm_id, since, child_session, child_session, limit),
+        (swarm_id, since, child_session, child_session, chan, chan, limit),
     ).fetchall()
     msgs = [dict(r) for r in rows]
     if msgs:
@@ -1088,6 +1122,7 @@ def read_window(
     limit: int = 50,
     query: str = "",
     before: int | None = None,
+    channel: str = "",
 ) -> dict:
     """A cursor-free view of the room: read the board without eating mail.
 
@@ -1102,9 +1137,12 @@ def read_window(
     since = max(0, int(since or 0))
     sql = (
         'SELECT id AS seq, sender, sender_session, sender_role, kind, subject, body,'
-        ' to_child AS "to", ts FROM messages WHERE swarm_id=? AND id>?'
+        ' to_child AS "to", ts, channel FROM messages WHERE swarm_id=? AND id>?'
     )
     params: list = [swarm_id, since]
+    if channel:
+        sql += " AND channel=?"
+        params.append(normalise_channel(channel))
     if before:
         sql += " AND id<?"
         params.append(int(before))
@@ -1138,7 +1176,7 @@ def member_status(raw: str) -> str:
 def roster(conn: sqlite3.Connection, swarm_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT child_session, child_subagent, role, role_kind, parent_session,"
-        " goal, status, state, summary, started_ts, stopped_ts, last_seen_ts"
+        " goal, status, state, summary, started_ts, stopped_ts, last_seen_ts, channels"
         " FROM roster WHERE swarm_id=? ORDER BY started_ts ASC",
         (swarm_id,),
     ).fetchall()
@@ -1163,7 +1201,8 @@ def messages_window(
     """
     rows = conn.execute(
         'SELECT id AS seq, sender, sender_session, sender_role, kind, subject, body,'
-        ' to_child AS "to", ts FROM messages WHERE swarm_id=? ORDER BY id DESC LIMIT ?',
+        ' to_child AS "to", ts, channel FROM messages WHERE swarm_id=?'
+        ' ORDER BY id DESC LIMIT ?',
         (swarm_id, max(1, min(int(limit), 500))),
     ).fetchall()
     return [dict(r) for r in reversed(rows)]
@@ -1291,6 +1330,7 @@ def register_slot(
     goal: str = "",
     brief: str = "",
     role_kind_value: str = "",
+    channels: Any = None,
 ) -> dict:
     """Record a pending member slot. Spawning is the coordinator's job, not ours."""
     role = (role or "").strip()[:80]
@@ -1303,10 +1343,15 @@ def register_slot(
     brief = (brief or "").strip()
     if len(brief) > MAX_SLOT_BRIEF:
         raise ValueError(f"brief exceeds {MAX_SLOT_BRIEF} chars ({len(brief)})")
+    raw_channels = channels
+    if isinstance(raw_channels, str):
+        raw_channels = [c for c in re.split(r"[,\s]+", raw_channels) if c]
+    values = [normalise_channel(c) for c in (raw_channels or [])]
+    stored = "*" if not values or "*" in values else ",".join(dict.fromkeys(values))
     cur = conn.execute(
-        "INSERT INTO slots(swarm_id, role, role_kind, goal, brief, status, created_ts)"
-        " VALUES(?, ?, ?, ?, ?, 'pending', ?)",
-        (swarm_id, role, kind, goal, brief, _now()),
+        "INSERT INTO slots(swarm_id, role, role_kind, goal, brief, status, created_ts, channels)"
+        " VALUES(?, ?, ?, ?, ?, 'pending', ?, ?)",
+        (swarm_id, role, kind, goal, brief, _now(), stored),
     )
     conn.commit()
     return {
@@ -1316,6 +1361,7 @@ def register_slot(
         "goal": goal,
         "brief": brief,
         "status": "pending",
+        "channels": stored,
     }
 
 
@@ -1474,6 +1520,9 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
         # Activity is evidence, not a guess: the child's own tool calls pass
         # through the hook, so "quiet" means nothing ran and nothing was said.
         ev = ev_map.get(sid) or {}
+        m["channels"] = (m.get("channels") or "*")
+        m["name"] = m.get("role") or sid[-8:]
+        m["kind"] = m.get("role_kind") or kind_of_member(m.get("role") or "", "")
         m["last_tool"] = ev.get("tool") or ""
         quiet = now - last
         if ev.get("ts"):
@@ -1504,6 +1553,8 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
         return {
             "session": m["child_session"],
             "role": role,
+            "name": m.get("role") or role,
+            "kind": m.get("role_kind") or role,
             "label": m.get("role") or role,
             "status": m["status"],
             "state": m.get("state") or STATE_ACTIVE,
@@ -1818,3 +1869,106 @@ def verdict_gate(conn: sqlite3.Connection, swarm_id: str) -> dict:
         "authors": sorted(authors),
         "verifiers": sorted(verifiers),
     }
+
+
+# ── names, channels, and the wake ledger ───────────────────────────────────
+
+
+def normalise_channel(raw: Any) -> str:
+    """A channel name, or ``main`` — a post never fails over a stray topic."""
+    text = str(raw or "").strip().lower().lstrip("#")
+    return text if CHANNEL_RE.match(text) else DEFAULT_CHANNEL
+
+
+def _slug(text: str, limit: int = 22) -> str:
+    """``"Deep-read the MCP server"`` -> ``"deep-read"``: a name a human can read."""
+    words = re.findall(r"[a-z0-9]+", str(text or "").lower())
+    stop = {"the", "a", "an", "and", "of", "to", "for", "in", "on", "with", "own",
+            "one", "its", "your", "this", "that", "then", "from", "into"}
+    picked = [w for w in words if w not in stop and len(w) > 1][:3] or [
+        w for w in words if len(w) > 1
+    ][:2]
+    slug = "-".join(picked)[:limit].strip("-")
+    return slug or ""
+
+
+def name_taken(conn: sqlite3.Connection, swarm_id: str, name: str, *, exclude: str = "") -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM roster WHERE swarm_id=? AND lower(role)=lower(?) AND child_session!=? LIMIT 1",
+        (swarm_id, name, exclude or ""),
+    ).fetchone()
+    return row is not None
+
+
+def unique_name(conn: sqlite3.Connection, swarm_id: str, wanted: str, *, exclude: str = "") -> str:
+    base = _slug(wanted) or "lane"
+    name, n = base, 2
+    while name_taken(conn, swarm_id, name, exclude=exclude):
+        name = f"{base}-{n}"
+        n += 1
+    return name
+
+
+def rename_member(conn: sqlite3.Connection, swarm_id: str, child_session: str, name: str) -> str:
+    """Rename a lane. The rank lives in ``role_kind``, so a name can be anything."""
+    final = unique_name(conn, swarm_id, name, exclude=child_session)
+    conn.execute(
+        "UPDATE roster SET role=? WHERE swarm_id=? AND child_session=?",
+        (final, swarm_id, child_session),
+    )
+    conn.commit()
+    return final
+
+
+def set_channels(
+    conn: sqlite3.Connection, swarm_id: str, child_session: str, channels: Any
+) -> str:
+    """Store a member's subscription as ``a,b`` (``*`` = everything)."""
+    raw = channels
+    if isinstance(raw, str):
+        raw = [c for c in re.split(r"[,\s]+", raw) if c]
+    values = [normalise_channel(c) for c in (raw or [])]
+    stored = "*" if not values or "*" in values else ",".join(dict.fromkeys(values))
+    conn.execute(
+        "UPDATE roster SET channels=? WHERE swarm_id=? AND child_session=?",
+        (stored, swarm_id, child_session),
+    )
+    conn.commit()
+    return stored
+
+
+def member_channels(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> list[str]:
+    row = conn.execute(
+        "SELECT channels FROM roster WHERE swarm_id=? AND child_session=?",
+        (swarm_id, child_session),
+    ).fetchone()
+    raw = (row["channels"] if row else "") or "*"
+    return ["*"] if "*" in raw else [c for c in raw.split(",") if c]
+
+
+def mark_woken(conn: sqlite3.Connection, swarm_id: str, child_session: str, seq: int) -> int:
+    """Count how many times a member has been woken about one message.
+
+    This is the at-least-once ledger: the cursor is the acknowledgement, so a
+    message stays unread (and keeps waking) until the member reads it. The count
+    is what lets a wake line say "still unread" instead of repeating silently.
+    """
+    now = _now()
+    conn.execute(
+        "INSERT INTO wakes(swarm_id, child_session, seq, first_ts, last_ts, times)"
+        " VALUES(?,?,?,?,?,1)"
+        " ON CONFLICT(swarm_id, child_session, seq) DO UPDATE SET"
+        "  last_ts=excluded.last_ts, times=wakes.times+1",
+        (swarm_id, child_session, int(seq), now, now),
+    )
+    row = conn.execute(
+        "SELECT times FROM wakes WHERE swarm_id=? AND child_session=? AND seq=?",
+        (swarm_id, child_session, int(seq)),
+    ).fetchone()
+    conn.execute(
+        "DELETE FROM wakes WHERE swarm_id=? AND child_session=? AND seq NOT IN"
+        " (SELECT seq FROM wakes WHERE swarm_id=? AND child_session=? ORDER BY last_ts DESC LIMIT 50)",
+        (swarm_id, child_session, swarm_id, child_session),
+    )
+    conn.commit()
+    return int(row["times"]) if row else 1

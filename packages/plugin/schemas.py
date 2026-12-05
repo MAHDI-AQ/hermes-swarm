@@ -236,6 +236,24 @@ SWARM_RETIRE = {
     },
 }
 
+SWARM_RENAME = {
+    "name": "hive_rename",
+    "description": _limited(
+        "Name a lane. Hermes calls every child a 'leaf', which is a rank, not a name — this "
+        "sets the display name the board, the wake lines and the trace use (made unique in "
+        "the room). The rank is unchanged and still reported as 'kind'. Allowed to the "
+        "primary (anyone) and the coordinator (its workers)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "member": {"type": "string", "description": "Member name, session id or its last 8."},
+            "new_name": {"type": "string", "description": "What to call it, e.g. 'api-cast'."},
+        },
+        "required": ["member", "new_name"],
+    },
+}
+
 SWARM_TRACE = {
     "name": "hive_trace",
     "description": _limited(

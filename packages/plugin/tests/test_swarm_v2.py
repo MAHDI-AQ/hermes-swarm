@@ -116,8 +116,11 @@ def test_wake_line_is_one_compact_readonly_line(tmp_path, monkeypatch):
     assert f'#1 need_decision from java-1: "Which collation?"' in line
     assert "\n" not in line and len(line) <= init.WAKE_MAX_CHARS
 
-    # nothing is marked read: the same line comes back until hive_inbox runs
-    assert init._on_pre_llm_call(session_id=parent)["context"] == line
+    # nothing is marked read, so the line comes back — and now it says the wake
+    # is a repeat instead of pretending it is the first one (the ledger)
+    again = init._on_pre_llm_call(session_id=parent)["context"]
+    assert again.startswith(line)
+    assert "still unread (wake 2)" in again
     box = json.loads(tools.hive_inbox({}, session_id=parent))
     assert box["count"] == 1
     assert init._on_pre_llm_call(session_id=parent) is None
@@ -217,7 +220,8 @@ def test_suffix_still_reaches_one_child_and_unknown_refuses(tmp_path, monkeypatc
     out = json.loads(
         tools.hive_post({"kind": "finding", "body": "hi", "to": "1111"}, session_id=parent)
     )
-    assert out["to"] == a and out["to_label"] == a[-8:]
+    assert out["to"] == a
+    assert out["to_label"].startswith("lane-")  # a lane has a name now, not a suffix
     assert json.loads(tools.hive_inbox({}, session_id=a))["count"] == 1
     assert json.loads(tools.hive_inbox({}, session_id=b))["count"] == 0
     bad = json.loads(

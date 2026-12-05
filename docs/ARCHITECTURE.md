@@ -73,6 +73,12 @@ transport.
 | `specialist` (`engineer` alias) | a direct child of the primary - the peer path a wave takes only when the primary deliberately skips a coordinator | work one lane, address the primary, no spawns |
 | `leaf` (`worker` alias) | a child of the coordinator, depth 2 | work one lane, mail its coordinator and siblings, never the primary, never register |
 
+Every member carries **two** words: a `name` a human can read and a `kind` that
+is the rank. The host calls every child a `leaf`, which is a rank and not a
+name, so the hook derives one from the child's goal (`deep-read`,
+`verify-lane`), keeps a real declared name, and falls back to `lane-<last4>`;
+`hive_rename` changes it without touching authority.
+
 A member is registered by the session that spawned it: `roster.parent_session`
 is that lineage, and `depth` falls out of it (1 = the primary's child, 2 = a
 leaf). **The lineage decides the rank, not the label typed:** anything a member
@@ -247,6 +253,16 @@ member has reported `task_done`, `hive_close` refuses until a member that posted
 no `task_done` posts a `verdict`. `force=true` closes anyway and the close
 message records that it was unverified. The console's `[VERIFIER: PASS|FAIL]`
 is prose nothing parses; this is the same rule as data.
+
+**Channels are a filter, not a second room.** A message carries a `channel`
+(default `main`); a member carries a subscription (default `*`), planned through
+`hive_register(channels=[...])`. `hive_read`/`hive_inbox` filter by it and the
+board shows the chip. Wakes stay rank-scoped — a topic never decides who is
+interrupted.
+
+**Replay needs no storage.** Every message has a `seq` and a `ts`, and the board
+already holds a window of them, so the desktop's replay control is a seq cutoff:
+the feed renders as it stood at `#N`. It is a read of data that exists.
 
 **`hive_diff` is evidence, and says so.** A chat child shares the workspace, so
 there is no per-worker worktree and git cannot diff by time. The tool runs

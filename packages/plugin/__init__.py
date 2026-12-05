@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.3.0"
+VERSION = "4.4.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
@@ -68,6 +68,12 @@ WAKE_QUOTE_CHARS = 60
 # again; an arm older than this is stale and dropped.
 REARM_TTL_SECONDS = 900.0
 REARM_CAP = 64
+# The host word for a child is a rank, not a name: a board full of "leaf" is
+# unreadable. A declared role outside this set is kept as the lane's name.
+GENERIC_ROLES = frozenset(
+    {"leaf", "worker", "subagent", "sub-agent", "orchestrator", "agent", "general",
+     "default", "specialist", "peer", "teammate", "assistant", "helper", "child"}
+)
 
 OWN_TOOLS = frozenset(
     {
@@ -75,6 +81,7 @@ OWN_TOOLS = frozenset(
         "hive_inbox",
         "hive_read",
         "hive_trace",
+        "hive_rename",
         "hive_plan",
         "hive_diff",
         "hive_board",
@@ -151,10 +158,6 @@ def _on_subagent_start(
         slot = _bus.claim_slot(conn, swarm, str(child_session_id), str(child_role or ""))
         declared = str(child_role or "").strip()
         planned = str((slot or {}).get("role") or "")
-        if slot and (not declared or declared.lower() == planned.lower()):
-            role = planned  # the plan's spelling wins for a lane it predicted
-        else:
-            role = declared or planned
         goal = _coerce_text(child_goal, 1000) or (slot or {}).get("goal") or ""
         # Topology role: a member's child is a leaf; otherwise the slot's plan
         # wins for the lane it predicted, then the host-declared role, then
@@ -172,6 +175,19 @@ def _on_subagent_start(
             elected = _bus.coordinator_session(conn, swarm)
             if elected and elected != str(child_session_id):
                 kind = _bus.ROLE_SPECIALIST
+        # A name is not a rank. Keep the plan's spelling, keep a real declared
+        # name, and otherwise DERIVE one from the child's goal — ``deep-read``,
+        # ``verify-lane``, ``backend`` — so the board reads like a team instead
+        # of a taxonomy. The rank is still reported beside it.
+        if planned and (not declared or declared.lower() == planned.lower()):
+            role = planned
+        elif declared and declared.lower() not in GENERIC_ROLES:
+            role = declared
+        elif kind == _bus.ROLE_COORDINATOR:
+            role = "coordinator"
+        else:
+            seed = goal if _bus._slug(goal) else f"lane-{str(child_session_id)[-4:]}"
+            role = _bus.unique_name(conn, swarm, seed, exclude=str(child_session_id))
         _bus.register_child(
             conn,
             swarm,
@@ -182,6 +198,8 @@ def _on_subagent_start(
             kind,
             parent_session=str(parent_session_id),
         )
+        if slot and (slot.get("channels") or "*").strip() not in ("", "*"):
+            _bus.set_channels(conn, swarm, str(child_session_id), slot.get("channels"))
     except Exception as exc:
         logger.warning("swarm-bus register failed: %s", exc)
     finally:
@@ -472,8 +490,18 @@ def _wake_line(conn: Any, session_id: str, compacted: bool = False) -> str | Non
     focus = preview.get("oldest_decision") or preview.get("oldest_unread")
     if focus:
         quote = _flat(focus.get("subject") or focus.get("body"), WAKE_QUOTE_CHARS)
+        # The ledger is what makes this at-least-once: the cursor is the ack, so
+        # a message keeps waking until it is read. Counting the wakes lets the
+        # line say "again" instead of repeating itself silently.
+        repeat = 0
+        if not compacted:
+            try:
+                repeat = _bus.mark_woken(conn, swarm, session_id, int(focus.get("id") or 0))
+            except Exception:
+                repeat = 0
         parts.append(
             f'#{focus.get("id")} {focus.get("kind")} from {_speaker(focus)}: "{quote}"'
+            + (f" · still unread (wake {repeat})" if repeat > 1 else "")
         )
     line = "[swarm] " + " · ".join(parts)
     if len(line) > WAKE_MAX_CHARS:
@@ -821,6 +849,12 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET,
         schema=_schemas.SWARM_READ,
         handler=_tools.hive_read,
+    )
+    ctx.register_tool(
+        name="hive_rename",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_RENAME,
+        handler=_tools.hive_rename,
     )
     ctx.register_tool(
         name="hive_trace",
