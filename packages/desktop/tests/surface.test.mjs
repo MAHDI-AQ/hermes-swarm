@@ -191,7 +191,7 @@ check('collapsed by default (no panel)', !collapsed.includes('class="hsw-panel"'
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'agents' } }
 const expanded = renderToStaticMarkup(h(surface, { ctx }))
 check('expanded draws the panel', expanded.includes('hsw-panel'))
-check('the panel has the four views', ['Agents', 'Feed', 'Claims', 'Notes'].every(x => expanded.includes(x)))
+check('the panel has the four views', ['Agents', 'Inbox', 'Tasks', 'Notes'].every(x => expanded.includes(x)))
 check('the panel lists the lanes', expanded.includes('backend') && expanded.includes('tester'))
 check('the panel footer carries the head seq', expanded.includes('seq 42'))
 

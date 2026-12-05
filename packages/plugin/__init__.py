@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "4.6.2"
+VERSION = "4.7.0"
 TOOLSET = "swarm-bus"
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300

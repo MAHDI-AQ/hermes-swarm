@@ -1,28 +1,22 @@
 /**
- * hermes-swarm — the swarm, inside the session it belongs to.
+ * hermes-swarm v3 — the swarm of a session, inside that session.
  *
- * One surface, one owner: a `composer.top` contribution. The host mounts one
- * instance per composer (the main pane and every split/tiled session), and
- * `useComposerSession()` answers for the session that composer *is*. So the
- * swarm of a session is drawn above that session's input, and nowhere else.
+ * One contribution: `composer.top`. The host mounts one instance per composer
+ * (main pane and every split/tile) and `useComposerSession()` answers for the
+ * session that composer IS, so each chat draws its own swarm and nothing else.
  *
- * Deliberately NOT registered: a /swarm route, a sidebar item, a status-bar
- * chip and a docked pane. A pane in the layout tree is window-level — one
- * instance for the whole window — so it can only ever show one session's swarm
- * and has to guess which one. The session surface has no such guess to make.
+ * v3 adds the cockpit half the board could not carry:
+ *   - Agents with live per-lane telemetry (calls, tokens, model, quiet time),
+ *     a lane transcript, "open session" and "ask this lane" (composer insert);
+ *   - Inbox: the room's messages, sender + text filters, unread restatement;
+ *   - Tasks: threads by state, open claims, planned slots;
+ *   - Notes: the shared blackboard;
+ *   - a drag-resizable panel height, remembered per session;
+ *   - keyboard: j/k move, Enter open, Esc back-then-close, / focus the filter;
+ *   - polling that slows when collapsed and stops when the window is hidden.
  *
- * Rules this file follows (apps/desktop/DESIGN.md + the desktop plugin SDK):
- *   - tokens, never literals; one primitive per concern (PanelList/Row,
- *     StatusDot, SearchField, PanelEmpty, Button);
- *   - no Tailwind class names — a disk plugin is not scanned by Tailwind, so
- *     the layout lives in the injected style element below;
- *   - React Query for the read (shared client, dedupe, one poll per session);
- *   - plugin-owned strings through ctx.i18n;
- *   - a hidden surface is better than a dishonest one: with no room in this
- *     session, this component renders nothing at all.
- *
- * Data: ctx.rest('/state?viewer=<session>') and '/transcript?viewer=&member=',
- * proxied by the plugin's Python half to the loopback board server.
+ * Deliberately absent: route, sidebar row, docked pane, status chip. A pane is
+ * one tile of the window's layout tree, so it can only ever show one chat.
  */
 
 import {
@@ -54,39 +48,40 @@ const K = (...items) =>
     )
 
 const ID = 'hermes-swarm'
-const STATE_MS = 5000 // the SDK's floor for polling is "a few seconds"
+const STATE_MS = 4000
+const STATE_SLOW_MS = 20000
 const LANE_MS = 8000
 const FEED_LIMIT = 60
-const UI_KEY = 'ui.v1'
-const UI_CAP = 40 // sessions whose expanded state we remember
+const UI_KEY = 'ui.v2'
+const UI_CAP = 40
+const MIN_H = 180
+const MAX_FRACTION = 0.72
 
-const TABS = ['agents', 'feed', 'claims', 'notes']
+const TABS = ['agents', 'inbox', 'tasks', 'notes']
 
-// ── plugin-owned UI state, persisted through ctx.storage ────────────────────
-// Keyed by the DURABLE session id: runtime ids rotate on resume, and a panel
-// that forgets it was open after a reconnect is worse than one that never was.
+const $ui = atom({ expanded: {}, tab: {}, height: {} })
 
-const $ui = atom({ expanded: {}, tab: {} })
+// Older persisted blobs may predate a key; read through defaults, never index raw.
+const uiAt = (ui, key, field) => (ui && ui[field] && ui[field][key]) || undefined
 
 const prune = state => {
-  const keys = Object.keys(state.expanded || {})
+  const keys = Object.keys((state && state.expanded) || {})
   if (keys.length <= UI_CAP) return state
   const keep = new Set(keys.slice(-UI_CAP))
   const grab = src => Object.fromEntries(Object.entries(src || {}).filter(([k]) => keep.has(k)))
-  return { expanded: grab(state.expanded), tab: grab(state.tab) }
+  return { expanded: grab(state.expanded), tab: grab(state.tab), height: grab(state.height) }
 }
 
-const setExpanded = (key, value) => {
+const patchUi = (key, value) => {
   const cur = $ui.get()
-  $ui.set(prune({ ...cur, expanded: { ...cur.expanded, [key]: value } }))
+  $ui.set(prune({ ...cur, ...value }))
 }
 
-const setTab = (key, tab) => {
-  const cur = $ui.get()
-  $ui.set(prune({ ...cur, tab: { ...cur.tab, [key]: tab } }))
-}
+const setExpanded = (key, on) => patchUi(key, { expanded: { ...($ui.get().expanded || {}), [key]: on } })
+const setTab = (key, tab) => patchUi(key, { tab: { ...($ui.get().tab || {}), [key]: tab } })
+const setHeight = (key, px) => patchUi(key, { height: { ...($ui.get().height || {}), [key]: px } })
 
-// ── small, locale-correct formatters (Intl, not string slicing) ─────────────
+// ── formatters (Intl, not string slicing) ──────────────────────────────────
 
 const ago = seconds => {
   const n = Number(seconds)
@@ -97,7 +92,7 @@ const ago = seconds => {
   return `${Math.round(n / 86400)}d`
 }
 
-const count = n => {
+const num = n => {
   const v = Number(n) || 0
   if (v < 1000) return String(v)
   try {
@@ -117,20 +112,22 @@ const clockOf = ts => {
   }
 }
 
-// ── the state vocabulary, mapped onto the app's four status tones ───────────
-// StatusDot is the one status primitive — a plugin-local dot inverts the app's
-// colour vocabulary the moment core moves. The WORD stays beside it.
-
-const TONE = { active: 'good', pending: 'warn', failed: 'bad' }
-
-const toneOf = member => {
-  const state = String(member.state || member.status || '').toLowerCase()
-  return state === 'active' || state === 'pending' || state === 'failed' ? TONE[state] : 'muted'
+const money = cost => {
+  const v = Number(cost) || 0
+  if (!v) return ''
+  return v < 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(1)}`
 }
 
-const stateWord = (t, member) => {
-  const state = String(member.state || '').toLowerCase()
-  const status = String(member.status || '').toLowerCase()
+// ── state vocabulary, mapped onto the app's four status tones ───────────────
+
+const TONE = { active: 'good', pending: 'warn', failed: 'bad' }
+const toneOf = m => {
+  const s = String(m.state || m.status || '').toLowerCase()
+  return s === 'active' || s === 'pending' || s === 'failed' ? TONE[s] : 'muted'
+}
+const stateWord = (t, m) => {
+  const state = String(m.state || '').toLowerCase()
+  const status = String(m.status || '').toLowerCase()
   if (state === 'active') return t('state.active')
   if (status === 'done') return t('state.done')
   if (state === 'idle') return t('state.idle')
@@ -138,41 +135,50 @@ const stateWord = (t, member) => {
   if (status === 'departed' || state === 'retired') return t('state.departed')
   return status || state || t('state.unknown')
 }
+const label = m => String(m.name || m.role || m.child || m.session || '').trim()
 
-const label = member => String(member.name || member.role || member.child || member.session || '').trim()
+// ── data ───────────────────────────────────────────────────────────────────
 
-// ── data ────────────────────────────────────────────────────────────────────
-
-function useSwarm(ctx, viewer) {
+function useSwarm(ctx, viewer, expanded) {
   return useQuery({
     queryKey: [ID, 'state', viewer],
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}`),
     enabled: Boolean(viewer),
-    refetchInterval: STATE_MS,
+    refetchInterval: () =>
+      typeof document !== 'undefined' && document.hidden ? false : expanded ? STATE_MS : STATE_SLOW_MS,
     refetchOnWindowFocus: true,
-    staleTime: 2000,
+    staleTime: 1500,
     retry: 0,
-    // Switching sessions swaps the key; a previous board may never survive it.
-    placeholderData: (prev, prevQuery) =>
-      prevQuery && prevQuery.queryKey[2] === viewer ? prev : undefined
+    placeholderData: (prev, prevQuery) => (prevQuery && prevQuery.queryKey[2] === viewer ? prev : undefined)
   })
 }
 
-function useLane(ctx, viewer, member) {
+function useTelemetry(ctx, viewer, enabled) {
+  return useQuery({
+    queryKey: [ID, 'telemetry', viewer],
+    queryFn: () => ctx.rest(`/telemetry?viewer=${encodeURIComponent(viewer)}`),
+    enabled: Boolean(viewer && enabled),
+    refetchInterval: 15000,
+    staleTime: 8000,
+    retry: 0
+  })
+}
+
+function useLane(ctx, viewer, member, enabled) {
   return useQuery({
     queryKey: [ID, 'lane', viewer, member],
     queryFn: () =>
       ctx.rest(
         `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}&limit=${FEED_LIMIT}`
       ),
-    enabled: Boolean(viewer && member),
+    enabled: Boolean(enabled && viewer && member),
     refetchInterval: LANE_MS,
     staleTime: 4000,
     retry: 0
   })
 }
 
-// ── the band: one line, always the same one line ────────────────────────────
+// ── the band ───────────────────────────────────────────────────────────────
 
 function Band({ t, data, expanded, onToggle, offline }) {
   const counts = data.counts || {}
@@ -180,6 +186,7 @@ function Band({ t, data, expanded, onToggle, offline }) {
   const total = Number(counts.members) || 0
   const unread = Number((data.viewer || {}).unread) || 0
   const short = (data.swarm || {}).short || ''
+  const closed = Boolean((data.status || {}).closed)
 
   return jsxs('button', {
     type: 'button',
@@ -190,35 +197,44 @@ function Band({ t, data, expanded, onToggle, offline }) {
     onClick: onToggle,
     'data-state': expanded ? 'open' : 'closed',
     children: K(
-
-      jsx(StatusDot, { tone: active > 0 ? 'good' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }),
+      jsx(StatusDot, {
+        tone: closed ? 'muted' : active > 0 ? 'good' : 'muted',
+        className: 'hsw-band-dot',
+        'aria-hidden': 'true'
+      }),
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }),
       jsx('span', { className: 'hsw-mono hsw-band-room', children: short }),
       jsx('span', {
         className: 'hsw-band-count',
-        children: active > 0 ? t('band.active', active, total) : t('band.idle', total)
+        children: closed
+          ? t('band.closed')
+          : active > 0
+            ? t('band.active', active, total)
+            : t('band.idle', total)
       }),
       unread > 0 ? jsx('span', { className: 'hsw-pill', title: t('band.unread', unread), children: unread }) : null,
       offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }) : null,
       jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' })
-    
-      )
+    )
   })
 }
 
-// ── panel chrome ────────────────────────────────────────────────────────────
+// ── panel chrome ──────────────────────────────────────────────────────────
 
-function Head({ t, data, tab, onTab, onClose }) {
+function Head({ t, data, tab, onTab, onClose, onOpenBoard, telemetry }) {
   const counts = data.counts || {}
+  const closed = Boolean((data.status || {}).closed)
+  const tasks =
+    Number(((data.status || {}).threads || {}).total || 0) + (Number(counts.claims) || 0) + (Number(counts.pending) || 0)
   const n = name =>
-    Number(counts[name === 'agents' ? 'members' : name === 'feed' ? 'messages' : name]) || 0
+    Number(name === 'agents' ? counts.members : name === 'inbox' ? counts.messages : name === 'tasks' ? tasks : counts[name]) || 0
+  const totals = (telemetry || {}).totals || {}
 
   return jsxs('header', {
     className: 'hsw-head',
     children: K(
-
       jsx(StatusDot, {
-        tone: Number(counts.active) > 0 ? 'good' : 'muted',
+        tone: closed ? 'muted' : Number(counts.active) > 0 ? 'good' : 'muted',
         className: 'hsw-head-dot',
         'aria-hidden': 'true'
       }),
@@ -228,10 +244,12 @@ function Head({ t, data, tab, onTab, onClose }) {
         className: 'hsw-head-counts',
         children: K(
           t('panel.counts', Number(counts.active) || 0, Number(counts.members) || 0),
-          jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }),
-          t('panel.messages', count(counts.messages))
-        
-      )
+          totals.calls
+            ? jsx('span', { className: 'hsw-dim', children: ` · ${t('panel.calls', num(totals.calls))}` })
+            : null,
+          totals.proc ? jsx('span', { className: 'hsw-dim', children: ` · ${num(totals.proc)} tok` }) : null,
+          money(totals.cost) ? jsx('span', { className: 'hsw-dim', children: ` · ${money(totals.cost)}` }) : null
+        )
       }),
       jsx('div', {
         className: 'hsw-tabs',
@@ -248,13 +266,20 @@ function Head({ t, data, tab, onTab, onClose }) {
               onClick: () => onTab(name),
               children: K(
                 jsx('span', { children: t(`tab.${name}`) }),
-                n(name) ? jsx('span', { className: 'hsw-tab-n', children: count(n(name)) }) : null
-              
-      )
+                n(name) ? jsx('span', { className: 'hsw-tab-n', children: num(n(name)) }) : null
+              )
             },
             name
           )
         )
+      }),
+      jsx('button', {
+        type: 'button',
+        className: 'hsw-icon-btn',
+        onClick: onOpenBoard,
+        title: t('panel.board'),
+        'aria-label': t('panel.board'),
+        children: '⤢'
       }),
       jsx('button', {
         type: 'button',
@@ -264,38 +289,39 @@ function Head({ t, data, tab, onTab, onClose }) {
         title: t('panel.close'),
         children: '✕'
       })
-    
-      )
+    )
   })
 }
 
-function Foot({ t, data, updatedAt }) {
+function Foot({ t, data, telemetry, now }) {
   const status = data.status || {}
+  const totals = (telemetry || {}).totals || {}
   return jsxs('footer', {
     className: 'hsw-foot',
     children: K(
-
       jsx('span', { children: t('foot.head', Number(data.head_seq) || 0) }),
       jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }),
-      jsx('span', { children: t('foot.updated', updatedAt) }),
-      jsx('span', { className: 'hsw-foot-right', children: t('foot.status', status.run_status || 'empty') })
-    
-      )
+      jsx('span', { children: t('foot.updated', now) }),
+      totals.cacheHitRate
+        ? jsx('span', { className: 'hsw-foot-right', children: t('foot.cache', Math.round(totals.cacheHitRate * 100)) })
+        : null,
+      jsx('span', { className: cn(totals.cacheHitRate ? '' : 'hsw-foot-right'), children: t('foot.status', status.run_status || 'empty') })
+    )
   })
 }
 
-// ── agents: the roster, and one lane's own conversation ────────────────────
+// ── agents ────────────────────────────────────────────────────────────────
 
-function LaneDetail({ t, ctx, viewer, member, onBack }) {
-  const q = useLane(ctx, viewer, member.session)
+function LaneDetail({ t, ctx, viewer, member, telemetry, onBack, onAsk, onOpenSession }) {
+  const q = useLane(ctx, viewer, member.session, true)
   const items = ((q.data || {}).items || []).slice().reverse()
   const name = (q.data || {}).name || label(member)
+  const tel = telemetry || {}
 
   return jsxs('section', {
     className: 'hsw-lane',
     'aria-label': name,
     children: K(
-
       jsxs('div', {
         className: 'hsw-lane-head',
         children: K(
@@ -310,9 +336,26 @@ function LaneDetail({ t, ctx, viewer, member, onBack }) {
           jsx('span', { className: 'hsw-lane-name', children: name }),
           jsx(StatusDot, { tone: toneOf(member), 'aria-hidden': 'true' }),
           jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }),
-          (q.data || {}).model ? jsx('span', { className: 'hsw-mono hsw-muted', children: (q.data || {}).model }) : null
-        
-      )
+          tel.calls ? jsx('span', { className: 'hsw-mono hsw-muted', children: `${num(tel.calls)} calls` }) : null,
+          tel.proc ? jsx('span', { className: 'hsw-mono hsw-muted', children: `${num(tel.proc)} tok` }) : null,
+          jsx('span', { className: 'hsw-spacer' }),
+          jsx('button', {
+            type: 'button',
+            className: 'hsw-icon-btn',
+            onClick: () => onAsk(member),
+            title: t('lane.ask'),
+            'aria-label': t('lane.ask'),
+            children: '@'
+          }),
+          jsx('button', {
+            type: 'button',
+            className: 'hsw-icon-btn',
+            onClick: () => onOpenSession(member),
+            title: t('lane.open'),
+            'aria-label': t('lane.open'),
+            children: '↗'
+          })
+        )
       }),
       (q.data || {}).goal ? jsx('p', { className: 'hsw-lane-goal', children: (q.data || {}).goal }) : null,
       jsx('div', {
@@ -331,41 +374,69 @@ function LaneDetail({ t, ctx, viewer, member, onBack }) {
                         children: K(
                           jsx('span', { className: 'hsw-msg-role', children: item.tool || item.role || '' }),
                           jsx('span', { className: 'hsw-muted', children: clockOf(item.ts) })
-                        
-      )
+                        )
                       }),
                       jsx('div', { className: 'hsw-msg-text', children: String(item.text || '') })
-                    
-      )
+                    )
                   },
                   String(item.id)
                 )
               )
             : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') })
       })
-    
-      )
+    )
   })
 }
 
-function Agents({ t, ctx, viewer, data, selected, onSelect }) {
+function Agents({ t, ctx, viewer, data, telemetry, selected, onSelect, onAsk, onOpenSession }) {
   const [query, setQuery] = useState('')
+  const searchRef = useRef(null)
   const members = data.members || []
-  const q = query.trim().toLowerCase()
+  const telFor = useMemo(() => {
+    const map = {}
+    for (const entry of (telemetry || {}).members || []) if (entry.session) map[entry.session] = entry.telemetry || {}
+    return map
+  }, [telemetry])
 
+  const q = query.trim().toLowerCase()
   const rows = useMemo(() => {
     if (!q) return members
-    return members.filter(m =>
-      [label(m), m.role, m.kind, m.goal].some(v => String(v || '').toLowerCase().includes(q))
-    )
+    return members.filter(m => [label(m), m.role, m.kind, m.goal].some(v => String(v || '').toLowerCase().includes(q)))
   }, [members, q])
+
+  // j/k + Enter while this tab is up: the panel is a keyboard surface, not a page.
+  useEffect(() => {
+    const node = searchRef.current
+    if (!node) return undefined
+    const onKey = event => {
+      const inField = event.target && /INPUT|TEXTAREA|SELECT/.test(event.target.tagName || '')
+      if (event.key === '/' && !inField) {
+        event.preventDefault()
+        node.focus()
+        return
+      }
+      if (inField && event.key !== 'Escape') return
+      if (event.key !== 'j' && event.key !== 'k' && event.key !== 'Enter') return
+      const idx = rows.findIndex(m => m.session === selected)
+      if (event.key === 'Enter') {
+        if (selected) return
+        event.preventDefault()
+        if (rows[0]) onSelect(rows[0])
+        return
+      }
+      event.preventDefault()
+      const next = event.key === 'j' ? Math.min(rows.length - 1, idx + 1) : Math.max(0, idx - 1)
+      if (rows[next]) onSelect(rows[next])
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [rows, selected, onSelect])
 
   const member = members.find(m => m.session === selected) || null
 
   return jsx('div', {
     className: 'hsw-agents',
     children: K(
-
       jsx(PanelList, {
         className: 'hsw-list',
         searchValue: query,
@@ -373,8 +444,9 @@ function Agents({ t, ctx, viewer, data, selected, onSelect }) {
         searchPlaceholder: t('agents.search'),
         searchLabel: t('agents.search'),
         children: rows.length
-          ? rows.map(m =>
-              jsx(
+          ? rows.map(m => {
+              const tel = telFor[m.session] || {}
+              return jsx(
                 PanelListRow,
                 {
                   active: m.session === selected,
@@ -383,40 +455,47 @@ function Agents({ t, ctx, viewer, data, selected, onSelect }) {
                     className: 'hsw-row-title',
                     children: K(
                       jsx('span', { className: 'hsw-row-name', children: label(m) }),
-                      m.kind ? jsx('span', { className: 'hsw-row-kind', children: m.kind }) : null
-                    
-      )
+                      jsx('span', { className: 'hsw-row-kind', children: m.kind || m.role || '' })
+                    )
                   }),
                   meta: jsxs('span', {
                     className: 'hsw-row-meta',
                     children: K(
                       Number(m.unread) > 0 ? jsx('span', { className: 'hsw-pill', children: Number(m.unread) }) : null,
+                      tel.calls ? jsx('span', { className: 'hsw-dim', children: `${num(tel.calls)}c` }) : null,
                       jsx('span', { children: m.last_seen_s != null ? ago(m.last_seen_s) : '' })
-                    
-      )
+                    )
                   }),
                   onSelect: () => onSelect(m),
                   rowKey: m.session
                 },
                 m.session
               )
-            )
+            })
           : jsx(PanelEmpty, { icon: 'search', title: t('agents.noMatch'), description: t('agents.noMatchHint') })
       }),
       member
-        ? jsx(LaneDetail, { t, ctx, viewer, member, onBack: () => onSelect(null) })
+        ? jsx(LaneDetail, {
+            t,
+            ctx,
+            viewer,
+            member,
+            telemetry: telFor[member.session],
+            onBack: () => onSelect(null),
+            onAsk,
+            onOpenSession
+          })
         : jsx('div', {
             className: 'hsw-detail',
             children: jsx(PanelEmpty, { icon: 'person', title: t('agents.pick'), description: t('agents.pickHint') })
           })
-    
-      )
+    )
   })
 }
 
-// ── feed / claims / notes ───────────────────────────────────────────────────
+// ── inbox ─────────────────────────────────────────────────────────────────
 
-function Feed({ t, data }) {
+function Inbox({ t, data, onAsk }) {
   const [query, setQuery] = useState('')
   const [sender, setSender] = useState('all')
   const messages = data.messages || []
@@ -441,7 +520,6 @@ function Feed({ t, data }) {
   return jsxs('div', {
     className: 'hsw-feed',
     children: K(
-
       jsxs('div', {
         className: 'hsw-toolbar',
         children: K(
@@ -463,14 +541,11 @@ function Feed({ t, data }) {
                 children: K(
                   jsx('option', { value: 'all', children: t('feed.all') }),
                   senders.map(([sid, name]) => jsx('option', { value: sid, children: name }, sid))
-                
-      )
+                )
               })
-            
-      )
+            )
           })
-        
-      )
+        )
       }),
       jsx('div', {
         className: 'hsw-feed-body',
@@ -491,13 +566,19 @@ function Feed({ t, data }) {
                           m.to ? jsx('span', { className: 'hsw-muted', children: `→ ${m.to}` }) : null,
                           m.kind ? jsx('span', { className: 'hsw-chip', children: String(m.kind) }) : null,
                           jsx('span', { className: 'hsw-muted hsw-feed-time', children: clockOf(m.ts) })
-                        
-      )
+                        )
                       }),
                       m.subject ? jsx('div', { className: 'hsw-feed-subject', children: String(m.subject) }) : null,
-                      jsx('div', { className: 'hsw-feed-text', children: String(m.body || '') })
-                    
-      )
+                      jsx('div', { className: 'hsw-feed-text', children: String(m.body || '') }),
+                      m.sender_role
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-link',
+                            onClick: () => onAsk({ name: m.sender_role, role: m.sender_role }),
+                            children: t('feed.reply')
+                          })
+                        : null
+                    )
                   },
                   String(m.seq)
                 )
@@ -505,31 +586,98 @@ function Feed({ t, data }) {
           : jsx(PanelEmpty, { icon: 'comment', title: t('feed.empty'), description: t('feed.emptyHint') })
       }),
       jsx('div', { className: 'hsw-sr', 'aria-live': 'polite', children: t('feed.live', rows.length) })
-    
-      )
+    )
   })
 }
 
-function Claims({ t, data }) {
+// ── tasks: threads, claims, planned slots ─────────────────────────────────
+
+function Tasks({ t, data }) {
+  const status = data.status || {}
+  const threads = (status.threads || {}).items || []
   const claims = data.claims || []
-  if (!claims.length)
-    return jsx(PanelEmpty, { icon: 'lock', title: t('claims.empty'), description: t('claims.emptyHint') })
+  const slots = data.pending || []
+
+  const empty = !threads.length && !claims.length && !slots.length
+  if (empty)
+    return jsx(PanelEmpty, { icon: 'checklist', title: t('tasks.empty'), description: t('tasks.emptyHint') })
+
+  const section = (title, count, rows) =>
+    rows.length
+      ? jsx('section', {
+          className: 'hsw-section',
+          children: K(
+            jsx('div', { className: 'hsw-section-label', children: `${title} · ${count}` }),
+            ...rows
+          )
+        })
+      : null
+
   return jsx('div', {
     className: 'hsw-rows',
-    children: claims.map(c =>
-      jsxs(
-        'div',
-        {
-          className: 'hsw-row',
-          children: K(
-
-            jsx('span', { className: 'hsw-row-name', children: String(c.item || '') }),
-            jsx('span', { className: 'hsw-muted', children: String(c.holder || '') }),
-            jsx('span', { className: 'hsw-row-meta', children: ago(c.expires_in) })
-          
-      )
-        },
-        String(c.item)
+    children: K(
+      section(
+        t('tasks.threads'),
+        threads.length,
+        threads.map(th =>
+          jsxs(
+            'div',
+            {
+              className: 'hsw-row hsw-row-block',
+              children: K(
+                jsxs('div', {
+                  className: 'hsw-row-head',
+                  children: K(
+                    jsx(StatusDot, {
+                      tone: th.state === 'blocked' ? 'bad' : th.state === 'done' ? 'muted' : 'warn',
+                      'aria-hidden': 'true'
+                    }),
+                    jsx('span', { className: 'hsw-row-name', children: String(th.title || th.id || '') }),
+                    jsx('span', { className: 'hsw-chip', children: String(th.state || '') })
+                  )
+                }),
+                th.owner ? jsx('div', { className: 'hsw-row-text', children: th.owner }) : null
+              )
+            },
+            String(th.id || th.title)
+          )
+        )
+      ),
+      section(
+        t('tasks.claims'),
+        claims.length,
+        claims.map(c =>
+          jsxs(
+            'div',
+            {
+              className: 'hsw-row',
+              children: K(
+                jsx('span', { className: 'hsw-row-name', children: String(c.item || '') }),
+                jsx('span', { className: 'hsw-muted', children: String(c.holder || '') }),
+                jsx('span', { className: 'hsw-row-meta', children: ago(c.expires_in) })
+              )
+            },
+            String(c.item)
+          )
+        )
+      ),
+      section(
+        t('tasks.slots'),
+        slots.length,
+        slots.map(s =>
+          jsxs(
+            'div',
+            {
+              className: 'hsw-row',
+              children: K(
+                jsx('span', { className: 'hsw-row-name', children: String(s.role || '') }),
+                jsx('span', { className: 'hsw-muted hsw-ellipsis', children: String(s.goal || '') }),
+                jsx('span', { className: 'hsw-row-meta', children: ago(s.age_s) })
+              )
+            },
+            String(s.slot_id || s.role)
+          )
+        )
       )
     )
   })
@@ -550,18 +698,15 @@ function Notes({ t, data }) {
           {
             className: 'hsw-row hsw-row-block',
             children: K(
-
               jsxs('div', {
                 className: 'hsw-row-head',
                 children: K(
                   jsx('span', { className: 'hsw-mono', children: String(n.key || '') }),
                   jsx('span', { className: 'hsw-muted', children: clockOf(n.ts) })
-                
-      )
+                )
               }),
               jsx('div', { className: 'hsw-row-text', children: String(n.preview || '') })
-            
-      )
+            )
           },
           String(n.key)
         )
@@ -569,14 +714,17 @@ function Notes({ t, data }) {
   })
 }
 
-// ── the panel ───────────────────────────────────────────────────────────────
+// ── the panel ─────────────────────────────────────────────────────────────
 
-function Panel({ t, ctx, viewer, data, tab, onTab, onClose }) {
+function Panel({ t, ctx, viewer, data, uiKey, tab, height, onTab, onClose, onOpenBoard, onAsk, onOpenSession, telemetry }) {
   const [selected, setSelected] = useState(null)
   const ref = useRef(null)
+  const dragRef = useRef(null)
 
-  // Esc closes, and from a lane it returns to the roster first: one cancel
-  // gesture does one thing.
+  useEffect(() => {
+    if (tab !== 'agents') setSelected(null)
+  }, [tab])
+
   useEffect(() => {
     const onKey = event => {
       if (event.key !== 'Escape') return
@@ -593,13 +741,45 @@ function Panel({ t, ctx, viewer, data, tab, onTab, onClose }) {
     return () => node.removeEventListener('keydown', onKey)
   }, [selected, onClose])
 
+  // Drag the top edge to resize; the height is remembered per session.
+  const onPointerDown = useCallback(
+    event => {
+      event.preventDefault()
+      const startY = event.clientY
+      const startH = ref.current ? ref.current.getBoundingClientRect().height : Number(height) || 320
+      dragRef.current = { startY, startH }
+      const move = e => {
+        const delta = dragRef.current.startY - e.clientY
+        const next = Math.max(MIN_H, Math.min(window.innerHeight * MAX_FRACTION, dragRef.current.startH + delta))
+        if (uiKey) setHeight(uiKey, Math.round(next))
+      }
+      const up = () => {
+        window.removeEventListener('pointermove', move)
+        window.removeEventListener('pointerup', up)
+      }
+      window.addEventListener('pointermove', move)
+      window.addEventListener('pointerup', up)
+    },
+    [height, uiKey]
+  )
+
   const body =
     tab === 'agents'
-      ? jsx(Agents, { t, ctx, viewer, data, selected, onSelect: m => setSelected(m ? m.session : null) })
-      : tab === 'feed'
-        ? jsx(Feed, { t, data })
-        : tab === 'claims'
-          ? jsx(Claims, { t, data })
+      ? jsx(Agents, {
+          t,
+          ctx,
+          viewer,
+          data,
+          telemetry,
+          selected,
+          onSelect: m => setSelected(m ? m.session : null),
+          onAsk,
+          onOpenSession
+        })
+      : tab === 'inbox'
+        ? jsx(Inbox, { t, data, onAsk })
+        : tab === 'tasks'
+          ? jsx(Tasks, { t, data })
           : jsx(Notes, { t, data })
 
   return jsxs('section', {
@@ -608,17 +788,23 @@ function Panel({ t, ctx, viewer, data, tab, onTab, onClose }) {
     className: 'hsw-panel',
     role: 'region',
     'aria-label': t('panel.label'),
+    style: { height: height ? `${height}px` : undefined },
     children: K(
-
-      jsx(Head, { t, data, tab, onTab, onClose }),
+      jsx('div', {
+        className: 'hsw-resize',
+        role: 'separator',
+        'aria-orientation': 'horizontal',
+        'aria-label': t('panel.resize'),
+        onPointerDown
+      }),
+      jsx(Head, { t, data, tab, onTab, onClose, onOpenBoard, telemetry }),
       jsx('div', { className: 'hsw-body', children: body }),
-      jsx(Foot, { t, data, updatedAt: 0 })
-    
-      )
+      jsx(Foot, { t, data, telemetry, now: 0 })
+    )
   })
 }
 
-// ── the contribution itself ────────────────────────────────────────────────
+// ── surface ───────────────────────────────────────────────────────────────
 
 function SwarmSurface({ ctx }) {
   const t = usePluginI18n(ID)
@@ -626,10 +812,13 @@ function SwarmSurface({ ctx }) {
   const viewer = sessionId || ''
   const uiKey = storedSessionId || viewer
   const ui = useValue($ui)
-  const expanded = Boolean(uiKey && ui.expanded[uiKey])
-  const tab = (uiKey && ui.tab[uiKey]) || 'agents'
-  const query = useSwarm(ctx, viewer)
+  const expanded = Boolean(uiKey && uiAt(ui, uiKey, 'expanded'))
+  const tab = uiAt(ui, uiKey, 'tab') || 'agents'
+  const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
+  const query = useSwarm(ctx, viewer, expanded)
   const data = query.data && query.data.ok === true ? query.data : null
+  const telemetry = useTelemetry(ctx, viewer, expanded && Boolean(data))
+  const tele = telemetry.data && telemetry.data.ok === true ? telemetry.data : null
 
   const onToggle = useCallback(() => {
     if (!uiKey) return
@@ -641,52 +830,89 @@ function SwarmSurface({ ctx }) {
     setExpanded(uiKey, false)
   }, [uiKey])
 
-  // No session (fresh draft), no room in this session, or no board answering:
-  // the surface does not exist. A truthful empty chat beats a dead widget.
+  const onAsk = useCallback(
+    member => {
+      if (!viewer) return
+      const name = String(member.name || member.role || '').trim()
+      if (!name) return
+      host.composer.insertText(viewer, `@${name} `, { mode: 'prefix' })
+      host.composer.focus(viewer)
+    },
+    [viewer]
+  )
+
+  const onOpenSession = useCallback(member => {
+    const sid = String(member.session || '')
+    if (!sid) return
+    host.openSession(sid, { intent: 'open', tabTitle: String(member.name || member.role || '') })
+  }, [])
+
+  const onOpenBoard = useCallback(async () => {
+    try {
+      const info = await ctx.rest('/canvas')
+      if (info && info.ok && info.url) ctx.os.openExternal(info.url)
+    } catch {
+      /* the panel is the surface; a missing dev page is not an error worth a toast */
+    }
+  }, [ctx])
+
   if (!viewer || !data) return null
 
   return jsxs('div', {
     className: 'hsw-root',
     'data-swarm-surface': (data.swarm || {}).short || '',
     children: K(
-
       expanded
-        ? jsx(Panel, { t, ctx, viewer, data, tab, onTab: name => setTab(uiKey, name), onClose })
+        ? jsx(Panel, {
+            t,
+            ctx,
+            viewer,
+            data,
+            uiKey,
+            tab,
+            height,
+            onTab: name => setTab(uiKey, name),
+            onClose,
+            onOpenBoard,
+            onAsk,
+            onOpenSession,
+            telemetry: tele
+          })
         : null,
       jsx(Band, { t, data, expanded, onToggle, offline: Boolean(query.isError) })
-    
-      )
+    )
   })
 }
 
-// ── styles: disk plugins are not Tailwind-scanned, so the layout ships here ──
+// ── styles ────────────────────────────────────────────────────────────────
 
 const CSS = `
 .hsw-root{display:flex;flex-direction:column;gap:6px;width:100%}
 .hsw-mono{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.72rem;color:var(--ui-text-tertiary)}
 .hsw-muted{color:var(--ui-text-tertiary)}
+.hsw-dim{color:var(--ui-text-quaternary)}
 .hsw-sep{color:var(--ui-text-quaternary)}
+.hsw-spacer{flex:1}
+.hsw-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 
 .hsw-band{display:flex;align-items:center;gap:8px;width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;text-align:left;cursor:pointer;transition:background-color .1s ease,color .1s ease,border-color .1s ease}
 .hsw-band:hover{background:var(--ui-row-hover-background);color:var(--ui-text-secondary)}
 .hsw-band:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-band[data-state="open"]{background:var(--ui-bg-elevated);border-color:var(--ui-stroke-tertiary);color:var(--ui-text-primary)}
-.hsw-band-dot{flex:none}
 .hsw-band-title{font-weight:600;letter-spacing:.01em;color:var(--ui-text-secondary)}
 .hsw-band[data-state="open"] .hsw-band-title{color:var(--ui-text-primary)}
-.hsw-band-room{flex:none}
-.hsw-band-count{flex:none;color:var(--ui-text-tertiary)}
+.hsw-band-count{flex:none}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
 .hsw-band-caret{margin-left:auto;color:var(--ui-text-quaternary);font-size:.8rem}
-
 .hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .3rem;border-radius:999px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.62rem;font-weight:700;line-height:1}
 
-.hsw-panel{display:flex;flex-direction:column;min-height:0;max-height:min(46vh,420px);border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:var(--ui-bg-elevated);box-shadow:var(--shadow-nous,0 12px 32px rgba(0,0,0,.28));overflow:hidden;container-type:inline-size}
+.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:180px;max-height:72vh;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:var(--ui-bg-elevated);box-shadow:var(--shadow-nous,0 12px 32px rgba(0,0,0,.28));overflow:hidden;container-type:inline-size}
+.hsw-resize{position:absolute;inset:0 0 auto 0;height:7px;cursor:ns-resize;background:transparent;z-index:3}
+.hsw-resize:hover{background:linear-gradient(to bottom,var(--ui-accent) 0 1px,transparent 1px)}
 .hsw-head{display:flex;align-items:center;gap:8px;min-height:34px;padding:0 8px 0 10px;border-bottom:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-card)}
-.hsw-head-dot{flex:none}
 .hsw-head-title{font-size:.76rem;font-weight:650;color:var(--ui-text-primary)}
-.hsw-head-counts{font-size:.7rem;color:var(--ui-text-tertiary);white-space:nowrap}
+.hsw-head-counts{font-size:.7rem;color:var(--ui-text-tertiary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hsw-tabs{display:flex;align-items:center;gap:2px;margin-left:auto;padding:2px;border-radius:8px;background:var(--ui-bg-tertiary)}
 .hsw-tab{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.7rem;font-weight:550;cursor:pointer}
 .hsw-tab:hover{color:var(--ui-text-secondary)}
@@ -732,13 +958,17 @@ const CSS = `
 .hsw-feed-time{margin-left:auto}
 .hsw-feed-subject{font-size:.7rem;font-weight:600;color:var(--ui-text-primary)}
 .hsw-feed-text{font-size:.7rem;line-height:1.4;color:var(--ui-text-secondary);white-space:pre-wrap;word-break:break-word;max-height:6.5em;overflow:hidden}
+.hsw-link{margin-top:2px;align-self:flex-start;border:0;background:transparent;color:var(--ui-accent);font-size:.64rem;cursor:pointer;padding:0}
+.hsw-link:hover{text-decoration:underline}
 
 .hsw-rows{display:flex;min-height:0;flex:1;flex-direction:column;gap:2px;overflow-y:auto;overscroll-behavior:contain;padding:6px 8px 10px}
 .hsw-row{display:flex;align-items:center;gap:8px;min-height:26px;padding:0 7px;border-radius:6px;font-size:.72rem;color:var(--ui-text-secondary)}
 .hsw-row:hover{background:var(--ui-row-hover-background)}
 .hsw-row-block{flex-direction:column;align-items:stretch;gap:2px;padding:6px 7px}
-.hsw-row-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.hsw-row-head{display:flex;align-items:center;gap:6px;justify-content:space-between}
 .hsw-row-text{font-size:.7rem;line-height:1.4;color:var(--ui-text-tertiary);max-height:4.5em;overflow:hidden;white-space:pre-wrap;word-break:break-word}
+.hsw-section{display:flex;flex-direction:column;gap:2px;margin-bottom:6px}
+.hsw-section-label{font-size:.62rem;letter-spacing:.06em;text-transform:uppercase;color:var(--ui-text-quaternary);padding:2px 7px}
 
 .hsw-foot{display:flex;align-items:center;gap:6px;min-height:24px;padding:0 10px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.64rem;color:var(--ui-text-quaternary);background:var(--ui-bg-card)}
 .hsw-foot-right{margin-left:auto}
@@ -751,9 +981,7 @@ const CSS = `
   .hsw-tab{padding:0 6px}
   .hsw-tab-n{display:none}
 }
-@media (prefers-reduced-motion: reduce){
-  .hsw-band{transition:none}
-}
+@media (prefers-reduced-motion: reduce){ .hsw-band{transition:none} }
 `
 
 const STYLE_ID = 'hermes-swarm-surface'
@@ -768,7 +996,7 @@ function ensureStyle(onDispose) {
   onDispose(() => el.remove())
 }
 
-// ── strings ────────────────────────────────────────────────────────────────
+// ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
   band: {
@@ -776,6 +1004,7 @@ const EN = {
     label: (room, active, total) => `Swarm ${room}: ${active} of ${total} agents active. Open the swarm panel.`,
     active: (active, total) => `${active}/${total} active`,
     idle: total => `${total} idle`,
+    closed: 'closed',
     unread: n => `${n} unread`,
     offline: 'offline'
   },
@@ -784,10 +1013,12 @@ const EN = {
     label: 'Swarm panel for this session',
     tabs: 'Swarm views',
     counts: (active, total) => `${active}/${total} agents`,
-    messages: n => `${n} messages`,
-    close: 'Close the swarm panel'
+    calls: n => `${n} calls`,
+    close: 'Close the swarm panel',
+    board: 'Open the full board in a browser',
+    resize: 'Resize the swarm panel'
   },
-  tab: { agents: 'Agents', feed: 'Feed', claims: 'Claims', notes: 'Notes' },
+  tab: { agents: 'Agents', inbox: 'Inbox', tasks: 'Tasks', notes: 'Notes' },
   state: {
     active: 'working',
     idle: 'idle',
@@ -797,18 +1028,20 @@ const EN = {
     unknown: 'unknown'
   },
   agents: {
-    search: 'Filter agents',
+    search: 'Filter agents — / to focus, j/k to move',
     noMatch: 'No agent matches',
     noMatchHint: 'Clear the filter to see every lane in this swarm.',
     pick: 'Pick a lane',
-    pickHint: 'A lane opens its own conversation — prompts, replies and tool calls.'
+    pickHint: 'A lane opens its own conversation — prompts, replies and tool calls. j/k to move, Enter to open.'
   },
   lane: {
     back: 'Back to the roster',
     empty: 'Nothing on this lane yet',
     emptyHint: 'The lane has not written a message.',
     error: 'This lane could not be read',
-    errorHint: 'The transcript is read from the session store; try again in a moment.'
+    errorHint: 'The transcript is read from the session store; try again in a moment.',
+    ask: 'Ask this lane (puts @name in the composer)',
+    open: 'Open this lane as its own session'
   },
   feed: {
     search: 'Filter messages',
@@ -816,11 +1049,15 @@ const EN = {
     all: 'Everyone',
     empty: 'No messages',
     emptyHint: 'Agents report here as the wave runs.',
-    live: n => `${n} messages in view`
+    live: n => `${n} messages in view`,
+    reply: 'Reply to this sender'
   },
-  claims: {
-    empty: 'No work claimed',
-    emptyHint: 'Claims appear when a lane takes exclusive ownership of an item.'
+  tasks: {
+    empty: 'No threads, claims or planned lanes',
+    emptyHint: 'Threads appear as lanes post decisions; claims when one takes exclusive work.',
+    threads: 'Threads',
+    claims: 'Claims',
+    slots: 'Planned lanes'
   },
   notes: {
     empty: 'No notes yet',
@@ -829,11 +1066,12 @@ const EN = {
   foot: {
     head: seq => `seq ${seq}`,
     updated: ago => `updated ${ago}s ago`,
+    cache: pct => `${pct}% cached`,
     status: status => String(status)
   },
   cmd: {
     toggle: 'Swarm: show or hide the panel',
-    toggleKeywords: 'swarm agents lanes board panel'
+    toggleKeywords: 'swarm agents lanes board panel inbox tasks'
   }
 }
 
@@ -843,6 +1081,7 @@ const AR = {
     label: (room, active, total) => `السرب ${room}: ${active} من ${total} وكلاء نشطون. افتح لوحة السرب.`,
     active: (active, total) => `${active}/${total} نشط`,
     idle: total => `${total} خامل`,
+    closed: 'مغلق',
     unread: n => `${n} غير مقروء`,
     offline: 'غير متصل'
   },
@@ -851,10 +1090,12 @@ const AR = {
     label: 'لوحة السرب لهذه الجلسة',
     tabs: 'عروض السرب',
     counts: (active, total) => `${active}/${total} وكلاء`,
-    messages: n => `${n} رسالة`,
-    close: 'إغلاق لوحة السرب'
+    calls: n => `${n} استدعاء`,
+    close: 'إغلاق لوحة السرب',
+    board: 'فتح اللوحة الكاملة في المتصفح',
+    resize: 'تغيير ارتفاع لوحة السرب'
   },
-  tab: { agents: 'الوكلاء', feed: 'التدفق', claims: 'المهام', notes: 'الملاحظات' },
+  tab: { agents: 'الوكلاء', inbox: 'الوارد', tasks: 'المهام', notes: 'الملاحظات' },
   state: {
     active: 'يعمل',
     idle: 'خامل',
@@ -864,7 +1105,7 @@ const AR = {
     unknown: 'غير معروف'
   },
   agents: {
-    search: 'تصفية الوكلاء',
+    search: 'تصفية الوكلاء — / للتركيز، j/k للتنقل',
     noMatch: 'لا وكيل مطابق',
     noMatchHint: 'امسح التصفية لعرض كل المسارات.',
     pick: 'اختر مساراً',
@@ -875,7 +1116,9 @@ const AR = {
     empty: 'لا شيء في هذا المسار بعد',
     emptyHint: 'لم يكتب هذا المسار أي رسالة.',
     error: 'تعذّرت قراءة هذا المسار',
-    errorHint: 'يُقرأ النص من مخزن الجلسات؛ حاول بعد لحظة.'
+    errorHint: 'يُقرأ النص من مخزن الجلسات؛ حاول بعد لحظة.',
+    ask: 'سؤال هذا المسار (يضع @الاسم في المحرر)',
+    open: 'فتح هذا المسار كجلسة مستقلة'
   },
   feed: {
     search: 'تصفية الرسائل',
@@ -883,11 +1126,15 @@ const AR = {
     all: 'الجميع',
     empty: 'لا رسائل',
     emptyHint: 'يبلّغ الوكلاء هنا أثناء عمل الموجة.',
-    live: n => `${n} رسالة في العرض`
+    live: n => `${n} رسالة في العرض`,
+    reply: 'الرد على هذا المرسل'
   },
-  claims: {
-    empty: 'لا عمل محجوز',
-    emptyHint: 'يظهر الحجز عندما يتملك مسار عنصراً بشكل حصري.'
+  tasks: {
+    empty: 'لا مهام أو حجوزات أو مسارات مخطط لها',
+    emptyHint: 'تظهر الخيوط عندما ينشر الوكلاء قراراتهم.',
+    threads: 'الخيوط',
+    claims: 'الحجوزات',
+    slots: 'مسارات مخطط لها'
   },
   notes: {
     empty: 'لا ملاحظات بعد',
@@ -896,29 +1143,28 @@ const AR = {
   foot: {
     head: seq => `تسلسل ${seq}`,
     updated: ago => `حُدّث قبل ${ago} ثانية`,
+    cache: pct => `${pct}% مخزّن`,
     status: status => String(status)
   },
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',
-    toggleKeywords: 'سرب وكلاء مسارات لوحة'
+    toggleKeywords: 'سرب وكلاء مسارات لوحة وارد مهام'
   }
 }
 
-// ── registration ───────────────────────────────────────────────────────────
+// ── registration ──────────────────────────────────────────────────────────
 
 export default {
   id: ID,
   name: 'Hermes Swarm',
   description:
-    'The swarm of this session, above this session’s composer: agents, feed, claims and notes for the room this chat owns.',
+    'The swarm of this session, above this session’s composer: agents with live telemetry, inbox, tasks and notes for the room this chat owns.',
   defaultEnabled: true,
 
   register(ctx) {
     ensureStyle(fn => ctx.onDispose(fn))
-
     ctx.i18n.register({ en: EN, ar: AR })
 
-    // Rehydrate the panel's own memory; write it back on every change.
     const saved = ctx.storage.get(UI_KEY, null)
     if (saved && typeof saved === 'object') $ui.set(prune(saved))
     const stopPersist = $ui.listen(state => ctx.storage.set(UI_KEY, state))
