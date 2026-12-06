@@ -382,6 +382,11 @@ slots in one call and returns one `delegate_context` per lane, optionally
 copying another lane's goal, brief and channels. Nothing is spawned; the
 6-child ceiling still applies, and `n` is refused when the room cannot hold it.
 
+**`hive_diff` reads one place.** The process cwd and the git repository that cwd
+belongs to — no environment variable, nothing a model can widen. Git runs with
+`--no-textconv`, `-c diff.external=` and `-c core.hooksPath=`, so a repository
+cannot name a program for the board to run.
+
 **Enforced claims.** `claims_enforce: off|warn|refuse` (default `warn`). The
 `pre_tool_call` hook reads the file paths a write tool names and compares them
 with the room's claims: `warn` lets the write land and tells the writer on the

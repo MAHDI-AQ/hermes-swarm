@@ -1775,18 +1775,35 @@ def hive_plan(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
             pass
 
 
-def _allowed_diff_roots() -> list[str]:
-    """Where ``hive_diff`` may look: the working directory this process runs in.
-
-    One rule, no configuration: a swarm works in the project the session was
-    started in, and that is the process cwd. An allowlist variable would be a
-    second place to state the same fact, and a public plugin should not ask the
-    owner to fill one in before the tool is safe.
-    """
+def _git_toplevel(path: str) -> str:
+    """The repository root ``path`` sits in, or ``""`` when it sits in none."""
     try:
-        return [os.path.realpath(os.path.abspath(os.getcwd()))]
+        rc, out = _git(path, "rev-parse", "--show-toplevel")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if rc != 0 or not out.strip():
+        return ""
+    return out.strip().splitlines()[-1]
+
+
+def _allowed_diff_roots() -> list[str]:
+    """Where ``hive_diff`` may look: the working directory and the repo it is in.
+
+    No configuration, and nothing a model can widen: a swarm works in the
+    project the host started it in, so the process cwd is the root — plus the
+    git repository that directory belongs to, because a gateway launched from a
+    subdirectory must still be able to read the project it is part of.
+    """
+    roots: list[str] = []
+    try:
+        cwd = os.path.realpath(os.path.abspath(os.getcwd()))
+        roots.append(cwd)
+        top = _git_toplevel(cwd)
+        if top:
+            roots.append(os.path.realpath(top))
     except (OSError, ValueError):
-        return []
+        pass
+    return list(dict.fromkeys(roots))
 
 
 def _confine(path: str) -> tuple[str | None, str]:
