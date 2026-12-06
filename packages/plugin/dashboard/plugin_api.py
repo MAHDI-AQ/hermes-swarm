@@ -506,6 +506,24 @@ def _write_room(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                     "to": row["child_session"], "kind": kind, "chars": len(body)})
             return {"ok": True, "message_id": message_id, "room": room,
                     "to": row["child_session"], "to_label": row["role"], "kind": kind}
+        if action == "resolve":
+            raw = payload.get("id")
+            answer = str(payload.get("answer") or "").strip()
+            if not str(raw or "").strip().isdigit():
+                return {"ok": False, "error": "id is required (the escalation to answer)"}
+            if not answer:
+                return {"ok": False, "error": "answer is required"}
+            if not _rate_ok(viewer):
+                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} actions a minute"}
+            try:
+                out = bus_mod.resolve_escalation(
+                    conn, room, int(raw), by=viewer, answer=answer[:2000]
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            _audit({"action": "resolve", "room": room, "viewer": viewer, "id": int(raw),
+                    "chars": len(answer)})
+            return {"ok": True, "room": room, "escalation": out}
         if action == "release":
             item = str(payload.get("item") or "").strip()
             if not item:
@@ -578,6 +596,17 @@ def release_claim(payload: dict) -> dict:
 def retire(payload: dict) -> dict:
     """Retire a lane from the panel: the owner's version of hive_retire."""
     return _write_room("retire", payload or {})
+
+
+@router.post("/resolve")
+def resolve_escalation(payload: dict) -> dict:
+    """Answer an escalation from the panel — the human's end of the ladder.
+
+    Owner-only, like every other door that writes into a room. The answer goes
+    to the lane that asked and its step leaves ``waiting``, so the ladder closes
+    at the top instead of leaving a lane parked.
+    """
+    return _write_room("resolve", payload or {})
 
 
 @router.post("/close")

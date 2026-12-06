@@ -10,6 +10,8 @@ daemon coming back.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from _kit import PLUGIN_DIR
@@ -82,6 +84,48 @@ def _payload(tmp_path, viewer: str = "", swarm: str = "", owner: bool = False):
         return board.payload_for(conn, swarm_ref=swarm, viewer=viewer, owner=owner)
     finally:
         conn.close()
+
+
+def test_the_board_carries_steps_and_what_waits_on_the_human(tmp_path):
+    """The panel cannot show a wave it was never told about.
+
+    Steps, their gates, the open escalations and one `awaiting` count are part of
+    the payload, so the band can say "1 waiting on you" without a second query and
+    the panel can render a state machine instead of a message feed.
+    """
+    bus, board = _load("bus"), _load("board_state")
+    conn = bus.connect(str(tmp_path / "t.db"))
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        bus.set_wave(conn, "chat-a", template="review-loop", goal="ship it", acceptance="green")
+        bus.register_slot(conn, "chat-a", "judge", goal="review the work")
+        conn.execute("UPDATE slots SET gate=? WHERE slot_id=1", (json.dumps({"kind": "verdict"}),))
+        conn.commit()
+        bus.register_child(conn, "chat-a", "lane-a", "sa-1", "judge", "goal", "leaf", "chat-a")
+        bus.claim_slot(conn, "chat-a", "lane-a", "judge")
+        bus.escalate(conn, "chat-a", asked_by="lane-a", question="which spec wins?", step_id=1)
+        payload, refused = board.payload_for(conn, viewer="chat-a")
+    finally:
+        conn.close()
+
+    assert refused is False
+    assert payload["wave"]["template"] == "review-loop"
+    step = payload["steps"][0]
+    assert (step["role"], step["gate"], step["state"]) == ("judge", "verdict", "waiting")
+    assert payload["escalations"][0]["question"] == "which spec wins?"
+    assert payload["awaiting"]["steps"] == 1
+    assert payload["awaiting"]["escalations"] == 1
+    assert payload["awaiting"]["mine"] == 1
+    assert payload["awaiting"]["total"] == 2
+
+
+def test_the_resolve_door_is_owner_only(tmp_path, monkeypatch):
+    """The human answers an escalation from the panel; nobody else may."""
+    api = _api(tmp_path, monkeypatch)
+    _load("bus").connect(str(tmp_path / "t.db")).close()  # a real, empty bus
+    out = api._write_room("resolve", {"viewer": "a-stranger", "id": 1, "answer": "yes"})
+    assert out["ok"] is False
+    assert "no swarm room" in out["error"]
 
 
 # ── the page ────────────────────────────────────────────────────────────────
