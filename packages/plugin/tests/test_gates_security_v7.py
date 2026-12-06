@@ -1,0 +1,288 @@
+"""v7.0 gates, security boundaries, and all v6 regression protections:
+- OWNER escalation auth fix (root_scope.owner_session only)
+- claims_enforce='refuse' (write + mutating shell blocked, read-only allowed, Windows path normalization, claim_transfer)
+- lease_gen increment on TTL sweep
+- Verifier WRITE_TOOLS + mutating shell block (pytest 2>&1 allowed), non-author/non-coordinator/non-delta verdict
+- attempt-scoped gate_eval + git_tree_sha evidence recording + write invalidation + spoof rejection
+- pre_verify edit-turn Stop gate
+- pre_llm_call KV-cache safety (0 DB writes) & no transform_tool_result
+- loop-entropy circuit breaker (>= 3 identical failing repeats)
+- unified @mention parsing & channel-isolated steer_delivered_ts
+- budget ceiling enforcement & block message keys
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+
+import pytest
+from _kit import load
+
+bus = load("bus")
+tools = load("tools")
+loop_driver = load("loop_driver")
+init = load("__init__")
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = bus.db_path()
+    monkeypatch.setattr(tools, "_db_path", lambda: db)
+    conn = bus.connect(db)
+    yield db, conn
+    bus.close_pooled(db)
+
+
+def test_escalation_resolve_strict_owner_only(env):
+    _, conn = env
+    root = "sw_auth_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="human_owner", tier="B", vision_anchor="Auth", scope_id=root)
+    bus.scope_open(
+        conn, root_swarm_id=root, parent_scope_id=root, owner_session="sub_mgr", tier="B", vision_anchor="Sub", scope_id="sc_sub"
+    )
+    bus.roster_upsert(conn, "sc_sub", "coder_1", role_name="coder-1", role_profile="coder", parent_session="sub_mgr")
+    st = bus.step_create(conn, "sc_sub", name="hard-step", role_profile="coder")
+    bus.escalation_open(conn, "sc_sub", step_id=st, asked_by="coder_1", question="Proceed with migration?", to="OWNER")
+
+    # Worker or sub-manager spoofing OWNER answer must be rejected
+    with pytest.raises(PermissionError):
+        bus.escalation_resolve(conn, "sc_sub", st, "coder_1", "Approved")
+    with pytest.raises(PermissionError):
+        bus.escalation_resolve(conn, "sc_sub", st, "sub_mgr", "Approved")
+
+    # Only root_scope.owner_session resolves OWNER escalations
+    res = bus.escalation_resolve(conn, "sc_sub", st, "human_owner", "Yes, migrate.")
+    assert res["ok"] is True
+
+
+def test_claims_enforce_refuse_windows_paths_read_allowed_and_claim_transfer(env, tmp_path):
+    _, conn = env
+    root = "sw_claims_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Claims", scope_id=root)
+    bus.roster_upsert(conn, root, "coder_a", role_name="coder-a", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, root, "coder_b", role_name="coder-b", role_profile="coder", parent_session="coord")
+
+    target_dir = tmp_path / "repo" / "src"
+    target_dir.mkdir(parents=True)
+    target_file = target_dir / "auth.py"
+    target_file.write_text("x = 1\n", encoding="utf-8")
+
+    # coder_a claims directory prefix with mixed Windows slashes/case
+    bus.claim_upsert(conn, root, str(target_dir).replace("/", "\\") + "/", "coder_a", ttl=600)
+
+    # coder_b blocked on write tool (mixed case & slashes)
+    blk_write = init._on_pre_tool_call(
+        tool_name="write_file",
+        args={"path": str(target_dir / "AUTH.PY").replace("\\", "/")},
+        session_id="coder_b",
+    )
+    assert blk_write is not None and blk_write.get("action") == "block"
+
+    # coder_b blocked on mutating terminal command targeting claimed path
+    blk_sh = init._on_pre_tool_call(
+        tool_name="terminal",
+        args={"command": f"echo hack >> {target_file}"},
+        session_id="coder_b",
+    )
+    assert blk_sh is not None and blk_sh.get("action") == "block"
+
+    # coder_b is NEVER blocked on read-only inspection tools
+    assert init._on_pre_tool_call(tool_name="read_file", args={"path": str(target_file)}, session_id="coder_b") is None
+    assert init._on_pre_tool_call(tool_name="search_files", args={"path": str(target_dir)}, session_id="coder_b") is None
+
+    # Pre-bound step:<id> claim transfers cleanly to child_session in _on_subagent_start (#47 item 1)
+    st = bus.step_create(conn, root, name="owned-lane", role_profile="coder", lane_key="owned-lane")
+    new_file = tmp_path / "repo" / "owned.py"
+    bus.claim_upsert(conn, root, str(new_file), f"step:{st}", ttl=600)
+    bus.roster_upsert(
+        conn, root, "coder_c", subagent_id="sub_owned", role_name="owned-lane", role_profile="coder", parent_session="coord"
+    )
+    init._on_subagent_start(
+        parent_session_id="coord",
+        child_session_id="coder_c",
+        child_subagent_id="sub_owned",
+        child_role="owned-lane",
+        child_goal="Edit owned.py",
+    )
+    # coder_c now owns the transferred claim -> write allowed
+    assert init._on_pre_tool_call(tool_name="write_file", args={"path": str(new_file)}, session_id="coder_c") is None
+
+
+def test_lease_gen_bumps_on_ttl_sweep(env):
+    _, conn = env
+    root = "sw_lease_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Lease", scope_id=root)
+    c1 = bus.claim_upsert(conn, root, "src/a.py", "w1", ttl=1)
+    gen1 = c1["lease_gen"]
+    # Expire it in SQL and sweep
+    conn.execute("UPDATE claims SET expires_ts = ? WHERE scope_id=? AND item=?", (time.time() - 10, root, bus.normalize_claim_item("src/a.py")))
+    conn.commit()
+    bus.open_claims(conn, root, sweep=True)
+    # Re-acquire by w2 -> lease_gen strictly bumped
+    c2 = bus.claim_upsert(conn, root, "src/a.py", "w2", ttl=600)
+    assert c2["lease_gen"] > gen1
+
+
+def test_verifier_write_block_safe_shell_and_independent_verdict(env):
+    _, conn = env
+    root = "sw_ver_sec"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Verify", scope_id=root)
+    bus.roster_upsert(conn, root, "coord", role_name="coordinator", role_profile="coordinator", parent_session="coord")
+    bus.roster_upsert(conn, root, "coder_1", role_name="coder-1", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, root, "ver_1", role_name="verifier-1", role_profile="verifier", parent_session="coord")
+
+    # Verifier blocked on WRITE_TOOLS & mutating shell redirects
+    blk1 = init._on_pre_tool_call(tool_name="write_file", args={"path": "foo.py", "content": "x"}, session_id="ver_1")
+    assert blk1 is not None and blk1.get("action") == "block"
+    blk2 = init._on_pre_tool_call(tool_name="terminal", args={"command": "echo hi > evil.txt"}, session_id="ver_1")
+    assert blk2 is not None and blk2.get("action") == "block"
+
+    # Verifier ALLOWED to run read/test shell commands including `2>&1`
+    assert init._on_pre_tool_call(tool_name="terminal", args={"command": "pytest -q 2>&1"}, session_id="ver_1") is None
+
+    st = bus.step_create(conn, root, name="feat", role_profile="coder", requires_verdict=1)
+    bus.step_claim_cas(conn, root, "coder_1", role_name="coder-1")
+    bus.evidence_record(conn, root, st, 1, "coder_1", "pytest", 0, git_tree_sha="sha1")
+
+    bus.step_submit(conn, root, st, "coder_1", "done", summary="done", files_changed=["foo.py"], git_tree_sha="sha1")
+
+    # Author self-verdict rejected
+    with pytest.raises(Exception):
+        bus.verdict_record(conn, root, st, 1, "coder_1", "PASS", "self pass")
+
+    # Coordinator verdict rejected
+    with pytest.raises(Exception):
+        bus.verdict_record(conn, root, st, 1, "coord", "PASS", "coord pass")
+
+    # Independent verifier passes
+    v = bus.verdict_record(conn, root, st, 1, "ver_1", "PASS", "verified")
+    assert v["verdict"] == "PASS"
+
+
+def test_evidence_spoof_rejection_write_invalidation_and_pre_verify(env):
+    _, conn = env
+    root = "sw_ev_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Ev", scope_id=root)
+    bus.roster_upsert(conn, root, "coder_1", role_name="coder-1", role_profile="coder", parent_session="coord")
+    st = bus.step_create(
+        conn, root, name="feat", role_profile="coder", requires_verdict=1, evidence_cmd="pytest -q"
+    )
+    bus.step_claim_cas(conn, root, "coder_1", role_name="coder-1")
+
+    # Spoof commands must NOT produce passing test evidence when processed via hooks
+    for spoof in ("echo pytest -q", "pytest -q || true", "pytest --collect-only"):
+        init._on_transform_terminal_output(command=spoof, output="0 failed", returncode=0, tool_call_id="tc_spoof")
+        init._on_post_tool_call(
+            tool_name="terminal", args={"command": spoof}, result="0 failed", session_id="coder_1", tool_call_id="tc_spoof", status="ok"
+        )
+    gate0 = bus.gate_eval(conn, root, st)
+    assert gate0["evidence_ok"] is False
+
+    # pre_verify blocks coding exit without fresh passing evidence
+    stop_blk = init._on_pre_verify(session_id="coder_1", coding=True, final_response="All done", changed_paths=["a.py"])
+    assert stop_blk is not None and stop_blk.get("action") == "continue"
+
+    # Real passing test command records evidence for current attempt
+    init._on_transform_terminal_output(command="pytest -q", output="3 passed", returncode=0, tool_call_id="tc_real")
+    init._on_post_tool_call(
+        tool_name="terminal", args={"command": "pytest -q"}, result="3 passed", session_id="coder_1", tool_call_id="tc_real", status="ok"
+    )
+    assert bus.gate_eval(conn, root, st)["evidence_ok"] is True
+
+    # Subsequent write invalidates stale evidence!
+    init._on_post_tool_call(
+        tool_name="write_file", args={"path": "a.py"}, result="written", session_id="coder_1", tool_call_id="tc_w", status="ok"
+    )
+    assert bus.gate_eval(conn, root, st)["evidence_ok"] is False
+
+    # Re-run real pytest -> evidence_ok True again; pre_verify passes on coder exit WITHOUT verdict_ok (#47 item 5)
+    init._on_transform_terminal_output(command="pytest -q", output="3 passed", returncode=0, tool_call_id="tc_real2")
+    init._on_post_tool_call(
+        tool_name="terminal", args={"command": "pytest -q"}, result="3 passed", session_id="coder_1", tool_call_id="tc_real2", status="ok"
+    )
+    bus.step_submit(conn, root, st, "coder_1", "done", summary="submitted", files_changed=["a.py"])
+    assert init._on_pre_verify(session_id="coder_1", coding=True, final_response="Submitted", changed_paths=["a.py"]) is None
+
+
+def test_pre_llm_call_kv_cache_safety_no_db_write_and_no_transform_tool_result(env):
+    db, conn = env
+    assert not hasattr(init, "_on_transform_tool_result")
+    root = "sw_kv_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="A", vision_anchor="KV", scope_id=root)
+    bus.roster_upsert(conn, root, "w1", role_name="w1", role_profile="coder", parent_session="coord")
+    bus.post_msg(conn, root, "coord", "coordinator", "steer", "Hello worker", to_session="w1", channel="main")
+    bus.close_pooled(db)
+
+    # Open read-only connection or compare DB data_version / cursors before & after _on_pre_llm_call
+    ro = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    dv_before = ro.execute("PRAGMA data_version").fetchone()[0]
+    cursors_before = ro.execute("SELECT channel, last_read FROM cursors WHERE scope_id=? AND child_session='w1'", (root,)).fetchall()
+    roster_before = ro.execute("SELECT state, last_seen_ts FROM roster WHERE scope_id=? AND child_session='w1'", (root,)).fetchall()
+
+    ret = init._on_pre_llm_call(session_id="w1")
+    dv_after = ro.execute("PRAGMA data_version").fetchone()[0]
+    cursors_after = ro.execute("SELECT channel, last_read FROM cursors WHERE scope_id=? AND child_session='w1'", (root,)).fetchall()
+    roster_after = ro.execute("SELECT state, last_seen_ts FROM roster WHERE scope_id=? AND child_session='w1'", (root,)).fetchall()
+    ro.close()
+
+    assert dv_before == dv_after, "_on_pre_llm_call must perform ZERO DB writes (KV-cache safety)"
+    assert cursors_before == cursors_after
+    assert roster_before == roster_after
+    assert ret is None or isinstance(ret, dict)
+
+
+def test_loop_entropy_circuit_breaker(env):
+    _, conn = env
+    root = "sw_ent_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="A", vision_anchor="Loop", scope_id=root)
+    bus.roster_upsert(conn, root, "w_loop", role_name="w-loop", role_profile="coder", parent_session="coord")
+    st = bus.step_create(conn, root, name="fix", role_profile="coder")
+    bus.step_claim_cas(conn, root, "w_loop", role_name="w-loop")
+
+    for i in range(3):
+        init._on_transform_terminal_output(command="pytest -q", output="FAILED test_x", returncode=1, tool_call_id=f"tc_fail_{i}")
+        init._on_post_tool_call(
+            tool_name="terminal", args={"command": "pytest -q"}, result="FAILED test_x", session_id="w_loop", tool_call_id=f"tc_fail_{i}", status="error"
+        )
+    blk = init._on_pre_tool_call(tool_name="terminal", args={"command": "pytest -q"}, session_id="w_loop")
+    assert blk is not None and blk.get("action") == "block"
+
+
+def test_unified_mention_parsing_and_channel_isolated_steer(env):
+    _, conn = env
+    known = {"alice": "s_alice", "alice-1": "s_alice1", "alice-2": "s_alice2", "bob": "s_bob"}
+    targets, is_all, chan = bus.parse_mentions(
+        "@alice please check @#backend and ignore foo@example.com or @dataclass @all", known
+    )
+    assert "s_alice" in targets
+    assert chan == "backend"
+    assert is_all is True
+    assert not any("example" in t or "dataclass" in t for t in targets)
+
+    root = "sw_chan_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="A", vision_anchor="Ch", scope_id=root)
+    bus.roster_upsert(conn, root, "w1", role_name="w1", role_profile="coder", parent_session="coord", channels=["main", "sec"])
+    m_main = bus.post_msg(conn, root, "coord", "coordinator", "info", "main msg", channel="main")
+    m_sec = bus.post_msg(conn, root, "coord", "coordinator", "info", "sec msg", channel="sec")
+
+    bus.mark_steer_delivered(conn, root, [m_main])
+    in_sec = bus.inbox_bounded(conn, root, "w1", channel="sec")
+    assert any(m["id"] == m_sec for m in in_sec["messages"])
+
+
+def test_budget_ceiling_and_block_message_keys(env):
+    _, conn = env
+    root = "sw_bud_01"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Cap", max_members=1, scope_id=root)
+    bus.roster_upsert(conn, root, "coord", role_name="coordinator", role_profile="coordinator", parent_session="coord")
+    bus.roster_upsert(conn, root, "w1", role_name="w1", role_profile="coder", parent_session="coord")
+
+    b = bus.budget_check(conn, root, root)
+    assert b["allowed"] is False
+
+    blk = init._on_pre_tool_call(tool_name="delegate_task", args={"goal": "overflow"}, session_id="coord")
+    assert blk is not None and blk.get("action") == "block"
+    assert "?/?" not in blk["message"], f"Budget block printed unparsed '?/?': {blk['message']}"

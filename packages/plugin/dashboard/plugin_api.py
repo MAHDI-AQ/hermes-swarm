@@ -2,14 +2,9 @@
 
 This *is* the board's server. It runs inside Hermes' gateway — already bound to
 the profile, already authenticated, already the only place the desktop can
-reach — and answers ``/state`` straight out of ``swarm_bus.db`` (read-only,
-``?mode=ro``) through ``board_state.py``. ``/canvas`` serves the same board as
-one HTML page from the same origin; ``/events`` is a server-sent signal that
-fires when the room's head seq moves.
-
-There is no second listener, no port file, no per-start token and no daemon to
-reap, because none of that bought anything: a second loopback server handing the
-same document to the same pane is one more thing to configure, secure and leak.
+reach — and answers ``/state``, ``/events``, ``/telemetry``, ``/transcript``,
+and ``/say`` straight out of ``swarm_bus.db`` (``?mode=ro`` + ``busy_timeout=5000``
+on all reads) through ``board_state.py``.
 
 Stdlib plus ``fastapi.APIRouter``, which is the one thing the dashboard loader
 requires of a plugin API file.
@@ -19,41 +14,58 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter
+import fastapi as _fastapi
+
+APIRouter = _fastapi.APIRouter
+Request = getattr(_fastapi, "Request", Any)
 
 router = APIRouter()
 
 DATA_DIRNAME = "swarm-bus"
-CANVAS_PATH = "/canvas"
-CANVAS_PAGE_PATH = "/canvas.html"
 AUDIT_FILENAME = "audit.log"
 SSE_RETRY_MS = 3000
 SSE_TICK_S = 1.5
 SSE_PING_S = 15.0
-# A human writing to a lane is still an actor in a shared room: bounded, and
-# every one of them leaves a line behind.
-SAY_KINDS = ("steer", "directive", "question", "ack")
+SAY_KINDS = ("steer", "info", "need_decision")
+_SAY_LEGACY_KIND_MAP = {
+    "directive": "steer",
+    "question": "info",
+    "ack": "info",
+}
 SAY_MAX_CHARS = 2000
 SAY_PER_MINUTE = 30
+_VIEWER_MAX_CHARS = 256
+
 
 def _data_dir() -> Path:
-    home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
-    return Path(home) / "plugin-data" / DATA_DIRNAME
+    env = os.environ.get("HERMES_HOME", "").strip()
+    if env:
+        home = Path(env)
+    elif os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        candidate = Path(local_app) / "hermes" if local_app else None
+        home = candidate if (candidate is not None and candidate.exists()) else (Path.home() / ".hermes")
+    else:
+        home = Path.home() / ".hermes"
+    return home / "plugin-data" / DATA_DIRNAME
+
+
+def _bus_db() -> Path:
+    return _data_dir() / "swarm_bus.db"
+
+
+def _state_db() -> Path:
+    return _data_dir().parent.parent / "state.db"
 
 
 def _board_state():
-    """``board_state.py`` beside this file: the board's payload, no transport.
-
-    The board is not a server. This module is already running inside the
-    gateway, which is an HTTP server bound to the profile and authenticated to
-    it; a second loopback listener with its own token, port file and idle timer
-    existed only to hand this same document to the pane. Reading the store here
-    is the whole feature.
-    """
+    """``board_state.py`` beside this file: the board's payload, no transport."""
     import importlib.util
 
     key = "hermes_swarm_board_state"
@@ -69,15 +81,104 @@ def _board_state():
     return module
 
 
-def _open_bus():
-    """A read-only connection to the board's store."""
-    import sqlite3
+def _bus_module():
+    """The write half of the same store, loaded once for the whole process."""
+    return _board_state().load_bus()
 
+
+def _open_ro(path: Path) -> sqlite3.Connection:
+    """Open an existing SQLite DB read-only with ``PRAGMA busy_timeout=5000``."""
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def _open_bus() -> sqlite3.Connection:
+    return _open_ro(_bus_db())
+
+
+def _open_state() -> sqlite3.Connection:
+    return _open_ro(_state_db())
+
+
+def _open_bus_rw() -> sqlite3.Connection:
     path = _bus_db()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(str(path), timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def _header_value(headers: Any, name: str) -> str:
+    if headers is None:
+        return ""
+    try:
+        val = headers.get(name)
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+    if isinstance(headers, dict):
+        lower = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == lower and v:
+                return str(v).strip()
+    return ""
+
+
+def _authenticated_session(request: Any) -> str:
+    """Extract authenticated chat session id from Hermes request context/headers if present."""
+    if request is None:
+        return ""
+    state = getattr(request, "state", None)
+    if state is not None:
+        for attr in ("session_id", "authenticated_session"):
+            val = getattr(state, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        native = getattr(state, "native_http_principal", None)
+        if isinstance(native, dict):
+            for key in ("session_id", "session"):
+                val = native.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        sess_obj = getattr(state, "session", None)
+        if sess_obj is not None:
+            sid = sess_obj.get("session_id") if isinstance(sess_obj, dict) else getattr(sess_obj, "session_id", None)
+            if isinstance(sid, str) and sid.strip():
+                return sid.strip()
+    headers = getattr(request, "headers", None)
+    for hdr in ("x-hermes-authenticated-session", "x-hermes-session-id", "x-session-id"):
+        val = _header_value(headers, hdr)
+        if val:
+            return val
+    return ""
+
+
+def _resolve_viewer(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
+    """Return ``(effective_viewer, error_reason, is_mismatch)``.
+
+    Never trusts a spoofed ``?viewer=`` over an authenticated session from
+    Hermes request context/headers, and rejects empty/malformed viewers.
+    """
+    claimed = str(claimed_viewer or "").strip()
+    auth_session = _authenticated_session(request)
+
+    if auth_session:
+        if claimed and claimed != auth_session:
+            return "", "viewer mismatch with authenticated session", True
+        effective = auth_session
+    else:
+        effective = claimed
+
+    if not effective:
+        return "", "viewer is required", False
+    if len(effective) > _VIEWER_MAX_CHARS or any(ord(ch) < 32 for ch in effective):
+        return "", "invalid viewer identifier", True
+    return effective, "", False
 
 
 _TELEMETRY_SQL_USAGE = """
@@ -91,69 +192,36 @@ FROM session_model_usage WHERE session_id IN ({marks}) GROUP BY session_id, mode
 """
 
 
-def _bus_db() -> Path:
-    return _data_dir() / "swarm_bus.db"
-
-
-def _state_db() -> Path:
-    # plugin-data/swarm-bus -> up two levels is the Hermes home
-    return _data_dir().parent.parent / "state.db"
-
-
-def _room_for(bus, viewer: str) -> str:
-    """The room this viewer owns, else the newest room for an unscoped read.
-
-    A viewer that owns no room gets ``""``: the caller answers "no room for this
-    viewer". Falling through to the newest room here would show a fresh chat
-    somebody else's retired room — the exact leak the board server had.
-    """
-    if viewer:
-        row = bus.execute("SELECT swarm_id FROM swarms WHERE swarm_id=? OR parent_session=?",
-                          (viewer, viewer)).fetchone()
-        return str(row[0]) if row else ""
-    row = bus.execute("SELECT swarm_id FROM swarms ORDER BY created_ts DESC LIMIT 1").fetchone()
-    return str(row[0]) if row else ""
-
-
-
-def _room_of(bus, viewer: str) -> str:
-    """The room a session takes part in — as its parent OR as a member.
-
-    ``_room_for`` answers for owners only, which is right for /state. The
-    transcript door needs the other case: a member that names its own room must
-    reach the room and then be refused by name, not be told the room does not
-    exist.
-    """
-    if not viewer:
-        return ""
-    row = bus.execute(
-        "SELECT swarm_id FROM swarms WHERE swarm_id=? OR parent_session=?", (viewer, viewer)
-    ).fetchone()
-    if row:
-        return str(row[0])
-    row = bus.execute(
-        "SELECT swarm_id FROM roster WHERE child_session=? ORDER BY started_ts DESC LIMIT 1",
-        (viewer,),
-    ).fetchone()
-    return str(row[0]) if row else ""
-
-
-def _member_telemetry(state, sessions: list[str]) -> dict:
+def _member_telemetry(state: sqlite3.Connection, sessions: list[str]) -> dict[str, dict[str, Any]]:
     if not sessions:
         return {}
     marks = ",".join("?" * len(sessions))
-    out: dict[str, dict] = {}
-    for sid, model, pure, cached, cwrite, out_tok, reasoning, calls, cost, first, last in state.execute(
-            _TELEMETRY_SQL_USAGE.format(marks=marks), sessions):
-        proc = pure + cached + cwrite + out_tok
-        hit = (cached / (pure + cached)) if (pure + cached) else 0.0
-        span = max(0.0, float(last or 0) - float(first or 0))
-        entry = out.setdefault(str(sid), {
-            "session": sid, "models": [], "pure": 0, "cached": 0, "cacheWrite": 0,
-            "out": 0, "reasoning": 0, "calls": 0, "cost": 0.0, "proc": 0,
-            "first": first, "last": last,
-        })
-        entry["models"].append(model)
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        rows = list(state.execute(_TELEMETRY_SQL_USAGE.format(marks=marks), sessions))
+    except sqlite3.OperationalError:
+        return {}
+    for sid, model, pure, cached, cwrite, out_tok, reasoning, calls, cost, first, last in rows:
+        proc = int(pure) + int(cached) + int(cwrite) + int(out_tok)
+        entry = out.setdefault(
+            str(sid),
+            {
+                "session": str(sid),
+                "models": [],
+                "pure": 0,
+                "cached": 0,
+                "cacheWrite": 0,
+                "out": 0,
+                "reasoning": 0,
+                "calls": 0,
+                "cost": 0.0,
+                "proc": 0,
+                "first": first,
+                "last": last,
+            },
+        )
+        if model and model not in entry["models"]:
+            entry["models"].append(model)
         entry["pure"] += int(pure)
         entry["cached"] += int(cached)
         entry["cacheWrite"] += int(cwrite)
@@ -162,154 +230,299 @@ def _member_telemetry(state, sessions: list[str]) -> dict:
         entry["calls"] += int(calls)
         entry["cost"] += float(cost or 0.0)
         entry["proc"] += proc
-        entry["first"] = min(x for x in (entry["first"], first) if x is not None)
-        entry["last"] = max(x for x in (entry["last"], last) if x is not None)
+        if first is not None:
+            entry["first"] = min(x for x in (entry["first"], first) if x is not None)
+        if last is not None:
+            entry["last"] = max(x for x in (entry["last"], last) if x is not None)
     for entry in out.values():
         span = max(0.0, float(entry["last"] or 0) - float(entry["first"] or 0))
         denom = entry["pure"] + entry["cached"]
         entry["cacheHitRate"] = (entry["cached"] / denom) if denom else 0.0
-        # mean throughput over the session span; the reference's turn-delta needs per-call
-        # timestamps Hermes does not store, so this is labelled as a mean, not a live rate.
         entry["tpsMean"] = (entry["out"] / span) if span > 0 else 0.0
         entry["spanSeconds"] = span
     return out
 
 
-@router.get("/telemetry")
-def telemetry(viewer: str = "") -> dict:
-    """Token economy for this room: processed / pure / cached / output, per member and swarm-wide.
+def _empty_totals() -> dict[str, Any]:
+    return {
+        "pure": 0,
+        "cached": 0,
+        "cacheWrite": 0,
+        "out": 0,
+        "reasoning": 0,
+        "proc": 0,
+        "calls": 0,
+        "cost": 0.0,
+        "rateLimitErrors": 0,
+        "cacheHitRate": 0.0,
+    }
 
-    Source of truth is Hermes' own `session_model_usage` (the billable counters), joined to the bus
-    roster by `child_session`. Context-window usage is NOT reported: Hermes does not store a per-call
-    context size (`messages.token_count` is null throughout), so inventing one would be a lie.
-    """
-    import sqlite3
+
+def _add_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    for key in ("pure", "cached", "cacheWrite", "out", "reasoning", "proc", "calls", "cost", "rateLimitErrors"):
+        dst[key] += src.get(key, 0) or 0
+    denom = dst["pure"] + dst["cached"]
+    dst["cacheHitRate"] = (dst["cached"] / denom) if denom else 0.0
+
+
+def _read_live_telemetry() -> dict[str, Any]:
+    """Read ``__init__.get_live_telemetry()`` from all loaded plugin instances in-process."""
+    merged_scopes: dict[str, dict[str, Any]] = {}
+    merged_sessions: dict[str, dict[str, Any]] = {}
+    seen_stores: set[int] = set()
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        fn = getattr(mod, "get_live_telemetry", None)
+        if not callable(fn) or not (
+            getattr(mod, "PLUGIN_NAME", None) in ("hermes-swarm", "swarm-bus")
+            or getattr(mod, "VERSION", None) is not None
+        ):
+            continue
+        store = getattr(mod, "LIVE_TELEMETRY", None)
+        if store is not None:
+            if id(store) in seen_stores:
+                continue
+            seen_stores.add(id(store))
+        try:
+            res = fn()
+        except Exception:
+            continue
+        if not isinstance(res, dict):
+            continue
+        scopes = res.get("scopes") or res.get("by_scope") or {}
+        sessions = res.get("sessions") or res.get("by_session") or {}
+        if isinstance(scopes, dict):
+            for k, v in scopes.items():
+                if isinstance(v, dict):
+                    merged_scopes[str(k)] = v
+        if isinstance(sessions, dict):
+            for k, v in sessions.items():
+                if isinstance(v, dict):
+                    merged_sessions[str(k)] = v
+    return {"scopes": merged_scopes, "sessions": merged_sessions}
+
+
+@router.get("/telemetry")
+def telemetry(viewer: str = "", scope_id: str = "", request: Request = None) -> dict[str, Any]:
+    """Recursive per-``scope_id`` token & cost telemetry merging ``state.db`` and live hooks."""
+    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    if err:
+        return {"ok": False, "error": err}
 
     bus_path, state_path = _bus_db(), _state_db()
-    for path in (bus_path, state_path):
-        if not path.exists():
-            return {"ok": False, "error": f"telemetry unavailable: {path.name} not found"}
+    if not bus_path.exists():
+        return {"ok": False, "error": f"telemetry unavailable: {bus_path.name} not found"}
 
+    live_data = _read_live_telemetry()
+    state = None
     try:
-        bus = sqlite3.connect(f"file:{bus_path.as_posix()}?mode=ro", uri=True)
-        state = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True)
+        bus = _open_bus()
+        if state_path.exists():
+            state = _open_state()
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"telemetry unavailable: {exc}"}
 
     try:
-        room = _room_for(bus, viewer)
-        if not room:
+        board = _board_state()
+        root_id = board.resolve_room(bus, "", eff_viewer)
+        if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
-        rows = list(bus.execute(
-            "SELECT role, child_session, status, state FROM roster WHERE swarm_id=?", (room,)))
-        members = [
-            {"role": str(r[0] or "agent"), "session": str(r[1] or ""),
-             "status": str(r[2] or ""), "state": str(r[3] or "")}
-            for r in rows
-        ]
-        sessions = [m["session"] for m in members if m["session"]]
-        if viewer:
-            sessions.append(viewer)
-        tele = _member_telemetry(state, sorted(set(sessions)))
 
-        swarm_totals = {"pure": 0, "cached": 0, "cacheWrite": 0, "out": 0,
-                        "proc": 0, "calls": 0, "cost": 0.0}
+        scope_rows = list(
+            bus.execute(
+                "SELECT scope_id, parent_scope_id, scope_path, depth, owner_session, tier, state "
+                "FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC",
+                (root_id,),
+            )
+        )
+        if not scope_rows:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+
+        valid_scopes = {str(r["scope_id"]) for r in scope_rows}
+        req_scope = (scope_id or "").strip()
+        target_root = req_scope if req_scope in valid_scopes else root_id
+
+        children_map: dict[str, list[str]] = {sid: [] for sid in valid_scopes}
+        owner_by_scope: dict[str, str] = {}
+        for r in scope_rows:
+            sid = str(r["scope_id"])
+            owner_by_scope[sid] = str(r["owner_session"] or "")
+            psid = r["parent_scope_id"]
+            if psid and str(psid) in children_map:
+                children_map[str(psid)].append(sid)
+
+        def _subtree_ids(sid: str) -> list[str]:
+            acc = [sid]
+            for cid in children_map.get(sid, []):
+                acc.extend(_subtree_ids(cid))
+            return acc
+
+        subtree = _subtree_ids(target_root)
+        subtree_set = set(subtree)
+
+        marks = ",".join("?" * len(subtree))
+        roster_rows = list(
+            bus.execute(
+                f"SELECT scope_id, role_name, role_profile, child_session, state "
+                f"FROM roster WHERE scope_id IN ({marks}) ORDER BY started_ts ASC",
+                subtree,
+            )
+        )
+
+        members: list[dict[str, Any]] = []
+        sessions_by_scope: dict[str, set[str]] = {sid: set() for sid in subtree}
+        all_sessions: set[str] = set()
+        for r in roster_rows:
+            sid = str(r["scope_id"])
+            cs = str(r["child_session"] or "")
+            if cs:
+                sessions_by_scope.setdefault(sid, set()).add(cs)
+                all_sessions.add(cs)
+            members.append(
+                {
+                    "scope_id": sid,
+                    "role": str(r["role_name"] or "agent"),
+                    "role_profile": str(r["role_profile"] or ""),
+                    "session": cs,
+                    "state": str(r["state"] or ""),
+                }
+            )
+        if eff_viewer:
+            all_sessions.add(eff_viewer)
+
+        tele = _member_telemetry(state, sorted(all_sessions)) if (state is not None and all_sessions) else {}
+
+        # Merge live telemetry per session or per scope if loaded in-process
+        raw_scopes = live_data.get("scopes") or live_data.get("by_scope")
+        raw_sessions = live_data.get("sessions") or live_data.get("by_session")
+        live_scopes = raw_scopes if isinstance(raw_scopes, dict) else {}
+        live_sessions = raw_sessions if isinstance(raw_sessions, dict) else {}
+
         for m in members:
-            t = tele.get(m["session"])
+            sess = m["session"]
+            t = dict(tele[sess]) if sess in tele else None
+            ls = live_sessions.get(sess)
+            if isinstance(ls, dict):
+                if t is None:
+                    t = {**_empty_totals(), "session": sess, "models": []}
+                for k_dst, k_src in (
+                    ("pure", "input_tokens"),
+                    ("cached", "cache_read_tokens"),
+                    ("cacheWrite", "cache_write_tokens"),
+                    ("out", "output_tokens"),
+                    ("reasoning", "reasoning_tokens"),
+                    ("calls", "calls"),
+                    ("cost", "cost_usd"),
+                    ("rateLimitErrors", "rate_limit_errors"),
+                ):
+                    t[k_dst] = max(t.get(k_dst, 0), ls.get(k_src, ls.get(k_dst, 0)) or 0)
+                t["proc"] = int(t["pure"]) + int(t["cached"]) + int(t["cacheWrite"]) + int(t["out"])
+                denom = t["pure"] + t["cached"]
+                t["cacheHitRate"] = (t["cached"] / denom) if denom else 0.0
             m["telemetry"] = t
-            if t:
-                for key in ("pure", "cached", "cacheWrite", "out", "proc", "calls", "cost"):
-                    swarm_totals[key] += t[key]
-        primary = tele.get(viewer)
-        if primary:
-            for key in ("pure", "cached", "cacheWrite", "out", "proc", "calls", "cost"):
-                swarm_totals[key] += primary[key]
 
-        denom = swarm_totals["pure"] + swarm_totals["cached"]
-        swarm_totals["cacheHitRate"] = (swarm_totals["cached"] / denom) if denom else 0.0
+        direct_by_scope: dict[str, dict[str, Any]] = {sid: _empty_totals() for sid in subtree}
+        for m in members:
+            if m["telemetry"]:
+                _add_totals(direct_by_scope[m["scope_id"]], m["telemetry"])
+
+        # Include live scope-level deltas if no session entry already captured them
+        for sid in subtree:
+            lsc = live_scopes.get(sid)
+            if isinstance(lsc, dict):
+                d = direct_by_scope[sid]
+                for k_dst, k_src in (
+                    ("pure", "input_tokens"),
+                    ("cached", "cache_read_tokens"),
+                    ("cacheWrite", "cache_write_tokens"),
+                    ("out", "output_tokens"),
+                    ("calls", "calls"),
+                    ("cost", "cost_usd"),
+                    ("rateLimitErrors", "rate_limit_errors"),
+                ):
+                    d[k_dst] = max(d[k_dst], lsc.get(k_src, lsc.get(k_dst, 0)) or 0)
+                d["proc"] = int(d["pure"]) + int(d["cached"]) + int(d["cacheWrite"]) + int(d["out"])
+                denom = d["pure"] + d["cached"]
+                d["cacheHitRate"] = (d["cached"] / denom) if denom else 0.0
+
+        recursive_by_scope: dict[str, dict[str, Any]] = {}
+
+        def _rollup(sid: str) -> dict[str, Any]:
+            if sid in recursive_by_scope:
+                return recursive_by_scope[sid]
+            tot = _empty_totals()
+            _add_totals(tot, direct_by_scope.get(sid, {}))
+            for cid in children_map.get(sid, []):
+                if cid in subtree_set:
+                    _add_totals(tot, _rollup(cid))
+            recursive_by_scope[sid] = tot
+            return tot
+
+        _rollup(target_root)
+        swarm_totals = dict(recursive_by_scope[target_root])
+
+        primary = tele.get(eff_viewer)
+        if primary and target_root == root_id and not any(m["session"] == eff_viewer for m in members):
+            _add_totals(swarm_totals, primary)
+
         return {
             "ok": True,
-            "swarm_id": room,
+            "swarm_id": root_id,
+            "scope_id": target_root,
             "totals": swarm_totals,
+            "scopes": recursive_by_scope,
             "primary": primary,
             "members": members,
             "note": "context usage is not reported: Hermes stores no per-call context size",
         }
     finally:
-        bus.close()
-        state.close()
-
-
-@router.get("/canvas")
-def canvas(request: Any = None) -> dict:
-    """Where the same board lives as one HTML page.
-
-    The desktop answers ``ctx.rest('/canvas')`` with this and hands ``url`` to
-    ``openExternal``. Built from the request's own base URL, so it is right
-    behind any gateway port, profile prefix or tunnel — nothing to configure.
-    """
-    base = ""
-    try:
-        base = str(request.base_url).rstrip("/")
-    except Exception:
-        base = ""
-    if not base:
-        return {"ok": False, "url": None, "error": "cannot resolve this gateway's own URL"}
-    return {
-        "ok": True,
-        "url": f"{base}{CANVAS_PAGE_PATH}",
-        "state_url": f"{base}/state",
-        "events_url": f"{base}/events",
-        "version": _board_state().API_VERSION,
-    }
-
-
-@router.get("/canvas.html")
-def canvas_page():
-    """The board page itself: one self-contained document on this origin."""
-    try:
-        from fastapi.responses import HTMLResponse
-    except Exception:  # pragma: no cover - a host without fastapi.responses
-        return {"ok": False, "error": "this host cannot serve HTML: use the desktop panel"}
-    return HTMLResponse(canvas_html(), headers={"Cache-Control": "no-store"})
-
-
-def canvas_html() -> str:
-    """The shipped page, read once per process."""
-    global _canvas_cache
-    if _canvas_cache:
-        return _canvas_cache
-    path = Path(__file__).resolve().parent.parent / "board" / "index.html"
-    if not path.exists():  # packaged layouts keep the page beside the plugin
-        path = Path(__file__).resolve().parent.parent.parent / "board" / "index.html"
-    _canvas_cache = path.read_text(encoding="utf-8")
-    return _canvas_cache
-
-
-_canvas_cache = ""
+        try:
+            bus.close()
+        except Exception:
+            pass
+        if state is not None:
+            try:
+                state.close()
+            except Exception:
+                pass
 
 
 @router.get("/state")
-def state(viewer: str = "", swarm: str = "", owner: str = "") -> dict:
-    """The board, read from the store in this process.
-
-    Scoped to the asking session: without a viewer it answers for the newest
-    room in the profile, which is only correct for a bare browser page. The
-    desktop half always passes the focused session id, so a chat that never
-    started a swarm gets "no room" instead of another chat's retired board.
-    """
+def state(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    owner: str = "",
+    request: Request = None,
+) -> dict[str, Any]:
+    """Read-only v7.0 board payload for the authenticated viewer's swarm and scope."""
     board = _board_state()
+    eff_viewer, err, mismatch = _resolve_viewer(request, viewer)
+    if err:
+        return board.refused(err) if mismatch else board.no_room("")
+    if not _bus_db().exists():
+        return {
+            "ok": False,
+            "v": board.API_VERSION,
+            "generated_at": board.now_iso(),
+            "error": "no_room",
+            "swarms": [],
+        }
+
     try:
         conn = _open_bus()
     except Exception as exc:
         return {"ok": False, "error": f"bus unavailable: {exc}"}
     try:
-        payload, refused = board.payload_for(
+        payload, _ = board.payload_for(
             conn,
             swarm_ref=(swarm or "").strip(),
-            viewer=(viewer or "").strip(),
+            viewer=eff_viewer,
+            scope_id=(scope_id or "").strip(),
             owner=(owner or "").strip().lower() in ("1", "true", "yes"),
         )
+        return payload
     except Exception as exc:
         return {"ok": False, "error": f"state read failed: {exc}"}
     finally:
@@ -317,20 +530,14 @@ def state(viewer: str = "", swarm: str = "", owner: str = "") -> dict:
             conn.close()
         except Exception:
             pass
-    return payload
 
 
 @router.get("/events")
-def events(viewer: str = ""):
-    """The board's change signal, straight from the store.
-
-    One frame per change of the room's head seq. ``plugin.js`` opens one
-    ``EventSource`` per window and re-reads ``/state`` when it fires; polling
-    stays as the fallback for a host without ``EventSource``. Nothing is pushed
-    whole: the frame carries counts, so the stream cannot become a second,
-    staler copy of the board.
-    """
-    import time
+def events(viewer: str = "", swarm: str = "", request: Request = None):
+    """SSE change signal triggered by ``board_state.head_seq_for_root`` across all 6 live tables."""
+    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    if err:
+        return {"ok": False, "error": err}
 
     try:
         from fastapi.responses import StreamingResponse
@@ -338,42 +545,34 @@ def events(viewer: str = ""):
         return {"ok": False, "error": "streaming is unavailable in this host: poll /state"}
 
     board = _board_state()
+    ref = (swarm or "").strip()
 
     def frames():
-        import json as _json
-
-        last = -1
+        last: Any = None
         last_ping = 0.0
         yield f"retry: {SSE_RETRY_MS}\n\n"
         while True:
             payload = None
+            conn = None
             try:
                 conn = _open_bus()
+                room = board.resolve_room(conn, ref, eff_viewer)
+                if room:
+                    watermark = board.head_seq_for_root(conn, room)
+                    if watermark != last:
+                        last = watermark
+                        payload = board.stream_payload(conn, room, watermark)
             except Exception:
-                conn = None
-            if conn is not None:
-                try:
-                    room = board.resolve_room(conn, "", (viewer or "").strip())
-                    if room:
-                        head = int(
-                            conn.execute(
-                                "SELECT COALESCE(MAX(id),0) FROM messages WHERE swarm_id=?",
-                                (room,),
-                            ).fetchone()[0]
-                        )
-                        if head != last:
-                            last = head
-                            payload = board.stream_payload(conn, room, head)
-                except Exception:
-                    payload = None
-                finally:
+                payload = None
+            finally:
+                if conn is not None:
                     try:
                         conn.close()
                     except Exception:
                         pass
             now = time.monotonic()
             if payload is not None:
-                yield "event: state\ndata: " + _json.dumps(payload) + "\n\n"
+                yield "event: state\ndata: " + json.dumps(payload) + "\n\n"
             elif now - last_ping >= SSE_PING_S:
                 yield ": ping\n\n"
                 last_ping = now
@@ -386,24 +585,15 @@ def events(viewer: str = ""):
     )
 
 
-# ── the human's door: say something, release, retire, close ────────────────
+# ── the human's door: say something (strictly root owner only) ───────────────
 
 
-def _bus_module():
-    """The write half of the same store, loaded once for the whole process.
-
-    ``board_state`` owns the loader so the reader and the writer cannot end up
-    with two copies of the module (and therefore two event buffers).
-    """
-    return _board_state().load_bus()
-
-
-def _audit(entry: dict) -> None:
+def _audit(entry: dict[str, Any]) -> None:
     """One line per human action: who, what, to whom, when. Never raises."""
     try:
         folder = _data_dir()
         folder.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({**entry, "ts": __import__("time").time()}, ensure_ascii=False)
+        line = json.dumps({**entry, "ts": time.time()}, ensure_ascii=False)
         with open(folder / AUDIT_FILENAME, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
     except OSError:
@@ -414,9 +604,7 @@ _SAY_SEEN: dict[str, list[float]] = {}
 
 
 def _rate_ok(viewer: str) -> bool:
-    import time as _time
-
-    now = _time.time()
+    now = time.time()
     window = [t for t in _SAY_SEEN.get(viewer, []) if now - t < 60.0]
     if len(window) >= SAY_PER_MINUTE:
         _SAY_SEEN[viewer] = window
@@ -426,148 +614,118 @@ def _rate_ok(viewer: str) -> bool:
     return True
 
 
-def _owner_room(bus, viewer: str) -> tuple[str, str]:
-    """``(room, "")`` when the viewer owns that room, else ``("", reason)``.
+def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
+    eff_viewer, err, _ = _resolve_viewer(request, str(payload.get("viewer") or ""))
+    if err:
+        return {"ok": False, "error": err}
+    if not _bus_db().exists():
+        return {"ok": False, "error": "no_room"}
 
-    The only door that writes into a room from outside it. A member may read its
-    own room; only the primary it belongs to may speak as the primary.
-    """
-    if not viewer:
-        return "", "viewer is required (the chat session id that owns the room)"
-    row = bus.execute(
-        "SELECT swarm_id, parent_session FROM swarms WHERE swarm_id=? OR parent_session=?"
-        " ORDER BY created_ts DESC LIMIT 1",
-        (viewer, viewer),
-    ).fetchone()
-    if row is None:
-        # A member still resolves to its room, so the refusal names the rank
-        # instead of pretending the room does not exist.
-        row = bus.execute(
-            "SELECT swarm_id FROM roster WHERE child_session=?"
-            " ORDER BY started_ts DESC LIMIT 1",
-            (viewer,),
-        ).fetchone()
-        if row is None:
-            return "", "no swarm room for this viewer"
-        return "", "only the room's primary session may act on it from here"
-    room, parent = str(row[0]), str(row[1] or "")
-    if viewer != parent:
-        return "", "only the room's primary session may act on it from here"
-    return room, ""
-
-
-def _write_room(action: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Open the bus for one owner action and run it. Never raises."""
-    viewer = str(payload.get("viewer") or "").strip()
     try:
         bus_mod = _bus_module()
-    except Exception as exc:  # pragma: no cover - only if the file is missing
+    except Exception as exc:  # pragma: no cover
         return {"ok": False, "error": f"bus unavailable: {exc}"}
-    import sqlite3
 
     try:
-        conn = sqlite3.connect(str(_bus_db()))
-        conn.row_factory = sqlite3.Row
+        conn = _open_bus_rw()
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"bus unavailable: {exc}"}
+
     try:
-        room, why = _owner_room(conn, viewer)
-        if not room:
-            return {"ok": False, "error": why}
-        if action == "say":
-            to = str(payload.get("to") or "").strip()
-            kind = str(payload.get("kind") or "steer").strip().lower()
-            body = str(payload.get("body") or "").strip()
-            if kind not in SAY_KINDS:
-                return {"ok": False, "error": f"kind must be one of: {', '.join(SAY_KINDS)}"}
-            if not to:
-                return {"ok": False, "error": "to is required (a lane name or session id)"}
-            if not body:
-                return {"ok": False, "error": "body is required"}
-            if len(body) > SAY_MAX_CHARS:
-                return {"ok": False, "error": f"body exceeds {SAY_MAX_CHARS} chars"}
-            row = conn.execute(
-                "SELECT child_session, role FROM roster WHERE swarm_id=?"
-                " AND (lower(role)=lower(?) OR child_session=?) AND state!='retired'",
-                (room, to, to),
+        board = _board_state()
+        root_id = board.resolve_room(conn, "", eff_viewer)
+        if not root_id:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+
+        root_row = conn.execute(
+            "SELECT scope_id, owner_session, state, closed_ts FROM scopes "
+            "WHERE root_swarm_id=? AND depth=0 ORDER BY created_ts ASC LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if root_row is None:
+            root_row = conn.execute(
+                "SELECT scope_id, owner_session, state, closed_ts FROM scopes WHERE scope_id=?",
+                (root_id,),
             ).fetchone()
-            if row is None:
-                return {"ok": False, "error": f"no live lane matching {to!r} in this room"}
-            if conn.execute("SELECT 1 FROM swarms WHERE swarm_id=? AND closed_ts IS NOT NULL", (room,)).fetchone():
-                return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
-            if not _rate_ok(viewer):
-                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} messages a minute"}
-            message_id = bus_mod.post(
-                conn, room, "primary", bus_mod.ROLE_PRIMARY, kind,
-                f"from the owner: {kind}", body, row["child_session"],
-                sender_session=viewer,
-            )
-            _audit({"action": "say", "room": room, "viewer": viewer,
-                    "to": row["child_session"], "kind": kind, "chars": len(body)})
-            return {"ok": True, "message_id": message_id, "room": room,
-                    "to": row["child_session"], "to_label": row["role"], "kind": kind}
-        if action == "resolve":
-            raw = payload.get("id")
-            answer = str(payload.get("answer") or "").strip()
-            if not str(raw or "").strip().isdigit():
-                return {"ok": False, "error": "id is required (the escalation to answer)"}
-            if not answer:
-                return {"ok": False, "error": "answer is required"}
-            if not _rate_ok(viewer):
-                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} actions a minute"}
-            try:
-                out = bus_mod.resolve_escalation(
-                    conn, room, int(raw), by=viewer, answer=answer[:2000]
-                )
-            except ValueError as exc:
-                return {"ok": False, "error": str(exc)}
-            _audit({"action": "resolve", "room": room, "viewer": viewer, "id": int(raw),
-                    "chars": len(answer)})
-            return {"ok": True, "room": room, "escalation": out}
-        if action == "release":
-            item = str(payload.get("item") or "").strip()
-            if not item:
-                return {"ok": False, "error": "item is required"}
-            row = conn.execute(
-                "SELECT holder FROM claims WHERE swarm_id=? AND item=?", (room, item)
+        root_owner = str(root_row["owner_session"] or "") if root_row else ""
+        if not eff_viewer or eff_viewer != root_owner:
+            return {"ok": False, "error": "only the root room's primary owner_session may post via /say"}
+
+        req_scope = str(payload.get("scope_id") or "").strip()
+        target_scope = root_id
+        if req_scope:
+            sc_row = conn.execute(
+                "SELECT scope_id, state, closed_ts FROM scopes WHERE scope_id=? AND root_swarm_id=?",
+                (req_scope, root_id),
             ).fetchone()
-            if row is None:
-                return {"ok": False, "error": f"{item!r} is not claimed"}
-            out = bus_mod.release(conn, room, item, str(row["holder"]))
-            _audit({"action": "release", "room": room, "viewer": viewer, "item": item,
-                    "holder": row["holder"], "ok": bool(out.get("ok"))})
-            return {"ok": bool(out.get("ok")), "item": item, "holder": row["holder"]}
-        if action == "retire":
-            member = str(payload.get("member") or "").strip()
-            if not member:
-                return {"ok": False, "error": "member is required"}
-            row = conn.execute(
-                "SELECT child_session, role FROM roster WHERE swarm_id=?"
-                " AND (lower(role)=lower(?) OR child_session=? OR child_session LIKE ?)",
-                (room, member, member, f"%{member}"),
-            ).fetchone()
-            if row is None:
-                return {"ok": False, "error": f"no member matching {member!r}"}
-            out = bus_mod.retire_member(
-                conn, room, str(row["child_session"]),
-                summary=str(payload.get("reason") or "retired by the owner"),
-            )
-            _audit({"action": "retire", "room": room, "viewer": viewer,
-                    "member": row["child_session"], "ok": bool(out)})
-            return {"ok": bool(out), "member": row["child_session"], "label": row["role"]}
-        if action == "close":
-            out = bus_mod.close_room(conn, room, "primary")
-            gate = bus_mod.verdict_gate(conn, room)
-            if not gate["ok"] and not payload.get("force"):
-                return {"ok": False, "error": f"refused: {gate['reason']} (pass force to close unverified)"}
-            digest = bus_mod.closure_digest(conn, room, "primary")
-            _audit({"action": "close", "room": room, "viewer": viewer,
-                    "verified": bool(gate["ok"]), "already": bool(out.get("already"))})
-            return {"ok": True, "closed": True, "verified": bool(gate["ok"]),
-                    "already": bool(out.get("already")), "digest": digest["text"]}
-        return {"ok": False, "error": f"unknown action {action!r}"}
+            if sc_row is None:
+                return {"ok": False, "error": f"scope {req_scope!r} does not belong to this swarm"}
+            target_scope = str(sc_row["scope_id"])
+            if sc_row["state"] == "closed" or sc_row["closed_ts"] is not None:
+                return {"ok": False, "error": "this scope is closed — a closed scope takes no new mail"}
+        elif root_row and (root_row["state"] == "closed" or root_row["closed_ts"] is not None):
+            return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
+
+        to = str(payload.get("to") or "").strip()
+        raw_kind = str(payload.get("kind") or "steer").strip().lower()
+        canonical_kind = _SAY_LEGACY_KIND_MAP.get(raw_kind, raw_kind)
+        body = str(payload.get("body") or "").strip()
+        if canonical_kind not in SAY_KINDS:
+            return {"ok": False, "error": f"kind must be one of: {', '.join(SAY_KINDS)}"}
+        if not to:
+            return {"ok": False, "error": "to is required (a role name or session id)"}
+        if not body:
+            return {"ok": False, "error": "body is required"}
+        if len(body) > SAY_MAX_CHARS:
+            return {"ok": False, "error": f"body exceeds {SAY_MAX_CHARS} chars"}
+
+        row = conn.execute(
+            "SELECT r.child_session, r.role_name, r.scope_id FROM roster r "
+            "JOIN scopes s ON r.scope_id=s.scope_id "
+            "WHERE s.root_swarm_id=? AND (r.scope_id=? OR ?='') "
+            "AND (lower(r.role_name)=lower(?) OR r.child_session=?) AND r.state!='retired' "
+            "ORDER BY (r.scope_id=?) DESC, r.started_ts DESC LIMIT 1",
+            (root_id, target_scope, req_scope, to, to, target_scope),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"no live lane matching {to!r} in this room"}
+
+        if not _rate_ok(eff_viewer):
+            return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} messages a minute"}
+
+        target_session = str(row["child_session"])
+        post_scope = str(row["scope_id"])
+        message_id = bus_mod.post_msg(
+            conn,
+            post_scope,
+            eff_viewer,
+            "primary",
+            canonical_kind,
+            body,
+            to_session=target_session,
+        )
+        _audit(
+            {
+                "action": "say",
+                "room": root_id,
+                "scope_id": post_scope,
+                "viewer": eff_viewer,
+                "to": target_session,
+                "kind": canonical_kind,
+                "chars": len(body),
+            }
+        )
+        return {
+            "ok": True,
+            "message_id": message_id,
+            "room": root_id,
+            "scope_id": post_scope,
+            "to": target_session,
+            "to_label": str(row["role_name"] or ""),
+            "kind": canonical_kind,
+        }
     except Exception as exc:
-        return {"ok": False, "error": f"{action} failed: {exc}"}
+        return {"ok": False, "error": f"say failed: {exc}"}
     finally:
         try:
             conn.close()
@@ -576,123 +734,106 @@ def _write_room(action: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.post("/say")
-def say(payload: dict) -> dict:
-    """Speak into the room as its primary: the human's half of "steering is a message".
-
-    Restricted to the room's parent session, rate-limited, and audited: an owner
-    action is still an action in a shared room, and the lanes deserve to know it
-    came from outside.
-    """
-    return _write_room("say", payload or {})
-
-
-@router.post("/release")
-def release_claim(payload: dict) -> dict:
-    """Release a claim on the owner's behalf (a lane that died holding one)."""
-    return _write_room("release", payload or {})
-
-
-@router.post("/retire")
-def retire(payload: dict) -> dict:
-    """Retire a lane from the panel: the owner's version of hive_retire."""
-    return _write_room("retire", payload or {})
-
-
-@router.post("/resolve")
-def resolve_escalation(payload: dict) -> dict:
-    """Answer an escalation from the panel — the human's end of the ladder.
-
-    Owner-only, like every other door that writes into a room. The answer goes
-    to the lane that asked and its step leaves ``waiting``, so the ladder closes
-    at the top instead of leaving a lane parked.
-    """
-    return _write_room("resolve", payload or {})
-
-
-@router.post("/close")
-def close_wave(payload: dict) -> dict:
-    """Close the wave from the panel, with the same verdict gate as the tool."""
-    return _write_room("close", payload or {})
+def say(payload: dict, request: Request = None) -> dict[str, Any]:
+    """Speak into the room as its root primary: strictly ``viewer == root_scope.owner_session``."""
+    return _write_say(payload or {}, request=request)
 
 
 @router.get("/transcript")
 def transcript(
     viewer: str = "",
     member: str = "",
+    scope_id: str = "",
     limit: int = 40,
     after: int = 0,
     include_tools: bool = False,
     max_bytes: int = 120_000,
-) -> dict:
-    """One lane's actual conversation, read straight out of Hermes' own store.
-
-    This is the difference between a board of messages and a swarm you can
-    inspect: the child's session already exists — prompts, replies, tool calls —
-    inside Hermes' ``state.db``. The plugin does not record any of it; it reads
-    the rows Hermes wrote, read-only, and hands back a bounded window.
-
-    Three limits, because a conversation is other people's context:
-
-    - **owner only** — ``viewer`` must be the room's parent session. A member
-      cannot read a sibling's conversation through the same door it uses to
-      read the board.
-    - **tool output is off by default** — ``include_tools=true`` opts in, and
-      each tool result is cut at 600 chars: one ``read_file`` of a 4,000-line
-      file is 130 KB.
-    - **a hard total cap** — ``max_bytes`` bounds the whole answer, so the
-      window is truncated by size as well as by count.
-    """
-    import sqlite3
+    request: Request = None,
+) -> dict[str, Any]:
+    """One lane's conversation read-only from Hermes ``state.db`` — strictly root owner only."""
+    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    if err:
+        return {"ok": False, "error": err}
 
     bus_path, state_path = _bus_db(), _state_db()
     for path in (bus_path, state_path):
         if not path.exists():
             return {"ok": False, "error": f"transcript unavailable: {path.name} not found"}
-    if not member:
+    member_id = (member or "").strip()
+    if not member_id:
         return {"ok": False, "error": "member is required (a roster session id)"}
 
     try:
-        bus = sqlite3.connect(f"file:{bus_path.as_posix()}?mode=ro", uri=True)
-        state = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True)
+        bus = _open_bus()
+        state = _open_state()
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"transcript unavailable: {exc}"}
 
     try:
-        room = _room_of(bus, viewer)
-        if not room:
+        board = _board_state()
+        root_id = board.resolve_room(bus, "", eff_viewer)
+        if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
+
         owner_row = bus.execute(
-            "SELECT parent_session FROM swarms WHERE swarm_id=?", (room,)
+            "SELECT owner_session FROM scopes WHERE root_swarm_id=? AND depth=0 "
+            "ORDER BY created_ts ASC LIMIT 1",
+            (root_id,),
         ).fetchone()
-        owner = str(owner_row[0] or "") if owner_row else ""
-        if not viewer or viewer != owner:
+        if owner_row is None:
+            owner_row = bus.execute(
+                "SELECT owner_session FROM scopes WHERE scope_id=?",
+                (root_id,),
+            ).fetchone()
+        root_owner = str(owner_row["owner_session"] or "") if owner_row else ""
+        if not eff_viewer or eff_viewer != root_owner:
             return {
                 "ok": False,
                 "error": (
-                    "owner only: a lane's conversation is readable by the room's primary "
-                    "session, not by a member. Pass viewer=<the chat session that owns the room>."
+                    "owner only: a lane's conversation is readable only by the root swarm's "
+                    "owner_session."
                 ),
                 "source": "hermes state.db",
             }
+
+        req_scope = (scope_id or "").strip()
         row = bus.execute(
-            "SELECT child_session, role, role_kind, state, goal FROM roster"
-            " WHERE swarm_id=? AND child_session=?",
-            (room, member),
+            "SELECT r.child_session, r.role_name, r.role_profile, r.state, r.scope_id, "
+            "st.work_packet_json "
+            "FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+            "LEFT JOIN steps st ON st.scope_id=r.scope_id AND st.child_session=r.child_session "
+            "WHERE s.root_swarm_id=? AND r.child_session=? AND (?='' OR r.scope_id=?) "
+            "ORDER BY r.started_ts DESC LIMIT 1",
+            (root_id, member_id, req_scope, req_scope),
         ).fetchone()
         if row is None:
             return {"ok": False, "error": "that member is not in this room"}
-        name, kind, life, goal = row[1], row[2], row[3], row[4] or ""
+
+        name = str(row["role_name"] or "")
+        kind = str(row["role_profile"] or "")
+        life = str(row["state"] or "")
+        goal = ""
+        wp_raw = row["work_packet_json"]
+        if wp_raw:
+            try:
+                wp = json.loads(wp_raw)
+                if isinstance(wp, dict):
+                    goal = str(wp.get("objective") or wp.get("brief") or "")
+            except Exception:
+                goal = ""
+
         model_row = state.execute(
-            "SELECT model FROM sessions WHERE id=?", (member,)
+            "SELECT model FROM sessions WHERE id=?", (member_id,)
         ).fetchone()
         model = str(model_row[0] or "") if model_row else ""
-        limit = max(1, min(int(limit or 40), 120))
+
+        lim = max(1, min(int(limit or 40), 120))
         budget = max(2000, min(int(max_bytes or 120_000), 400_000))
         rows = list(
             state.execute(
-                "SELECT id, role, tool_name, content, tool_calls, timestamp FROM messages"
-                " WHERE session_id=? AND id>? ORDER BY id DESC LIMIT ?",
-                (member, int(after or 0), limit),
+                "SELECT id, role, tool_name, content, tool_calls, timestamp FROM messages "
+                "WHERE session_id=? AND id>? ORDER BY id DESC LIMIT ?",
+                (member_id, int(after or 0), lim),
             )
         )
         items = []
@@ -703,43 +844,50 @@ def transcript(
                 continue
             text = str(content or "")
             if not text and calls:
-                # An assistant turn that only called tools carries the intent in
-                # tool_calls, not in content — name them instead of showing blank.
                 try:
                     names = [
                         str((c.get("function") or {}).get("name") or "")
-                        for c in json.loads(calls) if isinstance(c, dict)
+                        for c in json.loads(calls)
+                        if isinstance(c, dict)
                     ]
-                    text = " → ".join(n for n in names if n)
+                    text = " -> ".join(n for n in names if n)
                 except Exception:
                     text = ""
             cap = 600 if role == "tool" else 4000
             text = text[:cap]
-            if spent + len(text) > budget:
+            encoded_len = len(text.encode("utf-8"))
+            if spent + encoded_len > budget:
                 cut = max(0, budget - spent)
                 if cut < 200:
                     truncated_by = "max_bytes"
                     break
                 text = text[:cut]
+                encoded_len = len(text.encode("utf-8"))
                 truncated_by = "max_bytes"
-            spent += len(text.encode("utf-8"))
-            items.append({
-                "id": int(mid),
-                "role": str(role or ""),
-                "tool": str(tool or ""),
-                "text": text,
-                "truncated": len(str(content or "")) > len(text),
-                "ts": ts,
-            })
+            spent += encoded_len
+            items.append(
+                {
+                    "id": int(mid),
+                    "role": str(role or ""),
+                    "tool": str(tool or ""),
+                    "text": text,
+                    "truncated": len(str(content or "")) > len(text),
+                    "ts": ts,
+                }
+            )
             if truncated_by:
                 break
-        head = int(state.execute(
-            "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (member,)
-        ).fetchone()[0])
+
+        head = int(
+            state.execute(
+                "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (member_id,)
+            ).fetchone()[0]
+        )
         return {
             "ok": True,
-            "swarm_id": room,
-            "member": member,
+            "swarm_id": root_id,
+            "scope_id": str(row["scope_id"]),
+            "member": member_id,
             "name": name,
             "kind": kind,
             "state": life,
@@ -766,6 +914,9 @@ def transcript(
     finally:
         try:
             bus.close()
+        except Exception:
+            pass
+        try:
             state.close()
         except Exception:
             pass

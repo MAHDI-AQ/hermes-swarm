@@ -1,38 +1,29 @@
 name: hermes-swarm
-version: "6.0.0"
-description: In-session cooperation bus for one delegate_task tree — the primary (chat) spawns one coordinator, the coordinator spawns up to five workers into one room per session; the primary is woken by its coordinator only and no worker may address it. Typed messages, a shared blackboard, exclusive work claims, planned spawn slots, lifecycle sleep/wake/retire with a grace window, a visible 6-child budget (1 coordinator + 5 workers), single-line wake-ups and a swarm digest. Delegation depth is 2. No daemon and no listener of its own — the desktop half reads the board through Hermes' own plugin API, in-process and read-only.
+version: "7.0.0"
+description: Fractal multi-agent orchestration for Hermes — explicit scopes (Tier A/B/C), role-profiled subagents, Python-driven verification/retry/refinery outer loops, atomic SQLite claims & evidence gates, and KV-cache-safe messaging across 8 flat hive_* tools.
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
 requires_hermes: ">=0.21.4"
 provides_tools:
-  - hive_post
-  - hive_inbox
-  - hive_read
-  - hive_trace
-  - hive_rename
-  - hive_plan
-  - hive_diff
-  - hive_board
-  - hive_claim
-  - hive_release
-  - hive_status
-  - hive_register
-  - hive_members
-  - hive_retire
-  - hive_wake
-  - hive_kill
-  - hive_close
-  - hive_brief
-  - hive_result
-  - hive_step
+  - hive_submit
   - hive_escalate
+  - hive_inbox
+  - hive_post
+  - hive_claim
+  - hive_scope
+  - hive_spawn
+  - hive_wake
 provides_hooks:
   - pre_tool_call
+  - post_tool_call
+  - transform_terminal_output
   - subagent_start
   - subagent_stop
-  - transform_tool_result
+  - pre_verify
   - pre_llm_call
+  - post_api_request
+  - api_request_error
   - post_compaction
 provides_commands:
   - swarm
