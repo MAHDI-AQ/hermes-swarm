@@ -219,6 +219,7 @@ def state_payload(conn: Any, swarm: str, viewer: str = "", feed_limit: int = FEE
         "wave": _bus.set_wave(conn, swarm),
         "steps": steps,
         "escalations": escalations,
+        "metrics": _bus.metrics(conn, swarm),
         # What needs a human, in one number, so the band can say it without a query.
         "awaiting": {
             "steps": waiting,

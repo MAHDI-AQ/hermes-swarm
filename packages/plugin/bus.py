@@ -2170,6 +2170,30 @@ def gate_check(conn: sqlite3.Connection, swarm_id: str, step: dict) -> dict:
         missing = [i for i in ids if i not in {int(r["slot_id"]) for r in rows}]
         ok = not waiting and not missing
         return {"ok": ok, "kind": kind, "need": f"waiting on steps {sorted(waiting + missing)}"}
+    if kind == "evidence":
+        # A command that actually ran, with the exit status it produced. This is
+        # the difference between "tests pass" as a sentence and as a fact: the
+        # event is written by the tool call, not by the lane's summary of it.
+        needle = str(spec.get("match") or spec.get("command") or "").strip()
+        want_ok = bool(spec.get("ok", True))
+        who = step.get("child_session") or ""
+        since = step.get("started_ts") or step.get("created_ts") or 0
+        sql = "SELECT target, status, ts FROM events WHERE swarm_id=? AND child_session=? AND ts>=?"
+        params: list = [swarm_id, who, since]
+        if needle:
+            sql += " AND (target LIKE ? OR tool LIKE ?)"
+            params += [f"%{needle}%", f"%{needle}%"]
+        if want_ok:
+            sql += " AND lower(status) IN ('ok','success','0','passed','done')"
+        row = conn.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone()
+        need = (
+            f"run {needle!r} and let the tool call be recorded"
+            if needle
+            else "run the command this step is about"
+        )
+        if want_ok:
+            need += " — it must exit clean; a failure is not evidence of success"
+        return {"ok": bool(row), "kind": kind, "need": need}
     if kind == "verdict":
         row = conn.execute(
             "SELECT 1 FROM messages WHERE swarm_id=? AND kind='verdict' AND upper(verdict)='PASS'"
@@ -2203,10 +2227,87 @@ def wave_blockers(conn: sqlite3.Connection, swarm_id: str) -> dict:
         if status in ("active", "waiting") or (status == "pending" and declared):
             open_steps.append({"id": int(step["slot_id"]), "role": step["role"], "status": status})
         elif status == "done" and declared:
-            ev = step_evidence(conn, swarm_id, step)
-            if not ev["artifacts"] and not ev["tool_calls"]:
-                unsupported.append({"id": int(step["slot_id"]), "role": step["role"]})
+            # A done step must be able to show the thing it promised, whatever
+            # kind of gate it declared. "Any tool call" was too generous: a lane
+            # could read a file and call that evidence that it ran the tests.
+            gate = gate_check(conn, swarm_id, step)
+            if not gate["ok"]:
+                unsupported.append(
+                    {
+                        "id": int(step["slot_id"]),
+                        "role": step["role"],
+                        "gate": gate.get("kind"),
+                        "need": gate.get("need", ""),
+                    }
+                )
     return {"open": open_steps, "unsupported": unsupported, "ok": not open_steps and not unsupported}
+
+
+def metrics(conn: sqlite3.Connection, swarm_id: str) -> dict:
+    """Counters and ratios a bus can honestly produce — and no quality claim.
+
+    Every number here is about coordination: who spoke, what was repeated, what
+    finished without evidence. None of it says the work was correct, so each
+    ratio is paired with the denominator that keeps it from flattering the
+    system. Read-only.
+    """
+    flush_events(conn)
+    steps = [dict(r) for r in conn.execute("SELECT * FROM slots WHERE swarm_id=?", (swarm_id,))]
+    done = [s for s in steps if (s["status"] or "") == "done"]
+    verified = 0
+    for step in done:
+        n = conn.execute(
+            "SELECT COUNT(*) AS n FROM artifacts WHERE swarm_id=? AND step_id=?",
+            (swarm_id, int(step["slot_id"])),
+        ).fetchone()
+        if int(n["n"] or 0):
+            verified += 1
+    events = conn.execute(
+        "SELECT child_session, tool, target FROM events WHERE swarm_id=?", (swarm_id,)
+    ).fetchall()
+    seen: dict[tuple[str, str, str], int] = {}
+    for e in events:
+        key = (e["child_session"], e["tool"], (e["target"] or "").lower())
+        seen[key] = seen.get(key, 0) + 1
+    repeats = sum(v - 1 for v in seen.values() if v > 1)
+    verdicts = conn.execute(
+        "SELECT upper(verdict) AS v, COUNT(*) AS n FROM messages"
+        " WHERE swarm_id=? AND kind='verdict' AND verdict IS NOT NULL AND verdict!=''"
+        " GROUP BY upper(verdict)",
+        (swarm_id,),
+    ).fetchall()
+    tally = {str(r["v"]): int(r["n"]) for r in verdicts}
+    passed, failed = tally.get("PASS", 0), tally.get("FAIL", 0)
+    messages = conn.execute(
+        "SELECT COUNT(*) AS n FROM messages WHERE swarm_id=?", (swarm_id,)
+    ).fetchone()
+    total_events = len(events)
+    return {
+        "steps": {
+            "total": len(steps),
+            "done": len(done),
+            "open": sum(1 for s in steps if (s["status"] or "") in ("active", "waiting", "pending")),
+            "failed": sum(1 for s in steps if (s["status"] or "") == "failed"),
+        },
+        # done without a result: the closest honest proxy for "claimed, not shown".
+        "unverified_completion_rate": round((len(done) - verified) / len(done), 3) if done else None,
+        "redundant_work_rate": round(repeats / total_events, 3) if total_events else None,
+        "verdict_fail_rate": round(failed / (passed + failed), 3) if (passed + failed) else None,
+        "messages_per_done_step": round(int(messages["n"]) / len(done), 1) if done else None,
+        "counts": {
+            "messages": int(messages["n"] or 0),
+            "tool_calls": total_events,
+            "artifacts": sum(
+                1 for _ in conn.execute("SELECT 1 FROM artifacts WHERE swarm_id=?", (swarm_id,))
+            ),
+            "verdicts_pass": passed,
+            "verdicts_fail": failed,
+        },
+        "note": (
+            "Coordination only: these prove how a wave ran, never whether the work was right. "
+            "done is self-reported, so read the unverified rate beside it."
+        ),
+    }
 
 
 def set_wave(

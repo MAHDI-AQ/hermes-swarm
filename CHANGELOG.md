@@ -46,6 +46,18 @@ tool keeps its job.
   allows 1 + 6 + 36. `swarm_max_members` (default 8, clamped 2–24, per-room
   override) counts every live member regardless of depth, and `delegate_task` is
   refused past it with the way forward named.
+- **Evidence means a command.** A gate of `{"kind":"evidence","match":"pytest"}` passes
+  only when an event the *tool call* wrote matches that command and exited clean.
+  "Tests pass" with no run behind it no longer completes a step, and a failing run
+  does not count. `hive_close` now refuses a done step whose declared gate does not
+  pass, naming the gate and what it wanted.
+- **Metrics, read-only and honest.** `metrics` rides in `/state`: steps done/total,
+  `unverified_completion_rate`, `redundant_work_rate`, `verdict_fail_rate`, and
+  `messages_per_done_step`, each with its denominator, plus a note that none of it
+  proves the work was right.
+- **The transcript is readable.** A lane's conversation is one row per item: tool
+  calls and long/JSON bodies collapse to a single line with a chevron and expand
+  on click, instead of pasting a 4 000-character blob into the pane.
 - **The panel shows the wave.** A **Steps** tab renders each step with its role,
   state and gate; the band gains a `⏳ N` pill when something is waiting on you.
   `/state` carries `waves`, `steps`, `escalations` and an `awaiting` count

@@ -210,6 +210,62 @@ def test_a_worker_may_not_move_someone_elses_step(tmp_path, monkeypatch):
     assert ok["ok"] is True
 
 
+# ── evidence is a command that ran, not a sentence ─────────────────────────
+
+
+def test_evidence_means_a_command_that_ran(tmp_path, monkeypatch):
+    """A lane cannot complete a step by saying the tests passed.
+
+    The gate reads the event the tool call wrote, so the only way through is to
+    run the command and let it be observed — and a failing run does not count.
+    """
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        _lane_on_step(conn, bus, gate=json.dumps({"kind": "evidence", "match": "pytest"}))
+
+        refused = json.loads(tools.hive_step({"action": "complete"}, session_id="lane-a"))
+        bus.record_event(conn, "chat-a", "lane-a", "terminal", "ls -la", "ok")
+        bus.flush_events(conn)
+        wrong_command = json.loads(tools.hive_step({"action": "complete"}, session_id="lane-a"))
+
+        bus.record_event(conn, "chat-a", "lane-a", "terminal", "pytest -q", "error")
+        bus.flush_events(conn)
+        failed_run = json.loads(tools.hive_step({"action": "complete"}, session_id="lane-a"))
+
+        bus.record_event(conn, "chat-a", "lane-a", "terminal", "pytest -q", "ok")
+        bus.flush_events(conn)
+        accepted = json.loads(tools.hive_step({"action": "complete"}, session_id="lane-a"))
+    finally:
+        conn.close()
+    assert refused["ok"] is False and "run 'pytest'" in refused["error"]
+    assert wrong_command["ok"] is False
+    assert failed_run["ok"] is False
+    assert accepted["ok"] is True and accepted["state"] == "done"
+
+
+def test_metrics_pair_done_with_what_was_never_shown(tmp_path):
+    """done_rate flatters a system that stops early, so it never travels alone."""
+    bus, conn = _bus(tmp_path)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        for role in ("a", "b"):
+            connector = bus.register_slot(conn, "chat-a", role, goal="x")
+            conn.execute("UPDATE slots SET gate=? WHERE slot_id=?", ('{"kind":"artifact"}', connector["slot_id"]))
+        bus.register_child(conn, "chat-a", "lane-a", "sa-1", "a", "goal", "leaf", "chat-a")
+        bus.claim_slot(conn, "chat-a", "lane-a", "a")
+        bus.artifact_add(conn, "chat-a", "lane-a", "result", "result", "done it", step_id=1)
+        conn.execute("UPDATE slots SET status='done' WHERE slot_id IN (1, 2)")
+        conn.commit()
+        m = bus.metrics(conn, "chat-a")
+    finally:
+        conn.close()
+    assert m["steps"]["done"] == 2
+    assert m["unverified_completion_rate"] == 0.5
+    assert m["messages_per_done_step"] == 0.0
+    assert "never whether" in m["note"]
+
+
 # ── close refuses an unfinished wave ───────────────────────────────────────
 
 
@@ -237,7 +293,7 @@ def test_close_refuses_a_done_step_with_nothing_behind_it(tmp_path, monkeypatch)
         conn.close()
     out = json.loads(tools.hive_close({}, session_id="chat-a"))
     assert out["ok"] is False
-    assert "no artifact" in out["error"]
+    assert "without what their gate asked for" in out["error"]
 
 
 def test_an_old_pending_plan_does_not_block_a_close(tmp_path, monkeypatch):

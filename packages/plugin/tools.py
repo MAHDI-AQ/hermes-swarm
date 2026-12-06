@@ -565,8 +565,11 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 )
             if blockers["unsupported"]:
                 parts.append(
-                    "done with no artifact and no tool call behind them: "
-                    + ", ".join(f"step {s['id']} ({s['role']})" for s in blockers["unsupported"][:6])
+                    "done without what their gate asked for: "
+                    + "; ".join(
+                        f"step {s['id']} ({s['role']}) — {s.get('need') or s.get('gate') or 'no evidence'}"
+                        for s in blockers["unsupported"][:4]
+                    )
                 )
             return _fail(
                 "close is refused while the wave is unfinished — " + "; ".join(parts)
