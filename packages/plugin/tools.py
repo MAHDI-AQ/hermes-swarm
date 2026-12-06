@@ -1540,6 +1540,16 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         # the clock is touched, so a reader (and the sleep sweep) agrees with the
         # host that this lane is running again.
         _bus.set_state(conn, swarm, member["child_session"], _bus.STATE_ACTIVE, status="active")
+        # A woken lane is being put back to work, so a step it failed comes back
+        # with it — via `pending`, which is the only legal move out of `failed`
+        # and is what bumps the attempt counter.
+        woken_step = _bus.step_for_session(conn, swarm, member["child_session"])
+        if woken_step and (woken_step.get("status") or "") == "failed":
+            try:
+                _bus.step_set_status(conn, swarm, int(woken_step["slot_id"]), "pending", "woken")
+                _bus.step_set_status(conn, swarm, int(woken_step["slot_id"]), "active", "woken")
+            except ValueError:
+                pass
         _bus.touch_member(conn, swarm, member["child_session"])
         call = {
             "name": "delegate_task",
