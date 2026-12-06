@@ -405,3 +405,26 @@ def test_wave2_leaf_bus_tamper_blocked_while_ro_select_allowed(env):
     # Read-only ?mode=ro SELECT inspection remains allowed
     ro_cmd = 'python -c "import sqlite3; c=sqlite3.connect(\'file:swarm_bus.db?mode=ro\', uri=True); print(c.execute(\'SELECT COUNT(*) FROM steps\').fetchone())"'
     assert init._on_pre_tool_call(tool_name="terminal", args={"command": ro_cmd}, session_id="coder_1") is None
+
+
+def test_wave3_norm_cmd_quote_insensitive_gate_eval(env):
+    _, conn = env
+    root = "sw_norm_cmd"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="A", vision_anchor="Norm", scope_id=root)
+    bus.roster_upsert(conn, root, "c1", role_name="c1", role_profile="coder", parent_session="coord")
+
+    # Quoted vs unquoted whitespace-normalized match
+    st1 = bus.step_create(conn, root, name="quoted-pass", role_profile="coder", evidence_cmd='python -m unittest discover -p "test_*.py"')
+    bus.step_claim_cas(conn, root, "c1", role_name="c1")
+    bus.evidence_record(conn, root, st1, 1, "c1", "python  -m   unittest discover -p test_*.py", 0, git_tree_sha="s1")
+    assert bus.gate_eval(conn, root, st1)["evidence_ok"] is True
+
+    # Non-zero exit code fails
+    st2 = bus.step_create(conn, root, name="nonzero-fail", role_profile="coder", evidence_cmd='python -m unittest discover -p "test_*.py"')
+    bus.evidence_record(conn, root, st2, 1, "c1", "python -m unittest discover -p test_*.py", 1, git_tree_sha="s2")
+    assert bus.gate_eval(conn, root, st2)["evidence_ok"] is False
+
+    # Wrong command fails
+    st3 = bus.step_create(conn, root, name="wrong-cmd", role_profile="coder", evidence_cmd="pytest -q")
+    bus.evidence_record(conn, root, st3, 1, "c1", "python -m unittest discover", 0, git_tree_sha="s3")
+    assert bus.gate_eval(conn, root, st3)["evidence_ok"] is False

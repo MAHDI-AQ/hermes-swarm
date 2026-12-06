@@ -1,22 +1,22 @@
 ---
 name: swarm-cooperation
 version: "7.0.0"
-description: "Coordinator & lead guide for hermes-swarm v7.0 explicit scopes, tiers, 8 tools, and 2-Fail Freeze"
+description: "Autonomous CEO -> CTO -> Manager -> Specialist Team orchestration guide for hermes-swarm v7.0"
 license: MIT
 ---
 
-# Swarm Cooperation (v7.0 Coordinator Guide)
+# Swarm Cooperation (v7.0 Autonomous Orchestration Guide)
 
 `hermes-swarm` runs explicit **scopes** (`scope_id`) backed by a Python outer loop (`loop_driver`).
-Leaves receive self-contained work packets (`swarm-leaf` only) — never instruct leaves to call `hive_status()` or spawn children.
+Whenever the user invokes `/swarm` or asks for a multi-role project build, act as **CEO (Primary)**: hold the vision, delegate execution to a `cto` (Tier C) or specialist leaves (Tier B), wait with `hive_wake`, and close the scope. **Never code leaf tasks yourself.**
 
-## 1. Execution Tiers
+## 1. Execution Tiers & Hierarchy
 
-| Tier | Shape | Use When | Verification / Merge |
+| Tier | Topology | Use When | Verification / Merge |
 |---|---|---|---|
-| **A** | 1–2 direct steps (fast) | Small/isolated task | Advisory claims (`warn`), optional verifier |
-| **B** | Root scope + `librarian`/`coder`/`verifier`/`refinery` | Standard multi-file feature or fix | Mandatory independent `verifier` (`PASS`/`FAIL`) + `refinery` merge; **refuse** claim conflicts |
-| **C** | Fractal tree (`cto` -> `manager` child scopes -> leaf steps) | Large multi-module effort | Each child scope verifies & emits a `ScopeDigest` (<=600 chars) up to its parent scope |
+| **A** | 1–2 direct leaf steps | Small isolated edit | Advisory claims (`warn`), optional verifier |
+| **B** | CEO -> `librarian` + parallel `coder`/`documenter` | Focused single-module build | Auto `verifier` (`PASS`/`FAIL`) + `refinery` (2+ mutators or worktree); **refuse** claims |
+| **C** | CEO -> `cto` -> `manager` child scopes -> leaf teams | Multi-module / full-system build | Child scopes verify & emit `ScopeDigest` (<=600 chars) up to parent |
 
 ## 2. The 8 Tools (3 Toolsets)
 
@@ -24,13 +24,13 @@ Leaves receive self-contained work packets (`swarm-leaf` only) — never instruc
   - `hive_submit(status, summary, step_id?, scope_id?, verdict?, files_changed?, evidence_refs?)`
   - `hive_escalate(action, question?, tried?, answer?, step_id?, scope_id?)`
   - `hive_inbox(scope_id?, channel?, limit?, since_seq?, advance?)`
-- **`swarm-collab`** (leads/coordinators: `cto`, `manager`):
+- **`swarm-collab`** (leads: `cto`, `manager`):
   - `hive_post(body, kind?, to?, channel?, scope_id?)` — `@name`, `@prefix`, `@#channel`, `@all`
   - `hive_claim(action, item?, ttl?, scope_id?)` — `claim | release | list`
-- **`swarm-manage`** (primary & leads):
-  - `hive_scope(action, scope_id?, tier?, goal?, constraints?, acceptance?, parent_scope_id?, max_members?, steps?, summary?, force?)` — `open | plan | status | close`
+- **`swarm-manage`** (CEO & leads):
+  - `hive_scope(action, scope_id?, tier?, goal?, constraints?, acceptance?, parent_scope_id?, steps?, summary?, force?)` — `open | plan | status | close`
   - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, acceptance_cmd?, depends_on?, model_tier?, requires_verdict?, durable?)`
-  - `hive_wake(target, action, message?, timeout_s?, scope_id?)` — `steer | continue | cancel | retire | wait` (pass `target="*"` with `wait` to block up to `timeout_s` 1–60s until a lane changes state)
+  - `hive_wake(target, action, message?, timeout_s?, scope_id?)` — `steer | continue | cancel | retire | wait`
 
 ## 3. Role Profiles
 
@@ -40,21 +40,19 @@ Leaves receive self-contained work packets (`swarm-leaf` only) — never instruc
 | `librarian`, `verifier` | No (read-only / test run) | `swarm-leaf`, `file`, `terminal` |
 | `coder`, `documenter`, `refinery` | Yes (scoped by `allowed_paths`) | `swarm-leaf`, `file`, `terminal` |
 
-## 4. Coordinator Workflow
+## 4. Autonomous CEO -> CTO -> Team Loop
 
-1. **Open scope**: `hive_scope(action="open", tier="B", goal="...", constraints="...", acceptance="...")` -> gets `scope_id`.
-2. **Plan steps (optional)**: `hive_scope(action="plan", scope_id=..., steps=[...])` with `depends_on` edges.
-3. **Scout first (Tier B/C)**: `hive_spawn(role_profile="librarian", ...)` to produce a `context_pack` of exact paths/symbols before coding.
-4. **Spawn coders**: `hive_spawn(role_profile="coder", allowed_paths=[...], acceptance_cmd="...", ...)` — concrete directory prefixes (including before globs like `dir/**`) are pre-bound in `claims`, `depends_on` is enforced, and Tier B/C coders default `requires_verdict=true`.
-5. **Outer loop handles verification**:
-   - On Tier B/C coder `subagent_stop`, `loop_driver` auto-spawns a fresh `verifier` (`child_session != coder` and `!= owner`), or retries/freezes if the child exited without submitting.
-   - On `verifier FAIL` (`attempt < 2`), `loop_driver` auto-spawns a fresh coder with the failure delta.
-   - **2-Fail Freeze**: On `attempt >= 2` failure, the step freezes (`waiting`) and escalates one scope up (`hive_escalate` to resolve or re-plan).
-   - Once all steps pass, `refinery` integrates when 2+ mutators or worktrees exist (single-coder non-worktree scopes emit a `ScopeDigest` directly), or `hive_scope(action="close")` checks all gates and compiles a `ScopeDigest` for the parent scope.
-6. **Live control & waiting**: Use `hive_wake(target="*", action="wait", timeout_s=30)` instead of `terminal("sleep ...")` to wait for background lanes, and `hive_wake(target, action="steer"|"continue"|"cancel"|"retire", message=...)` to direct them.
+1. **Open root scope**: `hive_scope(action="open", tier="C"|"B", goal="...", constraints="...", acceptance="...")` -> `scope_id`.
+2. **Delegate**:
+   - **Tier C**: `hive_spawn(role_profile="cto", objective="...", scope_id=...)` — CTO opens child scopes (`parent_scope_id`) or spawns `manager`s.
+   - **Tier B**: `hive_spawn(role_profile="librarian", ...)` to produce a `context_pack`, then parallel `coder`s with disjoint `allowed_paths` (`dir/**` pre-binds directory claims) and `documenter`s.
+3. **Wait cleanly**: `hive_wake(target="*", action="wait", timeout_s=60)` blocks until any step transitions (`done|waiting|failed|skipped`) or the scope closes.
+4. **Python outer loop**: On `subagent_stop`, `loop_driver` auto-spawns a fresh `verifier`, retries `FAIL`/crash with failure deltas (`attempt < 2`), freezes & escalates on **2-Fail Freeze**, and runs `refinery` when 2+ mutators or worktrees exist.
+5. **Close**: `hive_scope(action="close", scope_id=..., summary="...")` checks all gates and emits a `ScopeDigest` upward.
 
-## 5. Rules
+## 5. Pitfalls to Avoid
 
-- Pass explicit `scope_id` in nested scopes; omit only when operating in your own bound scope.
-- Never self-verify: `verdict_record` rejects the coder or scope owner.
-- `hive_close` / `hive_scope(action="close")` fails closed if any step is unfinished or lacks attempt-scoped `evidence` matching the current `git_tree_sha`.
+- **Quoteless `acceptance_cmd`**: write `python -m unittest discover -s tests -p test_*.py` (avoid shell quotes unless needed); leaves must run `acceptance_cmd` **after** their final file edit.
+- **No manual `sleep`**: never call `terminal("sleep ...")` — always use `hive_wake(target="*", action="wait", timeout_s=60)`.
+- **Fresh lane vs `continue`**: prefer spawning a fresh lane for new/retry work (`attempt=2` runs automatically); use `hive_wake(action="continue")` only to resume an idle member in its prior conversation.
+- **Never self-verify**: `verdict_record` rejects the coder or scope owner; leaves never call `hive_scope`/`hive_spawn`.

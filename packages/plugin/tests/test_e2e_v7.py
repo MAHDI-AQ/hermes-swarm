@@ -190,3 +190,54 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         tools.set_ctx(None)
         init._PLUGIN_CTX = None
         bus.close_pooled(db)
+
+
+def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess_ceo_prompts")
+    db = bus.db_path()
+    monkeypatch.setattr(tools, "_db_path", lambda: db)
+    loop_driver = load("loop_driver")
+
+    conn = bus.connect(db)
+    try:
+        sc = bus.scope_open(conn, root_swarm_id="sw_prompt", owner_session="sess_ceo_prompts", tier="C", vision_anchor="Prompt check", scope_id="sw_prompt")
+        sid = sc["scope_id"]
+        for role in ("cto", "manager"):
+            st = bus.step_create(conn, sid, name=f"{role}-step", role_profile=role, work_packet={"objective": f"Lead {role}"})
+            pkt = loop_driver.compile_work_packet(conn, sid, st)
+            assert "LEAD PLAYBOOK" in pkt
+            for kw in ("hive_scope", "hive_spawn", "hive_wake", "timed_out"):
+                assert kw in pkt
+            assert len(pkt) // 4 <= 1200
+
+        st_leaf = bus.step_create(conn, sid, name="leaf-step", role_profile="coder", work_packet={"objective": "Write x.py"})
+        leaf_pkt = loop_driver.compile_work_packet(conn, sid, st_leaf)
+        assert "LEAD PLAYBOOK" not in leaf_pkt
+        assert "hive_scope" not in leaf_pkt and "hive_spawn" not in leaf_pkt
+
+        # Root vs subagent prompt section
+        root_sec = init._system_prompt_section({"platform": "desktop"})
+        assert root_sec and len(root_sec) <= 1200
+        assert "CEO" in root_sec and "CTO" in root_sec
+        assert init._system_prompt_section({"platform": "subagent"}) == ""
+
+        # /swarm command: goal launches autonomous CEO->CTO kickoff; colon ref inspects scope status
+        ctx = FakePluginContext()
+        init.register(ctx)
+        kickoff = ctx.commands["swarm"]["fn"]("Build a multi-module tool")
+        assert "queued" in kickoff.lower()
+        assert any("CEO -> CTO" in msg for _, msg in ctx.injected)
+
+        # Scope status ref with colon resolves cleanly (does NOT queue another kickoff)
+        child = bus.scope_open(
+            conn, root_swarm_id="sw_prompt", parent_scope_id=sid, owner_session="cto", tier="B", vision_anchor="Sub", scope_id="sw-abc:12345678"
+        )
+        prev_len = len(ctx.injected)
+        status_out = ctx.commands["swarm"]["fn"](child["scope_id"])
+        assert len(ctx.injected) == prev_len
+        assert "sw-abc:12345678" in status_out
+    finally:
+        tools.set_ctx(None)
+        init._PLUGIN_CTX = None
+        bus.close_pooled(db)

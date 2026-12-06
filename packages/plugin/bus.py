@@ -362,6 +362,7 @@ def scope_close(conn: sqlite3.Connection, scope_id: str, closed_by: str, *, summ
     digest = _compile_scope_digest(scope, steps, summary or scope.get("summary") or "", verified)
     final_summary, now = (summary or "").strip() or digest, _now()
     conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=? WHERE scope_id=?", (now, closed_by or "", final_summary, scope_id))
+    conn.execute("DELETE FROM claims WHERE scope_id = ?", (scope_id,))
     parent_scope_id, digest_id = scope.get("parent_scope_id"), 0
     if parent_scope_id:
         art = artifact_add(conn, parent_scope_id, closed_by or scope.get("owner_session") or "scope", f"scope_digest:{scope_id}",
@@ -405,13 +406,9 @@ def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
         scope = scope_get(conn, scope_id)
         if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
             return False
-        if conn.execute("SELECT 1 FROM steps WHERE scope_id=? AND status IN ('pending','active','waiting','failed') LIMIT 1", (scope_id,)).fetchone():
-            return False
-        parent_id = scope.get("parent_scope_id")
-        if parent_id and conn.execute(
-            "SELECT 1 FROM artifacts WHERE scope_id=? AND type='scope_digest' AND name=? LIMIT 1",
-            (parent_id, f"scope_digest:{scope_id}"),
-        ).fetchone():
+        steps = step_list(conn, scope_id)
+        if any(s["status"] in ("pending", "active", "waiting", "failed") for s in steps) or any(
+                s["status"] != "skipped" and not gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps):
             return False
         return conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (scope_id,)).rowcount == 1
     return bool(_run_immediate(conn, _op))
@@ -458,28 +455,33 @@ def step_ready(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
     return [dict(r) for r in rows if r["status"] == "pending" and _deps_satisfied(r, smap)]
 
 def step_claim_cas(conn: sqlite3.Connection, scope_id: str, child_session: str, role_name: str = "",
-                   *, subagent_id: str | None = None, lane_key: str | None = None) -> dict[str, Any] | None:
+                   *, subagent_id: str | None = None, lane_key: str | None = None, step_id: int | None = None) -> dict[str, Any] | None:
     """Atomically claim a ready pending step under BEGIN IMMEDIATE."""
     if not child_session:
         raise ValueError("child_session is required")
-    wanted = (role_name or "").strip().lower()
+    wanted, target_step = (role_name or "").strip().lower(), int(step_id) if (step_id is not None and int(step_id) > 0) else 0
     def _op() -> dict[str, Any] | None:
         rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
         smap = {int(r["step_id"]): str(r["status"]) for r in rows}
         ready = [r for r in rows if r["status"] == "pending" and _deps_satisfied(r, smap)]
         if not ready:
             return None
-        has_pinned_subagent = bool(subagent_id and any((r["subagent_id"] or "") == subagent_id for r in rows if r["status"] == "pending"))
-        chosen = next((r for r in ready if subagent_id and (r["subagent_id"] or "") == subagent_id), None)
-        if chosen is None and has_pinned_subagent:
-            return None
-        if chosen is None and lane_key:
-            chosen = next((r for r in ready if (r["lane_key"] or "") == lane_key), None)
+        if target_step:
+            chosen = next((r for r in ready if int(r["step_id"]) == target_step), None)
             if chosen is None:
                 return None
-        if chosen is None and wanted:
-            chosen = next((r for r in ready if str(r["name"] or "").strip().lower() == wanted), None) or next((r for r in ready if str(r["role_profile"] or "").strip().lower() == wanted), None)
-        chosen = chosen or ready[0]
+        else:
+            has_pinned_subagent = bool(subagent_id and any((r["subagent_id"] or "") == subagent_id for r in rows if r["status"] == "pending"))
+            chosen = next((r for r in ready if subagent_id and (r["subagent_id"] or "") == subagent_id), None)
+            if chosen is None and has_pinned_subagent:
+                return None
+            if chosen is None and lane_key:
+                chosen = next((r for r in ready if (r["lane_key"] or "") == lane_key), None)
+                if chosen is None:
+                    return None
+            if chosen is None and wanted:
+                chosen = next((r for r in ready if str(r["name"] or "").strip().lower() == wanted), None) or next((r for r in ready if str(r["role_profile"] or "").strip().lower() == wanted), None)
+            chosen = chosen or ready[0]
         cur = conn.execute("UPDATE steps SET status='active', child_session=?, subagent_id=?, started_ts=COALESCE(started_ts, ?) WHERE scope_id=? AND step_id=? AND status='pending'",
                            (child_session, subagent_id, _now(), scope_id, int(chosen["step_id"])))
         return step_get(conn, scope_id, int(chosen["step_id"])) if cur.rowcount == 1 else None
@@ -639,6 +641,9 @@ def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, 
         return v == "PASS"
     return False
 
+def _norm_cmd(text: Any) -> str:
+    return " ".join(re.sub(r"""["'`]""", "", str(text or "")).split())
+
 def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any]:
     """Evaluate step gate strictly scoped to current attempt and git_tree_sha."""
     step = step_get(conn, scope_id, step_id)
@@ -652,15 +657,14 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
     expected_sha = (delta["git_tree_sha"] if delta else "") or ""
     ev_rows = conn.execute("SELECT git_tree_sha, meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='evidence' ORDER BY id DESC",
                            (scope_id, int(step_id), attempt)).fetchall()
-    need_cmd = (step.get("evidence_cmd") or "").strip()
-    evidence_ok, ev_reason = True, ""
-    if need_cmd or ev_rows:
+    need_norm, evidence_ok, ev_reason = _norm_cmd((step.get("evidence_cmd") or "").strip()), True, ""
+    if need_norm or ev_rows:
         evidence_ok = False
         for r in ev_rows:
             meta = _parse_meta(r["meta_json"])
             if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
                 continue
-            if need_cmd and need_cmd not in str(meta.get("command") or ""):
+            if need_norm and need_norm not in _norm_cmd(meta.get("command") or ""):
                 continue
             if expected_sha and (r["git_tree_sha"] or "").strip() != expected_sha:
                 continue
@@ -668,14 +672,12 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
             break
         if not evidence_ok:
             ev_reason = f"missing valid exit=0 evidence for attempt {attempt}" + (f" matching tree {expected_sha[:8]}" if expected_sha else "")
-
     verdict_ok = _has_valid_verdict(conn, scope_id, step, attempt) if int(step["requires_verdict"] or 0) else True
     verdict_reason = "" if verdict_ok else f"missing PASS verdict for attempt {attempt}"
     reasons = [x for x in (ev_reason, verdict_reason) if x]
     return {"ok": evidence_ok and verdict_ok, "step_id": int(step_id), "attempt": attempt, "status": step["status"],
             "evidence_ok": evidence_ok, "verdict_ok": verdict_ok, "expected_tree_sha": expected_sha,
             "reason": "; ".join(reasons) if reasons else "verified"}
-
 
 # ── Messages, Mentions & Bounded Inbox ───────────────────────────────────────
 def _roster_names(conn: sqlite3.Connection, scope_id: str) -> dict[str, str]:
