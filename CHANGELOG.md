@@ -46,6 +46,13 @@ tool keeps its job.
   allows 1 + 6 + 36. `swarm_max_members` (default 8, clamped 2–24, per-room
   override) counts every live member regardless of depth, and `delegate_task` is
   refused past it with the way forward named.
+- **The panel shows the wave.** A **Steps** tab renders each step with its role,
+  state and gate; the band gains a `⏳ N` pill when something is waiting on you.
+  `/state` carries `waves`, `steps`, `escalations` and an `awaiting` count
+  (`steps`, `escalations`, `mine`, `total`) — additive keys, same payload
+  version, so an older client is unaffected.
+- **`POST /resolve`.** The human's end of the ladder: owner-only, rate-limited,
+  audited, and it wakes the lane that asked.
 - **Tools by rank.** `swarm-bus` (14 tools: post, inbox, read, trace, diff,
   board, claim, release, status, members, brief, result, step, escalate) for
   every member; `swarm-manage` (7: register, retire, wake, close, plan, kill,
