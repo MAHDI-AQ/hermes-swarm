@@ -1,106 +1,58 @@
 # BOARD API — what the desktop half consumes
 
-The plugin owns the socket; the board owns the pixels. Two files matter:
+The gateway is the socket; the board owns the pixels. Three files matter:
 
-- `packages/plugin/board_server.py` — the server (stdlib, daemon thread, `127.0.0.1`, port 0).
-- `packages/plugin/tools.py` / `bus.py` — the data these routes read.
+- `packages/plugin/dashboard/plugin_api.py` — the routes, mounted by Hermes at
+  `/api/plugins/hermes-swarm/…`.
+- `packages/plugin/board_state.py` — the payload those routes return.
+- `packages/plugin/bus.py` — the store they read.
 
-## Starting it
+## Where it lives
 
-```python
-from hermes_plugins.hermes_swarm import board_server
-info = board_server.start()      # {"ok", "port", "pid", "token", "canvas_url", "state_url", …}
-board_server.stop()
-```
+The plugin opens **no port of its own**. It used to run a second loopback
+listener with a per-start token, a port file and an idle timer; the gateway is
+already an authenticated HTTP surface bound to the profile, so a second one was
+another thing to secure, reap and explain for the same document. Everything
+below is relative to `/api/plugins/hermes-swarm`.
 
-The plugin only auto-starts it when `plugins.entries.<plugin>.board_server: true`;
-otherwise nothing is listening and no port is published. For browser work:
-`python packages/plugin/board_server.py --dev`.
+Nothing needs starting, configuring or granting: enable the plugin, open a chat
+that has a swarm, and the pane reads its room.
 
-`start()` writes `board_server.json` next to `swarm_bus.db` in the plugin data dir
-(`%LOCALAPPDATA%\hermes\plugin-data\swarm-bus\`) atomically — sibling temp file,
-fsync, `os.replace` — and `stop()` removes it:
+## Security
 
-```json
-{
-  "ok": true, "host": "127.0.0.1", "port": 51873, "pid": 12345,
-  "token": "<43-char url-safe secret, fresh per start>",
-  "base": "http://127.0.0.1:51873",
-  "canvas_url": "http://127.0.0.1:51873/canvas?k=<token>",
-  "state_url":  "http://127.0.0.1:51873/state?k=<token>",
-  "events_url": "http://127.0.0.1:51873/events?k=<token>",
-  "started_at": "2026-12-04T01:40:00+03:00", "version": 2
-}
-```
+1. **The gateway's own authentication.** The pane reaches these routes the way
+   it reaches anything else in Hermes. There is no anonymous listener on the
+   machine to scan for.
+2. **A scoped read.** `/state?swarm=<other room>` is refused unless the viewer
+   is that room's primary and says `owner=1`. A viewer with no room gets
+   `ok:false` — never a fall-through to somebody else's board.
+3. **An owner-only write door.** `POST /say|/release|/retire|/close` act as the
+   room's primary (rate-limited, audited). A member session is refused by name.
+4. **Read-only by construction.** The store is opened
+   `file:…?mode=ro`; no route advances a cursor or writes a row, so a board left
+   open never eats the owner's mail.
 
-**A port file can outlive the process that wrote it.** Before using it, `GET
-/health` and compare its `pid` (and, cheaply, its `started_at`) with the file's:
-a matching port with a different pid is somebody else's server, and a matching
-pid with no answer is a dead one. Do not trust the file alone.
-
-## Security: loopback is reachability, not a boundary
-
-Any page in any browser can scan `127.0.0.1` for open ports, so a random port
-authenticates nothing. Three things do:
-
-1. **A per-start token.** Every route (`/state`, `/canvas`, `/health`,
-   `/events`) requires it, as `?k=<token>` or `X-Swarm-Token: <token>`; no
-   token or a wrong one is `403 {"ok": false, "error": "token required …"}`.
-   `secrets.token_urlsafe(32)`, minted in `start()`, published in
-   `board_server.json` and in every returned URL, compared with
-   `secrets.compare_digest`, dead when the process is.
-2. **No CORS, ever.** No `Access-Control-Allow-*` header is sent for any
-   origin, `Origin: null` included. A sandboxed frame on another site can send
-   the request but cannot read the answer.
-3. **No framing.** `/canvas` answers `X-Frame-Options: SAMEORIGIN` and
-   `Content-Security-Policy: frame-ancestors 'self'`, so the page cannot be
-   clickjacked into a foreign frame.
-
-On top of that the `Host` header must be exactly a loopback name
-(`127.0.0.1`, `localhost`, `[::1]`), optionally with one numeric port. A
-comma- or whitespace-joined list (`127.0.0.1:51873, evil.com`), a second colon
-or a non-numeric port is refused with `403` — that is the DNS-rebinding guard,
-parsed with `partition`, not `rsplit`, so a smuggled list has nowhere to hide.
-
-The token rides in the URL, so a `canvas_url`/`state_url` is a credential: do not
-paste one into a chat, a log or an issue. It expires with the process; restarting
-invalidates every old link.
-
-Read-only by construction: nothing here advances a cursor or writes a row, so
-the board can sit open without eating the owner's mail.
+`/transcript` reads Hermes' own `state.db`, so it answers only the room's parent
+session, hides tool rows unless `include_tools=true`, and caps the whole answer
+at `max_bytes`. `/telemetry` reads `session_model_usage` for the room's sessions
+and never invents a context-window figure Hermes does not store.
 
 ## Routes
 
-Every route takes `?k=<token>` (or `X-Swarm-Token`). All responses are
-`Cache-Control: no-store`.
-
 | route | body |
 |---|---|
-| `GET /canvas` | The board page itself — `packages/board/index.html`, served byte-for-byte. `HERMES_SWARM_BOARD_HTML` overrides the path. **Dev/browser surface only**: the desktop half does not embed it (see "The desktop half's door"). The page forwards its own `?k=` to `/state` and `/events`. |
-| `GET /state` | JSON below. Query: `swarm=<id-or-suffix>` (default: the viewer's own room — the newest room in the profile is served only for a read that names no `viewer`, i.e. the bare canvas page), `viewer=<session>` (default: room parent). |
-| `GET /events` | `text/event-stream`: `retry: 3000`, then one `state` frame (`{ok, v, generated_at, swarm, head, active, members, counts}`) whenever the room's head seq moves, plus a `: ping` comment every 15 s. A change signal, never rows: the page re-reads `/state` on a head change. |
-| `GET /health` | `{ok, pid, port, started_at, version}` — no database read. `pid`/`started_at` are what a consumer compares against the port file. |
+| `GET /state` | The board: JSON below. Query `viewer=<session>` (the composer's session; without it the newest room is served, which is only right for a bare page), `swarm=<id-or-suffix>` (scoped, see above), `owner=1`. |
+| `GET /canvas` | `{ok, url, state_url, events_url, version}` — where the same board lives as one HTML page, built from the request's own base URL. The desktop hands `url` to `openExternal`. |
+| `GET /canvas.html` | `packages/board/index.html`, served byte-for-byte on the same origin. The page derives its own base path and reads `/state` and `/events` relative to it. |
+| `GET /events` | `text/event-stream`: `retry: 3000`, then one `state` frame (`{ok, v, generated_at, swarm, head, active, members, counts}`) whenever the room's head seq moves, plus a `: ping` comment every 15 s. A change signal, never rows. A host that cannot stream answers `{ok:false, error: "…poll /state"}` and the pane polls. |
+| `GET /transcript` | One lane's conversation, owner only (see above). |
+| `GET /telemetry` | Token economy for the room, joined to `session_model_usage`. |
+| `POST /say` | `{viewer, to, kind, body}` — the owner speaks into the room as its primary. |
+| `POST /release`, `/retire`, `/close` | The panel's other owner actions; `/close` keeps the verdict gate. |
 
 `/events` builds its counts from the same `bus.status(swarm, sweep_claims=False)`
 pass that `/state` uses, so a frame and the page can never quote different
-numbers; neither route writes, and the stream holds no write transaction.
-
-`HEAD` is answered on every route (same status, no body). `OPTIONS` is `405`
-with `Allow: GET, HEAD` — there is no CORS to preflight.
-
-## The desktop half's door
-
-`plugin.js` never embeds the canvas and never dials this server directly. It
-calls `ctx.rest('/state')`, which the gateway routes to
-`packages/plugin/dashboard/plugin_api.py` (`/api/plugins/<name>/state`). That
-module reads the port file above and makes one loopback GET carrying the
-published `?k=` token; it never starts a socket itself. With no port file, a
-health check that fails, or a token the server rejects, `/state` answers
-`{ok: false, error}` and the desktop shows an `EmptyState`.
-
-`GET /canvas` through the same proxy exists for browser work only; nothing in
-`packages/desktop` mounts it in a frame.
-
+numbers; neither route writes.
 
 ## `GET /state`
 
@@ -142,7 +94,7 @@ health check that fails, or a token the server rejects, `/state` answers
 }
 ```
 
-`v` is `board_server.API_VERSION`; `packages/plugin/tests/test_versions.py`
+`v` is `board_state.API_VERSION`; `packages/plugin/tests/test_versions.py`
 fails if this document and the server disagree.
 
 Notes for the UI:

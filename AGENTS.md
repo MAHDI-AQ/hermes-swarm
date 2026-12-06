@@ -1,7 +1,7 @@
 # hermes-swarm-native — agent instructions
 
 A Hermes-native swarm: coordinator is the chat agent, `delegate_task` is the spawn, the board is SQLite, the desktop
-half is a Hermes desktop plugin. **Never** import, modify or depend on `MAHDI-AQ/antigravity-hermes-bridge` — that
+half is a Hermes desktop plugin. **Never** import, modify or depend on `antigravity-hermes-bridge` — that
 project bridges Antigravity and is out of scope here.
 
 ## Commands

@@ -3,8 +3,9 @@
 Buildable spec for one self-contained HTML document, rendered either with `::preview{file=…}` (single file, no
 network) or served by the plugin's loopback server at `/canvas` for browser work (`docs/BOARD-API.md`). The Hermes
 desktop plugin does **not** embed it: `packages/desktop/plugin.js` renders the board natively from the proxied
-`/state` (no frame, no `/canvas` mount). Source of truth for the markup: `hermes-swarm/packages/antigravity-plugin/sidecars/hive_board/ui/{index.html,
-app.js,hive.js,styles.css}` and `main.mjs`; data contract: `plugins/swarm-bus/{tools.py,bus.py}`.
+`/state` (no frame, no `/canvas` mount). Source of truth for the markup: the Antigravity swarm's sidecar board
+UI (its `index.html`, `app.js`, `hive.js`, `styles.css` and `main.mjs`); data contract: that project's `swarm-bus`
+store and tools.
 Every row below was read from that code — line refs are the evidence, not decoration.
 
 ## 1. Feature inventory → bus field
@@ -85,7 +86,7 @@ below 760 px the rail collapses under the feed as three chip rows.
   "messages": [{ "id": 41, "sender": "agent-java ab12cd34", "role": "agent-java",
                  "kind": "finding", "subject": "Collation cast needed", "body": "…",
                  "to": null, "ts": 1764800100.0 }],
-  "claims": [{ "item": "cok_java/src/…/Handler.java", "holder": "agent-java ab12cd34", "expires_in": 512 }],
+  "claims": [{ "item": "src/main/java/…/Handler.java", "holder": "agent-java ab12cd34", "expires_in": 512 }],
   "notes": [{ "key": "departed:cd34ab12", "preview": "[agent-db] done: 4 tables verified",
               "updated_by": "…cd34ab12", "ts": 1764800200.0 }]
 }
@@ -100,7 +101,7 @@ below 760 px the rail collapses under the feed as three chip rows.
 FROM messages WHERE swarm_id=? ORDER BY id DESC LIMIT 200` (then reverse) + `bus.open_claims` + `bus.note_list` +
 `SELECT MAX(last_read) FROM cursors WHERE swarm_id=? AND child_session=?` (one cursor per channel; the `*` row is the
 unfiltered read). **Never** call `bus.inbox` — it advances the cursor and would silently mark the owner's mail read. Write one HTML file under
-`$LOCALAPPDATA/hermes/cache/scratch/board-<short>-<epoch>.html` and return `::preview{file=<path>}` plus one line
+`$HERMES_HOME/cache/scratch/board-<short>-<epoch>.html` and return `::preview{file=<path>}` plus one line
 of text (`4 members · 3 active · 47 msgs · 3 unread · 2 claims`). Telemetry strip = those five counters; the bus
 records no token/TPS/CTX value and none may be invented.
 
@@ -119,7 +120,7 @@ records no token/TPS/CTX value and none may be invented.
 ## 7. Desktop hosting
 
 **Reference-derived, not what we ship.** The reference sidecar serves `/swarm` with an injected payload, ETag/`304`
-and `?after=` replay. Ours is `board_server.py`: `GET /canvas` (static `packages/board/index.html`, token-gated,
+and `?after=` replay. Ours is the gateway's `GET /canvas.html` (static `packages/board/index.html`, same origin,
 not framable), `GET /state` (the payload, `no-store`, no ETag), `GET /events` (counts only, no replay — the page
 re-reads `/state`). The desktop renders natively and never mounts the page. Wire details: `docs/BOARD-API.md`.
 

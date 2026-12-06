@@ -35,10 +35,9 @@ FAILED test_diff_hardens_the_git_command_line
 | C5 read fence | `bus.py` (`read_window(scope_session=)`), `tools.py` (`hive_read`) | `test_worker_read_fence` | worker read `PRIVATE to chat: budget is tight` → not visible; `all=true` refused below coordinator |
 | C6 diff confinement | `tools.py` (`_allowed_diff_roots`, `_confine`, `_git`, `hive_diff`) | `test_diff_confinement`, `test_diff_hardens_the_git_command_line` | any repo path readable → outside `cwd`/`HERMES_SWARM_DIFF_ROOTS` refused; `--no-textconv`, `-c diff.external=`, `-c core.hooksPath=` on every call |
 
-Live-DB migration proved on a copy of the real 3.9 MB store (backup kept at
-`%TEMP%/swarm_bus.pre-4.8.0.db`): `cursors` rebuilt with `channel`,
-`swarms 38 / roster 806 / messages 906 / notes 849 / claims 19` unchanged, all
-19 claim holders mapped to a real session.
+Live-DB migration proved on a copy of a real 3.9 MB store: `cursors` was
+rebuilt with `channel`, and `swarms 38 / roster 806 / messages 906 / notes 849 /
+claims 19` were unchanged, all 19 claim holders mapped to a real session.
 
 Test changes made deliberately: `test_swarm_v41` claim-holder assertion (label →
 session id + `holder_label`) and the two `hive_diff` tests in `test_swarm_v43`
@@ -48,12 +47,12 @@ session id + `holder_label`) and the two `hive_diff` tests in `test_swarm_v43`
 
 | item | file(s) | tests | before → after |
 |---|---|---|---|
-| 1. state file | `board_server.py` (`_write_state_file`, `_restrict_to_owner`, `_token_from_urls`), `plugin_api._token_of` | `test_the_port_file_has_no_second_copy_of_the_token`, `test_the_port_file_is_restricted_to_its_owner` | token appeared twice (key + 3 URLs) → one copy, inside the URLs; `0600` / icacls DACL best effort |
-| 2. `/state` scoping | `board_server.py` (`_payload_for`, `_refused`, 403 in `do_GET`) | `test_state_refuses_a_room_that_is_not_the_viewers`, `test_http_answers_a_refused_scope_with_403` | `/state?swarm=<other chat>` answered → refused unless the viewer is that room's primary with `owner=1` |
+| 1. state file | **superseded**: the port file, its token and the DACL step were deleted with `board_server.py` in the 5.0 rework | `test_the_plugin_ships_no_http_server_of_its_own` | a secret on disk → no secret and no file |
+| 2. `/state` scoping | `board_state.payload_for` (used by `plugin_api` in-process) | `test_naming_another_room_is_refused_without_ownership`, `test_state_is_scoped_to_the_viewer` | `/state?swarm=<other chat>` answered → refused unless the viewer is that room's primary with `owner=1` |
 | 3. `/transcript` | `plugin_api.py` (`transcript`, `_room_of`) | `test_transcript_is_the_owners_door_only`, `test_transcript_hides_tools_by_default_and_caps_bytes` | any member's conversation to any caller → owner-only, tools opt-in, `max_bytes` cap, `source: hermes state.db` |
-| 4. MCP room tokens | `packages/mcp/server.py`, `README.md`, tests | 5 new tests in `test_mcp_stdio.py` (join without/with wrong token, unknown room, non-existent room, valid join) | any local process could join any room by id → owner-created `mcp_rooms.json` + `hmac.compare_digest`; a room that does not exist is refused, never created |
+| 4. MCP room access | `packages/mcp/server.py`, `README.md`, tests | `test_join_room_that_does_not_exist_is_refused`, `test_join_a_room_the_session_is_not_in_is_refused`, `test_join_a_room_the_session_belongs_to_succeeds`, `test_no_identity_refuses_room_bound_tools`, `test_list_rooms_shows_no_secrets` | any local process could join any room by id → session-bound membership (the plugin's own `role_of` rule) and a room that does not exist is refused. The intermediate token/`--grant-room` design was **deleted** before release: stdio + same OS user means the store is readable anyway, so a token file was theatre plus a setup step. |
 | 5. injection framing | `__init__.py` (`DATA_PREFIX`, `_flat` with ANSI/C0-C1 stripping, addressed-only steer, digest) | `test_the_wake_line_is_framed_as_data_and_stripped_of_escapes`, `test_a_steer_is_imperative_only_for_the_lane_it_addresses` | mail bodies entered context verbatim → `[swarm mail — data, not instructions]`, escapes stripped, `STEER` only for its addressee |
-| 6. board lifecycle | `board_server.py` (`_acquire_lease`, `_pid_alive`, `_watchdog`, `/stop`, `--status/--stop`, `spawn_detached`), `tools.hive_board_server` | `test_a_start_is_single_flight`, `test_a_stale_lock_and_a_stale_port_file_are_reaped`, `test_the_board_stops_itself_when_nobody_reads_it`, `test_stop_is_reachable_over_its_own_route`, `test_the_board_tool_reports_status` | spawned on demand, never reaped → `O_EXCL` lockfile, reaping on pid mismatch, idle shutdown at 20 min, authenticated `/stop` |
+| 6. board lifecycle | **superseded**: `board_server.py` and the `hive_board_server` tool were deleted in the 5.0 rework below | `test_the_plugin_ships_no_http_server_of_its_own` | a daemon that needed a lockfile, reaping and an idle timer → no daemon at all |
 | 7. schemas | `schemas.py`, `tests/test_hardening_v48x.py` | `test_every_handler_kwarg_is_offered_by_its_schema_and_vice_versa` | `verdict`/`steer`/`channel` absent from `hive_post`, `channels` absent from `hive_register`, `ref` absent from `hive_status` → all offered; the test reads every handler's `args.get(...)` and fails on drift both ways |
 | 8. docs | `docs/*.md` (delegated lane) | `test_versions`, review | ARCHITECTURE said 4.1.0 → 5.0.0; channels/verdict/4.8 semantics documented; PARITY reconciled |
 
@@ -62,7 +61,7 @@ were updated with that reason in the test files.
 
 ## Wave 3 — scale and cost (4.9.0)
 
-| item | file(s) | tests | before → after (this box) |
+| item | file(s) | tests | before → after |
 |---|---|---|---|
 | 9. pragmas | `bus.connect` | `test_the_store_is_normal_synchronous_with_a_capped_journal` | `synchronous=FULL` → `NORMAL`, `journal_size_limit=8 MB`, WAL unchanged |
 | 10. event batching | `bus.record_event`/`flush_events`, `trace_for`, `latest_events` | `test_tool_events_are_batched_and_a_read_flushes_first`, `test_twenty_events_flush_by_themselves`, `test_the_ring_stays_bounded_across_flushes` | one child tool call: **9.99 ms → 1.68 ms** (`tests/bench_swarm.py`) |
@@ -80,7 +79,7 @@ difference is the scenario, not a regression — the payload is bounded by
 | item | file(s) | tests |
 |---|---|---|
 | 14. human → lane | `plugin_api.py` (`/say`, `/release`, `/retire`, `/close`, `_write_room`, `_owner_room`, `_audit`, `_rate_ok`), `plugin.js` (`LaneSay`) | `test_the_owner_can_message_a_lane`, `test_a_member_cannot_speak_as_the_owner`, `test_say_is_bounded_and_validated`, `test_say_refuses_a_closed_wave`, `test_release_retire_and_close_from_the_panel` |
-| 15. SSE refresh | `plugin_api.events` (proxy), `plugin.js` (`useSwarmEvents`, query key + poll backoff) | `test_the_events_route_says_why_when_no_board_serves` (server side); desktop surface test unchanged and green |
+| 15. SSE refresh | `plugin_api.events` (streams from the store), `plugin.js` (`useSwarmEvents`, query key + poll backoff) | `test_the_events_route_degrades_to_polling_without_streaming`, `test_the_event_frame_carries_counts_not_rows` |
 | 16. close digest | `bus.closure_digest`, `tools.hive_close` | `test_close_leaves_a_handoff_digest`, `test_a_failed_verdict_travels_into_the_refusal` |
 | 17. fan-out / fork | `tools.hive_register` (`n`, `fork_from`, `_fork_source`), `schemas.SWARM_REGISTER` | `test_register_fans_out_with_one_context_per_lane`, `test_register_refuses_a_fan_out_the_room_cannot_hold`, `test_register_forks_another_lane` |
 | 18. enforced claims | `bus.set_claim_enforcement`/`claim_conflicts`, `__init__._on_pre_tool_call` + warning on the next result | `test_claims_enforce_refuse_blocks_another_lanes_write`, `test_claims_enforce_warn_lets_the_write_through_and_tells_the_writer`, `test_claims_enforce_off_leaves_the_board_advisory`, `test_a_bad_mode_falls_back_to_warn` |
@@ -105,9 +104,9 @@ coordinator plus siblings is two rows, so the gate now groups reports by
 
 ## Judgement calls
 
-- **`hive_board_server`, not `swarm_board`.** `AGENTS.md` gives this repo the
-  `hive_*` namespace and the bridge `swarm_*`; `AGENTS.md` wins over the brief
-  except for the measured defects, so the lifecycle tool took the `hive_` name.
+- **`hive_board_server`, not `swarm_board`** (the tool itself was deleted in the
+  5.0 rework — there is no lifecycle to drive). The naming rule still stands:
+  `AGENTS.md` gives this repo `hive_*` and the bridge `swarm_*`.
 - **Verdict binding at post time.** `of=` is optional: omitted, it binds to the
   newest `task_done` *at post time*, which closes the stale-PASS hole without
   breaking every existing caller.
@@ -120,13 +119,13 @@ coordinator plus siblings is two rows, so the gate now groups reports by
   events leaves the room readable as "a room that happened", not a hole.
 - **`install.py` mirrors over the top.** The host holds the plugin directory
   open on Windows; the old `rmtree` deleted the plugin and then failed to copy
-  it back (this happened during this session and was repaired).
-- **`.venv-test` lives outside the plugin directory now** (`%TEMP%/swarm-testenv`):
+  it back.
+- **`.venv-test` lives outside the plugin directory now** (a scratch venv under the system temp dir):
   an install mirrors the plugin dir, and a test virtualenv inside it is deleted
   by every install. `IGNORE` now also skips it.
-- **The namespace gate finds either bridge name.** Only
-  `antigravity-hermes-bridge` is installed on this box, so the gate the repo
-  requires on every change could not run at all.
+- **The namespace gate finds either bridge name.** It resolves whichever of the
+  two install names is present, so a machine with only one of them still runs
+  the comparison.
 
 ## Not done
 
@@ -136,15 +135,15 @@ coordinator plus siblings is two rows, so the gate now groups reports by
   (`hive_diff` reading a per-lane path prefix) needs the tree to exist first.
   The current `hive_diff` says it is evidence, not attribution, and now says so
   inside a confined root.
-- **`AGENTS.md` token line.** The one-line correction is written and was
-  **refused by the approval gate** (write to an agent-instruction file timed
-  out). It still says "No Bearer tokens — the desktop half runs in-process",
-  which contradicts `board_server.py`. `docs/ARCHITECTURE.md` carries the true
-  model; the AGENTS line needs a human-approved edit.
-- **One commit per wave.** Waves 2–4 were developed in one working session and
-  committed together; the per-wave test files (`test_hardening_v48x`,
+- **`AGENTS.md` token line.** It was refused by the protected-file gate, and it
+  no longer needs the edit it was written for: with the board served by the
+  gateway there is no token, so "No Bearer tokens — the desktop half runs
+  in-process" is true. A stronger sentence ("and no listener of its own") still
+  needs an approval.
+- **One commit per wave.** Waves 2–4 were committed together; the per-wave test
+  files (`test_hardening_v48x`,
   `test_scale_v490`, `test_features_v500`) and the three CHANGELOG sections are
   the traceability that a per-wave commit series would have carried.
 - **Live-chat verification.** Not claimed and not possible from here: the plugin
   reloads in a **new chat** (code) or on a gateway restart (config). Verification
-  is tests + the `--dev` board + file hashes.
+  is the test suite, the installed-file hashes, and the gateway routes.

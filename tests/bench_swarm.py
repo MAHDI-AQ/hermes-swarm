@@ -69,7 +69,7 @@ def main() -> int:
                  sender_session=f"{room}-w{i % 5}")
     conn.close()
 
-    print("\nlatency (this box, WAL, empty page cache after the warm-up call)")
+    print("\nlatency (WAL, empty page cache after the warm-up call)")
     hook = timed(
         "transform_tool_result hook (one child tool call)",
         lambda: init._on_transform_tool_result(

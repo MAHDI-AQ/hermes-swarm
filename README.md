@@ -3,7 +3,7 @@
 A swarm of agents inside one Hermes session: a primary, one coordinator it spawns, the specialists that coordinator
 spawns, a board they mail each other on, scope locks, and a desktop board you can watch.
 
-It is not the Antigravity bridge. `MAHDI-AQ/antigravity-hermes-bridge` connects Hermes workers to an Antigravity IDE
+It is not the Antigravity bridge. The `antigravity-hermes-bridge` project connects Hermes workers to an Antigravity IDE
 coordinator over MCP; this project has no Antigravity in it. Hermes is the whole system: the chat agent is the
 primary, `delegate_task` is the spawn, and the board is a SQLite file. `packages/mcp/` is an **optional** stdio MCP
 transport over that same board — eight tools for an external client (Claude Code, Cursor, another profile) to read
