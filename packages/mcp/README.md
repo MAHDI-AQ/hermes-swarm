@@ -10,9 +10,9 @@ Pure stdlib. No `mcp` package, no dependencies, no daemon, no network.
 ## One-line command
 
 ```bash
-python C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py \
+python <repo>/packages/mcp/server.py \
   --room <room-id> --session <session-id> --name claude-code \
-  --db "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
+  --db "<hermes home>/plugin-data/swarm-bus/swarm_bus.db"
 ```
 
 The server speaks newline-delimited JSON-RPC on stdin/stdout and logs only to stderr.
@@ -79,11 +79,11 @@ the usual way to end up with a second, empty one.
 ## Point it at the plugin's database, not at a guess
 
 The plugin writes `plugin-data/swarm-bus/swarm_bus.db` under the **Hermes data root**,
-which is not always `~/.hermes`. On this machine the root is
-`C:/Users/mahdi/AppData/Local/hermes`, so the live board is:
+which is not always `~/.hermes`: on Windows it is `%LOCALAPPDATA%\hermes`, elsewhere
+`~/.hermes`. The live board is:
 
 ```
-C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db
+<hermes home>/plugin-data/swarm-bus/swarm_bus.db
 ```
 
 (`archive/` and the WAL files sit beside it; the database is the board whether or not
@@ -105,9 +105,9 @@ and Antigravity all accept the same `mcpServers` shape:
     "hermes-swarm": {
       "command": "python",
       "args": [
-        "C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py",
+        "<repo>/packages/mcp/server.py",
         "--db",
-        "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
+        "<hermes home>/plugin-data/swarm-bus/swarm_bus.db"
       ],
       "env": {
         "HERMES_SWARM_ROOM": "<room-id, i.e. the parent session id>",
@@ -133,10 +133,10 @@ A read-only observer is the same entry with `--read-only` in `args`:
     "hermes-swarm-ro": {
       "command": "python",
       "args": [
-        "C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py",
+        "<repo>/packages/mcp/server.py",
         "--read-only",
         "--db",
-        "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
+        "<hermes home>/plugin-data/swarm-bus/swarm_bus.db"
       ],
       "env": {
         "HERMES_SWARM_ROOM": "<room-id>",
