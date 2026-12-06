@@ -248,6 +248,14 @@ def _steps_in_scope(conn: Any, scope_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _reopen_closing_scope(conn: Any, scope_id: str) -> None:
+    """Reopen a 'closing' (not permanently closed) scope for Wave 2+ steps."""
+    conn.execute(
+        "UPDATE scopes SET state = 'open' WHERE scope_id = ? AND state = 'closing' AND closed_ts IS NULL",
+        (scope_id,),
+    )
+
+
 def _create_step(
     conn: Any,
     scope_id: str,
@@ -265,6 +273,7 @@ def _create_step(
     extra_packet: dict[str, Any] | None = None,
 ) -> int:
     """Create a step via ``bus.step_create`` (signature-adapted) or direct SQL fallback."""
+    _reopen_closing_scope(conn, scope_id)
     profile = get_role_profile(role_profile)
     attempts = int(max_attempts if max_attempts is not None else profile.max_attempts)
     lane = (lane_key or name or profile.name).strip()
@@ -398,27 +407,49 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
 
     if profile.name == "verifier":
         output_schema = (
-            f"hive_submit(status='pass'|'fail', verdict='PASS'|'FAIL', "
+            f"hive_submit(status='done', verdict='PASS'|'FAIL', "
             f"step_id={step_id}, scope_id='{scope_id}', summary='...', evidence_refs=['<cmd>'])"
         )
     elif profile.name in ("cto", "manager"):
         output_schema = (
             f"Use hive_scope/hive_spawn/hive_wake inside scope_id='{scope_id}'; "
-            f"close with hive_scope(action='close', scope_id='{scope_id}', summary='...')."
+            f"close child scopes with hive_scope(action='close'), then submit your own step via "
+            f"hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', summary='...')."
         )
     else:
         output_schema = (
+            f"Run acceptance_cmd as your FINAL step AFTER all file edits, then call "
             f"hive_submit(status='done'|'fail'|'blocked', step_id={step_id}, "
-            f"scope_id='{scope_id}', summary='...', files_changed=[...], evidence_refs=['<cmd>'])"
+            f"scope_id='{scope_id}', summary='...', files_changed=[...], evidence_refs=['<cmd>'])."
         )
 
-    recovery_rules = (
-        f"If blocked or a command fails repeatedly, call hive_escalate(action='open', "
-        f"step_id={step_id}, scope_id='{scope_id}', question='...', tried='...'). "
-        f"Check mail only via hive_inbox(scope_id='{scope_id}')."
-    )
-    if profile.hermes_role == "leaf":
-        recovery_rules += " Do NOT spawn children or call scope-management tools."
+    if profile.name in ("cto", "manager"):
+        lead_playbook = (
+            "LEAD PLAYBOOK: Discover tools via tool_describe(['hive_scope','hive_spawn','hive_wake',"
+            "'hive_submit','hive_escalate','hive_inbox','hive_post','hive_claim']). "
+            "(a) For Tier C/multi-module work open child scopes (hive_scope(action='open', "
+            f"parent_scope_id='{scope_id}', tier='B')) or spawn managers, and pass scope_id explicitly "
+            "when managing child scopes; "
+            "(b) inside a team scope, scout with librarian, build with parallel coders "
+            "(disjoint allowed_paths, quoteless acceptance_cmd), document with documenter; "
+            "(c) wait cleanly with hive_wake(target='*', action='wait', timeout_s=60) — NEVER sleep; "
+            "if hive_wake(wait) returns timed_out=true with active/waiting steps, call wait again; "
+            "(d) Python auto-spawns fresh verifiers, retries failures, and triggers 2-Fail Freeze; "
+            "(e) close child scopes with hive_scope(action='close') then call hive_submit(status='done', ...). "
+            "RULE: Never write code directly as CTO/Manager — delegate to specialist leaves."
+        )
+        recovery_rules = (
+            f"{lead_playbook} "
+            f"If blocked, call hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', "
+            f"question='...', tried='...'). Check mail via hive_inbox(scope_id='{scope_id}')."
+        )
+    else:
+        recovery_rules = (
+            f"If blocked or a command fails repeatedly, call hive_escalate(action='open', "
+            f"step_id={step_id}, scope_id='{scope_id}', question='...', tried='...'). "
+            f"Check mail only via hive_inbox(scope_id='{scope_id}'). "
+            f"Do NOT spawn children or call scope-management tools."
+        )
 
     lines = [
         f"[WORK PACKET] scope_id={scope_id} | step_id={step_id} | role={profile.name} | lane={lane_key} | attempt={attempt}",
@@ -574,8 +605,11 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     scope = _bus.scope_get(conn, scope_id)
     if not scope:
         return {"ok": False, "error": f"scope {scope_id!r} not found"}
-    if scope.get("state") in ("closed", "closing") or scope.get("closed_ts"):
+    if scope.get("state") == "closed" or scope.get("closed_ts"):
         return {"ok": False, "error": f"scope {scope_id!r} is closed"}
+    if scope.get("state") == "closing":
+        _reopen_closing_scope(conn, scope_id)
+        conn.commit()
 
     step = _step_fetch(conn, scope_id, step_id)
     if not step:
@@ -644,6 +678,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
     work_packet = compile_work_packet(conn, scope_id, step)
     goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
+    tag_prefix = f"[{scope_id}#{step_id}]"
+    tagged_goal = goal_text if goal_text.startswith(tag_prefix) else f"{tag_prefix} {goal_text}"
     next_attempt = max(1, int(step.get("attempt") or 1))
 
     durable_info: dict[str, Any] | None = None
@@ -659,7 +695,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         )
 
     launch_spec = {
-        "goal": goal_text,
+        "goal": tagged_goal,
         "context": work_packet,
         "role": profile.hermes_role,
         "role_profile": profile.name,
@@ -693,7 +729,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if lifecycle is not None and SubagentLaunchRequest is not None:
         corr_id = f"hive:{scope_id}:{step_id}:a{next_attempt}:{int(time.time() * 1000)}"
         req = SubagentLaunchRequest(
-            goal=goal_text,
+            goal=tagged_goal,
             context=work_packet,
             role=profile.hermes_role,
             model=model,
@@ -780,7 +816,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         try:
             raw = dispatch_fn(
                 "delegate_task",
-                {"tasks": [{"goal": goal_text, "context": work_packet}]},
+                {"tasks": [{"goal": tagged_goal, "context": work_packet}]},
             )
             parsed = _json_loads(raw, {})
             if isinstance(parsed, dict) and parsed.get("ok") is False:
@@ -934,8 +970,19 @@ def wake_member(
                 return {"ok": False, "error": str(exc)}
 
         deadline = time.monotonic() + timeout
-        initial_active: set[int] | None = None
+        scope_init = _bus.scope_get(conn, scope_id) or {}
+        steps_init = _steps_in_scope(conn, scope_id)
+        init_snap = tuple(
+            (int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1))
+            for s in steps_init
+        )
+        init_target_state: tuple[str, int] | None = None
+        if not wild and target_step_id:
+            st0 = _step_fetch(conn, scope_id, target_step_id)
+            if st0 is not None:
+                init_target_state = (str(st0.get("status") or ""), int(st0.get("attempt") or 1))
         timed_out = False
+
         while True:
             scope_now = _bus.scope_get(conn, scope_id) or {}
             scope_state = str(scope_now.get("state") or "open")
@@ -943,18 +990,26 @@ def wake_member(
             if scope_state in ("closed", "closing") or scope_now.get("closed_ts"):
                 break
             if wild:
-                active_ids = {int(s["step_id"]) for s in steps_now if s.get("status") == "active"}
-                if initial_active is None:
-                    initial_active = active_ids
-                if not initial_active:
+                non_terminal = any(
+                    str(s.get("status") or "") in ("pending", "active", "waiting")
+                    for s in steps_now
+                )
+                if not steps_now or not non_terminal:
                     break
-                # Stop once any tracked active step reaches a non-active state
-                by_id = {int(s["step_id"]): str(s.get("status") or "") for s in steps_now}
-                if any(by_id.get(sid) != "active" for sid in initial_active):
+                cur_snap = tuple(
+                    (int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1))
+                    for s in steps_now
+                )
+                if cur_snap != init_snap:
                     break
             elif target_step_id:
                 st = _step_fetch(conn, scope_id, target_step_id)
-                if st is None or str(st.get("status") or "") in ("done", "waiting", "failed", "skipped"):
+                if st is None:
+                    break
+                cur_state = (str(st.get("status") or ""), int(st.get("attempt") or 1))
+                if cur_state[0] in ("done", "skipped", "failed") or (
+                    init_target_state is not None and cur_state != init_target_state
+                ):
                     break
             elif target_child:
                 rrow = conn.execute(
@@ -998,6 +1053,16 @@ def wake_member(
     subagent_id = info["subagent_id"]
     handle = info["handle"]
     lifecycle = getattr(ctx, "subagent_lifecycle", None) if ctx is not None else None
+    scope_row = _bus.scope_get(conn, scope_id) or {}
+    root_swarm_id = str(scope_row.get("root_swarm_id") or scope_id)
+
+    def _run_bound(fn: Any) -> Any:
+        cur_parent = _get_active_subagent_parent() if callable(_get_active_subagent_parent) else None
+        cur_depth = int(getattr(cur_parent, "_delegate_depth", 0) or 0) if cur_parent is not None else 0
+        if cur_parent is None or cur_depth > 0:
+            with bind_scope_owner(root_swarm_id):
+                return fn()
+        return fn()
 
     if act == "steer":
         if not (message or "").strip():
@@ -1019,14 +1084,16 @@ def wake_member(
         method = "bus_steer"
         if lifecycle is not None and handle:
             with contextlib.suppress(Exception):
-                steered = bool(lifecycle.steer(handle, message.strip()))
+                steered = bool(_run_bound(lambda: lifecycle.steer(handle, message.strip())))
                 if steered:
                     method = "subagent_lifecycle.steer"
         if not steered and ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
             with contextlib.suppress(Exception):
-                ctx.dispatch_tool(
-                    "delegate_task",
-                    {"action": "steer", "subagent_id": subagent_id, "message": message.strip()},
+                _run_bound(
+                    lambda: ctx.dispatch_tool(
+                        "delegate_task",
+                        {"action": "steer", "subagent_id": subagent_id, "message": message.strip()},
+                    )
                 )
                 steered = True
                 method = "delegate_task.steer"
@@ -1044,10 +1111,34 @@ def wake_member(
         if not subagent_id:
             return {"ok": False, "error": f"target {target!r} has no recorded subagent_id to continue"}
         if ctx is not None and hasattr(ctx, "dispatch_tool"):
-            raw = ctx.dispatch_tool(
-                "delegate_task",
-                {"action": "continue", "subagent_id": subagent_id, "message": message or "Continue your step."},
-            )
+            def _do_continue() -> Any:
+                with _suppress_post_tool_call_hook(False):
+                    return ctx.dispatch_tool(
+                        "delegate_task",
+                        {"action": "continue", "subagent_id": subagent_id, "message": message or "Continue your step."},
+                    )
+
+            try:
+                raw = _run_bound(_do_continue)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "action": "continue",
+                    "scope_id": scope_id,
+                    "subagent_id": subagent_id,
+                    "error": f"delegate_task continue failed: {exc}",
+                }
+
+            parsed = _json_loads(raw, {})
+            if isinstance(parsed, dict) and (parsed.get("ok") is False or parsed.get("error")):
+                return {
+                    "ok": False,
+                    "action": "continue",
+                    "scope_id": scope_id,
+                    "subagent_id": subagent_id,
+                    "error": str(parsed.get("error") or "delegate_task continue failed"),
+                    "result": parsed,
+                }
             if child_session:
                 conn.execute(
                     "UPDATE roster SET state = 'active', last_seen_ts = ? WHERE scope_id = ? AND child_session = ?",
@@ -1059,7 +1150,7 @@ def wake_member(
                 "action": "continue",
                 "scope_id": scope_id,
                 "subagent_id": subagent_id,
-                "result": _json_loads(raw, {}) or raw,
+                "result": parsed or raw,
             }
         return {"ok": False, "error": "ctx.dispatch_tool unavailable for continue"}
 
@@ -1068,12 +1159,12 @@ def wake_member(
         method = "none"
         if lifecycle is not None and handle:
             with contextlib.suppress(Exception):
-                res = lifecycle.cancel(handle, reason=message or "cancelled by scope lead")
+                res = _run_bound(lambda: lifecycle.cancel(handle, reason=message or "cancelled by scope lead"))
                 cancelled = bool(getattr(res, "accepted", False))
                 method = "subagent_lifecycle.cancel"
         if not cancelled and ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
             with contextlib.suppress(Exception):
-                ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id})
+                _run_bound(lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id}))
                 cancelled = True
                 method = "delegate_task.stop"
         if child_session:
@@ -1094,10 +1185,10 @@ def wake_member(
     # retire
     if lifecycle is not None and handle:
         with contextlib.suppress(Exception):
-            lifecycle.cancel(handle, reason=message or "retired")
+            _run_bound(lambda: lifecycle.cancel(handle, reason=message or "retired"))
     elif ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
         with contextlib.suppress(Exception):
-            ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id})
+            _run_bound(lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id}))
 
     retire_fn = getattr(_bus, "roster_retire", None)
     if callable(retire_fn) and child_session:

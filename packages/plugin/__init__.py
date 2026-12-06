@@ -134,7 +134,7 @@ _GIT_SHA_TTL_SECONDS = 2.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-_SWARM_REF_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
+_SWARM_REF_RE = re.compile(r"^[A-Za-z0-9_:-]{2,96}$")
 
 # Mutating terminal detection: strip safe fd-duplication (e.g. 2>&1) first so
 # read-only verification commands like `pytest 2>&1` are never blocked.
@@ -152,6 +152,7 @@ _BUS_WRITE_API_RE = re.compile(
     r"artifact_add|claim_upsert|claim_transfer|scope_close|roster_retire)\b"
 )
 _SQL_WRITE_KW_RE = re.compile(r"\b(?:insert|update|delete|replace|drop|alter|create)\b", re.IGNORECASE)
+_GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
 _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[\s;|&(])sed\s+-i(?:\b|\s|$)", re.IGNORECASE),
     re.compile(r"(?:^|[\s;|&(])(?:rm|del|erase|rmdir|mkdir|mv|cp|tee|touch|chmod|chown|truncate|dd)\b(?:\s|$)", re.IGNORECASE),
@@ -807,10 +808,29 @@ def _on_subagent_start(
     if conn is None:
         return
     try:
-        scope_id = str(kwargs.get("scope_id") or "") or _resolve_scope_for_session(
-            conn, parent_sid, prefer_owned=True
-        )
         goal = _coerce_text(child_goal, 1000)
+        tag_match = _GOAL_STEP_TAG_RE.match(goal)
+        tagged_scope = tag_match.group(1) if tag_match else ""
+        tagged_step_id = int(tag_match.group(2)) if tag_match else None
+
+        scope_id = str(kwargs.get("scope_id") or "")
+        target_step_id: int | None = tagged_step_id if (scope_id and tagged_scope == scope_id) else None
+        if not scope_id and tagged_scope and _scope_get(conn, tagged_scope) is not None:
+            scope_id = tagged_scope
+            target_step_id = tagged_step_id
+        if not scope_id and child_subagent_id:
+            try:
+                sub_row = conn.execute(
+                    "SELECT scope_id, step_id FROM steps WHERE subagent_id=? LIMIT 1",
+                    (str(child_subagent_id),),
+                ).fetchone()
+                if sub_row is not None:
+                    scope_id = str(sub_row["scope_id"])
+                    target_step_id = int(sub_row["step_id"])
+            except Exception:
+                pass
+        if not scope_id:
+            scope_id = _resolve_scope_for_session(conn, parent_sid, prefer_owned=True) or ""
         if not scope_id:
             opened = _bus.scope_open(
                 conn,
@@ -837,10 +857,23 @@ def _on_subagent_start(
                     child_sid,
                     declared,
                     subagent_id=str(child_subagent_id or "") or None,
+                    step_id=target_step_id,
                 )
             except TypeError:
                 try:
-                    step = cas_fn(conn, scope_id, child_sid, declared)
+                    step = cas_fn(
+                        conn,
+                        scope_id,
+                        child_sid,
+                        declared,
+                        subagent_id=str(child_subagent_id or "") or None,
+                    )
+                except TypeError:
+                    try:
+                        step = cas_fn(conn, scope_id, child_sid, declared)
+                    except Exception as exc:
+                        logger.debug("step_claim_cas skipped: %s", exc)
+                        step = None
                 except Exception as exc:
                     logger.debug("step_claim_cas skipped: %s", exc)
                     step = None
@@ -1791,12 +1824,18 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
 # ── System prompt section & DelegationProvider ───────────────────────────────
 
 _ROOT_PROMPT_PREFIX = (
-    "hermes-swarm v7.0: Use `hive_scope(action='open'|'plan'|'status'|'close')`, "
-    "`hive_spawn(role_profile, objective, allowed_paths, acceptance_cmd)` for async "
-    "subagents (`cto`/`manager`/`librarian`/`coder`/`documenter`/`verifier`/`refinery`), "
-    "`hive_wake` to steer/continue/retire, `hive_post`/`hive_inbox`/`hive_claim` to "
-    "coordinate, and `hive_escalate` for blockers. Load `swarm-cooperation` skill for "
-    "Tier A/B/C rules and 2-Fail Freeze."
+    "hermes-swarm v7.0 — Company-Hierarchy Swarm (CEO -> CTO -> Managers -> "
+    "Librarian/Coder/Verifier/Documenter/Refinery) via 8 `hive_*` tools "
+    "(`hive_scope`, `hive_spawn`, `hive_wake`, `hive_submit`, `hive_escalate`, "
+    "`hive_inbox`, `hive_post`, `hive_claim`; inspect via `tool_describe`, skill "
+    "`hermes-swarm:swarm-cooperation`).\n"
+    "Autonomous Model: On any swarm request, `/swarm`, or multi-agent project build, "
+    "act as CEO (never code leaf tasks yourself):\n"
+    "1) Load `hermes-swarm:swarm-cooperation`.\n"
+    "2) Open root scope: `hive_scope(action='open', tier='B'|'C', goal=..., constraints=..., acceptance=...)`.\n"
+    "3) Spawn `cto` (`hive_spawn(role_profile='cto', ...)`) for multi-module work, or `librarian` -> `coder` for focused Tier B.\n"
+    "4) Wait via `hive_wake(target='*', action='wait', timeout_s=60)` (never `sleep`); Python auto-runs fresh `verifier`s and 2-Fail Freeze.\n"
+    "5) Close via `hive_scope(action='close')` and report verified deliverables."
 )
 
 
@@ -1877,10 +1916,14 @@ _SWARM_USAGE = (
 )
 
 _SWARM_LAUNCH_TEXT = (
-    "[swarm] Start a v7.0 swarm for {target} — load `swarm-cooperation` first. "
-    "Open a scope with `hive_scope(action='open', tier='B', goal=...)`, plan steps, "
-    "and spawn role-profiled subagents (`cto`/`manager`/`librarian`/`coder`/`verifier`) "
-    "with `hive_spawn`."
+    "[swarm] Kick off an autonomous v7.0 CEO -> CTO -> specialist-team swarm immediately for {target}. "
+    "Do NOT ask the user how the plugin works and do NOT code leaf tasks yourself: "
+    "load `hermes-swarm:swarm-cooperation`, open the root scope with "
+    "`hive_scope(action='open', tier='C' if multi-module else 'B', goal=..., constraints=..., acceptance=...)`, "
+    "spawn a `cto` (or `librarian` -> `coder` lanes for a small focused task) via `hive_spawn`, "
+    "wait cleanly with `hive_wake(target='*', action='wait', timeout_s=60)` (never `sleep`) while "
+    "Python runs auto-verifiers and 2-Fail Freeze recovery, then close with `hive_scope(action='close')` "
+    "and present the verified result."
 )
 
 

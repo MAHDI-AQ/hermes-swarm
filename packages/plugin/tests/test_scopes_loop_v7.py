@@ -764,3 +764,215 @@ def test_p1_5_hive_wake_wait_returns_on_step_completion(env):
     assert out["action"] == "wait"
     assert out["timed_out"] is False
     assert any(s["step_id"] == st_id and s["status"] == "done" for s in out["steps"])
+
+
+def test_wave3_scope_close_releases_claims_and_claim_digest_checks_gates(env):
+    _, conn = env
+    root = "sw_w3_close"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="A", vision_anchor="Close", scope_id=root)
+    bus.roster_upsert(conn, root, "w1", role_name="w1", role_profile="coder", parent_session="coord")
+    st = bus.step_create(conn, root, name="work", role_profile="coder", evidence_cmd="pytest -q")
+    bus.step_claim_cas(conn, root, "w1", role_name="w1")
+    bus.claim_upsert(conn, root, "src/locked.py", "w1", ttl=600)
+    assert len(bus.open_claims(conn, root)) == 1
+
+    # Step finished WITHOUT passing evidence -> scope_claim_digest refuses 'closing'
+    bus.step_submit(conn, root, st, "w1", "done", summary="no tests yet")
+    assert bus.gate_eval(conn, root, st)["ok"] is False
+    assert bus.scope_claim_digest(conn, root) is False
+    assert bus.scope_get(conn, root)["state"] == "open"
+
+    # Record valid evidence -> digest succeeds -> scope_close releases all claims
+    bus.evidence_record(conn, root, st, 1, "w1", "pytest -q", 0, git_tree_sha="")
+    assert bus.gate_eval(conn, root, st)["ok"] is True
+    assert bus.scope_claim_digest(conn, root) is True
+    assert bus.scope_get(conn, root)["state"] == "closing"
+    closed = bus.scope_close(conn, root, "coord", summary="Done")
+    assert closed["ok"] is True
+    assert conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=?", (root,)).fetchone()[0] == 0
+
+
+def test_wave3_multi_wave_closing_to_open_reopen_and_closed_refusal(env):
+    _, conn = env
+    root = "sw_w3_multi"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="root_own", tier="A", vision_anchor="Root", scope_id=root)
+    child = bus.scope_open(
+        conn, root_swarm_id=root, parent_scope_id=root, owner_session="cto", tier="A", vision_anchor="Child", scope_id=f"{root}:child1"
+    )
+    csid = child["scope_id"]
+    bus.roster_upsert(conn, csid, "w1", role_name="w1", role_profile="coder", parent_session="cto")
+    st1 = bus.step_create(conn, csid, name="wave1", role_profile="coder")
+    bus.step_claim_cas(conn, csid, "w1", role_name="w1")
+    bus.step_submit(conn, csid, st1, "w1", "done", summary="w1 ok")
+
+    # Wave 1 completes -> child enters 'closing' and emits scope_digest in parent
+    d1 = loop_driver.on_step_completed(None, conn, csid, st1)
+    assert d1["action"] == "scope_digest_ready"
+    assert bus.scope_get(conn, csid)["state"] == "closing"
+
+    # Wave 2: spawn_step / _create_step reopens 'closing' -> 'open'
+    st2 = loop_driver._create_step(conn, csid, name="wave2", role_profile="documenter", objective="Write docs")
+    assert bus.scope_get(conn, csid)["state"] == "open"
+    conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=?", (csid,))
+    conn.commit()
+    sp2 = loop_driver.spawn_step(None, conn, csid, st2)
+    assert sp2["ok"] is True
+    assert bus.scope_get(conn, csid)["state"] == "open"
+
+    # Wave 2 completes -> scope_claim_digest succeeds again even with existing scope_digest in parent!
+    bus.roster_upsert(conn, csid, "d1", role_name="d1", role_profile="documenter", parent_session="cto")
+    bus.step_claim_cas(conn, csid, "d1", role_name="d1", step_id=st2)
+    bus.step_submit(conn, csid, st2, "d1", "done", summary="w2 docs ok")
+    d2 = loop_driver.on_step_completed(None, conn, csid, st2)
+    assert d2["action"] == "scope_digest_ready"
+
+    # Permanently closed scope still refuses spawn_step
+    assert bus.scope_close(conn, csid, "cto", summary="Final")["ok"] is True
+    st_after = bus.step_create(conn, csid, name="too-late", role_profile="coder")
+    sp_closed = loop_driver.spawn_step(None, conn, csid, st_after)
+    assert sp_closed["ok"] is False and "closed" in sp_closed["error"].lower()
+
+
+def test_wave3_tier_c_cross_scope_colon_id_binding_under_bound_root(env):
+    _, conn = env
+    hermes_dir = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
+    if hermes_dir.exists() and str(hermes_dir) not in sys.path:
+        sys.path.insert(0, str(hermes_dir))
+    from agent.subagent_lifecycle import bind_subagent_parent
+
+    root = "sw_tierc_root"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="root_session", tier="C", vision_anchor="CEO", scope_id=root)
+    child = bus.scope_open(
+        conn, root_swarm_id=root, parent_scope_id=root, owner_session="cto_session", tier="B", vision_anchor="CTO", scope_id=f"{root}:abcd1234"
+    )
+    csid = child["scope_id"]
+    assert ":" in csid
+
+    # Root also has a pending step so naive fallback would steal root_scope!
+    root_step = bus.step_create(conn, root, name="root-pending", role_profile="coder")
+    child_step = bus.step_create(
+        conn, csid, name="child-lane", role_profile="coder",
+        work_packet={"objective": "Build module"},
+    )
+
+    class RootAgent:
+        _delegate_depth = 0
+        persistence = object()
+
+    captured_reqs: list[object] = []
+
+    class FakeLifecycle:
+        def launch(self, req):
+            captured_reqs.append(req)
+            return {"subagent_id": "sa_tierc_1", "status": "running"}
+
+    root_ag = RootAgent()
+    ctx = SimpleNamespace(subagent_lifecycle=FakeLifecycle())
+    with bind_subagent_parent(root_ag):
+        loop_driver.remember_scope_owner(root)
+
+    with loop_driver.bind_scope_owner(root) as bound_root:
+        assert bound_root is root_ag
+        sp = loop_driver.spawn_step(ctx, conn, csid, child_step)
+    assert sp["ok"] is True and sp["launched"] is True, sp
+    assert len(captured_reqs) == 1
+    req = captured_reqs[0]
+    assert req.goal.startswith(f"[{csid}#{child_step}] ")
+
+    # _on_subagent_start arrives with parent_session_id = root_session (owning root_scope) and tagged goal -> binds exact (csid, child_step)
+    init._on_subagent_start(
+        parent_session_id="root_session",
+        child_session_id="child_leaf_99",
+        child_subagent_id="sa_tierc_1",
+        child_role="child-lane",
+        child_goal=req.goal,
+    )
+    c_row = conn.execute("SELECT status, child_session FROM steps WHERE scope_id=? AND step_id=?", (csid, child_step)).fetchone()
+    r_row = conn.execute("SELECT status, child_session FROM steps WHERE scope_id=? AND step_id=?", (root, root_step)).fetchone()
+    assert c_row["status"] == "active" and c_row["child_session"] == "child_leaf_99"
+    assert r_row["status"] == "pending" and not r_row["child_session"]
+    assert conn.execute("SELECT COUNT(*) FROM roster WHERE scope_id=? AND child_session='child_leaf_99'", (csid,)).fetchone()[0] == 1
+
+
+def test_wave3_wake_member_wait_transitions_and_bound_parent_actions(env):
+    db, conn = env
+    hermes_dir = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
+    if hermes_dir.exists() and str(hermes_dir) not in sys.path:
+        sys.path.insert(0, str(hermes_dir))
+    from agent.subagent_lifecycle import bind_subagent_parent, get_active_subagent_parent
+
+    root = "sw_w3_wake"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="root_own", tier="B", vision_anchor="Wake", scope_id=root)
+    bus.roster_upsert(conn, root, "w1", subagent_id="sa_w1", role_name="w1", role_profile="coder", parent_session="root_own", state="idle")
+    st = bus.step_create(
+        conn, root, name="w1-step", role_profile="coder",
+        work_packet={"_handle": {"subagent_id": "sa_w1", "parent_session_id": "root_own"}},
+    )
+    bus.step_claim_cas(conn, root, "w1", subagent_id="sa_w1", role_name="w1")
+    # Put step in 'waiting' (e.g. awaiting auto-verifier) and close db handle before thread race
+    conn.execute("UPDATE steps SET status='waiting' WHERE scope_id=? AND step_id=?", (root, st))
+    conn.commit()
+
+    # 1. action='wait' target='*' must NOT return immediately while step is 'waiting'; wakes when waiting -> done!
+    def _complete_after_delay():
+        time.sleep(0.5)
+        c2 = bus.connect(db)
+        try:
+            c2.execute("UPDATE steps SET status='done' WHERE scope_id=? AND step_id=?", (root, st))
+            c2.commit()
+        finally:
+            bus.close_pooled(db)
+
+    t0 = time.monotonic()
+    th = threading.Thread(target=_complete_after_delay, daemon=True)
+    th.start()
+    w_res = loop_driver.wake_member(None, conn, root, "*", "wait", timeout_s=4)
+    elapsed = time.monotonic() - t0
+    th.join(timeout=3)
+    assert w_res["ok"] is True and w_res["timed_out"] is False
+    assert elapsed >= 0.35, f"wait returned prematurely on 'waiting' step ({elapsed:.3f}s)"
+
+    # 2. continue, steer, cancel, retire bind root parent from depth > 0, and failed continue keeps roster 'idle'
+    class RootAgent:
+        _delegate_depth = 0
+        persistence = object()
+
+    class Depth1Agent:
+        _delegate_depth = 1
+        persistence = object()
+
+    root_ag = RootAgent()
+    d1_ag = Depth1Agent()
+    bound_parents: list[tuple[str, object]] = []
+
+    class FakeLifecycle:
+        def steer(self, handle, msg):
+            bound_parents.append(("steer", get_active_subagent_parent()))
+            return True
+
+        def cancel(self, handle, reason=""):
+            bound_parents.append(("cancel", get_active_subagent_parent()))
+            return SimpleNamespace(accepted=True)
+
+    def _fail_dispatch(tool, args):
+        bound_parents.append(("continue", get_active_subagent_parent()))
+        return json.dumps({"ok": False, "error": "delegate failed"})
+
+    ctx = SimpleNamespace(subagent_lifecycle=FakeLifecycle(), dispatch_tool=_fail_dispatch)
+    with bind_subagent_parent(root_ag):
+        loop_driver.remember_scope_owner(root)
+
+    with bind_subagent_parent(d1_ag):
+        res_cont = loop_driver.wake_member(ctx, conn, root, "w1", "continue", "resume")
+        assert res_cont["ok"] is False
+        assert conn.execute("SELECT state FROM roster WHERE scope_id=? AND child_session='w1'", (root,)).fetchone()["state"] == "idle"
+
+        res_steer = loop_driver.wake_member(ctx, conn, root, "w1", "steer", "focus")
+        assert res_steer["ok"] is True
+        res_cancel = loop_driver.wake_member(ctx, conn, root, "w1", "cancel", "stop")
+        assert res_cancel["ok"] is True
+        res_retire = loop_driver.wake_member(ctx, conn, root, "w1", "retire", "done")
+        assert res_retire["ok"] is True
+
+    assert len(bound_parents) == 4
+    assert all(p is root_ag for _, p in bound_parents), f"Expected all actions bound to root_ag: {bound_parents}"
