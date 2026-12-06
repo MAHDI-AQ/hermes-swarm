@@ -1031,6 +1031,44 @@ def cancel_slot(conn: sqlite3.Connection, swarm_id: str, slot_id: int) -> dict |
             "role_kind": row["role_kind"], "status": "departed", "cancelled": True}
 
 
+# The tree-wide ceiling.
+#
+# Hermes caps children *per parent* (``max_concurrent_children``), so depth 3
+# could put 1 + 6 + 36 agents in one room. This cap counts every live member of
+# the room whatever its depth, and is the only reason depth 3 is safe to allow.
+# The primary chat session is not a member: it is the room's parent, not a child.
+SWARM_MAX_MEMBERS = 8
+MEMBER_CAP_FLOOR = 2
+MEMBER_CAP_CEILING = 24
+
+
+def set_member_cap(value: Any) -> int:
+    """Set the process-wide default; a room's own ``max_members`` still wins."""
+    global SWARM_MAX_MEMBERS
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = SWARM_MAX_MEMBERS
+    SWARM_MAX_MEMBERS = max(MEMBER_CAP_FLOOR, min(MEMBER_CAP_CEILING, n))
+    return SWARM_MAX_MEMBERS
+
+
+def member_cap(conn: sqlite3.Connection, swarm_id: str) -> int:
+    """The ceiling in force for one room: its own column, else the default."""
+    row = conn.execute("SELECT max_members FROM swarms WHERE swarm_id=?", (swarm_id,)).fetchone()
+    if row is not None and int(row["max_members"] or 0) > 0:
+        return int(row["max_members"])
+    return SWARM_MAX_MEMBERS
+
+
+def live_member_count(conn: sqlite3.Connection, swarm_id: str) -> int:
+    """Members that still hold a slot (running, idle or asleep) — not the primary."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM roster WHERE swarm_id=? AND state!='retired'", (swarm_id,)
+    ).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
 def set_limits(
     children_max: int | None = None,
     spawn_depth: int | None = None,

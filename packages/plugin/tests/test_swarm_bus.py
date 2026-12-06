@@ -338,7 +338,11 @@ def test_registration_declares_manifest_surface():
         "hive_retire",
         "hive_wake",
     ]
-    assert all(t[1] == "swarm-bus" for t in recorded["tools"])
+    # 6.0 split the surface by rank: a worker holds the coordination set and not
+    # the management one, because every schema it sees is context it pays for.
+    # Both sets are still this plugin's, and every tool belongs to exactly one.
+    assert all(t[1] in ("swarm-bus", "swarm-manage") for t in recorded["tools"])
+    assert {t[1] for t in recorded["tools"]} == {"swarm-bus", "swarm-manage"}
     assert all(callable(t[3]) for t in recorded["tools"])
     assert {h[0] for h in recorded["hooks"]} == {
         "pre_tool_call",
