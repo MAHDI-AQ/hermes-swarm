@@ -371,7 +371,7 @@ def _scope_label(row: dict[str, Any], step_names_by_id: dict[int, str]) -> str:
     if path:
         return path.split("/")[-1]
     if int(row.get("depth") or 0) == 0:
-        return "CEO"
+        return "Primary"
     return str(row.get("tier") or _short(row["scope_id"]))
 
 
@@ -920,17 +920,17 @@ def state_payload(
                     }
                 )
 
-    # needs_you: True iff Primary/CTO's last message/reply ends with '?' outside code blocks/quotes
+    # needs_you: True iff Primary/Coordinator's last message/reply ends with '?' outside code blocks/quotes
     owner_sessions = {
         str(root_scope.get("owner_session") or ""),
         str(active_row.get("owner_session") or ""),
     } - {""}
-    cto_sessions = {
+    coord_sessions = {
         sid for sid, prof in role_profile_by_session.items()
-        if prof.lower() in ("cto", "manager", "coordinator")
+        if prof.lower() in ("coordinator", "lead", "cto", "manager")
     }
-    authority_sessions = owner_sessions | cto_sessions
-    authority_names = {"primary", "cto", "coordinator", "owner", "manager"}
+    authority_sessions = owner_sessions | coord_sessions
+    authority_names = {"primary", "coordinator", "lead", "owner", "manager", "cto"}
     last_authority_msg = None
     for m_row in conn.execute(
         "SELECT id, sender_session, sender_name, body FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT 50",
@@ -961,7 +961,7 @@ def state_payload(
             viewer_role = m["role"]
             break
     if viewer_role == "child" and eff_viewer == active_row.get("owner_session"):
-        viewer_role = "cto" if int(active_row.get("depth") or 0) > 0 else "primary"
+        viewer_role = "coordinator" if int(active_row.get("depth") or 0) > 0 else "primary"
     viewer_last_read = cursor_max_by_session.get(eff_viewer, 0)
     viewer_unread = int(
         conn.execute(
@@ -1028,7 +1028,7 @@ def state_payload(
             "child": _short(eff_viewer),
             "role": viewer_role,
             "is_primary": is_primary,
-            "is_coordinator": (not is_primary) and role_profile_by_session.get(eff_viewer, "").lower() in ("cto", "manager", "coordinator"),
+            "is_coordinator": (not is_primary) and role_profile_by_session.get(eff_viewer, "").lower() in ("coordinator", "lead", "cto", "manager"),
             "unread": viewer_unread,
             "last_read": viewer_last_read,
         },

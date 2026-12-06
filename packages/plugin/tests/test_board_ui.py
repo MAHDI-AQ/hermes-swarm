@@ -55,7 +55,7 @@ def board_env(tmp_path, monkeypatch):
         scope_id="sc_child",
     )
     bus.roster_upsert(conn, root, "owner_1", role_name="coordinator", role_profile="coordinator", parent_session="owner_1")
-    bus.roster_upsert(conn, root, "mgr_1", role_name="mgr-1", role_profile="manager", parent_session="owner_1")
+    bus.roster_upsert(conn, root, "mgr_1", role_name="lead-1", role_profile="lead", parent_session="owner_1")
     bus.roster_upsert(conn, "sc_child", "leaf_1", role_name="leaf-1", role_profile="coder", parent_session="mgr_1")
     st_child = bus.step_create(conn, "sc_child", name="implement-api", role_profile="coder", requires_verdict=1)
     bus.step_claim_cas(conn, "sc_child", "leaf_1", role_name="leaf-1")
@@ -135,12 +135,14 @@ def test_multi_table_head_seq_for_root_and_deterministic_sub_progress(board_env)
     h2 = board_state.head_seq_for_root(conn, root)
     assert h2 != h1
 
-    st_parent = bus.step_create(conn, root, name="parent-mgr-step", role_profile="manager")
+    st_parent = bus.step_create(conn, root, name="parent-lead-step", role_profile="lead")
     conn.execute("UPDATE scopes SET parent_step_id=? WHERE scope_id=?", (st_parent, "sc_child"))
     conn.commit()
 
     payload = board_state.state_payload(conn, root, viewer="owner_1")
     assert payload["active_scope"]["breadcrumbs"]
+    assert payload["active_scope"]["breadcrumbs"][0]["label"] == "Primary"
+    assert payload["viewer"]["role"] in ("primary", "coordinator")
     parent_steps = [s for s in payload["steps"] if s["step_id"] == st_parent]
     assert parent_steps and parent_steps[0]["child_scope_id"] == "sc_child"
     assert parent_steps[0]["sub_progress"]["total"] >= 1

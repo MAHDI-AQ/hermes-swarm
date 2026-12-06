@@ -308,7 +308,7 @@ def test_ephemeral_leaf_recycled_on_subagent_stop_and_dual_homed_manager_resolut
         conn, root_swarm_id=root, parent_scope_id="sc_p", owner_session="mgr_1", tier="B", vision_anchor="Sub", scope_id="sc_c"
     )
     # Manager is a roster member in P and owner_session of C
-    bus.roster_upsert(conn, "sc_p", "mgr_1", role_name="manager-1", role_profile="manager", parent_session="primary")
+    bus.roster_upsert(conn, "sc_p", "mgr_1", role_name="lead-1", role_profile="lead", parent_session="primary")
 
     # Default (worker view) resolves P; prefer_owned=True (manager view) resolves C
     assert bus.scope_of_session(conn, "mgr_1") == "sc_p"
@@ -841,9 +841,9 @@ def test_wave3_tier_c_cross_scope_colon_id_binding_under_bound_root(env):
     from agent.subagent_lifecycle import bind_subagent_parent
 
     root = "sw_tierc_root"
-    bus.scope_open(conn, root_swarm_id=root, owner_session="root_session", tier="C", vision_anchor="CEO", scope_id=root)
+    bus.scope_open(conn, root_swarm_id=root, owner_session="root_session", tier="C", vision_anchor="Primary", scope_id=root)
     child = bus.scope_open(
-        conn, root_swarm_id=root, parent_scope_id=root, owner_session="cto_session", tier="B", vision_anchor="CTO", scope_id=f"{root}:abcd1234"
+        conn, root_swarm_id=root, parent_scope_id=root, owner_session="coord_session", tier="B", vision_anchor="Coordinator", scope_id=f"{root}:abcd1234"
     )
     csid = child["scope_id"]
     assert ":" in csid
@@ -976,3 +976,81 @@ def test_wave3_wake_member_wait_transitions_and_bound_parent_actions(env):
 
     assert len(bound_parents) == 4
     assert all(p is root_ag for _, p in bound_parents), f"Expected all actions bound to root_ag: {bound_parents}"
+
+
+def test_briefer_auto_context_pack_and_child_scope_inheritance(env):
+    _, conn = env
+    root = "sw_briefer_ctx"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="primary", tier="C", vision_anchor="Build app", scope_id=root)
+    bus.roster_upsert(conn, root, "br_1", role_name="env-briefer", role_profile="briefer", parent_session="primary")
+    br_step = bus.step_create(conn, root, name="env-briefer", role_profile="briefer")
+    bus.step_claim_cas(conn, root, "br_1", role_name="env-briefer", step_id=br_step)
+
+    # Briefer submits -> type='context_pack' (brief:env-briefer), passes gate_eval, NOT counted as mutator delta
+    sub = json.loads(
+        tools.hive_submit(
+            {"scope_id": root, "step_id": br_step, "status": "done", "summary": "Layout: src/db.py uses SQLite WAL."},
+            session_id="br_1",
+        )
+    )
+    assert sub["ok"] is True
+    arts = bus.artifact_list(conn, root)
+    assert len(arts) == 1
+    assert arts[0]["type"] == "context_pack"
+    assert arts[0]["name"] == "brief:env-briefer"
+    assert bus.gate_eval(conn, root, br_step)["ok"] is True
+    assert bus.scope_claim_refinery(conn, root) is None
+
+    # Same-scope coder packet inherits the briefer's context_pack
+    c_root_step = bus.step_create(conn, root, name="storage-engineer", role_profile="coder", work_packet={"objective": "Implement db"})
+    pkt_same = loop_driver.compile_work_packet(conn, root, c_root_step)
+    assert "context_pack:" in pkt_same and "SQLite WAL" in pkt_same
+
+    # Child-scope worker ALSO inherits parent_scope_id's context_pack when < 3 local context_packs exist!
+    child = bus.scope_open(
+        conn, root_swarm_id=root, parent_scope_id=root, owner_session="lead_1", tier="B", vision_anchor="Child", scope_id=f"{root}:team1"
+    )
+    c_child_step = bus.step_create(conn, child["scope_id"], name="cli-developer", role_profile="coder", work_packet={"objective": "Build CLI"})
+    pkt_child = loop_driver.compile_work_packet(conn, child["scope_id"], c_child_step)
+    assert "context_pack:" in pkt_child and "SQLite WAL" in pkt_child
+
+
+def test_domain_role_aliases_and_custom_task_fitted_names(env):
+    _, conn = env
+    sc = bus.scope_open(conn, root_swarm_id="sw_aliases", owner_session="primary", tier="B", vision_anchor="Aliases", scope_id="sc_al")
+    sid = sc["scope_id"]
+
+    # Read-only briefers
+    for alias in ("architect", "researcher", "strategist", "librarian"):
+        prof = loop_driver.get_role_profile(alias, strict=True)
+        assert prof.name == "briefer" and prof.allow_write is False
+
+    # Write-scoped coders
+    for alias in ("engineer", "developer", "builder"):
+        prof = loop_driver.get_role_profile(alias, strict=True)
+        assert prof.name == "coder" and prof.allow_write is True
+
+    assert loop_driver.get_role_profile("writer", strict=True).name == "documenter"
+    assert loop_driver.get_role_profile("tester", strict=True).name == "verifier"
+    assert loop_driver.get_role_profile("reviewer", strict=True).name == "verifier"
+    # Silent legacy compatibility aliases
+    assert loop_driver.get_role_profile("cto", strict=True).name == "coordinator"
+    assert loop_driver.get_role_profile("manager", strict=True).name == "lead"
+
+    # hive_spawn preserves custom task-fitted names while normalizing capability profile
+    for alias, custom_name, expected_prof in (
+        ("architect", "sqlite-architect", "briefer"),
+        ("engineer", "storage-engineer", "coder"),
+        ("developer", "cli-developer", "coder"),
+    ):
+        out = json.loads(
+            tools.hive_spawn(
+                {"scope_id": sid, "role_profile": alias, "name": custom_name, "goal": f"Handle {custom_name}"},
+                session_id="primary",
+            )
+        )
+        assert out["ok"] is True
+        assert out["role_profile"] == expected_prof
+        assert out["lane_key"] == custom_name
+        row = conn.execute("SELECT name, role_profile FROM steps WHERE step_id=?", (out["step_id"],)).fetchone()
+        assert row["name"] == custom_name and row["role_profile"] == expected_prof

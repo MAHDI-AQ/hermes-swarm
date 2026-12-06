@@ -194,44 +194,50 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
 
 def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_SESSION_ID", "sess_ceo_prompts")
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess_primary_prompts")
     db = bus.db_path()
     monkeypatch.setattr(tools, "_db_path", lambda: db)
     loop_driver = load("loop_driver")
 
     conn = bus.connect(db)
     try:
-        sc = bus.scope_open(conn, root_swarm_id="sw_prompt", owner_session="sess_ceo_prompts", tier="C", vision_anchor="Prompt check", scope_id="sw_prompt")
+        sc = bus.scope_open(conn, root_swarm_id="sw_prompt", owner_session="sess_primary_prompts", tier="C", vision_anchor="Prompt check", scope_id="sw_prompt")
         sid = sc["scope_id"]
-        for role in ("cto", "manager"):
-            st = bus.step_create(conn, sid, name=f"{role}-step", role_profile=role, work_packet={"objective": f"Lead {role}"})
+        for role in ("coordinator", "lead"):
+            st = bus.step_create(conn, sid, name=f"{role}-step", role_profile=role, work_packet={"objective": f"Coordinate {role}"})
             pkt = loop_driver.compile_work_packet(conn, sid, st)
-            assert "LEAD PLAYBOOK" in pkt
-            for kw in ("hive_scope", "hive_spawn", "hive_wake", "timed_out"):
+            assert "COORDINATOR PLAYBOOK" in pkt
+            for kw in ("hive_scope", "hive_spawn", "hive_wake", "briefer", "timed_out"):
                 assert kw in pkt
             assert len(pkt) // 4 <= 1200
 
+        st_br = bus.step_create(conn, sid, name="env-briefer", role_profile="briefer", work_packet={"objective": "Scout repo"})
+        br_pkt = loop_driver.compile_work_packet(conn, sid, st_br)
+        assert "BRIEFER PLAYBOOK" in br_pkt
+        assert len(br_pkt) // 4 <= 1200
+
         st_leaf = bus.step_create(conn, sid, name="leaf-step", role_profile="coder", work_packet={"objective": "Write x.py"})
         leaf_pkt = loop_driver.compile_work_packet(conn, sid, st_leaf)
-        assert "LEAD PLAYBOOK" not in leaf_pkt
+        assert "COORDINATOR PLAYBOOK" not in leaf_pkt
         assert "hive_scope" not in leaf_pkt and "hive_spawn" not in leaf_pkt
+        assert len(leaf_pkt) // 4 <= 1200
 
         # Root vs subagent prompt section
         root_sec = init._system_prompt_section({"platform": "desktop"})
         assert root_sec and len(root_sec) <= 1200
-        assert "CEO" in root_sec and "CTO" in root_sec
+        assert "Primary" in root_sec and "Coordinator" in root_sec and "Briefer" in root_sec
         assert init._system_prompt_section({"platform": "subagent"}) == ""
 
-        # /swarm command: goal launches autonomous CEO->CTO kickoff; colon ref inspects scope status
+        # /swarm command: goal launches autonomous Primary -> Coordinator -> Briefer kickoff; colon ref inspects scope status
         ctx = FakePluginContext()
         init.register(ctx)
         kickoff = ctx.commands["swarm"]["fn"]("Build a multi-module tool")
         assert "queued" in kickoff.lower()
-        assert any("CEO -> CTO" in msg for _, msg in ctx.injected)
+        assert any("Primary -> Coordinator -> Briefer" in msg for _, msg in ctx.injected)
 
         # Scope status ref with colon resolves cleanly (does NOT queue another kickoff)
         child = bus.scope_open(
-            conn, root_swarm_id="sw_prompt", parent_scope_id=sid, owner_session="cto", tier="B", vision_anchor="Sub", scope_id="sw-abc:12345678"
+            conn, root_swarm_id="sw_prompt", parent_scope_id=sid, owner_session="coord_child", tier="B", vision_anchor="Sub", scope_id="sw-abc:12345678"
         )
         prev_len = len(ctx.injected)
         status_out = ctx.commands["swarm"]["fn"](child["scope_id"])
@@ -241,3 +247,38 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         tools.set_ctx(None)
         init._PLUGIN_CTX = None
         bus.close_pooled(db)
+
+
+def test_public_release_zero_ceo_cto_surface(tmp_path, monkeypatch):
+    import re
+    from pathlib import Path
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = bus.db_path()
+    schemas = load("schemas")
+    loop_driver = load("loop_driver")
+    repo_root = Path(__file__).resolve().parent.parent.parent.parent
+    bad_re = re.compile(r"\b(CEO|CTO)\b")
+
+    conn = bus.connect(db)
+    try:
+        sc = bus.scope_open(conn, root_swarm_id="sw_clean", owner_session="primary", tier="C", vision_anchor="Clean", scope_id="sw_clean")
+        packets = []
+        for role in ("coordinator", "lead", "briefer", "coder"):
+            st = bus.step_create(conn, sc["scope_id"], name=f"{role}-1", role_profile=role, work_packet={"objective": f"Do {role}"})
+            packets.append((f"packet:{role}", loop_driver.compile_work_packet(conn, sc["scope_id"], st)))
+    finally:
+        bus.close_pooled(db)
+
+    surfaces = [
+        ("_ROOT_PROMPT_PREFIX", init._ROOT_PROMPT_PREFIX),
+        ("_SWARM_LAUNCH_TEXT", init._SWARM_LAUNCH_TEXT),
+        ("SKILL.md", (repo_root / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")),
+        ("schemas.py", json.dumps(schemas.ALL_SCHEMAS)),
+        ("plugin.js", (repo_root / "packages" / "desktop" / "plugin.js").read_text(encoding="utf-8")),
+        ("ARCHITECTURE.md", (repo_root / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")),
+        ("BOARD-API.md", (repo_root / "docs" / "BOARD-API.md").read_text(encoding="utf-8")),
+        *packets,
+    ]
+    for label, text in surfaces:
+        assert not bad_re.search(text), f"Corporate slop CEO/CTO found in {label}"

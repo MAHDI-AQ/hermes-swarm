@@ -92,8 +92,8 @@ class RoleProfile:
 
 
 ROLE_PROFILES: dict[str, RoleProfile] = {
-    "cto": RoleProfile(
-        name="cto",
+    "coordinator": RoleProfile(
+        name="coordinator",
         allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
         allow_write=False,
         allow_mutating_shell=False,
@@ -103,8 +103,8 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         ephemeral=False,
         hermes_role="orchestrator",
     ),
-    "manager": RoleProfile(
-        name="manager",
+    "lead": RoleProfile(
+        name="lead",
         allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
         allow_write=False,
         allow_mutating_shell=False,
@@ -114,8 +114,8 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         ephemeral=False,
         hermes_role="orchestrator",
     ),
-    "librarian": RoleProfile(
-        name="librarian",
+    "briefer": RoleProfile(
+        name="briefer",
         allowed_toolsets=("swarm-leaf", "file", "terminal"),
         allow_write=False,
         allow_mutating_shell=False,
@@ -172,17 +172,41 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
 }
 
 ROLE_ALIASES: dict[str, str] = {
-    "coordinator": "manager",
-    "lead": "manager",
-    "orchestrator": "manager",
-    "worker": "coder",
+    # Orchestration
+    "orchestrator": "coordinator",
+    "sub-coordinator": "lead",
+    "manager": "lead",
+    "supervisor": "lead",
+    "cto": "coordinator",
+    # Read-only research / briefing / design
+    "librarian": "briefer",
+    "researcher": "briefer",
+    "architect": "briefer",
+    "strategist": "briefer",
+    "analyst": "briefer",
+    "planner": "briefer",
+    "scout": "briefer",
+    "explorer": "briefer",
+    "reader": "briefer",
+    # Implementation
     "engineer": "coder",
+    "developer": "coder",
+    "builder": "coder",
+    "implementer": "coder",
     "specialist": "coder",
+    "worker": "coder",
     "leaf": "coder",
+    # Docs
     "docs": "documenter",
+    "writer": "documenter",
+    "technical-writer": "documenter",
+    # Verification
     "judge": "verifier",
     "reviewer": "verifier",
-    "scout": "librarian",
+    "auditor": "verifier",
+    "tester": "verifier",
+    "qa": "verifier",
+    # Integration
     "integrator": "refinery",
     "merger": "refinery",
 }
@@ -390,18 +414,30 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or vision.get("acceptance") or "")
     failure_delta = str(packet.get("failure_delta") or packet.get("last_failure") or "")
 
-    # Librarian context_pack pointers in this scope (latest 3)
-    ctx_rows = conn.execute(
-        "SELECT name, body, meta_json FROM artifacts "
-        "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT 3",
-        (scope_id,),
-    ).fetchall()
+    # Briefer context_pack pointers in this scope (latest 3), plus parent scope inheritance
+    ctx_rows = list(
+        conn.execute(
+            "SELECT name, body, meta_json FROM artifacts "
+            "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT 3",
+            (scope_id,),
+        ).fetchall()
+    )
+    parent_scope_id = str(scope.get("parent_scope_id") or "").strip()
+    if parent_scope_id and len(ctx_rows) < 3:
+        need = 3 - len(ctx_rows)
+        ctx_rows.extend(
+            conn.execute(
+                "SELECT name, body, meta_json FROM artifacts "
+                "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT ?",
+                (parent_scope_id, need),
+            ).fetchall()
+        )
     context_ptrs: list[str] = []
     for r in ctx_rows:
         rd = dict(r)
         meta = _json_loads(rd.get("meta_json"), {})
         paths = meta.get("paths") or meta.get("files") or ""
-        snippet = _clip(str(rd.get("body") or ""), 260)
+        snippet = _clip(str(rd.get("body") or ""), 460)
         ptr = f"{rd.get('name', 'context_pack')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
         context_ptrs.append(ptr)
 
@@ -410,11 +446,17 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             f"hive_submit(status='done', verdict='PASS'|'FAIL', "
             f"step_id={step_id}, scope_id='{scope_id}', summary='...', evidence_refs=['<cmd>'])"
         )
-    elif profile.name in ("cto", "manager"):
+    elif profile.name in ("coordinator", "lead"):
         output_schema = (
             f"Use hive_scope/hive_spawn/hive_wake inside scope_id='{scope_id}'; "
             f"close child scopes with hive_scope(action='close'), then submit your own step via "
             f"hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', summary='...')."
+        )
+    elif profile.name == "briefer":
+        output_schema = (
+            f"hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', "
+            f"summary='<compact structured brief: layout, key files/symbols, constraints, "
+            f"recommended role split & acceptance commands>')"
         )
     else:
         output_schema = (
@@ -423,25 +465,38 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             f"scope_id='{scope_id}', summary='...', files_changed=[...], evidence_refs=['<cmd>'])."
         )
 
-    if profile.name in ("cto", "manager"):
+    if profile.name in ("coordinator", "lead"):
         lead_playbook = (
-            "LEAD PLAYBOOK: Discover tools via tool_describe(['hive_scope','hive_spawn','hive_wake',"
+            "COORDINATOR PLAYBOOK: Discover tools via tool_describe(['hive_scope','hive_spawn','hive_wake',"
             "'hive_submit','hive_escalate','hive_inbox','hive_post','hive_claim']). "
-            "(a) For Tier C/multi-module work open child scopes (hive_scope(action='open', "
-            f"parent_scope_id='{scope_id}', tier='B')) or spawn managers, and pass scope_id explicitly "
-            "when managing child scopes; "
-            "(b) inside a team scope, scout with librarian, build with parallel coders "
-            "(disjoint allowed_paths, quoteless acceptance_cmd), document with documenter; "
-            "(c) wait cleanly with hive_wake(target='*', action='wait', timeout_s=60) — NEVER sleep; "
-            "if hive_wake(wait) returns timed_out=true with active/waiting steps, call wait again; "
-            "(d) Python auto-spawns fresh verifiers, retries failures, and triggers 2-Fail Freeze; "
+            "(a) Briefer-first: on every project/task, first launch a briefer "
+            "(hive_spawn(role_profile='briefer', name='env-briefer', ...)) to explore the environment/codebase "
+            "and produce a context_pack brief — NEVER bloat your own context reading every file or coding directly; "
+            "(b) design task-fitted specialist roles via descriptive name (e.g. architect, researcher, strategist, "
+            "storage-engineer, cli-developer, readme-documenter) mapped to capability profiles (briefer for read-only "
+            "research/architecture/strategy, coder with disjoint allowed_paths & quoteless acceptance_cmd, documenter "
+            "for docs, lead for nested child scopes via hive_scope(action='open', parent_scope_id=...)); downstream "
+            "workers inherit context_pack briefs automatically; "
+            "(c) pass scope_id explicitly for child scopes; wait cleanly with hive_wake(target='*', action='wait', "
+            "timeout_s=60) — NEVER sleep (repeat if timed_out=true with active/waiting steps); "
+            "(d) Python auto-spawns fresh verifiers, retries failures, triggers 2-Fail Freeze, and runs refinery "
+            "for multi-mutator scopes; "
             "(e) close child scopes with hive_scope(action='close') then call hive_submit(status='done', ...). "
-            "RULE: Never write code directly as CTO/Manager — delegate to specialist leaves."
+            "RULE: Never write code directly as Coordinator/Lead — delegate to specialists."
         )
         recovery_rules = (
             f"{lead_playbook} "
             f"If blocked, call hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', "
             f"question='...', tried='...'). Check mail via hive_inbox(scope_id='{scope_id}')."
+        )
+    elif profile.name == "briefer":
+        recovery_rules = (
+            "BRIEFER PLAYBOOK: Explore the environment, directory structure, existing files, tests, and constraints "
+            "read-only; then call hive_submit(status='done', ...) with a compact structured brief. Your summary is "
+            "stored automatically as a context_pack injected into downstream workers. "
+            f"If blocked, call hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', "
+            f"question='...', tried='...'). Check mail only via hive_inbox(scope_id='{scope_id}'). "
+            "Do NOT spawn children or call scope-management tools."
         )
     else:
         recovery_rules = (
@@ -463,7 +518,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         f"recovery: {recovery_rules}",
     ]
     if context_ptrs:
-        lines.insert(6, "context_pack: " + _clip(" | ".join(context_ptrs), 850))
+        lines.insert(6, "context_pack: " + _clip(" | ".join(context_ptrs), 1100))
     if failure_delta:
         lines.insert(6, "prior_failure_delta: " + _clip(failure_delta, 700))
 

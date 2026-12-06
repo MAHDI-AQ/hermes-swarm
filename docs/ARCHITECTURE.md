@@ -57,8 +57,8 @@ scope — the tree-wide ceiling Hermes itself does not offer.
 **Tiers** decide how much ceremony a scope gets: `A` (docs, renames, small fixes) runs without a verifier; `B` and `C`
 default `requires_verdict=1` on `coder`/`documenter` steps and trigger `refinery` when 2+ mutators or worktrees exist (single-coder non-worktree scopes emit a `ScopeDigest` directly).
 
-**Roles** are profiles, not titles — `cto`, `manager`, `librarian`, `coder`, `documenter`, `verifier`, `refinery`
-(`RoleProfile` in `loop_driver.py`). A profile carries its allowed toolsets, whether it may write files, whether it
+**Roles** are profiles, not titles — `coordinator`, `lead`, `briefer`, `coder`, `documenter`, `verifier`, `refinery`
+(`RoleProfile` in `loop_driver.py`, with domain role aliases such as engineer, developer, researcher, architect, strategist, and QA mapped cleanly, plus Briefer `context_pack` auto-injection). A profile carries its allowed toolsets, whether it may write files, whether it
 may run mutating shell, its default model tier, and its Hermes role string. The profile is what the tool gate
 enforces; the model's own claim about what it is allowed to do is never trusted.
 

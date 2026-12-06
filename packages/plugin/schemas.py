@@ -10,9 +10,9 @@ TOOLSET_MANAGE = "swarm-manage"
 HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
-        "Submit step output or an independent verifier verdict. "
-        "Coders pass status ('done'|'fail'|'blocked') and files_changed; "
-        "verifiers pass verdict ('PASS'|'FAIL') with evidence_refs."
+        "Submit step output or verifier verdict. "
+        "Briefers submit structured context_pack briefs; coders submit deliverables with "
+        "files_changed; verifiers pass verdict ('PASS'|'FAIL') with evidence_refs."
     ),
     "parameters": {
         "type": "object",
@@ -127,9 +127,15 @@ HIVE_SPAWN = {
     "parameters": {
         "type": "object",
         "properties": {
-            "role_profile": {"type": "string", "description": "cto | manager | librarian | coder | documenter | verifier | refinery."},
+            "role_profile": {
+                "type": "string",
+                "description": "coordinator | lead | briefer | coder | documenter | verifier | refinery (or domain alias: engineer, developer, researcher, architect, strategist).",
+            },
             "objective": {"type": "string", "description": "Self-contained step objective."},
-            "name": {"type": "string", "description": "Lane display name."},
+            "name": {
+                "type": "string",
+                "description": "Task-fitted role/lane display name (e.g. env-briefer, storage-engineer, cli-developer, architect).",
+            },
             "scope_id": {"type": "string", "description": "Explicit scope id."},
             "step_id": {"type": "integer", "description": "Existing pending step id to launch."},
             "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Writable path globs."},
