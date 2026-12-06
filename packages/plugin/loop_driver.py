@@ -1314,10 +1314,11 @@ def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
 
 
 def _notify_parent(ctx: Any, scope: dict, text: str) -> None:
-    owner = str(scope.get("owner_session") or "")
-    if ctx is not None and hasattr(ctx, "inject_message") and owner:
+    route_key = str(_json_loads(scope.get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
+    target_key = route_key or str(scope.get("owner_session") or "")
+    if ctx is not None and hasattr(ctx, "inject_message") and target_key:
         with contextlib.suppress(Exception):
-            ctx.inject_message(text, session_key=owner)
+            ctx.inject_message(text, session_key=target_key)
 
 
 def _has_delta_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> bool:
