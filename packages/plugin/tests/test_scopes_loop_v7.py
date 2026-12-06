@@ -1054,3 +1054,83 @@ def test_domain_role_aliases_and_custom_task_fitted_names(env):
         assert out["lane_key"] == custom_name
         row = conn.execute("SELECT name, role_profile FROM steps WHERE step_id=?", (out["step_id"],)).fetchone()
         assert row["name"] == custom_name and row["role_profile"] == expected_prof
+
+
+def test_ephemeral_waiting_retire_frees_claims_budget_and_allows_retry_attempt_2(env, tmp_path):
+    _, conn = env
+    root = "sw_retire_retry"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Retry", max_members=1, scope_id=root)
+    target = str(tmp_path / "lane.py")
+
+    # Attempt 1 ephemeral coder claims target, runs tests, submits (step becomes 'waiting')
+    bus.roster_upsert(conn, root, "c_att1", role_name="lane", role_profile="coder", parent_session="coord", ephemeral=1)
+    st_id = bus.step_create(
+        conn, root, name="lane", role_profile="coder", max_attempts=2, requires_verdict=1, lane_key="lane",
+        work_packet={"objective": "Implement lane", "allowed_paths": [target]},
+    )
+    bus.step_claim_cas(conn, root, "c_att1", role_name="lane", step_id=st_id)
+    bus.claim_upsert(conn, root, target, "c_att1", ttl=600)
+    bus.evidence_record(conn, root, st_id, 1, "c_att1", "pytest -q", 0, git_tree_sha="t1")
+    sub = bus.step_submit(conn, root, st_id, "c_att1", "done", summary="v1", files_changed=[target], git_tree_sha="t1")
+    assert sub["status"] == "waiting"
+
+    # Departed ephemeral=1 coder in status='waiting' releases claims AND retires, freeing tree_live budget while keeping step='waiting'
+    init._on_subagent_stop(parent_session_id="coord", child_session_id="c_att1", child_role="lane", child_status="completed")
+    assert conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=?", (root,)).fetchone()[0] == 0
+    assert conn.execute("SELECT state FROM roster WHERE scope_id=? AND child_session='c_att1'", (root,)).fetchone()["state"] == "retired"
+    assert conn.execute("SELECT status FROM steps WHERE step_id=?", (st_id,)).fetchone()["status"] == "waiting"
+    assert bus.budget_check(conn, root, root)["allowed"] is True
+
+    # Now verify _retry_or_freeze_coder also cleanly handles cases where attempt-1 holder still held claims
+    bus.roster_upsert(conn, root, "v1", role_name="verifier-1", role_profile="verifier", parent_session="coord", ephemeral=1)
+    v1_step = bus.step_create(
+        conn, root, name=f"verify-{st_id}-a1", role_profile="verifier", lane_key=f"verify-{st_id}-a1",
+        work_packet={"verify_of_step": st_id, "target_step_id": st_id, "verify_of_attempt": 1},
+    )
+    bus.step_claim_cas(conn, root, "v1", role_name="verifier-1", step_id=v1_step)
+    bus.verdict_record(conn, root, st_id, 1, "v1", "FAIL", "Edge case missed")
+    bus.step_mark_done(conn, root, v1_step, status="done")
+
+    # Simulate stale claim still on c_att1 and retire v1 so 1-member budget slot is free; on_step_completed clears claims & spawns attempt=2 ok=True!
+    bus.claim_upsert(conn, root, target, "c_att1", ttl=600)
+    bus.roster_retire(conn, root, "v1", fail_waiting=False)
+    ctx = SimpleNamespace(dispatch_tool=lambda name, args=None: json.dumps({"ok": True, "subagent_id": "sub_att2"}))
+    retry_res = loop_driver.on_step_completed(ctx, conn, root, v1_step)
+    assert retry_res["action"] == "retried_coder"
+    assert retry_res["spawn"]["ok"] is True, retry_res
+    assert retry_res["spawn"]["launched"] is True
+    assert conn.execute("SELECT attempt FROM steps WHERE step_id=?", (st_id,)).fetchone()["attempt"] == 2
+
+
+def test_failed_hive_spawn_cleans_up_pending_step_and_cancel_marks_skipped(env, tmp_path):
+    _, conn = env
+    sc = bus.scope_open(conn, root_swarm_id="sw_zombie", owner_session="coord", tier="B", vision_anchor="No zombies", scope_id="sc_z")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "holder", role_name="holder", role_profile="coder", parent_session="coord")
+    locked = str(tmp_path / "locked.py")
+    bus.claim_upsert(conn, sid, locked, "holder", ttl=600)
+
+    # 1. Failed hive_spawn (claim conflict + unmet deps) cleans up its freshly created pending step
+    before_cnt = conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=?", (sid,)).fetchone()[0]
+    sp_fail = json.loads(
+        tools.hive_spawn(
+            {"scope_id": sid, "name": "conflict-lane", "role_profile": "coder", "goal": "Conflict", "allowed_paths": [locked]},
+            session_id="coord",
+        )
+    )
+    assert sp_fail["ok"] is False
+    assert sp_fail.get("cleaned_up_step") is True
+    assert conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=?", (sid,)).fetchone()[0] == before_cnt
+
+    # 2. Existing pending step (e.g. planned via hive_scope(plan)) can be cancelled cleanly -> 'skipped' + claims freed
+    tools.hive_scope({"action": "plan", "scope_id": sid, "steps": [{"name": "obsolete", "role_profile": "coder"}]}, session_id="coord")
+    pend_row = conn.execute("SELECT step_id FROM steps WHERE scope_id=? AND name='obsolete'", (sid,)).fetchone()
+    assert pend_row is not None
+    pend_id = int(pend_row["step_id"])
+    bus.claim_upsert(conn, sid, str(tmp_path / "obsolete.py"), f"step:{pend_id}", ttl=600)
+
+    cancel_out = json.loads(tools.hive_wake({"scope_id": sid, "target": str(pend_id), "action": "cancel", "message": "superseded"}, session_id="coord"))
+    assert cancel_out["ok"] is True
+    assert cancel_out["cancelled"] is True
+    assert conn.execute("SELECT status FROM steps WHERE step_id=?", (pend_id,)).fetchone()["status"] == "skipped"
+    assert conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=? AND holder_session=?", (sid, f"step:{pend_id}")).fetchone()[0] == 0

@@ -609,15 +609,16 @@ def evidence_invalidate(conn: sqlite3.Connection, scope_id: str, step_id: int, a
     return count
 
 def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
-                   judge_session: str, verdict: str, body: str = "", evidence_refs: list[str] | None = None) -> dict[str, Any]:
-    """Record PASS/FAIL verdict; rejects author, scope owner, or any delta producer in scope."""
+                   judge_session: str, verdict: str, body: str = "", evidence_refs: list[str] | None = None, *, standalone: bool = False) -> dict[str, Any]:
+    """Record PASS/FAIL verdict; rejects author (unless standalone verifier), scope owner, or delta producer."""
     word = str(verdict or "").strip().upper()
     if word not in ("PASS", "FAIL") or not judge_session:
         raise ValueError("verdict (PASS|FAIL) and judge_session are required")
     scope, step = scope_get(conn, scope_id), step_get(conn, scope_id, step_id)
     if scope is None or step is None:
         raise ValueError(f"missing scope or step {step_id}")
-    if judge_session in (step.get("child_session") or "", scope.get("owner_session") or ""):
+    is_standalone_verifier = bool(standalone and str(step.get("role_profile") or "").lower() == "verifier")
+    if judge_session == (scope.get("owner_session") or "") or (not is_standalone_verifier and judge_session == (step.get("child_session") or "")):
         raise ValueError("judge cannot be step author or scope owner_session")
     if conn.execute("SELECT 1 FROM artifacts WHERE scope_id=? AND producer_session=? AND type='delta' LIMIT 1", (scope_id, judge_session)).fetchone() is not None:
         raise ValueError("judge produced a write delta artifact in this scope")
@@ -1006,13 +1007,14 @@ def roster_depart(conn: sqlite3.Connection, scope_id: str, child_session: str, s
     conn.commit()
     return bool(cur.rowcount)
 
-def roster_retire(conn: sqlite3.Connection, scope_id: str, child_session: str, summary: str = "") -> bool:
+def roster_retire(conn: sqlite3.Connection, scope_id: str, child_session: str, summary: str = "", *, fail_waiting: bool = True) -> bool:
     if member_row(conn, scope_id, child_session) is None:
         return False
     now = _now()
     conn.execute("UPDATE roster SET state='retired', stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=?", (now, now, scope_id, child_session))
     conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, child_session))
-    conn.execute("UPDATE steps SET status='failed', ended_ts=? WHERE scope_id=? AND child_session=? AND status IN ('active', 'waiting')", (now, scope_id, child_session))
+    step_cond = "status IN ('active', 'waiting')" if fail_waiting else "status='active'"
+    conn.execute(f"UPDATE steps SET status='failed', ended_ts=? WHERE scope_id=? AND child_session=? AND {step_cond}", (now, scope_id, child_session))
     scope = scope_get(conn, scope_id)
     new_holder = (scope.get("owner_session") or OWNER) if scope else OWNER
     for st in conn.execute("SELECT step_id, escalation_json FROM steps WHERE scope_id=? AND escalation_json IS NOT NULL", (scope_id,)).fetchall():

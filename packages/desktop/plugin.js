@@ -234,7 +234,7 @@ function useLane(ctx, viewer, member, scopeId, enabled) {
 // ── the band ───────────────────────────────────────────────────────────────
 
 function Band({ t, data, expanded, onToggle, offline }) {
-  const counts = data.counts || {}
+  const counts = data.tree_counts || data.counts || {}
   const active = Number(counts.active) || 0
   const total = Number(counts.members) || 0
   const unread = Number((data.viewer || {}).unread) || 0
@@ -293,6 +293,7 @@ function Band({ t, data, expanded, onToggle, offline }) {
 
 function Head({ t, data, tab, onTab, onClose, telemetry }) {
   const counts = data.counts || {}
+  const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
   const overview = data.overview || {}
   const swarmInfo = data.root_swarm || data.swarm || {}
@@ -310,7 +311,7 @@ function Head({ t, data, tab, onTab, onClose, telemetry }) {
     className: 'hsw-head',
     children: K(
       jsx(StatusDot, {
-        tone: closed ? 'muted' : Number(counts.active) > 0 ? 'good' : 'muted',
+        tone: closed ? 'muted' : Number(headerCounts.active) > 0 ? 'good' : 'muted',
         className: 'hsw-head-dot',
         'aria-hidden': 'true'
       }),
@@ -319,7 +320,7 @@ function Head({ t, data, tab, onTab, onClose, telemetry }) {
       jsxs('span', {
         className: 'hsw-head-counts',
         children: K(
-          t('panel.counts', Number(counts.active) || 0, Number(counts.members) || 0),
+          t('panel.counts', Number(headerCounts.active) || 0, Number(headerCounts.members) || 0),
           totals.calls
             ? jsx('span', { className: 'hsw-dim', children: ` · ${t('panel.calls', num(totals.calls))}` })
             : null,
@@ -367,7 +368,66 @@ function Head({ t, data, tab, onTab, onClose, telemetry }) {
 
 function Breadcrumbs({ t, data, onSelectScope }) {
   const activeScope = data.active_scope || {}
+  const tree = data.scopes_tree || []
+  const treeCounts = data.tree_counts || data.counts || {}
   const crumbs = activeScope.breadcrumbs || []
+
+  if (tree.length > 1) {
+    const isAll = activeScope.scope_id === 'all'
+    const allTotal = Number(treeCounts.members ?? tree.reduce((acc, s) => acc + (Number(s.member_count) || 0), 0)) || 0
+    return jsxs('nav', {
+      className: 'hsw-breadcrumbs',
+      'aria-label': t('scope.breadcrumbs'),
+      children: K(
+        jsxs('button', {
+          type: 'button',
+          className: cn('hsw-crumb', isAll && 'is-active'),
+          'aria-current': isAll ? 'page' : undefined,
+          onClick: () => onSelectScope('all'),
+          children: K(
+            jsx('span', { children: t('scope.all') }),
+            jsx('span', { className: 'hsw-crumb-count', children: `(${allTotal})` })
+          )
+        }),
+        jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '|' }),
+        ...tree.map((s, idx) => {
+          const isCurrent = activeScope.scope_id === s.scope_id
+          const showIter = Number(s.max_attempts) > 1 || Number(s.attempt) > 1 || Number(s.depth) > 0
+          const countLabel =
+            Number(s.active_count) > 0
+              ? `${Number(s.active_count)}/${Number(s.member_count) || 0}`
+              : String(Number(s.member_count) || 0)
+          return jsxs(
+            'span',
+            {
+              className: 'hsw-crumb-group',
+              children: K(
+                idx > 0 ? jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '▸' }) : null,
+                jsxs('button', {
+                  type: 'button',
+                  className: cn('hsw-crumb', isCurrent && 'is-active'),
+                  'aria-current': isCurrent ? 'page' : undefined,
+                  onClick: () => onSelectScope(s.scope_id),
+                  children: K(
+                    jsx('span', { children: s.label || s.scope_id }),
+                    jsx('span', { className: 'hsw-crumb-count', children: `(${countLabel})` }),
+                    showIter
+                      ? jsx('span', {
+                          className: 'hsw-crumb-iter',
+                          children: `[iter ${Number(s.attempt) || 1}/${Number(s.max_attempts) || 1}]`
+                        })
+                      : null
+                  )
+                })
+              )
+            },
+            s.scope_id
+          )
+        })
+      )
+    })
+  }
+
   if (!crumbs.length) return null
 
   return jsxs('nav', {
@@ -576,6 +636,7 @@ function Overview({ t, data, telemetry, onSelectScope }) {
 function Steps({ t, data, ui, uiKey, onSelectScope }) {
   const items = data.steps || []
   const openEsc = (data.messages || []).filter(m => m.kind === 'need_decision')
+  const isAllView = (data.active_scope || {}).scope_id === 'all' || (data.scopes_tree || []).length > 1
   if (!items.length) {
     return jsx(PanelEmpty, {
       icon: 'list',
@@ -636,6 +697,14 @@ function Steps({ t, data, ui, uiKey, onSelectScope }) {
                 children: K(
                   jsx('span', { className: cn('hsw-step-dot', `is-${s.state}`), 'aria-hidden': 'true' }),
                   jsx('span', { className: 'hsw-step-role', children: s.name || s.role }),
+                  isAllView && s.scope_label && s.scope_id
+                    ? jsx('button', {
+                        type: 'button',
+                        className: 'hsw-chip hsw-scope-chip',
+                        onClick: () => onSelectScope(s.scope_id),
+                        children: s.scope_label
+                      })
+                    : null,
                   s.role_profile ? jsx('span', { className: 'hsw-chip', children: s.role_profile }) : null,
                   jsx('span', { className: 'hsw-step-state', children: t(`state.${s.state}`) }),
                   s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }) : null,
@@ -866,10 +935,11 @@ function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk,
   })
 }
 
-function Agents({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect, onAsk, onOpenSession }) {
+function Agents({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect, onSelectScope, onAsk, onOpenSession }) {
   const [query, setQuery] = useState('')
   const searchRef = useRef(null)
   const members = data.members || []
+  const isAllView = (data.active_scope || {}).scope_id === 'all' || (data.scopes_tree || []).length > 1
   const telFor = useMemo(() => {
     const map = {}
     for (const entry of (telemetry || {}).members || []) if (entry.session) map[entry.session] = entry.telemetry || {}
@@ -932,6 +1002,17 @@ function Agents({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect, 
                     className: 'hsw-row-title',
                     children: K(
                       jsx('span', { className: 'hsw-row-name', children: label(m) }),
+                      isAllView && m.scope_label && m.scope_id
+                        ? jsx('button', {
+                            type: 'button',
+                            className: 'hsw-chip hsw-scope-chip',
+                            onClick: e => {
+                              e.stopPropagation()
+                              onSelectScope(m.scope_id)
+                            },
+                            children: m.scope_label
+                          })
+                        : null,
                       jsx('span', { className: 'hsw-row-kind', children: m.kind || m.role || '' })
                     )
                   }),
@@ -973,10 +1054,11 @@ function Agents({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect, 
 
 // ── inbox ─────────────────────────────────────────────────────────────────
 
-function Inbox({ t, data, onAsk }) {
+function Inbox({ t, data, onAsk, onSelectScope }) {
   const [query, setQuery] = useState('')
   const [sender, setSender] = useState('all')
   const messages = data.messages || []
+  const isAllView = (data.active_scope || {}).scope_id === 'all' || (data.scopes_tree || []).length > 1
 
   const senders = useMemo(() => {
     const seen = new Map()
@@ -1043,6 +1125,14 @@ function Inbox({ t, data, onAsk }) {
                         className: 'hsw-feed-meta',
                         children: K(
                           jsx('span', { className: 'hsw-feed-from', children: String(m.sender_name || m.sender_role || m.sender || '') }),
+                          isAllView && m.scope_label && m.scope_id
+                            ? jsx('button', {
+                                type: 'button',
+                                className: 'hsw-chip hsw-scope-chip',
+                                onClick: () => onSelectScope(m.scope_id),
+                                children: m.scope_label
+                              })
+                            : null,
                           m.to_label || m.to ? jsx('span', { className: 'hsw-muted', children: `→ ${m.to_label || m.to}` }) : null,
                           m.kind ? jsx('span', { className: 'hsw-chip', children: String(m.kind) }) : null,
                           m.channel && m.channel !== 'main' ? jsx('span', { className: 'hsw-chip', children: `#${m.channel}` }) : null,
@@ -1196,13 +1286,14 @@ function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, o
             telemetry,
             selected,
             onSelect: m => setSelected(m ? m.session : null),
+            onSelectScope,
             onAsk,
             onOpenSession
           })
         : tab === 'steps'
           ? jsx(Steps, { t, data, ui, uiKey, onSelectScope })
           : tab === 'inbox'
-            ? jsx(Inbox, { t, data, onAsk })
+            ? jsx(Inbox, { t, data, onAsk, onSelectScope })
             : jsx(Claims, { t, data })
 
   const swarmShort = ((data.root_swarm || data.swarm || {}).short) || 'room'
@@ -1241,7 +1332,8 @@ function SwarmSurface({ ctx }) {
   const expanded = Boolean(uiKey && uiAt(ui, uiKey, 'expanded'))
   const rawTab = uiAt(ui, uiKey, 'tab')
   const tab = TABS.includes(rawTab) ? rawTab : 'overview'
-  const scopeId = uiKey ? uiAt(ui, uiKey, 'scopeId') || '' : ''
+  const rawScopeId = uiKey ? uiAt(ui, uiKey, 'scopeId') : undefined
+  const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : 'all'
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
   const events = useSwarmEvents(ctx, viewer, Boolean(viewer))
   const query = useSwarm(ctx, viewer, scopeId, expanded, events.tick, events.live)
@@ -1362,6 +1454,9 @@ const CSS = `
 .hsw-crumb:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-crumb.is-active{background:var(--ui-bg-elevated);color:var(--ui-text-primary);font-weight:600}
 .hsw-crumb-iter{font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-quaternary)}
+.hsw-crumb-count{font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-quaternary)}
+.hsw-scope-chip{border:0;cursor:pointer;text-transform:none}
+.hsw-scope-chip:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 
 .hsw-body{display:flex;min-height:0;flex:1;overflow:hidden}
 .hsw-overview{gap:8px}
@@ -1502,6 +1597,7 @@ const EN = {
   },
   tab: { overview: 'Overview', agents: 'Agents', steps: 'Steps', inbox: 'Inbox', claims: 'Claims' },
   scope: {
+    all: 'All Scopes',
     breadcrumbs: 'Scope hierarchy',
     open: 'Open scope ↗'
   },
@@ -1612,6 +1708,7 @@ const AR = {
   },
   tab: { overview: 'نظرة عامة', agents: 'الوكلاء', steps: 'الخطوات', inbox: 'الوارد', claims: 'الحجوزات' },
   scope: {
+    all: 'كل النطاقات',
     breadcrumbs: 'تسلسل النطاقات',
     open: 'فتح النطاق ↗'
   },

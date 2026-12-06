@@ -428,3 +428,62 @@ def test_wave3_norm_cmd_quote_insensitive_gate_eval(env):
     st3 = bus.step_create(conn, root, name="wrong-cmd", role_profile="coder", evidence_cmd="pytest -q")
     bus.evidence_record(conn, root, st3, 1, "c1", "python -m unittest discover", 0, git_tree_sha="s3")
     assert bus.gate_eval(conn, root, st3)["evidence_ok"] is False
+
+
+def test_standalone_verifier_verdicts_and_readonly_python_c_shell(env):
+    _, conn = env
+    root = "sw_standalone_v"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="owner_coord", tier="B", vision_anchor="Verify", scope_id=root)
+    bus.roster_upsert(conn, root, "owner_coord", role_name="coordinator", role_profile="coordinator", parent_session="owner_coord")
+    bus.roster_upsert(conn, root, "c1", role_name="coder-1", role_profile="coder", parent_session="owner_coord")
+    bus.roster_upsert(conn, root, "v_pass", role_name="final-verifier", role_profile="verifier", parent_session="owner_coord")
+    bus.roster_upsert(conn, root, "v_fail", role_name="release-verifier", role_profile="verifier", parent_session="owner_coord")
+
+    # Standalone verifier steps have NO verify_of_step in work_packet_json
+    vp_step = bus.step_create(conn, root, name="final-verifier", role_profile="verifier")
+    bus.step_claim_cas(conn, root, "v_pass", role_name="final-verifier", step_id=vp_step)
+    res_p = json.loads(
+        tools.hive_submit({"scope_id": root, "step_id": vp_step, "status": "done", "summary": "All green", "verdict": "PASS"}, session_id="v_pass")
+    )
+    assert res_p["ok"] is True
+    assert conn.execute("SELECT status FROM steps WHERE step_id=?", (vp_step,)).fetchone()["status"] == "done"
+
+    vf_step = bus.step_create(conn, root, name="release-verifier", role_profile="verifier")
+    bus.step_claim_cas(conn, root, "v_fail", role_name="release-verifier", step_id=vf_step)
+    res_f = json.loads(
+        tools.hive_submit({"scope_id": root, "step_id": vf_step, "status": "done", "summary": "Missing check", "verdict": "FAIL"}, session_id="v_fail")
+    )
+    assert res_f["ok"] is True
+    assert conn.execute("SELECT status FROM steps WHERE step_id=?", (vf_step,)).fetchone()["status"] == "done"
+
+    # Coder self-verdict, scope owner verdict, and delta-producer verdict MUST remain rejected
+    c_step = bus.step_create(conn, root, name="coder-1", role_profile="coder")
+    bus.step_claim_cas(conn, root, "c1", role_name="coder-1", step_id=c_step)
+    res_c_self = json.loads(
+        tools.hive_submit({"scope_id": root, "step_id": c_step, "status": "done", "summary": "Self pass", "verdict": "PASS"}, session_id="c1")
+    )
+    assert res_c_self["ok"] is False
+
+    # Write-delta producer judging another verifier step is also rejected
+    bus.step_submit(conn, root, c_step, "c1", "done", summary="wrote a.py", files_changed=["a.py"])
+    with pytest.raises(ValueError):
+        bus.verdict_record(conn, root, vp_step, 1, "c1", "PASS", "delta producer judge", standalone=True)
+    with pytest.raises(ValueError):
+        bus.verdict_record(conn, root, vp_step, 1, "owner_coord", "PASS", "owner judge", standalone=True)
+
+    # Read-only python -c inspection commands allowed for verifiers; mutating open / redirects / DB tamper blocked
+    for ro_cmd in (
+        "python -c \"print(open('README.md').read())\"",
+        "python -c \"import os,sys; sys.exit(0 if os.path.getsize('README.md')>1500 else 1)\"",
+        'python -c "assert 5 > 2"',
+    ):
+        assert init._on_pre_tool_call(tool_name="terminal", args={"command": ro_cmd}, session_id="v_pass") is None
+
+    for bad_cmd in (
+        "python -c \"open('x.txt', 'w').write('z')\"",
+        "python -c \"open('x.txt', mode='a').write('z')\"",
+        "echo hi > x.txt",
+        "python -c \"import sqlite3; sqlite3.connect('swarm_bus.db').execute('DELETE FROM steps')\"",
+    ):
+        blk = init._on_pre_tool_call(tool_name="terminal", args={"command": bad_cmd}, session_id="v_pass")
+        assert blk is not None and blk.get("action") == "block"
