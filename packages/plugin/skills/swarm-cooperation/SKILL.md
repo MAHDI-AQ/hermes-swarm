@@ -149,7 +149,10 @@ Fan-out: `hive_register(role="worker", name="reader", goal="…", n=3)` holds
 three sibling slots and returns three `delegate_context` blocks (`reader`,
 `reader-2`, `reader-3`). `fork_from=<lane>` copies that lane's goal, brief and
 channels instead of making you retype them. Spawn each with
-`toolsets=["swarm-bus"]` — the whole bus surface, nothing else.
+`toolsets=["swarm-bus"]` — the coordination surface (post, inbox, read, claim,
+release, status, members, trace, diff, board). Management tools are a second
+set, `swarm-manage`, held by the coordinator and the primary only: a worker that
+needs to register, retire, wake or close asks its coordinator instead.
 
 On close, `hive_close` writes a `handoff` note (per lane: state, `task_done`
 seq, verdict and verifier, claims held) and returns it as `digest`. Summarise

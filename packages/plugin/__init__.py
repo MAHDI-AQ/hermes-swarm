@@ -59,7 +59,9 @@ from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
 VERSION = "5.0.0"
-TOOLSET = "swarm-bus"
+TOOLSET = "swarm-bus"          # the coordination set — every member holds it
+TOOLSET_MANAGE = "swarm-manage"  # management — the coordinator and the primary
+
 ROSTER_DISPLAY_CAP = 30
 WAKE_MAX_CHARS = 300
 WAKE_CLAIM_ITEMS = 3
@@ -424,6 +426,48 @@ def _write_targets(tool_name: str, args: Any) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _tree_gate(session_id: str) -> dict[str, str] | None:
+    """Refuse a spawn that would push this room past its own ceiling.
+
+    Hermes caps children per parent, not per tree, so with depth 3 a room could
+    hold 1 + 6 + 36 agents — which is both a cost problem and, on a rate-limited
+    account, a way to starve every lane at once. The count is of live members
+    (running, idle or asleep), because an idle sibling is still a slot.
+    """
+    if not session_id:
+        return None
+    conn = _open()
+    if conn is None:
+        return None
+    try:
+        swarm = _bus.swarm_of_child(conn, session_id, include_idle=True) or _bus.latest_swarm_for_parent(
+            conn, session_id
+        )
+        if not swarm or _bus.room_closed(conn, swarm):
+            return None
+        cap = _bus.member_cap(conn, swarm)
+        live = _bus.live_member_count(conn, swarm)
+        if live + 1 <= cap:
+            return None
+        return {
+            "action": "block",
+            "message": (
+                f"[swarm] this tree already holds {live} live members and its ceiling is {cap}. "
+                "Retire a finished lane with hive_retire, or close the wave with hive_close, before "
+                "spawning another — Hermes caps children per parent, so this is the only number that "
+                "counts the whole tree."
+            ),
+        }
+    except Exception as exc:
+        logger.debug("swarm-bus tree gate failed: %s", exc)
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _on_pre_tool_call(
     *, tool_name: str = "", args: Any = None, session_id: str = "", **_: Any
 ) -> dict[str, str] | None:
@@ -433,6 +477,8 @@ def _on_pre_tool_call(
     the write happen and tells the writer, ``refuse`` blocks the call with a
     message naming the holder. Default ``warn``: a stale claim must not stop work.
     """
+    if tool_name == "delegate_task":
+        return _tree_gate(session_id)
     if not session_id or tool_name in OWN_TOOLS or tool_name in ("hive_claim", "hive_release"):
         return None
     if tool_name.startswith("hive_"):
@@ -985,6 +1031,7 @@ def _apply_limits(ctx: Any) -> None:
         _bus.set_limits(children_max=children, spawn_depth=depth, source=source)
         _bus.set_claim_enforcement(ctx.get_config("claims_enforce", "warn"))
         _bus.set_retention_days(ctx.get_config("retention_days", None))
+        _bus.set_member_cap(ctx.get_config("swarm_max_members", _bus.SWARM_MAX_MEMBERS))
     except Exception as exc:  # a bad config value is not a reason to fail to load
         logger.debug("swarm-bus limits not applied: %s", exc)
 
@@ -1009,7 +1056,7 @@ def register(ctx: Any) -> None:
     )
     ctx.register_tool(
         name="hive_rename",
-        toolset=TOOLSET,
+                toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_RENAME,
         handler=_tools.hive_rename,
     )
@@ -1021,7 +1068,7 @@ def register(ctx: Any) -> None:
     )
     ctx.register_tool(
         name="hive_plan",
-        toolset=TOOLSET,
+                toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_PLAN,
         handler=_tools.hive_plan,
     )
@@ -1033,13 +1080,13 @@ def register(ctx: Any) -> None:
     )
     ctx.register_tool(
         name="hive_kill",
-        toolset=TOOLSET,
+                toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_KILL,
         handler=_tools.hive_kill,
     )
     ctx.register_tool(
         name="hive_close",
-        toolset=TOOLSET,
+                toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_CLOSE,
         handler=_tools.hive_close,
     )
@@ -1069,7 +1116,7 @@ def register(ctx: Any) -> None:
     )
     ctx.register_tool(
         name="hive_register",
-        toolset=TOOLSET,
+                toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_REGISTER,
         handler=_tools.hive_register,
     )
@@ -1081,13 +1128,13 @@ def register(ctx: Any) -> None:
     )
     ctx.register_tool(
         name="hive_retire",
-        toolset=TOOLSET,
+                toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_RETIRE,
         handler=_tools.hive_retire,
     )
     ctx.register_tool(
         name="hive_wake",
-        toolset=TOOLSET,
+                toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_WAKE,
         handler=_tools.hive_wake,
     )
