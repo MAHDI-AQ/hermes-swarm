@@ -7,6 +7,7 @@ and a retried result cannot become two results.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from _kit import load as _load
@@ -125,6 +126,190 @@ def test_artifacts_are_typed_and_bounded(tmp_path):
             raise AssertionError("an oversized body must be refused")
     finally:
         conn.close()
+
+
+# ── a step carries its contract, and "done" is refused until it is met ──────
+
+
+def _wired(tmp_path, monkeypatch):
+    tools, mod, bus = _load("tools"), _load("__init__"), _load("bus")
+    monkeypatch.setattr(tools, "_db_path", lambda: str(tmp_path / "t.db"))
+    return tools, mod, bus, bus.connect(str(tmp_path / "t.db"))
+
+
+def _lane_on_step(conn, bus, swarm="chat-a", lane="lane-a", role="author", gate=None):
+    bus.register_slot(conn, swarm, role, goal="produce the thing")
+    bus.register_child(conn, swarm, lane, "sa-1", role, "goal", "leaf", swarm)
+    slot = bus.claim_slot(conn, swarm, lane, role)
+    if gate is not None:
+        conn.execute("UPDATE slots SET gate=? WHERE slot_id=?", (gate, slot["slot_id"]))
+        conn.commit()
+    return int(slot["slot_id"])
+
+
+def test_a_lane_learns_its_contract_from_one_brief(tmp_path, monkeypatch):
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        bus.set_wave(conn, "chat-a", template="chain", goal="ship it", acceptance="tests green")
+        sid = _lane_on_step(conn, bus, gate='{"kind":"artifact","name":"result"}')
+        out = json.loads(tools.hive_brief({}, session_id="lane-a"))
+    finally:
+        conn.close()
+    assert out["ok"] is True
+    assert out["step"]["id"] == sid
+    assert out["step"]["goal"] == "produce the thing"
+    assert out["wave"]["goal"] == "ship it"
+    assert out["gate"]["ok"] is False
+    assert "hive_result" in out["gate"]["need"]
+    assert out["legal_moves"] == ["complete", "fail", "skip", "waiting"]
+
+
+def test_a_result_satisfies_the_gate_and_a_retry_does_not_double_it(tmp_path, monkeypatch):
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        _lane_on_step(conn, bus, gate='{"kind":"artifact","name":"result"}')
+        first = json.loads(tools.hive_result({"name": "result", "body": "v1"}, session_id="lane-a"))
+        second = json.loads(tools.hive_result({"name": "result", "body": "v2"}, session_id="lane-a"))
+        count = conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        body = conn.execute("SELECT body FROM artifacts").fetchone()[0]
+    finally:
+        conn.close()
+    assert first["gate"]["ok"] is True
+    assert second["artifact"]["replaced"] is True
+    assert count == 1 and body == "v2"
+
+
+def test_complete_is_refused_while_the_gate_is_open(tmp_path, monkeypatch):
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        _lane_on_step(conn, bus, gate='{"kind":"artifact","name":"result"}')
+        refused = json.loads(tools.hive_step({"action": "complete"}, session_id="lane-a"))
+        tools.hive_result({"name": "result", "body": "the work"}, session_id="lane-a")
+        accepted = json.loads(tools.hive_step({"action": "complete"}, session_id="lane-a"))
+    finally:
+        conn.close()
+    assert refused["ok"] is False and "gate is open" in refused["error"]
+    assert accepted["ok"] is True and accepted["state"] == "done"
+
+
+def test_a_worker_may_not_move_someone_elses_step(tmp_path, monkeypatch):
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        mine = _lane_on_step(conn, bus, lane="lane-a")
+        bus.register_slot(conn, "chat-a", "other", goal="elsewhere")
+        other = bus.slots(conn, "chat-a")[-1]["slot_id"]
+        refused = json.loads(tools.hive_step({"action": "start", "id": other}, session_id="lane-a"))
+        ok = json.loads(tools.hive_step({"action": "start", "id": mine}, session_id="lane-a"))
+    finally:
+        conn.close()
+    assert refused["ok"] is False and "own step" in refused["error"]
+    assert ok["ok"] is True
+
+
+# ── close refuses an unfinished wave ───────────────────────────────────────
+
+
+def test_close_refuses_while_a_step_is_running(tmp_path, monkeypatch):
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        _lane_on_step(conn, bus, gate='{"kind":"artifact","name":"result"}')
+    finally:
+        conn.close()
+    out = json.loads(tools.hive_close({}, session_id="chat-a"))
+    assert out["ok"] is False
+    assert "unfinished" in out["error"] and "step 1" in out["error"]
+
+
+def test_close_refuses_a_done_step_with_nothing_behind_it(tmp_path, monkeypatch):
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        sid = _lane_on_step(conn, bus, gate='{"kind":"artifact","name":"result"}')
+        # Force the state the plugin must not accept: done, with no evidence at all.
+        conn.execute("UPDATE slots SET status='done' WHERE slot_id=?", (sid,))
+        conn.commit()
+    finally:
+        conn.close()
+    out = json.loads(tools.hive_close({}, session_id="chat-a"))
+    assert out["ok"] is False
+    assert "no artifact" in out["error"]
+
+
+def test_an_old_pending_plan_does_not_block_a_close(tmp_path, monkeypatch):
+    """A legacy plan slot is not a declared step, so it must not wedge a wave."""
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        bus.register_child(conn, "chat-a", "lane-a", "sa-1", "backend", "goal", "leaf", "chat-a")
+        bus.register_slot(conn, "chat-a", "unused", goal="never started")
+    finally:
+        conn.close()
+    out = json.loads(tools.hive_close({}, session_id="chat-a"))
+    assert out["ok"] is True
+
+
+# ── the three templates ────────────────────────────────────────────────────
+
+
+def test_the_three_shapes_lay_out_steps_that_carry_their_own_gates(tmp_path):
+    bus, conn = _bus(tmp_path)
+    try:
+        bus.ensure_swarm(conn, "chain")
+        chain = bus.template_steps(conn, "chain", "chain", ["a", "b", "c"])
+        bus.ensure_swarm(conn, "fan")
+        fan = bus.template_steps(conn, "fan", "fanout", ["x", "y", "z"])
+        bus.ensure_swarm(conn, "rev")
+        rev = bus.template_steps(conn, "rev", "review-loop", [])
+
+        assert [s["role"] for s in chain] == ["a", "b", "c"]
+        assert all(s["gate"]["kind"] == "artifact" for s in chain)
+        deps = [conn.execute("SELECT depends_on FROM slots WHERE slot_id=?", (s["id"],)).fetchone()[0] for s in chain]
+        assert deps == [0, chain[0]["id"], chain[1]["id"]]
+
+        assert len(fan) == 4 and fan[-1]["kind"] == "gate"
+        assert fan[-1]["gate"] == {"kind": "all", "of": [s["id"] for s in fan[:3]]}
+
+        assert [s["role"] for s in rev] == ["author", "judge", "author"]
+        assert rev[1]["gate"]["kind"] == "verdict"
+    finally:
+        conn.close()
+
+
+def test_an_unknown_template_is_refused_with_the_three_that_exist(tmp_path):
+    bus, conn = _bus(tmp_path)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        try:
+            bus.template_steps(conn, "chat-a", "hierarchical", [])
+        except ValueError as exc:
+            message = str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("an unknown template must be refused")
+    finally:
+        conn.close()
+    assert "chain" in message and "fanout" in message and "review-loop" in message
+
+
+def test_the_plan_tool_declares_a_shape_in_one_call(tmp_path, monkeypatch):
+    tools, _, bus, conn = _wired(tmp_path, monkeypatch)
+    try:
+        bus.ensure_swarm(conn, "chat-a")
+        out = json.loads(
+            tools.hive_plan(
+                {"template": "fanout", "lanes": ["a", "b"], "goal": "breadth", "acceptance": "two reads"},
+                session_id="chat-a",
+            )
+        )
+    finally:
+        conn.close()
+    assert out["ok"] is True and out["template"] == "fanout"
+    assert len(out["steps"]) == 3  # two slices plus the join
+    assert out["wave"]["goal"] == "breadth"
 
 
 # ── an older database is widened, not replaced ──────────────────────────────

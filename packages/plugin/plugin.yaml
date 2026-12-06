@@ -23,6 +23,9 @@ provides_tools:
   - hive_wake
   - hive_kill
   - hive_close
+  - hive_brief
+  - hive_result
+  - hive_step
 provides_hooks:
   - pre_tool_call
   - subagent_start

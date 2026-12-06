@@ -136,6 +136,7 @@ class _Ctx:
 CORE = {
     "hive_post", "hive_inbox", "hive_read", "hive_trace", "hive_diff",
     "hive_board", "hive_claim", "hive_release", "hive_status", "hive_members",
+    "hive_brief", "hive_result", "hive_step",
 }
 MANAGE = {
     "hive_rename", "hive_plan", "hive_kill", "hive_close",
@@ -158,4 +159,4 @@ def test_the_two_sets_do_not_overlap_and_cover_the_manifest():
     mod.register(ctx)
     assert mod.TOOLSET != mod.TOOLSET_MANAGE
     # A worker paying for a management schema it may never call is the cost this split removes.
-    assert len(CORE) == 10 and len(MANAGE) == 7
+    assert len(CORE) == 13 and len(MANAGE) == 7

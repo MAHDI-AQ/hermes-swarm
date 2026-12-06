@@ -347,6 +347,66 @@ SWARM_TRACE = {
     },
 }
 
+SWARM_BRIEF = {
+    "name": "hive_brief",
+    "description": _limited(
+        "What this lane must produce, and what proves it. Call it once when you start a step: it "
+        "returns the step's goal and role, its output contract, the gate that must pass before it "
+        "counts as done, the artifacts you are meant to consume, who to report to, and the moves "
+        "that are legal from here. Cheaper and more accurate than reading the room."
+    ),
+    "parameters": {"type": "object", "properties": {}, "required": []},
+}
+
+SWARM_RESULT = {
+    "name": "hive_result",
+    "description": _limited(
+        "Post the typed output of your step. name is the artifact the gate expects ('result' unless "
+        "the step says otherwise); type is one of result, report, patch, plan, verdict, evidence, "
+        "review, handoff, note. A repeat for the same attempt REPLACES the earlier artifact, so a "
+        "retried step cannot leave two versions behind. The reply says whether the step's gate now "
+        "passes — 'complete' is refused until it does. Long output belongs in a file: name the path "
+        "in meta and keep the body under 8000 chars."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Artifact name the gate expects (default 'result')."},
+            "type": {
+                "type": "string",
+                "description": "result | report | patch | plan | verdict | evidence | review | handoff | note",
+            },
+            "body": {"type": "string", "description": "The artifact itself (8000 chars max)."},
+            "meta": {
+                "type": "object",
+                "description": "Structured facts a reader should not have to parse out of prose: paths, commit shas, the command you ran and its exit code.",
+            },
+        },
+        "required": [],
+    },
+}
+
+SWARM_STEP = {
+    "name": "hive_step",
+    "description": _limited(
+        "Move a step: start, complete, fail, skip, retry or waiting. complete is refused while the "
+        "step's gate is open, and the refusal names what is missing — so 'done' means done. A lane "
+        "moves its own step; the coordinator or the primary may move any step."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "description": "start | complete | fail | skip | retry | waiting",
+            },
+            "id": {"type": "integer", "description": "Step id; defaults to the step you hold."},
+            "reason": {"type": "string", "description": "One line: why this move."},
+        },
+        "required": ["action"],
+    },
+}
+
 SWARM_PLAN = {
     "name": "hive_plan",
     "description": _limited(
@@ -365,6 +425,22 @@ SWARM_PLAN = {
                 "items": {"type": "object"},
                 "description": "For set: [{id, title, owner}].",
             },
+            "template": {
+                "type": "string",
+                "description": (
+                    "Lay out a wave as steps instead of threads: chain (a pipeline, each step "
+                    "gated on its own 'result'), fanout (independent slices plus a join gate), or "
+                    "review-loop (produce, judge, revise). Each created step carries its output and "
+                    "the gate a lane must satisfy before it counts as done."
+                ),
+            },
+            "lanes": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "For template: lane names, in order. Defaults are supplied per shape.",
+            },
+            "goal": {"type": "string", "description": "What this wave is for, one sentence."},
+            "acceptance": {"type": "string", "description": "What 'done' means, in words."},
         },
         "required": [],
     },
