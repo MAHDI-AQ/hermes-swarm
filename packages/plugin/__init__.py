@@ -426,6 +426,50 @@ def _write_targets(tool_name: str, args: Any) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+JUDGE_ROLES = frozenset({"judge", "verifier", "review", "reviewer", "auditor"})
+
+
+def _judge_gate(session_id: str, tool_name: str) -> dict[str, str] | None:
+    """A judgement step cannot edit what it is judging.
+
+    The production rule is "the verifier reports, the author fixes": an audit
+    that can quietly repair the thing it is checking is not an audit. This is
+    the enforceable half of that — the half a plugin can actually guarantee,
+    unlike a prompt telling the model not to.
+    """
+    if not session_id or tool_name not in WRITE_TOOLS:
+        return None
+    conn = _open()
+    if conn is None:
+        return None
+    try:
+        swarm = _bus.swarm_of_child(conn, session_id, include_idle=True)
+        if not swarm:
+            return None
+        step = _bus.step_for_session(conn, swarm, session_id)
+        if not step:
+            return None
+        role = (step.get("role") or "").strip().lower()
+        if (step.get("role_kind") or "") != "gate" and role not in JUDGE_ROLES:
+            return None
+        return {
+            "action": "block",
+            "message": (
+                f"[swarm] step {step['slot_id']} is a judgement step ({step.get('role')}): a verifier "
+                "does not edit what it judges. Post the finding with hive_result(type='verdict') and "
+                "let the producer fix it — the author fixes, the verifier reports."
+            ),
+        }
+    except Exception as exc:
+        logger.debug("swarm-bus judge gate failed: %s", exc)
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _tree_gate(session_id: str) -> dict[str, str] | None:
     """Refuse a spawn that would push this room past its own ceiling.
 
@@ -479,6 +523,9 @@ def _on_pre_tool_call(
     """
     if tool_name == "delegate_task":
         return _tree_gate(session_id)
+    judged = _judge_gate(session_id, tool_name)
+    if judged is not None:
+        return judged
     if not session_id or tool_name in OWN_TOOLS or tool_name in ("hive_claim", "hive_release"):
         return None
     if tool_name.startswith("hive_"):
