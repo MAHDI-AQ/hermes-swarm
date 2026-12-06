@@ -337,7 +337,6 @@ def test_registration_declares_manifest_surface():
         "hive_members",
         "hive_retire",
         "hive_wake",
-        "hive_board_server",
     ]
     assert all(t[1] == "swarm-bus" for t in recorded["tools"])
     assert all(callable(t[3]) for t in recorded["tools"])
@@ -371,7 +370,6 @@ def test_registration_declares_manifest_surface():
         "hive_retire": schemas.SWARM_RETIRE,
         "hive_wake": schemas.SWARM_WAKE,
         "hive_kill": schemas.SWARM_KILL,
-        "hive_board_server": schemas.SWARM_BOARD_SERVER,
     }
     for name, _, schema, _ in recorded["tools"]:
         assert schema is by_name[name]

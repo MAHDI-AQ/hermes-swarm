@@ -9,14 +9,29 @@
 //
 // Run: node --experimental-vm-modules test-surface.mjs
 
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+// The desktop app's node_modules are not part of this repo. Point at the
+// installed Hermes desktop app, or set HERMES_DESKTOP_NODE_MODULES to a copy of
+// its node_modules. Default: $HERMES_HOME/hermes-agent/apps/desktop/node_modules,
+// where HERMES_HOME is ~/.hermes (or %LOCALAPPDATA%\hermes on Windows).
+const HERMES_HOME =
+  process.env.HERMES_HOME ||
+  (process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, 'hermes')
+    : join(homedir(), '.hermes'))
 const APP =
   process.env.HERMES_DESKTOP_NODE_MODULES ||
-  'C:/Users/mahdi/AppData/Local/hermes/hermes-agent/apps/desktop/node_modules'
+  join(HERMES_HOME, 'hermes-agent', 'apps', 'desktop', 'node_modules')
+if (!existsSync(APP)) {
+  console.error(`desktop node_modules not found: ${APP}`)
+  console.error('set HERMES_DESKTOP_NODE_MODULES to the app\'s node_modules directory')
+  process.exit(2)
+}
 const SRC = process.argv[2] || join(HERE, '..', 'plugin.js')
 
 const react = await import(pathToFileURL(join(APP, 'react/index.js')).href)

@@ -19,9 +19,20 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, r"C:/Users/mahdi/AppData/Local/hermes/hermes-agent")
-os.environ.setdefault("HERMES_HOME", r"C:/Users/mahdi/AppData/Local/hermes")
+# The Hermes runtime this probe drives is the installed app, not this repo.
+# HERMES_HOME defaults to ~/.hermes (or %LOCALAPPDATA%\hermes on Windows).
+HERMES_HOME = Path(
+    os.environ.get("HERMES_HOME")
+    or (
+        Path(os.environ["LOCALAPPDATA"]) / "hermes"
+        if os.environ.get("LOCALAPPDATA")
+        else Path.home() / ".hermes"
+    )
+)
+os.environ.setdefault("HERMES_HOME", str(HERMES_HOME))
+sys.path.insert(0, str(HERMES_HOME / "hermes-agent"))
 
 from gateway import host_rendezvous as hr  # noqa: E402
 import websockets  # noqa: E402

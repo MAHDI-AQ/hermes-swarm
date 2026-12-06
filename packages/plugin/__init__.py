@@ -94,7 +94,6 @@ OWN_TOOLS = frozenset(
         "hive_wake",
         "hive_kill",
         "hive_close",
-        "hive_board_server",
     }
 )
 
@@ -960,28 +959,6 @@ def _make_swarm_handler(ctx: Any):
     return handler
 
 
-def _maybe_start_board(ctx: Any) -> None:
-    """Start the loopback board server when the owner turned it on.
-
-    Off by default: a plugin must not open a socket because it loaded. The
-    desktop half can also call ``board_server.start()`` itself.
-    """
-    try:
-        enabled = bool(ctx.get_config("board_server", False))
-    except Exception:
-        enabled = False
-    if not enabled:
-        return
-    try:
-        from . import board_server
-
-        started = board_server.start()
-        if not started.get("ok"):
-            logger.warning("swarm-bus board server not started: %s", started.get("error"))
-    except Exception as exc:
-        logger.warning("swarm-bus board server failed: %s", exc)
-
-
 def _apply_limits(ctx: Any) -> None:
     """Publish the host's delegation ceiling, or say the fallback is in force.
 
@@ -1007,6 +984,7 @@ def _apply_limits(ctx: Any) -> None:
     try:
         _bus.set_limits(children_max=children, spawn_depth=depth, source=source)
         _bus.set_claim_enforcement(ctx.get_config("claims_enforce", "warn"))
+        _bus.set_retention_days(ctx.get_config("retention_days", None))
     except Exception as exc:  # a bad config value is not a reason to fail to load
         logger.debug("swarm-bus limits not applied: %s", exc)
 
@@ -1113,12 +1091,6 @@ def register(ctx: Any) -> None:
         schema=_schemas.SWARM_WAKE,
         handler=_tools.hive_wake,
     )
-    ctx.register_tool(
-        name="hive_board_server",
-        toolset=TOOLSET,
-        schema=_schemas.SWARM_BOARD_SERVER,
-        handler=_tools.hive_board_server,
-    )
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("subagent_start", _on_subagent_start)
     ctx.register_hook("subagent_stop", _on_subagent_stop)
@@ -1138,4 +1110,4 @@ def register(ctx: Any) -> None:
         "swarm-cooperation",
         Path(__file__).parent / "skills" / "swarm-cooperation" / "SKILL.md",
     )
-    _maybe_start_board(ctx)
+

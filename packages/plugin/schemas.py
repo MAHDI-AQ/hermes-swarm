@@ -468,25 +468,3 @@ SWARM_WAKE = {
         "required": ["member"],
     },
 }
-
-SWARM_BOARD_SERVER = {
-    "name": "hive_board_server",
-    "description": _limited(
-        "The loopback board server's lifecycle: status (is it serving, on which port, since "
-        "when), start (spawn it DETACHED — the agent process would die with the turn), stop "
-        "(shut a serving board down). The board is what the desktop pane reads; it binds "
-        "127.0.0.1 only, requires a per-start token, and stops itself after 20 minutes with no "
-        "reader and no stream. Named hive_board_server, not swarm_board: this plugin owns hive_*, "
-        "the bridge owns swarm_*."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "description": "status | start | stop (default status).",
-            },
-        },
-        "required": [],
-    },
-}

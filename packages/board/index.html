@@ -793,7 +793,9 @@
     if (S.loading) return;
     S.loading = true;
     try {
-      var res = await fetch('/state' + (location.search || ''), {
+      // Same origin as the page: /api/plugins/<name>/canvas.html -> /api/plugins/<name>.
+      var API = location.pathname.replace(/\/[^/]*$/, '')
+      var res = await fetch(API + '/state' + (location.search || ''), {
         cache: 'no-store',
         headers: { Accept: 'application/json' },
         credentials: 'omit'
@@ -830,7 +832,7 @@
     }
     if (S.es) return;
     try {
-      var es = new EventSource('/events' + (location.search || ''));
+      var es = new EventSource(API + '/events' + (location.search || ''));
       es.addEventListener('state', function (ev) {
         var d;
         try { d = JSON.parse(ev.data); } catch (e) { return; }

@@ -172,49 +172,6 @@ def test_the_bootstrapped_room_is_the_sessions_own(tmp_path, monkeypatch):
 # ── 3. a second board start reuses the server that is already listening ─────
 
 
-def test_a_second_board_start_reuses_the_live_one(tmp_path, monkeypatch):
-    """A short-lived caller must not bind a new port and overwrite the port file.
-
-    The published ``pid`` is the evidence: after ``start()`` returns the running
-    server, the file still names the foreign process and this process holds no
-    socket of its own.
-    """
-    tools = _load("tools")
-    monkeypatch.setattr(tools, "_db_path", lambda: str(tmp_path / "t.db"))
-    board = _load("board_server")
-    board.stop()  # a previous test may have left this module holding a server
-
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(8)
-    port = int(listener.getsockname()[1])
-    foreign = {
-        "ok": True,
-        "host": "127.0.0.1",
-        "port": port,
-        "pid": os.getpid() + 1,  # somebody else
-        "base": f"http://127.0.0.1:{port}",
-        # 4.9.0: no standalone token key — the URL is where a consumer finds it.
-        "state_url": f"http://127.0.0.1:{port}/state?k=foreign-token",
-        "started_at": "2026-12-05T00:00:00+03:00",
-        "version": board.API_VERSION,
-    }
-    try:
-        board.state_path().parent.mkdir(parents=True, exist_ok=True)
-        board.state_path().write_text(json.dumps(foreign), encoding="utf-8")
-
-        out = board.start()
-
-        assert out["ok"] is True and out.get("already_running") is True
-        assert int(out["port"]) == port and out["token"] == "foreign-token"
-        assert board.info() == {}  # nothing was bound in this process
-        published = json.loads(board.state_path().read_text(encoding="utf-8"))
-        assert published["pid"] == foreign["pid"] and int(published["port"]) == port
-    finally:
-        listener.close()
-        board.stop()
-
-
 # ── 4. telemetry: the room joined to Hermes' billable counters ──────────────
 
 _USAGE_SCHEMA = """
@@ -455,12 +412,12 @@ def test_an_email_address_is_not_a_mention(tmp_path, monkeypatch):
     tools, init, parent, coord, worker = _wave(tmp_path, monkeypatch)
     out = json.loads(
         tools.hive_post(
-            {"kind": "finding", "body": "mail mahdialmisken@gmail.com if the build breaks"},
+            {"kind": "finding", "body": "mail build-bot@example.com if the build breaks"},
             session_id=coord,
         )
     )
     assert out["ok"] is True
-    assert "mentions" not in out  # it went to the room, not to a member called gmail.com
+    assert "mentions" not in out  # it went to the room, not to a member called example.com
 
 
 # ── 7. hive_close: "done" becomes a stamp someone wrote ────────────────────

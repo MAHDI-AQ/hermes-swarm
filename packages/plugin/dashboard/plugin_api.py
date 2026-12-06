@@ -1,14 +1,18 @@
 """Dashboard API for the swarm board, mounted at ``/api/plugins/<name>``.
 
-The desktop half never talks to the loopback board server directly: it calls
-``ctx.rest('/canvas')`` for the frame URL and ``ctx.rest('/state')`` for the
-status chip, and this module answers both from the port file the server
-publishes (``board_server.json`` next to ``swarm_bus.db``). When no
-live board answers, ``_ensure_board()`` starts a DETACHED one: ``register()`` runs in short-lived
-agent processes, so a board started there dies with the turn and leaves the dashboard blank.
+This *is* the board's server. It runs inside Hermes' gateway — already bound to
+the profile, already authenticated, already the only place the desktop can
+reach — and answers ``/state`` straight out of ``swarm_bus.db`` (read-only,
+``?mode=ro``) through ``board_state.py``. ``/canvas`` serves the same board as
+one HTML page from the same origin; ``/events`` is a server-sent signal that
+fires when the room's head seq moves.
 
-Stdlib only (``urllib``) plus ``fastapi.APIRouter``, which is the one thing the
-dashboard loader requires of a plugin API file.
+There is no second listener, no port file, no per-start token and no daemon to
+reap, because none of that bought anything: a second loopback server handing the
+same document to the same pane is one more thing to configure, secure and leak.
+
+Stdlib plus ``fastapi.APIRouter``, which is the one thing the dashboard loader
+requires of a plugin API file.
 """
 
 from __future__ import annotations
@@ -18,131 +22,62 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urlparse
-from urllib.request import Request, urlopen
 
 from fastapi import APIRouter
 
 router = APIRouter()
 
-STATE_FILENAME = "board_server.json"
 DATA_DIRNAME = "swarm-bus"
-TIMEOUT_S = 1.5
+CANVAS_PATH = "/canvas"
+CANVAS_PAGE_PATH = "/canvas.html"
 AUDIT_FILENAME = "audit.log"
+SSE_RETRY_MS = 3000
+SSE_TICK_S = 1.5
+SSE_PING_S = 15.0
 # A human writing to a lane is still an actor in a shared room: bounded, and
 # every one of them leaves a line behind.
 SAY_KINDS = ("steer", "directive", "question", "ack")
 SAY_MAX_CHARS = 2000
 SAY_PER_MINUTE = 30
 
-_NOT_RUNNING = (
-    "the swarm board server is not running: enable the plugin's board_server option "
-    "(plugins.entries.<plugin>.board_server: true) and open a new chat, or run "
-    "`python packages/plugin/board_server.py --dev` for browser work"
-)
-
-
 def _data_dir() -> Path:
     home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
     return Path(home) / "plugin-data" / DATA_DIRNAME
 
 
-def _published() -> dict[str, Any] | None:
-    """The port file the board server wrote on start; None when it is not there."""
-    try:
-        data = json.loads((_data_dir() / STATE_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) and data.get("port") else None
+def _board_state():
+    """``board_state.py`` beside this file: the board's payload, no transport.
 
-
-def _token_of(info: dict[str, Any]) -> str:
-    """The per-start token, read out of the published URL.
-
-    It is not stored as its own key: one copy of a secret is enough, and the URL
-    a consumer has to forward anyway already carries it. An older running board
-    may still publish ``token``, so that is read as a fallback.
+    The board is not a server. This module is already running inside the
+    gateway, which is an HTTP server bound to the profile and authenticated to
+    it; a second loopback listener with its own token, port file and idle timer
+    existed only to hand this same document to the pane. Reading the store here
+    is the whole feature.
     """
-    raw = str(info.get("state_url") or info.get("canvas_url") or "")
-    if raw:
-        try:
-            found = (parse_qs(urlparse(raw).query).get("k") or [""])[0]
-            if found:
-                return found
-        except ValueError:
-            pass
-    return str(info.get("token") or "")
+    import importlib.util
+
+    key = "hermes_swarm_board_state"
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().parent.parent / "board_state.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def _get(path: str, timeout: float = TIMEOUT_S) -> dict[str, Any]:
-    """One loopback GET against the board server; a dict on both outcomes.
+def _open_bus():
+    """A read-only connection to the board's store."""
+    import sqlite3
 
-    The server mints a per-start token and refuses every route without it, so
-    the token published beside the port is attached here (``?k=``): an
-    unauthenticated proxy would be an open door to the board.
-    """
-    info = _published()
-    if info is None:
-        return {"ok": False, "error": _NOT_RUNNING}
-    token = _token_of(info)
-    url = f"http://127.0.0.1:{int(info['port'])}{path}"
-    if token:
-        url += ("&" if "?" in url else "?") + f"k={quote(token, safe='')}"
-    req = Request(url, headers={"Accept": "application/json"})
-    try:
-        with urlopen(req, timeout=timeout) as resp:  # noqa: S310 — loopback only
-            payload = json.loads(resp.read().decode("utf-8"))
-    except HTTPError as exc:
-        return {"ok": False, "error": f"board server returned HTTP {exc.code} for {path}"}
-    except (URLError, OSError, ValueError) as exc:
-        # A stale port file (server stopped, port reused) is the common case.
-        return {"ok": False, "error": f"{_NOT_RUNNING} ({exc})"}
-    if not isinstance(payload, dict):
-        return {"ok": False, "error": f"board server returned a non-object for {path}"}
-    return payload
-
-
-def _board_alive() -> bool:
-    return _get("/health", timeout=0.75).get("ok") is True
-
-
-def _spawn_board() -> bool:
-    """Start board_server.py as a detached process and wait for it to answer."""
-    import subprocess
-    import sys
-    import time
-
-    script = Path(__file__).resolve().parent.parent / "board_server.py"
-    if not script.exists():
-        return False
-    flags = 0
-    if os.name == "nt":
-        flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
-    subprocess.Popen(
-        [sys.executable, str(script), "--dev"],
-        cwd=str(script.parent),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=flags,
-        close_fds=True,
-    )
-    for _ in range(40):
-        time.sleep(0.1)
-        if _board_alive():
-            return True
-    return False
-
-
-def _ensure_board() -> bool:
-    """A live board, starting a detached one if the published port is a corpse."""
-    if _board_alive():
-        return True
-    try:
-        return _spawn_board()
-    except Exception:
-        return False
+    path = _bus_db()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 _TELEMETRY_SQL_USAGE = """
@@ -306,75 +241,146 @@ def telemetry(viewer: str = "") -> dict:
 
 
 @router.get("/canvas")
-def canvas() -> dict:
-    """The absolute loopback URL a SandboxedFrame may embed, or why there is none."""
-    health = _get("/health", timeout=0.75)
-    if health.get("ok") is not True and _ensure_board():
-        health = _get("/health", timeout=0.75)
-    info = _published()
-    if not info or health.get("ok") is not True:
-        return {"ok": False, "url": None, "error": health.get("error") or _NOT_RUNNING}
+def canvas(request: Any = None) -> dict:
+    """Where the same board lives as one HTML page.
+
+    The desktop answers ``ctx.rest('/canvas')`` with this and hands ``url`` to
+    ``openExternal``. Built from the request's own base URL, so it is right
+    behind any gateway port, profile prefix or tunnel — nothing to configure.
+    """
+    base = ""
+    try:
+        base = str(request.base_url).rstrip("/")
+    except Exception:
+        base = ""
+    if not base:
+        return {"ok": False, "url": None, "error": "cannot resolve this gateway's own URL"}
     return {
         "ok": True,
-        "url": str(info.get("canvas_url") or f"http://127.0.0.1:{info['port']}/canvas"),
-        "state_url": str(info.get("state_url") or f"http://127.0.0.1:{info['port']}/state"),
-        "port": int(info["port"]),
-        "pid": info.get("pid"),
-        "version": info.get("version"),
+        "url": f"{base}{CANVAS_PAGE_PATH}",
+        "state_url": f"{base}/state",
+        "events_url": f"{base}/events",
+        "version": _board_state().API_VERSION,
     }
 
 
-@router.get("/state")
-def state(viewer: str = "") -> dict:
-    """The board server's own /state, scoped to the asking session.
+@router.get("/canvas.html")
+def canvas_page():
+    """The board page itself: one self-contained document on this origin."""
+    try:
+        from fastapi.responses import HTMLResponse
+    except Exception:  # pragma: no cover - a host without fastapi.responses
+        return {"ok": False, "error": "this host cannot serve HTML: use the desktop panel"}
+    return HTMLResponse(canvas_html(), headers={"Cache-Control": "no-store"})
 
-    Without ``viewer`` the server answers for the newest room in the profile,
-    which is only correct for the bare canvas. The desktop half always passes
-    the focused session id, so a chat that never started a swarm gets "no room"
-    instead of another chat's retired board.
+
+def canvas_html() -> str:
+    """The shipped page, read once per process."""
+    global _canvas_cache
+    if _canvas_cache:
+        return _canvas_cache
+    path = Path(__file__).resolve().parent.parent / "board" / "index.html"
+    if not path.exists():  # packaged layouts keep the page beside the plugin
+        path = Path(__file__).resolve().parent.parent.parent / "board" / "index.html"
+    _canvas_cache = path.read_text(encoding="utf-8")
+    return _canvas_cache
+
+
+_canvas_cache = ""
+
+
+@router.get("/state")
+def state(viewer: str = "", swarm: str = "", owner: str = "") -> dict:
+    """The board, read from the store in this process.
+
+    Scoped to the asking session: without a viewer it answers for the newest
+    room in the profile, which is only correct for a bare browser page. The
+    desktop half always passes the focused session id, so a chat that never
+    started a swarm gets "no room" instead of another chat's retired board.
     """
-    path = f"/state?viewer={quote(viewer, safe='')}" if viewer else "/state"
-    out = _get(path)
-    if out.get("ok") is not True and _ensure_board():
-        out = _get(path)
-    return out
+    board = _board_state()
+    try:
+        conn = _open_bus()
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        payload, refused = board.payload_for(
+            conn,
+            swarm_ref=(swarm or "").strip(),
+            viewer=(viewer or "").strip(),
+            owner=(owner or "").strip().lower() in ("1", "true", "yes"),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"state read failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return payload
+
 
 @router.get("/events")
 def events(viewer: str = ""):
-    """The board's change signal, proxied for the renderer.
+    """The board's change signal, straight from the store.
 
-    ``plugin.js`` runs in the app, not in the sandboxed board frame, but a page's
-    CSP still decides what it may connect to: loopback is not in it. So the
-    stream is re-served from the plugin's own origin and the desktop opens one
-    ``EventSource`` per window against this route. Every line the board sends is
-    forwarded as-is (``retry:``, ``data:``, ``: ping``); the frame is never
-    parsed here, which is why this cannot drift from the board's format.
+    One frame per change of the room's head seq. ``plugin.js`` opens one
+    ``EventSource`` per window and re-reads ``/state`` when it fires; polling
+    stays as the fallback for a host without ``EventSource``. Nothing is pushed
+    whole: the frame carries counts, so the stream cannot become a second,
+    staler copy of the board.
     """
-    info = _published()
-    if info is None:
-        return {"ok": False, "error": _NOT_RUNNING}
+    import time
+
     try:
         from fastapi.responses import StreamingResponse
-    except Exception:
+    except Exception:  # pragma: no cover - a minimal host simply polls
         return {"ok": False, "error": "streaming is unavailable in this host: poll /state"}
-    token = _token_of(info)
-    path = "/events" + (f"?viewer={quote(viewer, safe='')}" if viewer else "")
-    if token:
-        path += ("&" if "?" in path else "?") + f"k={quote(token, safe='')}"
-    url = f"http://127.0.0.1:{int(info['port'])}{path}"
 
-    def piped():
-        try:
-            with urlopen(url, timeout=90) as resp:  # noqa: S310 — loopback only
-                for raw in resp:
-                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                    if line.startswith(("data:", "event:", "id:", ":", "retry:")) or not line:
-                        yield (line + "\n") if line else "\n"
-        except Exception:
-            return
+    board = _board_state()
+
+    def frames():
+        import json as _json
+
+        last = -1
+        last_ping = 0.0
+        yield f"retry: {SSE_RETRY_MS}\n\n"
+        while True:
+            payload = None
+            try:
+                conn = _open_bus()
+            except Exception:
+                conn = None
+            if conn is not None:
+                try:
+                    room = board.resolve_room(conn, "", (viewer or "").strip())
+                    if room:
+                        head = int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(id),0) FROM messages WHERE swarm_id=?",
+                                (room,),
+                            ).fetchone()[0]
+                        )
+                        if head != last:
+                            last = head
+                            payload = board.stream_payload(conn, room, head)
+                except Exception:
+                    payload = None
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            now = time.monotonic()
+            if payload is not None:
+                yield "event: state\ndata: " + _json.dumps(payload) + "\n\n"
+            elif now - last_ping >= SSE_PING_S:
+                yield ": ping\n\n"
+                last_ping = now
+            time.sleep(SSE_TICK_S)
 
     return StreamingResponse(
-        piped(),
+        frames(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
@@ -384,25 +390,12 @@ def events(viewer: str = ""):
 
 
 def _bus_module():
-    """Load ``bus.py`` beside this file: the write half of the same store.
+    """The write half of the same store, loaded once for the whole process.
 
-    The dashboard API is loaded by the host as a standalone module, so it
-    cannot ``from .. import bus``. ``bus.py`` is stdlib-only and imports nothing
-    from the package, which is what makes this safe.
+    ``board_state`` owns the loader so the reader and the writer cannot end up
+    with two copies of the module (and therefore two event buffers).
     """
-    import importlib.util
-
-    key = "hermes_swarm_bus_for_api"
-    if key in sys.modules:
-        return sys.modules[key]
-    path = Path(__file__).resolve().parent.parent / "bus.py"
-    spec = importlib.util.spec_from_file_location(key, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[key] = module
-    spec.loader.exec_module(module)
-    return module
+    return _board_state().load_bus()
 
 
 def _audit(entry: dict) -> None:

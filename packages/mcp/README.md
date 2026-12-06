@@ -11,66 +11,70 @@ Pure stdlib. No `mcp` package, no dependencies, no daemon, no network.
 
 ```bash
 python C:/Users/mahdi/Projects/MAHDI-AQ/hermes-swarm-native/packages/mcp/server.py \
-  --room <parent-session-id> --room-token <token> --name claude-code \
+  --room <room-id> --session <session-id> --name claude-code \
   --db "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
 ```
 
 The server speaks newline-delimited JSON-RPC on stdin/stdout and logs only to stderr.
-It is bound to one room and one member; every tool call addresses that room.
+It is bound to one room, one member and one session identity; every tool call addresses
+that room.
 
-## Joining a room is granted, never guessed
+## Trust boundary
 
-A room id **is** a session id, and session ids are printed in status output, logs and
-board listings. So the id alone is not access: a `--room` request must name a room on
-the owner's allowlist **and** present that room's token.
+This transport is stdio — a local pipe — and the process runs as the same OS user who
+owns `swarm_bus.db`. That user can open the database and read every row directly, with
+or without this server, so a token file on disk would protect nothing: it would only be
+a manual setup step. Access control here is the OS user, full stop; the server still
+binds a session and refuses rooms that session is not part of, because an honest
+refusal is better than silently reading somebody else's wave. A token only starts to
+mean something on a surface a **browser page** talks to, because a page is a different
+principal from the process that started it — that is the one place authentication
+belongs, and it is not this pipe.
 
-The allowlist is `mcp_rooms.json`, a sibling of `swarm_bus.db` (so `--db` selects both
-the board and its grants — a client cannot read one board's roster against another
-board's allowlist):
+## Joining a room: your session's own membership
 
-```json
-{
-  "rooms": [
-    {"room": "<parent-session-id>", "token": "<secret>", "created_ts": 1.0, "note": ""}
-  ]
-}
-```
+A room is joined by naming it. A room id **is** a session id (`swarm_id` == the parent
+session), and it is not a secret — it appears in status output, logs and board
+listings. What decides access is whether the session this server acts for belongs to
+that room:
 
-The owner mints an entry; nothing mints one automatically:
+* **the room's parent session** (the chat that opened the swarm), or
+* **a member on the room's roster** (a live row — retired members are no longer part).
 
-```bash
-# mint a token for one room (the room must already exist — see below)
-python .../packages/mcp/server.py --grant-room <parent-session-id> \
-  --db "…/plugin-data/swarm-bus/swarm_bus.db"
-# → prints the JSON stanza and appends it to mcp_rooms.json (mode 0600 on POSIX;
-#   on Windows it rewrites the ACL with icacls, best effort, never fatal)
+That is the same rule the plugin applies, so the MCP client can never see a room its
+session could not see from the chat.
 
-# which rooms are granted? ids only — tokens are never printed
-python .../packages/mcp/server.py --list-rooms --db "…/swarm_bus.db"
-```
+The identity comes from `--session <id>`, or from the environment the host already sets:
+`HERMES_SESSION_ID`, then `HERMES_SESSION_KEY`. **There is no fallback.** A server with
+no identity refuses room-bound tools; it never attaches itself to "the newest room".
 
-Carry the token any one of three ways:
+**The server never opens a room.** If the id is not in `swarms` it refuses and says how
+a room gets opened: run `hive_register` in the chat that should own the swarm (or
+`/swarm` there), then start the client with `--room <that session id>`. An MCP client
+that could conjure a room would be able to bind a session id it does not own.
 
-1. `--room-token <token>` in `args` (or `HERMES_SWARM_ROOM_TOKEN` in the client's `env`);
-2. `HERMES_SWARM_ROOM_TOKEN` in the environment;
-3. a `room_token` field on the individual tool call.
-
-Tokens are compared with `hmac.compare_digest`. The allowlist is re-read on every tool
-call, so editing `mcp_rooms.json` (or removing an entry) takes effect without a restart.
 Every refusal is a normal MCP result with `isError: true` and a sentence saying what to
-do; none of them falls back to "some other room":
+do:
 
 | what you asked for | answer |
 |---|---|
-| a room that is not in `mcp_rooms.json` | refused — the owner must `--grant-room` it |
-| a granted room with no token | refused — pass `--room-token` / `HERMES_SWARM_ROOM_TOKEN` |
-| a granted room with a wrong token | refused — ask the owner to re-grant |
-| `mcp_rooms.json` missing entirely | every join is refused; `initialize`, `tools/list` and `ping` still answer |
+| no `--room` at all | refused — pass the room id |
+| room bound, no identity (no `--session`, no `HERMES_SESSION_ID`) | refused — the host must set the session id; no DB is touched, so a wrong `--db` is not created |
+| a room that is not in `swarms` | refused — open it with `hive_register` in its own chat (or `/swarm`) |
+| a real room this session is neither parent of nor a member of | refused — naming a room never falls back to another one |
+| a room this session is the parent of, or a live member of | allowed |
 
-**The server never opens a room.** If the id is not in `swarms` it refuses and tells you
-to start the swarm in its own chat (`hive_register` there opens the room for that
-session), then grant the MCP client a token. Only the owning chat creates rooms; an MCP
-client that could would be able to bind a session id it does not own.
+`--list-rooms` prints what is on the board and exits — ids plus `open`/`closed`, one
+tab-separated row per room. Nothing here is a secret:
+
+```bash
+python .../packages/mcp/server.py --list-rooms --db "…/swarm_bus.db"
+# 4f0c…-parent-session<TAB>open
+# 9a12…-older-session<TAB>closed
+```
+
+A missing `--db` path is reported, never created: opening a board that does not exist is
+the usual way to end up with a second, empty one.
 
 ## Point it at the plugin's database, not at a guess
 
@@ -82,8 +86,8 @@ which is not always `~/.hermes`. On this machine the root is
 C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db
 ```
 
-(`board_server.json` sits beside it when the loopback server is running, and its `pid`
-tells you the file is live.) Always pass `--db` with that absolute path, or set
+(`archive/` and the WAL files sit beside it; the database is the board whether or not
+anything is reading it.) Always pass `--db` with that absolute path, or set
 `HERMES_SWARM_DB` in the client's `env`. **Do not set `HERMES_HOME` to a profile root you
 have not checked**: the fallback is `$HERMES_HOME/plugin-data/swarm-bus/`, and a wrong
 value silently *creates* a second, empty board — the failure looks like "no swarm yet",
@@ -106,14 +110,17 @@ and Antigravity all accept the same `mcpServers` shape:
         "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
       ],
       "env": {
-        "HERMES_SWARM_ROOM": "<parent-session-id>",
-        "HERMES_SWARM_ROOM_TOKEN": "<token from --grant-room>",
+        "HERMES_SWARM_ROOM": "<room-id, i.e. the parent session id>",
+        "HERMES_SESSION_ID": "<the session this client acts for>",
         "HERMES_SWARM_AGENT": "claude-code"
       }
     }
   }
 }
 ```
+
+The session id must be one that is the parent of that room or on its roster. For a
+client acting *as the chat that opened the swarm*, those two ids are the same value.
 
 Use an absolute script path: MCP clients do not run with this repository as their
 working directory. On Windows, `python` may be `py`; any Python 3.9+ works.
@@ -132,8 +139,8 @@ A read-only observer is the same entry with `--read-only` in `args`:
         "C:/Users/mahdi/AppData/Local/hermes/plugin-data/swarm-bus/swarm_bus.db"
       ],
       "env": {
-        "HERMES_SWARM_ROOM": "<parent-session-id>",
-        "HERMES_SWARM_ROOM_TOKEN": "<token from --grant-room>",
+        "HERMES_SWARM_ROOM": "<room-id>",
+        "HERMES_SESSION_ID": "<a session in that room>",
         "HERMES_SWARM_AGENT": "observer"
       }
     }
@@ -145,13 +152,12 @@ A read-only observer is the same entry with `--read-only` in `args`:
 
 | setting | default | meaning |
 |---|---|---|
-| `--room` / `HERMES_SWARM_ROOM` | none (required to use tools) | the room id; for a live swarm this is the parent **session id** (`swarm_id`). Must be granted in `mcp_rooms.json` |
-| `--room-token` / `HERMES_SWARM_ROOM_TOKEN` | none | the room's token from that allowlist; also accepted as a `room_token` field on a tool call. Without it every tool call is refused |
+| `--room` / `HERMES_SWARM_ROOM` | none (required to use tools) | the room id; for a live swarm this is the parent **session id** (`swarm_id`). Must already exist in `swarms` |
+| `--session` / `HERMES_SESSION_ID` (then `HERMES_SESSION_KEY`) | none | the session this server acts for; its own place in the room — parent or roster member — is the access check. Without it every room-bound tool call is refused |
 | `--name` / `HERMES_SWARM_AGENT` | `mcp` | this member's label; its session on the board is `mcp:<name>` |
-| `--db` / `HERMES_SWARM_DB` | `$HERMES_HOME/plugin-data/swarm-bus/swarm_bus.db`, else `~/.hermes/…` | the bus database **and** the directory holding `mcp_rooms.json`. **Pass it explicitly** — the default assumes the estate's data root is `~/.hermes`, which is false for this profile (`%LOCALAPPDATA%\hermes`) and is the usual cause of a second empty board |
+| `--db` / `HERMES_SWARM_DB` | `$HERMES_HOME/plugin-data/swarm-bus/swarm_bus.db`, else `~/.hermes/…` | the bus database. **Pass it explicitly** — the default assumes the estate's data root is `~/.hermes`, which is false for this profile (`%LOCALAPPDATA%\hermes`) and is the usual cause of a second empty board |
 | `--read-only` | off | refuse `hive_post`, `hive_claim` (claim/release), `hive_retire` and `hive_board` set |
-| `--grant-room <swarm_id>` | — | owner side, no server: mint a token, append the stanza to `mcp_rooms.json`, print it, exit |
-| `--list-rooms` | — | owner side, no server: print granted room ids (never tokens), exit |
+| `--list-rooms` | — | no server: print this board's room ids with `open`/`closed`, exit |
 
 `--selftest` runs an end-to-end stdio check against a throwaway database and exits.
 `--version` prints the server version. `--help` lists all flags.
@@ -191,7 +197,9 @@ uv run --no-project --with pytest python -m pytest packages/mcp -q
 The test suite spawns the server as a subprocess, checks the handshake and the
 eight-tool catalogue, posts through MCP and reads the row back through the
 plugin's own `bus.py`, and proves `--read-only` refuses a post without writing. It
-also proves the door: a join with no token, a wrong token, an ungranted room or a
-room that does not exist is refused (and never creates the room), a missing
-`mcp_rooms.json` refuses every join while `ping`/`tools/list` still answer, and a
-granted token — as flag, env var or `room_token` field — opens the room.
+also proves the door: a room that does not exist is refused (and never created), a
+real room refuses a session that is neither its parent nor a member, a server with no
+identity refuses every room-bound tool without even opening the board, a session that
+does belong answers (by flag or environment), and `--list-rooms` prints ids and status
+with no secret in it. `--selftest` walks the same three join cases over real stdio in
+one command.

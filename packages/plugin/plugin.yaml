@@ -23,7 +23,6 @@ provides_tools:
   - hive_wake
   - hive_kill
   - hive_close
-  - hive_board_server
 provides_hooks:
   - pre_tool_call
   - subagent_start

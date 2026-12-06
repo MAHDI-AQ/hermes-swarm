@@ -224,8 +224,8 @@ def test_a_wave_with_nothing_reported_done_closes_without_a_verdict(tmp_path, mo
 
 def test_diff_refuses_somewhere_git_has_no_repo(tmp_path, monkeypatch):
     tools, init, parent, coord, worker = _wave(tmp_path, monkeypatch)
-    # 4.8.0: hive_diff only reads inside its allowlist (cwd + this variable).
-    monkeypatch.setenv("HERMES_SWARM_DIFF_ROOTS", str(tmp_path))
+    # hive_diff reads only inside the process cwd, so stand in that directory.
+    monkeypatch.chdir(tmp_path)
     out = json.loads(tools.hive_diff({"workdir": str(tmp_path)}, session_id=coord))
     assert out["ok"] is False and "not inside a git repository" in out["error"]
 
@@ -236,8 +236,7 @@ def test_diff_reports_the_working_tree_of_a_real_repo(tmp_path, monkeypatch):
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     (repo / "handler.py").write_text("print('hi')\n", encoding="utf-8")
-    # 4.8.0: hive_diff only reads inside its allowlist (cwd + this variable).
-    monkeypatch.setenv("HERMES_SWARM_DIFF_ROOTS", str(tmp_path))
+    monkeypatch.chdir(repo)  # hive_diff reads only inside the process cwd
 
     out = json.loads(tools.hive_diff({"workdir": str(repo), "member": "backend"}, session_id=coord))
 

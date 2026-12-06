@@ -13,7 +13,7 @@ _loaded: dict[str, object] = {}
 
 
 def load(name: str):
-    """Import ``__init__`` / ``bus`` / ``tools`` / ``schemas`` / ``board_server``."""
+    """Import ``__init__`` / ``bus`` / ``tools`` / ``schemas`` / ``board_state``."""
     pkg = sys.modules.get(PKG)
     if pkg is None:
         pkg = types.ModuleType(PKG)

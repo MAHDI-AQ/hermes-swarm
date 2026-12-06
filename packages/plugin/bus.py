@@ -116,6 +116,7 @@ ARCHIVE_DIRNAME = "archive"
 _FREELIST_VACUUM_RATIO = 0.20
 _RETAIN_EVERY_S = 3600.0
 _RETAIN_LAST = 0.0
+_RETENTION_DAYS: int | None = None  # set from the plugin's config; None = default/env
 STALL_AFTER_SECONDS = 420  # active but silent (no tool, no post) for 7 minutes
 THREAD_STATES = ("pending", "active", "blocked", "done")
 
@@ -1946,7 +1947,15 @@ def _db_file(conn: sqlite3.Connection) -> Path | None:
 
 
 def room_ttl_days() -> int:
-    """``SWARM_ROOM_TTL_DAYS``, default 30. 0 or less disables the age rule."""
+    """The room TTL in days: config first, then env, then 30. 0 disables it.
+
+    ``set_retention_days`` is what the plugin calls with the owner's
+    ``retention_days`` config value; the environment variable remains for a
+    one-off override. With neither, a room keeps 30 days of history — the
+    default is the behaviour, not a setting anyone has to find.
+    """
+    if _RETENTION_DAYS is not None:
+        return max(0, int(_RETENTION_DAYS))
     raw = os.environ.get(ROOM_TTL_DAYS_ENV, "").strip()
     if not raw:
         return DEFAULT_ROOM_TTL_DAYS
@@ -1954,6 +1963,16 @@ def room_ttl_days() -> int:
         return max(0, int(float(raw)))
     except ValueError:
         return DEFAULT_ROOM_TTL_DAYS
+
+
+def set_retention_days(days: Any) -> int:
+    """Publish the owner's retention window (``retention_days`` in config)."""
+    global _RETENTION_DAYS
+    try:
+        _RETENTION_DAYS = max(0, int(days))
+    except (TypeError, ValueError):
+        _RETENTION_DAYS = None
+    return room_ttl_days()
 
 
 def archive_room(conn: sqlite3.Connection, swarm_id: str) -> Path | None:

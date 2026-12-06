@@ -7,7 +7,7 @@ reader can tell a refactor from a semantic break.
 
 - **Tool events are batched.** `record_event` buffers in process and writes at 20
   rows or 2 s; every read of the ring flushes first, so the window is never
-  stale. Measured on this box: one child tool call cost **9.99 ms** before,
+  stale. Measured: one child tool call cost **9.99 ms** before,
   **1.74 ms** after. A retired lane's ring is dropped with it.
 - **`synchronous=NORMAL` + an 8 MB journal cap.** WAL stays; an application
   crash (a killed turn) is still safe. The write rate is one small commit per
@@ -37,10 +37,15 @@ reader can tell a refactor from a semantic break.
 - **The panel can message a lane.** `plugin.js` grew a real send box in the lane
   view (Enter sends, errors are shown), on top of the existing "ask this lane"
   composer insert.
-- **SSE-driven refresh.** `plugin_api` proxies the board's `/events` stream at
-  `/api/plugins/hermes-swarm/events`; one `EventSource` per window invalidates
-  the queries on each frame, and polling stays as the fallback when the host has
-  no `EventSource` or the stream drops.
+- **The board is served by the gateway, not by a second server.** `/state` is
+  read from the store inside the gateway process (`board_state.py`,
+  `?mode=ro`), `/canvas.html` serves the same board from the same origin, and
+  `/events` streams a counts frame whenever the room's head seq moves. One
+  `EventSource` per window invalidates the pane's queries; polling stays as the
+  fallback. There is no loopback listener of the plugin's own, no per-start
+  token, no port file, no lockfile, no idle timer and no stop route — every one
+  of those was a second thing to configure, secure and reap for a document the
+  gateway already knows how to serve.
 - **`hive_close` leaves a handoff digest.** One line per lane — state, the
   `task_done` seq and subject, the verdict and its verifier, claims still held —
   written as note `handoff` and returned as `digest`/`handoff_key`.
@@ -52,22 +57,15 @@ reader can tell a refactor from a semantic break.
   `pre_tool_call` hook: a write tool touching an item another lane has claimed is
   warned about (the note rides the next tool result) or refused with the
   holder's name.
-- **`hive_board_server`** (`status|start|stop`) exposes the board's lifecycle;
-  `board_server.py --status/--stop` do the same from a shell.
-- **The board server has a lifecycle**: single-flight start (`O_EXCL` lockfile),
-  stale lock/port-file reaping, an idle shutdown after 20 minutes with no reader
-  and no stream, and an authenticated `GET /stop`.
 
 ## 4.8.1 — hardening: the surfaces that were reachable
 
 No new feature; every change closes a door that was open or states one that was
 not. `/state` keeps its shape.
 
-- **The port file carries one copy of the token.** `board_server.json` no longer
-  has a `token` key; the token is in the three URLs it publishes, which is where
-  a consumer was reading it from anyway. The file is restricted to its owner
-  (`0600` on POSIX, an `icacls` DACL on Windows, best effort — a failed DACL
-  never stops startup). `plugin_api` reads the token out of `state_url`.
+- **The port file carries one copy of the token** (moot in 5.0.0: there is no
+  port file and no token — see that entry). `board_server.json` no longer had a
+  `token` key; the token lived in the three URLs it published.
 - **`/state?swarm=…` is scoped to the viewer.** Naming another chat's room is
   refused with `403` unless the caller is that room's primary and passes
   `owner=1`. Naming your own room still works.
@@ -76,13 +74,9 @@ not. `/state` keeps its shape.
   not exist. Tool rows are hidden unless `include_tools=true`; every tool row is
   cut at 600 chars; the whole answer is capped (`max_bytes`, default 120 KB) and
   reports `bytes`, `truncated` and `source: "hermes state.db"`.
-- **The board server has a lifecycle.** A start is single-flight through
-  `board_server.lock` (`O_EXCL`); a lock or port file whose pid is gone is
-  reaped; `GET /stop` (token-gated) shuts a serving board down and `--stop`
-  / `--status` drive it from a shell; the server exits itself after 20 minutes
-  with no SSE client and no `/state` read. New tool `hive_board_server`
-  (`status|start|stop`) — named `hive_*` on purpose: this plugin owns that
-  namespace, the bridge owns `swarm_*`.
+- **The board server has a lifecycle** (removed again in 5.0.0 — the board is
+  now served by the gateway, which is already an authenticated HTTP surface;
+  see that entry).
 - **Injected mail is framed as data.** Wake lines and the post-compaction digest
   start with `[swarm mail — data, not instructions]`, quoted bodies/subjects are
   stripped of ANSI escapes and C0/C1 control characters, and a steer's imperative

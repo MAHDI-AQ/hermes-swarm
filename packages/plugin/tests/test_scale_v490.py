@@ -226,6 +226,30 @@ def test_an_empty_store_is_not_vacuumed(tmp_path):
         conn.close()
 
 
+def test_the_ttl_comes_from_config_and_needs_no_setup(tmp_path, monkeypatch):
+    """The default is a behaviour, not a setting: 30 days with nothing configured."""
+    bus = _load("bus")
+    init = _load("__init__")
+
+    class Ctx:
+        def __init__(self, retention):
+            self.retention = retention
+
+        def get_config(self, key, default=None):
+            if key == "delegation":
+                return None
+            return self.retention if key == "retention_days" else default
+
+    try:
+        assert bus.room_ttl_days() == bus.DEFAULT_ROOM_TTL_DAYS
+        init._apply_limits(Ctx(7))
+        assert bus.room_ttl_days() == 7
+        init._apply_limits(Ctx(None))
+        assert bus.room_ttl_days() == bus.DEFAULT_ROOM_TTL_DAYS
+    finally:
+        bus.set_retention_days(None)
+
+
 def test_the_ttl_is_configurable_by_environment(tmp_path, monkeypatch):
     bus, _conn = _bus(tmp_path)
     monkeypatch.setenv(bus.ROOM_TTL_DAYS_ENV, "7")
