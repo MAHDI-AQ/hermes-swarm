@@ -254,6 +254,24 @@ def test_diff_confinement(tmp_path, monkeypatch):
     assert ok["ok"] is True and "handler.py" in ok["status"]
 
 
+def test_diff_reads_the_repo_the_working_directory_belongs_to(tmp_path, monkeypatch):
+    """A gateway started in a subdirectory must still read its own project."""
+    tools, init, _parent, coord, _worker = _wave(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "sub" / "handler.py").write_text("print('hi')\n", encoding="utf-8")
+    monkeypatch.chdir(repo / "sub")
+
+    out = _j(tools.hive_diff({"workdir": str(repo)}, session_id=coord))
+    assert out["ok"] is True and out["root"].endswith("repo")
+
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    subprocess.run(["git", "init", "-q", str(outside)], check=True)
+    assert _j(tools.hive_diff({"workdir": str(outside)}, session_id=coord))["ok"] is False
+
+
 def test_diff_hardens_the_git_command_line(tmp_path, monkeypatch):
     """A repo cannot hand git a program to run: no textconv, no external diff.
 
