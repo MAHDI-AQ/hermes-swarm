@@ -1134,9 +1134,27 @@ def register(ctx: Any) -> None:
     )
     ctx.register_tool(
         name="hive_wake",
-                toolset=TOOLSET_MANAGE,
+        toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_WAKE,
         handler=_tools.hive_wake,
+    )
+    ctx.register_tool(
+        name="hive_brief",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_BRIEF,
+        handler=_tools.hive_brief,
+    )
+    ctx.register_tool(
+        name="hive_result",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_RESULT,
+        handler=_tools.hive_result,
+    )
+    ctx.register_tool(
+        name="hive_step",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_STEP,
+        handler=_tools.hive_step,
     )
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("subagent_start", _on_subagent_start)

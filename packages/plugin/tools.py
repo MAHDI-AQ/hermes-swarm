@@ -555,6 +555,24 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             )
         reason = _text(args.get("reason"), "reason")
         force = bool(args.get("force"))
+        blockers = _bus.wave_blockers(conn, swarm)
+        if not blockers["ok"] and not force:
+            parts = []
+            if blockers["open"]:
+                parts.append(
+                    "still open: "
+                    + ", ".join(f"step {s['id']} ({s['role']}, {s['status']})" for s in blockers["open"][:6])
+                )
+            if blockers["unsupported"]:
+                parts.append(
+                    "done with no artifact and no tool call behind them: "
+                    + ", ".join(f"step {s['id']} ({s['role']})" for s in blockers["unsupported"][:6])
+                )
+            return _fail(
+                "close is refused while the wave is unfinished — " + "; ".join(parts)
+                + ". Move each step with hive_step (complete, fail or skip), or pass force=true "
+                "to close anyway (the board will say the wave was closed unfinished)."
+            )
         gate = _bus.verdict_gate(conn, swarm)
         if not gate["ok"] and not force:
             return _fail(
@@ -1709,6 +1727,188 @@ def hive_trace(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             pass
 
 
+def hive_brief(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """What this lane must produce, what proves it, and where it may go next.
+
+    This is the one call that replaces reading the room. A lane that knows its
+    output contract and the gate it must pass stops guessing at what "done"
+    means, which is the failure that produces confident, unsupported reports.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no swarm room for this session — a brief exists inside a wave")
+        wave = _bus.set_wave(conn, swarm)
+        step = _bus.step_for_session(conn, swarm, session_id)
+        if not step:
+            return _ok(
+                swarm_id=swarm,
+                wave=wave,
+                steps=_bus.slots(conn, swarm),
+                note=(
+                    "No step is bound to this session: you hold the wave, not a slice of it. "
+                    "Declare the shape with hive_plan(template='chain'|'fanout'|'review-loop'), "
+                    "or bind lanes with hive_register(role=..., goal=...)."
+                ),
+            )
+        gate = _bus.gate_check(conn, swarm, step)
+        evidence = _bus.step_evidence(conn, swarm, step)
+        upstream = int(step.get("depends_on") or 0)
+        candidates = _bus.artifact_list(conn, swarm, step_id=upstream, limit=8) if upstream else []
+        if not candidates:
+            candidates = [
+                a for a in _bus.artifact_list(conn, swarm, limit=12)
+                if a["producer"] != session_id
+            ][:5]
+        inputs = [
+            {"name": a["name"], "type": a["type"], "from": a["producer"],
+             "body": (a["body"] or "")[:600], "meta": a["meta"]}
+            for a in candidates
+        ]
+        role_line = _bus.role_of(conn, swarm, session_id) or ""
+        return _ok(
+            swarm_id=swarm,
+            wave=wave,
+            step={
+                "id": int(step["slot_id"]),
+                "role": step["role"],
+                "kind": step["kind"] or "lane",
+                "state": step["status"],
+                "attempt": int(step["attempt"] or 1),
+                "goal": step["goal"] or "",
+                "outputs": step["outputs"] or "",
+            },
+            gate=gate,
+            evidence=evidence,
+            inputs=inputs,
+            report_to=_bus.parent_session_of(conn, swarm) if role_line == _bus.ROLE_COORDINATOR else None,
+            legal_moves=_bus.step_actions(step["status"] or "pending"),
+            toolsets=["swarm-bus"],
+        )
+    except Exception as exc:
+        logger.warning("hive_brief failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_result(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Post the typed output of the caller's step, and say whether its gate now passes."""
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no swarm room for this session")
+        step = _bus.step_for_session(conn, swarm, session_id)
+        if not step:
+            return _fail(
+                "this session holds no step, so there is nothing to attach a result to — "
+                "the coordinator binds a lane with hive_register(role=..., goal=...) before spawning"
+            )
+        name = _text(args.get("name"), "name").strip() or "result"
+        type_value = _text(args.get("type"), "type").strip() or "result"
+        meta = args.get("meta")
+        if isinstance(meta, dict):
+            meta = json.dumps(meta)[:_bus.MAX_NOTE_VALUE]
+        body = args.get("body")
+        if body is None:
+            body = ""
+        if not isinstance(body, str):
+            body = json.dumps(body)
+        out = _bus.artifact_add(
+            conn,
+            swarm,
+            session_id,
+            name,
+            type_value,
+            body,
+            str(meta or ""),
+            step_id=int(step["slot_id"]),
+            attempt=int(step["attempt"] or 1),
+        )
+        gate = _bus.gate_check(conn, swarm, step)
+        return _ok(
+            artifact=out,
+            step_id=int(step["slot_id"]),
+            gate=gate,
+            note=(
+                "Gate satisfied — hive_step(action='complete') will be accepted."
+                if gate["ok"]
+                else f"Gate still open: {gate.get('need', 'see hive_brief')}."
+            ),
+        )
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_result failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def hive_step(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Move a step: start, complete, fail, skip or retry — and refuse illegal moves."""
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no swarm room for this session")
+        action = _text(args.get("action"), "action").strip().lower()
+        if action not in ("start", "complete", "fail", "skip", "retry", "waiting"):
+            return _fail("action must be start, complete, fail, skip, retry or waiting")
+        own = _bus.step_for_session(conn, swarm, session_id)
+        raw_id = args.get("id")
+        slot_id = int(raw_id) if str(raw_id or "").strip().isdigit() else (int(own["slot_id"]) if own else 0)
+        if not slot_id:
+            return _fail("this session holds no step — name one with id=<step id>")
+        step = _bus.step_get(conn, swarm, slot_id)
+        if not step:
+            return _fail(f"no step {slot_id} in this room")
+        kind = _caller_kind(conn, swarm, session_id)
+        if slot_id != (int(own["slot_id"]) if own else 0) and kind not in (
+            _bus.ROLE_PRIMARY,
+            _bus.ROLE_COORDINATOR,
+        ):
+            return _fail("a worker may only move its own step — ask the coordinator to move another")
+        status = {"start": "active", "complete": "done", "fail": "failed",
+                  "skip": "skipped", "retry": "pending", "waiting": "waiting"}[action]
+        if status == "done":
+            gate = _bus.gate_check(conn, swarm, step)
+            if not gate["ok"]:
+                return _fail(
+                    f"step {slot_id} cannot complete yet — its gate is open: {gate.get('need', '')}. "
+                    "Post the evidence with hive_result, then complete."
+                )
+        out = _bus.step_set_status(conn, swarm, slot_id, status, _text(args.get("reason"), "reason"))
+        return _ok(step=out, state=status, legal_moves=_bus.step_actions(status))
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_step failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def hive_plan(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """Set or read the wave's threads — a plan that derives its own state.
 
@@ -1726,6 +1926,32 @@ def hive_plan(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
         swarm = _resolve_swarm(conn, session_id)
         if not swarm:
             return _fail("no active swarm for this session")
+        template = _text(args.get("template"), "template").strip().lower()
+        if template:
+            lanes = args.get("lanes")
+            if isinstance(lanes, str):
+                lanes = [x for x in re.split(r"[,\s]+", lanes) if x]
+            if not isinstance(lanes, list):
+                lanes = None
+            wave = _bus.set_wave(
+                conn,
+                swarm,
+                template=template,
+                goal=_text(args.get("goal"), "goal"),
+                acceptance=_text(args.get("acceptance"), "acceptance"),
+            )
+            steps = _bus.template_steps(conn, swarm, template, lanes)
+            return _ok(
+                swarm_id=swarm,
+                template=template,
+                wave=wave,
+                steps=steps,
+                note=(
+                    "Steps carry their own output and gate. Register each lane with "
+                    "hive_register(role=<step role>, goal=<step goal>) and spawn with "
+                    "toolsets=['swarm-bus']; a lane that calls hive_brief learns what proves it."
+                ),
+            )
         action = _text(args.get("action"), "action").strip().lower() or "show"
         if action in ("show", "list", "get"):
             return _ok(swarm_id=swarm, threads=_bus.threads_list(conn, swarm), summary=_bus.threads_summary(conn, swarm))

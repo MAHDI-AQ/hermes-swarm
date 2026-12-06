@@ -337,7 +337,10 @@ def test_registration_declares_manifest_surface():
         "hive_members",
         "hive_retire",
         "hive_wake",
-    ]
+        "hive_brief",
+        "hive_result",
+        "hive_step",
+        ]
     # 6.0 split the surface by rank: a worker holds the coordination set and not
     # the management one, because every schema it sees is context it pays for.
     # Both sets are still this plugin's, and every tool belongs to exactly one.
@@ -374,6 +377,9 @@ def test_registration_declares_manifest_surface():
         "hive_retire": schemas.SWARM_RETIRE,
         "hive_wake": schemas.SWARM_WAKE,
         "hive_kill": schemas.SWARM_KILL,
+        "hive_brief": schemas.SWARM_BRIEF,
+        "hive_result": schemas.SWARM_RESULT,
+        "hive_step": schemas.SWARM_STEP,
     }
     for name, _, schema, _ in recorded["tools"]:
         assert schema is by_name[name]

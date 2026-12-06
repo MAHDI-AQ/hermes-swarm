@@ -537,6 +537,7 @@ def _ensure_trail(conn: sqlite3.Connection) -> None:
             ("lane_key", "TEXT"),
             ("started_ts", "REAL"),
             ("ended_ts", "REAL"),
+            ("depends_on", "INTEGER NOT NULL DEFAULT 0"),
         ),
     )
     _add_columns(conn, "claims", (("lease_gen", "INTEGER NOT NULL DEFAULT 1"), ("heartbeat_ts", "REAL")))
@@ -2007,6 +2008,283 @@ def trail_window(conn: sqlite3.Connection, swarm_id: str, *, after: int = 0, lim
 def trail_head(conn: sqlite3.Connection, swarm_id: str) -> int:
     row = conn.execute("SELECT MAX(seq) AS s FROM trail WHERE swarm_id=?", (swarm_id,)).fetchone()
     return int(row["s"] or 0) if row else 0
+
+
+# ── steps: the unit of work a wave is made of ────────────────────────────────
+#
+# The table is still named ``slots`` for history; a row is a step. A step is a
+# ``lane`` (an agent does the work) or a ``gate`` (the bus checks a condition),
+# and its ``gate`` column is a closed-set JSON spec — never an expression, so
+# the plugin cannot drift into being a scheduler with an evaluator.
+STEP_OPEN = ("pending", "active", "waiting")
+STEP_STATES = ("pending", "active", "waiting", "done", "failed", "skipped")
+STEP_LEGAL = {
+    "pending": {"active", "skipped", "failed"},
+    "active": {"waiting", "done", "failed", "skipped"},
+    "waiting": {"active", "failed"},
+    "done": set(),
+    "failed": {"pending"},
+    "skipped": set(),
+}
+
+# What an agent may *do* from a state. The bus speaks states; a lane speaks
+# actions, so the brief and the step responses translate rather than make the
+# model invert this table in its head.
+STEP_ACTIONS = {
+    "pending": ["start", "skip"],
+    "active": ["complete", "fail", "skip", "waiting"],
+    "waiting": ["start", "fail"],
+    "failed": ["retry"],
+    "done": [],
+    "skipped": [],
+}
+
+
+def step_actions(state: str) -> list[str]:
+    """The moves an agent can make from a step's current state."""
+    return list(STEP_ACTIONS.get(state or "pending", []))
+
+
+def step_get(conn: sqlite3.Connection, swarm_id: str, slot_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM slots WHERE swarm_id=? AND slot_id=?", (swarm_id, int(slot_id))
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def step_for_session(conn: sqlite3.Connection, swarm_id: str, child_session: str) -> dict | None:
+    """The step a lane is holding — newest first, so a retry outranks its predecessor."""
+    row = conn.execute(
+        "SELECT * FROM slots WHERE swarm_id=? AND child_session=? ORDER BY slot_id DESC LIMIT 1",
+        (swarm_id, child_session),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def step_set_status(
+    conn: sqlite3.Connection, swarm_id: str, slot_id: int, status: str, reason: str = ""
+) -> dict:
+    """Move a step, or refuse with the moves that are legal from where it is."""
+    step = step_get(conn, swarm_id, slot_id)
+    if not step:
+        raise ValueError(f"no step {slot_id} in this room")
+    current = step["status"] or "pending"
+    status = (status or "").strip().lower()
+    if status not in STEP_STATES:
+        raise ValueError(f"unknown step state {status!r} — use {', '.join(STEP_STATES)}")
+    if status == current and status in ("active", "done", "skipped", "waiting"):
+        # Repeating a move is not an error: a lane that says "start" twice is
+        # telling the truth about its own state, and a refusal there teaches it
+        # the wrong lesson.
+        return {"id": int(slot_id), "from": current, "to": status, "reason": reason, "noop": True}
+    allowed = STEP_LEGAL.get(current, set())
+    if status not in allowed:
+        legal = ", ".join(sorted(allowed)) or "nothing (it is terminal)"
+        raise ValueError(f"step {slot_id} is {current}; from {current} you may go to {legal}")
+    now = _now()
+    if status == "active":
+        conn.execute(
+            "UPDATE slots SET status='active', claimed_ts=?, started_ts=COALESCE(started_ts, ?)"
+            " WHERE slot_id=?",
+            (now, now, int(slot_id)),
+        )
+    elif status in ("done", "failed", "skipped"):
+        conn.execute(
+            "UPDATE slots SET status=?, ended_ts=? WHERE slot_id=?", (status, now, int(slot_id))
+        )
+    elif status == "pending":
+        conn.execute(
+            "UPDATE slots SET status='pending', attempt=attempt+1, ended_ts=NULL WHERE slot_id=?",
+            (int(slot_id),),
+        )
+    else:
+        conn.execute("UPDATE slots SET status=? WHERE slot_id=?", (status, int(slot_id)))
+    conn.commit()
+    return {"id": int(slot_id), "from": current, "to": status, "reason": reason}
+
+
+def step_evidence(conn: sqlite3.Connection, swarm_id: str, step: dict) -> dict:
+    """What a finished step can actually show: artifacts, and real tool calls."""
+    slot_id = int(step["slot_id"])
+    arts = conn.execute(
+        "SELECT COUNT(*) AS n FROM artifacts WHERE swarm_id=? AND step_id=?", (swarm_id, slot_id)
+    ).fetchone()
+    who = step.get("child_session") or ""
+    since = step.get("started_ts") or step.get("created_ts") or 0
+    calls = 0
+    if who:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE swarm_id=? AND child_session=? AND ts>=?",
+            (swarm_id, who, since),
+        ).fetchone()
+        calls = int(row["n"] or 0) if row else 0
+    return {"artifacts": int(arts["n"] or 0) if arts else 0, "tool_calls": calls}
+
+
+def gate_check(conn: sqlite3.Connection, swarm_id: str, step: dict) -> dict:
+    """Evaluate a step's gate. Closed set, read-only, and never a guess."""
+    raw = step.get("gate") or ""
+    if not raw:
+        return {"ok": True, "kind": "none"}
+    try:
+        spec = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except Exception:
+        return {"ok": False, "kind": "unreadable", "need": "gate must be a JSON object"}
+    kind = str(spec.get("kind") or "")
+    if kind == "artifact":
+        name = str(spec.get("name") or "result")
+        hit = conn.execute(
+            "SELECT 1 FROM artifacts WHERE swarm_id=? AND step_id=? AND name=?",
+            (swarm_id, int(step["slot_id"]), name),
+        ).fetchone()
+        return {"ok": bool(hit), "kind": kind, "need": f"hive_result(name={name!r})"}
+    if kind == "all":
+        ids = [int(x) for x in (spec.get("of") or [])]
+        if not ids:
+            return {"ok": False, "kind": kind, "need": "the 'of' list is empty"}
+        marks = ",".join("?" * len(ids))
+        rows = conn.execute(
+            f"SELECT slot_id, status FROM slots WHERE swarm_id=? AND slot_id IN ({marks})",
+            [swarm_id, *ids],
+        ).fetchall()
+        waiting = [int(r["slot_id"]) for r in rows if r["status"] not in ("done", "skipped")]
+        missing = [i for i in ids if i not in {int(r["slot_id"]) for r in rows}]
+        ok = not waiting and not missing
+        return {"ok": ok, "kind": kind, "need": f"waiting on steps {sorted(waiting + missing)}"}
+    if kind == "verdict":
+        row = conn.execute(
+            "SELECT 1 FROM messages WHERE swarm_id=? AND kind='verdict' AND upper(verdict)='PASS'"
+            " AND sender_session!='' AND sender_session!=? ORDER BY id DESC LIMIT 1",
+            (swarm_id, step.get("child_session") or ""),
+        ).fetchone()
+        return {
+            "ok": bool(row),
+            "kind": kind,
+            "need": "a verdict PASS from a member that did not do the work "
+            "(hive_post(kind='verdict', subject='PASS', body='of=<seq> …'))",
+        }
+    return {"ok": False, "kind": kind or "unknown", "need": f"unknown gate kind {kind!r}"}
+
+
+def wave_blockers(conn: sqlite3.Connection, swarm_id: str) -> dict:
+    """What stops a wave from closing: running steps, and claims with nothing behind them.
+
+    A legacy plan left a few ``pending`` slots behind and closed anyway, so a
+    pending step only blocks when it carries a gate — that is, when the wave
+    declared it. A step that is ``active`` or ``waiting`` always blocks.
+    """
+    flush_events(conn)
+    rows = conn.execute("SELECT * FROM slots WHERE swarm_id=?", (swarm_id,)).fetchall()
+    open_steps: list[dict] = []
+    unsupported: list[dict] = []
+    for row in rows:
+        step = dict(row)
+        status = step["status"] or "pending"
+        declared = bool((step["gate"] or "").strip())
+        if status in ("active", "waiting") or (status == "pending" and declared):
+            open_steps.append({"id": int(step["slot_id"]), "role": step["role"], "status": status})
+        elif status == "done" and declared:
+            ev = step_evidence(conn, swarm_id, step)
+            if not ev["artifacts"] and not ev["tool_calls"]:
+                unsupported.append({"id": int(step["slot_id"]), "role": step["role"]})
+    return {"open": open_steps, "unsupported": unsupported, "ok": not open_steps and not unsupported}
+
+
+def set_wave(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    template: str = "",
+    goal: str = "",
+    acceptance: str = "",
+    max_members: int | None = None,
+) -> dict:
+    """Record what this room is for: the shape, the goal, and what done means."""
+    sets: list[str] = []
+    params: list = []
+    for column, value in (("template", template), ("goal", goal), ("acceptance", acceptance)):
+        if value:
+            sets.append(f"{column}=?")
+            params.append(value.strip()[:2000])
+    if max_members is not None:
+        sets.append("max_members=?")
+        params.append(max(0, int(max_members)))
+    if sets:
+        conn.execute(f"UPDATE swarms SET {', '.join(sets)} WHERE swarm_id=?", [*params, swarm_id])
+        conn.commit()
+    row = conn.execute("SELECT * FROM swarms WHERE swarm_id=?", (swarm_id,)).fetchone()
+    out = dict(row) if row else {}
+    return {
+        "template": out.get("template", ""),
+        "goal": out.get("goal", ""),
+        "acceptance": out.get("acceptance", ""),
+        "max_members": int(out.get("max_members") or 0),
+    }
+
+
+TEMPLATES = ("chain", "fanout", "review-loop")
+
+
+def template_steps(
+    conn: sqlite3.Connection, swarm_id: str, template: str, lanes: list[str] | None = None
+) -> list[dict]:
+    """Lay out a wave as steps that already carry their output and their gate.
+
+    The three shapes are the ones whose value survives when we are not the
+    executor: a pipeline, a fan-out with a join, and a producer judged by a
+    lane that did not do the work. Anything more general would be a graph
+    language, and this plugin's promise is that there is nothing to author.
+    """
+    template = (template or "").strip().lower()
+    if template not in TEMPLATES:
+        raise ValueError(f"unknown template {template!r} — use {', '.join(TEMPLATES)}")
+    names = [str(n).strip() for n in (lanes or []) if str(n).strip()]
+    created: list[dict] = []
+
+    def _add(role: str, goal: str, *, kind: str = "lane", gate: dict | None = None,
+             outputs: str = "") -> int:
+        row = register_slot(conn, swarm_id, role, goal=goal, role_kind_value=kind)
+        conn.execute(
+            "UPDATE slots SET kind=?, gate=?, outputs=? WHERE slot_id=?",
+            (kind, json.dumps(gate) if gate else "", outputs, int(row["slot_id"])),
+        )
+        conn.commit()
+        created.append(
+            {"id": int(row["slot_id"]), "role": role, "kind": kind, "gate": gate, "outputs": outputs}
+        )
+        return int(row["slot_id"])
+
+    if template == "chain":
+        names = names or ["step-a", "step-b", "step-c"]
+        prev = 0
+        for i, name in enumerate(names, 1):
+            sid = _add(name, f"step {i} of {len(names)}: produce 'result' for {name}",
+                       gate={"kind": "artifact", "name": "result"}, outputs="result")
+            if prev:
+                conn.execute("UPDATE slots SET depends_on=? WHERE slot_id=?", (prev, sid))
+            prev = sid
+        conn.commit()
+    elif template == "fanout":
+        names = names or ["lane-a", "lane-b", "lane-c"]
+        ids = [
+            _add(name, f"independent slice: produce 'result' for {name}",
+                 gate={"kind": "artifact", "name": "result"}, outputs="result")
+            for name in names
+        ]
+        _add("join", f"wait for {len(ids)} slices, then report", kind="gate",
+             gate={"kind": "all", "of": ids}, outputs="report")
+    else:  # review-loop
+        produce = _add(names[0] if names else "author", "produce the work and its evidence",
+                       gate={"kind": "artifact", "name": "result"}, outputs="result")
+        review = _add("judge", "review the work and post a verdict",
+                      kind="gate", gate={"kind": "verdict"}, outputs="verdict")
+        conn.execute("UPDATE slots SET depends_on=? WHERE slot_id=?", (produce, review))
+        revise = _add(names[1] if len(names) > 1 else "author",
+                      f"revise in response to the review; attempt bound by the step's max try",
+                      gate={"kind": "artifact", "name": "result"}, outputs="result")
+        conn.execute("UPDATE slots SET depends_on=? WHERE slot_id=?", (review, revise))
+        conn.commit()
+    return created
 
 
 def note_set(conn: sqlite3.Connection, swarm_id: str, key: str, value: str, updated_by: str) -> None:
