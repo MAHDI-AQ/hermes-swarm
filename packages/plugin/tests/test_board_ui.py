@@ -164,3 +164,43 @@ def test_missing_bus_db_returns_no_room_without_creating_empty_db(tmp_path, monk
     say_out = plugin_api.say({"viewer": "owner_1", "swarm": "sw_missing", "to": "leaf_1", "body": "hello"})
     assert say_out["ok"] is False and say_out["error"] == "no_room"
     assert not missing_db.exists(), "POST /say on missing DB must not create an empty 0-table DB"
+
+
+def test_all_scopes_mode_tree_counts_and_closed_sub_progress_frozen_false(board_env):
+    _, _, conn, root, st_child = board_env
+    bus.post_msg(conn, root, "owner_1", "coordinator", "info", "root msg")
+    bus.post_msg(conn, "sc_child", "mgr_1", "lead-1", "info", "child msg")
+
+    st_parent = bus.step_create(conn, root, name="lead-step", role_profile="lead")
+    conn.execute("UPDATE scopes SET parent_step_id=? WHERE scope_id=?", (st_parent, "sc_child"))
+    conn.commit()
+
+    # scope_id="" remains root-scoped for backward compatibility
+    p_root = board_state.state_payload(conn, root, viewer="owner_1", scope_id="")
+    assert len(p_root["members"]) == 2
+    assert p_root["tree_counts"]["scopes"] == 2
+    assert p_root["tree_counts"]["members"] == 3
+    assert p_root["tree_counts"]["steps"] == 2
+    assert p_root["tree_counts"]["messages"] >= 2
+
+    # scope_id="all" merges root + child rows with scope_id/scope_label + enriched scopes_tree
+    p_all = board_state.state_payload(conn, root, viewer="owner_1", scope_id="all")
+    assert p_all["active_scope"]["scope_id"] == "all"
+    assert p_all["active_scope"]["label"] == "All Scopes"
+    assert len(p_all["members"]) == 3
+    assert len(p_all["steps"]) == 2
+    assert all("scope_id" in m and "scope_label" in m for m in p_all["members"])
+    assert all("scope_id" in s and "scope_label" in s for s in p_all["steps"])
+    assert all("scope_id" in msg and "scope_label" in msg for msg in p_all["messages"])
+    by_sid = {n["scope_id"]: n for n in p_all["scopes_tree"]}
+    assert by_sid[root]["member_count"] == 2
+    assert by_sid["sc_child"]["member_count"] == 1
+    assert by_sid["sc_child"]["step_count"] == 1
+    assert by_sid["sc_child"]["message_count"] >= 1
+
+    # When parent step is done or scope is closed, sub_progress.frozen is False even if a child step waited/failed
+    conn.execute("UPDATE steps SET status='waiting' WHERE step_id=?", (st_child,))
+    bus.step_mark_done(conn, root, st_parent, status="done")
+    p_after = board_state.state_payload(conn, root, viewer="owner_1", scope_id="")
+    parent_row = next(s for s in p_after["steps"] if s["step_id"] == st_parent)
+    assert parent_row["sub_progress"]["frozen"] is False

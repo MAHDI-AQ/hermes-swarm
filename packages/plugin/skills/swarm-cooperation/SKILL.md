@@ -56,6 +56,8 @@ Use descriptive `name` values for task-fitted roles (`env-briefer`, `architect`,
 ## 5. Pitfalls to Avoid
 
 - **Quoteless `acceptance_cmd`**: write `python -m unittest discover -s tests -p test_*.py`; leaves must run `acceptance_cmd` **after** their final file edit.
+- **Lane-local `acceptance_cmd` only**: never put the full project test suite on early storage/CLI lanes before tests exist — give each build lane a check verifiable from its own files, reserving full-suite runs for the test lane and final verifier.
 - **No manual `sleep`**: always use `hive_wake(target="*", action="wait", timeout_s=60)`.
+- **Cancel obsolete pending steps**: skip superseded or unlaunched pending steps with `hive_wake(target="<step_id>", action="cancel")` so they do not linger in `pending`.
 - **Fresh lane vs `continue`**: prefer fresh lanes for new/retry work; use `hive_wake(action="continue")` only to resume an idle member.
 - **Never self-verify**: `verdict_record` rejects the coder or scope owner; leaves never call `hive_scope`/`hive_spawn`.

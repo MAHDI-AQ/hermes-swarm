@@ -451,12 +451,43 @@ def state_payload(
             total += _subtree_cost(cid)
         return round(total, 4)
 
+    # Fetch per-scope counts across the whole root tree for scopes_tree & tree_counts
+    roster_counts_by_scope: dict[str, tuple[int, int]] = {}
+    for rc_row in conn.execute(
+        f"SELECT scope_id, COUNT(*), COALESCE(SUM(CASE WHEN state='active' THEN 1 ELSE 0 END), 0) "
+        f"FROM roster WHERE scope_id IN ({marks}) GROUP BY scope_id",
+        all_scope_ids,
+    ):
+        roster_counts_by_scope[str(rc_row[0])] = (int(rc_row[1] or 0), int(rc_row[2] or 0))
+
+    msg_counts_by_scope: dict[str, int] = {}
+    for mc_row in conn.execute(
+        f"SELECT scope_id, COUNT(*) FROM messages WHERE scope_id IN ({marks}) GROUP BY scope_id",
+        all_scope_ids,
+    ):
+        msg_counts_by_scope[str(mc_row[0])] = int(mc_row[1] or 0)
+
+    claim_counts_by_scope: dict[str, int] = {}
+    for cc_row in conn.execute(
+        f"SELECT scope_id, COUNT(*) FROM claims WHERE scope_id IN ({marks}) AND expires_ts>? GROUP BY scope_id",
+        (*all_scope_ids, now),
+    ):
+        claim_counts_by_scope[str(cc_row[0])] = int(cc_row[1] or 0)
+
+    artifact_counts_by_scope: dict[str, int] = {}
+    for ac_row in conn.execute(
+        f"SELECT scope_id, COUNT(*) FROM artifacts WHERE scope_id IN ({marks}) GROUP BY scope_id",
+        all_scope_ids,
+    ):
+        artifact_counts_by_scope[str(ac_row[0])] = int(ac_row[1] or 0)
+
     scopes_tree: list[dict[str, Any]] = []
     for sc in raw_scopes:
         sid = str(sc["scope_id"])
         sc_steps = steps_by_scope.get(sid, [])
         pstep = sc.get("parent_step_id")
         parent_step = step_by_id.get(int(pstep)) if pstep is not None else None
+        m_cnt, a_cnt = roster_counts_by_scope.get(sid, (0, 0))
         scopes_tree.append(
             {
                 "scope_id": sid,
@@ -478,6 +509,12 @@ def state_payload(
                 "max_attempts": int(parent_step["max_attempts"]) if parent_step else int((sc["loop_spec"] or {}).get("max_attempts") or 1),
                 "cost_usd": _subtree_cost(sid),
                 "children": children_by_parent.get(sid, []),
+                "member_count": m_cnt,
+                "active_count": a_cnt,
+                "step_count": len(sc_steps),
+                "message_count": msg_counts_by_scope.get(sid, 0),
+                "claim_count": claim_counts_by_scope.get(sid, 0),
+                "artifact_count": artifact_counts_by_scope.get(sid, 0),
                 "step_counts": {
                     "total": len(sc_steps),
                     "done": sum(1 for x in sc_steps if x["status"] in ("done", "skipped")),
@@ -488,9 +525,23 @@ def state_payload(
             }
         )
 
+    tree_counts = {
+        "scopes": len(scopes_tree),
+        "members": sum(s["member_count"] for s in scopes_tree),
+        "active": sum(s["active_count"] for s in scopes_tree),
+        "pending": sum(1 for x in all_steps_rows if x["status"] == "pending"),
+        "steps": len(all_steps_rows),
+        "messages": sum(s["message_count"] for s in scopes_tree),
+        "claims": sum(s["claim_count"] for s in scopes_tree),
+        "artifacts": sum(s["artifact_count"] for s in scopes_tree),
+    }
+
     req_scope = (scope_id or "").strip()
-    active_row = scope_map.get(req_scope) if req_scope and req_scope in scope_map else root_scope
-    active_scope_id = str(active_row["scope_id"])
+    is_all_scopes = req_scope.lower() == "all"
+    active_row = scope_map.get(req_scope) if (not is_all_scopes and req_scope and req_scope in scope_map) else root_scope
+    active_scope_id = "all" if is_all_scopes else str(active_row["scope_id"])
+    target_scope_ids = list(all_scope_ids) if is_all_scopes else [active_scope_id]
+    target_marks = ",".join("?" * len(target_scope_ids))
 
     # Build breadcrumbs from root down to active_row
     breadcrumbs: list[dict[str, Any]] = []
@@ -518,11 +569,11 @@ def state_payload(
     active_scope = {
         "scope_id": active_scope_id,
         "root_swarm_id": str(active_row["root_swarm_id"]),
-        "parent_scope_id": active_row.get("parent_scope_id"),
-        "parent_step_id": active_row.get("parent_step_id"),
-        "scope_path": active_row.get("scope_path") or "",
-        "label": active_row["label"],
-        "depth": int(active_row.get("depth") or 0),
+        "parent_scope_id": None if is_all_scopes else active_row.get("parent_scope_id"),
+        "parent_step_id": None if is_all_scopes else active_row.get("parent_step_id"),
+        "scope_path": "/" if is_all_scopes else (active_row.get("scope_path") or ""),
+        "label": "All Scopes" if is_all_scopes else active_row["label"],
+        "depth": 0 if is_all_scopes else int(active_row.get("depth") or 0),
         "owner_session": active_row.get("owner_session") or "",
         "tier": active_row.get("tier") or "B",
         "state": active_row.get("state") or "open",
@@ -534,26 +585,40 @@ def state_payload(
         "closed_ts": active_row.get("closed_ts"),
         "closed_by": active_row.get("closed_by"),
         "summary": active_row.get("summary") or "",
-        "cost_usd": _subtree_cost(active_scope_id),
+        "cost_usd": _subtree_cost(str(root_scope["scope_id"]) if is_all_scopes else active_scope_id),
         "breadcrumbs": breadcrumbs,
     }
 
-    # Roster for active_scope_id + cursors
-    roster_rows = conn.execute(
-        "SELECT scope_id, child_session, subagent_id, role_name, role_profile, parent_session, "
-        "model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts, stopped_ts "
-        "FROM roster WHERE scope_id=? ORDER BY started_ts ASC",
-        (active_scope_id,),
+    # Build tree-wide session label/profile lookup for accurate cross-scope attribution
+    role_label_by_session: dict[str, str] = {}
+    role_profile_by_session: dict[str, str] = {}
+    all_roster_rows = conn.execute(
+        f"SELECT scope_id, child_session, subagent_id, role_name, role_profile, parent_session, "
+        f"model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts, stopped_ts "
+        f"FROM roster WHERE scope_id IN ({marks}) ORDER BY started_ts ASC",
+        all_scope_ids,
     ).fetchall()
+    for rr in all_roster_rows:
+        cs = str(rr["child_session"])
+        role_label_by_session[cs] = str(rr["role_name"] or _short(cs))
+        role_profile_by_session[cs] = str(rr["role_profile"] or "")
+
+    target_scope_set = set(target_scope_ids)
+    roster_rows = [rr for rr in all_roster_rows if str(rr["scope_id"]) in target_scope_set]
 
     cursor_max_by_session: dict[str, int] = {}
     for crow in conn.execute(
-        "SELECT child_session, COALESCE(MAX(last_read), 0) FROM cursors WHERE scope_id=? GROUP BY child_session",
-        (active_scope_id,),
+        f"SELECT child_session, COALESCE(MAX(last_read), 0) FROM cursors "
+        f"WHERE scope_id IN ({target_marks}) GROUP BY child_session",
+        target_scope_ids,
     ):
         cursor_max_by_session[str(crow[0])] = int(crow[1] or 0)
 
-    active_steps_raw = steps_by_scope.get(active_scope_id, [])
+    active_steps_raw = (
+        [dict(sr) for sr in all_steps_rows]
+        if is_all_scopes
+        else steps_by_scope.get(active_scope_id, [])
+    )
     step_goal_by_child: dict[str, str] = {}
     for st in active_steps_raw:
         cs = str(st.get("child_session") or "")
@@ -562,16 +627,14 @@ def state_payload(
             if isinstance(wp, dict):
                 step_goal_by_child[cs] = str(wp.get("objective") or wp.get("brief") or "")
 
-    role_label_by_session: dict[str, str] = {}
-    role_profile_by_session: dict[str, str] = {}
     members: list[dict[str, Any]] = []
     for r in roster_rows:
         d = dict(r)
+        row_scope_id = str(d["scope_id"])
+        row_scope = scope_map.get(row_scope_id) or root_scope
         sid = str(d["child_session"])
         role_name = str(d.get("role_name") or _short(sid))
         profile = str(d.get("role_profile") or "")
-        role_label_by_session[sid] = role_name
-        role_profile_by_session[sid] = profile
         m_state = str(d.get("state") or "active").lower()
         coarse_status = "active" if m_state == "active" else ("departed" if m_state == "retired" else "done")
         last_seen_ts = d.get("last_seen_ts")
@@ -580,13 +643,16 @@ def state_payload(
         last_read = cursor_max_by_session.get(sid, 0)
         unread_cnt = int(
             conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE scope_id=? AND id>? "
+                f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({target_marks}) AND id>? "
                 "AND sender_session!=? AND (to_session IS NULL OR to_session='' OR to_session=?)",
-                (active_scope_id, last_read, sid, sid),
+                (*target_scope_ids, last_read, sid, sid),
             ).fetchone()[0]
         )
         members.append(
             {
+                "scope_id": row_scope_id,
+                "scope_label": row_scope["label"],
+                "scope_depth": int(row_scope.get("depth") or 0),
                 "session": sid,
                 "child": _short(sid),
                 "subagent_id": d.get("subagent_id") or "",
@@ -614,13 +680,21 @@ def state_payload(
                 "channels": d.get("channels") or "main",
             }
         )
+    if is_all_scopes:
+        members.sort(
+            key=lambda m: (
+                0 if m["state"] == "active" else (1 if m["state"] in ("idle", "sleeping") else 2),
+                int(m.get("scope_depth") or 0),
+                float(m.get("started_ts") or 0),
+            )
+        )
 
-    # Artifacts for active_scope_id
+    # Artifacts for target_scope_ids
     artifact_rows = conn.execute(
-        "SELECT id, scope_id, step_id, attempt, name, type, body, meta_json, "
-        "git_tree_sha, producer_session, created_ts "
-        "FROM artifacts WHERE scope_id=? ORDER BY id DESC LIMIT 100",
-        (active_scope_id,),
+        f"SELECT id, scope_id, step_id, attempt, name, type, body, meta_json, "
+        f"git_tree_sha, producer_session, created_ts "
+        f"FROM artifacts WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 100",
+        target_scope_ids,
     ).fetchall()
     artifacts: list[dict[str, Any]] = []
     evidence_steps: set[int] = set()
@@ -633,10 +707,13 @@ def state_payload(
             evidence_steps.add(st_id)
         if stype == "verdict" and st_id:
             verdict_steps.add(st_id)
+        ad_scope_id = str(ad["scope_id"])
+        ad_scope = scope_map.get(ad_scope_id) or root_scope
         artifacts.append(
             {
                 "id": int(ad["id"]),
-                "scope_id": str(ad["scope_id"]),
+                "scope_id": ad_scope_id,
+                "scope_label": ad_scope["label"],
                 "step_id": st_id,
                 "attempt": int(ad.get("attempt") or 1),
                 "name": str(ad.get("name") or ""),
@@ -653,10 +730,12 @@ def state_payload(
             }
         )
 
-    # Steps for active_scope_id (with child_scope_id & sub_progress)
+    # Steps for target_scope_ids (with child_scope_id & sub_progress)
     steps: list[dict[str, Any]] = []
     for st in active_steps_raw:
         sid_int = int(st["step_id"])
+        st_scope_id = str(st["scope_id"])
+        st_scope = scope_map.get(st_scope_id) or root_scope
         wp = _json_load(st.get("work_packet_json"), {})
         if not isinstance(wp, dict):
             wp = {}
@@ -679,7 +758,10 @@ def state_payload(
             cs_total = len(cs_steps)
             cs_attempt = int(st.get("attempt") or 1)
             cs_max = int(st.get("max_attempts") or 2)
-            cs_frozen = bool(
+            parent_closed = bool(st_scope.get("state") == "closed" or st_scope.get("closed_ts") is not None)
+            child_closed = bool(child_sc.get("state") == "closed" or child_sc.get("closed_ts") is not None)
+            step_terminal = str(st.get("status") or "") in ("done", "skipped")
+            cs_frozen = False if (parent_closed or child_closed or step_terminal) else bool(
                 (st["status"] in ("waiting", "failed") and cs_attempt >= cs_max)
                 or any(
                     x["status"] in ("waiting", "failed") and int(x.get("attempt") or 1) >= int(x.get("max_attempts") or 2)
@@ -713,7 +795,9 @@ def state_payload(
             {
                 "id": sid_int,
                 "step_id": sid_int,
-                "scope_id": active_scope_id,
+                "scope_id": st_scope_id,
+                "scope_label": st_scope["label"],
+                "scope_depth": int(st_scope.get("depth") or 0),
                 "name": str(st.get("name") or ""),
                 "role": str(st.get("name") or ""),
                 "role_profile": str(st.get("role_profile") or ""),
@@ -741,29 +825,42 @@ def state_payload(
             }
         )
 
-    # Messages for active_scope_id
+    if is_all_scopes:
+        steps.sort(
+            key=lambda s: (
+                0 if s["status"] == "active" else (1 if s["status"] in ("waiting", "failed") else (2 if s["status"] == "pending" else 3)),
+                int(s.get("scope_depth") or 0),
+                int(s["step_id"]),
+            )
+        )
+
+    # Messages for target_scope_ids
     total_messages = int(
-        conn.execute("SELECT COUNT(*) FROM messages WHERE scope_id=?", (active_scope_id,)).fetchone()[0]
+        conn.execute(f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({target_marks})", target_scope_ids).fetchone()[0]
     )
     scope_msg_max = int(
-        conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE scope_id=?", (active_scope_id,)).fetchone()[0]
+        conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM messages WHERE scope_id IN ({target_marks})", target_scope_ids).fetchone()[0]
     )
     msg_rows = conn.execute(
-        "SELECT id, scope_id, sender_session, sender_name, kind, body, to_session, channel, "
-        "verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts "
-        "FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT ?",
-        (active_scope_id, int(feed_limit or FEED_LIMIT)),
+        f"SELECT id, scope_id, sender_session, sender_name, kind, body, to_session, channel, "
+        f"verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts "
+        f"FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT ?",
+        (*target_scope_ids, int(feed_limit or FEED_LIMIT)),
     ).fetchall()
     messages: list[dict[str, Any]] = []
     for mr in reversed(msg_rows):
         md = dict(mr)
+        m_scope_id = str(md["scope_id"])
+        m_scope = scope_map.get(m_scope_id) or root_scope
         ss = str(md.get("sender_session") or "")
         sn = str(md.get("sender_name") or _short(ss))
         to_s = md.get("to_session")
         messages.append(
             {
                 "seq": int(md["id"]),
-                "scope_id": str(md["scope_id"]),
+                "scope_id": m_scope_id,
+                "scope_label": m_scope["label"],
+                "scope_depth": int(m_scope.get("depth") or 0),
                 "sender": f"{sn} {_short(ss)}".strip() if ss else sn,
                 "sender_session": ss,
                 "sender_name": sn,
@@ -781,19 +878,22 @@ def state_payload(
             }
         )
 
-    # Claims for active_scope_id
+    # Claims for target_scope_ids
     claim_rows = conn.execute(
-        "SELECT scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts "
-        "FROM claims WHERE scope_id=? AND expires_ts>? ORDER BY ts ASC",
-        (active_scope_id, now),
+        f"SELECT scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts "
+        f"FROM claims WHERE scope_id IN ({target_marks}) AND expires_ts>? ORDER BY ts ASC",
+        (*target_scope_ids, now),
     ).fetchall()
     claims: list[dict[str, Any]] = []
     for cr in claim_rows:
         cd = dict(cr)
+        c_scope_id = str(cd["scope_id"])
+        c_scope = scope_map.get(c_scope_id) or root_scope
         hs = str(cd.get("holder_session") or "")
         claims.append(
             {
-                "scope_id": str(cd["scope_id"]),
+                "scope_id": c_scope_id,
+                "scope_label": c_scope["label"],
                 "item": str(cd["item"]),
                 "holder": hs,
                 "holder_session": hs,
@@ -830,6 +930,8 @@ def state_payload(
         overview_tasks.append(
             {
                 "id": st["id"],
+                "scope_id": st["scope_id"],
+                "scope_label": st["scope_label"],
                 "title": st["name"] or st["goal"] or f"step-{st['id']}",
                 "goal": st["goal"],
                 "state": ov_state,
@@ -879,8 +981,13 @@ def state_payload(
                     }
                 )
     else:
-        # Derive threads deterministically from direct child scopes + top-level steps
-        for cs_id in children_by_parent.get(active_scope_id, []):
+        # Derive threads deterministically from child scopes + steps
+        thread_scopes = (
+            [cs_id for cs_id in all_scope_ids if cs_id != str(root_scope["scope_id"])]
+            if is_all_scopes
+            else children_by_parent.get(active_scope_id, [])
+        )
+        for cs_id in thread_scopes:
             cs = scope_map.get(cs_id)
             if not cs:
                 continue
@@ -908,22 +1015,25 @@ def state_payload(
                     "total": len(cs_steps),
                 }
             )
-        if not overview_threads:
+        if not overview_threads or is_all_scopes:
             for st in steps:
+                if is_all_scopes and st["child_scope_id"]:
+                    continue
                 overview_threads.append(
                     {
                         "id": f"step-{st['id']}",
                         "title": st["name"] or st["goal"] or f"step-{st['id']}",
                         "state": _step_to_overview_state(st, has_evidence=(st["id"] in evidence_steps)),
                         "owner": st["assignee_label"] or st["assignee"],
-                        "scope_id": active_scope_id,
+                        "scope_id": st["scope_id"],
+                        "scope_label": st["scope_label"],
                     }
                 )
 
     # needs_you: True iff Primary/Coordinator's last message/reply ends with '?' outside code blocks/quotes
     owner_sessions = {
-        str(root_scope.get("owner_session") or ""),
-        str(active_row.get("owner_session") or ""),
+        str(sc.get("owner_session") or "")
+        for sc in (raw_scopes if is_all_scopes else [root_scope, active_row])
     } - {""}
     coord_sessions = {
         sid for sid, prof in role_profile_by_session.items()
@@ -933,8 +1043,8 @@ def state_payload(
     authority_names = {"primary", "coordinator", "lead", "owner", "manager", "cto"}
     last_authority_msg = None
     for m_row in conn.execute(
-        "SELECT id, sender_session, sender_name, body FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT 50",
-        (active_scope_id,),
+        f"SELECT id, sender_session, sender_name, body FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 50",
+        target_scope_ids,
     ):
         ss = str(m_row["sender_session"] or "")
         sn = str(m_row["sender_name"] or "").strip().lower()
@@ -965,9 +1075,9 @@ def state_payload(
     viewer_last_read = cursor_max_by_session.get(eff_viewer, 0)
     viewer_unread = int(
         conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE scope_id=? AND id>? "
+            f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({target_marks}) AND id>? "
             "AND sender_session!=? AND (to_session IS NULL OR to_session='' OR to_session=?)",
-            (active_scope_id, viewer_last_read, eff_viewer, eff_viewer),
+            (*target_scope_ids, viewer_last_read, eff_viewer, eff_viewer),
         ).fetchone()[0]
     )
 
@@ -1055,6 +1165,7 @@ def state_payload(
             "artifacts": len(artifacts),
             "threads": len(overview_threads),
         },
+        "tree_counts": tree_counts,
         "members": members,
         "steps": steps,
         "messages": messages,

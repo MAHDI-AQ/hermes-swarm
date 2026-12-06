@@ -475,9 +475,12 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "(b) design task-fitted specialist roles via descriptive name (e.g. architect, researcher, strategist, "
             "storage-engineer, cli-developer, readme-documenter) mapped to capability profiles (briefer for read-only "
             "research/architecture/strategy, coder with disjoint allowed_paths & quoteless acceptance_cmd, documenter "
-            "for docs, lead for nested child scopes via hive_scope(action='open', parent_scope_id=...)); downstream "
-            "workers inherit context_pack briefs automatically; "
-            "(c) pass scope_id explicitly for child scopes; wait cleanly with hive_wake(target='*', action='wait', "
+            "for docs, lead for nested child scopes via hive_scope(action='open', parent_scope_id=...)); give each "
+            "build lane a lane-local acceptance_cmd verifiable from its own files (reserve full-suite "
+            "unittest/pytest for the test lane and final verifier); downstream workers inherit context_pack briefs "
+            "automatically; "
+            "(c) pass scope_id explicitly for child scopes; cancel obsolete pending steps with "
+            "hive_wake(target='<step_id>', action='cancel'); wait cleanly with hive_wake(target='*', action='wait', "
             "timeout_s=60) — NEVER sleep (repeat if timed_out=true with active/waiting steps); "
             "(d) Python auto-spawns fresh verifiers, retries failures, triggers 2-Fail Freeze, and runs refinery "
             "for multi-mutator scopes; "
@@ -637,22 +640,29 @@ def _claim_prefix_for(pattern: str) -> str:
     return _norm_path(prefix)
 
 
-def _release_prebound_claims(conn: Any, scope_id: str, pre_holder: str, bound_claims: list[str]) -> int:
-    """Release temporary step:<id> claims if a launch failed before child_session bound."""
-    if not bound_claims or not pre_holder.startswith("step:"):
+def _release_holder_claims(conn: Any, scope_id: str, holder: str) -> int:
+    """Release all claims held by a session or step pre-holder via bus.claim_release_all."""
+    if not holder:
         return 0
     fn = getattr(_bus, "claim_release_all", None)
     if callable(fn):
         try:
-            return int(fn(conn, scope_id, pre_holder))
+            return int(fn(conn, scope_id, holder))
         except Exception as exc:
             logger.debug("bus.claim_release_all fallback: %s", exc)
     cur = conn.execute(
         "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
-        (scope_id, pre_holder),
+        (scope_id, holder),
     )
     conn.commit()
     return int(cur.rowcount or 0)
+
+
+def _release_prebound_claims(conn: Any, scope_id: str, pre_holder: str, bound_claims: list[str]) -> int:
+    """Release temporary step:<id> claims if a launch failed before child_session bound."""
+    if not bound_claims or not pre_holder.startswith("step:"):
+        return 0
+    return _release_holder_claims(conn, scope_id, pre_holder)
 
 
 def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: Any) -> dict:
@@ -1228,6 +1238,15 @@ def wake_member(
                 (time.time(), scope_id, child_session),
             )
             conn.commit()
+        target_step_id = int(info.get("step_id") or 0)
+        if target_step_id:
+            st_row = _step_fetch(conn, scope_id, target_step_id)
+            if st_row and str(st_row.get("status") or "") == "pending":
+                _mark_step_terminal(conn, scope_id, target_step_id, "skipped")
+                _release_holder_claims(conn, scope_id, f"step:{target_step_id}")
+                if not cancelled:
+                    cancelled = True
+                    method = "step_skipped"
         return {
             "ok": True,
             "action": "cancel",
@@ -1405,6 +1424,38 @@ def _escalate_freeze(
     }
 
 
+def _retire_member_preserving_waiting(conn: Any, scope_id: str, child_session: str, summary: str = "") -> None:
+    """Retire a prior attempt's member without marking waiting steps as failed."""
+    if not child_session:
+        return
+    retire_fn = getattr(_bus, "roster_retire", None)
+    if callable(retire_fn):
+        try:
+            sig = inspect.signature(retire_fn)
+            kw: dict[str, Any] = {}
+            if "fail_waiting" in sig.parameters:
+                kw["fail_waiting"] = False
+            if "summary" in sig.parameters:
+                kw["summary"] = summary
+            elif "reason" in sig.parameters:
+                kw["reason"] = summary
+            retire_fn(conn, scope_id, child_session, **kw)
+            return
+        except Exception as exc:
+            logger.debug("bus.roster_retire fallback: %s", exc)
+    now = time.time()
+    conn.execute(
+        "UPDATE roster SET state = 'retired', stopped_ts = COALESCE(stopped_ts, ?), last_seen_ts = ? "
+        "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+        (now, now, scope_id, child_session),
+    )
+    conn.execute(
+        "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+        (scope_id, child_session),
+    )
+    conn.commit()
+
+
 def _retry_or_freeze_coder(
     ctx: Any,
     conn: Any,
@@ -1416,6 +1467,8 @@ def _retry_or_freeze_coder(
     attempt_hint: int = 1,
 ) -> dict:
     scope_id = str(scope["scope_id"])
+    cur_step = _step_fetch(conn, scope_id, target_step_id)
+    prev_holder = str((cur_step or {}).get("child_session") or "").strip()
     retry_res = _bus.step_retry_or_freeze(conn, scope_id, target_step_id, reason)
     frozen = bool(
         retry_res.get("action") == "freeze"
@@ -1424,6 +1477,15 @@ def _retry_or_freeze_coder(
         or retry_res.get("status") == "waiting"
     )
     if not frozen:
+        if prev_holder:
+            _release_holder_claims(conn, scope_id, prev_holder)
+            row = conn.execute(
+                "SELECT state FROM roster WHERE scope_id = ? AND child_session = ?",
+                (scope_id, prev_holder),
+            ).fetchone()
+            if row and str(row["state"] or "") != "retired":
+                _retire_member_preserving_waiting(conn, scope_id, prev_holder, summary="retired before retry")
+        _release_holder_claims(conn, scope_id, f"step:{int(target_step_id)}")
         conn.execute(
             "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
             (scope_id, int(target_step_id)),

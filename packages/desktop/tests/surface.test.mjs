@@ -194,7 +194,11 @@ const makeState = scopeId => ({
       { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2 }
     ]
   },
-  scopes_tree: [],
+  scopes_tree: [
+    { scope_id: 'local-abc', label: 'Primary', depth: 0, attempt: 1, max_attempts: 1, member_count: 1, active_count: 0 },
+    { scope_id: 'scope-coord', label: 'Coordinator', depth: 1, attempt: 1, max_attempts: 1, member_count: 3, active_count: 1 },
+    { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2, member_count: 2, active_count: 1 }
+  ],
   overview: {
     goal: scopeId === 'scope-auth' ? 'Ship OAuth token verification' : 'Deliver hermes-swarm v7.0 cockpit',
     vision_anchor: { title: 'Zero-trust auth v7' },
@@ -211,15 +215,17 @@ const makeState = scopeId => ({
   viewer: { session: 'rt-this-chat', unread: 2, is_primary: true },
   status: { run_status: 'running', closed: false },
   counts: { active: 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 1 },
+  tree_counts: { scopes: 3, active: 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 1 },
   members: [
-    { session: 'rt-a', child: 'a', name: 'backend', role: 'backend', kind: 'coder', state: 'active', status: 'active', unread: 1, last_seen_s: 4 },
-    { session: 'rt-b', child: 'b', name: 'tester', role: 'tester', kind: 'verifier', state: 'idle', status: 'done', unread: 0, last_seen_s: 61 }
+    { session: 'rt-a', child: 'a', scope_id: 'scope-auth', scope_label: 'auth-team', name: 'backend', role: 'backend', kind: 'coder', state: 'active', status: 'active', unread: 1, last_seen_s: 4 },
+    { session: 'rt-b', child: 'b', scope_id: 'scope-coord', scope_label: 'Coordinator', name: 'tester', role: 'tester', kind: 'verifier', state: 'idle', status: 'done', unread: 0, last_seen_s: 61 }
   ],
   steps: [
     {
       id: 10,
       step_id: 10,
-      scope_id: scopeId || 'local-abc',
+      scope_id: scopeId === 'all' ? 'scope-coord' : (scopeId || 'local-abc'),
+      scope_label: 'Coordinator',
       name: 'auth-team',
       role: 'auth-team',
       role_profile: 'coordinator',
@@ -238,7 +244,8 @@ const makeState = scopeId => ({
     {
       id: 11,
       step_id: 11,
-      scope_id: scopeId || 'local-abc',
+      scope_id: scopeId === 'all' ? 'scope-auth' : (scopeId || 'local-abc'),
+      scope_label: 'auth-team',
       name: 'docs-pass',
       role: 'docs-pass',
       role_profile: 'documenter',
@@ -250,7 +257,7 @@ const makeState = scopeId => ({
     }
   ],
   messages: [
-    { seq: 41, sender: 'coordinator', sender_session: 'rt-coord', sender_name: 'coordinator', sender_role: 'coordinator', kind: 'need_decision', channel: 'auth', body: 'Approve token TTL?' }
+    { seq: 41, scope_id: 'scope-coord', scope_label: 'Coordinator', sender: 'coordinator', sender_session: 'rt-coord', sender_name: 'coordinator', sender_role: 'coordinator', kind: 'need_decision', channel: 'auth', body: 'Approve token TTL?' }
   ],
   claims: [
     { item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }
@@ -289,22 +296,27 @@ check('the band counts active/total', collapsed.includes('2/6 active'), collapse
 check('the band shows unread and needs_you badge', collapsed.includes('hsw-pill') && collapsed.includes('Needs you'))
 check('collapsed by default (no panel)', !collapsed.includes('class="hsw-panel"'))
 
-// 4. Expanded -> Overview tab (default) + Breadcrumb Bar
+// 4. Expanded -> Overview tab (default) + Auto All-Scopes + Full Scope Tree Bar
+recordedRestCalls.length = 0
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
 const expandedOverview = renderToStaticMarkup(h(surface, { ctx }))
+check('auto-selects scope_id=all when no single scope chosen', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=all')), recordedRestCalls.join(', '))
 check('expanded draws the panel', expandedOverview.includes('hsw-panel'))
 check('panel has ALL 5 v7.0 tabs', ['Overview', 'Agents', 'Steps', 'Inbox', 'Claims'].every(x => expandedOverview.includes(x)))
 check('panel drops legacy Tasks/Notes tabs', !expandedOverview.includes('>Tasks<') && !expandedOverview.includes('>Notes<'))
+check('Head renders tree-wide agent counts', expandedOverview.includes('2/6 agents'))
 check('Overview renders needs_you banner', expandedOverview.includes('hsw-needs-you') && expandedOverview.includes('Needs your decision'))
 check('Overview renders goal + vision anchor chip', expandedOverview.includes('Deliver hermes-swarm v7.0 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
 check('Overview renders threads with derived status pills', expandedOverview.includes('Auth subsystem') && expandedOverview.includes('review') && expandedOverview.includes('blocked'))
 check('Overview renders per-scope cost & cache strip', expandedOverview.includes('$1.25') && expandedOverview.includes('60% cached'))
-check('Scope Breadcrumb Bar renders Primary -> Coordinator -> auth-team [iter 1/2]',
+check('Scope Tree Bar renders All Scopes + Primary -> Coordinator -> auth-team [iter 1/2]',
   expandedOverview.includes('hsw-breadcrumbs') &&
+  expandedOverview.includes('All Scopes') &&
   expandedOverview.includes('Primary') &&
   expandedOverview.includes('Coordinator') &&
   expandedOverview.includes('auth-team') &&
-  expandedOverview.includes('[iter 1/2]')
+  expandedOverview.includes('[iter 1/2]') &&
+  expandedOverview.includes('(1/3)')
 )
 check('panel footer carries the head seq', expandedOverview.includes('seq 42'))
 
@@ -315,22 +327,23 @@ const scopedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check('switching scope_id queries /state with scope_id=scope-auth', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=scope-auth')), recordedRestCalls.join(', '))
 check('scoped view renders child scope goal and cost', scopedOverview.includes('Ship OAuth token verification') && scopedOverview.includes('$0.45'))
 
-// 6. Steps tab -> nested sub-swarm accordions + 2-Fail Freeze badge
+// 6. Steps tab -> nested sub-swarm accordions + 2-Fail Freeze badge + scope chips
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'steps' }, scopeId: {}, openSteps: {} }
 const stepsHtml = renderToStaticMarkup(h(surface, { ctx }))
 check('Steps tab renders parent step + sub-progress + cost', stepsHtml.includes('auth-team') && stepsHtml.includes('1/2') && stepsHtml.includes('iter 2/2') && stepsHtml.includes('$0.45'))
 check('Steps tab renders 2-Fail Freeze badge', stepsHtml.includes('2-Fail Freeze') && stepsHtml.includes('hsw-freeze-badge'))
 check('Steps tab renders expandable nested sub-swarm accordion stages', stepsHtml.includes('hsw-substeps') && stepsHtml.includes('design-auth') && stepsHtml.includes('verify-auth'))
+check('Steps tab renders clickable scope chips', stepsHtml.includes('hsw-scope-chip') && stepsHtml.includes('Coordinator'))
 
 // 7. Agents tab
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'agents' }, scopeId: {}, openSteps: {} }
 const agentsHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Agents tab lists the lanes', agentsHtml.includes('backend') && agentsHtml.includes('tester'))
+check('Agents tab lists the lanes and scope chips', agentsHtml.includes('backend') && agentsHtml.includes('tester') && agentsHtml.includes('hsw-scope-chip'))
 
 // 8. Inbox tab
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'inbox' }, scopeId: {}, openSteps: {} }
 const inboxHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Inbox tab shows messages + channel + kind', inboxHtml.includes('Approve token TTL?') && inboxHtml.includes('#auth') && inboxHtml.includes('need_decision'))
+check('Inbox tab shows messages + channel + kind + scope chip', inboxHtml.includes('Approve token TTL?') && inboxHtml.includes('#auth') && inboxHtml.includes('need_decision') && inboxHtml.includes('hsw-scope-chip'))
 
 // 9. Claims tab
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'claims' }, scopeId: {}, openSteps: {} }

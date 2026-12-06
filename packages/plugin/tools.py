@@ -344,11 +344,26 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             if verdict_val not in ("PASS", "FAIL"):
                 return _fail("verdict must be PASS or FAIL")
             packet = _driver._json_loads(step.get("work_packet_json"), {})
-            target_step_id = int(packet.get("verify_of_step") or step_id)
+            explicit_target = _int(args.get("target_step_id"), 0, low=0) or int(
+                packet.get("verify_of_step") or packet.get("target_step_id") or 0
+            )
+            is_verifier_role = str(step.get("role_profile") or "").lower() == "verifier"
+            if explicit_target > 0:
+                target_step_id = explicit_target
+                standalone = False
+            else:
+                target_step_id = step_id
+                standalone = is_verifier_role
             target_step = _driver._step_fetch(conn, scope_id, target_step_id) or step
             target_attempt = int(packet.get("verify_of_attempt") or target_step.get("attempt") or 1)
             judge = session_id or str(step.get("child_session") or "verifier")
 
+            vr_kwargs: dict[str, Any] = {}
+            try:
+                if "standalone" in inspect.signature(_bus.verdict_record).parameters:
+                    vr_kwargs["standalone"] = standalone
+            except Exception:
+                pass
             vres = _bus.verdict_record(
                 conn,
                 scope_id,
@@ -358,12 +373,14 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 verdict_val,
                 summary,
                 evidence_refs,
+                **vr_kwargs,
             )
             if isinstance(vres, dict) and vres.get("ok") is False:
                 return json.dumps({**vres, "scope_id": scope_id, "step_id": step_id})
 
             # Mark verifier step itself done directly without writing a delta artifact
-            if step_id != target_step_id:
+            # (including standalone FAIL verdicts so the verifier step does not stay active/waiting)
+            if standalone or step_id != target_step_id:
                 mark_fn = getattr(_bus, "step_mark_done", None)
                 if callable(mark_fn):
                     mark_fn(conn, scope_id, step_id)
@@ -1007,7 +1024,8 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         scope_tier = str(scope_row.get("tier") or "B").upper()
         _driver.remember_scope_owner(str(scope_row.get("root_swarm_id") or scope_id))
 
-        if not step_id:
+        created_here = step_id == 0
+        if created_here:
             if "requires_verdict" in args and args["requires_verdict"] is not None:
                 req_verdict = bool(args["requires_verdict"])
             else:
@@ -1038,6 +1056,23 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             lane_key=lane_name,
             durable=durable,
         )
+        if (
+            created_here
+            and isinstance(res, dict)
+            and not res.get("ok")
+            and not res.get("deferred_to_parent")
+        ):
+            try:
+                cur = conn.execute(
+                    "DELETE FROM steps WHERE scope_id = ? AND step_id = ? "
+                    "AND status = 'pending' AND (child_session IS NULL OR child_session = '')",
+                    (scope_id, int(step_id)),
+                )
+                conn.commit()
+                if cur.rowcount:
+                    res["cleaned_up_step"] = True
+            except Exception:
+                pass
         return json.dumps(res)
     except ValueError as exc:
         return _fail(str(exc))

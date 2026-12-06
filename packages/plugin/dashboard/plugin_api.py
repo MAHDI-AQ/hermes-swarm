@@ -341,7 +341,7 @@ def telemetry(viewer: str = "", scope_id: str = "", request: Request = None) -> 
 
         valid_scopes = {str(r["scope_id"]) for r in scope_rows}
         req_scope = (scope_id or "").strip()
-        target_root = req_scope if req_scope in valid_scopes else root_id
+        target_root = root_id if req_scope.lower() == "all" else (req_scope if req_scope in valid_scopes else root_id)
 
         children_map: dict[str, list[str]] = {sid: [] for sid in valid_scopes}
         owner_by_scope: dict[str, str] = {}

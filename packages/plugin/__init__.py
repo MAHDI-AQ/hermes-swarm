@@ -167,7 +167,6 @@ _PYTHON_INLINE_RE = re.compile(
     r"(?:^|[\s;|&(])(?:python(?:\d+(?:\.\d+)*)?|py)\s+(?:-\w+\s+)*-c\b", re.IGNORECASE
 )
 _PYTHON_MUTATION_INDICATORS: tuple[str, ...] = (
-    "open(",
     "write_text",
     "write_bytes",
     ".write(",
@@ -180,11 +179,14 @@ _PYTHON_MUTATION_INDICATORS: tuple[str, ...] = (
     "subprocess",
     "os.system",
     "truncate",
-    ">>",
-    ">",
     "chmod",
     "mkdir",
+    "makedirs",
     "rmdir",
+)
+_PY_WRITE_OPEN_RE = re.compile(
+    r"\bopen\s*\([^)]*(?:,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|mode\s*=\s*['\"][^'\"]*[wax+])",
+    re.IGNORECASE,
 )
 
 _REDIRECT_TARGET_RE = re.compile(r"(?:^|[^&>=-])>>?\s*[\"']?([^\s\"';|&>]+)[\"']?")
@@ -371,6 +373,8 @@ def _is_mutating_terminal(args: Any) -> bool:
     if any(pat.search(scrubbed) for pat in _MUTATING_SHELL_PATTERNS):
         return True
     if _PYTHON_INLINE_RE.search(scrubbed):
+        if _PY_WRITE_OPEN_RE.search(scrubbed):
+            return True
         low = scrubbed.lower()
         return any(ind in low for ind in _PYTHON_MUTATION_INDICATORS)
     return False
@@ -1060,10 +1064,48 @@ def _on_subagent_stop(
             step = _step_for_session(conn, scope_id, child_sid)
 
         if row and int(row.get("ephemeral") or 0) == 1:
-            retire_fn = getattr(_bus, "roster_retire", None)
-            if callable(retire_fn) and (step is None or str(step.get("status") or "") != "waiting"):
+            rel_fn = getattr(_bus, "claim_release_all", None)
+            if callable(rel_fn):
                 try:
-                    retire_fn(conn, scope_id, child_sid, summary="ephemeral leaf departed")
+                    rel_fn(conn, scope_id, child_sid)
+                except Exception as exc:
+                    logger.warning("ephemeral claim release failed: %s", exc)
+            else:
+                try:
+                    conn.execute(
+                        "DELETE FROM claims WHERE scope_id=? AND holder_session=?",
+                        (scope_id, child_sid),
+                    )
+                    conn.commit()
+                except Exception as exc:
+                    logger.warning("ephemeral claim release SQL fallback failed: %s", exc)
+
+            retire_fn = getattr(_bus, "roster_retire", None)
+            if callable(retire_fn):
+                step_waiting = step is not None and str(step.get("status") or "") == "waiting"
+                supports_fail_waiting = False
+                try:
+                    supports_fail_waiting = "fail_waiting" in inspect.signature(retire_fn).parameters
+                except Exception:
+                    supports_fail_waiting = False
+                try:
+                    if supports_fail_waiting:
+                        retire_fn(
+                            conn,
+                            scope_id,
+                            child_sid,
+                            summary="ephemeral leaf departed",
+                            fail_waiting=False,
+                        )
+                    elif not step_waiting:
+                        retire_fn(conn, scope_id, child_sid, summary="ephemeral leaf departed")
+                    else:
+                        conn.execute(
+                            "UPDATE roster SET state='retired', stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? "
+                            "WHERE scope_id=? AND child_session=?",
+                            (time.time(), time.time(), scope_id, child_sid),
+                        )
+                        conn.commit()
                 except Exception as exc:
                     logger.warning("auto-retire ephemeral leaf failed: %s", exc)
     except Exception as exc:
