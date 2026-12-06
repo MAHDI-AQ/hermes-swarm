@@ -337,6 +337,7 @@ def test_registration_declares_manifest_surface():
         "hive_members",
         "hive_retire",
         "hive_wake",
+        "hive_escalate",
         "hive_brief",
         "hive_result",
         "hive_step",
@@ -380,6 +381,7 @@ def test_registration_declares_manifest_surface():
         "hive_brief": schemas.SWARM_BRIEF,
         "hive_result": schemas.SWARM_RESULT,
         "hive_step": schemas.SWARM_STEP,
+        "hive_escalate": schemas.SWARM_ESCALATE,
     }
     for name, _, schema, _ in recorded["tools"]:
         assert schema is by_name[name]

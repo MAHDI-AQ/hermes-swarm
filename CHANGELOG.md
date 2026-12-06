@@ -3,6 +3,55 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## 6.0.0 — steps, evidence, and a ceiling the tree can trust
+
+The release that makes "done" mean something. Nothing is removed; every 5.x
+tool keeps its job.
+
+- **One timeline.** Messages, tool calls, claims and artifacts now share a
+  single monotonic `trail_seq`, stamped by trigger for messages and events and
+  in code for the upserting tables. Without it there was no way to say that a
+  tool call happened *after* the message that asked for it — no trajectory, no
+  replay, no ordering at all across tables.
+- **Artifacts.** A typed output (`result`, `report`, `patch`, `verdict`,
+  `evidence`, …) addressed to a step, with `UNIQUE(producer, step, name,
+  attempt)`: a retried result **replaces** instead of doubling, which is the
+  documented failure of resuming a run mid-tool-call.
+- **Steps.** `slots` rows are steps with a state machine
+  (`pending → active → waiting → done|failed|skipped`, `failed → pending` on a
+  retry), an `outputs` contract, and a `gate` as a closed-set JSON spec —
+  `artifact`, `all`, `verdict`. Not an expression language: the moment a gate
+  can carry code, the plugin is a scheduler with an evaluator.
+- **`hive_brief`.** One call returns the step, its output contract, the gate it
+  must pass, the artifacts it consumes, who to report to, and the moves that are
+  legal from here. It replaces reading the room, and it is the answer to "what
+  counts as done".
+- **`hive_result` / `hive_step`.** Post the typed output; move the step.
+  `complete` is refused while the gate is open, and the refusal names what is
+  missing. Repeating a move is a no-op, not an error.
+- **`hive_close` refuses an unfinished wave.** A step that is `active` or
+  `waiting` blocks it; a step that declared a gate and has neither an artifact
+  nor a tool call behind it blocks it too. A legacy plan slot with no gate does
+  not, so old rooms still close. `force=true` closes anyway and the board says
+  so.
+- **Three shapes, as plan presets.** `hive_plan(template='chain'|'fanout'|
+  'review-loop', lanes=[…])` lays out steps that already carry their output and
+  gate: a pipeline, a fan-out with a join gate, and a producer judged by a lane
+  that did not do the work. No fourth shape until a real task asks for one.
+- **`hive_escalate`.** The ladder as data: one holder at a time, one rank up per
+  hop (lane → coordinator → primary → owner), `tried` carried along, the answer
+  delivered back to the asker as a directive, and the asking step `waiting`
+  until it lands.
+- **The tree has a ceiling.** Hermes caps children *per parent*, so depth 3
+  allows 1 + 6 + 36. `swarm_max_members` (default 8, clamped 2–24, per-room
+  override) counts every live member regardless of depth, and `delegate_task` is
+  refused past it with the way forward named.
+- **Tools by rank.** `swarm-bus` (14 tools: post, inbox, read, trace, diff,
+  board, claim, release, status, members, brief, result, step, escalate) for
+  every member; `swarm-manage` (7: register, retire, wake, close, plan, kill,
+  rename) for the coordinator and the primary. A leaf stops paying for schemas it
+  may never call.
+
 ## 4.9.0 — scale and cost
 
 - **Tool events are batched.** `record_event` buffers in process and writes at 20

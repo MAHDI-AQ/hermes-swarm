@@ -1727,6 +1727,81 @@ def hive_trace(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             pass
 
 
+def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    """Climb one rank with a question, and answer it from where it landed.
+
+    The ladder is the topology backwards: a lane asks its parent, the coordinator
+    asks the primary, the primary asks the owner. Nobody skips a rank, the holder
+    is a row rather than a guess, and what each level already tried travels with
+    the question so the next one is not asked it twice.
+    """
+    try:
+        conn = _bus.connect(_db_path())
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        swarm = _resolve_swarm(conn, session_id)
+        if not swarm:
+            return _fail("no swarm room for this session")
+        action = _text(args.get("action"), "action").strip().lower() or "list"
+        if action in ("list", "show"):
+            open_only = _bus.escalation_list(conn, swarm, state="open")
+            return _ok(
+                swarm_id=swarm,
+                open=open_only,
+                next_hop=_bus.escalation_target(conn, swarm, session_id),
+                note="An escalation is held by exactly one rank; only that rank or the primary answers it.",
+            )
+        if action in ("open", "ask", "escalate"):
+            question = _text(args.get("question"), "question")
+            if not question.strip():
+                return _fail("question is required — say what you cannot decide")
+            step = _bus.step_for_session(conn, swarm, session_id)
+            out = _bus.escalate(
+                conn,
+                swarm,
+                asked_by=session_id,
+                question=question,
+                tried=_text(args.get("tried"), "tried"),
+                step_id=int(step["slot_id"]) if step else 0,
+                to=_text(args.get("to"), "to"),
+            )
+            return _ok(
+                escalation=out,
+                note=(
+                    "Held by " + out["holder"] + ". Your step is marked waiting and cannot be "
+                    "completed until it is answered."
+                ),
+            )
+        if action == "resolve":
+            raw = args.get("id")
+            if not str(raw or "").strip().isdigit():
+                return _fail("id is required to resolve an escalation")
+            out = _bus.resolve_escalation(
+                conn, swarm, int(raw), by=session_id, answer=_text(args.get("answer"), "answer")
+            )
+            return _ok(escalation=out, note="The asker was sent the answer and its step is active again.")
+        if action in ("up", "pass"):
+            raw = args.get("id")
+            if not str(raw or "").strip().isdigit():
+                return _fail("id is required to pass an escalation up")
+            out = _bus.escalate_up(
+                conn, swarm, int(raw), by=session_id, tried=_text(args.get("tried"), "tried")
+            )
+            return _ok(escalation=out, note=f"Now held by {out['holder']}.")
+        return _fail("action must be open, resolve, up or list")
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_escalate failed: %s", exc)
+        return _fail("internal bus error")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def hive_brief(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """What this lane must produce, what proves it, and where it may go next.
 

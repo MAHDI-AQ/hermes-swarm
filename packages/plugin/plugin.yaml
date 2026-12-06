@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "5.0.0"
+version: "6.0.0"
 description: In-session cooperation bus for one delegate_task tree — the primary (chat) spawns one coordinator, the coordinator spawns up to five workers into one room per session; the primary is woken by its coordinator only and no worker may address it. Typed messages, a shared blackboard, exclusive work claims, planned spawn slots, lifecycle sleep/wake/retire with a grace window, a visible 6-child budget (1 coordinator + 5 workers), single-line wake-ups and a swarm digest. Delegation depth is 2. No daemon and no listener of its own — the desktop half reads the board through Hermes' own plugin API, in-process and read-only.
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
@@ -26,6 +26,7 @@ provides_tools:
   - hive_brief
   - hive_result
   - hive_step
+  - hive_escalate
 provides_hooks:
   - pre_tool_call
   - subagent_start
