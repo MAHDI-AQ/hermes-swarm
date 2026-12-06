@@ -6,6 +6,10 @@ Run from the repository root:
 The tests use only stdlib. Each test gets its own temp database. The shared-file
 proof reads back the MCP-written row through the plugin's own ``bus.py`` loaded
 by path, so a copied or shadow board would fail.
+
+Access is the session's own membership of the room — there is no token and no
+allowlist file anywhere in this suite, on purpose. A room is joined by naming it
+with the id of a session that is its parent or a member of its roster.
 """
 
 from __future__ import annotations
@@ -15,7 +19,6 @@ import json
 import os
 import queue
 import sqlite3
-import stat
 import subprocess
 import sys
 import threading
@@ -26,7 +29,10 @@ import pytest
 MCP_DIR = Path(__file__).resolve().parents[1]
 SERVER = MCP_DIR / "server.py"
 PLUGIN_BUS = MCP_DIR.parent / "plugin" / "bus.py"
-ROOMS_FILE = "mcp_rooms.json"
+
+# "use the room id as the identity" — a sentinel, so passing None can mean the
+# opposite: start the server with no session identity at all.
+_ROOM = object()
 
 EXPECTED_TOOLS = {
     "hive_status",
@@ -59,32 +65,37 @@ def _open_room(db: Path, room: str) -> None:
         conn.close()
 
 
-def _grant(db: Path, room: str, token: str | None = None) -> str:
-    """Write the owner's allowlist beside the board; return the room's token."""
-    token = token or f"tok-{room}-0123456789abcdef"
-    path = db.parent / ROOMS_FILE
-    path.write_text(
-        json.dumps(
-            {
-                "rooms": [
-                    {
-                        "room": room,
-                        "token": token,
-                        "created_ts": 1.0,
-                        "note": "pytest grant",
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    return token
+def _join_member(db: Path, room: str, session: str, label: str) -> None:
+    """Put a session on the room's roster, as a spawned child would be."""
+    plugin_bus = _plugin_bus()
+    conn = plugin_bus.connect(str(db))
+    try:
+        plugin_bus.register_child(
+            conn,
+            room,
+            session,
+            "sa-test",
+            label,
+            f"pytest lane {label}",
+            role_kind_value=plugin_bus.ROLE_SPECIALIST,
+        )
+    finally:
+        conn.close()
 
 
-def _prepare(db: Path, room: str) -> str:
-    """The two preconditions for a join: the room exists and it is granted."""
+def _prepare(db: Path, room: str) -> None:
+    """The one precondition for a join: the room exists on the board."""
     _open_room(db, room)
-    return _grant(db, room)
+
+
+def _counts(db: Path) -> tuple[int, int]:
+    raw = sqlite3.connect(str(db))
+    try:
+        messages = raw.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        roster = raw.execute("SELECT COUNT(*) FROM roster").fetchone()[0]
+    finally:
+        raw.close()
+    return messages, roster
 
 
 class MpcClient:
@@ -93,24 +104,19 @@ class MpcClient:
     def __init__(
         self,
         db: Path,
-        room: str,
+        room: str | None,
         name: str,
         read_only: bool = False,
-        token: str | None = None,
+        session: object = _ROOM,
         env: dict | None = None,
     ):
-        argv = [
-            sys.executable,
-            str(SERVER),
-            "--db",
-            str(db),
-            "--room",
-            room,
-            "--name",
-            name,
-        ]
-        if token is not None:
-            argv += ["--room-token", token]
+        argv = [sys.executable, str(SERVER), "--db", str(db)]
+        if room is not None:
+            argv += ["--room", room]
+        identity = room if session is _ROOM else session
+        if identity is not None:
+            argv += ["--session", str(identity)]
+        argv += ["--name", name]
         if read_only:
             argv.append("--read-only")
         child_env = os.environ.copy()
@@ -118,7 +124,8 @@ class MpcClient:
             "HERMES_SWARM_ROOM",
             "HERMES_SWARM_AGENT",
             "HERMES_SWARM_DB",
-            "HERMES_SWARM_ROOM_TOKEN",
+            "HERMES_SESSION_ID",
+            "HERMES_SESSION_KEY",
         ):
             child_env.pop(key, None)
         child_env.update(env or {})
@@ -231,13 +238,13 @@ def client_factory():
 
     def make(
         db: Path,
-        room: str,
+        room: str | None,
         name: str,
         read_only: bool = False,
-        token: str | None = None,
+        session: object = _ROOM,
         env: dict | None = None,
     ) -> MpcClient:
-        c = MpcClient(db, room, name, read_only, token, env)
+        c = MpcClient(db, room, name, read_only, session, env)
         created.append(c)
         return c
 
@@ -290,9 +297,9 @@ def test_unknown_method_is_32601(tmp_path, client_factory):
 def test_post_inbox_roundtrip_uses_plugin_bus_file(tmp_path, client_factory):
     db = tmp_path / "swarm_bus.db"
     room = "room-roundtrip"
-    token = _prepare(db, room)
-    alpha = client_factory(db, room, "alpha", token=token)
-    beta = client_factory(db, room, "beta", token=token)
+    _prepare(db, room)
+    alpha = client_factory(db, room, "alpha")
+    beta = client_factory(db, room, "beta")
     alpha.initialize()
     beta.initialize()
 
@@ -339,8 +346,8 @@ def test_post_inbox_roundtrip_uses_plugin_bus_file(tmp_path, client_factory):
 def test_status_claim_retire_against_temp_db(tmp_path, client_factory):
     db = tmp_path / "swarm_bus.db"
     room = "room-lifecycle"
-    token = _prepare(db, room)
-    c = client_factory(db, room, "lifecycle", token=token)
+    _prepare(db, room)
+    c = client_factory(db, room, "lifecycle")
     c.initialize()
 
     post = c.call(
@@ -394,36 +401,23 @@ def test_status_claim_retire_against_temp_db(tmp_path, client_factory):
 def test_wake_resume_call_and_retire_targets_member(tmp_path, client_factory):
     db = tmp_path / "swarm_bus.db"
     room = "room-wake"
-    token = _prepare(db, room)
-    c = client_factory(db, room, "mcp-peer", token=token)
+    _prepare(db, room)
+    c = client_factory(db, room, "mcp-peer")
     c.initialize()
     # Registering this MCP member gives the room a live peer to inspect.
     assert not c.call("hive_post", {"kind": "progress", "body": "online"})["isError"]
 
-    plugin_bus = _plugin_bus()
-    conn = plugin_bus.connect(str(db))
-    try:
-        plugin_bus.register_child(
-            conn,
-            room,
-            "worker-session-9",
-            "sa-123",
-            "worker-9",
-            "test lane",
-            role_kind_value="specialist",
-        )
-    finally:
-        conn.close()
+    _join_member(db, room, "worker-session-9", "worker-9")
 
     wake = c.call(
         "hive_wake", {"member": "worker-9", "message": "pick up the review"}
     )
     assert not wake["isError"], wake
     assert wake["payload"]["mode"] == "resume"
-    assert wake["payload"]["subagent_id"] == "sa-123"
+    assert wake["payload"]["subagent_id"] == "sa-test"
     assert wake["payload"]["call"]["arguments"] == {
         "action": "continue",
-        "subagent_id": "sa-123",
+        "subagent_id": "sa-test",
         "message": "pick up the review",
     }
     assert "delegate_task(action='continue'" in wake["payload"]["delegate_task_call"]
@@ -452,9 +446,9 @@ def test_wake_resume_call_and_retire_targets_member(tmp_path, client_factory):
 def test_read_only_refuses_post(tmp_path, client_factory):
     db = tmp_path / "swarm_bus.db"
     room = "room-readonly"
-    token = _prepare(db, room)
+    _prepare(db, room)
 
-    c = client_factory(db, room, "reader", read_only=True, token=token)
+    c = client_factory(db, room, "reader", read_only=True)
     c.initialize()
 
     refused = c.call(
@@ -486,87 +480,23 @@ def test_read_only_refuses_post(tmp_path, client_factory):
     assert n == 0
 
 
-# ── the door: a granted room plus its token, or nothing ─────────────────────
-
-
-def test_join_without_token_is_refused(tmp_path, client_factory):
-    """A granted room still needs its token; the room id alone is not access."""
-    db = tmp_path / "swarm_bus.db"
-    room = "room-door-no-token"
-    _prepare(db, room)
-
-    c = client_factory(db, room, "no-token")  # no --room-token, no env token
-    c.initialize()
-
-    refused = c.call("hive_status")
-    assert refused["isError"] is True, refused
-    error = refused["payload"]["error"]
-    assert "requires its token" in error
-    assert room in error
-    assert "--room-token" in error
-
-    # Refused before the board: no member, no message, and the loop survives.
-    assert c.request("ping").get("result") == {}
-    raw = sqlite3.connect(str(db))
-    try:
-        messages = raw.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-        roster = raw.execute("SELECT COUNT(*) FROM roster").fetchone()[0]
-    finally:
-        raw.close()
-    assert messages == 0
-    assert roster == 0
-
-
-def test_join_with_wrong_token_is_refused(tmp_path, client_factory):
-    """A wrong token is a refusal, never a silent fallback to another room."""
-    db = tmp_path / "swarm_bus.db"
-    room = "room-door-wrong-token"
-    token = _prepare(db, room)
-
-    c = client_factory(db, room, "impostor", token="not-the-granted-token")
-    c.initialize()
-    refused = c.call("hive_status")
-    assert refused["isError"] is True, refused
-    assert "is wrong" in refused["payload"]["error"]
-
-    # A token supplied per call is checked the same way.
-    inline = c.call("hive_inbox", {"room_token": token[:-1] + "X"})
-    assert inline["isError"] is True, inline
-    assert "is wrong" in inline["payload"]["error"]
-    assert c.request("ping").get("result") == {}
-
-
-def test_join_room_not_in_allowlist_is_refused(tmp_path, client_factory):
-    """A room that exists but was never granted cannot be joined by naming it."""
-    db = tmp_path / "swarm_bus.db"
-    room = "room-door-ungranted"
-    _open_room(db, room)
-    other = _grant(db, "room-door-someone-else")
-
-    c = client_factory(db, room, "stranger", token=other)
-    c.initialize()
-    refused = c.call("hive_status")
-    assert refused["isError"] is True, refused
-    error = refused["payload"]["error"]
-    assert "allowlist" in error
-    assert room in error
-    assert "--grant-room" in error
+# ── the door: the session's own membership, and nothing else ────────────────
 
 
 def test_join_room_that_does_not_exist_is_refused(tmp_path, client_factory):
-    """A granted id that names no room is refused, and no room is created."""
+    """A room id that names nothing is refused, and no room is created."""
     db = tmp_path / "swarm_bus.db"
     room = "room-door-ghost"
-    token = _grant(db, room)  # granted, but no chat ever opened it
-    _open_room(db, "room-door-real")  # a real room exists on the same board
+    _prepare(db, "room-door-real")  # a real room exists on the same board
 
-    c = client_factory(db, room, "ghost", token=token)
+    c = client_factory(db, room, "ghost")
     c.initialize()
     refused = c.call("hive_status")
     assert refused["isError"] is True, refused
     error = refused["payload"]["error"]
     assert "does not exist" in error
     assert "hive_register" in error
+    assert "--room" in error
 
     # The server did not open it: the board still holds only the real room.
     raw = sqlite3.connect(str(db))
@@ -576,57 +506,114 @@ def test_join_room_that_does_not_exist_is_refused(tmp_path, client_factory):
         raw.close()
     assert rooms == ["room-door-real"]
 
+    # Still serving after the refusal.
+    assert c.request("ping").get("result") == {}
 
-def test_join_with_valid_token_succeeds(tmp_path, client_factory):
-    """The granted token opens the door: flag, env var and tool-call field."""
+    # A --db path with no board on it is refused too, and not created: a wrong
+    # path must not leave a second, empty board behind.
+    absent_db = tmp_path / "absent" / "swarm_bus.db"
+    fresh = client_factory(absent_db, "room-door-real", "fresh")
+    fresh.initialize()
+    no_board = fresh.call("hive_status")
+    assert no_board["isError"] is True, no_board
+    assert "no board" in no_board["payload"]["error"], no_board
+    assert not absent_db.exists()
+    assert not absent_db.parent.exists()
+
+
+def test_join_a_room_the_session_is_not_in_is_refused(tmp_path, client_factory):
+    """A real room refuses a session that neither owns it nor joined it."""
+    db = tmp_path / "swarm_bus.db"
+    room = "room-door-theirs"
+    _prepare(db, room)
+    _open_room(db, "room-door-mine")
+    _join_member(db, room, "room-door-insider", "insider")
+
+    # A stranger with an id of its own.
+    stranger = client_factory(db, room, "stranger", session="not-a-session-here")
+    stranger.initialize()
+    refused = stranger.call("hive_status")
+    assert refused["isError"] is True, refused
+    error = refused["payload"]["error"]
+    assert "not part of" in error
+    assert room in error
+    assert "not-a-session-here" in error
+
+    # The parent of a *different* room is a stranger here too: naming a room
+    # must never fall back to "a room this session does have".
+    neighbour = client_factory(db, room, "neighbour", session="room-door-mine")
+    neighbour.initialize()
+    cross = neighbour.call("hive_members")
+    assert cross["isError"] is True, cross
+    assert "not part of" in cross["payload"]["error"]
+
+    # Nothing was written by either refused join.
+    messages, roster = _counts(db)
+    assert messages == 0
+    assert roster == 1  # only the insider seeded above
+
+    assert stranger.request("ping").get("result") == {}
+
+
+def test_join_a_room_the_session_belongs_to_succeeds(tmp_path, client_factory):
+    """The parent session and a roster member both answer; flags or env carry it."""
     db = tmp_path / "swarm_bus.db"
     room = "room-door-open"
-    token = _prepare(db, room)
+    parent = room  # a room's id IS its parent session id
+    _open_room(db, room)
+    _join_member(db, room, "room-door-member", "member")
 
-    c = client_factory(db, room, "granted", token=token)
-    c.initialize()
-    status = c.call("hive_status")
+    # 1. The room's parent session, named by --room and --session.
+    owner = client_factory(db, room, "owner", session=parent)
+    owner.initialize()
+    status = owner.call("hive_status")
     assert not status["isError"], status
     assert status["payload"]["swarm_id"] == room
-
-    post = c.call("hive_post", {"kind": "finding", "body": "through the door"})
+    post = owner.call("hive_post", {"kind": "finding", "body": "through the door"})
     assert not post["isError"], post
     assert post["payload"]["ok"] is True
 
-    # HERMES_SWARM_ROOM_TOKEN is the same grant, without the flag.
-    env_client = client_factory(
-        db, room, "from-env", env={"HERMES_SWARM_ROOM_TOKEN": token}
-    )
-    env_client.initialize()
-    assert not env_client.call("hive_inbox", {"limit": 5})["isError"]
+    # 2. A member on the roster, which is not the parent.
+    member = client_factory(db, room, "member", session="room-door-member")
+    member.initialize()
+    inbox = member.call("hive_inbox", {"limit": 5})
+    assert not inbox["isError"], inbox
+    bodies = [m["body"] for m in inbox["payload"]["messages"]]
+    assert "through the door" in bodies
 
-    # room_token on the tool call is the third accepted carrier.
-    inline = client_factory(db, room, "inline")
-    inline.initialize()
-    carried = inline.call(
-        "hive_post",
-        {"kind": "progress", "body": "token in the call", "room_token": token},
+    # 3. The same join carried entirely by the environment the host sets.
+    from_env = client_factory(
+        db,
+        None,
+        "from-env",
+        session=None,
+        env={"HERMES_SWARM_ROOM": room, "HERMES_SESSION_ID": parent},
     )
-    assert not carried["isError"], carried
+    from_env.initialize()
+    env_status = from_env.call("hive_status")
+    assert not env_status["isError"], env_status
+    assert env_status["payload"]["swarm_id"] == room
 
     raw = sqlite3.connect(str(db))
     try:
         bodies = sorted(r[0] for r in raw.execute("SELECT body FROM messages"))
     finally:
         raw.close()
-    assert bodies == ["through the door", "token in the call"]
+    assert bodies == ["through the door"]
 
 
-def test_missing_allowlist_refuses_room_and_keeps_serving(tmp_path, client_factory):
-    """No mcp_rooms.json: every join is refused, the protocol still answers."""
+def test_no_identity_refuses_room_bound_tools(tmp_path, client_factory):
+    """With no session identity, every room-bound tool is refused — no guessing."""
     db = tmp_path / "swarm_bus.db"
-    room = "room-door-no-file"
-    _open_room(db, room)
-    assert not (db.parent / ROOMS_FILE).exists()
+    room = "room-door-anonymous"
+    _prepare(db, room)
+    _join_member(db, room, "room-door-known", "known")
 
-    c = client_factory(db, room, "no-allowlist", token="any-token-at-all")
+    c = client_factory(db, room, "anonymous", session=None)
     init = c.initialize()
     assert init["serverInfo"]["name"] == "hermes-swarm"
+    assert "HERMES_SESSION_ID" in init["instructions"]
+    assert "NO SESSION IDENTITY" in init["instructions"]
 
     for tool, args in (
         ("hive_status", {}),
@@ -636,42 +623,39 @@ def test_missing_allowlist_refuses_room_and_keeps_serving(tmp_path, client_facto
     ):
         refused = c.call(tool, args)
         assert refused["isError"] is True, (tool, refused)
-        assert "allowlist" in refused["payload"]["error"], (tool, refused)
+        error = refused["payload"]["error"]
+        assert "no session identity" in error, (tool, refused)
+        assert "HERMES_SESSION_ID" in error, (tool, refused)
+        assert "--session" in error, (tool, refused)
 
-    # The catalogue and ping still answer; nothing was written.
+    # The catalogue and ping still answer, and nothing was written.
     assert len(c.request("tools/list")["result"]["tools"]) == len(EXPECTED_TOOLS)
     assert c.request("ping").get("result") == {}
-    raw = sqlite3.connect(str(db))
-    try:
-        assert raw.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
-    finally:
-        raw.close()
+    messages, roster = _counts(db)
+    assert messages == 0
+    assert roster == 1
+
+    # Refused before the board: a --db path that does not exist is not created,
+    # so a misconfigured client cannot leave a second empty board behind.
+    ghost_db = tmp_path / "elsewhere" / "swarm_bus.db"
+    ghost = client_factory(ghost_db, "room-door-nowhere", "ghost", session=None)
+    ghost.initialize()
+    assert ghost.call("hive_status")["isError"] is True
+    assert not ghost_db.exists()
+    assert not ghost_db.parent.exists()
 
 
-def test_grant_and_list_rooms_cli(tmp_path):
-    """--grant-room mints a stanza; --list-rooms prints ids and never tokens."""
+def test_list_rooms_shows_no_secrets(tmp_path):
+    """--list-rooms prints room ids and open/closed status, and nothing secret."""
     db = tmp_path / "swarm_bus.db"
-    rooms_path = tmp_path / ROOMS_FILE
-
-    granted = subprocess.run(
-        [sys.executable, str(SERVER), "--grant-room", "room-cli", "--db", str(db)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=120,
-    )
-    assert granted.returncode == 0, granted.stderr
-    stanza = json.loads(granted.stdout)
-    assert stanza["room"] == "room-cli"
-    assert len(stanza["token"]) >= 32
-    assert stanza["created_ts"] > 0
-    assert stanza["note"]
-
-    on_disk = json.loads(rooms_path.read_text(encoding="utf-8"))
-    assert [e["room"] for e in on_disk["rooms"]] == ["room-cli"]
-    assert on_disk["rooms"][0]["token"] == stanza["token"]
-    if os.name == "posix":
-        assert stat.S_IMODE(rooms_path.stat().st_mode) == 0o600
+    plugin_bus = _plugin_bus()
+    conn = plugin_bus.connect(str(db))
+    try:
+        plugin_bus.ensure_swarm(conn, "room-listed-open", "pytest")
+        plugin_bus.ensure_swarm(conn, "room-listed-done", "pytest")
+        plugin_bus.close_room(conn, "room-listed-done", "pytest")
+    finally:
+        conn.close()
 
     listed = subprocess.run(
         [sys.executable, str(SERVER), "--list-rooms", "--db", str(db)],
@@ -681,24 +665,38 @@ def test_grant_and_list_rooms_cli(tmp_path):
         timeout=120,
     )
     assert listed.returncode == 0, listed.stderr
-    assert listed.stdout.splitlines() == ["room-cli"]
-    assert stanza["token"] not in listed.stdout
-    assert stanza["token"] not in listed.stderr
+    lines = listed.stdout.splitlines()
+    assert sorted(lines) == [
+        "room-listed-done\tclosed",
+        "room-listed-open\topen",
+    ]
+    combined = listed.stdout + listed.stderr
+    assert "token" not in combined.lower()
+    assert "mcp_rooms" not in combined.lower()
 
-    # Re-granting replaces the entry in place and mints a fresh token.
-    again = subprocess.run(
-        [sys.executable, str(SERVER), "--grant-room", "room-cli", "--db", str(db)],
+    # No allowlist file was written, and no room was invented.
+    assert not (db.parent / "mcp_rooms.json").exists()
+    raw = sqlite3.connect(str(db))
+    try:
+        rooms = sorted(r[0] for r in raw.execute("SELECT swarm_id FROM swarms"))
+    finally:
+        raw.close()
+    assert rooms == ["room-listed-done", "room-listed-open"]
+
+    # A missing board is reported, never created.
+    missing = tmp_path / "nowhere" / "swarm_bus.db"
+    absent = subprocess.run(
+        [sys.executable, str(SERVER), "--list-rooms", "--db", str(missing)],
         capture_output=True,
         text=True,
         encoding="utf-8",
         timeout=120,
     )
-    assert again.returncode == 0, again.stderr
-    second = json.loads(again.stdout)
-    assert second["token"] != stanza["token"]
-    on_disk = json.loads(rooms_path.read_text(encoding="utf-8"))
-    assert len(on_disk["rooms"]) == 1
-    assert on_disk["rooms"][0]["token"] == second["token"]
+    assert absent.returncode == 0, absent.stderr
+    assert absent.stdout == ""
+    assert "no board" in absent.stderr
+    assert not missing.exists()
+    assert not missing.parent.exists()
 
 
 # ── the required one-command selftest ───────────────────────────────────────
@@ -716,6 +714,9 @@ def test_selftest_exits_zero():
     assert "SELFTEST PASSED" in proc.stdout
     for marker in (
         "OK initialize",
+        "OK refused: room that does not exist",
+        "OK refused: session is not part of the room",
+        "OK refused: no session identity",
         "OK tools/list",
         "OK post",
         "OK inbox",
@@ -724,3 +725,4 @@ def test_selftest_exits_zero():
         "OK retire",
     ):
         assert marker in proc.stdout, proc.stdout
+    assert "token" not in proc.stdout.lower()

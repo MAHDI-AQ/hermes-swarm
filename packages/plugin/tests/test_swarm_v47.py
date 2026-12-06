@@ -80,7 +80,7 @@ def test_a_viewer_with_no_room_is_answered_none_not_the_newest_room(tmp_path, mo
     init._ensure_room(parent)
     _spawn(init, parent, "sess-old-child-v47", "leaf")
 
-    board = _load("board_server")
+    board = _load("board_state")
     conn = _conn(tmp_path)
     try:
         # sanity: the profile does hold a room, so the fall-through had material
@@ -97,7 +97,7 @@ def test_the_newest_room_still_serves_a_read_that_names_no_session(tmp_path, mon
     newest = "sess-second-v47"
     init._ensure_room(newest)
 
-    board = _load("board_server")
+    board = _load("board_state")
     conn = _conn(tmp_path)
     try:
         assert board.resolve_room(conn) == newest
@@ -113,7 +113,7 @@ def test_a_member_and_the_primary_still_resolve_to_their_own_room(tmp_path, monk
     init._ensure_room(parent)
     _spawn(init, parent, child, "leaf")
 
-    board = _load("board_server")
+    board = _load("board_state")
     conn = _conn(tmp_path)
     try:
         assert board.resolve_room(conn, viewer=parent) == parent
@@ -126,7 +126,7 @@ def test_a_member_and_the_primary_still_resolve_to_their_own_room(tmp_path, monk
 def test_an_explicit_unknown_ref_stays_none(tmp_path, monkeypatch):
     _, init = _wire(tmp_path, monkeypatch)
     init._ensure_room("sess-any-v47")
-    board = _load("board_server")
+    board = _load("board_state")
     conn = _conn(tmp_path)
     try:
         assert board.resolve_room(conn, swarm_ref="8_00000000") is None

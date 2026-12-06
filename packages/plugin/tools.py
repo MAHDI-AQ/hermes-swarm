@@ -1776,21 +1776,17 @@ def hive_plan(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
 
 
 def _allowed_diff_roots() -> list[str]:
-    """Where ``hive_diff`` may look: the session's cwd and an explicit allowlist.
+    """Where ``hive_diff`` may look: the working directory this process runs in.
 
-    ``HERMES_SWARM_DIFF_ROOTS`` is ``os.pathsep``-separated (``;`` on Windows).
-    A relative root is resolved against ``os.getcwd()``.
+    One rule, no configuration: a swarm works in the project the session was
+    started in, and that is the process cwd. An allowlist variable would be a
+    second place to state the same fact, and a public plugin should not ask the
+    owner to fill one in before the tool is safe.
     """
-    raw = os.environ.get("HERMES_SWARM_DIFF_ROOTS", "")
-    roots = [p for p in raw.split(os.pathsep) if p.strip()]
-    roots.append(os.getcwd())
-    out: list[str] = []
-    for root in roots:
-        try:
-            out.append(os.path.realpath(os.path.abspath(root)))
-        except (OSError, ValueError):
-            continue
-    return out
+    try:
+        return [os.path.realpath(os.path.abspath(os.getcwd()))]
+    except (OSError, ValueError):
+        return []
 
 
 def _confine(path: str) -> tuple[str | None, str]:
@@ -1804,9 +1800,8 @@ def _confine(path: str) -> tuple[str | None, str]:
         if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
             return real, ""
     return None, (
-        f"{path!r} is outside the paths this tool may read. Allowed: "
-        + ", ".join(roots)
-        + ". Set HERMES_SWARM_DIFF_ROOTS to extend it (os.pathsep-separated)."
+        f"{path!r} is outside this session's working directory ({', '.join(roots)}). "
+        "Run the swarm from the project root, or read the files directly."
     )
 
 
@@ -1977,35 +1972,3 @@ def hive_rename(args: dict, session_id: str = "", task_id: str = "", **_: Any) -
             conn.close()
         except Exception:
             pass
-
-
-def hive_board_server(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
-    """The loopback board's lifecycle: is it serving, start it, stop it.
-
-    Named ``hive_board_server`` rather than ``swarm_board`` on purpose: this
-    plugin owns the ``hive_*`` namespace and the bridge owns ``swarm_*``, so a
-    lifecycle tool that lives here must not borrow the bridge's prefix.
-
-    ``start`` spawns the board DETACHED — the agent process that answers this
-    call ends with the turn, and a port owned by a dead process is exactly the
-    stale-board bug this replaces.
-    """
-    action = _text(args.get("action"), "action").strip().lower() or "status"
-    try:
-        try:
-            from . import board_server as _board
-        except ImportError:  # loaded as a bare module (the --dev path)
-            import board_server as _board  # type: ignore[no-redef]
-    except Exception as exc:
-        return _fail(f"board server unavailable: {exc}")
-    try:
-        if action == "status":
-            return _ok(action=action, **_board.status())
-        if action == "start":
-            return _ok(action=action, **_board.spawn_detached())
-        if action == "stop":
-            return _ok(action=action, **_board.stop_remote())
-        return _fail("action must be one of: status, start, stop")
-    except Exception as exc:
-        logger.warning("hive_board_server failed: %s", exc)
-        return _fail("board server error")

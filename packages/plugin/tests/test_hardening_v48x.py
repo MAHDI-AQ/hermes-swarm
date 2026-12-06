@@ -57,100 +57,12 @@ def _j(out: str) -> dict:
     return json.loads(out)
 
 
-def _query(**pairs) -> dict[str, list[str]]:
-    return {k: [str(v)] for k, v in pairs.items()}
-
-
-def _board(tmp_path, monkeypatch):
-    board = _load("board_server")
-    tools = _load("tools")
-    monkeypatch.setattr(tools, "_db_path", lambda: str(tmp_path / "t.db"))
-    board.stop()
-    return board
-
-
 def _two_rooms(tmp_path, monkeypatch):
     """Two independent chats, each with a coordinator: nothing may cross over."""
     tools, init = _wire(tmp_path, monkeypatch)
     _spawn(init, "chat-a", "coord-a", "coordinator", "own wave a", "sa-a")
     _spawn(init, "chat-b", "coord-b", "coordinator", "own wave b", "sa-b")
     return tools, init
-
-
-# ── the port file ───────────────────────────────────────────────────────────
-
-
-def test_the_port_file_has_no_second_copy_of_the_token(tmp_path, monkeypatch):
-    board = _board(tmp_path, monkeypatch)
-    started = board.start(token="tok-hardening")
-    try:
-        published = json.loads(board.state_path().read_text(encoding="utf-8"))
-        assert started["token"] == "tok-hardening"
-        assert "token" not in published, "the port file still carries its own copy of the secret"
-        assert board._token_from_urls(published) == "tok-hardening"
-        for key in ("canvas_url", "state_url", "events_url"):
-            assert "k=tok-hardening" in published[key]
-    finally:
-        board.stop()
-
-
-def test_the_port_file_is_restricted_to_its_owner(tmp_path, monkeypatch):
-    board = _board(tmp_path, monkeypatch)
-    board.start()
-    try:
-        if os.name != "nt":
-            assert board.state_path().stat().st_mode & 0o777 == 0o600
-        else:
-            # Windows has no mode bits; the DACL is best effort and must never
-            # take startup down with it.
-            assert board.state_path().is_file()
-    finally:
-        board.stop()
-
-
-# ── /state scoping ──────────────────────────────────────────────────────────
-
-
-def test_state_refuses_a_room_that_is_not_the_viewers(tmp_path, monkeypatch):
-    _two_rooms(tmp_path, monkeypatch)
-    board = _board(tmp_path, monkeypatch)
-
-    refused = board._payload_for(_query(viewer="coord-a", swarm="chat-b"))
-    assert refused["ok"] is False and refused.get("refused") is True
-    assert "not yours" in refused["error"]
-
-    # the viewer's own room, named, is answered
-    own = board._payload_for(_query(viewer="coord-a", swarm="chat-a"))
-    assert own["ok"] is True and own["swarm"]["id"] == "chat-a"
-
-    # the primary of the named room may ask explicitly
-    owner = board._payload_for(_query(viewer="chat-a", swarm="chat-a", owner="1"))
-    assert owner["ok"] is True
-    # ... and a different primary may not
-    other = board._payload_for(_query(viewer="chat-b", swarm="chat-a", owner="1"))
-    assert other["ok"] is False and other.get("refused") is True
-
-
-def test_http_answers_a_refused_scope_with_403(tmp_path, monkeypatch):
-    _two_rooms(tmp_path, monkeypatch)
-    board = _board(tmp_path, monkeypatch)
-    started = board.start(token="scope-token")
-    assert started["ok"] is True
-    try:
-        url = f"http://127.0.0.1:{started['port']}/state?swarm=chat-b&viewer=coord-a&k=scope-token"
-        try:
-            urllib.request.urlopen(url, timeout=3).read()
-            status = 200
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-        assert status == 403
-        ok = urllib.request.urlopen(
-            f"http://127.0.0.1:{started['port']}/state?swarm=chat-a&viewer=coord-a&k=scope-token",
-            timeout=3,
-        )
-        assert json.loads(ok.read())["swarm"]["id"] == "chat-a"
-    finally:
-        board.stop()
 
 
 # ── /transcript ─────────────────────────────────────────────────────────────
@@ -240,78 +152,6 @@ def test_transcript_hides_tools_by_default_and_caps_bytes(tmp_path, monkeypatch)
 
     capped = api.transcript(viewer="chat-a", member="lane-a", limit=10, max_bytes=2500)
     assert capped["bytes"] <= 2500 and capped["truncated"] is True
-
-
-# ── the board's lifecycle ───────────────────────────────────────────────────
-
-
-def test_a_start_is_single_flight(tmp_path, monkeypatch):
-    board = _board(tmp_path, monkeypatch)
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
-    try:
-        board.lock_path().parent.mkdir(parents=True, exist_ok=True)
-        board.lock_path().write_text(json.dumps({"pid": holder.pid}), encoding="utf-8")
-        out = board.start()
-        assert out["ok"] is False and "in flight" in out["error"]
-        assert board.info() == {}  # nothing bound in this process
-    finally:
-        holder.kill()
-        holder.wait(timeout=10)
-        board.stop()
-
-
-def test_a_stale_lock_and_a_stale_port_file_are_reaped(tmp_path, monkeypatch):
-    board = _board(tmp_path, monkeypatch)
-    board.lock_path().parent.mkdir(parents=True, exist_ok=True)
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait(timeout=10)
-    board.lock_path().write_text(json.dumps({"pid": dead.pid}), encoding="utf-8")
-    board.state_path().write_text(
-        json.dumps({"ok": True, "port": 1, "pid": dead.pid, "state_url": "http://127.0.0.1:1/state?k=x"}),
-        encoding="utf-8",
-    )
-    started = board.start()
-    try:
-        assert started["ok"] is True and not started.get("already_running")
-    finally:
-        board.stop()
-
-
-def test_the_board_stops_itself_when_nobody_reads_it(tmp_path, monkeypatch):
-    board = _board(tmp_path, monkeypatch)
-    monkeypatch.setattr(board, "IDLE_SHUTDOWN_S", 0.2)
-    monkeypatch.setattr(board, "IDLE_TICK_S", 0.05)
-    started = board.start()
-    assert started["ok"] is True
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline and board.status()["running"]:
-        time.sleep(0.1)
-    assert board.status()["running"] is False
-    assert not board.state_path().exists()
-
-
-def test_stop_is_reachable_over_its_own_route(tmp_path, monkeypatch):
-    board = _board(tmp_path, monkeypatch)
-    started = board.start(token="stop-token")
-    try:
-        before = board.status()
-        assert before["running"] is True and before["port"] == started["port"]
-        out = board.stop_remote()
-        assert out["ok"] is True and out.get("stopped") is True
-        assert board.status()["running"] is False
-        assert not board.state_path().exists()
-    finally:
-        board.stop()
-
-
-def test_the_board_tool_reports_status(tmp_path, monkeypatch):
-    tools = _load("tools")
-    monkeypatch.setattr(tools, "_db_path", lambda: str(tmp_path / "t.db"))
-    board = _load("board_server")
-    board.stop()
-    out = _j(tools.hive_board_server({"action": "status"}))
-    assert out["ok"] is True and out["action"] == "status" and out["running"] is False
-    assert _j(tools.hive_board_server({"action": "nonsense"}))["ok"] is False
 
 
 # ── injected mail is data ───────────────────────────────────────────────────

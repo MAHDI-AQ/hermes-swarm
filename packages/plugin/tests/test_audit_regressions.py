@@ -238,17 +238,18 @@ def test_diff_confinement(tmp_path, monkeypatch):
     allowed.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    subprocess.run(["git", "init", "-q", str(outside)], check=True)
-    monkeypatch.setenv("HERMES_SWARM_DIFF_ROOTS", str(allowed))
+    subprocess.run(["git", "init", "-q", str(allowed)], check=True)
+    monkeypatch.chdir(allowed)  # the session's cwd is the only root hive_diff reads
 
     refused = _j(tools.hive_diff({"workdir": str(outside)}, session_id=coord))
     assert refused["ok"] is False
-    assert "allowed" in refused["error"] and "HERMES_SWARM_DIFF_ROOTS" in refused["error"]
+    assert "working directory" in refused["error"]
 
     repo = allowed / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     (repo / "handler.py").write_text("print('hi')\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
     ok = _j(tools.hive_diff({"workdir": str(repo)}, session_id=coord))
     assert ok["ok"] is True and "handler.py" in ok["status"]
 
@@ -265,7 +266,7 @@ def test_diff_hardens_the_git_command_line(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    monkeypatch.setenv("HERMES_SWARM_DIFF_ROOTS", str(tmp_path))
+    monkeypatch.chdir(repo)
 
     seen: list[list[str]] = []
     real_run = subprocess.run

@@ -2,29 +2,32 @@
 """hermes-swarm MCP server — stdio bridge to the same SQLite board as the plugin.
 
 Pure stdlib, no dependencies. JSON-RPC 2.0, one object per line on stdin and
-stdout. The server is bound to one room and one member; it imports ``bus.py``
-from the sibling plugin package by path, so the MCP client and a Hermes session
-read and write the exact same ``swarm_bus.db``.
+stdout. The server is bound to one room, one member and one session identity; it
+imports ``bus.py`` from the sibling plugin package by path, so the MCP client and
+a Hermes session read and write the exact same ``swarm_bus.db``.
+
+Access is the session's own membership of the room, not a token: the transport
+is a local stdio pipe running as the same OS user who can read the board
+directly. ``--session`` (or ``HERMES_SESSION_ID``) is the identity the server
+checks against the room's parent session and roster.
 
 Run:
-    python packages/mcp/server.py --room <session-id> --name claude-code
+    python packages/mcp/server.py --room <session-id> --session <session-id> \
+        --name claude-code
     python packages/mcp/server.py --selftest
 """
 
 from __future__ import annotations
 
 import argparse
-import hmac
 import importlib.util
 import json
 import os
 import queue
-import secrets
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -85,126 +88,39 @@ class ToolError(Exception):
     """A tool-level failure: reported as an MCP result with isError true."""
 
 
-# ── the owner's room allowlist ──────────────────────────────────────────────
+# ── the session identity the server speaks for ──────────────────────────────
 #
-# A room id is a session id, and a session id is not a secret: it appears in
-# logs, in `/status`, in the plugin's own diagnostics. So the room id alone
-# must not open the MCP door. Joining is granted per room, by the owner, with a
-# token that lives in ``mcp_rooms.json`` beside ``swarm_bus.db``:
+# A room id IS a session id, and it is not a secret: it appears in logs, in
+# `/status`, in the plugin's own diagnostics. What decides whether this server
+# may read a room is the *session's own* membership of it — the room's parent
+# session, or a row on its roster. That is the same rule the plugin applies, and
+# it needs no setup step: the host already knows which session it is.
+#
+# There is deliberately no per-room token or allowlist file. The MCP transport
+# is stdio (a local pipe) running as the same OS user who can open
+# ``swarm_bus.db`` and read every row of it directly. A file of secrets beside
+# that database would protect nothing a local process could not already do —
+# see README.md, "Trust boundary".
 
-ROOMS_FILENAME = "mcp_rooms.json"
+SESSION_ENV_NAMES = ("HERMES_SESSION_ID", "HERMES_SESSION_KEY")
 
 
-def default_rooms_path() -> str:
-    """The allowlist beside the *default* bus database."""
-    return str(Path(default_db_path()).parent / ROOMS_FILENAME)
+def identity_from_env() -> str:
+    """The session id the host already binds for this process, if any.
 
-
-def rooms_path_for(db_path: str) -> Path:
-    """The allowlist that belongs to the board a server actually opens.
-
-    ``--db`` (or ``HERMES_SWARM_DB``) selects both: pointing at a profile's
-    ``swarm_bus.db`` also points at that board's ``mcp_rooms.json``, so a
-    client never reads one board's roster and another board's grants.
+    ``HERMES_SESSION_ID`` is what the TUI/desktop sets around plugin work;
+    ``HERMES_SESSION_KEY`` is the plugin's own fallback. Nothing is guessed from
+    the board: with no identity, room-bound tools are refused rather than
+    attached to "whatever room is newest".
     """
-    return Path(str(db_path)).expanduser().parent / ROOMS_FILENAME
+    for name in SESSION_ENV_NAMES:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
 
 
-def read_rooms_file(path: str | Path) -> list[dict]:
-    """Read the allowlist leniently — a missing or broken file grants nothing.
-
-    Shape: ``{"rooms": [{"room": ..., "token": ..., "created_ts": ..., "note": ...}]}``.
-    Unknown keys inside an entry are carried through, so a hand-edited file is
-    not silently rewritten. Entries with no usable room id are dropped.
-    """
-    try:
-        with open(str(path), "r", encoding="utf-8") as fh:
-            document = json.load(fh)
-    except (OSError, ValueError):
-        return []
-    if not isinstance(document, dict):
-        return []
-    raw = document.get("rooms")
-    if not isinstance(raw, list):
-        return []
-    rooms: list[dict] = []
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        room = entry.get("room")
-        if not isinstance(room, str) or not room.strip():
-            continue
-        token = entry.get("token")
-        rooms.append(
-            {
-                **entry,
-                "room": room.strip(),
-                "token": token.strip() if isinstance(token, str) else "",
-            }
-        )
-    return rooms
-
-
-def write_rooms_file(path: str | Path, rooms: list[dict]) -> None:
-    """Replace the allowlist atomically, then restrict it to the owner."""
-    target = Path(str(path))
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise ToolError(f"cannot create allowlist directory {target.parent}: {exc}")
-    tmp = target.with_name(target.name + ".tmp")
-    payload = json.dumps({"rooms": rooms}, indent=2, ensure_ascii=True) + "\n"
-    try:
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, target)
-    except OSError as exc:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise ToolError(f"cannot write allowlist {target}: {exc}")
-    restrict_to_owner(target)
-
-
-def restrict_to_owner(path: Path) -> None:
-    """Owner-only mode: POSIX 0600, Windows a best-effort icacls ACL.
-
-    Never raises. A filesystem that cannot express the mode must not stop a
-    grant from landing — a token the client cannot receive is worse than the
-    exposure the owner was already told about.
-    """
-    try:
-        if os.name == "posix":
-            os.chmod(path, 0o600)
-            return
-    except OSError:
-        return
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
-    if not user:
-        return
-    try:
-        subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
-def make_room_stanza(room: str, note: str = "") -> dict:
-    """A fresh grant record for one room."""
-    return {
-        "room": room,
-        "token": secrets.token_urlsafe(32),
-        "created_ts": round(time.time(), 3),
-        "note": note or "granted by server.py --grant-room",
-    }
-
-
-# ── board: one bound room + one bound member ────────────────────────────────
+# ── board: one bound room, one bound member, one session identity ───────────
 
 PRIMARY_ALIASES = frozenset({"primary", "parent", "chat"})
 COORDINATOR_ALIASES = frozenset({"coordinator", "lead", "orchestrator"})
@@ -218,79 +134,91 @@ class Board:
         member: str,
         db_path: str,
         read_only: bool = False,
-        room_token: str = "",
-        rooms_path: str | None = None,
+        identity: str = "",
     ):
         self.room = (room or "").strip()
         self.member = (member or "").strip() or "mcp"
         self.db_path = str(Path(db_path).expanduser())
         self.read_only = bool(read_only)
-        self.room_token = (room_token or "").strip()
-        self.rooms_path = (
-            str(Path(rooms_path).expanduser())
-            if rooms_path
-            else str(rooms_path_for(self.db_path))
-        )
+        # The session this server acts for: the host's own chat session, not a
+        # room id it guessed. Empty means "the host told us nothing".
+        self.identity = (identity or "").strip()
         # A stable session id for this external member. The prefix keeps it
         # from ever colliding with a real Hermes session UUID.
         self.session = f"mcp:{self.member}"
 
-    # ── the door: room allowlist + token ────────────────────────────────
+    # ── the door: the session's own membership of the room ───────────────
 
-    def allowlist_entry(self) -> dict | None:
-        """This server's grant, or None when the room was never granted."""
-        for entry in read_rooms_file(self.rooms_path):
-            if entry.get("room") == self.room:
-                return entry
-        return None
+    def _room_exists(self, conn) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM swarms WHERE swarm_id=?", (self.room,)
+        ).fetchone()
+        return row is not None
 
-    def authorize(self, room_token: Any = None) -> None:
-        """Refuse a join unless this room is granted *and* the token matches.
+    def _identity_in_room(self, conn) -> bool:
+        """True when this identity is the room's parent or a live member.
 
-        A room id names a session anyone can read off a board listing, so the
-        id alone is never access. There is deliberately no fallback: an
-        unknown room, a granted room with no token supplied, and a wrong token
-        are three separate refusals, and none of them opens "some other room".
+        ``bus.role_of`` is the plugin's own answer to the same question: the
+        room's parent session is always ``primary``, a registered member has its
+        stored kind, and a session that is neither (or has retired) has no role.
+        """
+        if not self.identity:
+            return False
+        try:
+            return bool(bus.role_of(conn, self.room, self.identity))
+        except Exception:
+            return False
+
+    def _missing_room_message(self) -> str:
+        return (
+            f"room {self.room!r} does not exist on this board ({self.db_path}). "
+            "This MCP server never opens a room: the chat that owns the swarm "
+            "opens it — run `hive_register` in that chat (or `/swarm`) — then "
+            "start this server with --room <that session id>."
+        )
+
+    def authorize(self) -> None:
+        """Refuse a join unless the bound session belongs to the bound room.
+
+        No token is involved: a stdio server runs as the same OS user, on the
+        same file, as the board's owner. What this check buys is honesty — a
+        server started for a room its session is not part of refuses instead of
+        reading somebody else's wave, and a server with no identity refuses
+        instead of attaching itself to "the newest room".
         """
         if not self.room:
             raise ToolError(
-                "no room bound: pass --room (and its --room-token) or set "
-                "HERMES_SWARM_ROOM / HERMES_SWARM_ROOM_TOKEN"
+                "no room bound: pass --room <room-id> (or set HERMES_SWARM_ROOM) "
+                "with the id of a room this session is part of"
             )
-        supplied = self.room_token
-        if isinstance(room_token, str) and room_token.strip():
-            supplied = room_token.strip()
-        elif room_token is not None and not isinstance(room_token, str):
-            raise ToolError("room_token must be a string")
-
-        entry = self.allowlist_entry()
-        if entry is None:
+        if not self.identity:
             raise ToolError(
-                f"room {self.room!r} is not on this machine's MCP allowlist "
-                f"({self.rooms_path}). A room id alone does not grant access: "
-                f"the owner must run `server.py --grant-room {self.room}` "
-                "(with the same --db) to mint a token for it."
+                "no session identity: room-bound tools are refused. The host "
+                "must set HERMES_SESSION_ID for this process (or pass --session "
+                "<session-id>), so the server can check that session's place in "
+                f"room {self.room!r}. It never guesses a room or a session."
             )
-        expected = (entry.get("token") or "").strip()
-        if not expected:
+        if not Path(self.db_path).is_file():
             raise ToolError(
-                f"the allowlist entry for room {self.room!r} carries no token; "
-                f"re-grant it with `server.py --grant-room {self.room}`"
+                f"no board at {self.db_path}: nothing has been registered there. "
+                "Point --db (or HERMES_SWARM_DB) at the live swarm_bus.db — opening "
+                "a path that does not exist silently makes a second, empty board."
             )
-        if not supplied:
-            raise ToolError(
-                f"room {self.room!r} requires its token: pass --room-token "
-                "(or set HERMES_SWARM_ROOM_TOKEN, or send room_token in the "
-                "tool call). The room id alone does not grant access."
-            )
-        if not hmac.compare_digest(
-            supplied.encode("utf-8", "surrogatepass"),
-            expected.encode("utf-8", "surrogatepass"),
-        ):
-            raise ToolError(
-                f"room token for {self.room!r} is wrong; ask the owner to "
-                f"re-grant it with `server.py --grant-room {self.room}`"
-            )
+        conn = self._open()
+        try:
+            if not self._room_exists(conn):
+                raise ToolError(self._missing_room_message())
+            if not self._identity_in_room(conn):
+                raise ToolError(
+                    f"session {self.identity!r} is not part of room "
+                    f"{self.room!r}: a room answers its parent session and the "
+                    "members on its roster, nothing else. Start this server for "
+                    "a session that owns or has joined the room (--session "
+                    "<id>), or open the room first with `hive_register` in the "
+                    "chat that should own it."
+                )
+        finally:
+            conn.close()
 
     # ── connection helpers ──────────────────────────────────────────────
 
@@ -317,18 +245,9 @@ class Board:
         would be able to bind a session id it does not own, so a missing room
         is a refusal with the instruction, not an implicit ``ensure_swarm``.
         """
-        row = conn.execute(
-            "SELECT 1 FROM swarms WHERE swarm_id=?", (self.room,)
-        ).fetchone()
-        if row:
+        if self._room_exists(conn):
             return
-        raise ToolError(
-            f"room {self.room!r} does not exist on this board ({self.db_path}). "
-            "This MCP server never opens a room: start the swarm in its own "
-            "chat first (hive_register there opens the room for that session), "
-            "then join with the granted --room-token. Check the id with "
-            "`server.py --list-rooms` on the owner side."
-        )
+        raise ToolError(self._missing_room_message())
 
     def _ensure_member(self, conn) -> None:
         row = conn.execute(
@@ -1183,17 +1102,22 @@ class Server:
         self.board = board
 
     def initialize_result(self, params: dict) -> dict:
-        granted = self.board.allowlist_entry() is not None
+        board = self.board
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
-                f"Bound to swarm room {self.board.room or '(none)'} as "
-                f"{self.board.member!r}. Shared SQLite board at "
-                f"{self.board.db_path}."
-                + ("" if granted else " ROOM NOT GRANTED: tool calls are refused until the owner grants this room a token.")
-                + (" READ-ONLY: writes are refused." if self.board.read_only else "")
+                f"Bound to swarm room {board.room or '(none)'} as "
+                f"{board.member!r}, acting for session {board.identity or '(none)'}. "
+                f"Shared SQLite board at {board.db_path}."
+                + (
+                    ""
+                    if board.identity
+                    else " NO SESSION IDENTITY: room-bound tools are refused until"
+                    " the host sets HERMES_SESSION_ID (or passes --session)."
+                )
+                + (" READ-ONLY: writes are refused." if board.read_only else "")
             ),
         }
 
@@ -1230,10 +1154,10 @@ class Server:
                 "content": _content({"ok": False, "error": refusal}),
                 "isError": True,
             }
-        # The door comes before the board: an ungranted call never touches the
-        # database, so a probe cannot distinguish an empty board from a busy one.
+        # The door comes before any handler: a refused call writes nothing, so a
+        # probe cannot join a room by aiming at it.
         try:
-            self.board.authorize(args.get("room_token"))
+            self.board.authorize()
         except ToolError as exc:
             return {
                 "content": _content({"ok": False, "error": str(exc)}),
@@ -1310,12 +1234,10 @@ def _write(obj: dict) -> None:
 
 def serve(board: Board) -> int:
     server = Server(board)
-    granted = board.allowlist_entry() is not None
     print(
         f"[hermes-swarm] room={board.room or '(unset)'} member={board.member} "
-        f"db={board.db_path} read_only={board.read_only} "
-        f"granted={'yes' if granted else 'no'} "
-        f"token={'present' if board.room_token else 'absent'}",
+        f"session={board.identity or '(none)'} db={board.db_path} "
+        f"read_only={board.read_only}",
         file=sys.stderr,
         flush=True,
     )
@@ -1346,7 +1268,8 @@ class _PipeClient:
             "HERMES_SWARM_ROOM",
             "HERMES_SWARM_AGENT",
             "HERMES_SWARM_DB",
-            "HERMES_SWARM_ROOM_TOKEN",
+            "HERMES_SESSION_ID",
+            "HERMES_SESSION_KEY",
         ):
             env.pop(key, None)
         self.proc = subprocess.Popen(
@@ -1444,21 +1367,32 @@ def run_selftest() -> int:
     with tempfile.TemporaryDirectory(prefix="swarm-mcp-selftest-") as td:
         db = str(Path(td) / "swarm_bus.db")
         room = "selftest-room"
-        # Two steps this server deliberately cannot do for itself: the owning
-        # chat opens the room, and the owner grants this client a token.
+        peer = "selftest-peer-session"
+        # Two things this server deliberately cannot do for itself: the owning
+        # chat opens the room, and a session joins its roster. Access is then the
+        # session's own place in that room — no token, no allowlist, no setup
+        # step beyond naming the session.
         conn = bus.connect(db)
         try:
             bus.ensure_swarm(conn, room, "selftest")
+            bus.register_child(
+                conn,
+                room,
+                peer,
+                "",
+                "selftest-peer",
+                "selftest peer",
+                role_kind_value=bus.ROLE_SPECIALIST,
+            )
         finally:
             conn.close()
-        stanza = make_room_stanza(room, "selftest")
-        write_rooms_file(rooms_path_for(db), [stanza])
-        token = stanza["token"]
         alpha = _PipeClient(
-            ["--db", db, "--room", room, "--room-token", token, "--name", "alpha"]
+            ["--db", db, "--room", room, "--session", room, "--name", "alpha"]
         )
         beta = None
-        denied = None
+        ghost = None
+        stranger = None
+        anonymous = None
         try:
             init = alpha.request(
                 "initialize",
@@ -1474,21 +1408,66 @@ def run_selftest() -> int:
             alpha.notify("notifications/initialized")
             _ok(f"initialize protocolVersion={PROTOCOL_VERSION} server={SERVER_NAME}")
 
-            # The door first: the same room, no token, must be refused.
-            denied = _PipeClient(["--db", db, "--room", room, "--name", "denied"])
-            denied.request(
+            # 1. A room that does not exist is refused — and not created.
+            ghost = _PipeClient(
+                ["--db", db, "--room", "selftest-no-such-room", "--session", room]
+            )
+            ghost.request(
                 "initialize",
                 {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "selftest-denied", "version": "0"},
+                    "clientInfo": {"name": "selftest-ghost", "version": "0"},
                 },
             )
-            denied.notify("notifications/initialized")
-            gate = denied.tool("hive_status", {})
-            assert gate["isError"] is True, gate
-            assert "token" in gate["payload"].get("error", ""), gate
-            _ok("door refuses a token-less join")
+            ghost.notify("notifications/initialized")
+            missing = ghost.tool("hive_status", {})
+            assert missing["isError"] is True, missing
+            text = missing["payload"].get("error", "")
+            assert "does not exist" in text, missing
+            assert "hive_register" in text, missing
+            _ok("refused: room that does not exist")
+
+            # 2. A room this identity is not part of is refused.
+            stranger = _PipeClient(
+                [
+                    "--db",
+                    db,
+                    "--room",
+                    room,
+                    "--session",
+                    "selftest-unrelated-session",
+                ]
+            )
+            stranger.request(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "selftest-stranger", "version": "0"},
+                },
+            )
+            stranger.notify("notifications/initialized")
+            outside = stranger.tool("hive_status", {})
+            assert outside["isError"] is True, outside
+            assert "not part of" in outside["payload"].get("error", ""), outside
+            _ok("refused: session is not part of the room")
+
+            # 3. No identity at all is refused, not bound to "the newest room".
+            anonymous = _PipeClient(["--db", db, "--room", room, "--name", "nobody"])
+            anonymous.request(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "selftest-anonymous", "version": "0"},
+                },
+            )
+            anonymous.notify("notifications/initialized")
+            nameless = anonymous.tool("hive_status", {})
+            assert nameless["isError"] is True, nameless
+            assert "HERMES_SESSION_ID" in nameless["payload"].get("error", ""), nameless
+            _ok("refused: no session identity")
 
             tools = alpha.request("tools/list").get("tools") or []
             names = {t.get("name") for t in tools}
@@ -1521,7 +1500,7 @@ def run_selftest() -> int:
             _ok(f"post message_id={message_id}")
 
             beta = _PipeClient(
-                ["--db", db, "--room", room, "--room-token", token, "--name", "beta"]
+                ["--db", db, "--room", room, "--session", peer, "--name", "beta"]
             )
             beta.request(
                 "initialize",
@@ -1574,60 +1553,50 @@ def run_selftest() -> int:
             assert "delegate_task(" in wake["payload"].get("delegate_task_call", ""), wake
             _ok("board/members/wake")
         finally:
-            if denied is not None:
-                denied.close()
-            if beta is not None:
-                beta.close()
+            for client in (ghost, stranger, anonymous, beta):
+                if client is not None:
+                    client.close()
             alpha.close()
         print("SELFTEST PASSED", flush=True)
     return 0
 
 
-# ── entry point ─────────────────────────────────────────────────────────────
-
-
-# ── owner-side room grants ──────────────────────────────────────────────────
+# ── owner-side room listing (no secrets to list) ────────────────────────────
 
 
 def list_rooms(db_path: str | None = None) -> int:
-    """Print allowlisted room ids, one per line. Never prints a token."""
-    path = rooms_path_for(db_path) if db_path else Path(default_rooms_path())
-    rooms = read_rooms_file(path)
-    if not rooms:
-        print(f"no granted rooms in {path}", file=sys.stderr, flush=True)
+    """Print this board's room ids with their open/closed status, one per line.
+
+    Nothing here is a secret: a room id is a session id, and there is no token
+    in this design. The status is the useful part — a closed room still reads,
+    it is just over.
+
+    A missing board is reported, never created: opening a ``--db`` path that
+    does not exist is the classic way to end up with a second, empty board that
+    looks like "no swarm yet".
+    """
+    path = Path(str(db_path or default_db_path())).expanduser()
+    if not path.is_file():
+        print(f"no board at {path}", file=sys.stderr, flush=True)
         return 0
-    for entry in rooms:
-        print(entry["room"], flush=True)
-    return 0
-
-
-def grant_room(room: str, db_path: str | None = None, note: str = "") -> int:
-    """Mint a token for one room, append it to the allowlist, print the stanza."""
-    room = (room or "").strip()
-    if not room:
-        print(
-            "--grant-room needs a room id (the parent session id)",
-            file=sys.stderr,
-            flush=True,
-        )
-        return 2
-    path = rooms_path_for(db_path) if db_path else Path(default_rooms_path())
-    # Re-granting replaces this room's entry and keeps every other room in
-    # order; unknown keys on the other entries survive the rewrite.
-    kept = [e for e in read_rooms_file(path) if e.get("room") != room]
-    stanza = make_room_stanza(room, note)
     try:
-        write_rooms_file(path, kept + [stanza])
-    except ToolError as exc:
-        print(str(exc), file=sys.stderr, flush=True)
+        conn = bus.connect(str(path))
+    except Exception as exc:  # sqlite error, permissions, corrupt file
+        print(f"cannot read board {path}: {exc}", file=sys.stderr, flush=True)
         return 1
-    print(json.dumps(stanza, ensure_ascii=True, sort_keys=True), flush=True)
-    print(
-        f"[hermes-swarm] granted room {room} in {path} — pass the token as "
-        "--room-token or HERMES_SWARM_ROOM_TOKEN",
-        file=sys.stderr,
-        flush=True,
-    )
+    try:
+        rows = conn.execute(
+            "SELECT swarm_id, created_ts, closed_ts FROM swarms"
+            " ORDER BY created_ts DESC, swarm_id ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        print(f"no rooms on {path}", file=sys.stderr, flush=True)
+        return 0
+    for row in rows:
+        status = "closed" if row["closed_ts"] else "open"
+        print(f"{row['swarm_id']}\t{status}", flush=True)
     return 0
 
 
@@ -1639,29 +1608,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--room",
         default=None,
-        help="swarm room id (parent session); defaults to HERMES_SWARM_ROOM",
-    )
-    parser.add_argument(
-        "--room-token",
-        default=None,
         help=(
-            "the room's token from mcp_rooms.json; defaults to "
-            "HERMES_SWARM_ROOM_TOKEN. Required to join a room"
+            "swarm room id to join (a live room's id is its parent session id); "
+            "defaults to HERMES_SWARM_ROOM. The room must already exist — this "
+            "server never opens one"
         ),
     )
     parser.add_argument(
-        "--grant-room",
-        metavar="SWARM_ID",
+        "--session",
+        metavar="SESSION_ID",
         default=None,
         help=(
-            "owner side: mint a token for this room, append it to "
-            "mcp_rooms.json beside the board's --db, and print the stanza"
+            "the session this server acts for; its own membership of --room is "
+            "the access check. Defaults to HERMES_SESSION_ID, then "
+            "HERMES_SESSION_KEY. With no identity, room-bound tools are refused"
         ),
     )
     parser.add_argument(
         "--list-rooms",
         action="store_true",
-        help="owner side: print the allowlisted room ids (never their tokens)",
+        help=(
+            "print this board's room ids with their open/closed status and exit "
+            "(nothing here is secret)"
+        ),
     )
     parser.add_argument(
         "--name",
@@ -1694,8 +1663,6 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.list_rooms:
         return list_rooms(args.db or default_db_path())
-    if args.grant_room:
-        return grant_room(args.grant_room, args.db or default_db_path())
     if args.selftest:
         try:
             return run_selftest()
@@ -1712,10 +1679,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.name is not None
         else os.environ.get("HERMES_SWARM_AGENT", "")
     ) or "mcp"
-    token = (
-        args.room_token
-        if args.room_token is not None
-        else os.environ.get("HERMES_SWARM_ROOM_TOKEN", "")
+    identity = (
+        args.session if args.session is not None else identity_from_env()
     ) or ""
     db = args.db or default_db_path()
     board = Board(
@@ -1723,7 +1688,7 @@ def main(argv: list[str] | None = None) -> int:
         member=name,
         db_path=db,
         read_only=args.read_only,
-        room_token=token,
+        identity=identity,
     )
     try:
         return serve(board)

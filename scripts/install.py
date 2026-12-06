@@ -87,25 +87,6 @@ def enable_plugin(text: str) -> str:
     if dis is not None:
         dis_i, dis_j = dis
         lines = [l for k, l in enumerate(lines) if not (dis_i < k < dis_j and l.strip() == f"- {ID}")]
-    # entries.<id>.board_server: true — the desktop half has no board without it.
-    # This must run whether or not the plugin was already enabled.
-    ent = _entries_bounds(lines)
-    if ent is not None:
-        e_i, e_j = ent
-        if not any(l.startswith(f"    {ID}:") for l in lines[e_i + 1:e_j]):
-            lines.insert(e_j, f"    {ID}:\n      board_server: true\n")
-        else:
-            for k in range(e_i + 1, e_j):
-                if lines[k].startswith(f"    {ID}:"):
-                    m = k + 1
-                    while m < e_j and lines[m].startswith("      ") and not lines[m].strip().startswith("board_server:"):
-                        m += 1
-                    if m < e_j and lines[m].strip().startswith("board_server:"):
-                        if lines[m].strip() != "board_server: true":
-                            lines[m] = "      board_server: true\n"
-                    else:
-                        lines.insert(m, "      board_server: true\n")
-                    break
     return "".join(lines)
 
 
@@ -198,7 +179,7 @@ def main() -> int:
 
     copy_tree(PLUGIN_SRC, plugin_dst, args.dry_run)
     # the canvas lives beside the plugin in the repo and inside it once installed:
-    # board_server.board_html_candidates() looks for <plugin>/board/index.html first
+    # the board page is read from <plugin>/board/index.html by the dashboard API
     copy_tree(BOARD_SRC, plugin_dst / "board", args.dry_run)
     copy_tree(DESKTOP_SRC, desktop_dst, args.dry_run)
     patch_config(home, enable=True, dry=args.dry_run)

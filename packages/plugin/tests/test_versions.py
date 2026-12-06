@@ -62,7 +62,7 @@ def test_one_version_across_manifest_code_and_skill():
 
 def test_board_api_documents_the_served_payload_version():
     """Every ``"v": N`` in the API doc is the number ``/state`` actually sends."""
-    served = load("board_server").API_VERSION
+    served = load("board_state").API_VERSION
     text = (REPO_ROOT / "docs" / "BOARD-API.md").read_text(encoding="utf-8")
     documented = {int(n) for n in re.findall(r'"v":\s*(\d+)', text)}
 

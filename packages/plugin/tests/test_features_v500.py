@@ -297,7 +297,9 @@ def test_release_retire_and_close_from_the_panel(tmp_path, monkeypatch):
     assert closed["ok"] is True and "digest" in closed
 
 
-def test_the_events_route_says_why_when_no_board_serves(tmp_path, monkeypatch):
+def test_the_events_route_degrades_to_polling_without_streaming(tmp_path, monkeypatch):
+    """The pane polls when the host cannot stream; it is never left with a dead socket."""
     api = _api(tmp_path, monkeypatch)
     out = api.events(viewer="chat-a")
-    assert isinstance(out, dict) and out["ok"] is False and "not running" in out["error"]
+    assert isinstance(out, dict) and out["ok"] is False
+    assert "poll /state" in out["error"]

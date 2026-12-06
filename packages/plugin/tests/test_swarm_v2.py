@@ -473,7 +473,7 @@ def test_board_state_payload_shape(tmp_path, monkeypatch):
     tools.hive_board({"action": "set", "key": "route", "value": "north"}, session_id=child)
     tools.hive_register({"role": "tester", "goal": "verify"}, session_id=parent)
 
-    board = _load("board_server")
+    board = _load("board_state")
     conn = _load("bus").connect(str(tmp_path / "t.db"))
     try:
         payload = board.state_payload(conn, parent, viewer=parent)
@@ -498,82 +498,6 @@ def test_board_state_payload_shape(tmp_path, monkeypatch):
         assert _load("bus").unread_count(conn, parent, parent) == 1
     finally:
         conn.close()
-
-
-def test_board_http_state_canvas_and_host_guard(tmp_path, monkeypatch):
-    tools, init = _wire(tmp_path, monkeypatch)
-    init._on_subagent_start(
-        parent_session_id="sess-http", parent_turn_id="t", child_session_id="sess-hc",
-        child_subagent_id="sa", child_role="r", child_goal="g",
-    )
-    board = _load("board_server")
-    started = board.start()
-    try:
-        assert started["ok"] is True and started["port"] > 0
-        assert started["host"] == "127.0.0.1"
-        assert started["token"]  # every route needs it: loopback is not a boundary
-        published = json.loads(board.state_path().read_text(encoding="utf-8"))
-        assert published["port"] == started["port"]
-        # 4.9.0: the file carries the URLs; the token is read out of state_url.
-        assert "token" not in published
-        assert _load("board_server")._token_from_urls(published) == started["token"]
-        assert published["canvas_url"] == (
-            f"http://127.0.0.1:{started['port']}/canvas?k={started['token']}"
-        )
-
-        def get(path, headers=None):
-            sep = "&" if "?" in path else "?"
-            req = urllib.request.Request(  # noqa: S310 — loopback only
-                f"http://127.0.0.1:{started['port']}{path}{sep}k={started['token']}",
-                headers=headers or {},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode()
-
-        status, ctype, body = get("/state")
-        assert status == 200 and "application/json" in ctype
-        payload = json.loads(body)
-        assert payload["ok"] is True and payload["swarm"]["id"] == "sess-http"
-
-        status, ctype, html = get("/canvas")
-        assert status == 200 and "text/html" in ctype
-        assert 'data-board="swarm"' in html and 'id="feed"' in html
-        assert "TODO(board)" not in html
-
-        status, _, health = get("/health")
-        assert status == 200 and json.loads(health)["ok"] is True
-
-        # a non-loopback Host header is refused (DNS-rebinding guard)
-        with pytest.raises(urllib.error.HTTPError) as denied:
-            get("/state", headers={"Host": "evil.example"})
-        assert denied.value.code == 403
-
-        with pytest.raises(urllib.error.HTTPError) as missing:
-            get("/nope")
-        assert missing.value.code == 404
-
-        # idempotent start returns the same port
-        assert board.start()["port"] == started["port"]
-    finally:
-        board.stop()
-    assert not board.state_path().exists()
-
-
-def test_board_http_without_a_room_reports_empty(tmp_path, monkeypatch):
-    tools, init = _wire(tmp_path, monkeypatch)
-    board = _load("board_server")
-    started = board.start()
-    try:
-        with urllib.request.urlopen(  # noqa: S310
-            f"http://127.0.0.1:{started['port']}/state?k={started['token']}", timeout=5
-        ) as resp:
-            payload = json.loads(resp.read().decode())
-        assert payload["ok"] is False and "no swarm room" in payload["error"]
-    finally:
-        board.stop()
-
-
-# ── topology: primary → coordinator → specialists ───────────────────────────
 
 
 def _tree(tmp_path, monkeypatch):
