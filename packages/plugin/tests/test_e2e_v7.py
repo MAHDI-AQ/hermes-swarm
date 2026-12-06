@@ -1,0 +1,182 @@
+"""End-to-end integration test:
+register(ctx) -> /swarm -> hive_scope(plan) -> hive_spawn -> hooks (subagent_start,
+pre_tool_call, transform_terminal_output, post_tool_call, post_api_request,
+api_request_error, pre_verify, subagent_stop) -> hive_submit -> board_state & plugin_api.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from _kit import load
+
+init = load("__init__")
+bus = load("bus")
+tools = load("tools")
+board_state = load("board_state")
+plugin_api = load("dashboard.plugin_api")
+
+
+class FakePluginContext:
+    def __init__(self, config: dict | None = None):
+        self.config = config or {}
+        self.tools: list[dict] = []
+        self.hooks: dict[str, object] = {}
+        self.commands: dict[str, dict] = {}
+        self.skills: dict[str, object] = {}
+        self.prompt_sections: dict[str, object] = {}
+        self.delegation_providers: list[object] = []
+
+    def register_tool(self, *, name, toolset, schema, handler):
+        self.tools.append({"name": name, "toolset": toolset, "schema": schema, "handler": handler})
+
+    def register_hook(self, name, fn):
+        self.hooks[name] = fn
+
+    def register_command(self, name, fn, **kwargs):
+        self.commands[name] = {"fn": fn, **kwargs}
+
+    def register_skill(self, name, path):
+        self.skills[name] = path
+
+    def register_system_prompt_section(self, name, fn, **kwargs):
+        self.prompt_sections[name] = fn
+
+    def register_delegation_provider(self, provider):
+        self.delegation_providers.append(provider)
+
+    def inject_message(self, content, *, session_key=""):
+        self.injected = getattr(self, "injected", [])
+        self.injected.append((session_key, content))
+        return True
+
+
+def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    primary_sess = "sess_primary_e2e"
+    monkeypatch.setenv("HERMES_SESSION_ID", primary_sess)
+    db = bus.db_path()
+    monkeypatch.setattr(tools, "_db_path", lambda: db)
+
+    ctx = FakePluginContext(config={"claims_enforce": "refuse", "max_members": 4})
+    init.register(ctx)
+
+    # Verify registration counts
+    assert {t["name"] for t in ctx.tools} == {
+        "hive_submit",
+        "hive_escalate",
+        "hive_inbox",
+        "hive_post",
+        "hive_claim",
+        "hive_scope",
+        "hive_spawn",
+        "hive_wake",
+    }
+    assert len(ctx.hooks) == 10
+    assert "swarm" in ctx.commands
+    assert "swarm-cooperation" in ctx.skills
+    assert "hermes-swarm" in ctx.prompt_sections
+
+    # 1. Start swarm via /swarm command
+    cmd_out = ctx.commands["swarm"]["fn"]("Build checkout endpoint")
+    assert "swarm" in cmd_out.lower()
+
+    conn = bus.connect(db)
+    try:
+        sid = bus.scope_of_session(conn, primary_sess, prefer_owned=True)
+        assert sid
+        sc = bus.scope_get(conn, sid)
+        root = sc["root_swarm_id"]
+
+        # 2. Plan & durable spawn + roster attach
+        sp = json.loads(
+            tools.hive_spawn(
+                {
+                    "scope_id": sid,
+                    "name": "checkout-api",
+                    "role_profile": "coder",
+                    "goal": "Implement checkout POST",
+                    "allowed_paths": [str(tmp_path / "checkout.py")],
+                    "durable": True,
+                },
+                session_id=primary_sess,
+            )
+        )
+        assert sp["ok"] is True
+
+        # 3. Subagent start attaches child session & claims step + pre-bound allowed_paths
+        child_sess = "sess_coder_e2e"
+        ctx.hooks["subagent_start"](
+            parent_session_id=primary_sess,
+            child_session_id=child_sess,
+            child_subagent_id="sub_e2e_1",
+            child_role="checkout-api",
+            child_goal="Implement checkout POST",
+        )
+
+        # Prompt section shows live scope for both coordinator and coder
+        assert init._system_prompt_section({"session_id": primary_sess})
+        assert init._system_prompt_section({"session_id": child_sess})
+
+        # 4. Coder writes allowed path, runs test via hooks, records telemetry
+        target_py = tmp_path / "checkout.py"
+        assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(target_py)}, session_id=child_sess) is None
+        target_py.write_text("def checkout(): return 200\n", encoding="utf-8")
+        ctx.hooks["post_tool_call"](
+            tool_name="write_file", args={"path": str(target_py)}, result="ok", session_id=child_sess, tool_call_id="w1", status="ok"
+        )
+        ctx.hooks["transform_terminal_output"](command="pytest -q", output="1 passed", returncode=0, tool_call_id="t1")
+        ctx.hooks["post_tool_call"](
+            tool_name="terminal", args={"command": "pytest -q"}, result="1 passed", session_id=child_sess, tool_call_id="t1", status="ok"
+        )
+
+        # Telemetry hooks (post_api_request + api_request_error) including float cost_usd (#47 item 7)
+        ctx.hooks["post_api_request"](
+            session_id=child_sess,
+            model="gpt-5-mini",
+            provider="openai",
+            usage={"input_tokens": 1200, "output_tokens": 300, "estimated_cost_usd": 0.0125},
+        )
+        ctx.hooks["api_request_error"](
+            session_id=child_sess, model="gpt-5-mini", provider="openai", status_code=429, reason="rate_limit"
+        )
+        lt = init.get_live_telemetry(root)
+        assert lt["totals"]["api_calls"] >= 1
+        assert lt["totals"]["api_errors"] >= 1
+        assert lt["totals"]["rate_limit_429s"] >= 1
+        assert lt["totals"]["cost_usd"] == pytest.approx(0.0125)
+
+        # 5. Coder submits & passes pre_verify & subagent_stop
+        step_row = conn.execute("SELECT step_id FROM steps WHERE scope_id=? AND child_session=?", (sid, child_sess)).fetchone()
+        assert step_row is not None
+        sub = json.loads(
+            tools.hive_submit(
+                {
+                    "scope_id": sid,
+                    "step_id": step_row["step_id"],
+                    "status": "done",
+                    "summary": "Checkout implemented",
+                    "files_changed": [str(target_py)],
+                    "evidence_refs": ["pytest -q"],
+                },
+                session_id=child_sess,
+            )
+        )
+        assert sub["ok"] is True
+        assert ctx.hooks["pre_verify"](session_id=child_sess, coding=True, final_response="Done", changed_paths=[str(target_py)]) is None
+        ctx.hooks["subagent_stop"](
+            parent_session_id=primary_sess, child_session_id=child_sess, child_role="checkout-api", child_status="completed"
+        )
+
+        # 6. Board state & plugin_api reflect full run
+        bs = board_state.state_payload(conn, root, viewer=primary_sess)
+        assert bs["v"] == 3
+        api_state = plugin_api.state(viewer=primary_sess, swarm=root)
+        assert api_state["ok"] is True
+        api_tel = plugin_api.telemetry(viewer=primary_sess, scope_id=sid)
+        assert api_tel["ok"] is True
+        assert api_tel["totals"]["cost"] >= 0.0125
+    finally:
+        bus.close_pooled(db)

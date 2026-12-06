@@ -1,6 +1,6 @@
 {
   "package": "hermes-swarm",
   "name": "Hermes Swarm",
-  "version": "5.0.0",
-  "description": "The swarm of a session, inside that session: agents with live telemetry, inbox, tasks and notes, a resizable panel and keyboard control."
+  "version": "7.0.0",
+  "description": "In-session fractal swarm cockpit above this session’s composer: overview, agents with live telemetry, nested steps, inbox and claims."
 }

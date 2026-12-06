@@ -3,6 +3,17 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## 7.0.0 — fractal scopes, deterministic outer loop, and 8-tool surface
+
+Major architectural simplification and hardening for hierarchical cheap-model swarms.
+
+- **7-table store (`SCHEMA_V7`) & lossless migration.** Collapsed 14 tables + `trail` view + triggers into 7 tables (`scopes`, `steps`, `roster`, `messages`, `cursors`, `claims`, `artifacts`) with thread-local WAL connection pooling (`bus.connect`), `BEGIN IMMEDIATE` CAS, and automatic `migrate_v6_to_v7`.
+- **Nested fractal scopes (`scope_id`) & `ScopeDigest`.** Isolated sub-swarms with immutable `vision_anchor`, parent-child `scope_id` trees, `scope_close` gate verification, and deterministic `<=600`-char `ScopeDigest` artifacts rolled upward.
+- **8 flat `hive_*` tools across 3 toolsets.** `swarm-leaf` (`hive_submit`, `hive_escalate`, `hive_inbox`; ~559 tok), `swarm-collab` (`hive_post`, `hive_claim`), `swarm-manage` (`hive_scope`, `hive_spawn`, `hive_wake`); total ~1,564 tok. Removed standalone `packages/mcp` and `packages/board` surfaces.
+- **Deterministic Python outer loop (`loop_driver.py`).** Enforces `Tier A/B/C` workflows, `depends_on`, pre-bound normalized prefix claims, async `SubagentLaunchRequest` launching (`delegate_task` fallback), fresh-context auto-verifier, retry-with-delta, **2-Fail Freeze** (`max_attempts=2`), Refinery integration, and optional `kanban_db` durability.
+- **KV-cache-safe hooks & non-bypassable gates (`__init__.py`).** Removed `transform_tool_result` unread mutation and `pre_llm_call` wake counters; added `ROLE_PROFILES` write/mutating-shell/glob enforcement, loop-entropy circuit breaker, `transform_terminal_output` + `post_tool_call` `git_tree_sha` evidence + write invalidation, `pre_verify` edit-turn Stop gate, and `post_api_request` live telemetry.
+- **Authenticated Board API v3 & 5-tab Desktop Cockpit.** Strict `resolve_room` (no empty-viewer leak or `?viewer=` spoofing), multi-table `head_seq_for_root` SSE, deterministic `overview` + `needs_you`, recursive per-scope `/telemetry`, and 5-tab UI (`Overview`, `Agents`, `Steps`, `Inbox`, `Claims`) with scope breadcrumbs and nested step accordions.
+
 ## 6.0.0 — steps, evidence, and a ceiling the tree can trust
 
 The release that makes "done" mean something. Nothing is removed; every 5.x

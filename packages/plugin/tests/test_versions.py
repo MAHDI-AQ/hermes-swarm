@@ -71,16 +71,11 @@ def test_board_api_documents_the_served_payload_version():
 
 
 def test_other_packages_declare_their_own_version():
-    """Desktop and MCP version themselves; the test only requires a version."""
+    """Desktop package versions itself; the test only requires a semver version."""
     desktop = json.loads(
         (REPO_ROOT / "packages" / "desktop" / ".hermes-package.json").read_text(encoding="utf-8")
     )
     assert SEMVER.match(str(desktop["version"])), desktop["version"]
-
-    server = (REPO_ROOT / "packages" / "mcp" / "server.py").read_text(encoding="utf-8")
-    match = re.search(r'^SERVER_VERSION\s*=\s*"([^"]+)"', server, re.MULTILINE)
-    assert match is not None, "packages/mcp/server.py lost SERVER_VERSION"
-    assert SEMVER.match(match.group(1)), match.group(1)
 
 
 def test_readme_states_the_version_rule():
