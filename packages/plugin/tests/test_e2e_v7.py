@@ -87,14 +87,23 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
     assert "swarm-cooperation" in ctx.skills
     assert "hermes-swarm" in ctx.prompt_sections
 
-    # 1. Start swarm via /swarm command
+    # 1. Start swarm via /swarm command (queues launch without creating orphan scope) -> Primary opens real scope
     cmd_out = ctx.commands["swarm"]["fn"]("Build checkout endpoint")
     assert "swarm" in cmd_out.lower()
+    assert not bus.db_path().endswith("missing")
 
     conn = bus.connect(db)
     try:
+        assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
+        opened = json.loads(
+            tools.hive_scope(
+                {"action": "open", "tier": "B", "goal": "Build checkout endpoint"},
+                session_id=primary_sess,
+            )
+        )
+        assert opened["ok"] is True
         sid = bus.scope_of_session(conn, primary_sess, prefer_owned=True)
-        assert sid
+        assert sid == opened["scope_id"]
         sc = bus.scope_get(conn, sid)
         root = sc["root_swarm_id"]
 
@@ -282,3 +291,65 @@ def test_public_release_zero_ceo_cto_surface(tmp_path, monkeypatch):
     ]
     for label, text in surfaces:
         assert not bad_re.search(text), f"Corporate slop CEO/CTO found in {label}"
+
+
+def test_swarm_command_and_notify_parent_route_via_session_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = bus.db_path()
+    monkeypatch.setattr(tools, "_db_path", lambda: db)
+    loop_driver = load("loop_driver")
+
+    ctx = FakePluginContext()
+    init.register(ctx)
+    handler = ctx.commands["swarm"]["fn"]
+
+    conn = bus.connect(db)
+    try:
+        # 1. Explicit kwargs: session_key routes inject_message; 0 orphan scopes created
+        out_kw = handler(
+            "Build pulse",
+            session_key="agent:main:local:dm:local-xyz",
+            session_id="local-xyz",
+        )
+        assert "queued" in out_kw.lower()
+        assert ctx.injected[-1][0] == "agent:main:local:dm:local-xyz"
+        assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
+
+        # 2. Env fallback: HERMES_SESSION_KEY wins over HERMES_SESSION_ID for inject_message
+        monkeypatch.setenv("HERMES_SESSION_ID", "local-env")
+        monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:local:dm:local-env")
+        out_env = handler("Build env pulse")
+        assert "queued" in out_env.lower()
+        assert ctx.injected[-1][0] == "agent:main:local:dm:local-env"
+        assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
+
+        # 3. hive_scope(open) persists owner_route_key from HERMES_SESSION_KEY; /swarm status resolves via HERMES_SESSION_ID
+        opened = json.loads(
+            tools.hive_scope(
+                {"action": "open", "tier": "B", "goal": "Env wave"},
+                session_id="local-env",
+            )
+        )
+        assert opened["ok"] is True
+        sc = bus.scope_get(conn, opened["scope_id"])
+        assert json.loads(sc["loop_spec_json"])["owner_route_key"] == "agent:main:local:dm:local-env"
+
+        status_out = handler("status")
+        assert opened["scope_id"] in status_out
+        assert "tier B" in status_out and "open" in status_out
+
+        # 4. _notify_parent prefers loop_spec.owner_route_key and falls back to owner_session when absent
+        prev_len = len(ctx.injected)
+        loop_driver._notify_parent(ctx, sc, "[Scope Ready] all done")
+        assert len(ctx.injected) == prev_len + 1
+        assert ctx.injected[-1][0] == "agent:main:local:dm:local-env"
+
+        sc_fallback = bus.scope_open(
+            conn, root_swarm_id="sw_fb", owner_session="owner_plain", tier="A", vision_anchor="Plain", scope_id="sw_fb"
+        )
+        loop_driver._notify_parent(ctx, sc_fallback, "[Scope Ready] plain")
+        assert ctx.injected[-1][0] == "owner_plain"
+    finally:
+        tools.set_ctx(None)
+        init._PLUGIN_CTX = None
+        bus.close_pooled(db)

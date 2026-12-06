@@ -1944,19 +1944,29 @@ _SWARM_LAUNCH_TEXT = (
 )
 
 
-def _session_env_session() -> str:
+def _read_session_env(*names: str) -> str:
     try:
         from gateway.session_context import get_session_env
 
-        for name in ("HERMES_SESSION_ID", "HERMES_SESSION_KEY"):
+        for name in names:
             value = (get_session_env(name) or "").strip()
             if value:
                 return value
     except Exception:
         pass
-    return (os.environ.get("HERMES_SESSION_ID") or "").strip() or (
-        os.environ.get("HERMES_SESSION_KEY") or ""
-    ).strip()
+    for name in names:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _session_env_session() -> str:
+    return _read_session_env("HERMES_SESSION_ID", "HERMES_SESSION_KEY")
+
+
+def _session_env_key() -> str:
+    return _read_session_env("HERMES_SESSION_KEY", "HERMES_SESSION_ID")
 
 
 def _recent_room_ids(limit: int = 3) -> list[str]:
@@ -2005,9 +2015,9 @@ def _ensure_room(session: str) -> bool:
         _close_conn(conn)
 
 
-def _launch_swarm(ctx: Any, goal: str) -> str:
-    session = _session_env_session()
-    if not session:
+def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "") -> str:
+    route_key = (inject_key or "").strip() or _session_env_key()
+    if not route_key:
         return (
             "hermes-swarm: cannot resolve this session for launch (session=(unresolved)).\n"
             "  Send the goal as a normal chat message instead."
@@ -2021,12 +2031,11 @@ def _launch_swarm(ctx: Any, goal: str) -> str:
     target = f"this goal: {goal}" if goal else "this session's current work"
     content = _SWARM_LAUNCH_TEXT.format(target=target)
     try:
-        accepted = bool(inject(content, session_key=session))
+        accepted = bool(inject(content, session_key=route_key))
     except Exception as exc:
         logger.warning("hermes-swarm launch inject failed: %s", exc)
         accepted = False
     if accepted:
-        _ensure_room(session)
         return (
             "hermes-swarm: swarm launch queued — the session's agent starts the wave now.\n"
             "  watch it: /swarm status"
@@ -2086,7 +2095,7 @@ def _render_digest(data: dict[str, Any]) -> str:
 
 
 def _make_swarm_handler(ctx: Any):
-    def handler(raw_args: str = "") -> str:
+    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
         ref = (raw_args or "").strip()
         low = ref.lower()
         if low in {"help", "?"}:
@@ -2094,11 +2103,11 @@ def _make_swarm_handler(ctx: Any):
         if low == "status":
             ref = ""
         elif not ref:
-            return _launch_swarm(ctx, "")
+            return _launch_swarm(ctx, "", inject_key=session_key, owner_id=session_id)
         if ref and not _SWARM_REF_RE.match(ref):
-            return _launch_swarm(ctx, ref[:1000])
+            return _launch_swarm(ctx, ref[:1000], inject_key=session_key, owner_id=session_id)
 
-        session = "" if ref else _session_env_session()
+        session = "" if ref else ((session_id or "").strip() or _session_env_session())
         args: dict[str, Any] = {"action": "status"}
         if ref:
             args["scope_id"] = ref

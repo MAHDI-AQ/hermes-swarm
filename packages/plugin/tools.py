@@ -737,6 +737,18 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
         return _fail(f"internal error: {exc}")
 
 
+def _current_session_key() -> str:
+    try:
+        from gateway.session_context import get_session_env
+
+        val = str(get_session_env("HERMES_SESSION_KEY") or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return str(os.environ.get("HERMES_SESSION_KEY") or "").strip()
+
+
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     try:
         conn = _connect()
@@ -766,6 +778,11 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             max_members = _int(args.get("max_members"), 0, low=0, high=24)
             parent_step_id = _int(args.get("parent_step_id"), 0, low=0) or None
 
+            loop_spec: dict[str, Any] = {"tier": tier}
+            route_key = _current_session_key()
+            if route_key:
+                loop_spec["owner_route_key"] = route_key
+
             open_kwargs: dict[str, Any] = {
                 "root_swarm_id": root_swarm_id,
                 "parent_scope_id": parent_scope_id,
@@ -774,7 +791,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 "tier": tier,
                 "vision_anchor": vision_anchor,
                 "plan_json": {},
-                "loop_spec": {"tier": tier},
+                "loop_spec": loop_spec,
                 "max_members": max_members,
             }
             explicit_scope_id = _text(args.get("scope_id"), "scope_id").strip()
