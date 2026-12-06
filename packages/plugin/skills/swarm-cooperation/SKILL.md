@@ -29,8 +29,8 @@ Leaves receive self-contained work packets (`swarm-leaf` only) — never instruc
   - `hive_claim(action, item?, ttl?, scope_id?)` — `claim | release | list`
 - **`swarm-manage`** (primary & leads):
   - `hive_scope(action, scope_id?, tier?, goal?, constraints?, acceptance?, parent_scope_id?, max_members?, steps?, summary?, force?)` — `open | plan | status | close`
-  - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, acceptance_cmd?, depends_on?, model_tier?, durable?)`
-  - `hive_wake(target, action, message?, scope_id?)` — `steer | continue | cancel | retire`
+  - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, acceptance_cmd?, depends_on?, model_tier?, requires_verdict?, durable?)`
+  - `hive_wake(target, action, message?, timeout_s?, scope_id?)` — `steer | continue | cancel | retire | wait` (pass `target="*"` with `wait` to block up to `timeout_s` 1–60s until a lane changes state)
 
 ## 3. Role Profiles
 
@@ -45,13 +45,13 @@ Leaves receive self-contained work packets (`swarm-leaf` only) — never instruc
 1. **Open scope**: `hive_scope(action="open", tier="B", goal="...", constraints="...", acceptance="...")` -> gets `scope_id`.
 2. **Plan steps (optional)**: `hive_scope(action="plan", scope_id=..., steps=[...])` with `depends_on` edges.
 3. **Scout first (Tier B/C)**: `hive_spawn(role_profile="librarian", ...)` to produce a `context_pack` of exact paths/symbols before coding.
-4. **Spawn coders**: `hive_spawn(role_profile="coder", allowed_paths=[...], acceptance_cmd="...", ...)` — claims are pre-bound and `depends_on` is enforced.
+4. **Spawn coders**: `hive_spawn(role_profile="coder", allowed_paths=[...], acceptance_cmd="...", ...)` — concrete directory prefixes (including before globs like `dir/**`) are pre-bound in `claims`, `depends_on` is enforced, and Tier B/C coders default `requires_verdict=true`.
 5. **Outer loop handles verification**:
-   - On Tier B/C coder `done`, `loop_driver` auto-spawns a fresh `verifier` (`child_session != coder` and `!= owner`).
+   - On Tier B/C coder `subagent_stop`, `loop_driver` auto-spawns a fresh `verifier` (`child_session != coder` and `!= owner`), or retries/freezes if the child exited without submitting.
    - On `verifier FAIL` (`attempt < 2`), `loop_driver` auto-spawns a fresh coder with the failure delta.
    - **2-Fail Freeze**: On `attempt >= 2` failure, the step freezes (`waiting`) and escalates one scope up (`hive_escalate` to resolve or re-plan).
-   - Once all steps pass, `refinery` (if patches exist) integrates, or `hive_scope(action="close")` checks all gates and compiles a `ScopeDigest` for the parent scope.
-6. **Live control**: Use `hive_wake(target, action="steer"|"continue"|"cancel"|"retire", message=...)` — never manually copy-paste JSON into `delegate_task`.
+   - Once all steps pass, `refinery` integrates when 2+ mutators or worktrees exist (single-coder non-worktree scopes emit a `ScopeDigest` directly), or `hive_scope(action="close")` checks all gates and compiles a `ScopeDigest` for the parent scope.
+6. **Live control & waiting**: Use `hive_wake(target="*", action="wait", timeout_s=30)` instead of `terminal("sleep ...")` to wait for background lanes, and `hive_wake(target, action="steer"|"continue"|"cancel"|"retire", message=...)` to direct them.
 
 ## 5. Rules
 

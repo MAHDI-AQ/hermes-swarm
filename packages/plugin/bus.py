@@ -97,12 +97,13 @@ def _initialize_db(conn: sqlite3.Connection) -> None:
             time.sleep(0.02 * (attempt + 1))
     raise last if last else sqlite3.OperationalError("bus initialization failed")
 
-def connect(path: str | None = None) -> sqlite3.Connection:
-    """Open or return thread-local pooled SQLite connection (bypasses :memory: and ?mode=ro)."""
+def connect(path: str | None = None, *, read_only: bool = False, pooled: bool = True) -> sqlite3.Connection:
+    """Open or return thread-local pooled SQLite connection (bypasses :memory:, read_only, or pooled=False)."""
     target = path if path is not None else db_path()
     is_uri = target.startswith("file:")
-    if is_uri and "mode=ro" in target:
-        conn = sqlite3.connect(target, check_same_thread=False, timeout=10.0, uri=True)
+    if read_only or (is_uri and "mode=ro" in target):
+        ro_target = target if (is_uri and "mode=ro" in target) else ((target + ("&mode=ro" if "?" in target else "?mode=ro")) if is_uri else f"file:{Path(target).as_posix()}?mode=ro")
+        conn = sqlite3.connect(ro_target, check_same_thread=False, timeout=10.0, uri=True)
         _configure_conn(conn, readonly=True)
         return conn
     if not target or target in (":memory:", "file::memory:") or ":memory:" in target:
@@ -111,8 +112,7 @@ def connect(path: str | None = None) -> sqlite3.Connection:
         migrate_v6_to_v7(conn)
         return conn
     key, pool = _pool_key(target), _pool_map()
-    cached = pool.get(key)
-    if cached is not None:
+    if pooled and (cached := pool.get(key)) is not None:
         try:
             cached.execute("SELECT 1 FROM scopes LIMIT 1").fetchone()
             return cached
@@ -133,18 +133,16 @@ def connect(path: str | None = None) -> sqlite3.Connection:
                 _INITIALIZED.add(key)
     else:
         try:
-            ok_v7 = (
-                conn.execute("SELECT 1 FROM scopes LIMIT 1").fetchone() is not None
-                and int(conn.execute("PRAGMA user_version").fetchone()[0]) == _schema.SCHEMA_VERSION
-                and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarms'").fetchone() is None
-            )
-            if not ok_v7:
+            if (conn.execute("SELECT 1 FROM scopes LIMIT 1").fetchone() is None
+                or int(conn.execute("PRAGMA user_version").fetchone()[0]) != _schema.SCHEMA_VERSION
+                or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarms'").fetchone() is not None):
                 raise sqlite3.OperationalError("re-migrate needed")
         except sqlite3.OperationalError:
             with _INIT_LOCK:
                 _initialize_db(conn)
                 _INITIALIZED.add(key)
-    pool[key] = conn
+    if pooled:
+        pool[key] = conn
     return conn
 
 def close_pooled(path: str | None = None) -> None:
@@ -337,21 +335,31 @@ def scope_close(conn: sqlite3.Connection, scope_id: str, closed_by: str, *, summ
             "closed_by": closed_by or "", "summary": final_summary, "digest": digest,
             "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified}
 
-def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None, depends_on: list[int] | None = None) -> int | None:
-    """Atomically claim and create the single refinery-integrate step for an open scope under BEGIN IMMEDIATE."""
+def scope_claim_refinery(
+    conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
+    depends_on: list[int] | None = None, require_multi_mutator: bool = True,
+) -> int | None:
+    """Atomically claim and create the single refinery-integrate step under BEGIN IMMEDIATE."""
     def _op() -> int | None:
         scope = scope_get(conn, scope_id)
         if scope is None or scope.get("state") != "open":
             return None
-        if conn.execute("SELECT 1 FROM steps WHERE scope_id=? AND status IN ('pending','active','waiting','failed') LIMIT 1", (scope_id,)).fetchone():
+        steps = step_list(conn, scope_id)
+        if any(s["status"] in ("pending", "active", "waiting", "failed") for s in steps):
             return None
-        if not conn.execute(
-            "SELECT 1 FROM artifacts a JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
-            " WHERE a.scope_id=? AND a.type='delta' AND lower(s.role_profile) IN ('coder','documenter') LIMIT 1",
-            (scope_id,),
+        if any(str(s.get("role_profile") or "").lower() == "refinery" for s in steps):
+            return None
+        if any(not gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps):
+            return None
+        mut_cnt = int(conn.execute(
+            "SELECT COUNT(DISTINCT a.step_id) AS n FROM artifacts a JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
+            " WHERE a.scope_id=? AND a.type='delta' AND lower(s.role_profile) IN ('coder','documenter')", (scope_id,),
+        ).fetchone()["n"])
+        if mut_cnt == 0:
+            return None
+        if require_multi_mutator and mut_cnt < 2 and not conn.execute(
+            "SELECT 1 FROM roster WHERE scope_id=? AND trim(worktree_path)!='' LIMIT 1", (scope_id,),
         ).fetchone():
-            return None
-        if conn.execute("SELECT 1 FROM steps WHERE scope_id=? AND lower(role_profile)='refinery' LIMIT 1", (scope_id,)).fetchone():
             return None
         cur = conn.execute(
             "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts,"
@@ -381,26 +389,20 @@ def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
 
 
 # ── Steps ────────────────────────────────────────────────────────────────────
-def step_create(
-    conn: sqlite3.Connection, scope_id: str, name: str = "", *, role_profile: str = "coder",
-    kind: str = "lane", max_attempts: int = 2, depends_on: list[int] | None = None,
-    work_packet: Any = None, requires_verdict: bool | int = 0, evidence_cmd: str = "",
-    git_base_sha: str = "", lane_key: str | None = None,
-) -> int:
+def step_create(conn: sqlite3.Connection, scope_id: str, name: str = "", *, role_profile: str = "coder",
+                kind: str = "lane", max_attempts: int = 2, depends_on: list[int] | None = None, work_packet: Any = None,
+                requires_verdict: bool | int = 0, evidence_cmd: str = "", git_base_sha: str = "", lane_key: str | None = None) -> int:
     if scope_get(conn, scope_id) is None:
         raise ValueError(f"no such scope {scope_id!r}")
     cur = conn.execute(
-        "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts,"
-        " depends_on_json, work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key)"
-        " VALUES(?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?)",
-        (scope_id, (name or "").strip()[:80], (role_profile or "coder").strip().lower(),
-         (kind or "lane").strip().lower(), max(1, int(max_attempts or 2)),
-         json.dumps([int(x) for x in (depends_on or [])]), _to_json(work_packet, "{}"),
+        "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"
+        " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key) VALUES(?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?)",
+        (scope_id, (name or "").strip()[:80], (role_profile or "coder").strip().lower(), (kind or "lane").strip().lower(),
+         max(1, int(max_attempts or 2)), json.dumps([int(x) for x in (depends_on or [])]), _to_json(work_packet, "{}"),
          1 if requires_verdict else 0, (evidence_cmd or "").strip(), (git_base_sha or "").strip(), lane_key),
     )
     conn.commit()
     return int(cur.lastrowid or 0)
-
 
 def step_get(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM steps WHERE scope_id=? AND step_id=?", (scope_id, int(step_id))).fetchone()
@@ -426,16 +428,12 @@ def step_ready(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
     smap = {int(r["step_id"]): str(r["status"]) for r in rows}
     return [dict(r) for r in rows if r["status"] == "pending" and _deps_satisfied(r, smap)]
 
-
-def step_claim_cas(
-    conn: sqlite3.Connection, scope_id: str, child_session: str, role_name: str = "",
-    *, subagent_id: str | None = None, lane_key: str | None = None,
-) -> dict[str, Any] | None:
+def step_claim_cas(conn: sqlite3.Connection, scope_id: str, child_session: str, role_name: str = "",
+                   *, subagent_id: str | None = None, lane_key: str | None = None) -> dict[str, Any] | None:
     """Atomically claim a ready pending step under BEGIN IMMEDIATE."""
     if not child_session:
         raise ValueError("child_session is required")
     wanted = (role_name or "").strip().lower()
-
     def _op() -> dict[str, Any] | None:
         rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
         smap = {int(r["step_id"]): str(r["status"]) for r in rows}
@@ -451,19 +449,12 @@ def step_claim_cas(
             if chosen is None:
                 return None
         if chosen is None and wanted:
-            chosen = next((r for r in ready if str(r["name"] or "").strip().lower() == wanted), None) or next(
-                (r for r in ready if str(r["role_profile"] or "").strip().lower() == wanted), None
-            )
+            chosen = next((r for r in ready if str(r["name"] or "").strip().lower() == wanted), None) or next((r for r in ready if str(r["role_profile"] or "").strip().lower() == wanted), None)
         chosen = chosen or ready[0]
-        cur = conn.execute(
-            "UPDATE steps SET status='active', child_session=?, subagent_id=?, started_ts=COALESCE(started_ts, ?)"
-            " WHERE scope_id=? AND step_id=? AND status='pending'",
-            (child_session, subagent_id, _now(), scope_id, int(chosen["step_id"])),
-        )
+        cur = conn.execute("UPDATE steps SET status='active', child_session=?, subagent_id=?, started_ts=COALESCE(started_ts, ?) WHERE scope_id=? AND step_id=? AND status='pending'",
+                           (child_session, subagent_id, _now(), scope_id, int(chosen["step_id"])))
         return step_get(conn, scope_id, int(chosen["step_id"])) if cur.rowcount == 1 else None
-
     return _run_immediate(conn, _op)
-
 
 def step_mark_done(conn: sqlite3.Connection, scope_id: str, step_id: int, status: str = "done") -> dict[str, Any] | None:
     """Mark a non-coder step (e.g., verifier) terminal without creating a delta artifact."""
@@ -474,12 +465,21 @@ def step_mark_done(conn: sqlite3.Connection, scope_id: str, step_id: int, status
     conn.commit()
     return step_get(conn, scope_id, int(step_id))
 
+def step_mark_failed_if_active(conn: sqlite3.Connection, scope_id: str, step_id: int, reason: str = "") -> bool:
+    """Atomically flip an active step to 'failed' (e.g. premature exit without hive_submit)."""
+    def _op() -> bool:
+        step = step_get(conn, scope_id, step_id)
+        if step is None or step.get("status") != "active":
+            return False
+        pkt = _parse_meta(step.get("work_packet_json"))
+        if reason:
+            pkt["last_failure"] = reason[:500]
+        return conn.execute("UPDATE steps SET status='failed', ended_ts=?, work_packet_json=? WHERE scope_id=? AND step_id=? AND status='active'",
+                            (_now(), json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id))).rowcount == 1
+    return bool(_run_immediate(conn, _op))
 
-def step_submit(
-    conn: sqlite3.Connection, scope_id: str, step_id: int, producer_session: str, status: str,
-    summary: str = "", files_changed: list[str] | None = None,
-    evidence_refs: list[str] | None = None, git_tree_sha: str = "",
-) -> dict[str, Any]:
+def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_session: str, status: str,
+                summary: str = "", files_changed: list[str] | None = None, evidence_refs: list[str] | None = None, git_tree_sha: str = "") -> dict[str, Any]:
     step = step_get(conn, scope_id, step_id)
     if step is None:
         raise ValueError(f"no step {step_id} in scope {scope_id!r}")
@@ -488,11 +488,9 @@ def step_submit(
     if not norm:
         raise ValueError(f"invalid submit status {status!r}")
     attempt = int(step["attempt"] or 1)
-    art = artifact_add(
-        conn, scope_id, producer_session, "submit", type_value="delta", body=(summary or "")[:MAX_ARTIFACT_BODY],
-        meta={"status": norm, "files_changed": list(files_changed or []), "evidence_refs": list(evidence_refs or [])},
-        step_id=int(step_id), attempt=attempt, git_tree_sha=git_tree_sha or "",
-    )
+    art = artifact_add(conn, scope_id, producer_session, "submit", type_value="delta", body=(summary or "")[:MAX_ARTIFACT_BODY],
+                       meta={"status": norm, "files_changed": list(files_changed or []), "evidence_refs": list(evidence_refs or [])},
+                       step_id=int(step_id), attempt=attempt, git_tree_sha=git_tree_sha or "")
     final_status = "waiting" if (norm == "done" and int(step["requires_verdict"] or 0) and not _has_valid_verdict(conn, scope_id, step, attempt)) else norm
     if final_status in ("done", "failed", "skipped"):
         conn.execute("UPDATE steps SET status=?, ended_ts=? WHERE scope_id=? AND step_id=?", (final_status, _now(), scope_id, int(step_id)))
@@ -987,8 +985,7 @@ def roster_upsert(
         (scope_id, child_session, subagent_id, (role_name or "").strip()[:80], (role_profile or "coder").strip().lower(),
          parent_session or "", model or "", provider or "", worktree_path or "", 1 if ephemeral else 0, st, stored_ch, now, now),
     )
-    conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', COALESCE((SELECT MAX(id) FROM messages WHERE scope_id=?), 0))",
-                 (scope_id, child_session, scope_id))
+    conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', COALESCE((SELECT MAX(id) FROM messages WHERE scope_id=?), 0))", (scope_id, child_session, scope_id))
     conn.commit()
     out = member_row(conn, scope_id, child_session)
     assert out is not None
@@ -996,8 +993,7 @@ def roster_upsert(
 
 def roster_depart(conn: sqlite3.Connection, scope_id: str, child_session: str, status: str = "done", summary: str = "") -> bool:
     now = _now()
-    cur = conn.execute("UPDATE roster SET state=CASE WHEN state='retired' THEN 'retired' ELSE 'idle' END, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=?",
-                       (now, now, scope_id, child_session))
+    cur = conn.execute("UPDATE roster SET state=CASE WHEN state='retired' THEN 'retired' ELSE 'idle' END, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=?", (now, now, scope_id, child_session))
     conn.commit()
     return bool(cur.rowcount)
 
@@ -1038,26 +1034,21 @@ def artifact_add(conn: sqlite3.Connection, scope_id: str, producer_session: str,
     if not producer_session or not clean_name or tv not in ARTIFACT_TYPES or len(body or "") > MAX_ARTIFACT_BODY:
         raise ValueError("invalid artifact parameters")
     att, sid, now, meta_s = max(1, int(attempt or 1)), int(step_id or 0), _now(), _to_json(meta, "{}")
-    row = conn.execute("SELECT id FROM artifacts WHERE scope_id=? AND producer_session=? AND step_id=? AND name=? AND attempt=?",
-                       (scope_id, producer_session, sid, clean_name, att)).fetchone()
+    row = conn.execute("SELECT id FROM artifacts WHERE scope_id=? AND producer_session=? AND step_id=? AND name=? AND attempt=?", (scope_id, producer_session, sid, clean_name, att)).fetchone()
     replaced = row is not None
     if row is not None:
         art_id = int(row["id"])
-        conn.execute("UPDATE artifacts SET type=?, body=?, meta_json=?, git_tree_sha=?, created_ts=? WHERE id=?",
-                     (tv, body or "", meta_s, (git_tree_sha or "").strip(), now, art_id))
+        conn.execute("UPDATE artifacts SET type=?, body=?, meta_json=?, git_tree_sha=?, created_ts=? WHERE id=?", (tv, body or "", meta_s, (git_tree_sha or "").strip(), now, art_id))
     else:
-        art_id = int(conn.execute(
-            "INSERT INTO artifacts(scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (scope_id, sid, att, clean_name, tv, body or "", meta_s, (git_tree_sha or "").strip(), producer_session, now),
-        ).lastrowid or 0)
+        art_id = int(conn.execute("INSERT INTO artifacts(scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                  (scope_id, sid, att, clean_name, tv, body or "", meta_s, (git_tree_sha or "").strip(), producer_session, now)).lastrowid or 0)
     conn.commit()
     return {"id": art_id, "name": clean_name, "type": tv, "step_id": sid, "attempt": att, "replaced": replaced}
 
 def artifact_list(conn: sqlite3.Connection, scope_id: str, *, step_id: int | None = None,
                   attempt: int | None = None, type_value: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
     sql, params = "SELECT * FROM artifacts WHERE scope_id=?", [scope_id]
-    for col, val in (("step_id", int(step_id) if step_id is not None else None),
-                     ("attempt", int(attempt) if attempt is not None else None), ("type", type_value)):
+    for col, val in (("step_id", int(step_id) if step_id is not None else None), ("attempt", int(attempt) if attempt is not None else None), ("type", type_value)):
         if val is not None and val != "":
             sql, params = sql + f" AND {col}=?", [*params, val]
     return [dict(r) for r in conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, max(1, int(limit)))).fetchall()]

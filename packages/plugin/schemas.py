@@ -136,6 +136,7 @@ HIVE_SPAWN = {
             "acceptance_cmd": {"type": "string", "description": "Verification command."},
             "depends_on": {"type": "array", "items": {"type": "integer"}, "description": "Prerequisite step ids."},
             "model_tier": {"type": "string", "description": "Optional tier key in swarm_model_tiers."},
+            "requires_verdict": {"type": "boolean", "description": "Require independent verifier PASS (default true on Tier B/C)."},
             "durable": {"type": "boolean", "description": "Bridge step to Kanban board."},
         },
         "required": ["role_profile", "objective"],
@@ -144,13 +145,14 @@ HIVE_SPAWN = {
 
 HIVE_WAKE = {
     "name": "hive_wake",
-    "description": "Control a member directly: steer (live inject), continue (resume idle), cancel, or retire.",
+    "description": "Control or wait on a member: steer, continue, cancel, retire, or wait for completion.",
     "parameters": {
         "type": "object",
         "properties": {
-            "target": {"type": "string", "description": "Member name, child_session, or step_id."},
-            "action": {"type": "string", "description": "steer | continue | cancel | retire."},
+            "target": {"type": "string", "description": "Member name, child_session, step_id, or '*' for wait."},
+            "action": {"type": "string", "description": "steer | continue | cancel | retire | wait."},
             "message": {"type": "string", "description": "Instruction or reason."},
+            "timeout_s": {"type": "integer", "description": "For wait: timeout in seconds (1-60, default 30)."},
             "scope_id": {"type": "string", "description": "Explicit scope id."},
         },
         "required": ["target", "action"],

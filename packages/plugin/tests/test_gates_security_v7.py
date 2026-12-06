@@ -286,3 +286,36 @@ def test_budget_ceiling_and_block_message_keys(env):
     blk = init._on_pre_tool_call(tool_name="delegate_task", args={"goal": "overflow"}, session_id="coord")
     assert blk is not None and blk.get("action") == "block"
     assert "?/?" not in blk["message"], f"Budget block printed unparsed '?/?': {blk['message']}"
+
+
+def test_p0_1_p1_4_cross_task_id_correlation_no_leak_and_python_c_precision(env):
+    _, conn = env
+    init._TERMINAL_OUTPUTS.clear()
+    root = "sw_py_c"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="PyC", scope_id=root)
+    bus.roster_upsert(conn, root, "coder_1", role_name="coder-1", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, root, "ver_1", role_name="ver-1", role_profile="verifier", parent_session="coord")
+    st = bus.step_create(conn, root, name="feat", role_profile="coder", requires_verdict=1)
+    bus.step_claim_cas(conn, root, "coder_1", role_name="coder-1")
+
+    # P1-4: read-only python -c with '>=' comparison allowed for verifier, mutating python -c blocked
+    ro_cmd = 'python -c "assert 2 >= 1"'
+    mut_cmd = "python -c \"open('x.txt','w').write('y')\""
+    assert init._on_pre_tool_call(tool_name="terminal", args={"command": ro_cmd}, session_id="ver_1") is None
+    blk_mut = init._on_pre_tool_call(tool_name="terminal", args={"command": mut_cmd}, session_id="ver_1")
+    assert blk_mut is not None and blk_mut.get("action") == "block"
+
+    # P0-1 + P1-4: transform_terminal_output(task_id='default') correlates with post_tool_call(task_id='t1') via tool_call_id
+    # and records read-only python -c as valid evidence with 0 _TERMINAL_OUTPUTS leak!
+    init._on_transform_terminal_output(command=ro_cmd, output="ok", returncode=0, task_id="default", tool_call_id="cid_cross_1")
+    init._on_post_tool_call(
+        tool_name="terminal",
+        args={"command": ro_cmd},
+        result='{"output": "ok"}',
+        task_id="t1",
+        session_id="coder_1",
+        tool_call_id="cid_cross_1",
+        status="ok",
+    )
+    assert len(init._TERMINAL_OUTPUTS) == 0
+    assert bus.gate_eval(conn, root, st)["evidence_ok"] is True

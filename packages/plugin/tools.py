@@ -364,14 +364,12 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                         (time.time(), scope_id, int(step_id)),
                     )
                     conn.commit()
-            loop_res = _driver.on_step_completed(ctx, conn, scope_id, step_id)
             return _ok(
                 scope_id=scope_id,
                 step_id=step_id,
                 target_step_id=target_step_id,
                 verdict=verdict_val,
                 verdict_result=vres,
-                loop=loop_res,
             )
 
         status_map = {"completed": "done", "complete": "done", "ok": "done", "success": "done"}
@@ -398,17 +396,12 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             return json.dumps({**sres, "scope_id": scope_id, "step_id": step_id})
 
         final_status = sres.get("status", status_norm) if isinstance(sres, dict) else status_norm
-        loop_res: dict[str, Any] = {}
-        if final_status in ("done", "waiting"):
-            loop_res = _driver.on_step_completed(ctx, conn, scope_id, step_id)
-
         return _ok(
             scope_id=scope_id,
             step_id=step_id,
             status=final_status,
             git_tree_sha=tree_sha,
             submit=sres,
-            loop=loop_res,
         )
     except ValueError as exc:
         return _fail(str(exc))
@@ -774,6 +767,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 open_kwargs["scope_id"] = explicit_scope_id
 
             scope = _bus.scope_open(conn, **open_kwargs)
+            _driver.remember_scope_owner(root_swarm_id)
             return json.dumps({"ok": True, **scope}) if isinstance(scope, dict) else _ok(scope=scope)
 
         scope_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
@@ -786,6 +780,9 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 raw_steps = json.loads(raw_steps)
             if not isinstance(raw_steps, list) or not raw_steps:
                 return _fail("steps must be a non-empty list of step specs")
+            scope_row = _bus.scope_get(conn, scope_id) or {}
+            scope_tier = str(scope_row.get("tier") or "B").upper()
+            _driver.remember_scope_owner(str(scope_row.get("root_swarm_id") or scope_id))
             created: list[dict[str, Any]] = []
             name_to_id: dict[str, int] = {}
             for idx, item in enumerate(raw_steps):
@@ -805,6 +802,11 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                         deps.append(name_to_id[dep])
                     elif isinstance(dep, str) and dep.isdigit():
                         deps.append(int(dep))
+                canon_role = _driver.get_role_profile(role_profile).name
+                if "requires_verdict" in item and item["requires_verdict"] is not None:
+                    req_verdict = bool(item["requires_verdict"])
+                else:
+                    req_verdict = scope_tier in ("B", "C") and canon_role in ("coder", "documenter")
                 sid = _driver._create_step(
                     conn,
                     scope_id,
@@ -814,12 +816,11 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                     allowed_paths=allowed_paths,
                     acceptance_cmd=acceptance_cmd,
                     depends_on=deps,
-                    requires_verdict=bool(item.get("requires_verdict")),
+                    requires_verdict=req_verdict,
                 )
                 name_to_id[sname] = sid
                 created.append({"step_id": sid, "name": sname, "role_profile": role_profile, "depends_on": deps})
 
-            scope_row = _bus.scope_get(conn, scope_id) or {}
             existing_plan = _driver._json_loads(scope_row.get("plan_json"), {})
             existing_plan["steps"] = created
             conn.execute(
@@ -969,7 +970,15 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         model_tier = _text(args.get("model_tier"), "model_tier", limit=32).strip()
         durable = bool(args.get("durable"))
 
+        scope_row = _bus.scope_get(conn, scope_id) or {}
+        scope_tier = str(scope_row.get("tier") or "B").upper()
+        _driver.remember_scope_owner(str(scope_row.get("root_swarm_id") or scope_id))
+
         if not step_id:
+            if "requires_verdict" in args and args["requires_verdict"] is not None:
+                req_verdict = bool(args["requires_verdict"])
+            else:
+                req_verdict = scope_tier in ("B", "C") and profile.name in ("coder", "documenter")
             step_id = _driver._create_step(
                 conn,
                 scope_id,
@@ -979,6 +988,7 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 allowed_paths=allowed_paths,
                 acceptance_cmd=acceptance_cmd,
                 depends_on=depends_on,
+                requires_verdict=req_verdict,
                 lane_key=lane_name,
                 extra_packet={"model_tier": model_tier, "durable": durable},
             )
@@ -1017,8 +1027,9 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         message = _text(args.get("message") or args.get("reason"), "message", limit=2000).strip()
         if not target or not action:
             return _fail("target and action are required")
+        timeout_s = _int(args.get("timeout_s"), 30, low=1, high=60)
         ctx = kwargs.get("ctx") or get_ctx()
-        res = _driver.wake_member(ctx, conn, scope_id, target, action, message=message)
+        res = _driver.wake_member(ctx, conn, scope_id, target, action, message=message, timeout_s=timeout_s)
         return json.dumps(res)
     except ValueError as exc:
         return _fail(str(exc))
