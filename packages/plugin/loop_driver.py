@@ -475,12 +475,30 @@ def _is_concrete_path(pattern: str) -> bool:
     return bool(pattern) and not any(ch in pattern for ch in "*?[]")
 
 
+def _release_prebound_claims(conn: Any, scope_id: str, pre_holder: str, bound_claims: list[str]) -> int:
+    """Release temporary step:<id> claims if a launch failed before child_session bound."""
+    if not bound_claims or not pre_holder.startswith("step:"):
+        return 0
+    fn = getattr(_bus, "claim_release_all", None)
+    if callable(fn):
+        try:
+            return int(fn(conn, scope_id, pre_holder))
+        except Exception as exc:
+            logger.debug("bus.claim_release_all fallback: %s", exc)
+    cur = conn.execute(
+        "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+        (scope_id, pre_holder),
+    )
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
 def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: Any) -> dict:
     """Validate budget & dependencies, pre-bind claims, compile packet, and launch step."""
     scope = _bus.scope_get(conn, scope_id)
     if not scope:
         return {"ok": False, "error": f"scope {scope_id!r} not found"}
-    if scope.get("state") == "closed" or scope.get("closed_ts"):
+    if scope.get("state") in ("closed", "closing") or scope.get("closed_ts"):
         return {"ok": False, "error": f"scope {scope_id!r} is closed"}
 
     step = _step_fetch(conn, scope_id, step_id)
@@ -578,7 +596,23 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         "attempt": next_attempt,
     }
 
-    lifecycle = getattr(ctx, "subagent_lifecycle", None) if ctx is not None else None
+    if ctx is None:
+        return {
+            "ok": True,
+            "launched": False,
+            "mode": "spec_only",
+            "scope_id": scope_id,
+            "step_id": step_id,
+            "role_profile": profile.name,
+            "lane_key": lane_key,
+            "allowed_toolsets": list(toolsets),
+            "bound_claims": bound_claims,
+            "launch_spec": launch_spec,
+            **({"kanban": durable_info} if durable_info else {}),
+        }
+
+    launch_errors: list[str] = []
+    lifecycle = getattr(ctx, "subagent_lifecycle", None)
     if lifecycle is not None and SubagentLaunchRequest is not None:
         corr_id = f"hive:{scope_id}:{step_id}:a{next_attempt}:{int(time.time() * 1000)}"
         req = SubagentLaunchRequest(
@@ -622,52 +656,61 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             }
         except SubagentLifecycleError as exc:
             logger.debug("subagent_lifecycle.launch fallback (%s): %s", scope_id, exc)
+            launch_errors.append(f"subagent_lifecycle: {exc}")
         except Exception as exc:
             logger.warning("subagent_lifecycle.launch error (%s): %s", scope_id, exc)
+            launch_errors.append(f"subagent_lifecycle: {exc}")
+    else:
+        launch_errors.append("subagent_lifecycle unavailable")
 
-    if ctx is not None and hasattr(ctx, "dispatch_tool"):
+    dispatch_fn = getattr(ctx, "dispatch_tool", None)
+    if callable(dispatch_fn):
         try:
-            raw = ctx.dispatch_tool(
+            raw = dispatch_fn(
                 "delegate_task",
                 {"tasks": [{"goal": goal_text, "context": work_packet}]},
             )
             parsed = _json_loads(raw, {})
-            subagent_id = str(parsed.get("subagent_id") or "")
-            if not subagent_id and isinstance(parsed.get("tasks"), list) and parsed["tasks"]:
-                subagent_id = str(parsed["tasks"][0].get("subagent_id") or "")
-            if subagent_id:
-                conn.execute(
-                    "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
-                    (subagent_id, lane_key, scope_id, int(step_id)),
-                )
-                conn.commit()
-            return {
-                "ok": True,
-                "launched": True,
-                "mode": "delegate_task",
-                "scope_id": scope_id,
-                "step_id": step_id,
-                "subagent_id": subagent_id or None,
-                "role_profile": profile.name,
-                "lane_key": lane_key,
-                "allowed_toolsets": list(toolsets),
-                "bound_claims": bound_claims,
-                "delegate_result": parsed or raw,
-                **({"kanban": durable_info} if durable_info else {}),
-            }
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                launch_errors.append(f"delegate_task: {parsed.get('error') or 'failed'}")
+            else:
+                subagent_id = str(parsed.get("subagent_id") or "")
+                if not subagent_id and isinstance(parsed.get("tasks"), list) and parsed["tasks"]:
+                    subagent_id = str(parsed["tasks"][0].get("subagent_id") or "")
+                if subagent_id:
+                    conn.execute(
+                        "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
+                        (subagent_id, lane_key, scope_id, int(step_id)),
+                    )
+                    conn.commit()
+                return {
+                    "ok": True,
+                    "launched": True,
+                    "mode": "delegate_task",
+                    "scope_id": scope_id,
+                    "step_id": step_id,
+                    "subagent_id": subagent_id or None,
+                    "role_profile": profile.name,
+                    "lane_key": lane_key,
+                    "allowed_toolsets": list(toolsets),
+                    "bound_claims": bound_claims,
+                    "delegate_result": parsed or raw,
+                    **({"kanban": durable_info} if durable_info else {}),
+                }
         except Exception as exc:
-            return {"ok": False, "error": f"delegate_task failed: {exc}", "launch_spec": launch_spec}
+            launch_errors.append(f"delegate_task: {exc}")
+    else:
+        launch_errors.append("delegate_task unavailable")
 
+    _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
     return {
-        "ok": True,
+        "ok": False,
         "launched": False,
-        "mode": "launch_spec",
+        "error": "; ".join(launch_errors) or "no live launch path available",
         "scope_id": scope_id,
         "step_id": step_id,
         "role_profile": profile.name,
         "lane_key": lane_key,
-        "allowed_toolsets": list(toolsets),
-        "bound_claims": bound_claims,
         "launch_spec": launch_spec,
         **({"kanban": durable_info} if durable_info else {}),
     }
@@ -953,12 +996,121 @@ def _has_open_escalation(step: dict) -> bool:
     return isinstance(esc, dict) and esc.get("state") == "open"
 
 
+def _mark_step_terminal(conn: Any, scope_id: str, step_id: int, status: str) -> None:
+    fn = getattr(_bus, "step_mark_done", None)
+    if callable(fn):
+        try:
+            fn(conn, scope_id, step_id, status=status)
+            return
+        except TypeError:
+            fn(conn, scope_id, step_id)
+            return
+        except Exception as exc:
+            logger.debug("bus.step_mark_done fallback: %s", exc)
+    conn.execute(
+        "UPDATE steps SET status = ?, ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
+        (status, time.time(), scope_id, int(step_id)),
+    )
+    conn.commit()
+
+
+def _crashed_verifier_count(conn: Any, scope_id: str, target_step_id: int, target_attempt: int) -> int:
+    rows = conn.execute(
+        "SELECT work_packet_json FROM steps WHERE scope_id = ? AND role_profile = 'verifier' AND status = 'skipped'",
+        (scope_id,),
+    ).fetchall()
+    count = 0
+    for r in rows:
+        pkt = _json_loads(r["work_packet_json"], {})
+        tid = int(pkt.get("verify_of_step") or pkt.get("target_step_id") or 0)
+        tatt = int(pkt.get("verify_of_attempt") or 1)
+        if tid == int(target_step_id) and tatt == int(target_attempt):
+            count += 1
+    return count
+
+
+def _escalate_freeze(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    step_id: int,
+    attempt: int,
+    max_attempts: int,
+    reason: str,
+    retry_res: dict,
+) -> dict:
+    scope_id = str(scope["scope_id"])
+    parent_scope_id = scope.get("parent_scope_id")
+    freeze_msg = (
+        f"[2-Fail Freeze] scope={scope_id} step={step_id} froze after {attempt}/{max_attempts} "
+        f"attempts: {_clip(reason, 250)}"
+    )
+    if parent_scope_id:
+        _bus.post_msg(
+            conn,
+            parent_scope_id,
+            sender_session=scope.get("owner_session") or scope_id,
+            sender_name=scope_id,
+            kind="need_decision",
+            body=freeze_msg,
+        )
+        parent_scope = _bus.scope_get(conn, str(parent_scope_id))
+        if parent_scope and parent_scope.get("owner_session"):
+            _notify_parent(ctx, parent_scope, freeze_msg)
+    _notify_parent(ctx, scope, freeze_msg)
+    return {
+        "ok": True,
+        "action": "frozen_escalated",
+        "scope_id": scope_id,
+        "step_id": int(step_id),
+        "retry": retry_res,
+    }
+
+
+def _retry_or_freeze_coder(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    target_step_id: int,
+    reason: str,
+    *,
+    failure_delta: str,
+    attempt_hint: int = 1,
+) -> dict:
+    scope_id = str(scope["scope_id"])
+    retry_res = _bus.step_retry_or_freeze(conn, scope_id, target_step_id, reason)
+    frozen = bool(
+        retry_res.get("action") == "freeze"
+        or retry_res.get("frozen")
+        or retry_res.get("escalated")
+        or retry_res.get("status") == "waiting"
+    )
+    if not frozen:
+        conn.execute(
+            "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
+            (scope_id, int(target_step_id)),
+        )
+        _update_step_packet(conn, scope_id, int(target_step_id), {"failure_delta": failure_delta})
+        spawn_res = spawn_step(ctx, conn, scope_id, int(target_step_id))
+        return {
+            "ok": True,
+            "action": "retried_coder",
+            "scope_id": scope_id,
+            "step_id": int(target_step_id),
+            "retry": retry_res,
+            "spawn": spawn_res,
+        }
+    max_attempts = int(retry_res.get("max_attempts") or 2)
+    att = int(retry_res.get("attempt") or attempt_hint)
+    return _escalate_freeze(ctx, conn, scope, target_step_id, att, max_attempts, reason, retry_res)
+
+
 def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     """Deterministic Python outer loop driven by subagent_stop / hive_submit."""
     scope = _bus.scope_get(conn, scope_id)
     if not scope:
         return {"ok": False, "error": f"scope {scope_id!r} not found"}
-    if scope.get("state") == "closed" or scope.get("closed_ts"):
+    if scope.get("state") in ("closed", "closing") or scope.get("closed_ts"):
         return {"ok": True, "action": "noop", "reason": "scope_closed"}
 
     step = _step_fetch(conn, scope_id, step_id)
@@ -971,7 +1123,19 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     attempt = max(1, int(step.get("attempt") or 1))
     packet = _json_loads(step.get("work_packet_json"), {})
 
-    # 1. Tier B/C coder/documenter submitted (done or waiting on requires_verdict) -> auto-create & spawn fresh verifier
+    # 1a. Crashed coder/documenter -> retry or 2-Fail Freeze (Defect #1)
+    if role in ("coder", "documenter") and status == "failed":
+        return _retry_or_freeze_coder(
+            ctx,
+            conn,
+            scope,
+            int(step_id),
+            "worker_crashed",
+            failure_delta="Previous worker crashed or exited with failure without submitting (worker_crashed).",
+            attempt_hint=attempt,
+        )
+
+    # 1b. Tier B/C coder/documenter submitted (done or waiting on requires_verdict) -> auto-create & spawn fresh verifier
     if (
         role in ("coder", "documenter")
         and status in ("done", "waiting")
@@ -993,6 +1157,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 lane_key=f"verify-{step_id}-a{attempt}",
                 extra_packet={
                     "verify_of_step": int(step_id),
+                    "target_step_id": int(step_id),
                     "verify_of_attempt": int(attempt),
                     "coder_session": step.get("child_session") or "",
                 },
@@ -1007,11 +1172,56 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 "spawn": spawn_res,
             }
 
-    # 2. Verifier completed -> handle PASS vs FAIL (retry or 2-Fail Freeze)
+    # 2. Verifier completed or crashed -> handle crash replacement, PASS, or FAIL (retry / 2-Fail Freeze)
     if role == "verifier":
-        target_step_id = int(packet.get("verify_of_step") or 0)
+        target_step_id = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
         target_attempt = int(packet.get("verify_of_attempt") or 1)
-        if target_step_id:
+        if status == "failed":
+            # Defect #2: mark crashed verifier terminal ('skipped') so it never blocks Refinery or scope_close
+            _mark_step_terminal(conn, scope_id, int(step_id), "skipped")
+            if target_step_id:
+                target_step = _step_fetch(conn, scope_id, target_step_id)
+                max_v_attempts = max(1, int((target_step or {}).get("max_attempts") or 2))
+                crashed_count = _crashed_verifier_count(conn, scope_id, target_step_id, target_attempt)
+                if crashed_count < max_v_attempts:
+                    t_pkt = _json_loads((target_step or {}).get("work_packet_json"), {})
+                    v_step_id = _create_step(
+                        conn,
+                        scope_id,
+                        name=f"verify-{(target_step or {}).get('lane_key') or target_step_id}",
+                        role_profile="verifier",
+                        objective=(
+                            f"Independently verify step {target_step_id} ({(target_step or {}).get('lane_key') or target_step_id}) "
+                            f"attempt {target_attempt} (replacement after verifier crash). Run acceptance checks and submit PASS or FAIL."
+                        ),
+                        acceptance_cmd=str((target_step or {}).get("evidence_cmd") or t_pkt.get("acceptance_cmd") or ""),
+                        lane_key=f"verify-{target_step_id}-a{target_attempt}-r{crashed_count + 1}",
+                        extra_packet={
+                            "verify_of_step": target_step_id,
+                            "target_step_id": target_step_id,
+                            "verify_of_attempt": target_attempt,
+                            "coder_session": (target_step or {}).get("child_session") or "",
+                        },
+                    )
+                    spawn_res = spawn_step(ctx, conn, scope_id, v_step_id)
+                    return {
+                        "ok": True,
+                        "action": "replaced_crashed_verifier",
+                        "scope_id": scope_id,
+                        "verified_step_id": target_step_id,
+                        "verifier_step_id": v_step_id,
+                        "spawn": spawn_res,
+                    }
+                return _retry_or_freeze_coder(
+                    ctx,
+                    conn,
+                    scope,
+                    target_step_id,
+                    "verifier_crashed",
+                    failure_delta="Verification crashed repeatedly (verifier_crashed); re-verify/re-submit.",
+                    attempt_hint=target_attempt,
+                )
+        elif target_step_id:
             verdict_art = _latest_verdict_for(conn, scope_id, target_step_id, target_attempt)
             verdict_val = ""
             reason = ""
@@ -1019,90 +1229,53 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 meta = _json_loads(verdict_art.get("meta_json"), {})
                 verdict_val = str(meta.get("verdict") or verdict_art.get("name") or "").upper()
                 reason = str(verdict_art.get("body") or "")
-            if status == "failed" or "FAIL" in verdict_val:
-                retry_res = _bus.step_retry_or_freeze(
-                    conn, scope_id, target_step_id, reason or "verifier failed"
+            if "FAIL" in verdict_val:
+                return _retry_or_freeze_coder(
+                    ctx,
+                    conn,
+                    scope,
+                    target_step_id,
+                    reason or "verifier failed",
+                    failure_delta=reason or "Previous verifier attempt failed.",
+                    attempt_hint=target_attempt,
                 )
-                frozen = bool(
-                    retry_res.get("frozen")
-                    or retry_res.get("escalated")
-                    or retry_res.get("status") == "waiting"
-                )
-                if not frozen:
-                    # Auto-spawn fresh coder with failure delta
-                    conn.execute(
-                        "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
-                        (scope_id, target_step_id),
-                    )
-                    _update_step_packet(
-                        conn,
-                        scope_id,
-                        target_step_id,
-                        {"failure_delta": reason or "Previous verifier attempt failed."},
-                    )
-                    spawn_res = spawn_step(ctx, conn, scope_id, target_step_id)
-                    return {
-                        "ok": True,
-                        "action": "retried_coder",
-                        "scope_id": scope_id,
-                        "step_id": target_step_id,
-                        "retry": retry_res,
-                        "spawn": spawn_res,
-                    }
-                # 2-Fail Freeze: escalate up 1 scope and wake parent
-                parent_scope_id = scope.get("parent_scope_id")
-                freeze_msg = (
-                    f"[2-Fail Freeze] scope={scope_id} step={target_step_id} froze after {target_attempt} "
-                    f"failed verification attempts: {_clip(reason, 250)}"
-                )
-                if parent_scope_id:
-                    _bus.post_msg(
-                        conn,
-                        parent_scope_id,
-                        sender_session=scope.get("owner_session") or scope_id,
-                        sender_name=scope_id,
-                        kind="need_decision",
-                        body=freeze_msg,
-                    )
-                _notify_parent(ctx, scope, freeze_msg)
-                return {
-                    "ok": True,
-                    "action": "frozen_escalated",
-                    "scope_id": scope_id,
-                    "step_id": target_step_id,
-                    "retry": retry_res,
-                }
 
-    # 3. Check if all steps in scope are terminal (done/skipped)
+    # 3. Check if all steps in scope are terminal (done/skipped) using atomic CAS helpers (Defect #5)
     steps = _steps_in_scope(conn, scope_id)
     open_steps = [s for s in steps if s.get("status") not in ("done", "skipped")]
     if not open_steps and steps:
-        has_refinery = any(s.get("role_profile") == "refinery" for s in steps)
-        has_deltas = (
-            conn.execute(
-                "SELECT 1 FROM artifacts a JOIN steps st ON st.scope_id = a.scope_id AND st.step_id = a.step_id "
-                "WHERE a.scope_id = ? AND a.type = 'delta' AND st.role_profile IN ('coder', 'documenter') LIMIT 1",
-                (scope_id,),
-            ).fetchone()
-            is not None
-        )
-        if tier in ("B", "C") and has_deltas and not has_refinery:
-            ref_id = _create_step(
-                conn,
-                scope_id,
-                name="refinery-integrate",
-                role_profile="refinery",
-                objective=f"Integrate verified changes for scope {scope_id} and run final suite.",
-                acceptance_cmd=str(_json_loads(scope.get("vision_anchor_json"), {}).get("acceptance") or ""),
-                lane_key="refinery",
-            )
-            spawn_res = spawn_step(ctx, conn, scope_id, ref_id)
+        if tier in ("B", "C"):
+            claim_ref_fn = getattr(_bus, "scope_claim_refinery", None)
+            if callable(claim_ref_fn):
+                ref_id = claim_ref_fn(
+                    conn,
+                    scope_id,
+                    work_packet={
+                        "objective": f"Integrate verified changes for scope {scope_id} and run final suite.",
+                        "acceptance_cmd": str(_json_loads(scope.get("vision_anchor_json"), {}).get("acceptance") or ""),
+                        "lane_key": "refinery",
+                    },
+                )
+            else:
+                ref_id = None
+            if ref_id:
+                spawn_res = spawn_step(ctx, conn, scope_id, int(ref_id))
+                return {
+                    "ok": True,
+                    "action": "spawned_refinery",
+                    "scope_id": scope_id,
+                    "refinery_step_id": int(ref_id),
+                    "spawn": spawn_res,
+                }
+
+        claim_dig_fn = getattr(_bus, "scope_claim_digest", None)
+        claimed_digest = bool(claim_dig_fn(conn, scope_id)) if callable(claim_dig_fn) else True
+        if not claimed_digest:
             return {
                 "ok": True,
-                "action": "spawned_refinery",
+                "action": "noop",
+                "reason": "digest_or_refinery_already_claimed",
                 "scope_id": scope_id,
-                "refinery_step_id": ref_id,
-                "spawn": spawn_res,
             }
 
         digest = _compile_scope_digest(conn, scope, steps)
@@ -1114,7 +1287,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     (scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts)
                 VALUES (?, 0, 1, ?, 'scope_digest', ?, '{}', '', ?, ?)
                 """,
-                (target_scope, f"digest:{scope_id}", digest, scope.get("owner_session") or scope_id, time.time()),
+                (target_scope, f"scope_digest:{scope_id}", digest, scope.get("owner_session") or scope_id, time.time()),
             )
             conn.commit()
         _notify_parent(ctx, scope, f"[Scope Ready] {digest}")

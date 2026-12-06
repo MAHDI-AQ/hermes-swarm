@@ -302,9 +302,9 @@ def scope_close(conn: sqlite3.Connection, scope_id: str, closed_by: str, *, summ
     scope = scope_get(conn, scope_id)
     if scope is None:
         raise ValueError(f"no such scope {scope_id!r}")
-    if scope["closed_ts"]:
+    if scope["closed_ts"] or scope.get("state") == "closed":
         return {"ok": True, "closed": True, "already": True, "scope_id": scope_id,
-                "closed_ts": float(scope["closed_ts"]), "closed_by": scope["closed_by"] or "", "summary": scope["summary"] or ""}
+                "closed_ts": float(scope["closed_ts"] or 0.0), "closed_by": scope["closed_by"] or "", "summary": scope["summary"] or ""}
     steps = step_list(conn, scope_id)
     open_steps, unverified = [], []
     for st in steps:
@@ -336,6 +336,48 @@ def scope_close(conn: sqlite3.Connection, scope_id: str, closed_by: str, *, summ
     return {"ok": True, "closed": True, "already": False, "scope_id": scope_id, "closed_ts": now,
             "closed_by": closed_by or "", "summary": final_summary, "digest": digest,
             "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified}
+
+def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None, depends_on: list[int] | None = None) -> int | None:
+    """Atomically claim and create the single refinery-integrate step for an open scope under BEGIN IMMEDIATE."""
+    def _op() -> int | None:
+        scope = scope_get(conn, scope_id)
+        if scope is None or scope.get("state") != "open":
+            return None
+        if conn.execute("SELECT 1 FROM steps WHERE scope_id=? AND status IN ('pending','active','waiting','failed') LIMIT 1", (scope_id,)).fetchone():
+            return None
+        if not conn.execute(
+            "SELECT 1 FROM artifacts a JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
+            " WHERE a.scope_id=? AND a.type='delta' AND lower(s.role_profile) IN ('coder','documenter') LIMIT 1",
+            (scope_id,),
+        ).fetchone():
+            return None
+        if conn.execute("SELECT 1 FROM steps WHERE scope_id=? AND lower(role_profile)='refinery' LIMIT 1", (scope_id,)).fetchone():
+            return None
+        cur = conn.execute(
+            "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts,"
+            " depends_on_json, work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key)"
+            " VALUES(?, 'refinery-integrate', 'refinery', 'lane', 'pending', 1, 2, ?, ?, 0, '', '', 'refinery')",
+            (scope_id, json.dumps([int(x) for x in (depends_on or [])]), _to_json(work_packet, "{}")),
+        )
+        return int(cur.lastrowid or 0)
+    return _run_immediate(conn, _op)
+
+def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
+    """Atomically flip an eligible scope from 'open' to 'closing' to prevent double-digest/double-wake."""
+    def _op() -> bool:
+        scope = scope_get(conn, scope_id)
+        if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
+            return False
+        if conn.execute("SELECT 1 FROM steps WHERE scope_id=? AND status IN ('pending','active','waiting','failed') LIMIT 1", (scope_id,)).fetchone():
+            return False
+        parent_id = scope.get("parent_scope_id")
+        if parent_id and conn.execute(
+            "SELECT 1 FROM artifacts WHERE scope_id=? AND type='scope_digest' AND name=? LIMIT 1",
+            (parent_id, f"scope_digest:{scope_id}"),
+        ).fetchone():
+            return False
+        return conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (scope_id,)).rowcount == 1
+    return bool(_run_immediate(conn, _op))
 
 
 # ── Steps ────────────────────────────────────────────────────────────────────
@@ -621,12 +663,9 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
 
 # ── Messages, Mentions & Bounded Inbox ───────────────────────────────────────
 def _roster_names(conn: sqlite3.Connection, scope_id: str) -> dict[str, str]:
-    return {
-        str(r["role_name"] or "").strip().lower(): str(r["child_session"])
-        for r in conn.execute("SELECT role_name, child_session FROM roster WHERE scope_id=? AND state!='retired'", (scope_id,))
-        if (r["role_name"] or "").strip()
-    }
-
+    return {str(r["role_name"] or "").strip().lower(): str(r["child_session"])
+            for r in conn.execute("SELECT role_name, child_session FROM roster WHERE scope_id=? AND state!='retired'", (scope_id,))
+            if (r["role_name"] or "").strip()}
 
 def parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, str]:
     """Extract (sessions, broadcast, channel) from @name, @group, @all, @#channel."""
@@ -655,12 +694,8 @@ def parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, s
             found.extend(sid for n, sid in names.items() if n.startswith(token + "-") and n[len(token) + 1 :].isdigit())
     return list(dict.fromkeys(found)), broadcast, channel
 
-
-def post_msg(
-    conn: sqlite3.Connection, scope_id: str, sender_session: str, sender_name: str, kind: str, body: str,
-    *, to_session: str | None = None, channel: str = DEFAULT_CHANNEL,
-    verdict_of_step: int = 0, verdict_of_attempt: int = 0,
-) -> int:
+def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sender_name: str, kind: str, body: str,
+             *, to_session: str | None = None, channel: str = DEFAULT_CHANNEL, verdict_of_step: int = 0, verdict_of_attempt: int = 0) -> int:
     if kind not in MESSAGE_KINDS:
         raise ValueError(f"kind must be one of {', '.join(MESSAGE_KINDS)}")
     body = (body or "").strip()
@@ -677,57 +712,40 @@ def post_msg(
     if target:
         root = scope_get(conn, str(scope["root_swarm_id"]))
         owners = {scope.get("owner_session") or "", (root.get("owner_session") or "") if root else ""}
-        if target not in owners and conn.execute(
-            "SELECT 1 FROM roster WHERE scope_id=? AND child_session=? AND state!='retired'", (scope_id, target)
-        ).fetchone() is None:
+        if target not in owners and conn.execute("SELECT 1 FROM roster WHERE scope_id=? AND child_session=? AND state!='retired'", (scope_id, target)).fetchone() is None:
             raise ValueError(f"addressee {target!r} is not a live member of scope {scope_id!r}")
-
     now = _now()
     msg_id = int(conn.execute(
-        "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session,"
-        " channel, verdict_of_step, verdict_of_attempt, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (scope_id, sender_session or "", (sender_name or "")[:80], kind, body, target, chan,
-         int(verdict_of_step or 0), int(verdict_of_attempt or 0), now),
+        "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session, channel, verdict_of_step, verdict_of_attempt, ts)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (scope_id, sender_session or "", (sender_name or "")[:80], kind, body, target, chan, int(verdict_of_step or 0), int(verdict_of_attempt or 0), now),
     ).lastrowid or 0)
-    conn.execute("DELETE FROM messages WHERE scope_id=? AND id NOT IN (SELECT id FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT ?)",
-                 (scope_id, scope_id, RETAIN_MESSAGES))
+    conn.execute("DELETE FROM messages WHERE scope_id=? AND id NOT IN (SELECT id FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT ?)", (scope_id, scope_id, RETAIN_MESSAGES))
     if sender_session:
         conn.execute("UPDATE roster SET last_seen_ts=? WHERE scope_id=? AND child_session=?", (now, scope_id, sender_session))
     conn.commit()
     return msg_id
 
-
 def mark_steer_delivered(conn: sqlite3.Connection, scope_id: str, msg_ids: list[int]) -> int:
     if not msg_ids:
         return 0
-    cur = conn.execute(
-        f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?)"
-        f" WHERE scope_id=? AND kind='steer' AND id IN ({','.join('?' * len(msg_ids))})",
-        (_now(), scope_id, *[int(x) for x in msg_ids]),
-    )
+    cur = conn.execute(f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?) WHERE scope_id=? AND kind='steer' AND id IN ({','.join('?' * len(msg_ids))})",
+                       (_now(), scope_id, *[int(x) for x in msg_ids]))
     conn.commit()
     return int(cur.rowcount or 0)
 
-
-_UNREAD_FILTER = """
-  m.scope_id=? AND m.sender_session!=?
-  AND (m.to_session IS NULL OR m.to_session='' OR m.to_session=?)
-  AND ((m.kind='steer' AND m.steer_delivered_ts IS NULL)
-       OR (m.kind!='steer' AND m.id > COALESCE((
-           SELECT MAX(c.last_read) FROM cursors c
-           WHERE c.scope_id=m.scope_id AND c.child_session=? AND (c.channel='*' OR c.channel=m.channel)), 0)))
-"""
-
+_UNREAD_FILTER = (
+    "m.scope_id=? AND m.sender_session!=? AND (m.to_session IS NULL OR m.to_session='' OR m.to_session=?) "
+    "AND ((m.kind='steer' AND m.steer_delivered_ts IS NULL) OR (m.kind!='steer' AND m.id > COALESCE(("
+    "SELECT MAX(c.last_read) FROM cursors c WHERE c.scope_id=m.scope_id AND c.child_session=? AND (c.channel='*' OR c.channel=m.channel)), 0)))"
+)
 
 def head_seq(conn: sqlite3.Connection, scope_id: str) -> int:
     row = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE scope_id=?", (scope_id,)).fetchone()
     return int(row["n"]) if row else 0
 
-
-def inbox_bounded(
-    conn: sqlite3.Connection, scope_id: str, session_id: str, *, since_seq: int = 0,
-    channel: str = DEFAULT_CHANNEL, limit: int = 10, advance: bool = True, preview_chars: int = PREVIEW_BODY_CHARS,
-) -> dict[str, Any]:
+def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, since_seq: int = 0,
+                  channel: str = DEFAULT_CHANNEL, limit: int = 10, advance: bool = True, preview_chars: int = PREVIEW_BODY_CHARS) -> dict[str, Any]:
     """Bounded inbox read: defaults limit=10, per-channel cursor, steer_delivered_ts isolation."""
     lim = max(1, min(int(limit or 10), 50))
     raw_ch = (channel or "").strip()
@@ -750,19 +768,13 @@ def inbox_bounded(
             steer_ids.append(int(d["id"]))
         else:
             max_non_steer = max(max_non_steer, int(d["id"]))
-
     if advance and msgs:
         if max_non_steer:
-            conn.execute(
-                "INSERT INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, ?, ?)"
-                " ON CONFLICT(scope_id, child_session, channel) DO UPDATE SET last_read=MAX(cursors.last_read, excluded.last_read)",
-                (scope_id, session_id, chan or CURSOR_ALL, max_non_steer),
-            )
+            conn.execute("INSERT INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, ?, ?) ON CONFLICT(scope_id, child_session, channel) DO UPDATE SET last_read=MAX(cursors.last_read, excluded.last_read)",
+                         (scope_id, session_id, chan or CURSOR_ALL, max_non_steer))
         if steer_ids:
-            conn.execute(
-                f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?) WHERE scope_id=? AND id IN ({','.join('?' * len(steer_ids))})",
-                (_now(), scope_id, *steer_ids),
-            )
+            conn.execute(f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?) WHERE scope_id=? AND id IN ({','.join('?' * len(steer_ids))})",
+                         (_now(), scope_id, *steer_ids))
         conn.commit()
     return {"messages": msgs, "count": len(msgs), "has_more": has_more, "channel": chan or CURSOR_ALL, "head_seq": head_seq(conn, scope_id)}
 
@@ -793,8 +805,7 @@ def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: 
             conn.commit()
     except sqlite3.OperationalError:
         pass
-    rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?",
-                        (scope_id, now, session_id)).fetchall()
+    rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?", (scope_id, now, session_id)).fetchall()
     labels = {m["child_session"]: (m.get("role_name") or m["child_session"][-8:]) for m in roster_list(conn, scope_id)}
     conflicts, seen = [], set()
     for r in rows:
@@ -803,43 +814,31 @@ def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: 
             if _paths_overlap(req, held) and (held, str(r["holder_session"])) not in seen:
                 seen.add((held, str(r["holder_session"])))
                 conflicts.append({"item": r["item"], "requested": req, "holder": r["holder_session"], "holder_session": r["holder_session"],
-                                  "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1),
-                                  "expires_in": max(0, int(float(r["expires_ts"]) - now))})
+                                  "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))})
     return conflicts
-
 
 def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL) -> dict[str, Any]:
     norm_item = normalize_claim_item(item)
     if not norm_item or not holder_session:
         raise ValueError("item and holder_session are required")
     ttl_clamped = max(1, min(int(ttl), MAX_CLAIM_TTL))
-
     def _op() -> dict[str, Any]:
         now = _now()
         expires = now + ttl_clamped
         _sweep_expired_claims(conn, scope_id, now)
-        for r in conn.execute(
-            "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?",
-            (scope_id, now, holder_session),
-        ).fetchall():
+        for r in conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?", (scope_id, now, holder_session)).fetchall():
             if _paths_overlap(norm_item, normalize_claim_item(str(r["item"]))):
                 return {"ok": False, "item": norm_item, "held_by": r["holder_session"], "conflict_item": r["item"],
                         "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))}
-
-        existing = conn.execute("SELECT holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?",
-                                (scope_id, norm_item)).fetchone()
+        existing = conn.execute("SELECT holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
         if existing is None:
-            conn.execute("INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts) VALUES(?, ?, ?, 1, ?, ?, ?)",
-                         (scope_id, norm_item, holder_session, expires, now, now))
+            conn.execute("INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts) VALUES(?, ?, ?, 1, ?, ?, ?)", (scope_id, norm_item, holder_session, expires, now, now))
             return {"ok": True, "item": norm_item, "holder": holder_session, "lease_gen": 1, "expires_in": ttl_clamped}
         cur_gen = int(existing["lease_gen"] or 1)
         new_gen = (cur_gen + 1 if float(existing["expires_ts"]) <= now else cur_gen) if existing["holder_session"] == holder_session else (cur_gen if existing["holder_session"] == "" else cur_gen + 1)
-        conn.execute("UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
-                     (holder_session, new_gen, expires, now, now, scope_id, norm_item))
+        conn.execute("UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?", (holder_session, new_gen, expires, now, now, scope_id, norm_item))
         return {"ok": True, "item": norm_item, "holder": holder_session, "lease_gen": new_gen, "expires_in": ttl_clamped}
-
     return _run_immediate(conn, _op)
-
 
 def claim_release(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str) -> dict[str, Any]:
     norm_item = normalize_claim_item(item)
@@ -847,17 +846,17 @@ def claim_release(conn: sqlite3.Connection, scope_id: str, item: str, holder_ses
     conn.commit()
     return {"ok": True, "item": norm_item} if cur.rowcount else {"ok": False, "error": f"{item!r} is not held by you"}
 
+def claim_release_all(conn: sqlite3.Connection, scope_id: str, holder_session: str) -> int:
+    """Atomically release all claims held by holder_session in scope_id."""
+    if not (scope_id and holder_session):
+        return 0
+    return int(_run_immediate(conn, lambda: int(conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, holder_session)).rowcount or 0)))
 
 def claim_transfer(conn: sqlite3.Connection, scope_id: str, old_holder: str, new_holder: str) -> int:
     """Atomically transfer pre-bound claims (e.g. step:<id>) to a live child_session."""
     if not (scope_id and old_holder and new_holder) or old_holder == new_holder:
         return 0
-    def _op() -> int:
-        cur = conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?",
-                           (new_holder, _now(), scope_id, old_holder))
-        return int(cur.rowcount or 0)
-    return int(_run_immediate(conn, _op))
-
+    return int(_run_immediate(conn, lambda: int(conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (new_holder, _now(), scope_id, old_holder)).rowcount or 0)))
 
 def open_claims(conn: sqlite3.Connection, scope_id: str, *, sweep: bool = False) -> list[dict[str, Any]]:
     now = _now()
@@ -866,10 +865,7 @@ def open_claims(conn: sqlite3.Connection, scope_id: str, *, sweep: bool = False)
         conn.commit()
     rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' ORDER BY ts ASC", (scope_id, now)).fetchall()
     labels = {m["child_session"]: (m.get("role_name") or m["child_session"][-8:]) for m in roster_list(conn, scope_id)}
-    return [{"item": r["item"], "holder": r["holder_session"], "holder_session": r["holder_session"],
-             "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1),
-             "expires_in": max(0, int(float(r["expires_ts"]) - now))} for r in rows]
-
+    return [{"item": r["item"], "holder": r["holder_session"], "holder_session": r["holder_session"], "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))} for r in rows]
 
 # ── Budget & Escalations ─────────────────────────────────────────────────────
 def budget_check(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str) -> dict[str, Any]:
@@ -882,10 +878,8 @@ def budget_check(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str) ->
         tree_cap = int(root["max_members"] or 0) if (root and int(root["max_members"] or 0) > 0) else SWARM_MAX_MEMBERS
         scope_cap = int(scope["max_members"] or 0) if (scope and int(scope["max_members"] or 0) > 0) else tree_cap
         ok = tree_live < tree_cap and scope_live < scope_cap
-        return {"ok": ok, "allowed": ok, "root_swarm_id": root_swarm_id, "scope_id": scope_id,
-                "tree_live": tree_live, "tree_cap": tree_cap, "scope_live": scope_live, "scope_cap": scope_cap,
-                "pending": pending, "free": max(0, tree_cap - tree_live), "children_max": CHILDREN_MAX, "spawn_depth": DEPTH_LIMIT}
-
+        return {"ok": ok, "allowed": ok, "root_swarm_id": root_swarm_id, "scope_id": scope_id, "tree_live": tree_live, "tree_cap": tree_cap,
+                "scope_live": scope_live, "scope_cap": scope_cap, "pending": pending, "free": max(0, tree_cap - tree_live), "children_max": CHILDREN_MAX, "spawn_depth": DEPTH_LIMIT}
     return _run_immediate(conn, _op)
 
 

@@ -52,6 +52,14 @@ class FakePluginContext:
         self.injected.append((session_key, content))
         return True
 
+    def dispatch_tool(self, name, args=None, *, session_id=""):
+        args = args or {}
+        if name == "delegate_task":
+            return json.dumps({"ok": True, "subagent_id": "sub_e2e_delegated"})
+        if name in tools.TOOL_HANDLERS:
+            return tools.TOOL_HANDLERS[name](args, session_id=session_id)
+        return json.dumps({"ok": False, "error": f"unknown tool {name}"})
+
 
 def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -179,4 +187,6 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         assert api_tel["ok"] is True
         assert api_tel["totals"]["cost"] >= 0.0125
     finally:
+        tools.set_ctx(None)
+        init._PLUGIN_CTX = None
         bus.close_pooled(db)
