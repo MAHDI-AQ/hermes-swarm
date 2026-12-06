@@ -31,8 +31,10 @@ never crash the agent loop.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -137,17 +139,40 @@ _SWARM_REF_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
 # Mutating terminal detection: strip safe fd-duplication (e.g. 2>&1) first so
 # read-only verification commands like `pytest 2>&1` are never blocked.
 _FD_DUP_RE = re.compile(r"(?:\d+)?>>?&\d+")
-_REDIRECT_RE = re.compile(r"(?:^|[^&>])>>?(?!\s*&\d)")
+_CMP_ARROW_RE = re.compile(r"(?:>=|<=|->)")
+_REDIRECT_RE = re.compile(r"(?:^|[^&>])>>?(?![=&]|\s*&\d)")
 _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[\s;|&(])sed\s+-i(?:\b|\s|$)", re.IGNORECASE),
     re.compile(r"(?:^|[\s;|&(])(?:rm|del|erase|rmdir|mkdir|mv|cp|tee|touch|chmod|chown|truncate|dd)\b(?:\s|$)", re.IGNORECASE),
     re.compile(r"(?:^|[\s;|&(])git\s+(?:apply|checkout|reset|clean|restore|merge|rebase|cherry-pick|commit|rm|mv)\b", re.IGNORECASE),
-    re.compile(r"(?:^|[\s;|&(])python(?:\d+(?:\.\d+)*)?\s+-c\b", re.IGNORECASE),
     re.compile(r"(?:^|[\s;|&(])(?:perl|ruby|awk)\s+-i\b", re.IGNORECASE),
     re.compile(
         r"\b(?:Set-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Add-Content|Clear-Content)\b",
         re.IGNORECASE,
     ),
+)
+_PYTHON_INLINE_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:python(?:\d+(?:\.\d+)*)?|py)\s+(?:-\w+\s+)*-c\b", re.IGNORECASE
+)
+_PYTHON_MUTATION_INDICATORS: tuple[str, ...] = (
+    "open(",
+    "write_text",
+    "write_bytes",
+    ".write(",
+    ".unlink",
+    ".rmtree",
+    "os.remove",
+    "os.rename",
+    "os.replace",
+    "shutil.",
+    "subprocess",
+    "os.system",
+    "truncate",
+    ">>",
+    ">",
+    "chmod",
+    "mkdir",
+    "rmdir",
 )
 
 _REDIRECT_TARGET_RE = re.compile(r">>?\s*[\"']?([^\s\"';|&>]+)[\"']?")
@@ -215,11 +240,28 @@ def _open():
         return None
 
 
-def _close_conn(conn: Any) -> None:
+_DEFAULT_OPEN = _open
+
+
+def _open_unpooled() -> tuple[Any, bool]:
+    """Open a non-pooled SQLite connection for short-lived hook threads; returns (conn, must_close)."""
+    if _open is not _DEFAULT_OPEN:
+        conn = _open()
+        return conn, not hasattr(_bus, "close_pooled")
+    try:
+        if "pooled" in inspect.signature(_bus.connect).parameters:
+            return _bus.connect(_db_path(), pooled=False), True
+    except Exception:
+        pass
+    conn = _open()
+    return conn, not hasattr(_bus, "close_pooled")
+
+
+def _close_conn(conn: Any, *, force_close: bool = False) -> None:
     if conn is None:
         return
     # Thread-local pooled connections (v7 bus.close_pooled) must stay open for reuse.
-    if hasattr(_bus, "close_pooled"):
+    if not force_close and hasattr(_bus, "close_pooled"):
         return
     try:
         conn.close()
@@ -304,10 +346,15 @@ def _is_mutating_terminal(args: Any) -> bool:
     cmd = _terminal_command(args)
     if not cmd:
         return False
-    scrubbed = _FD_DUP_RE.sub(" ", cmd)
+    scrubbed = _CMP_ARROW_RE.sub("  ", _FD_DUP_RE.sub(" ", cmd))
     if _REDIRECT_RE.search(scrubbed):
         return True
-    return any(pat.search(scrubbed) for pat in _MUTATING_SHELL_PATTERNS)
+    if any(pat.search(scrubbed) for pat in _MUTATING_SHELL_PATTERNS):
+        return True
+    if _PYTHON_INLINE_RE.search(scrubbed):
+        low = scrubbed.lower()
+        return any(ind in low for ind in _PYTHON_MUTATION_INDICATORS)
+    return False
 
 
 def _terminal_target_paths(args: Any) -> list[str]:
@@ -597,11 +644,11 @@ def _terminal_capture(task_id: str, tool_call_id: str, command: str, returncode:
     cmd = str(command or "")
     entry = (now, cmd, int(returncode))
     with _TERMINAL_LOCK:
-        if tcid:
-            _TERMINAL_OUTPUTS[(tid, tcid)] = entry
-            _TERMINAL_OUTPUTS.move_to_end((tid, tcid))
-        _TERMINAL_OUTPUTS[(f"cmd:{tid}", cmd)] = entry
-        _TERMINAL_OUTPUTS.move_to_end((f"cmd:{tid}", cmd))
+        # Key primarily by tool_call_id so task_id mismatches across Hermes hooks never leak entries;
+        # fall back to (task_id, command) only when tool_call_id is empty.
+        key = ("tcid", tcid) if tcid else ("cmd", tid, cmd)
+        _TERMINAL_OUTPUTS[key] = entry
+        _TERMINAL_OUTPUTS.move_to_end(key)
         while len(_TERMINAL_OUTPUTS) > _TERMINAL_CAP:
             _TERMINAL_OUTPUTS.popitem(last=False)
 
@@ -612,11 +659,9 @@ def _terminal_take(task_id: str, tool_call_id: str, command: str) -> tuple[str, 
     tcid = str(tool_call_id or "")
     cmd = str(command or "")
     with _TERMINAL_LOCK:
-        entry = _TERMINAL_OUTPUTS.pop((tid, tcid), None) if tcid else None
+        entry = _TERMINAL_OUTPUTS.pop(("tcid", tcid), None) if tcid else None
         if entry is None and cmd:
-            entry = _TERMINAL_OUTPUTS.pop((f"cmd:{tid}", cmd), None)
-        else:
-            _TERMINAL_OUTPUTS.pop((f"cmd:{tid}", entry[1]), None) if entry else None
+            entry = _TERMINAL_OUTPUTS.pop(("cmd", tid, cmd), None)
     if not entry:
         return None
     ts, captured_cmd, rc = entry
@@ -818,6 +863,43 @@ def _on_subagent_start(
         _close_conn(conn)
 
 
+_CRASH_DEPART_STATUSES = frozenset(
+    {
+        "failed",
+        "fail",
+        "error",
+        "crashed",
+        "crash",
+        "timeout",
+        "timed_out",
+        "interrupted",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "killed",
+    }
+)
+
+
+def _suppress_post_tool_call_ctx(value: bool = False):
+    try:
+        from tools.calls import suppress_post_tool_call_hook
+
+        return suppress_post_tool_call_hook(value)
+    except Exception:
+        return contextlib.nullcontext()
+
+
+def _bind_scope_owner_ctx(ld: Any, root_swarm_id: str):
+    bind_fn = getattr(ld, "bind_scope_owner", None) if ld is not None else None
+    if callable(bind_fn) and root_swarm_id:
+        try:
+            return bind_fn(root_swarm_id)
+        except Exception:
+            pass
+    return contextlib.nullcontext()
+
+
 def _on_subagent_stop(
     *,
     parent_session_id: str = "",
@@ -849,10 +931,33 @@ def _on_subagent_stop(
 
         step = _step_for_session(conn, scope_id, child_sid)
         if step is not None:
+            step_id = int(step["step_id"])
+            step_st = str(step.get("status") or "")
+            depart_low = status.strip().lower()
+            crashed = depart_low in _CRASH_DEPART_STATUSES
+            # Mark crashed or prematurely exited active steps as 'failed' BEFORE on_step_completed.
+            if step_st == "active" or (crashed and step_st not in ("done", "skipped", "waiting")):
+                mark_active_fn = getattr(_bus, "step_mark_failed_if_active", None)
+                mark_done_fn = getattr(_bus, "step_mark_done", None)
+                if step_st == "active" and callable(mark_active_fn):
+                    mark_active_fn(conn, scope_id, step_id, reason=f"departed:{depart_low or 'active'}")
+                elif callable(mark_done_fn):
+                    mark_done_fn(conn, scope_id, step_id, status="failed")
+                else:
+                    conn.execute(
+                        "UPDATE steps SET status='failed', ended_ts=COALESCE(ended_ts, ?) "
+                        "WHERE scope_id=? AND step_id=? AND status IN ('active', 'waiting')",
+                        (time.time(), scope_id, step_id),
+                    )
+                    conn.commit()
+
+            scope = _scope_get(conn, scope_id)
+            root_swarm_id = str((scope or {}).get("root_swarm_id") or scope_id)
             ld = _loop_driver()
             on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
             if callable(on_done):
-                on_done(_PLUGIN_CTX, conn, scope_id, int(step["step_id"]))
+                with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
+                    on_done(_PLUGIN_CTX, conn, scope_id, step_id)
             step = _step_for_session(conn, scope_id, child_sid)
 
         if row and int(row.get("ephemeral") or 0) == 1:
@@ -861,7 +966,7 @@ def _on_subagent_stop(
                 try:
                     retire_fn(conn, scope_id, child_sid, summary="ephemeral leaf departed")
                 except Exception as exc:
-                    logger.debug("auto-retire ephemeral leaf failed: %s", exc)
+                    logger.warning("auto-retire ephemeral leaf failed: %s", exc)
     except Exception as exc:
         logger.warning("hermes-swarm subagent_stop failed: %s", exc)
     finally:
@@ -1030,7 +1135,7 @@ def _on_pre_tool_call(
         finally:
             _close_conn(conn)
     except Exception as exc:
-        logger.debug("hermes-swarm pre_tool_call error (fail-open): %s", exc)
+        logger.warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
         return None
 
 
@@ -1051,7 +1156,7 @@ def _on_transform_terminal_output(
     try:
         _terminal_capture(task_id, tool_call_id, command, int(returncode))
     except Exception as exc:
-        logger.debug("hermes-swarm transform_terminal_output capture failed: %s", exc)
+        logger.warning("hermes-swarm transform_terminal_output capture failed: %s", exc)
     return None
 
 
@@ -1128,7 +1233,7 @@ def _on_post_tool_call(
         if is_write or is_mut_term:
             _invalidate_git_sha_cache(cwd)
 
-        conn = _open()
+        conn, must_close = _open_unpooled()
         if conn is None:
             return
         try:
@@ -1156,7 +1261,7 @@ def _on_post_tool_call(
                     try:
                         ev_fn(conn, scope_id, step_id, attempt, session_id, captured_cmd, rc, tree_sha)
                     except Exception as exc:
-                        logger.debug("evidence_record buffered after error: %s", exc)
+                        logger.warning("evidence_record buffered after error: %s", exc)
                         _buffer_pending_evidence(
                             session_id,
                             {
@@ -1170,9 +1275,9 @@ def _on_post_tool_call(
                             },
                         )
         finally:
-            _close_conn(conn)
+            _close_conn(conn, force_close=must_close)
     except Exception as exc:
-        logger.debug("hermes-swarm post_tool_call error (fail-open): %s", exc)
+        logger.warning("hermes-swarm post_tool_call error (fail-open): %s", exc)
 
 
 # ── Pre-verify gate ──────────────────────────────────────────────────────────
@@ -1227,7 +1332,7 @@ def _on_pre_verify(
             ),
         }
     except Exception as exc:
-        logger.debug("hermes-swarm pre_verify error (fail-open): %s", exc)
+        logger.warning("hermes-swarm pre_verify error (fail-open): %s", exc)
         return None
     finally:
         _close_conn(conn)
@@ -1289,10 +1394,6 @@ def _on_pre_llm_call(
         if rearmed:
             return {"context": rearmed}
 
-        # subagent_lifecycle turns receive steers directly via live queue.
-        if kwargs.get("turn_origin") == "subagent_lifecycle" or kwargs.get("source") == "subagent_lifecycle":
-            return None
-
         conn = _open()
         if conn is None:
             return None
@@ -1322,7 +1423,7 @@ def _on_pre_llm_call(
         finally:
             _close_conn(conn)
     except Exception as exc:
-        logger.debug("hermes-swarm pre_llm_call error (fail-open): %s", exc)
+        logger.warning("hermes-swarm pre_llm_call error (fail-open): %s", exc)
         return None
 
 
@@ -1509,7 +1610,7 @@ def _on_post_api_request(
                 except (TypeError, ValueError):
                     pass
     except Exception as exc:
-        logger.debug("hermes-swarm post_api_request telemetry failed: %s", exc)
+        logger.warning("hermes-swarm post_api_request telemetry failed: %s", exc)
 
 
 def _on_api_request_error(
@@ -1546,7 +1647,7 @@ def _on_api_request_error(
             if err_msg:
                 entry["last_error"] = err_msg[:200]
     except Exception as exc:
-        logger.debug("hermes-swarm api_request_error telemetry failed: %s", exc)
+        logger.warning("hermes-swarm api_request_error telemetry failed: %s", exc)
 
 
 _TELEMETRY_INT_KEYS = (

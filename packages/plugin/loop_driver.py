@@ -8,7 +8,9 @@ import inspect
 import json
 import logging
 import os
+import threading
 import time
+import weakref
 from typing import Any
 
 from . import bus as _bus
@@ -19,10 +21,59 @@ WORK_PACKET_MAX_CHARS = 4400  # <= 1,100 tokens (under 1,200-token hard cap)
 SCOPE_DIGEST_MAX_CHARS = 600
 
 try:
-    from agent.subagent_lifecycle import SubagentLaunchRequest, SubagentLifecycleError
+    from agent.subagent_lifecycle import (
+        SubagentLaunchRequest,
+        SubagentLifecycleError,
+        bind_subagent_parent as _bind_subagent_parent,
+        get_active_subagent_parent as _get_active_subagent_parent,
+    )
 except ImportError:  # pragma: no cover - standalone test environments
     SubagentLaunchRequest = None  # type: ignore[assignment]
     SubagentLifecycleError = RuntimeError  # type: ignore[assignment,misc]
+    _get_active_subagent_parent = None  # type: ignore[assignment]
+
+    @contextlib.contextmanager
+    def _bind_subagent_parent(_parent: Any):
+        yield
+
+try:
+    from tools.calls import suppress_post_tool_call_hook as _suppress_post_tool_call_hook
+except ImportError:  # pragma: no cover - standalone test environments
+    @contextlib.contextmanager
+    def _suppress_post_tool_call_hook(_suppress: bool = True):
+        yield
+
+_ROOT_OWNERS_LOCK = threading.Lock()
+_ROOT_OWNERS: dict[str, Any] = {}
+
+
+def remember_scope_owner(root_swarm_id: str) -> bool:
+    """Capture a weakref to the root (depth 0) AIAgent for safe async wave advancement."""
+    if not root_swarm_id or not callable(_get_active_subagent_parent):
+        return False
+    parent = _get_active_subagent_parent()
+    if parent is None or int(getattr(parent, "_delegate_depth", 0) or 0) != 0:
+        return False
+    try:
+        ref: Any = weakref.ref(parent)
+    except TypeError:
+        ref = lambda p=parent: p
+    with _ROOT_OWNERS_LOCK:
+        _ROOT_OWNERS[str(root_swarm_id)] = ref
+    return True
+
+
+@contextlib.contextmanager
+def bind_scope_owner(root_swarm_id: str):
+    """Temporarily bind the remembered root AIAgent if it is still open and alive."""
+    with _ROOT_OWNERS_LOCK:
+        ref = _ROOT_OWNERS.get(str(root_swarm_id or ""))
+    root = ref() if callable(ref) else None
+    if root is not None and getattr(root, "persistence", None) is not None:
+        with _bind_subagent_parent(root):
+            yield root
+        return
+    yield None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -471,8 +522,33 @@ def _bridge_kanban(
         return {"ok": False, "error": str(exc)}
 
 
-def _is_concrete_path(pattern: str) -> bool:
-    return bool(pattern) and not any(ch in pattern for ch in "*?[]")
+def _claim_prefix_for(pattern: str) -> str:
+    """Extract the concrete normalized path prefix before the first wildcard.
+
+    Returns '' when the pattern has no concrete prefix (e.g. '*.py', '**', '.').
+    """
+    raw = (pattern or "").strip()
+    if not raw:
+        return ""
+    cut = len(raw)
+    for ch in "*?[":
+        idx = raw.find(ch)
+        if idx != -1 and idx < cut:
+            cut = idx
+    prefix = raw[:cut]
+    if cut < len(raw):
+        # Trim partial filename segment before wildcard if slash exists, else no prefix
+        last_sep = max(prefix.rfind("/"), prefix.rfind("\\"))
+        if last_sep == -1:
+            return ""
+        prefix = prefix[:last_sep]
+    prefix = prefix.rstrip("/\\")
+    if not prefix or prefix in (".", ".."):
+        return ""
+    # Guard Windows bare drive letter like "C:"
+    if len(prefix) == 2 and prefix[1] == ":":
+        return ""
+    return _norm_path(prefix)
 
 
 def _release_prebound_claims(conn: Any, scope_id: str, pre_holder: str, bound_claims: list[str]) -> int:
@@ -532,12 +608,12 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     packet = _json_loads(step.get("work_packet_json"), {})
     lane_key = str(overrides.get("lane_key") or step.get("lane_key") or packet.get("lane_key") or step.get("name") or profile.name)
 
-    # Pre-bind exclusive claims for concrete allowed_paths when role writes
+    # Pre-bind exclusive claims for concrete paths or glob prefixes when role writes
     allowed_paths = list(overrides.get("allowed_paths") or packet.get("allowed_paths") or [])
     pre_holder = str(step.get("child_session") or f"step:{step_id}")
     bound_claims: list[str] = []
     if profile.allow_write and allowed_paths:
-        concrete = [_norm_path(p) for p in allowed_paths if _is_concrete_path(str(p))]
+        concrete = list(dict.fromkeys(p for p in (_claim_prefix_for(str(x)) for x in allowed_paths) if p))
         if concrete:
             conflicts = _bus.claim_conflicts_prefix(conn, scope_id, pre_holder, concrete)
             if conflicts:
@@ -612,6 +688,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         }
 
     launch_errors: list[str] = []
+    root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
     lifecycle = getattr(ctx, "subagent_lifecycle", None)
     if lifecycle is not None and SubagentLaunchRequest is not None:
         corr_id = f"hive:{scope_id}:{step_id}:a{next_attempt}:{int(time.time() * 1000)}"
@@ -632,8 +709,43 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "attempt": next_attempt,
             },
         )
+        cur_parent = _get_active_subagent_parent() if callable(_get_active_subagent_parent) else None
+        cur_depth = int(getattr(cur_parent, "_delegate_depth", 0) or 0) if cur_parent is not None else 0
+        if cur_parent is not None and cur_depth == 0:
+            remember_scope_owner(root_swarm_id)
+
+        def _do_launch() -> Any:
+            with _suppress_post_tool_call_hook(False):
+                return lifecycle.launch(req)
+
         try:
-            handle = lifecycle.launch(req)
+            if cur_parent is None or cur_depth > 0:
+                with _ROOT_OWNERS_LOCK:
+                    has_remembered = root_swarm_id in _ROOT_OWNERS
+                with bind_scope_owner(root_swarm_id) as bound_root:
+                    if bound_root is None and (cur_depth > 0 or has_remembered):
+                        _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+                        _notify_parent(
+                            ctx,
+                            scope,
+                            f"[Step Ready] scope={scope_id} step={step_id} ({lane_key}) awaits parent spawn.",
+                        )
+                        return {
+                            "ok": False,
+                            "launched": False,
+                            "deferred_to_parent": True,
+                            "error": "root parent agent unavailable/closed; notified owner via inject_message",
+                            "scope_id": scope_id,
+                            "step_id": step_id,
+                            "role_profile": profile.name,
+                            "lane_key": lane_key,
+                            "launch_spec": launch_spec,
+                            **({"kanban": durable_info} if durable_info else {}),
+                        }
+                    handle = _do_launch()
+            else:
+                handle = _do_launch()
+
             handle_dict = handle.to_dict() if hasattr(handle, "to_dict") else dict(handle)
             subagent_id = str(handle_dict.get("subagent_id") or "")
             conn.execute(
@@ -792,11 +904,90 @@ def _resolve_target(conn: Any, scope_id: str, target: str) -> dict[str, Any]:
     raise ValueError(f"no member or step matching {target!r} in scope {scope_id!r}")
 
 
-def wake_member(ctx: Any, conn: Any, scope_id: str, target: str, action: str, message: str = "") -> dict:
-    """Execute steer, continue, cancel, or retire directly without 2-step JSON copy-paste."""
+def wake_member(
+    ctx: Any,
+    conn: Any,
+    scope_id: str,
+    target: str,
+    action: str,
+    message: str = "",
+    *,
+    timeout_s: int = 30,
+) -> dict:
+    """Execute steer, continue, cancel, retire, or wait directly without 2-step JSON copy-paste."""
     act = (action or "").strip().lower()
-    if act not in ("steer", "continue", "cancel", "retire"):
-        return {"ok": False, "error": "action must be one of: steer, continue, cancel, retire"}
+    if act not in ("steer", "continue", "cancel", "retire", "wait"):
+        return {"ok": False, "error": "action must be one of: steer, continue, cancel, retire, wait"}
+
+    if act == "wait":
+        timeout = max(1, min(int(timeout_s or 30), 60))
+        ref = (target or "").strip() or "*"
+        wild = ref in ("*", "all", "any")
+        target_step_id = 0
+        target_child = ""
+        if not wild:
+            try:
+                t_info = _resolve_target(conn, scope_id, ref)
+                target_step_id = int(t_info.get("step_id") or 0)
+                target_child = str(t_info.get("child_session") or "")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        deadline = time.monotonic() + timeout
+        initial_active: set[int] | None = None
+        timed_out = False
+        while True:
+            scope_now = _bus.scope_get(conn, scope_id) or {}
+            scope_state = str(scope_now.get("state") or "open")
+            steps_now = _steps_in_scope(conn, scope_id)
+            if scope_state in ("closed", "closing") or scope_now.get("closed_ts"):
+                break
+            if wild:
+                active_ids = {int(s["step_id"]) for s in steps_now if s.get("status") == "active"}
+                if initial_active is None:
+                    initial_active = active_ids
+                if not initial_active:
+                    break
+                # Stop once any tracked active step reaches a non-active state
+                by_id = {int(s["step_id"]): str(s.get("status") or "") for s in steps_now}
+                if any(by_id.get(sid) != "active" for sid in initial_active):
+                    break
+            elif target_step_id:
+                st = _step_fetch(conn, scope_id, target_step_id)
+                if st is None or str(st.get("status") or "") in ("done", "waiting", "failed", "skipped"):
+                    break
+            elif target_child:
+                rrow = conn.execute(
+                    "SELECT state FROM roster WHERE scope_id = ? AND child_session = ?",
+                    (scope_id, target_child),
+                ).fetchone()
+                if rrow is None or str(rrow["state"] or "") != "active":
+                    break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            time.sleep(0.4)
+
+        scope_now = _bus.scope_get(conn, scope_id) or {}
+        steps_now = _steps_in_scope(conn, scope_id)
+        return {
+            "ok": True,
+            "action": "wait",
+            "scope_id": scope_id,
+            "target": ref,
+            "timed_out": timed_out,
+            "scope_state": str(scope_now.get("state") or "open"),
+            "steps": [
+                {
+                    "step_id": int(s["step_id"]),
+                    "name": s.get("name") or "",
+                    "role_profile": s.get("role_profile") or "",
+                    "status": s.get("status") or "",
+                    "attempt": int(s.get("attempt") or 1),
+                }
+                for s in steps_now[:25]
+            ],
+        }
 
     try:
         info = _resolve_target(conn, scope_id, target)
@@ -1123,15 +1314,16 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     attempt = max(1, int(step.get("attempt") or 1))
     packet = _json_loads(step.get("work_packet_json"), {})
 
-    # 1a. Crashed coder/documenter -> retry or 2-Fail Freeze (Defect #1)
-    if role in ("coder", "documenter") and status == "failed":
+    # 1a. Crashed coder/documenter/refinery -> retry or 2-Fail Freeze (Defect #1 & P1-3)
+    if role in ("coder", "documenter", "refinery") and status == "failed":
+        crash_reason = "refinery_crashed" if role == "refinery" else "worker_crashed"
         return _retry_or_freeze_coder(
             ctx,
             conn,
             scope,
             int(step_id),
-            "worker_crashed",
-            failure_delta="Previous worker crashed or exited with failure without submitting (worker_crashed).",
+            crash_reason,
+            failure_delta=f"Previous {role} crashed or exited with failure without submitting ({crash_reason}).",
             attempt_hint=attempt,
         )
 
@@ -1247,15 +1439,29 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
         if tier in ("B", "C"):
             claim_ref_fn = getattr(_bus, "scope_claim_refinery", None)
             if callable(claim_ref_fn):
-                ref_id = claim_ref_fn(
-                    conn,
-                    scope_id,
-                    work_packet={
+                coder_cmds = [
+                    str(s.get("evidence_cmd") or "").strip()
+                    for s in steps
+                    if s.get("role_profile") in ("coder", "documenter") and str(s.get("evidence_cmd") or "").strip()
+                ]
+                ref_cmd = " && ".join(dict.fromkeys(coder_cmds)) if coder_cmds else ""
+                ref_kwargs: dict[str, Any] = {
+                    "work_packet": {
                         "objective": f"Integrate verified changes for scope {scope_id} and run final suite.",
-                        "acceptance_cmd": str(_json_loads(scope.get("vision_anchor_json"), {}).get("acceptance") or ""),
+                        "acceptance_cmd": ref_cmd,
                         "lane_key": "refinery",
                     },
-                )
+                }
+                sig = inspect.signature(claim_ref_fn)
+                if "require_multi_mutator" in sig.parameters:
+                    ref_kwargs["require_multi_mutator"] = True
+                ref_id = claim_ref_fn(conn, scope_id, **ref_kwargs)
+                if ref_id and ref_cmd:
+                    conn.execute(
+                        "UPDATE steps SET evidence_cmd = ? WHERE scope_id = ? AND step_id = ?",
+                        (ref_cmd, scope_id, int(ref_id)),
+                    )
+                    conn.commit()
             else:
                 ref_id = None
             if ref_id:

@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -165,13 +168,16 @@ def test_tier_b_requires_verdict_fail_retry_and_two_fail_freeze(env):
     )
     assert out_v.get("ok") is True
 
-    # Bug regression check (#47 item 3): verifier step itself completed its review -> status='done', NO delta artifact from verifier
+    # P0-2: hive_submit only records verdict + marks verifier done; wave advances on subagent_stop / on_step_completed
     v_row = conn.execute("SELECT status FROM steps WHERE step_id=?", (v1_step,)).fetchone()
     assert v_row["status"] == "done"
     v_deltas = conn.execute("SELECT COUNT(*) FROM artifacts WHERE scope_id=? AND step_id=? AND type='delta'", (sid, v1_step)).fetchone()[0]
     assert v_deltas == 0
+    assert conn.execute("SELECT attempt FROM steps WHERE step_id=?", (step_id,)).fetchone()["attempt"] == 1
 
-    # on_step_completed already auto-retried step_id -> attempt=2 on verifier FAIL!
+    loop_driver.on_step_completed(None, conn, sid, v1_step)
+
+    # on_step_completed auto-retried step_id -> attempt=2 on verifier FAIL!
     st_after = conn.execute("SELECT status, attempt, child_session FROM steps WHERE step_id=?", (step_id,)).fetchone()
     assert st_after["status"] == "pending"
     assert st_after["attempt"] == 2
@@ -225,7 +231,7 @@ def test_attempt_2_pass_allows_clean_scope_close_and_digest(env):
         )
     )
     assert res_v1["ok"] is True
-    # hive_submit(FAIL) already triggered on_step_completed -> auto-retry to attempt 2
+    loop_driver.on_step_completed(None, conn, sid, v1_step)
     assert conn.execute("SELECT attempt, status FROM steps WHERE step_id=?", (step_id,)).fetchone()["attempt"] == 2
 
     # Attempt 2 succeeds + PASS verdict
@@ -254,13 +260,9 @@ def test_attempt_2_pass_allows_clean_scope_close_and_digest(env):
         )
     )
     assert res_v2["ok"] is True
-
-    # on_step_completed auto-queued refinery-integrate after all deltas passed verification
-    ref_step = conn.execute("SELECT step_id FROM steps WHERE scope_id=? AND name='refinery-integrate'", (sid,)).fetchone()
-    if ref_step is not None:
-        bus.roster_upsert(conn, sid, "ref_1", role_name="refinery-1", role_profile="refinery", parent_session="coord")
-        bus.step_claim_cas(conn, sid, "ref_1", role_name="refinery-1", lane_key="refinery")
-        bus.step_mark_done(conn, sid, ref_step["step_id"], status="done")
+    # Single-coder non-worktree Tier B scope skips refinery and emits ScopeDigest on completion (P1-3)
+    comp_res = loop_driver.on_step_completed(None, conn, sid, v2_step)
+    assert comp_res["action"] == "scope_digest_ready"
 
     closed = bus.scope_close(conn, sid, "coord", summary="All green")
     assert closed["ok"] is True
@@ -467,22 +469,38 @@ def test_defect_4_failed_live_launch_releases_prebound_claims(env, tmp_path):
 
 def test_defect_5_concurrent_on_step_completed_single_refinery_and_single_digest(env):
     db, conn = env
-    # Case A: Tier B concurrent completion -> exactly 1 refinery-integrate step
+    # Case A: Tier B multi-mutator (2 coders) concurrent completion -> exactly 1 refinery-integrate step
     sc_b = bus.scope_open(conn, root_swarm_id="sw_def5_b", owner_session="coord", tier="B", vision_anchor="RaceB", scope_id="sc_race_b")
     sid_b = sc_b["scope_id"]
     bus.roster_upsert(conn, sid_b, "w1", role_name="w1", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, sid_b, "w2", role_name="w2", role_profile="coder", parent_session="coord")
     bus.roster_upsert(conn, sid_b, "v1", role_name="v1", role_profile="verifier", parent_session="coord")
-    st_b = bus.step_create(conn, sid_b, name="lane-1", role_profile="coder", requires_verdict=1)
+    st_b1 = bus.step_create(conn, sid_b, name="lane-1", role_profile="coder", requires_verdict=1)
     bus.step_claim_cas(conn, sid_b, "w1", role_name="w1")
-    bus.evidence_record(conn, sid_b, st_b, 1, "w1", "pytest", 0, git_tree_sha="tb")
-    bus.step_submit(conn, sid_b, st_b, "w1", "done", summary="done", files_changed=["b.py"], git_tree_sha="tb")
+    bus.evidence_record(conn, sid_b, st_b1, 1, "w1", "pytest", 0, git_tree_sha="tb1")
+    bus.step_submit(conn, sid_b, st_b1, "w1", "done", summary="done 1", files_changed=["b1.py"], git_tree_sha="tb1")
+
+    st_b2 = bus.step_create(conn, sid_b, name="lane-2", role_profile="coder", requires_verdict=1)
+    bus.step_claim_cas(conn, sid_b, "w2", role_name="w2")
+    bus.evidence_record(conn, sid_b, st_b2, 1, "w2", "pytest", 0, git_tree_sha="tb2")
+    bus.step_submit(conn, sid_b, st_b2, "w2", "done", summary="done 2", files_changed=["b2.py"], git_tree_sha="tb2")
+
     v1_b = bus.step_create(
-        conn, sid_b, name=f"verify-{st_b}-a1", role_profile="verifier", lane_key=f"verify-{st_b}-a1",
-        work_packet={"verify_of_step": st_b, "target_step_id": st_b, "verify_of_attempt": 1},
+        conn, sid_b, name=f"verify-{st_b1}-a1", role_profile="verifier", lane_key=f"verify-{st_b1}-a1",
+        work_packet={"verify_of_step": st_b1, "target_step_id": st_b1, "verify_of_attempt": 1},
     )
-    bus.step_claim_cas(conn, sid_b, "v1", role_name="v1", lane_key=f"verify-{st_b}-a1")
-    bus.verdict_record(conn, sid_b, st_b, 1, "v1", "PASS", "good")
+    bus.step_claim_cas(conn, sid_b, "v1", role_name="v1", lane_key=f"verify-{st_b1}-a1")
+    bus.verdict_record(conn, sid_b, st_b1, 1, "v1", "PASS", "good 1")
     bus.step_mark_done(conn, sid_b, v1_b, status="done")
+
+    v2_b = bus.step_create(
+        conn, sid_b, name=f"verify-{st_b2}-a1", role_profile="verifier", lane_key=f"verify-{st_b2}-a1",
+        work_packet={"verify_of_step": st_b2, "target_step_id": st_b2, "verify_of_attempt": 1},
+    )
+    bus.roster_upsert(conn, sid_b, "v2", role_name="v2", role_profile="verifier", parent_session="coord")
+    bus.step_claim_cas(conn, sid_b, "v2", role_name="v2", lane_key=f"verify-{st_b2}-a1")
+    bus.verdict_record(conn, sid_b, st_b2, 1, "v2", "PASS", "good 2")
+    bus.step_mark_done(conn, sid_b, v2_b, status="done")
 
     # Case B: Tier A concurrent completion -> exactly 1 scope_digest artifact
     sc_a = bus.scope_open(conn, root_swarm_id="sw_def5_a", owner_session="coord", tier="A", vision_anchor="RaceA", scope_id="sc_race_a")
@@ -504,7 +522,7 @@ def test_defect_5_concurrent_on_step_completed_single_refinery_and_single_digest
 
     b1 = threading.Barrier(6)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        actions_b = [f.result(timeout=15) for f in [pool.submit(race_call, sid_b, v1_b, b1) for _ in range(6)]]
+        actions_b = [f.result(timeout=15) for f in [pool.submit(race_call, sid_b, v2_b, b1) for _ in range(6)]]
     assert actions_b.count("spawned_refinery") == 1
 
     b2 = threading.Barrier(6)
@@ -520,3 +538,229 @@ def test_defect_5_concurrent_on_step_completed_single_refinery_and_single_digest
         assert dig_cnt == 1
     finally:
         bus.close_pooled(db)
+
+
+def test_p0_1_p0_2_suppress_post_tool_call_reset_and_bind_scope_owner_on_subagent_stop(env, monkeypatch):
+    _, conn = env
+    hermes_dir = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
+    if hermes_dir.exists() and str(hermes_dir) not in sys.path:
+        sys.path.insert(0, str(hermes_dir))
+
+    from tools.calls import _post_tool_call_hook_suppressed, suppress_post_tool_call_hook
+    from agent.daemon_pool import DaemonThreadPoolExecutor
+    from agent.subagent_lifecycle import bind_subagent_parent, get_active_subagent_parent
+
+    root = "sw_p0_12"
+    sc = bus.scope_open(conn, root_swarm_id=root, owner_session="root_chat", tier="B", vision_anchor="Wave", scope_id="sc_p0")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "c1", role_name="c1", role_profile="coder", parent_session="root_chat")
+    st1 = bus.step_create(conn, sid, name="coder-1", role_profile="coder", requires_verdict=1)
+    bus.step_claim_cas(conn, sid, "c1", role_name="c1")
+
+    observed_suppressed_in_child: list[bool] = []
+    observed_parents_in_child: list[object] = []
+
+    class RootAgent:
+        _delegate_depth = 0
+        persistence = object()
+
+    class LeafAgent:
+        _delegate_depth = 1
+        persistence = object()
+
+    root_agent = RootAgent()
+    leaf_agent = LeafAgent()
+
+    class FakeLifecycle:
+        def __init__(self):
+            self._ex = DaemonThreadPoolExecutor(max_workers=2, thread_name_prefix="test-sub")
+
+        def launch(self, req):
+            def _run():
+                observed_suppressed_in_child.append(_post_tool_call_hook_suppressed.get())
+                observed_parents_in_child.append(get_active_subagent_parent())
+            self._ex.submit(_run).result(timeout=5)
+            return {"subagent_id": "sa_async_1", "status": "running"}
+
+    injected: list[tuple[str, str]] = []
+    ctx = SimpleNamespace(
+        subagent_lifecycle=FakeLifecycle(),
+        inject_message=lambda msg, session_key="": injected.append((session_key, msg)) or True,
+    )
+    tools.set_ctx(ctx)
+    init._PLUGIN_CTX = ctx
+
+    # Capture depth-0 root_agent during root hive_scope
+    with bind_subagent_parent(root_agent):
+        loop_driver.remember_scope_owner(root)
+
+    # Inside leaf tool call (suppressed post_tool_call + leaf active parent):
+    # hive_submit MUST NOT launch children synchronously!
+    bus.evidence_record(conn, sid, st1, 1, "c1", "pytest", 0, git_tree_sha="sha1")
+    with suppress_post_tool_call_hook(True), bind_subagent_parent(leaf_agent):
+        sub_out = json.loads(
+            tools.hive_submit(
+                {"scope_id": sid, "step_id": st1, "status": "done", "summary": "done", "files_changed": ["a.py"]},
+                session_id="c1",
+            )
+        )
+        assert sub_out["ok"] is True
+        assert conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=? AND role_profile='verifier'", (sid,)).fetchone()[0] == 0
+
+        # _on_subagent_stop after leaf teardown launches verifier with root_agent bound & hook unsuppressed!
+        init._on_subagent_stop(parent_session_id="root_chat", child_session_id="c1", child_role="c1", child_status="completed")
+
+    assert observed_suppressed_in_child == [False], "spawn_step must reset suppress_post_tool_call_hook(False)!"
+    assert observed_parents_in_child == [root_agent], "verifier launch must bind alive depth-0 root_agent, not dying leaf!"
+    assert conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=? AND role_profile='verifier'", (sid,)).fetchone()[0] == 1
+
+    # When root_agent is closed (persistence=None), bind_scope_owner yields None and dead-root wake falls back to inject_message
+    root_agent.persistence = None
+    with loop_driver.bind_scope_owner(root) as bound:
+        assert bound is None
+
+
+def test_p0_3_subagent_stop_marks_unsubmitted_active_step_failed_before_loop(env):
+    _, conn = env
+    root = "sw_p0_3"
+    sc = bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Crash", scope_id="sc_crash")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "c1", role_name="c1", role_profile="coder", parent_session="coord")
+    st_id = bus.step_create(conn, sid, name="crash-lane", role_profile="coder", max_attempts=2)
+    bus.step_claim_cas(conn, sid, "c1", role_name="c1")
+
+    # Child exits with status='completed' WITHOUT calling hive_submit while step is still 'active'
+    init._on_subagent_stop(parent_session_id="coord", child_session_id="c1", child_role="c1", child_status="completed")
+    st_row = conn.execute("SELECT status, attempt FROM steps WHERE step_id=?", (st_id,)).fetchone()
+    assert st_row["attempt"] == 2 and st_row["status"] == "pending"
+
+    # Attempt 2 crashes with child_status='error' -> 2-Fail Freeze!
+    bus.roster_upsert(conn, sid, "c2", role_name="c2", role_profile="coder", parent_session="coord")
+    bus.step_claim_cas(conn, sid, "c2", role_name="c2")
+    init._on_subagent_stop(parent_session_id="coord", child_session_id="c2", child_role="c2", child_status="error")
+    st_row2 = conn.execute("SELECT status, escalation_json FROM steps WHERE step_id=?", (st_id,)).fetchone()
+    assert st_row2["status"] == "waiting"
+    assert json.loads(st_row2["escalation_json"])["state"] == "open"
+
+
+def test_p1_1_p1_2_tier_b_requires_verdict_default_and_glob_prefix_claims(env, tmp_path):
+    _, conn = env
+    sc = bus.scope_open(conn, root_swarm_id="sw_p1_12", owner_session="coord", tier="B", vision_anchor="Defaults", scope_id="sc_def")
+    sid = sc["scope_id"]
+
+    # P1-1: hive_scope(plan) defaults requires_verdict=1 in Tier B unless explicitly False
+    tools.hive_scope(
+        {
+            "action": "plan",
+            "scope_id": sid,
+            "steps": [
+                {"name": "default-coder", "role_profile": "coder"},
+                {"name": "explicit-skip", "role_profile": "coder", "requires_verdict": False},
+            ],
+        },
+        session_id="coord",
+    )
+    rows = {r["name"]: r["requires_verdict"] for r in conn.execute("SELECT name, requires_verdict FROM steps WHERE scope_id=?", (sid,)).fetchall()}
+    assert rows["default-coder"] == 1
+    assert rows["explicit-skip"] == 0
+
+    # P1-1 + P1-2: hive_spawn defaults requires_verdict=1 and pre-binds concrete prefix before '**' glob
+    glob_path = str(tmp_path / "wave-1" / "**")
+    sp = json.loads(
+        tools.hive_spawn(
+            {
+                "scope_id": sid,
+                "name": "glob-coder",
+                "role_profile": "coder",
+                "goal": "Edit inside wave-1",
+                "allowed_paths": [glob_path],
+            },
+            session_id="coord",
+        )
+    )
+    assert sp["ok"] is True
+    st_glob = conn.execute("SELECT requires_verdict FROM steps WHERE step_id=?", (sp["step_id"],)).fetchone()
+    assert st_glob["requires_verdict"] == 1
+    claims = bus.open_claims(conn, sid)
+    expected_prefix = bus.normalize_claim_item(str(tmp_path / "wave-1"))
+    assert any(c["item"] == expected_prefix for c in claims)
+
+
+def test_p1_3_refinery_skip_single_coder_clean_cmd_and_crash_recovery(env):
+    _, conn = env
+    # 1. Single-coder scope skips refinery -> ScopeDigest directly
+    anchor = {"goal": "Build", "acceptance": "Check that all functions behave nicely"}
+    bus.scope_open(conn, root_swarm_id="sw_p1_3a", owner_session="coord", tier="B", vision_anchor=anchor, scope_id="sc_single")
+    bus.roster_upsert(conn, "sc_single", "w1", role_name="w1", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, "sc_single", "v1", role_name="v1", role_profile="verifier", parent_session="coord")
+    s1 = bus.step_create(conn, "sc_single", name="c1", role_profile="coder", requires_verdict=1, evidence_cmd="pytest -q")
+    bus.step_claim_cas(conn, "sc_single", "w1", role_name="w1")
+    bus.evidence_record(conn, "sc_single", s1, 1, "w1", "pytest -q", 0, git_tree_sha="t1")
+    bus.step_submit(conn, "sc_single", s1, "w1", "done", summary="ok", files_changed=["a.py"], git_tree_sha="t1")
+    vs1 = bus.step_create(
+        conn, "sc_single", name="v-s1", role_profile="verifier", lane_key="v-s1",
+        work_packet={"verify_of_step": s1, "target_step_id": s1, "verify_of_attempt": 1},
+    )
+    bus.step_claim_cas(conn, "sc_single", "v1", role_name="v1", lane_key="v-s1")
+    bus.verdict_record(conn, "sc_single", s1, 1, "v1", "PASS", "ok")
+    bus.step_mark_done(conn, "sc_single", vs1, status="done")
+    res_single = loop_driver.on_step_completed(None, conn, "sc_single", vs1)
+    assert res_single["action"] == "scope_digest_ready"
+
+    # 2. Multi-mutator scope triggers refinery with shell cmd (NOT prose vision_anchor.acceptance), and recovers if refinery crashes
+    bus.scope_open(conn, root_swarm_id="sw_p1_3b", owner_session="coord", tier="B", vision_anchor=anchor, scope_id="sc_multi")
+    last_vs = 0
+    for idx in (1, 2):
+        bus.roster_upsert(conn, "sc_multi", f"w{idx}", role_name=f"w{idx}", role_profile="coder", parent_session="coord")
+        bus.roster_upsert(conn, "sc_multi", f"v{idx}", role_name=f"v{idx}", role_profile="verifier", parent_session="coord")
+        st = bus.step_create(conn, "sc_multi", name=f"c{idx}", role_profile="coder", requires_verdict=1, evidence_cmd="pytest -q")
+        bus.step_claim_cas(conn, "sc_multi", f"w{idx}", role_name=f"w{idx}")
+        bus.evidence_record(conn, "sc_multi", st, 1, f"w{idx}", "pytest -q", 0, git_tree_sha=f"t{idx}")
+        bus.step_submit(conn, "sc_multi", st, f"w{idx}", "done", summary="ok", files_changed=[f"{idx}.py"], git_tree_sha=f"t{idx}")
+        vs = bus.step_create(
+            conn, "sc_multi", name=f"v-c{idx}", role_profile="verifier", lane_key=f"v-c{idx}",
+            work_packet={"verify_of_step": st, "target_step_id": st, "verify_of_attempt": 1},
+        )
+        bus.step_claim_cas(conn, "sc_multi", f"v{idx}", role_name=f"v{idx}", lane_key=f"v-c{idx}")
+        bus.verdict_record(conn, "sc_multi", st, 1, f"v{idx}", "PASS", "ok")
+        bus.step_mark_done(conn, "sc_multi", vs, status="done")
+        last_vs = vs
+
+    res_multi = loop_driver.on_step_completed(None, conn, "sc_multi", last_vs)
+    assert res_multi["action"] == "spawned_refinery"
+    ref_id = res_multi["refinery_step_id"]
+    ref_row = conn.execute("SELECT evidence_cmd FROM steps WHERE step_id=?", (ref_id,)).fetchone()
+    assert "functions behave nicely" not in (ref_row["evidence_cmd"] or "")
+    assert "pytest -q" in (ref_row["evidence_cmd"] or "")
+
+    # Crash refinery -> retries cleanly!
+    bus.step_mark_done(conn, "sc_multi", ref_id, status="failed")
+    ref_retry = loop_driver.on_step_completed(None, conn, "sc_multi", ref_id)
+    assert ref_retry["action"] == "retried_coder"
+    assert conn.execute("SELECT attempt, status FROM steps WHERE step_id=?", (ref_id,)).fetchone()["attempt"] == 2
+
+
+def test_p1_5_hive_wake_wait_returns_on_step_completion(env):
+    db, conn = env
+    sc = bus.scope_open(conn, root_swarm_id="sw_wait", owner_session="coord", tier="A", vision_anchor="Wait", scope_id="sc_wait")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "w1", role_name="w1", role_profile="coder", parent_session="coord")
+    st_id = bus.step_create(conn, sid, name="slow-step", role_profile="coder")
+    bus.step_claim_cas(conn, sid, "w1", role_name="w1")
+
+    def _finish_soon():
+        time.sleep(0.35)
+        c2 = bus.connect(db)
+        try:
+            bus.step_submit(c2, sid, st_id, "w1", "done", summary="finished")
+        finally:
+            bus.close_pooled(db)
+
+    t = threading.Thread(target=_finish_soon, daemon=True)
+    t.start()
+    out = json.loads(tools.hive_wake({"scope_id": sid, "target": str(st_id), "action": "wait", "timeout_s": 5}, session_id="coord"))
+    t.join(timeout=3)
+    assert out["ok"] is True
+    assert out["action"] == "wait"
+    assert out["timed_out"] is False
+    assert any(s["step_id"] == st_id and s["status"] == "done" for s in out["steps"])

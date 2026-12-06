@@ -11,8 +11,8 @@ Python-owned loop possible, so 7.0 takes it: retries, freeze, verification and d
 instead of instructions a model may follow. **The trade is explicit: a bug in the driver halts the wave; in 6.0 a bug
 in the bus merely annoyed it.**
 
-Size: `bus.py` ~1 070 · `loop_driver.py` 1 135 · `__init__.py` ~2 010 · `store_schema.py` 325 · `board_state.py`
-~1 170 · `tools.py` ~1 040. 40 tests.
+Size: `bus.py` ~1 060 · `loop_driver.py` ~1 280 · `__init__.py` ~2 050 · `store_schema.py` 325 · `board_state.py`
+~1 170 · `tools.py` ~1 050. 46 tests.
 
 ---
 
@@ -30,7 +30,7 @@ It has six verbs, and nothing else:
 | **persist** | one SQLite file, 7 tables, WAL, pooled connections, `BEGIN IMMEDIATE` CAS |
 | **refuse** | `pre_tool_call` / `pre_verify` returning block |
 | **speak** | `ctx.inject_message` into a live child, and the next-model-call wake line |
-| **drive** | `loop_driver.py`, reacting to `hive_submit` and `subagent_stop` |
+| **drive** | `loop_driver.py`, reacting to `subagent_stop` (after child teardown) |
 | **serve** | the gateway's Board API v3, read-only |
 
 No daemon. No listener. Stdlib only.
@@ -55,7 +55,7 @@ Scopes nest: a step may open a **child scope** (`parent_scope_id`, `scope_path`,
 scope — the tree-wide ceiling Hermes itself does not offer.
 
 **Tiers** decide how much ceremony a scope gets: `A` (docs, renames, small fixes) runs without a verifier; `B` and `C`
-require a verified delta, a refinery pass and a digest.
+default `requires_verdict=1` on `coder`/`documenter` steps and trigger `refinery` when 2+ mutators or worktrees exist (single-coder non-worktree scopes emit a `ScopeDigest` directly).
 
 **Roles** are profiles, not titles — `cto`, `manager`, `librarian`, `coder`, `documenter`, `verifier`, `refinery`
 (`RoleProfile` in `loop_driver.py`). A profile carries its allowed toolsets, whether it may write files, whether it
@@ -177,14 +177,13 @@ nested step accordions.
 
 ---
 
-## 9. Loop recovery, CAS transitions, and honest boundaries
+## 9. Live Hermes runtime & loop recovery guarantees
 
-1. **Crashed workers retry or freeze (`on_step_completed`).** When a `coder` or `documenter` arrives with `status == 'failed'`, `on_step_completed` routes through `bus.step_retry_or_freeze(..., reason='worker_crashed')`: spawning a fresh retry worker when `attempt < max_attempts`, or freezing (`waiting`) + opening a parent escalation + waking an idle parent on 2-Fail Freeze.
-2. **Crashed verifiers never block scope close.** When a `verifier` arrives with `status == 'failed'`, its own step is marked `skipped`, a fresh replacement verifier is spawned up to `max_attempts`, and repeated verifier crashes fall back to `step_retry_or_freeze` on the target step.
-3. **Explicit launch failure vs. offline spec mode (`spawn_step`).** When `ctx is None`, `spawn_step` returns `ok=True, launched=False, mode='spec_only'`. When a live `ctx` is supplied and both `subagent_lifecycle` and `dispatch_tool('delegate_task')` fail or are unavailable, `spawn_step` returns `ok=False, launched=False` with concrete errors.
-4. **No leaked pre-bound claims on launch failure.** If live `spawn_step` fails after pre-binding `step:<id>` claims, `bus.claim_release_all` frees them immediately instead of holding a 600 s lock.
-5. **Atomic refinery and digest handoffs.** `bus.scope_claim_refinery` and `bus.scope_claim_digest` serialize under `BEGIN IMMEDIATE` so concurrent completions spawn at most one `refinery` and emit at most one `ScopeDigest` (while `scopes.state` transitions `open -> closing -> closed`).
-6. **Remaining runtime boundaries:** `delegate_task` fallback is synchronous (`subagent_lifecycle` is required for true async parallel lanes); `claims_enforce` defaults to `'refuse'` in Tier B/C and skips mutating commands whose path cannot be statically parsed.
+1. **Non-suppressed child `post_tool_call` & clean hook correlation.** `loop_driver.spawn_step` wraps `ctx.subagent_lifecycle.launch` in `suppress_post_tool_call_hook(False)` so child threads do not inherit Hermes's tool-dispatch ContextVar suppression. `_on_transform_terminal_output` / `_on_post_tool_call` correlate via `tool_call_id` (across `task_id='default'` vs `'t1'`) using non-pooled SQLite connections (`pooled=False`).
+2. **Wave advancement decoupled from dying leaves.** `hive_submit` only records artifacts/verdicts; `_on_subagent_stop` advances the wave after child teardown, re-binding the captured alive depth-0 root `AIAgent` via `bind_scope_owner` (falling back to `ctx.inject_message` when the root agent is closed).
+3. **Crash recovery across coders, verifiers, and refinery.** `_on_subagent_stop` flips crashed or un-submitted `active` steps to `'failed'` before `on_step_completed` runs, driving retry or 2-Fail Freeze across `coder`, `documenter`, `verifier` (`skipped` + replacement), and `refinery`.
+4. **Tier B/C defaults, glob prefix claims & `hive_wake(wait)`.** Tier B/C `hive_scope(plan)` and `hive_spawn` default `requires_verdict=1`; `allowed_paths` globs (e.g. `.../wave-1/**`) pre-bind concrete directory prefixes; read-only `python -c` (`>=`) is permitted for verifiers and test evidence; `hive_wake(action='wait', timeout_s)` polls cleanly without `sleep`.
+5. **Remaining runtime boundaries:** `delegate_task` fallback is synchronous; `hive_*` tools use Hermes deferred discovery (`tool_search`/`tool_call`); `post_api_request` does not receive a cost field from `hermes-agent` so live `cost_usd` remains `0` until `state.db` is read.
 
 ---
 
@@ -202,7 +201,7 @@ packages/plugin/dashboard/        gateway routes
 packages/plugin/skills/swarm-cooperation/SKILL.md   what teaches an agent to use this
 packages/desktop/plugin.js         the 5-tab cockpit
 scripts/install.py · scripts/check_tool_namespaces.py
-tests: 40 (store, loop, gates, migration, e2e, concurrency, schemas)
+tests: 46 (store, loop, gates, migration, e2e, concurrency, schemas)
 ```
 
 Removed in 7.0.0 and preserved only at tag `v6.0.0-pre-v7`: `packages/mcp`, `packages/board`.
