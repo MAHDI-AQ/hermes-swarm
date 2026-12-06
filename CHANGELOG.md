@@ -7,6 +7,19 @@ reader can tell a refactor from a semantic break.
 
 Major architectural simplification and hardening for hierarchical cheap-model swarms.
 
+### Breaking changes
+
+- **`packages/mcp` is removed.** The stdio MCP door (8 board tools, `--session` join) no longer ships, is not
+  installed, and is not supported. Preserved at tag `v6.0.0-pre-v7` for anyone who needs it back.
+- **`packages/board` (the standalone canvas page) is removed.** The board is the desktop cockpit plus the gateway's
+  Board API v3 only; there is no self-contained HTML page any more.
+- **The 21-tool surface is gone.** `hive_brief`, `hive_result`, `hive_step`, `hive_plan`, `hive_close`, `hive_status`,
+  `hive_read`, `hive_trace`, `hive_diff`, `hive_board`, `hive_members`, `hive_register`, `hive_retire`, `hive_kill`
+  and `hive_rename` are retired in favour of the 8 flat `hive_*` tools. A skill or prompt that calls them will fail.
+- **`antigravity-hermes-bridge` is unaffected.** It is a separate plugin with its own namespace (`swarm_*`); this
+  release touches neither its code nor its data. `scripts/check_tool_namespaces.py` still proves the two are disjoint
+  (8 + 7, 0 collisions).
+
 - **7-table store (`SCHEMA_V7`) & lossless migration.** Collapsed 14 tables + `trail` view + triggers into 7 tables (`scopes`, `steps`, `roster`, `messages`, `cursors`, `claims`, `artifacts`) with thread-local WAL connection pooling (`bus.connect`), `BEGIN IMMEDIATE` CAS, and automatic `migrate_v6_to_v7`.
 - **Nested fractal scopes (`scope_id`) & `ScopeDigest`.** Isolated sub-swarms with immutable `vision_anchor`, parent-child `scope_id` trees, `scope_close` gate verification, and deterministic `<=600`-char `ScopeDigest` artifacts rolled upward.
 - **8 flat `hive_*` tools across 3 toolsets.** `swarm-leaf` (`hive_submit`, `hive_escalate`, `hive_inbox`; ~559 tok), `swarm-collab` (`hive_post`, `hive_claim`), `swarm-manage` (`hive_scope`, `hive_spawn`, `hive_wake`); total ~1,564 tok. Removed standalone `packages/mcp` and `packages/board` surfaces.
