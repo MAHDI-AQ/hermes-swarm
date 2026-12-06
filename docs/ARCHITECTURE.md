@@ -1,7 +1,7 @@
 # Architecture
 
 Version 5.0.0. This document describes the code as shipped, not as once planned:
-`bus.py`, `tools.py`, `__init__.py` and `board_server.py` are the authority, and
+`bus.py`, `tools.py`, `__init__.py`, `board_state.py` and `dashboard/plugin_api.py` are the authority, and
 a line here that the code does not do is a bug in the document.
 
 ## Topology
@@ -32,7 +32,7 @@ a line here that the code does not do is a bug in the document.
                     |  BOARD: messages - notes - claims - slots    |
                     |  one SQLite file, swarm_id = primary session |
                     +-------------------+--------------------------+
-                                        | GET /state?k=<token>  (read-only)
+                                        | read-only payload (board_state)
                                         v
                     +----------------------------------------------+
                     |  DESKTOP: composer.top band per session      |
@@ -338,7 +338,7 @@ without the HTTP.
 
 **Cost.** Tool events are buffered in process and written in one transaction at
 20 rows or 2 s (every read of the ring flushes first), so a child's tool call no
-longer pays a write + commit: measured 9.99 ms → 1.74 ms on this box. The store
+longer pays a write + commit: measured 9.99 ms → 1.74 ms. The store
 runs `synchronous=NORMAL` with an 8 MB journal cap — an application crash (a
 killed turn) is still safe, which is the failure that happens here. `budget`
 reads `delegation.max_concurrent_children` / `max_spawn_depth` from the host and
@@ -424,8 +424,8 @@ window, so it can only ever show one chat's swarm and has to guess which.
 ```
 plugin.js  ->  ctx.rest('/state?viewer=<composer session>')
            ->  gateway: /api/plugins/hermes-swarm/state
-           ->  dashboard/plugin_api.py  (adds the published ?k=<token>)
-           ->  board_server.py  GET /state   (loopback, read-only)
+           ->  dashboard/plugin_api.py  (opens swarm_bus.db read-only)
+           ->  board_state.state_payload   (no socket, no token, no port file)
 ```
 
 The `viewer` is the *composer's* session id (`useComposerSession()`), not the
@@ -436,43 +436,48 @@ Nothing is embedded in a frame; the panel carries the roster with a per-lane
 transcript, the feed with a text search and a sender filter, and a tasks tab with
 threads, open claims and the pending plan.
 
-`GET /canvas` still exists - the same data as one self-contained page - but only
-as a dev/browser surface (`python packages/plugin/board_server.py --dev`). The
-desktop does not mount it and it refuses to be framed.
+`GET /api/plugins/hermes-swarm/canvas.html` serves the same board as one
+self-contained page, on the same origin, reading `/state` and `/events` relative
+to its own path. `GET /canvas` answers with that URL for
+`ctx.os.openExternal`. Nothing about either needs configuring.
 
 `GET /api/plugins/hermes-swarm/telemetry` is the token-economy read: Hermes'
 own billable counters (`session_model_usage`) joined to the room's roster,
 read-only, with context-window usage deliberately absent because Hermes stores
 no per-call context size. Counters no source can justify are not printed.
 
-## The board server's security model
+`GET /api/plugins/hermes-swarm/events` streams one `state` frame per change of
+the room's head seq, carrying counts and never rows; the pane invalidates its
+queries on each frame and falls back to polling when the host cannot stream.
 
-Loopback is a reachability hint, not a boundary - any page can scan
-`127.0.0.1`. Three things do the work:
+## The board's security model
 
-1. **A per-start token** (`secrets.token_urlsafe(32)`) required by every route
-   as `?k=` or `X-Swarm-Token`, compared with `secrets.compare_digest`, dead
-   when the process is.
-2. **No CORS, ever** - no `Access-Control-Allow-*` header for any origin, so a
-   page on another site can send the request but cannot read the answer.
-3. **No framing** of `/canvas` (`X-Frame-Options: SAMEORIGIN`,
-   `frame-ancestors 'self'`) and a strict `Host` check (one loopback name,
-   optionally one numeric port) that defeats DNS rebinding.
+**The plugin opens no port.** It used to: a second loopback listener with a
+per-start token, a port file, a lockfile and an idle timer, all to hand one JSON
+document to the pane. That was a second surface to secure, a second lifecycle to
+reap and a second thing to configure - for a document the gateway already knows
+how to serve. The board is now a payload read inside the gateway.
 
-4. **A scoped read.** `/state?swarm=<other room>` is refused unless the viewer
-   is that room's primary and says `owner=1`; the port file carries one copy of
-   the token (inside the URLs) and is restricted to its owner.
-5. **An owner-only write door.** `POST /say|/release|/retire|/close` in
-   `plugin_api` act as the room's primary, rate-limited and audited to
+What does the work instead, in one place:
+
+1. **The gateway's own authentication.** The pane reaches `/state` the same way
+   it reaches anything else in Hermes: through the authenticated plugin API.
+   There is no anonymous listener on the machine to find.
+2. **A scoped read.** `/state?swarm=<other room>` is refused unless the viewer
+   is that room's primary and says `owner=1`; a viewer with no room gets
+   `ok:false`, never a fall-through to somebody else's board.
+3. **An owner-only write door.** `POST /say|/release|/retire|/close` act as the
+   room's primary, rate-limited and audited to
    `plugin-data/swarm-bus/audit.log`. A member session is refused by name.
+4. **Read-only by construction.** The connection is opened
+   `file:...?mode=ro`: no route can advance a cursor or write a row, so a board
+   left open on a screen never eats the owner's mail.
 
 `/transcript` is the owner's door for the same reason: it reads Hermes' own
 `state.db`, so it answers only the room's parent session, hides tool rows unless
 `include_tools=true`, and caps the whole answer at `max_bytes`.
 
-Read-only by construction: no board route advances a cursor or writes a row, so a
-board left open never eats the owner's mail. The wire contract is
-`docs/BOARD-API.md`.
+The wire contract is `docs/BOARD-API.md`.
 
 ## Hooks
 

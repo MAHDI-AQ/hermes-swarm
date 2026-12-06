@@ -53,6 +53,14 @@ reader can tell a refactor from a semantic break.
   call (one `delegate_context` per lane), optionally copying another lane's
   goal, brief and channels. Refused when the room cannot hold n. A report that
   was fanned out to several addressees counts as one report at the verdict gate.
+- **MCP joins are session-bound, with nothing to grant.** `packages/mcp` no longer
+  has an allowlist file, a `--grant-room` step or a room token: a room is joined
+  by the session identity the host already provides (`--session` or
+  `HERMES_SESSION_ID`), and the rule is the plugin's own — the session must be
+  the room's primary or one of its members. A room that does not exist is
+  refused and never created; `--list-rooms` prints ids and open/closed only. A
+  stdio server runs as the same OS user who can read the store, so a token there
+  would be ceremony plus setup, not a boundary.
 - **`claims_enforce: off|warn|refuse`** (default `warn`), enforced in the new
   `pre_tool_call` hook: a write tool touching an item another lane has claimed is
   warned about (the note rides the next tool result) or refused with the

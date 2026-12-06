@@ -4,7 +4,7 @@ Two systems share the name "hermes swarm" and nothing else. This is the
 comparison a maintainer needs before porting anything: every tool, every
 behaviour, the UI, the agent instructions, and the loop.
 
-| | **Antigravity swarm** (`MAHDI-AQ/hermes-swarm`) | **This one** (`hermes-swarm-native`, 4.8.0) |
+| | **Antigravity swarm** (`hermes-swarm`) | **This one** (`hermes-swarm-native`, 4.8.0) |
 |---|---|---|
 | what it is | a **control plane**: a daemon owning workers it starts, watches, steers and kills | a **bus**: a store plus hooks over `delegate_task`, the host owns execution |
 | process model | Python MCP server on :9910 + Node sidecar + Antigravity IDE conversations + gateway WS clients | one plugin inside the chat process; SQLite on disk; a loopback board for the desktop |

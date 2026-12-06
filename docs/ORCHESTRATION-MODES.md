@@ -1,11 +1,11 @@
 # Orchestration modes
 
-Three swarm systems touch this workstation. They share a workstation and a set of projects, and nothing else.
+Three swarm systems can meet on one machine. They share that machine and a set of projects, and nothing else.
 
 | system | where the orchestrator lives | what it is for | this repo |
 |---|---|---|---|
 | **Google-native swarm** | Antigravity IDE | Antigravity's own agents, its own board, its own UI | not ours to maintain |
-| **Hybrid (Antigravity ↔ Hermes)** | Antigravity IDE coordinates, Hermes supplies workers | the IDE plans and reviews; Hermes runs heavy work on local weights or other providers | `MAHDI-AQ/antigravity-hermes-bridge` |
+| **Hybrid (Antigravity ↔ Hermes)** | Antigravity IDE coordinates, Hermes supplies workers | the IDE plans and reviews; Hermes runs heavy work on local weights or other providers | `antigravity-hermes-bridge` |
 | **Hermes-native swarm** | Hermes itself: chat session, subagents, desktop pane | the whole loop inside Hermes, no IDE, no MCP control plane | **this repo** |
 
 The bridge and this project must both be installed at once and must not depend on each other. They stay
@@ -47,7 +47,7 @@ one coordinator plus five workers. The plugin publishes the same ceiling as
 
 **Silence is a feature.** The primary is woken only by the coordinator, and only for `need_decision`, `task_done` or a
 `steer` it sends. Worker chatter never reaches it; escalation has exactly one road. If the owner wants to talk to a
-worker directly, he talks to the primary, and the primary mails the coordinator.
+worker directly, that goes through the primary, and the primary mails the coordinator.
 
 **Lifecycle.** `active → idle` when a member posts `task_done` or the host reports any departure (completed, failed,
 interrupted, cancelled), slot held and wakeable; `→ sleeping` after ten quiet minutes while idle; `→ retired` on an
