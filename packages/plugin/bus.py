@@ -1010,12 +1010,29 @@ def retire_member(
         (_now(), _now(), (summary or "")[:1000] or None, swarm_id, child_session),
     )
     names = tuple(h for h in holders if h)
+    # Claims are keyed by the holder's session since 4.8, so the legacy label list
+    # alone left an orphan lock behind on every modern retirement.
+    clauses = ["holder=?"]
+    params: list = [swarm_id, child_session]
     if names:
-        conn.execute(
-            "DELETE FROM claims WHERE swarm_id=? AND holder IN"
-            f" ({','.join('?' * len(names))})",
-            (swarm_id, *names),
-        )
+        clauses.append(f"holder IN ({','.join('?' * len(names))})")
+        params.extend(names)
+    conn.execute(
+        f"DELETE FROM claims WHERE swarm_id=? AND ({' OR '.join(clauses)})", params
+    )
+    # Its step must not hold the wave open for ever: a retired lane is a failed
+    # step, and `hive_close` only refuses steps that are still running.
+    conn.execute(
+        "UPDATE slots SET status='failed', ended_ts=? WHERE swarm_id=? AND child_session=?"
+        " AND status IN ('active','waiting','pending')",
+        (_now(), swarm_id, child_session),
+    )
+    # An escalation it held goes one rank up rather than into limbo.
+    conn.execute(
+        "UPDATE escalations SET holder=?, updated_ts=? WHERE swarm_id=? AND holder=?"
+        " AND state='open'",
+        (parent_session_of(conn, swarm_id) or "", _now(), swarm_id, child_session),
+    )
     # A retired member's tool-event ring is dead weight: the lane cannot run
     # again, and its ring would sit on disk holding the room's payload size up.
     conn.execute(
