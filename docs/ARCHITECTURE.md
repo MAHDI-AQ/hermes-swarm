@@ -11,8 +11,8 @@ Python-owned loop possible, so 7.0 takes it: retries, freeze, verification and d
 instead of instructions a model may follow. **The trade is explicit: a bug in the driver halts the wave; in 6.0 a bug
 in the bus merely annoyed it.**
 
-Size: `bus.py` ~2 450 · `loop_driver.py` 1 135 · `__init__.py` ~2 000 · `store_schema.py` 325 · `board_state.py`
-~1 240 · `tools.py` ~1 100. 35 tests.
+Size: `bus.py` ~1 070 · `loop_driver.py` 1 135 · `__init__.py` ~2 010 · `store_schema.py` 325 · `board_state.py`
+~1 170 · `tools.py` ~1 040. 40 tests.
 
 ---
 
@@ -177,20 +177,14 @@ nested step accordions.
 
 ---
 
-## 9. Known issues (found while writing this document — not yet fixed)
+## 9. Loop recovery, CAS transitions, and honest boundaries
 
-1. **A crashed coder stalls the scope silently.** `subagent_stop` marks its step `failed`, but `on_step_completed`
-   only handles `coder`/`documenter` in `done`|`waiting`, and the digest gate counts `failed` as *open*. Nothing
-   retries it, nothing freezes it, nothing reports it.
-2. **A crashed verifier blocks the digest.** Its own step stays `failed` (counted open) even after the retry it
-   triggered succeeds.
-3. **`spawn_step` degrades silently.** Without `subagent_lifecycle` it returns `launched: false` plus a spec; in that
-   mode no child ever stops, so the automatic verifier never fires and Tier B/C behaves like Tier A. It should say so
-   loudly.
-4. **Pre-bound claims leak on a failed launch.** Claims are bound to `step:<id>` before launching and are not
-   released if every launch path fails; they expire after 600 s, so it is a 10-minute lock, not a deadlock.
-5. **Refinery/digest race.** Two completions arriving together can both observe "no open steps" and both create a
-   refinery step (or a digest). There is no CAS on that transition.
+1. **Crashed workers retry or freeze (`on_step_completed`).** When a `coder` or `documenter` arrives with `status == 'failed'`, `on_step_completed` routes through `bus.step_retry_or_freeze(..., reason='worker_crashed')`: spawning a fresh retry worker when `attempt < max_attempts`, or freezing (`waiting`) + opening a parent escalation + waking an idle parent on 2-Fail Freeze.
+2. **Crashed verifiers never block scope close.** When a `verifier` arrives with `status == 'failed'`, its own step is marked `skipped`, a fresh replacement verifier is spawned up to `max_attempts`, and repeated verifier crashes fall back to `step_retry_or_freeze` on the target step.
+3. **Explicit launch failure vs. offline spec mode (`spawn_step`).** When `ctx is None`, `spawn_step` returns `ok=True, launched=False, mode='spec_only'`. When a live `ctx` is supplied and both `subagent_lifecycle` and `dispatch_tool('delegate_task')` fail or are unavailable, `spawn_step` returns `ok=False, launched=False` with concrete errors.
+4. **No leaked pre-bound claims on launch failure.** If live `spawn_step` fails after pre-binding `step:<id>` claims, `bus.claim_release_all` frees them immediately instead of holding a 600 s lock.
+5. **Atomic refinery and digest handoffs.** `bus.scope_claim_refinery` and `bus.scope_claim_digest` serialize under `BEGIN IMMEDIATE` so concurrent completions spawn at most one `refinery` and emit at most one `ScopeDigest` (while `scopes.state` transitions `open -> closing -> closed`).
+6. **Remaining runtime boundaries:** `delegate_task` fallback is synchronous (`subagent_lifecycle` is required for true async parallel lanes); `claims_enforce` defaults to `'refuse'` in Tier B/C and skips mutating commands whose path cannot be statically parsed.
 
 ---
 
@@ -208,7 +202,7 @@ packages/plugin/dashboard/        gateway routes
 packages/plugin/skills/swarm-cooperation/SKILL.md   what teaches an agent to use this
 packages/desktop/plugin.js         the 5-tab cockpit
 scripts/install.py · scripts/check_tool_namespaces.py
-tests: 35 (store, loop, gates, migration, e2e, concurrency, schemas)
+tests: 40 (store, loop, gates, migration, e2e, concurrency, schemas)
 ```
 
 Removed in 7.0.0 and preserved only at tag `v6.0.0-pre-v7`: `packages/mcp`, `packages/board`.
