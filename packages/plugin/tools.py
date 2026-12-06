@@ -601,6 +601,10 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 None,
                 sender_session=session_id,
             )
+        try:
+            left = int(sum((_bus.unread_map(conn, swarm) or {}).values()))
+        except Exception:
+            left = 0
         digest = _bus.closure_digest(conn, swarm, sender)
         return _ok(
             swarm_id=swarm,
@@ -609,6 +613,7 @@ def hive_close(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             closed_at=_iso(out["closed_ts"]),
             closed_by=out["closed_by"],
             run_status="closed",
+            unread_at_close=left,
             verified=bool(gate["ok"]),
             verdicts=gate["verifiers"],
             failed_verdicts=gate["failed"],
@@ -1984,7 +1989,26 @@ def hive_step(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> 
                     "Post the evidence with hive_result, then complete."
                 )
         out = _bus.step_set_status(conn, swarm, slot_id, status, _text(args.get("reason"), "reason"))
-        return _ok(step=out, state=status, legal_moves=_bus.step_actions(status))
+        warning = ""
+        if status == "done":
+            # The reference system can *refuse* a turn that ends with unread mail.
+            # We cannot stop a turn, so the least we can do is say it out loud at
+            # the moment the lane claims to be finished.
+            try:
+                left = int(_bus.unread_count(conn, swarm, session_id) or 0)
+            except Exception:
+                left = 0
+            if left:
+                warning = (
+                    f"step {slot_id} is done, but {left} message(s) addressed to this lane are still "
+                    "unread — read them before you park, or the room will read your silence as a stall"
+                )
+        return _ok(
+            step=out,
+            state=status,
+            legal_moves=_bus.step_actions(status),
+            warning=warning or None,
+        )
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:

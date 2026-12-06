@@ -563,6 +563,7 @@ def _ensure_trail(conn: sqlite3.Connection) -> None:
             ("started_ts", "REAL"),
             ("ended_ts", "REAL"),
             ("depends_on", "INTEGER NOT NULL DEFAULT 0"),
+            ("wake_mode", "TEXT NOT NULL DEFAULT ''"),
         ),
     )
     _add_columns(conn, "claims", (("lease_gen", "INTEGER NOT NULL DEFAULT 1"), ("heartbeat_ts", "REAL")))
@@ -1275,6 +1276,72 @@ def depart_child(
     conn.commit()
 
 
+def _roster_names(conn: sqlite3.Connection, swarm_id: str) -> dict[str, str]:
+    """Lower-cased lane name -> session id, including numbered copies."""
+    return {
+        str(r["role"] or "").strip().lower(): r["child_session"]
+        for r in conn.execute(
+            "SELECT role, child_session FROM roster WHERE swarm_id=? AND state!='retired'",
+            (swarm_id,),
+        )
+        if (r["role"] or "").strip()
+    }
+
+
+_NAME_EDGE = "_-"
+
+
+def parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, str]:
+    """Who a message addresses, from the text itself.
+
+    Agents already write "@backend can you check" — routing that costs nothing to
+    honour is worth more than an addressing API nobody calls. Rules follow the
+    reference implementation: an ``@`` at a word boundary, a name, then a
+    non-name character; a numbered group (``parser`` for ``parser-1..k``) rings
+    every copy; ``@all`` is a broadcast; ``@#channel`` sets the channel.
+
+    Returns ``(sessions, broadcast, channel)``.
+    """
+    found: list[str] = []
+    broadcast = False
+    channel = ""
+    body = text or ""
+    for i, ch in enumerate(body):
+        if ch != "@":
+            continue
+        if i and (body[i - 1].isalnum() or body[i - 1] in _NAME_EDGE):
+            continue  # an email, not a mention
+        token = ""
+        rest = body[i + 1:]
+        if rest.startswith("#"):
+            token, rest = "#", rest[1:]
+        for nxt in rest:
+            if nxt.isalnum() or nxt in _NAME_EDGE:
+                token += nxt
+            else:
+                break
+        token = token.lower()
+        if not token:
+            continue
+        if token.startswith("#"):
+            candidate = token[1:]
+            if candidate and candidate not in channel:
+                channel = candidate
+            continue
+        if token == "all":
+            broadcast = True
+            continue
+        hit = names.get(token)
+        if hit is None:
+            # A group: @parser rings parser-1..parser-k, and only if nothing is
+            # named exactly "parser".
+            group = [sid for name, sid in names.items() if name.startswith(token + "-") and name[len(token) + 1:].isdigit()]
+            found.extend(group)
+            continue
+        found.append(hit)
+    return list(dict.fromkeys(found)), broadcast, channel
+
+
 def post(
     conn: sqlite3.Connection,
     swarm_id: str,
@@ -1302,6 +1369,16 @@ def post(
     ):
         raise ValueError(f"addressee {to_child!r} is not a live member of this swarm")
     channel = normalise_channel(channel)
+    # Routing lives in the text: a body that names a lane addresses it, one that
+    # names a channel posts there. `@all` stays a broadcast, as in the reference.
+    try:
+        named, _broadcast, named_channel = parse_mentions(body, _roster_names(conn, swarm_id))
+    except Exception:
+        named, named_channel = [], ""
+    if named_channel and channel == DEFAULT_CHANNEL:
+        channel = normalise_channel(named_channel)
+    if named and not to_child:
+        to_child = named[0]
     verdict, verdict_of = "", None
     if kind == "verdict":
         # A verdict is a decision about one report, or it is noise. Binding it
@@ -2662,8 +2739,24 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
         if ev.get("ts"):
             quiet = min(quiet, now - float(ev["ts"]))
         m["quiet_s"] = max(0, int(quiet)) if (last or ev) else None
+        # A lane waiting on an answer is parked, not stalled: in the reference
+        # system a parked agent is free and healthy, and alarming on it is the
+        # classic false positive that teaches everyone to ignore the alarm.
+        step = conn.execute(
+            "SELECT status, kind, wake_mode FROM slots WHERE swarm_id=? AND child_session=?"
+            " ORDER BY slot_id DESC LIMIT 1",
+            (swarm_id, sid),
+        ).fetchone()
+        m["parked"] = bool(step is not None and (step["status"] or "") == "waiting")
+        m["step_state"] = (step["status"] or "") if step is not None else ""
+        m["wake_mode"] = (
+            (step["wake_mode"] or "")
+            if step is not None and "wake_mode" in step.keys()
+            else ""
+        ) or ("anything" if (step is not None and (step["kind"] or "") == "gate") else "mentions")
         m["stalled"] = bool(
             m["state"] == STATE_ACTIVE
+            and not m["parked"]
             and m["quiet_s"] is not None
             and m["quiet_s"] > STALL_AFTER_SECONDS
         )

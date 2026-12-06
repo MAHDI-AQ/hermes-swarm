@@ -149,6 +149,19 @@ counts every live member of the room whatever its depth, because Hermes caps
 children per parent and depth 3 would otherwise allow 1 + 6 + 36. Past it,
 `delegate_task` is refused and the refusal names the way forward.
 
+## Addressing is written in the message
+
+A body that names a lane addresses it: `@backend`, or `@parser` to ring
+`parser-1..parser-k`. `@#db` posts to that channel instead of `main`. `@all` is a
+broadcast. An `@` inside an email (`me@example.com`) is not a mention.
+
+Naming gets attention, not agreement: a mention routes and wakes, so it costs the
+other lane a turn. Say what you want done in the same sentence.
+
+A lane whose step is `waiting` is **parked**, not stalled — it is waiting on an
+answer and costs nothing. Finishing a step with unread mail now comes back with a
+warning: read it before you park, or the room reads your silence as a stall.
+
 ## Names are not ranks
 
 Every member has **two** words on the board: a **name** a human can read
