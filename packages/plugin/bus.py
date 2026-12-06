@@ -156,7 +156,11 @@ CREATE TABLE IF NOT EXISTS swarms (
     parent_turn TEXT NOT NULL,
     created_ts REAL NOT NULL,
     closed_ts REAL,
-    closed_by TEXT
+    closed_by TEXT,
+    template TEXT NOT NULL DEFAULT 'auto',
+    goal TEXT NOT NULL DEFAULT '',
+    acceptance TEXT NOT NULL DEFAULT '',
+    max_members INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_swarms_parent ON swarms(parent_session, created_ts);
 CREATE TABLE IF NOT EXISTS roster (
@@ -186,7 +190,8 @@ CREATE TABLE IF NOT EXISTS messages (
     subject TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL,
     to_child TEXT,
-    ts REAL NOT NULL
+    ts REAL NOT NULL,
+    trail_seq INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_messages_swarm ON messages(swarm_id, id);
 CREATE TABLE IF NOT EXISTS cursors (
@@ -217,6 +222,9 @@ CREATE TABLE IF NOT EXISTS claims (
     holder TEXT NOT NULL,
     expires_ts REAL NOT NULL,
     ts REAL NOT NULL,
+    trail_seq INTEGER,
+    lease_gen INTEGER NOT NULL DEFAULT 1,
+    heartbeat_ts REAL,
     PRIMARY KEY (swarm_id, item)
 );
 CREATE TABLE IF NOT EXISTS wakes (
@@ -235,7 +243,8 @@ CREATE TABLE IF NOT EXISTS events (
     tool TEXT NOT NULL,
     target TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '',
-    ts REAL NOT NULL
+    ts REAL NOT NULL,
+    trail_seq INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_events_member ON events(swarm_id, child_session, id DESC);
 CREATE TABLE IF NOT EXISTS threads (
@@ -258,9 +267,42 @@ CREATE TABLE IF NOT EXISTS slots (
     child_session TEXT,
     created_ts REAL NOT NULL,
     claimed_ts REAL,
-    channels TEXT NOT NULL DEFAULT '*'
+    channels TEXT NOT NULL DEFAULT '*',
+    kind TEXT NOT NULL DEFAULT 'lane',
+    outputs TEXT NOT NULL DEFAULT '',
+    gate TEXT NOT NULL DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 1,
+    lane_key TEXT,
+    started_ts REAL,
+    ended_ts REAL
 );
 CREATE INDEX IF NOT EXISTS idx_slots_swarm ON slots(swarm_id, status, slot_id);
+-- One counter, one total order. ``trail_seq`` is assigned by trigger on insert
+-- so a new write path cannot forget it; the rows keep their own rowids and the
+-- ``trail`` view unions them into a single timeline.
+CREATE TABLE IF NOT EXISTS counters (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    n INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO counters(id, n) VALUES(1, 0);
+-- A typed output. ``step_id`` is 0 for a wave-level artifact; the unique key is
+-- what makes a retried result replace itself instead of doubling.
+CREATE TABLE IF NOT EXISTS artifacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    swarm_id TEXT NOT NULL,
+    step_id INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    meta TEXT NOT NULL DEFAULT '',
+    producer TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    created_ts REAL NOT NULL,
+    trail_seq INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_once
+    ON artifacts(swarm_id, producer, step_id, name, attempt);
+CREATE INDEX IF NOT EXISTS idx_artifacts_step ON artifacts(swarm_id, step_id, id DESC);
 """
 
 
@@ -293,6 +335,7 @@ def _initialize(conn: sqlite3.Connection) -> None:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
             _ensure_role_columns(conn)
+            _ensure_trail(conn)
             return
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc) and "busy" not in str(exc):
@@ -388,6 +431,20 @@ def _ensure_role_columns(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+# The timeline as one readable relation: what happened, in what order, by whom.
+_TRAIL_VIEW = """
+CREATE VIEW IF NOT EXISTS trail AS
+  SELECT trail_seq AS seq, swarm_id, 'message' AS kind, id AS ref_id, ts,
+         sender_session AS actor, kind AS detail FROM messages WHERE trail_seq IS NOT NULL
+  UNION ALL
+  SELECT trail_seq, swarm_id, 'tool', id, ts, child_session, tool FROM events WHERE trail_seq IS NOT NULL
+  UNION ALL
+  SELECT trail_seq, swarm_id, 'claim', 0, ts, holder, item FROM claims WHERE trail_seq IS NOT NULL
+  UNION ALL
+  SELECT trail_seq, swarm_id, 'artifact', id, created_ts, producer, type
+    FROM artifacts WHERE trail_seq IS NOT NULL
+"""
+
 # One cursor per (member, channel); the ``*`` row is the unfiltered cursor.
 # Legacy rooms had a single row per member, which is exactly the ``*`` row, so
 # the rebuild is a copy with ``'*'`` stamped on — no read state is lost.
@@ -422,6 +479,76 @@ def _ensure_message_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE messages ADD COLUMN verdict TEXT")
     if "verdict_of" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN verdict_of INTEGER")
+
+
+# ── the trail: one total order across every table that records an event ──────
+#
+# Each table keeps its own rowid, so nothing establishes that a message came
+# before a tool call. ``trail_seq`` closes that gap: one counter, stamped on
+# insert. Messages and events are stamped by trigger so a new write path cannot
+# forget; claims and artifacts are stamped in code because their write paths
+# upsert, and an upsert does not fire an insert trigger.
+_TRAIL_AUTO = ("messages", "events")
+
+
+def _next_trail(conn: sqlite3.Connection) -> int:
+    """The next position on the room's timeline. Two statements, no RETURNING."""
+    conn.execute("UPDATE counters SET n=n+1 WHERE id=1")
+    row = conn.execute("SELECT n FROM counters WHERE id=1").fetchone()
+    return int(row["n"]) if row else 0
+
+
+def _ensure_trail(conn: sqlite3.Connection) -> None:
+    """Widen an older room with the timeline columns, then build the view."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS counters (id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER NOT NULL)"
+    )
+    conn.execute("INSERT OR IGNORE INTO counters(id, n) VALUES(1, 0)")
+    for table in ("messages", "events", "claims", "artifacts"):
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if not cols or "trail_seq" in cols:
+            continue
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN trail_seq INTEGER")
+    for table in _TRAIL_AUTO:
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS trg_{table}_trail AFTER INSERT ON {table}"
+            " WHEN NEW.trail_seq IS NULL"
+            f" BEGIN UPDATE {table} SET trail_seq=(SELECT n+1 FROM counters WHERE id=1)"
+            "  WHERE id=NEW.id; UPDATE counters SET n=n+1 WHERE id=1; END"
+        )
+    _add_columns(
+        conn,
+        "swarms",
+        (
+            ("template", "TEXT NOT NULL DEFAULT 'auto'"),
+            ("goal", "TEXT NOT NULL DEFAULT ''"),
+            ("acceptance", "TEXT NOT NULL DEFAULT ''"),
+            ("max_members", "INTEGER NOT NULL DEFAULT 0"),
+        ),
+    )
+    _add_columns(
+        conn,
+        "slots",
+        (
+            ("kind", "TEXT NOT NULL DEFAULT 'lane'"),
+            ("outputs", "TEXT NOT NULL DEFAULT ''"),
+            ("gate", "TEXT NOT NULL DEFAULT ''"),
+            ("attempt", "INTEGER NOT NULL DEFAULT 1"),
+            ("lane_key", "TEXT"),
+            ("started_ts", "REAL"),
+            ("ended_ts", "REAL"),
+        ),
+    )
+    _add_columns(conn, "claims", (("lease_gen", "INTEGER NOT NULL DEFAULT 1"), ("heartbeat_ts", "REAL")))
+    conn.execute(_TRAIL_VIEW)
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, wanted: tuple[tuple[str, str], ...]) -> None:
+    """Add each missing column once; ``IF NOT EXISTS`` does not exist for columns."""
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for column, decl in wanted:
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
 def _migrate_claim_holders(conn: sqlite3.Connection) -> None:
@@ -1728,6 +1855,120 @@ def slots(
         slot["age_s"] = max(0, int(now - (r["created_ts"] or now)))
         out.append(slot)
     return out
+
+
+# ── artifacts: what a step produced, as a typed object ───────────────────────
+#
+# A message is talk; an artifact is evidence. It is addressed to a step, typed,
+# and unique per (producer, step, name, attempt) so a retried result replaces
+# itself instead of doubling — the failure both OpenAI and Anthropic document
+# when a run is resumed mid-tool-call.
+
+MAX_ARTIFACT_BODY = 8000
+ARTIFACT_TYPES = frozenset(
+    {"plan", "result", "patch", "report", "verdict", "evidence", "handoff", "review", "note"}
+)
+
+
+def artifact_add(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    producer: str,
+    name: str,
+    type_value: str = "result",
+    body: str = "",
+    meta: str = "",
+    step_id: int = 0,
+    attempt: int = 1,
+) -> dict:
+    """Write an artifact; the same (producer, step, name, attempt) is replaced."""
+    producer = (producer or "").strip()
+    if not producer:
+        raise ValueError("producer is required")
+    name = (name or "").strip()[:80]
+    if not name:
+        raise ValueError("name is required")
+    type_value = (type_value or "result").strip().lower()
+    if type_value not in ARTIFACT_TYPES:
+        raise ValueError(f"unknown artifact type {type_value!r} — use {', '.join(sorted(ARTIFACT_TYPES))}")
+    body = body or ""
+    if len(body) > MAX_ARTIFACT_BODY:
+        raise ValueError(f"body exceeds {MAX_ARTIFACT_BODY} chars ({len(body)}) — write it to a file and name it")
+    attempt = max(1, int(attempt or 1))
+    step_id = int(step_id or 0)
+    now = _now()
+    seq = _next_trail(conn)
+    row = conn.execute(
+        "SELECT id FROM artifacts WHERE swarm_id=? AND producer=? AND step_id=? AND name=? AND attempt=?",
+        (swarm_id, producer, step_id, name, attempt),
+    ).fetchone()
+    replaced = bool(row)
+    if row:
+        conn.execute(
+            "UPDATE artifacts SET type=?, body=?, meta=?, created_ts=?, trail_seq=? WHERE id=?",
+            (type_value, body, meta or "", now, seq, row["id"]),
+        )
+        artifact_id = int(row["id"])
+    else:
+        cur = conn.execute(
+            "INSERT INTO artifacts(swarm_id, step_id, name, type, body, meta, producer, attempt, created_ts, trail_seq)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (swarm_id, step_id, name, type_value, body, meta or "", producer, attempt, now, seq),
+        )
+        artifact_id = int(cur.lastrowid or 0)
+    conn.commit()
+    return {
+        "id": artifact_id,
+        "name": name,
+        "type": type_value,
+        "step_id": step_id,
+        "attempt": attempt,
+        "replaced": replaced,
+        "trail_seq": seq,
+    }
+
+
+def artifact_list(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    step_id: int | None = None,
+    type_value: str | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    sql = "SELECT * FROM artifacts WHERE swarm_id=?"
+    params: list = [swarm_id]
+    if step_id is not None:
+        sql += " AND step_id=?"
+        params.append(int(step_id))
+    if type_value:
+        sql += " AND type=?"
+        params.append(type_value)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(max(1, int(limit)))
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def artifact_get(conn: sqlite3.Connection, swarm_id: str, name: str, step_id: int = 0) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM artifacts WHERE swarm_id=? AND step_id=? AND name=? ORDER BY id DESC LIMIT 1",
+        (swarm_id, int(step_id or 0), (name or "").strip()),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def trail_window(conn: sqlite3.Connection, swarm_id: str, *, after: int = 0, limit: int = 200) -> list[dict]:
+    """The room's timeline in order, optionally only what happened after a point."""
+    rows = conn.execute(
+        "SELECT * FROM trail WHERE swarm_id=? AND seq>? ORDER BY seq ASC LIMIT ?",
+        (swarm_id, int(after or 0), max(1, int(limit))),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def trail_head(conn: sqlite3.Connection, swarm_id: str) -> int:
+    row = conn.execute("SELECT MAX(seq) AS s FROM trail WHERE swarm_id=?", (swarm_id,)).fetchone()
+    return int(row["s"] or 0) if row else 0
 
 
 def note_set(conn: sqlite3.Connection, swarm_id: str, key: str, value: str, updated_by: str) -> None:
