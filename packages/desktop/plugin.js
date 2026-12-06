@@ -7,7 +7,7 @@
  *
  * v7.0 cockpit:
  *   - 5 clean tabs: Overview, Agents, Steps, Inbox, Claims;
- *   - Scope Breadcrumb Bar (`CEO ▸ CTO ▸ auth-team [iter 1/2]`) filtering `/state` & `/telemetry`;
+ *   - Scope Breadcrumb Bar (`Primary ▸ Coordinator ▸ auth-team [iter 1/2]`) filtering `/state` & `/telemetry`;
  *   - Overview tab: goal + vision anchor chip, needs_you banner, threads/tasks with derived
  *     status pills (`queued|active|blocked|review|done`), and per-scope cost/cache strip;
  *   - Steps tab: expandable nested sub-swarm accordions with internal stage progress,
@@ -1514,7 +1514,7 @@ const EN = {
     tasks: 'Tasks',
     needsYou: 'Needs your decision',
     needsYouBadge: 'Needs you',
-    needsYouHint: 'Primary / CTO ended its last message with a question.'
+    needsYouHint: 'Primary / Coordinator ended its last message with a question.'
   },
   await: n => `${n} waiting on you`,
   steps: {

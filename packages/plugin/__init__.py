@@ -91,16 +91,16 @@ class _FallbackRoleProfile:
 
 
 _FALLBACK_ROLE_PROFILES: dict[str, _FallbackRoleProfile] = {
-    "cto": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"), False, False, (), "strong", 2, False),
-    "manager": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"), False, False, (), "strong", 2, False),
-    "librarian": _FallbackRoleProfile(("swarm-leaf", "file", "terminal"), False, False, (), "fast", 2, True),
+    "coordinator": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"), False, False, (), "strong", 2, False),
+    "lead": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"), False, False, (), "strong", 2, False),
+    "briefer": _FallbackRoleProfile(("swarm-leaf", "file", "terminal"), False, False, (), "fast", 2, True),
     "coder": _FallbackRoleProfile(("swarm-leaf", "file", "terminal"), True, True, (), "standard", 2, True),
     "documenter": _FallbackRoleProfile(("swarm-leaf", "file", "terminal"), True, True, ("docs/**", "*.md"), "standard", 2, True),
     "verifier": _FallbackRoleProfile(("swarm-leaf", "file", "terminal"), False, False, (), "strong", 2, True),
     "refinery": _FallbackRoleProfile(("swarm-leaf", "file", "terminal"), True, True, (), "standard", 2, True),
 }
 
-_LEAF_ROLES = frozenset({"librarian", "coder", "documenter", "verifier", "refinery"})
+_LEAF_ROLES = frozenset({"briefer", "librarian", "coder", "documenter", "verifier", "refinery"})
 _GENERIC_ROLES = frozenset(
     {
         "leaf",
@@ -772,21 +772,32 @@ def _flush_pending_evidence(conn: Any, session_id: str) -> None:
 
 def _infer_role_profile(declared: str, spawner_exists: bool) -> str:
     low = (declared or "").strip().lower()
+    if low in ("orchestrator", "coordinator", "cto"):
+        return "coordinator"
+    if low in ("lead", "manager", "supervisor", "sub-coordinator"):
+        return "lead"
+    if low in (
+        "briefer",
+        "librarian",
+        "researcher",
+        "architect",
+        "strategist",
+        "analyst",
+        "planner",
+        "scout",
+        "explorer",
+        "reader",
+    ):
+        return "briefer"
+    if low in ("judge", "verifier", "review", "reviewer", "auditor", "tester", "qa"):
+        return "verifier"
+    if low in ("documenter", "docs", "writer"):
+        return "documenter"
+    if low in ("refinery", "merger", "integrator"):
+        return "refinery"
     if low in _role_profiles():
         return low
-    if low in ("orchestrator", "coordinator", "lead", "cto"):
-        return "cto"
-    if low in ("manager", "supervisor"):
-        return "manager"
-    if low in ("judge", "verifier", "review", "reviewer", "auditor"):
-        return "verifier"
-    if low in ("librarian", "researcher", "reader"):
-        return "librarian"
-    if low in ("documenter", "docs"):
-        return "documenter"
-    if low in ("refinery", "merger"):
-        return "refinery"
-    return "coder" if spawner_exists else "cto"
+    return "coder" if spawner_exists else "coordinator"
 
 
 def _on_subagent_start(
@@ -1150,7 +1161,9 @@ def _on_pre_tool_call(
             role_profile = str((step or {}).get("role_profile") or (member or {}).get("role_profile") or "").strip().lower()
             is_owner = bool(scope and str(scope.get("owner_session") or "") == session_id and not member and not step)
             if role_profile and not is_owner:
-                if is_tamper_shell and role_profile in _LEAF_ROLES:
+                profiles = _role_profiles()
+                canon_role = role_profile if role_profile in profiles else _infer_role_profile(role_profile, True)
+                if is_tamper_shell and (role_profile in _LEAF_ROLES or canon_role in _LEAF_ROLES):
                     return {
                         "action": "block",
                         "message": (
@@ -1158,7 +1171,7 @@ def _on_pre_tool_call(
                             "forbidden for leaf workers. Use hive_submit / hive_escalate only."
                         ),
                     }
-                profile = _role_profiles().get(role_profile)
+                profile = profiles.get(role_profile) or profiles.get(canon_role)
                 if profile is not None:
                     if is_write_tool and not getattr(profile, "allow_write", False):
                         return {
@@ -1824,17 +1837,20 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
 # ── System prompt section & DelegationProvider ───────────────────────────────
 
 _ROOT_PROMPT_PREFIX = (
-    "hermes-swarm v7.0 — Company-Hierarchy Swarm (CEO -> CTO -> Managers -> "
-    "Librarian/Coder/Verifier/Documenter/Refinery) via 8 `hive_*` tools "
+    "hermes-swarm v7.0 — Primary -> Coordinator -> Briefer + Task-Fitted Specialist Team "
+    "(Coordinator/Lead/Briefer/Coder/Documenter/Verifier/Refinery) via 8 `hive_*` tools "
     "(`hive_scope`, `hive_spawn`, `hive_wake`, `hive_submit`, `hive_escalate`, "
     "`hive_inbox`, `hive_post`, `hive_claim`; inspect via `tool_describe`, skill "
     "`hermes-swarm:swarm-cooperation`).\n"
-    "Autonomous Model: On any swarm request, `/swarm`, or multi-agent project build, "
-    "act as CEO (never code leaf tasks yourself):\n"
+    "Autonomous Model: On any swarm request, `/swarm`, or multi-role project build, "
+    "act as Primary (hold the user's vision; never code leaf tasks directly):\n"
     "1) Load `hermes-swarm:swarm-cooperation`.\n"
-    "2) Open root scope: `hive_scope(action='open', tier='B'|'C', goal=..., constraints=..., acceptance=...)`.\n"
-    "3) Spawn `cto` (`hive_spawn(role_profile='cto', ...)`) for multi-module work, or `librarian` -> `coder` for focused Tier B.\n"
-    "4) Wait via `hive_wake(target='*', action='wait', timeout_s=60)` (never `sleep`); Python auto-runs fresh `verifier`s and 2-Fail Freeze.\n"
+    "2) Open root scope: `hive_scope(action='open', tier='C'|'B', goal=..., constraints=..., acceptance=...)`.\n"
+    "3) Spawn a `coordinator` (`hive_spawn(role_profile='coordinator', ...)`) for multi-module/multi-role "
+    "work (scouts with a `briefer` first and spawns domain-fitted engineers, architects, researchers, "
+    "strategists, documenters) — or `briefer` -> `coder` for small Tier B tasks.\n"
+    "4) Wait via `hive_wake(target='*', action='wait', timeout_s=60)` (never `sleep`); Python auto-runs "
+    "fresh `verifier`s and 2-Fail Freeze.\n"
     "5) Close via `hive_scope(action='close')` and report verified deliverables."
 )
 
@@ -1873,7 +1889,7 @@ def _register_delegation_provider(ctx: Any) -> None:
             return {
                 "role_profile": {
                     "type": "string",
-                    "description": "Swarm role profile (cto, manager, librarian, coder, documenter, verifier, refinery).",
+                    "description": "Swarm role profile (coordinator, lead, briefer, coder, documenter, verifier, refinery, or domain alias).",
                 }
             }
 
@@ -1916,11 +1932,12 @@ _SWARM_USAGE = (
 )
 
 _SWARM_LAUNCH_TEXT = (
-    "[swarm] Kick off an autonomous v7.0 CEO -> CTO -> specialist-team swarm immediately for {target}. "
-    "Do NOT ask the user how the plugin works and do NOT code leaf tasks yourself: "
-    "load `hermes-swarm:swarm-cooperation`, open the root scope with "
+    "[swarm] Kick off an autonomous v7.0 Primary -> Coordinator -> Briefer + specialist-team swarm "
+    "immediately for {target}. Do NOT ask the user how the plugin works and do NOT code leaf tasks "
+    "yourself: load `hermes-swarm:swarm-cooperation`, open the root scope with "
     "`hive_scope(action='open', tier='C' if multi-module else 'B', goal=..., constraints=..., acceptance=...)`, "
-    "spawn a `cto` (or `librarian` -> `coder` lanes for a small focused task) via `hive_spawn`, "
+    "spawn a `coordinator` (who launches a `briefer` first and designs domain-fitted specialists) "
+    "or `briefer` -> `coder` lanes for small focused tasks via `hive_spawn`, "
     "wait cleanly with `hive_wake(target='*', action='wait', timeout_s=60)` (never `sleep`) while "
     "Python runs auto-verifiers and 2-Fail Freeze recovery, then close with `hive_scope(action='close')` "
     "and present the verified result."

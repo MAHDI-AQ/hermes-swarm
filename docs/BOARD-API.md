@@ -42,7 +42,7 @@ below is relative to `/api/plugins/hermes-swarm`.
   "root_swarm": { "id": "sw-root", "short": "sw-root", "owner": "sess-owner", "owner_short": "ss-owner" },
   "active_scope": {
     "scope_id": "sw-root", "root_swarm_id": "sw-root", "parent_scope_id": null,
-    "parent_step_id": null, "scope_path": "/", "label": "CEO", "depth": 0,
+    "parent_step_id": null, "scope_path": "/", "label": "Primary", "depth": 0,
     "tier": "B", "state": "open", "vision_anchor": { "goal": "..." },
     "cost_usd": 0.0, "breadcrumbs": []
   },

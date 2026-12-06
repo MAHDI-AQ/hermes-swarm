@@ -18,12 +18,18 @@ version = VERSION = "7.0.0"
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
 ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER)
-ROLE_ALIASES = {
+_ROLE_MAP = {
     "primary": ROLE_PRIMARY, "parent": ROLE_PRIMARY, "coordinator": ROLE_COORDINATOR, "lead": ROLE_COORDINATOR,
-    "orchestrator": ROLE_COORDINATOR, "cto": ROLE_COORDINATOR, "manager": ROLE_COORDINATOR,
-    "specialist": ROLE_SPECIALIST, "engineer": ROLE_SPECIALIST, "leaf": ROLE_LEAF, "worker": ROLE_LEAF,
-    "helper": ROLE_LEAF, "coder": ROLE_LEAF, "verifier": ROLE_LEAF, "librarian": ROLE_LEAF, "documenter": ROLE_LEAF, "refinery": ROLE_LEAF,
+    "orchestrator": ROLE_COORDINATOR, "sub-coordinator": ROLE_COORDINATOR, "supervisor": ROLE_COORDINATOR,
+    "cto": ROLE_COORDINATOR, "manager": ROLE_COORDINATOR, "specialist": ROLE_SPECIALIST,
+    "briefer": ROLE_LEAF, "researcher": ROLE_LEAF, "architect": ROLE_LEAF, "strategist": ROLE_LEAF, "analyst": ROLE_LEAF,
+    "planner": ROLE_LEAF, "scout": ROLE_LEAF, "explorer": ROLE_LEAF, "librarian": ROLE_LEAF, "reader": ROLE_LEAF,
+    "coder": ROLE_LEAF, "documenter": ROLE_LEAF, "verifier": ROLE_LEAF, "refinery": ROLE_LEAF, "leaf": ROLE_LEAF,
+    "worker": ROLE_LEAF, "helper": ROLE_LEAF, "engineer": ROLE_LEAF, "developer": ROLE_LEAF, "builder": ROLE_LEAF,
+    "implementer": ROLE_LEAF, "writer": ROLE_LEAF, "docs": ROLE_LEAF, "technical-writer": ROLE_LEAF, "tester": ROLE_LEAF,
+    "reviewer": ROLE_LEAF, "auditor": ROLE_LEAF, "judge": ROLE_LEAF, "qa": ROLE_LEAF, "integrator": ROLE_LEAF, "merger": ROLE_LEAF,
 }
+ROLE_ALIASES = _ROLE_MAP
 STATE_ACTIVE, STATE_IDLE, STATE_SLEEPING, STATE_RETIRED = "active", "idle", "sleeping", "retired"
 STATES = (STATE_ACTIVE, STATE_IDLE, STATE_SLEEPING, STATE_RETIRED)
 LIVE_STATES = frozenset({STATE_ACTIVE, STATE_IDLE, STATE_SLEEPING})
@@ -232,7 +238,7 @@ def _parse_meta(raw: str | None) -> dict[str, Any]:
         return {}
 
 def role_kind(raw: str) -> str:
-    return ROLE_ALIASES.get((raw or "").strip().lower(), "")
+    return _ROLE_MAP.get((raw or "").strip().lower(), "")
 
 def kind_of_member(role: str, stored: str | None = None) -> str:
     return role_kind(stored or "") or role_kind(role) or ROLE_SPECIALIST
@@ -519,7 +525,9 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
     if not norm:
         raise ValueError(f"invalid submit status {status!r}")
     attempt = int(step["attempt"] or 1)
-    art = artifact_add(conn, scope_id, producer_session, "submit", type_value="delta", body=(summary or "")[:MAX_ARTIFACT_BODY],
+    is_briefer = str(step.get("role_profile") or "").lower() in ("briefer", "librarian") and norm == "done"
+    art = artifact_add(conn, scope_id, producer_session, f"brief:{step.get('name') or step_id}" if is_briefer else "submit",
+                       type_value="context_pack" if is_briefer else "delta", body=(summary or "")[:MAX_ARTIFACT_BODY],
                        meta={"status": norm, "files_changed": list(files_changed or []), "evidence_refs": list(evidence_refs or [])},
                        step_id=int(step_id), attempt=attempt, git_tree_sha=git_tree_sha or "")
     final_status = "waiting" if (norm == "done" and int(step["requires_verdict"] or 0) and not _has_valid_verdict(conn, scope_id, step, attempt)) else norm
@@ -530,20 +538,17 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
     conn.commit()
     if summary.strip():
         try:
-            post_msg(conn, scope_id, producer_session, step.get("name") or producer_session[-8:], "info",
-                     f"step #{step_id} ({final_status}): {summary.strip()}"[:MAX_BODY])
+            post_msg(conn, scope_id, producer_session, step.get("name") or producer_session[-8:], "info", f"step #{step_id} ({final_status}): {summary.strip()}"[:MAX_BODY])
         except Exception:
             pass
     return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt,
             "status": final_status, "artifact_id": int(art["id"]), "gate": gate_eval(conn, scope_id, int(step_id))}
-
 
 def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, reason: str = "") -> dict[str, Any]:
     """Retry if attempt < max_attempts; otherwise 2-Fail Freeze (waiting + escalation)."""
     scope = scope_get(conn, scope_id)
     if scope is None:
         raise ValueError(f"no such scope {scope_id!r}")
-
     def _op() -> dict[str, Any]:
         step = step_get(conn, scope_id, step_id)
         if step is None:
@@ -687,8 +692,7 @@ def _roster_names(conn: sqlite3.Connection, scope_id: str) -> dict[str, str]:
 
 def parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, str]:
     """Extract (sessions, broadcast, channel) from @name, @group, @all, @#channel."""
-    found: list[str] = []
-    broadcast, channel, body = False, "", text or ""
+    found, broadcast, channel, body = [], False, "", text or ""
     for i, ch in enumerate(body):
         if ch != "@" or (i and (body[i - 1].isalnum() or body[i - 1] in "_-")):
             continue
@@ -766,11 +770,7 @@ def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, s
     raw_ch = (channel or "").strip()
     chan = "" if raw_ch in ("", CURSOR_ALL) else normalise_channel(raw_ch)
     sql = "SELECT * FROM messages m WHERE " + _UNREAD_FILTER + (" AND m.id>?" if since_seq and int(since_seq) > 0 else "") + (" AND m.channel=?" if chan else "")
-    params: list[Any] = [scope_id, session_id, session_id, session_id]
-    if since_seq and int(since_seq) > 0:
-        params.append(int(since_seq))
-    if chan:
-        params.append(chan)
+    params: list[Any] = [scope_id, session_id, session_id, session_id] + ([int(since_seq)] if since_seq and int(since_seq) > 0 else []) + ([chan] if chan else [])
     rows = conn.execute(sql + " ORDER BY m.id ASC LIMIT ?", (*params, lim + 1)).fetchall()
     has_more, msgs, steer_ids, max_non_steer = len(rows) > lim, [], [], 0
     for r in rows[:lim]:

@@ -6,7 +6,7 @@
 //   2. no room -> renders nothing at all;
 //   3. collapsed band shows room id, counts, unread, and needs_you indicator;
 //   4. expanded panel renders ALL 5 v7.0 tabs (Overview, Agents, Steps, Inbox, Claims),
-//      Scope Breadcrumb Bar (CEO -> CTO -> auth-team [iter 1/2]) with scope_id
+//      Scope Breadcrumb Bar (Primary -> Coordinator -> auth-team [iter 1/2]) with scope_id
 //      switching on /state, Overview goal/vision/threads/needs_you/cost strip,
 //      and nested sub-swarm accordions + 2-Fail Freeze badge on Steps.
 //
@@ -182,15 +182,15 @@ const makeState = scopeId => ({
   swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
   active_scope: {
     scope_id: scopeId || 'local-abc',
-    label: scopeId === 'scope-auth' ? 'auth-team' : 'CEO',
+    label: scopeId === 'scope-auth' ? 'auth-team' : 'Primary',
     depth: scopeId === 'scope-auth' ? 2 : 0,
     tier: 'B',
     state: 'open',
     cost_usd: scopeId === 'scope-auth' ? 0.45 : 1.25,
     vision_anchor: { title: 'Zero-trust auth v7' },
     breadcrumbs: [
-      { scope_id: 'local-abc', label: 'CEO', depth: 0, attempt: 1, max_attempts: 1 },
-      { scope_id: 'scope-cto', label: 'CTO', depth: 1, attempt: 1, max_attempts: 1 },
+      { scope_id: 'local-abc', label: 'Primary', depth: 0, attempt: 1, max_attempts: 1 },
+      { scope_id: 'scope-coord', label: 'Coordinator', depth: 1, attempt: 1, max_attempts: 1 },
       { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2 }
     ]
   },
@@ -204,7 +204,7 @@ const makeState = scopeId => ({
       { id: 'th-2', title: 'Store migration', state: 'done', scope_id: 'local-abc', done: 2, total: 2 }
     ],
     tasks: [
-      { id: 1, title: 'auth-team', goal: 'Implement auth', state: 'blocked', role_profile: 'cto', attempt: 2, max_attempts: 2, child_scope_id: 'scope-auth' },
+      { id: 1, title: 'auth-team', goal: 'Implement auth', state: 'blocked', role_profile: 'coordinator', attempt: 2, max_attempts: 2, child_scope_id: 'scope-auth' },
       { id: 2, title: 'docs-pass', goal: 'Update docs', state: 'queued', role_profile: 'documenter', attempt: 1, max_attempts: 2 }
     ]
   },
@@ -222,7 +222,7 @@ const makeState = scopeId => ({
       scope_id: scopeId || 'local-abc',
       name: 'auth-team',
       role: 'auth-team',
-      role_profile: 'cto',
+      role_profile: 'coordinator',
       state: 'waiting',
       status: 'waiting',
       attempt: 2,
@@ -250,7 +250,7 @@ const makeState = scopeId => ({
     }
   ],
   messages: [
-    { seq: 41, sender: 'cto', sender_session: 'rt-cto', sender_name: 'cto', sender_role: 'cto', kind: 'need_decision', channel: 'auth', body: 'Approve token TTL?' }
+    { seq: 41, sender: 'coordinator', sender_session: 'rt-coord', sender_name: 'coordinator', sender_role: 'coordinator', kind: 'need_decision', channel: 'auth', body: 'Approve token TTL?' }
   ],
   claims: [
     { item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }
@@ -299,10 +299,10 @@ check('Overview renders needs_you banner', expandedOverview.includes('hsw-needs-
 check('Overview renders goal + vision anchor chip', expandedOverview.includes('Deliver hermes-swarm v7.0 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
 check('Overview renders threads with derived status pills', expandedOverview.includes('Auth subsystem') && expandedOverview.includes('review') && expandedOverview.includes('blocked'))
 check('Overview renders per-scope cost & cache strip', expandedOverview.includes('$1.25') && expandedOverview.includes('60% cached'))
-check('Scope Breadcrumb Bar renders CEO -> CTO -> auth-team [iter 1/2]',
+check('Scope Breadcrumb Bar renders Primary -> Coordinator -> auth-team [iter 1/2]',
   expandedOverview.includes('hsw-breadcrumbs') &&
-  expandedOverview.includes('CEO') &&
-  expandedOverview.includes('CTO') &&
+  expandedOverview.includes('Primary') &&
+  expandedOverview.includes('Coordinator') &&
   expandedOverview.includes('auth-team') &&
   expandedOverview.includes('[iter 1/2]')
 )
