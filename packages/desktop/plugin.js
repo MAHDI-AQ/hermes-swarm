@@ -373,9 +373,25 @@ function Steps({ t, data }) {
       description: t('steps.empty')
     })
   }
+  const m = data.metrics || {}
+  const pct = v => (v == null ? null : `${Math.round(v * 100)}%`)
   return jsxs('div', {
     className: 'hsw-steps',
     children: K(
+      m.steps
+        ? jsxs('div', {
+            className: 'hsw-metrics',
+            children: K(
+              jsx('span', { children: `${m.steps.done}/${m.steps.total} ${t('steps.doneWord')}` }),
+              pct(m.unverified_completion_rate)
+                ? jsx('span', { className: 'hsw-mono', children: `${pct(m.unverified_completion_rate)} ${t('steps.unverified')}` })
+                : null,
+              pct(m.redundant_work_rate)
+                ? jsx('span', { className: 'hsw-mono hsw-muted', children: `${pct(m.redundant_work_rate)} ${t('steps.repeat')}` })
+                : null
+            )
+          })
+        : null,
       open.length
         ? jsxs('div', {
             className: 'hsw-steps-alert',
@@ -469,6 +485,44 @@ function LaneSay({ t, ctx, viewer, member }) {
   })
 }
 
+function LaneItem({ t, item }) {
+  const [open, setOpen] = useState(false)
+  const text = String(item.text || '')
+  const isTool = item.role === 'tool'
+  const isJson = /^\s*[{\[]/.test(text)
+  const long = text.length > 700 || text.split('\n').length > 8
+  const collapsible = isTool || isJson || long
+  const firstLine = (text.split('\n')[0] || '').trim()
+  const head = collapsible ? firstLine.slice(0, 180) : text
+
+  return jsxs('div', {
+    className: cn(
+      'hsw-item',
+      isTool && 'is-tool',
+      isJson && 'is-json',
+      item.role === 'user' && 'is-user',
+      collapsible && 'is-collapsible'
+    ),
+    children: K(
+      jsx('button', {
+        type: 'button',
+        className: 'hsw-item-head',
+        onClick: collapsible ? () => setOpen(v => !v) : undefined,
+        'aria-expanded': collapsible ? open : undefined,
+        title: collapsible ? t(open ? 'lane.collapse' : 'lane.expand') : item.tool || item.role || '',
+        children: K(
+          jsx('span', { className: 'hsw-item-glyph', 'aria-hidden': 'true', children: isTool ? '\u2699' : item.role === 'user' ? '\u203a' : '\u00b7' }),
+          jsx('span', { className: 'hsw-item-text', children: head || (isTool ? item.tool : '') || '\u2014' }),
+          collapsible
+            ? jsx('span', { className: 'hsw-item-caret', 'aria-hidden': 'true', children: open ? '\u2304' : '\u203a' })
+            : null
+        )
+      }),
+      collapsible && open ? jsx('pre', { className: 'hsw-item-body', children: text }) : null
+    )
+  })
+}
+
 function LaneDetail({ t, ctx, viewer, member, telemetry, onBack, onAsk, onOpenSession }) {
   const q = useLane(ctx, viewer, member.session, true)
   const items = ((q.data || {}).items || []).slice().reverse()
@@ -521,25 +575,7 @@ function LaneDetail({ t, ctx, viewer, member, telemetry, onBack, onAsk, onOpenSe
         children: q.isError
           ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: t('lane.errorHint') })
           : items.length
-            ? items.map(item =>
-                jsxs(
-                  'div',
-                  {
-                    className: cn('hsw-msg', item.role === 'user' && 'is-user'),
-                    children: K(
-                      jsxs('div', {
-                        className: 'hsw-msg-meta',
-                        children: K(
-                          jsx('span', { className: 'hsw-msg-role', children: item.tool || item.role || '' }),
-                          jsx('span', { className: 'hsw-muted', children: clockOf(item.ts) })
-                        )
-                      }),
-                      jsx('div', { className: 'hsw-msg-text', children: String(item.text || '') })
-                    )
-                  },
-                  String(item.id)
-                )
-              )
+            ? items.map(item => jsx(LaneItem, { t, item }, String(item.id)))
             : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') })
       })
     )
@@ -1151,6 +1187,20 @@ const CSS = `
 /* ── steps ─────────────────────────────────────────────────────────────── */
 .hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-weight:600}
 .hsw-steps{display:flex;flex-direction:column;gap:2px;padding:6px}
+.hsw-metrics{display:flex;align-items:center;gap:10px;padding:6px 8px;margin-bottom:4px;font-size:.72rem;color:var(--ui-text-tertiary);border-bottom:1px solid var(--ui-stroke-tertiary)}
+/* the transcript: one row per item, expanded only when asked */
+.hsw-item{display:flex;flex-direction:column;border-bottom:1px solid var(--ui-stroke-tertiary)}
+.hsw-item-head{display:flex;align-items:flex-start;gap:6px;width:100%;padding:4px 6px;border:0;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:.75rem;text-align:left;border-radius:6px;cursor:default}
+.hsw-item.is-collapsible .hsw-item-head{cursor:pointer}
+.hsw-item.is-collapsible .hsw-item-head:hover{background:var(--ui-row-hover-background)}
+.hsw-item.is-collapsible .hsw-item-head:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-item.is-tool{color:var(--ui-text-tertiary)}
+.hsw-item.is-user{color:var(--ui-text-primary)}
+.hsw-item-glyph{flex:none;width:12px;text-align:center;opacity:.7}
+.hsw-item-text{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-item.is-json .hsw-item-text{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.72rem}
+.hsw-item-caret{flex:none;opacity:.5}
+.hsw-item-body{margin:0 6px 6px;padding:6px 8px;max-height:280px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.72rem;color:var(--ui-text-secondary);background:var(--ui-bg-tertiary);border-radius:6px}
 .hsw-steps-alert{display:flex;align-items:center;gap:8px;padding:6px 8px;margin-bottom:4px;border:1px solid var(--ui-yellow,#d9a441);border-radius:8px;font-size:.72rem;color:var(--ui-text-secondary)}
 .hsw-step{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;font-size:.75rem}
 .hsw-step:hover{background:var(--ui-row-hover-background)}
@@ -1206,7 +1256,10 @@ const EN = {
   steps: {
     empty: 'No steps in this wave — hive_plan(template=…) lays them out.',
     none: 'no gate',
-    you: 'waiting on you'
+    you: 'waiting on you',
+    doneWord: 'done',
+    unverified: 'unverified',
+    repeat: 'repeated'
   },
   state: {
     active: 'working',
@@ -1234,7 +1287,9 @@ const EN = {
     error: 'This lane could not be read',
     errorHint: 'The transcript is read from the session store; try again in a moment.',
     ask: 'Ask this lane (puts @name in the composer)',
-    open: 'Open this lane as its own session'
+    open: 'Open this lane as its own session',
+    expand: 'Show the full text',
+    collapse: 'Collapse'
   },
   say: {
     placeholder: 'Message this lane — it lands in its next step',
@@ -1299,7 +1354,10 @@ const AR = {
   steps: {
     empty: 'لا خطوات في هذه الموجة — القالب يرسمها.',
     none: 'بلا بوابة',
-    you: 'بانتظارك'
+    you: 'بانتظارك',
+    doneWord: 'منتهية',
+    unverified: 'بلا دليل',
+    repeat: 'مكرر'
   },
   state: {
     active: 'يعمل',
@@ -1327,7 +1385,9 @@ const AR = {
     error: 'تعذّرت قراءة هذا المسار',
     errorHint: 'يُقرأ النص من مخزن الجلسات؛ حاول بعد لحظة.',
     ask: 'سؤال هذا المسار (يضع @الاسم في المحرر)',
-    open: 'فتح هذا المسار كجلسة مستقلة'
+    open: 'فتح هذا المسار كجلسة مستقلة',
+    expand: 'اعرض النص كاملاً',
+    collapse: 'اطوِ'
   },
   say: {
     placeholder: 'أرسل رسالة إلى هذا المسار — تصل في خطوته التالية',
