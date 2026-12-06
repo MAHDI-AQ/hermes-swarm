@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 from _kit import load
@@ -319,3 +321,87 @@ def test_p0_1_p1_4_cross_task_id_correlation_no_leak_and_python_c_precision(env)
     )
     assert len(init._TERMINAL_OUTPUTS) == 0
     assert bus.gate_eval(conn, root, st)["evidence_ok"] is True
+
+
+def test_wave2_unified_git_tree_sha_dirty_repo_parity(env, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    f = repo / "mod.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "mod.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    # Make tracked file dirty and check tools vs __init__ vs bus parity
+    f.write_text("x = 2\n", encoding="utf-8")
+    bus.invalidate_git_sha_cache(str(repo))
+    s_bus = bus.compute_git_tree_sha(str(repo))
+    s_tools = tools._git_tree_sha(str(repo))
+    s_init = init._compute_git_tree_sha(str(repo))
+    assert s_bus and len(s_bus) == 16
+    assert s_tools == s_init == s_bus
+
+    # Re-editing the already-dirty tracked file invalidates cache and changes SHA in lockstep
+    f.write_text("x = 300\n", encoding="utf-8")
+    init._invalidate_git_sha_cache(str(repo))
+    s2_tools = tools._git_tree_sha(str(repo))
+    s2_init = init._compute_git_tree_sha(str(repo))
+    assert s2_tools == s2_init != s_bus
+
+    # ctx.session_cwd() resolves identical working dir on both hooks and tools
+    prev_init_ctx = init._PLUGIN_CTX
+    prev_tools_ctx = tools.get_ctx()
+    try:
+        fake_ctx = SimpleNamespace(session_cwd=lambda: str(repo))
+        init._PLUGIN_CTX = fake_ctx
+        tools.set_ctx(fake_ctx)
+        assert init._cwd_for_args({}) == str(repo)
+    finally:
+        init._PLUGIN_CTX = prev_init_ctx
+        tools.set_ctx(prev_tools_ctx)
+
+
+def test_wave2_redirect_target_false_positive_arrow_inside_python_c(env, tmp_path):
+    _, conn = env
+    root = "sw_redir_fp"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Redir", scope_id=root)
+    bus.roster_upsert(conn, root, "coder_1", role_name="coder-1", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, root, "coder_2", role_name="coder-2", role_profile="coder", parent_session="coord")
+    other_file = tmp_path / "outside.txt"
+    bus.claim_upsert(conn, root, str(other_file), "coder_2", ttl=600)
+
+    # '-> not a repo' inside python -c must NOT extract 'not' as a shell redirect target
+    cmd_ok = 'python -c "import os; print(os.getcwd(), \'-> not a repo\')"'
+    assert init._terminal_target_paths({"command": cmd_ok}) == []
+    assert init._on_pre_tool_call(tool_name="terminal", args={"command": cmd_ok}, session_id="coder_1") is None
+
+    # Trailing real redirect outside claimed path MUST still be extracted and blocked
+    cmd_bad = f'python -c "print(123)" > "{other_file}"'
+    blk = init._on_pre_tool_call(tool_name="terminal", args={"command": cmd_bad}, session_id="coder_1")
+    assert blk is not None and blk.get("action") == "block"
+
+
+def test_wave2_leaf_bus_tamper_blocked_while_ro_select_allowed(env):
+    _, conn = env
+    root = "sw_tamper"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="B", vision_anchor="Tamper", scope_id=root)
+    bus.roster_upsert(conn, root, "coder_1", role_name="coder-1", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, root, "ver_1", role_name="ver-1", role_profile="verifier", parent_session="coord")
+
+    tamper_cmds = [
+        ("terminal", 'python -c "import bus; bus.evidence_record(None, \'sw\', 1, 1, \'coder_1\', \'pytest\', 0)"'),
+        ("bash", 'python -c "import bus; bus.verdict_record(None, \'sw\', 1, 1, \'ver_1\', \'PASS\')"'),
+        ("execute_code", 'import sqlite3; c=sqlite3.connect("swarm_bus.db"); c.execute("INSERT INTO artifacts VALUES (1)")'),
+        ("terminal", 'sqlite3 swarm_bus.db "UPDATE steps SET status=\'done\'"'),
+    ]
+    for sess in ("coder_1", "ver_1"):
+        for tname, cmd in tamper_cmds:
+            blk = init._on_pre_tool_call(tool_name=tname, args={"command": cmd}, session_id=sess)
+            assert blk is not None and blk.get("action") == "block"
+            assert "Direct mutation of swarm_bus.db" in blk["message"]
+
+    # Read-only ?mode=ro SELECT inspection remains allowed
+    ro_cmd = 'python -c "import sqlite3; c=sqlite3.connect(\'file:swarm_bus.db?mode=ro\', uri=True); print(c.execute(\'SELECT COUNT(*) FROM steps\').fetchone())"'
+    assert init._on_pre_tool_call(tool_name="terminal", args={"command": ro_cmd}, session_id="coder_1") is None

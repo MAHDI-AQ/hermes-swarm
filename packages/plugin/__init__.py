@@ -140,7 +140,18 @@ _SWARM_REF_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
 # read-only verification commands like `pytest 2>&1` are never blocked.
 _FD_DUP_RE = re.compile(r"(?:\d+)?>>?&\d+")
 _CMP_ARROW_RE = re.compile(r"(?:>=|<=|->)")
-_REDIRECT_RE = re.compile(r"(?:^|[^&>])>>?(?![=&]|\s*&\d)")
+_REDIRECT_RE = re.compile(r"(?:^|[^&>=-])>>?(?![=&]|\s*&\d)")
+_PYTHON_CODE_ARG_RE = re.compile(
+    r"((?:^|[\s;|&(])(?:python(?:\d+(?:\.\d+)*)?|py)\s+(?:-\w+\s+)*-c\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')",
+    re.IGNORECASE | re.DOTALL,
+)
+_SHELL_TOOLS = frozenset({"terminal", "bash", "execute_code", "process_manage"})
+_BUS_WRITE_API_RE = re.compile(
+    r"\b(?:evidence_record|evidence_invalidate|verdict_record|step_submit|"
+    r"step_mark_done|step_mark_failed_if_active|step_retry_or_freeze|"
+    r"artifact_add|claim_upsert|claim_transfer|scope_close|roster_retire)\b"
+)
+_SQL_WRITE_KW_RE = re.compile(r"\b(?:insert|update|delete|replace|drop|alter|create)\b", re.IGNORECASE)
 _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[\s;|&(])sed\s+-i(?:\b|\s|$)", re.IGNORECASE),
     re.compile(r"(?:^|[\s;|&(])(?:rm|del|erase|rmdir|mkdir|mv|cp|tee|touch|chmod|chown|truncate|dd)\b(?:\s|$)", re.IGNORECASE),
@@ -175,7 +186,7 @@ _PYTHON_MUTATION_INDICATORS: tuple[str, ...] = (
     "rmdir",
 )
 
-_REDIRECT_TARGET_RE = re.compile(r">>?\s*[\"']?([^\s\"';|&>]+)[\"']?")
+_REDIRECT_TARGET_RE = re.compile(r"(?:^|[^&>=-])>>?\s*[\"']?([^\s\"';|&>]+)[\"']?")
 _SPOOF_PREFIX_RE = re.compile(r"^\s*(?:echo|printf|write-output|true|:)(?:\s|$)", re.IGNORECASE)
 _SPOOF_FRAGMENT_RE = re.compile(
     r"(?:--help|--collect-only|--version|\|\|\s*true\b|\|\|\s*:\b|\|\s*true\b|;\s*true\b|(?:;\s*|\|\|\s*)exit\s+0\b)",
@@ -334,7 +345,7 @@ def _write_targets(tool_name: str, args: Any) -> list[str]:
 
 def _terminal_command(args: Any) -> str:
     payload = _args_dict(args)
-    cmd = payload.get("command") or payload.get("cmd") or ""
+    cmd = payload.get("command") or payload.get("cmd") or payload.get("code") or ""
     if isinstance(cmd, str):
         return cmd.strip()
     if isinstance(args, str):
@@ -342,12 +353,19 @@ def _terminal_command(args: Any) -> str:
     return ""
 
 
+def _scrub_shell_for_redirects(cmd: str) -> str:
+    """Strip fd-dups, comparison/arrow operators, and inline python -c literals."""
+    scrubbed = _PYTHON_CODE_ARG_RE.sub(r"\1''", cmd)
+    scrubbed = _FD_DUP_RE.sub(" ", scrubbed)
+    return _CMP_ARROW_RE.sub("  ", scrubbed)
+
+
 def _is_mutating_terminal(args: Any) -> bool:
     cmd = _terminal_command(args)
     if not cmd:
         return False
     scrubbed = _CMP_ARROW_RE.sub("  ", _FD_DUP_RE.sub(" ", cmd))
-    if _REDIRECT_RE.search(scrubbed):
+    if _REDIRECT_RE.search(_scrub_shell_for_redirects(cmd)):
         return True
     if any(pat.search(scrubbed) for pat in _MUTATING_SHELL_PATTERNS):
         return True
@@ -358,11 +376,29 @@ def _is_mutating_terminal(args: Any) -> bool:
 
 
 def _terminal_target_paths(args: Any) -> list[str]:
-    cmd = _FD_DUP_RE.sub(" ", _terminal_command(args))
+    cmd = _terminal_command(args)
     if not cmd:
         return []
-    targets = [m.group(1).strip() for m in _REDIRECT_TARGET_RE.finditer(cmd) if m.group(1).strip()]
+    scrubbed = _scrub_shell_for_redirects(cmd)
+    targets = [m.group(1).strip() for m in _REDIRECT_TARGET_RE.finditer(scrubbed) if m.group(1).strip()]
     return list(dict.fromkeys(t for t in targets if t not in ("/dev/null", "nul", "NUL")))
+
+
+def _is_bus_tamper(cmd: str) -> bool:
+    """Detect direct mutation of swarm_bus.db or internal bus write APIs from shell/code."""
+    if not cmd:
+        return False
+    if _BUS_WRITE_API_RE.search(cmd):
+        return True
+    low = cmd.lower()
+    if "swarm_bus.db" in low:
+        if _SQL_WRITE_KW_RE.search(cmd):
+            return True
+        if "sqlite3" in low and "mode=ro" not in low:
+            return True
+        if _is_mutating_terminal({"command": cmd}):
+            return True
+    return False
 
 
 def _is_spoof_command(command: str) -> bool:
@@ -535,6 +571,13 @@ def _cwd_for_args(args: Any) -> str:
             parent = p.parent
             if parent.exists():
                 return str(parent)
+    if _PLUGIN_CTX is not None and hasattr(_PLUGIN_CTX, "session_cwd"):
+        try:
+            scwd = str(_PLUGIN_CTX.session_cwd() or "").strip()
+            if scwd and os.path.isdir(scwd):
+                return scwd
+        except Exception:
+            pass
     try:
         return os.getcwd()
     except Exception:
@@ -542,6 +585,12 @@ def _cwd_for_args(args: Any) -> str:
 
 
 def _invalidate_git_sha_cache(cwd: str = "") -> None:
+    fn = getattr(_bus, "invalidate_git_sha_cache", None)
+    if callable(fn):
+        try:
+            fn(cwd)
+        except Exception:
+            pass
     with _GIT_CACHE_LOCK:
         if cwd:
             _GIT_SHA_CACHE.pop(cwd, None)
@@ -550,6 +599,12 @@ def _invalidate_git_sha_cache(cwd: str = "") -> None:
 
 
 def _compute_git_tree_sha(cwd: str = "") -> str:
+    fn = getattr(_bus, "compute_git_tree_sha", None)
+    if callable(fn):
+        try:
+            return str(fn(cwd) or "")
+        except Exception:
+            pass
     work = cwd or os.getcwd()
     now = time.monotonic()
     index_mtime = 0.0
@@ -1017,10 +1072,12 @@ def _on_pre_tool_call(
 
         is_delegate = tool_name == "delegate_task"
         is_write_tool = tool_name in WRITE_TOOLS
+        is_shell = tool_name in _SHELL_TOOLS
         is_mut_shell = tool_name == "terminal" and _is_mutating_terminal(args)
+        is_tamper_shell = is_shell and _is_bus_tamper(_terminal_command(args))
 
-        # Fast-path: read-only tools (read_file, search_files, view_file, non-mutating terminal)
-        if not (is_delegate or is_write_tool or is_mut_shell):
+        # Fast-path: read-only tools (read_file, search_files, view_file, safe non-mutating terminal)
+        if not (is_delegate or is_write_tool or is_mut_shell or is_tamper_shell):
             return None
 
         conn = _open()
@@ -1060,6 +1117,14 @@ def _on_pre_tool_call(
             role_profile = str((step or {}).get("role_profile") or (member or {}).get("role_profile") or "").strip().lower()
             is_owner = bool(scope and str(scope.get("owner_session") or "") == session_id and not member and not step)
             if role_profile and not is_owner:
+                if is_tamper_shell and role_profile in _LEAF_ROLES:
+                    return {
+                        "action": "block",
+                        "message": (
+                            "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
+                            "forbidden for leaf workers. Use hive_submit / hive_escalate only."
+                        ),
+                    }
                 profile = _role_profiles().get(role_profile)
                 if profile is not None:
                     if is_write_tool and not getattr(profile, "allow_write", False):
