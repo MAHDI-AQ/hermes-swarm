@@ -171,20 +171,30 @@ def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: b
 
 
 def _git_tree_sha(cwd: str = "") -> str:
-    """Lightweight repo state fingerprint (HEAD + porcelain status)."""
+    """Canonical repo state fingerprint (delegates to bus.compute_git_tree_sha)."""
     work = cwd or os.getcwd()
+    fn = getattr(_bus, "compute_git_tree_sha", None)
+    if callable(fn):
+        try:
+            return str(fn(work) or "")
+        except Exception as exc:
+            logger.debug("bus.compute_git_tree_sha fallback: %s", exc)
     try:
         head = subprocess.run(
-            ["git", "-C", work, "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=3, check=False,
+            ["git", "--no-optional-locks", "-C", work, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=False,
         )
         if head.returncode != 0:
             return ""
         status = subprocess.run(
-            ["git", "-C", work, "status", "--porcelain"],
-            capture_output=True, text=True, timeout=3, check=False,
+            ["git", "--no-optional-locks", "-C", work, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=2, check=False,
         )
-        payload = (head.stdout or "").strip() + "\n" + (status.stdout or "")
+        diff = subprocess.run(
+            ["git", "--no-optional-locks", "-C", work, "diff", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        payload = (head.stdout or "").strip() + "\n" + (status.stdout or "") + "\n" + (diff.stdout or "")
         return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
     except Exception:
         return ""
@@ -380,7 +390,13 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             status_norm = "failed"
 
         producer = session_id or str(step.get("child_session") or "worker")
-        tree_sha = _git_tree_sha()
+        cwd = ""
+        if ctx is not None and hasattr(ctx, "session_cwd"):
+            try:
+                cwd = str(ctx.session_cwd() or "")
+            except Exception:
+                cwd = ""
+        tree_sha = _git_tree_sha(cwd)
         sres = _bus.step_submit(
             conn,
             scope_id,

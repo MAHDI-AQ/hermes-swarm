@@ -1,7 +1,7 @@
 """Swarm bus v7.0 storage: thread-local SQLite WAL pool, scopes, steps, gates, claims, and inbox."""
 from __future__ import annotations
 
-import hashlib, importlib.util, json, os, re, sqlite3, threading, time, uuid
+import hashlib, importlib.util, json, os, re, sqlite3, subprocess, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,7 @@ DEPTH_LIMIT, CHILDREN_MAX, WORKERS_MAX, LIMITS_SOURCE = 4, 6, 5, "fallback"
 SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 8, 2, 24
 CLAIM_ENFORCEMENT, CLAIM_MODES, _RETENTION_DAYS = "warn", ("off", "warn", "refuse"), None
 _POOL, _INIT_LOCK, _INITIALIZED, _INIT_ATTEMPTS = threading.local(), threading.Lock(), set(), 6
+_GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), {}
 
 def _now() -> float:
     return time.time()
@@ -56,6 +57,59 @@ def db_path() -> str:
     else:
         home = Path.home() / ".hermes"
     return str(home / "plugin-data" / "swarm-bus" / "swarm_bus.db")
+
+
+def invalidate_git_sha_cache(cwd: str = "") -> None:
+    """Invalidate canonical git tree SHA cache for cwd (or all entries if empty)."""
+    with _GIT_SHA_LOCK:
+        if cwd:
+            _GIT_SHA_CACHE.pop(cwd, None)
+            _GIT_SHA_CACHE.pop(os.path.normcase(os.path.abspath(cwd)), None)
+        else:
+            _GIT_SHA_CACHE.clear()
+
+def compute_git_tree_sha(cwd: str = "") -> str:
+    """Canonical repo state hash (HEAD + porcelain + diff HEAD + stat mtime/size); '' if not a git repo."""
+    work, now, index_mtime = cwd or os.getcwd(), time.monotonic(), 0.0
+    key = os.path.normcase(os.path.abspath(work))
+    try:
+        git_idx = Path(work) / ".git" / "index"
+        index_mtime = git_idx.stat().st_mtime if git_idx.exists() else 0.0
+    except Exception:
+        pass
+    with _GIT_SHA_LOCK:
+        cached = _GIT_SHA_CACHE.get(key)
+        if cached and (now - cached[0]) < _GIT_SHA_TTL and cached[1] == index_mtime:
+            return cached[2]
+    kw: dict[str, Any] = {"cwd": work, "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace",
+                          "timeout": 2.0, "env": {**os.environ, "GIT_TERMINAL_PROMPT": "0"}}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    base, digest = ["git", "--no-optional-locks", "-c", "core.hooksPath=", "-C", work], ""
+    try:
+        head_res = subprocess.run([*base, "rev-parse", "HEAD"], **kw)
+        if head_res.returncode == 0:
+            status_res = subprocess.run([*base, "status", "--porcelain"], **kw)
+            diff_res = subprocess.run([*base, "diff", "HEAD"], **kw)
+            stat_lines: list[str] = []
+            for raw_line in (status_res.stdout or "").splitlines():
+                rel = raw_line[3:].strip() if len(raw_line) > 3 else ""
+                rel = rel.split(" -> ", 1)[1].strip() if " -> " in rel else rel
+                if rel:
+                    try:
+                        st = (Path(work) / rel).stat()
+                        stat_lines.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+                    except OSError:
+                        stat_lines.append(f"{rel}:missing")
+            payload = f"{head_res.stdout.strip()}\n{status_res.stdout}\n{diff_res.stdout}\n" + "\n".join(stat_lines)
+            digest = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+    except Exception:
+        digest = ""
+    with _GIT_SHA_LOCK:
+        if len(_GIT_SHA_CACHE) >= 64:
+            _GIT_SHA_CACHE.clear()
+        _GIT_SHA_CACHE[key] = (now, index_mtime, digest)
+    return digest
 
 
 def _pool_map() -> dict[str, sqlite3.Connection]:
@@ -195,8 +249,7 @@ def set_member_cap(value: Any) -> int:
         pass
     return SWARM_MAX_MEMBERS
 
-def set_limits(children_max: int | None = None, spawn_depth: int | None = None,
-               workers_max: int | None = None, source: str = "config") -> dict[str, Any]:
+def set_limits(children_max: int | None = None, spawn_depth: int | None = None, workers_max: int | None = None, source: str = "config") -> dict[str, Any]:
     global CHILDREN_MAX, WORKERS_MAX, DEPTH_LIMIT, LIMITS_SOURCE
     CHILDREN_MAX = max(1, int(children_max)) if children_max and int(children_max) > 0 else 6
     WORKERS_MAX = max(0, int(workers_max)) if (workers_max and int(workers_max) > 0) else max(0, CHILDREN_MAX - 1)
@@ -221,7 +274,6 @@ def set_retention_days(days: Any) -> int:
         _RETENTION_DAYS = None
     return _RETENTION_DAYS if _RETENTION_DAYS is not None else 30
 
-
 # ── Scopes ───────────────────────────────────────────────────────────────────
 def scope_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
@@ -230,12 +282,10 @@ def scope_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
 def scope_tree(conn: sqlite3.Connection, root_swarm_id: str) -> list[dict[str, Any]]:
     return [dict(r) for r in conn.execute("SELECT * FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC", (root_swarm_id,)).fetchall()]
 
-def scope_open(
-    conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id: str | None = None,
-    parent_step_id: int | None = None, owner_session: str = "", tier: str = "B",
-    vision_anchor: Any = None, plan_json: Any = None, loop_spec: Any = None,
-    max_members: int = 0, scope_id: str = "", scope_path: str = "",
-) -> dict[str, Any]:
+def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id: str | None = None,
+               parent_step_id: int | None = None, owner_session: str = "", tier: str = "B",
+               vision_anchor: Any = None, plan_json: Any = None, loop_spec: Any = None,
+               max_members: int = 0, scope_id: str = "", scope_path: str = "") -> dict[str, Any]:
     root_id = (root_swarm_id or scope_id or "").strip()
     if not root_id:
         raise ValueError("root_swarm_id is required")
@@ -249,9 +299,8 @@ def scope_open(
     else:
         sid, depth, spath = (scope_id or "").strip() or root_id, 0, scope_path or "/"
     conn.execute(
-        "INSERT OR IGNORE INTO scopes(scope_id, root_swarm_id, parent_scope_id, parent_step_id,"
-        " scope_path, depth, owner_session, tier, vision_anchor_json, plan_json, loop_spec_json,"
-        " max_members, state, created_ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+        "INSERT OR IGNORE INTO scopes(scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, depth, owner_session,"
+        " tier, vision_anchor_json, plan_json, loop_spec_json, max_members, state, created_ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
         (sid, root_id, parent_id, int(parent_step_id) if parent_step_id is not None else None, spath, depth,
          (owner_session or "").strip(), (tier or "B").strip().upper()[:4], _to_json(vision_anchor, "{}"),
          _to_json(plan_json, "{}"), _to_json(loop_spec, "{}"), max(0, int(max_members or 0)), _now()),
@@ -263,23 +312,15 @@ def scope_open(
     assert out is not None
     return out
 
-def scope_of_session(
-    conn: sqlite3.Connection, session_id: str, include_idle: bool = True, *, prefer_owned: bool = False
-) -> str | None:
+def scope_of_session(conn: sqlite3.Connection, session_id: str, include_idle: bool = True, *, prefer_owned: bool = False) -> str | None:
     if not session_id:
         return None
     states = tuple(LIVE_STATES) if include_idle else (STATE_ACTIVE,)
     def _owned() -> str | None:
-        r = conn.execute(
-            "SELECT scope_id FROM scopes WHERE owner_session=? ORDER BY (state='open') DESC, depth DESC, created_ts DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
+        r = conn.execute("SELECT scope_id FROM scopes WHERE owner_session=? ORDER BY (state='open') DESC, depth DESC, created_ts DESC LIMIT 1", (session_id,)).fetchone()
         return str(r["scope_id"]) if r else None
     def _member() -> str | None:
-        r = conn.execute(
-            f"SELECT scope_id FROM roster WHERE child_session=? AND state IN ({','.join('?' * len(states))}) ORDER BY started_ts DESC LIMIT 1",
-            (session_id, *states),
-        ).fetchone()
+        r = conn.execute(f"SELECT scope_id FROM roster WHERE child_session=? AND state IN ({','.join('?' * len(states))}) ORDER BY started_ts DESC LIMIT 1", (session_id, *states)).fetchone()
         return str(r["scope_id"]) if r else None
     return (_owned() or _member()) if prefer_owned else (_member() or _owned())
 
@@ -320,13 +361,11 @@ def scope_close(conn: sqlite3.Connection, scope_id: str, closed_by: str, *, summ
     verified = not open_steps and not unverified
     digest = _compile_scope_digest(scope, steps, summary or scope.get("summary") or "", verified)
     final_summary, now = (summary or "").strip() or digest, _now()
-    conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=? WHERE scope_id=?",
-                 (now, closed_by or "", final_summary, scope_id))
+    conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=? WHERE scope_id=?", (now, closed_by or "", final_summary, scope_id))
     parent_scope_id, digest_id = scope.get("parent_scope_id"), 0
     if parent_scope_id:
-        art = artifact_add(conn, parent_scope_id, closed_by or scope.get("owner_session") or "scope",
-                           f"scope_digest:{scope_id}", type_value="scope_digest", body=digest,
-                           meta={"child_scope_id": scope_id, "verified": verified, "forced": bool(force)},
+        art = artifact_add(conn, parent_scope_id, closed_by or scope.get("owner_session") or "scope", f"scope_digest:{scope_id}",
+                           type_value="scope_digest", body=digest, meta={"child_scope_id": scope_id, "verified": verified, "forced": bool(force)},
                            step_id=int(scope.get("parent_step_id") or 0), attempt=1)
         digest_id = int(art["id"])
     else:
@@ -335,38 +374,28 @@ def scope_close(conn: sqlite3.Connection, scope_id: str, closed_by: str, *, summ
             "closed_by": closed_by or "", "summary": final_summary, "digest": digest,
             "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified}
 
-def scope_claim_refinery(
-    conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
-    depends_on: list[int] | None = None, require_multi_mutator: bool = True,
-) -> int | None:
+def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
+                         depends_on: list[int] | None = None, require_multi_mutator: bool = True) -> int | None:
     """Atomically claim and create the single refinery-integrate step under BEGIN IMMEDIATE."""
     def _op() -> int | None:
         scope = scope_get(conn, scope_id)
         if scope is None or scope.get("state") != "open":
             return None
         steps = step_list(conn, scope_id)
-        if any(s["status"] in ("pending", "active", "waiting", "failed") for s in steps):
-            return None
-        if any(str(s.get("role_profile") or "").lower() == "refinery" for s in steps):
-            return None
-        if any(not gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps):
+        if (any(s["status"] in ("pending", "active", "waiting", "failed") for s in steps)
+            or any(str(s.get("role_profile") or "").lower() == "refinery" for s in steps)
+            or any(not gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps)):
             return None
         mut_cnt = int(conn.execute(
             "SELECT COUNT(DISTINCT a.step_id) AS n FROM artifacts a JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
-            " WHERE a.scope_id=? AND a.type='delta' AND lower(s.role_profile) IN ('coder','documenter')", (scope_id,),
-        ).fetchone()["n"])
-        if mut_cnt == 0:
-            return None
-        if require_multi_mutator and mut_cnt < 2 and not conn.execute(
-            "SELECT 1 FROM roster WHERE scope_id=? AND trim(worktree_path)!='' LIMIT 1", (scope_id,),
-        ).fetchone():
+            " WHERE a.scope_id=? AND a.type='delta' AND lower(s.role_profile) IN ('coder','documenter')", (scope_id,)).fetchone()["n"])
+        if mut_cnt == 0 or (require_multi_mutator and mut_cnt < 2 and not conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id=? AND trim(worktree_path)!='' LIMIT 1", (scope_id,)).fetchone()):
             return None
         cur = conn.execute(
-            "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts,"
-            " depends_on_json, work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key)"
-            " VALUES(?, 'refinery-integrate', 'refinery', 'lane', 'pending', 1, 2, ?, ?, 0, '', '', 'refinery')",
-            (scope_id, json.dumps([int(x) for x in (depends_on or [])]), _to_json(work_packet, "{}")),
-        )
+            "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"
+            " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key) VALUES(?, 'refinery-integrate', 'refinery', 'lane', 'pending', 1, 2, ?, ?, 0, '', '', 'refinery')",
+            (scope_id, json.dumps([int(x) for x in (depends_on or [])]), _to_json(work_packet, "{}")))
         return int(cur.lastrowid or 0)
     return _run_immediate(conn, _op)
 
@@ -523,14 +552,9 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
             pkt = _parse_meta(step["work_packet_json"])
             if reason:
                 pkt["last_failure"] = reason[:500]
-            conn.execute(
-                "UPDATE steps SET status='pending', attempt=?, child_session=NULL, subagent_id=NULL,"
-                " started_ts=NULL, ended_ts=NULL, work_packet_json=? WHERE scope_id=? AND step_id=?",
-                (nxt, json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id)),
-            )
-            return {"ok": True, "action": "retry", "scope_id": scope_id, "step_id": int(step_id),
-                    "attempt": nxt, "max_attempts": max_att, "status": "pending", "reason": reason}
-
+            conn.execute("UPDATE steps SET status='pending', attempt=?, child_session=NULL, subagent_id=NULL, started_ts=NULL, ended_ts=NULL, work_packet_json=? WHERE scope_id=? AND step_id=?",
+                         (nxt, json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id)))
+            return {"ok": True, "action": "retry", "scope_id": scope_id, "step_id": int(step_id), "attempt": nxt, "max_attempts": max_att, "status": "pending", "reason": reason}
         holder = scope.get("owner_session") or OWNER
         if scope.get("parent_scope_id"):
             parent = scope_get(conn, str(scope["parent_scope_id"]))
@@ -538,23 +562,17 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
                 holder = str(parent["owner_session"])
         now = _now()
         esc = {"state": "open", "holder": holder, "asked_by": step.get("child_session") or scope.get("owner_session") or "",
-               "question": f"Step {step.get('name') or step_id} frozen after {attempt}/{max_att} attempts: {reason}",
-               "tried": reason[:1000], "created_ts": now, "updated_ts": now}
-        conn.execute("UPDATE steps SET status='waiting', escalation_json=? WHERE scope_id=? AND step_id=?",
-                     (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)))
-        return {"ok": True, "action": "freeze", "scope_id": scope_id, "step_id": int(step_id),
-                "attempt": attempt, "max_attempts": max_att, "status": "waiting", "holder": holder, "reason": reason, "escalated": True}
-
+               "question": f"Step {step.get('name') or step_id} frozen after {attempt}/{max_att} attempts: {reason}", "tried": reason[:1000], "created_ts": now, "updated_ts": now}
+        conn.execute("UPDATE steps SET status='waiting', escalation_json=? WHERE scope_id=? AND step_id=?", (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)))
+        return {"ok": True, "action": "freeze", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": "waiting", "holder": holder, "reason": reason, "escalated": True}
     res = _run_immediate(conn, _op)
     if res.get("action") == "freeze":
         try:
             post_msg(conn, scope_id, scope.get("owner_session") or "system", "loop-driver", "need_decision",
-                     f"Step #{step_id} frozen ({res['attempt']}/{res['max_attempts']}): {reason}"[:MAX_BODY],
-                     to_session=res["holder"] if res["holder"] != OWNER else None)
+                     f"Step #{step_id} frozen ({res['attempt']}/{res['max_attempts']}): {reason}"[:MAX_BODY], to_session=res["holder"] if res["holder"] != OWNER else None)
         except Exception:
             pass
     return res
-
 
 # ── Evidence, Verdicts & Gates ───────────────────────────────────────────────
 def evidence_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
@@ -675,20 +693,17 @@ def parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, s
         rest = body[i + 1 :]
         token = "#" if rest.startswith("#") else ""
         for nxt in (rest[1:] if token else rest):
-            if nxt.isalnum() or nxt in "_-":
-                token += nxt
-            else:
+            if not (nxt.isalnum() or nxt in "_-"):
                 break
+            token += nxt
         token = token.lower()
-        if not token:
-            continue
         if token.startswith("#") and token[1:] and not channel:
             channel = token[1:]
         elif token == "all":
             broadcast = True
         elif token in names:
             found.append(names[token])
-        else:
+        elif token:
             found.extend(sid for n, sid in names.items() if n.startswith(token + "-") and n[len(token) + 1 :].isdigit())
     return list(dict.fromkeys(found)), broadcast, channel
 
@@ -784,13 +799,8 @@ def _paths_overlap(a: str, b: str) -> bool:
     sep = os.sep
     return a == b or a.startswith(b.rstrip(sep) + sep) or b.startswith(a.rstrip(sep) + sep)
 
-
 def _sweep_expired_claims(conn: sqlite3.Connection, scope_id: str, now: float) -> int:
-    return int(conn.execute(
-        "UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE scope_id=? AND expires_ts<=? AND holder_session!=''",
-        (scope_id, now),
-    ).rowcount or 0)
-
+    return int(conn.execute("UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE scope_id=? AND expires_ts<=? AND holder_session!=''", (scope_id, now)).rowcount or 0)
 
 def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: str, paths: list[str]) -> list[dict[str, Any]]:
     """Detect conflicts across normalized paths and directory containment; bumps lease_gen on sweep."""
@@ -895,15 +905,13 @@ def escalation_target(conn: sqlite3.Connection, scope_id: str, session_id: str) 
     row = member_row(conn, scope_id, session_id)
     return (row.get("parent_session") if row else "") or scope.get("owner_session") or root_owner or OWNER
 
-
 def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0,
                     asked_by: str, question: str, tried: str = "", to: str = "") -> dict[str, Any]:
     question = (question or "").strip()
     if not question:
         raise ValueError("question is required")
     holder = (to or "").strip() or escalation_target(conn, scope_id, asked_by)
-    if holder.lower() == OWNER:
-        holder = OWNER
+    holder = OWNER if holder.lower() == OWNER else holder
     now, sid = _now(), int(step_id or 0)
     if sid <= 0 and asked_by:
         found = step_for_session(conn, scope_id, asked_by)
@@ -916,7 +924,6 @@ def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0
         conn.commit()
     msg_id = post_msg(conn, scope_id, asked_by, asked_by[-8:], "need_decision", question[:MAX_BODY], to_session=holder if holder != OWNER else None)
     return {"ok": True, "scope_id": scope_id, "step_id": sid, "holder": holder, "state": "open", "message_id": msg_id}
-
 
 def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by_session: str, answer: str) -> dict[str, Any]:
     """Resolve step escalation; if holder is 'owner', ONLY root_scope.owner_session may resolve."""
