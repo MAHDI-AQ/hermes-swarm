@@ -1893,7 +1893,8 @@ def slots(
 ) -> list[dict]:
     """The room's spawn plan, oldest first; ``status``/``limit`` narrow it."""
     sql = (
-        "SELECT slot_id, role, role_kind, goal, brief, status, child_session, created_ts, claimed_ts"
+        "SELECT slot_id, role, role_kind, goal, brief, status, child_session, created_ts, claimed_ts,"
+        " kind, gate, outputs, attempt, depends_on, started_ts, ended_ts"
         " FROM slots WHERE swarm_id=?"
     )
     params: list = [swarm_id]

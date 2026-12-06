@@ -58,7 +58,7 @@ const UI_CAP = 40
 const MIN_H = 180
 const MAX_FRACTION = 0.72
 
-const TABS = ['agents', 'inbox', 'tasks', 'notes']
+const TABS = ['agents', 'steps', 'inbox', 'tasks', 'notes']
 
 const $ui = atom({ expanded: {}, tab: {}, height: {} })
 
@@ -230,6 +230,7 @@ function Band({ t, data, expanded, onToggle, offline }) {
   const unread = Number((data.viewer || {}).unread) || 0
   const short = (data.swarm || {}).short || ''
   const closed = Boolean((data.status || {}).closed)
+  const awaiting = Number((data.awaiting || {}).total) || 0
 
   return jsxs('button', {
     type: 'button',
@@ -256,6 +257,13 @@ function Band({ t, data, expanded, onToggle, offline }) {
             : t('band.idle', total)
       }),
       unread > 0 ? jsx('span', { className: 'hsw-pill', title: t('band.unread', unread), children: unread }) : null,
+      awaiting > 0
+        ? jsx('span', {
+            className: 'hsw-pill hsw-pill-wait',
+            title: t('await', awaiting),
+            children: `⏳ ${awaiting}`
+          })
+        : null,
       offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }) : null,
       jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' })
     )
@@ -349,6 +357,58 @@ function Foot({ t, data, telemetry, now }) {
         ? jsx('span', { className: 'hsw-foot-right', children: t('foot.cache', Math.round(totals.cacheHitRate * 100)) })
         : null,
       jsx('span', { className: cn(totals.cacheHitRate ? '' : 'hsw-foot-right'), children: t('foot.status', status.run_status || 'empty') })
+    )
+  })
+}
+
+// ── steps ─────────────────────────────────────────────────────────────────
+
+function Steps({ t, data }) {
+  const items = data.steps || []
+  const open = (data.escalations || []).filter(e => e.state === 'open')
+  if (!items.length) {
+    return jsx(PanelEmpty, {
+      icon: 'list',
+      title: t('tab.steps'),
+      description: t('steps.empty')
+    })
+  }
+  return jsxs('div', {
+    className: 'hsw-steps',
+    children: K(
+      open.length
+        ? jsxs('div', {
+            className: 'hsw-steps-alert',
+            children: K(
+              jsx('span', { children: `${open.length} ${t('steps.you')}` }),
+              open.slice(0, 3).map(e =>
+                jsx(
+                  'span',
+                  { className: 'hsw-mono hsw-muted', children: `#${e.id} ${e.holder}` },
+                  String(e.id)
+                )
+              )
+            )
+          })
+        : null,
+      items.map(s =>
+        jsxs(
+          'div',
+          {
+            className: cn('hsw-step', s.state === 'waiting' && 'is-waiting'),
+            title: s.goal || ''
+          },
+          jsx('span', { className: cn('hsw-step-dot', `is-${s.state}`), 'aria-hidden': 'true' }),
+          jsx('span', { className: 'hsw-step-role', children: s.role }),
+          jsx('span', { className: 'hsw-step-state', children: t(`state.${s.state}`) }),
+          s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }) : null,
+          jsx('span', { className: 'hsw-spacer' }),
+          jsx('span', {
+            className: cn('hsw-mono', s.gate ? 'hsw-muted' : 'hsw-dim'),
+            children: s.gate || t('steps.none')
+          })
+        )
+      )
     )
   })
 }
@@ -874,11 +934,13 @@ function Panel({ t, ctx, viewer, data, uiKey, tab, height, onTab, onClose, onOpe
           onAsk,
           onOpenSession
         })
-      : tab === 'inbox'
-        ? jsx(Inbox, { t, data, onAsk })
-        : tab === 'tasks'
-          ? jsx(Tasks, { t, data })
-          : jsx(Notes, { t, data })
+      : tab === 'steps'
+        ? jsx(Steps, { t, data })
+        : tab === 'inbox'
+            ? jsx(Inbox, { t, data, onAsk })
+            : tab === 'tasks'
+              ? jsx(Tasks, { t, data })
+              : jsx(Notes, { t, data })
 
   return jsxs('section', {
     ref,
@@ -1086,6 +1148,22 @@ const CSS = `
   .hsw-tab{padding:0 6px}
   .hsw-tab-n{display:none}
 }
+/* ── steps ─────────────────────────────────────────────────────────────── */
+.hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-weight:600}
+.hsw-steps{display:flex;flex-direction:column;gap:2px;padding:6px}
+.hsw-steps-alert{display:flex;align-items:center;gap:8px;padding:6px 8px;margin-bottom:4px;border:1px solid var(--ui-yellow,#d9a441);border-radius:8px;font-size:.72rem;color:var(--ui-text-secondary)}
+.hsw-step{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;font-size:.75rem}
+.hsw-step:hover{background:var(--ui-row-hover-background)}
+.hsw-step.is-waiting{background:color-mix(in srgb, var(--ui-yellow,#d9a441) 12%, transparent)}
+.hsw-step-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--ui-text-quaternary)}
+.hsw-step-dot.is-active{background:var(--ui-accent)}
+.hsw-step-dot.is-done{background:var(--ui-accent);opacity:.45}
+.hsw-step-dot.is-waiting{background:var(--ui-yellow,#d9a441)}
+.hsw-step-dot.is-failed{background:var(--ui-text-primary)}
+.hsw-step-role{color:var(--ui-text-primary);font-weight:500}
+.hsw-step-state{color:var(--ui-text-tertiary)}
+.hsw-spacer{flex:1 1 auto}
+.hsw-dim{color:var(--ui-text-quaternary)}
 @media (prefers-reduced-motion: reduce){ .hsw-band{transition:none} }
 `
 
@@ -1123,9 +1201,19 @@ const EN = {
     board: 'Open the full board in a browser',
     resize: 'Resize the swarm panel'
   },
-  tab: { agents: 'Agents', inbox: 'Inbox', tasks: 'Tasks', notes: 'Notes' },
+  tab: { agents: 'Agents', steps: 'Steps', inbox: 'Inbox', tasks: 'Tasks', notes: 'Notes' },
+  await: n => `${n} waiting on you`,
+  steps: {
+    empty: 'No steps in this wave — hive_plan(template=…) lays them out.',
+    none: 'no gate',
+    you: 'waiting on you'
+  },
   state: {
     active: 'working',
+    pending: 'planned',
+    waiting: 'waiting',
+    failed: 'failed',
+    skipped: 'skipped',
     idle: 'idle',
     sleeping: 'asleep',
     done: 'done',
@@ -1206,9 +1294,19 @@ const AR = {
     board: 'فتح اللوحة الكاملة في المتصفح',
     resize: 'تغيير ارتفاع لوحة السرب'
   },
-  tab: { agents: 'الوكلاء', inbox: 'الوارد', tasks: 'المهام', notes: 'الملاحظات' },
+  tab: { agents: 'الوكلاء', steps: 'الخطوات', inbox: 'الوارد', tasks: 'المهام', notes: 'الملاحظات' },
+  await: n => `${n} بانتظارك`,
+  steps: {
+    empty: 'لا خطوات في هذه الموجة — القالب يرسمها.',
+    none: 'بلا بوابة',
+    you: 'بانتظارك'
+  },
   state: {
     active: 'يعمل',
+    pending: 'مخطط',
+    waiting: 'بانتظار',
+    failed: 'فشل',
+    skipped: 'تخطّى',
     idle: 'خامل',
     sleeping: 'نائم',
     done: 'انتهى',

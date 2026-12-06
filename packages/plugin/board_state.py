@@ -15,6 +15,7 @@ nothing to configure, and no port file to find.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -53,6 +54,22 @@ FEED_LIMIT = 200
 
 def _short(session: str, n: int = 8) -> str:
     return session[-n:] if len(session) > n else session
+
+
+def _gate_label(raw: Any) -> str:
+    """A gate as a short label: ``artifact:result``, ``all:3``, ``verdict``."""
+    if not raw:
+        return ""
+    try:
+        spec = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except Exception:
+        return "?"
+    kind = str(spec.get("kind") or "")
+    if kind == "artifact":
+        return f"artifact:{spec.get('name') or 'result'}"
+    if kind == "all":
+        return "all:" + ",".join(str(x) for x in (spec.get("of") or []))
+    return kind or "?"
 
 
 def now_iso() -> str:
@@ -123,6 +140,24 @@ def state_payload(conn: Any, swarm: str, viewer: str = "", feed_limit: int = FEE
             viewer_role = m["role"]
             break
     unread = st.get("unread") or {}
+    steps = [
+        {
+            "id": s["slot_id"],
+            "role": s["role"],
+            "kind": s.get("kind") or "lane",
+            "state": s["status"],
+            "goal": s.get("goal") or "",
+            "gate": _gate_label(s.get("gate")),
+            "assignee": s.get("child_session") or "",
+            "attempt": int(s.get("attempt") or 1),
+            "depends_on": int(s.get("depends_on") or 0),
+            "age_s": s.get("age_s"),
+        }
+        for s in _bus.slots(conn, swarm)
+    ]
+    escalations = _bus.escalation_list(conn, swarm, state="open")
+    waiting = sum(1 for s in steps if s["state"] == "waiting")
+    mine = sum(1 for e in escalations if e.get("holder") == viewer)
     return {
         "ok": True,
         "v": API_VERSION,
@@ -181,6 +216,16 @@ def state_payload(conn: Any, swarm: str, viewer: str = "", feed_limit: int = FEE
             for s in pending
         ],
         "slots": st["slots"],
+        "wave": _bus.set_wave(conn, swarm),
+        "steps": steps,
+        "escalations": escalations,
+        # What needs a human, in one number, so the band can say it without a query.
+        "awaiting": {
+            "steps": waiting,
+            "escalations": len(escalations),
+            "mine": mine,
+            "total": waiting + len(escalations),
+        },
         "unread": unread,
         "head_seq": st.get("head_seq", 0),
     }
