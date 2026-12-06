@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "5.0.0"
+version: "6.0.0"
 description: "Run a wave: a silent primary, one coordinator, up to five workers"
 license: MIT
 ---
@@ -108,6 +108,46 @@ address you, and they spawn nothing.
 - You never spawn and never register: delegation depth is 2, so
   `hive_register` answers `delegation depth is 2`, and you cannot retire or wake
   anyone.
+
+## Steps: what "done" means
+
+A wave can be laid out as steps, and a step is what makes a report falsifiable.
+
+- `hive_plan(template="chain", goal=..., acceptance=...)` — or `fanout`,
+  `review-loop` — lays out steps that already carry their output and the gate a
+  lane must satisfy. No fourth shape until a task asks for one.
+- A lane starts with `hive_brief()`: the step, its output contract, the gate, the
+  artifacts it consumes, who to report to, and the moves it may make. Cheaper
+  than reading the room, and it is the answer to "what counts as done".
+- `hive_result(name="result", body=..., meta={...})` posts the typed output.
+  Posting twice for the same attempt **replaces** rather than doubles, so a
+  retry cannot leave two versions behind.
+- `hive_step(action="complete")` is refused while the gate is open and the
+  refusal says what is missing. Moves: `start`, `complete`, `fail`, `skip`,
+  `retry`, `waiting`.
+- `hive_close` refuses while a step is `active` or `waiting`, or when a done
+  step has neither an artifact nor a tool call behind it. A step with no gate is
+  an old-style plan slot and does not block. `force=true` closes anyway, and the
+  board says the wave was closed unfinished.
+
+## The escalation ladder
+
+Nobody skips a rank. A lane escalates to its coordinator, the coordinator to the
+primary, the primary to the owner — and the answer comes back down the same road.
+
+`hive_escalate(action="open", question=..., tried=...)` asks the next rank up and
+marks your step `waiting`. `action="up"` passes one you hold further, carrying
+what you already tried. `action="resolve"` answers one you hold; the asker
+receives it as a directive and its step goes active again. Only the holder, the
+primary and the owner may resolve.
+
+Escalate when a decision changes the work. Do not escalate to share a finding —
+that is a `hive_post(kind="finding")`.
+
+**Ceiling.** `swarm_max_members` (default 8, clamped 2–24, per-room override)
+counts every live member of the room whatever its depth, because Hermes caps
+children per parent and depth 3 would otherwise allow 1 + 6 + 36. Past it,
+`delegate_task` is refused and the refusal names the way forward.
 
 ## Names are not ranks
 

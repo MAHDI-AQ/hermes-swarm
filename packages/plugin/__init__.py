@@ -58,7 +58,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "swarm-bus"
-VERSION = "5.0.0"
+VERSION = "6.0.0"
 TOOLSET = "swarm-bus"          # the coordination set — every member holds it
 TOOLSET_MANAGE = "swarm-manage"  # management — the coordinator and the primary
 
@@ -1137,6 +1137,12 @@ def register(ctx: Any) -> None:
         toolset=TOOLSET_MANAGE,
         schema=_schemas.SWARM_WAKE,
         handler=_tools.hive_wake,
+    )
+    ctx.register_tool(
+        name="hive_escalate",
+        toolset=TOOLSET,
+        schema=_schemas.SWARM_ESCALATE,
+        handler=_tools.hive_escalate,
     )
     ctx.register_tool(
         name="hive_brief",

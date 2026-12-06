@@ -300,6 +300,24 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_ts REAL NOT NULL,
     trail_seq INTEGER
 );
+-- An escalation is a baton, not a broadcast: it has exactly one holder at a
+-- time, moves up one rank when that holder cannot answer, and carries what each
+-- level already tried so the next one is not asked the same question twice.
+CREATE TABLE IF NOT EXISTS escalations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    swarm_id TEXT NOT NULL,
+    step_id INTEGER NOT NULL DEFAULT 0,
+    asked_by TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    question TEXT NOT NULL,
+    tried TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'open',
+    answer TEXT NOT NULL DEFAULT '',
+    created_ts REAL NOT NULL,
+    updated_ts REAL NOT NULL,
+    resolved_ts REAL
+);
+CREATE INDEX IF NOT EXISTS idx_escalations_room ON escalations(swarm_id, state, id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_once
     ON artifacts(swarm_id, producer, step_id, name, attempt);
 CREATE INDEX IF NOT EXISTS idx_artifacts_step ON artifacts(swarm_id, step_id, id DESC);
@@ -2220,6 +2238,154 @@ def set_wave(
         "acceptance": out.get("acceptance", ""),
         "max_members": int(out.get("max_members") or 0),
     }
+
+
+# ── escalations: one hop up, with a holder and a record of what was tried ────
+#
+# The ladder is the topology read backwards: a lane escalates to its parent, the
+# coordinator to the primary, the primary to the owner. Nobody skips a rank, and
+# the answer travels back down the same road.
+
+OWNER = "owner"
+
+
+def escalation_target(conn: sqlite3.Connection, swarm_id: str, session_id: str) -> str:
+    """One rank up: the parent lane, or the primary, or the owner."""
+    root = parent_session_of(conn, swarm_id)
+    if not session_id or session_id == root:
+        return OWNER
+    row = conn.execute(
+        "SELECT parent_session FROM roster WHERE swarm_id=? AND child_session=?",
+        (swarm_id, session_id),
+    ).fetchone()
+    parent = (row["parent_session"] if row else "") or ""
+    if not parent or parent == root:
+        return root or OWNER
+    return parent
+
+
+def escalate(
+    conn: sqlite3.Connection,
+    swarm_id: str,
+    *,
+    asked_by: str,
+    question: str,
+    tried: str = "",
+    step_id: int = 0,
+    to: str = "",
+) -> dict:
+    """Open an escalation and mark the asking step blocked on it."""
+    question = (question or "").strip()
+    if not question:
+        raise ValueError("question is required — say what you cannot decide")
+    holder = (to or "").strip() or escalation_target(conn, swarm_id, asked_by)
+    now = _now()
+    cur = conn.execute(
+        "INSERT INTO escalations(swarm_id, step_id, asked_by, holder, question, tried, state,"
+        " created_ts, updated_ts) VALUES(?,?,?,?,?,?,'open',?,?)",
+        (swarm_id, int(step_id or 0), asked_by, holder, question[:1000], (tried or "")[:1000], now, now),
+    )
+    conn.commit()
+    if step_id:
+        step = step_get(conn, swarm_id, step_id)
+        if step and step["status"] == "active":
+            step_set_status(conn, swarm_id, step_id, "waiting", question[:200])
+    return {
+        "id": int(cur.lastrowid or 0),
+        "holder": holder,
+        "asked_by": asked_by,
+        "state": "open",
+        "step_id": int(step_id or 0),
+    }
+
+
+def escalation_get(conn: sqlite3.Connection, swarm_id: str, escalation_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM escalations WHERE swarm_id=? AND id=?", (swarm_id, int(escalation_id))
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def escalation_list(conn: sqlite3.Connection, swarm_id: str, state: str = "") -> list[dict]:
+    sql = "SELECT * FROM escalations WHERE swarm_id=?"
+    params: list = [swarm_id]
+    if state:
+        sql += " AND state=?"
+        params.append(state)
+    sql += " ORDER BY id DESC LIMIT 50"
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def resolve_escalation(
+    conn: sqlite3.Connection, swarm_id: str, escalation_id: int, *, by: str, answer: str
+) -> dict:
+    """Answer an escalation: only its holder, or the room's parent, may."""
+    esc = escalation_get(conn, swarm_id, escalation_id)
+    if not esc:
+        raise ValueError(f"no escalation {escalation_id} in this room")
+    if esc["state"] != "open":
+        raise ValueError(f"escalation {escalation_id} is already {esc['state']}")
+    root = parent_session_of(conn, swarm_id)
+    if by not in (esc["holder"], root) and esc["holder"] != OWNER:
+        raise ValueError(
+            f"escalation {escalation_id} is held by {esc['holder']}: only the holder, the primary, "
+            "or the owner answers it"
+        )
+    answer = (answer or "").strip()
+    if not answer:
+        raise ValueError("answer is required")
+    now = _now()
+    conn.execute(
+        "UPDATE escalations SET state='resolved', answer=?, resolved_ts=?, updated_ts=? WHERE id=?",
+        (answer[:2000], now, now, int(escalation_id)),
+    )
+    conn.commit()
+    if esc["step_id"]:
+        step = step_get(conn, swarm_id, int(esc["step_id"]))
+        if step and step["status"] == "waiting":
+            step_set_status(conn, swarm_id, int(esc["step_id"]), "active", "escalation resolved")
+    asker = esc["asked_by"]
+    try:
+        post(
+            conn,
+            swarm_id,
+            by,
+            ROLE_COORDINATOR if by != root else ROLE_PRIMARY,
+            "directive",
+            "escalation resolved",
+            answer[:MAX_BODY],
+            asker if asker != root else None,
+            sender_session=by,
+        )
+    except Exception:
+        pass  # the escalation is answered even if the notification cannot land
+    return {"id": int(escalation_id), "state": "resolved", "answer": answer[:2000], "answered_by": by}
+
+
+def escalate_up(
+    conn: sqlite3.Connection, swarm_id: str, escalation_id: int, *, by: str, tried: str = ""
+) -> dict:
+    """Pass an escalation one rank up, keeping everything attempted so far."""
+    esc = escalation_get(conn, swarm_id, escalation_id)
+    if not esc:
+        raise ValueError(f"no escalation {escalation_id} in this room")
+    if esc["state"] != "open":
+        raise ValueError(f"escalation {escalation_id} is already {esc['state']}")
+    if by != esc["holder"]:
+        raise ValueError(f"escalation {escalation_id} is held by {esc['holder']}, not by {by}")
+    nxt = escalation_target(conn, swarm_id, esc["holder"])
+    if nxt == esc["holder"]:
+        raise ValueError("this escalation is already at the top of the ladder")
+    record = (esc["tried"] or "").strip()
+    note = (tried or "").strip()
+    if note:
+        record = (record + "\n" if record else "") + f"[{by}] {note}"[:800]
+    conn.execute(
+        "UPDATE escalations SET holder=?, tried=?, updated_ts=? WHERE id=?",
+        (nxt, record, _now(), int(escalation_id)),
+    )
+    conn.commit()
+    return {"id": int(escalation_id), "holder": nxt, "tried": record, "state": "open"}
 
 
 TEMPLATES = ("chain", "fanout", "review-loop")

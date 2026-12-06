@@ -347,6 +347,30 @@ SWARM_TRACE = {
     },
 }
 
+SWARM_ESCALATE = {
+    "name": "hive_escalate",
+    "description": _limited(
+        "Climb one rank with a question you cannot answer yourself. action='open' asks the next "
+        "rank up — a lane's parent, the coordinator's primary, the primary's owner — and marks your "
+        "step waiting; action='up' passes an escalation you hold one rank further, carrying what you "
+        "already tried; action='resolve' answers one you hold, and the answer is delivered to the "
+        "asker; action='list' shows what is open and who holds it. Nobody skips a rank, and only the "
+        "holder, the primary or the owner may resolve."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "description": "open | resolve | up | list (default list)."},
+            "question": {"type": "string", "description": "For open: the decision you need, one or two sentences."},
+            "tried": {"type": "string", "description": "What you already attempted, so the next rank does not repeat it."},
+            "answer": {"type": "string", "description": "For resolve: the decision."},
+            "id": {"type": "integer", "description": "For resolve/up: the escalation id."},
+            "to": {"type": "string", "description": "Optional: address a specific member instead of the next rank up."},
+        },
+        "required": ["action"],
+    },
+}
+
 SWARM_BRIEF = {
     "name": "hive_brief",
     "description": _limited(
