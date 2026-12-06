@@ -117,7 +117,14 @@ _FREELIST_VACUUM_RATIO = 0.20
 _RETAIN_EVERY_S = 3600.0
 _RETAIN_LAST = 0.0
 _RETENTION_DAYS: int | None = None  # set from the plugin's config; None = default/env
-STALL_AFTER_SECONDS = 420  # active but silent (no tool, no post) for 7 minutes
+# Stalls are the one alarm a coordination layer can compute honestly: a lane
+# that is claimed as running, has been silent past the grace window, and has
+# produced no tool call in that time. The 7-minute original fired on lanes that
+# were merely inside a long model turn — the production lesson is a 15-minute
+# grace, with a second, louder tier at 30.
+STALL_AFTER_SECONDS = 900
+STALL_CRITICAL_SECONDS = 1800
+STALL_COOLDOWN_SECONDS = 1200  # an alerter must not repeat itself inside this
 THREAD_STATES = ("pending", "active", "blocked", "done")
 
 KINDS = (
@@ -2659,6 +2666,15 @@ def status(conn: sqlite3.Connection, swarm_id: str, *, sweep_claims: bool = Fals
             m["state"] == STATE_ACTIVE
             and m["quiet_s"] is not None
             and m["quiet_s"] > STALL_AFTER_SECONDS
+        )
+        m["stall_level"] = (
+            "critical" if m["stalled"] and int(m["quiet_s"] or 0) > STALL_CRITICAL_SECONDS
+            else "warn" if m["stalled"] else ""
+        )
+        # How long the alarm has been true: an alerter dedupes on this, so the
+        # same stall is not repeated every poll.
+        m["stall_age_s"] = (
+            max(0, int(int(m["quiet_s"] or 0) - STALL_AFTER_SECONDS)) if m["stalled"] else 0
         )
     # Running first (newest join first), then the ones asleep or idle, then
     # whoever was retired: a reader at a glance sees who is working now.
