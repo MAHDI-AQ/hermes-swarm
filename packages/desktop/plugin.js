@@ -46,7 +46,8 @@ const STREAM_FALLBACK_MS = 25000
 const TELEMETRY_STREAM_MS = 25000
 const WS_FALLBACK_PROBE_MS = 3500
 const LANE_MS = 10000
-const LANE_LIVE_MS = 22000
+const LANE_LIVE_MS = 12000
+const SETTLED_HOLD_S = 2.5
 const FEED_LIMIT = 80
 const MD_CACHE_MAX = 250
 const STREAM_MAX_CHARS = 16000
@@ -204,15 +205,113 @@ const mergeStatePatch = (prev, patch) => {
 }
 
 const clearedTsBySid = new Map()
+const clearedGenBySid = new Map()
 
-const markStreamCleared = (sid, tsSec = 0) => {
+const markStreamCleared = (sid, tsSec = 0, streamGen = 0) => {
   if (!sid) return
-  const t = Number(tsSec) || Date.now() / 1000
-  if (clearedTsBySid.size >= 64) {
-    const oldest = clearedTsBySid.keys().next().value
-    if (oldest !== undefined) clearedTsBySid.delete(oldest)
+  const numTs = Number(tsSec) || 0
+  if (numTs > 0) {
+    if (clearedTsBySid.size >= 64) {
+      const oldest = clearedTsBySid.keys().next().value
+      if (oldest !== undefined) clearedTsBySid.delete(oldest)
+    }
+    clearedTsBySid.set(sid, Math.max(clearedTsBySid.get(sid) || 0, numTs))
   }
-  clearedTsBySid.set(sid, Math.max(clearedTsBySid.get(sid) || 0, t))
+  const numGen = Number(streamGen) || 0
+  if (numGen > 0) {
+    if (clearedGenBySid.size >= 64) {
+      const oldest = clearedGenBySid.keys().next().value
+      if (oldest !== undefined) clearedGenBySid.delete(oldest)
+    }
+    clearedGenBySid.set(sid, Math.max(clearedGenBySid.get(sid) || 0, numGen))
+  }
+}
+
+const isFullLiveSnap = snap =>
+  Boolean(
+    snap &&
+      typeof snap === 'object' &&
+      ('thinking_text' in snap || 'assistant_draft' in snap || (snap.active_tools && typeof snap.active_tools === 'object'))
+  )
+
+const isSettledHoldActive = entry => {
+  if (!entry || String(entry.phase || '').toLowerCase() !== 'settled') return false
+  const clientTs = Number(entry._settledClientTs || 0)
+  return clientTs > 0 && Date.now() / 1000 - clientTs < SETTLED_HOLD_S
+}
+
+const mergeSnapWithPrev = (prev, snap) => {
+  const snapGen = Number(snap && snap.stream_gen) || 0
+  const prevGen = Number(prev && prev.stream_gen) || 0
+  if (isFullLiveSnap(snap)) {
+    return {
+      ...snap,
+      stream_gen: Math.max(snapGen, prevGen),
+      stream_seq: Math.max(Number(snap.stream_seq) || 0, snapGen === prevGen ? Number(prev && prev.stream_seq) || 0 : 0),
+      _settledClientTs:
+        String(snap.phase || '').toLowerCase() === 'settled'
+          ? Number((prev && prev._settledClientTs) || 0) || Date.now() / 1000
+          : 0
+    }
+  }
+  if (!prev || (snapGen > 0 && prevGen > 0 && snapGen > prevGen)) {
+    return {
+      session_id: String((snap && snap.session_id) || (prev && prev.session_id) || ''),
+      root_swarm_id: String((snap && snap.root_swarm_id) || (prev && prev.root_swarm_id) || ''),
+      scope_id: String((snap && snap.scope_id) || (prev && prev.scope_id) || ''),
+      phase: String((snap && snap.phase) || 'thinking'),
+      thinking_text: '',
+      thinking_started_ts: Number(snap && snap.thinking_started_ts) || 0,
+      assistant_draft: '',
+      active_tools: {},
+      recent_tools: [],
+      turn_started_ts: Number(snap && snap.turn_started_ts) || Number(snap && snap.updated_ts) || 0,
+      updated_ts: Number(snap && snap.updated_ts) || 0,
+      settled_ts: Number(snap && snap.settled_ts) || 0,
+      stream_gen: snapGen,
+      stream_seq: Number(snap && snap.stream_seq) || 0,
+      active_tool_count: Number(snap && snap.active_tool_count) || 0,
+      active_tool_label: String((snap && snap.active_tool_label) || ''),
+      _settledClientTs: String((snap && snap.phase) || '').toLowerCase() === 'settled' ? Date.now() / 1000 : 0
+    }
+  }
+  const nextPhase = String((snap && snap.phase) || prev.phase || 'thinking')
+  const settledNow = nextPhase.toLowerCase() === 'settled'
+  return {
+    ...prev,
+    phase: nextPhase,
+    active_tools: settledNow ? {} : prev.active_tools || {},
+    active_tool_count: snap && snap.active_tool_count != null ? Number(snap.active_tool_count) || 0 : Object.keys(prev.active_tools || {}).length,
+    active_tool_label: String((snap && snap.active_tool_label) ?? prev.active_tool_label ?? ''),
+    stream_gen: Math.max(snapGen, prevGen),
+    stream_seq: Math.max(Number(snap && snap.stream_seq) || 0, Number(prev.stream_seq) || 0),
+    settled_ts: Number((snap && snap.settled_ts) || prev.settled_ts) || 0,
+    updated_ts: Math.max(Number(snap && snap.updated_ts) || 0, Number(prev.updated_ts) || 0),
+    _settledClientTs: settledNow ? Number(prev._settledClientTs || 0) || Date.now() / 1000 : 0
+  }
+}
+
+const shouldSkipStaleSnap = (sid, snap, prev) => {
+  const snapGen = Number(snap && snap.stream_gen) || 0
+  const prevGen = Number(prev && prev.stream_gen) || 0
+  const clearedGen = clearedGenBySid.get(sid) || 0
+  const snapTs = Number(snap && snap.updated_ts) || 0
+  const clearedTs = clearedTsBySid.get(sid) || 0
+  if (snapGen > 0 && clearedGen > 0) {
+    if (snapGen < clearedGen) return true
+    if (snapGen === clearedGen && clearedTs > 0 && snapTs > 0 && snapTs <= clearedTs) return true
+  } else if (clearedTs > 0 && snapTs > 0 && snapTs <= clearedTs) {
+    return true
+  }
+  if (!prev) return false
+  if (snapGen > 0 && prevGen > 0) {
+    if (snapGen < prevGen) return true
+    if (snapGen > prevGen) return false
+    const snapSeq = Number(snap && snap.stream_seq) || 0
+    const prevSeq = Number(prev && prev.stream_seq) || 0
+    if (snapSeq > 0 && prevSeq > 0 && snapSeq < prevSeq) return true
+  }
+  return snapTs > 0 && Number(prev.updated_ts || 0) > 0 && snapTs < Number(prev.updated_ts || 0)
 }
 
 const syncLiveStreamsFromMembers = members => {
@@ -223,17 +322,25 @@ const syncLiveStreamsFromMembers = members => {
     if (!m || !m.session) continue
     const sid = String(m.session)
     const snap = m.live_stream
-    const clearedTs = clearedTsBySid.get(sid) || 0
     if (snap && typeof snap === 'object') {
-      const snapTs = Number(snap.updated_ts || 0)
-      if (clearedTs > 0 && snapTs <= clearedTs) continue
-      if (clearedTs > 0 && snapTs > clearedTs) clearedTsBySid.delete(sid)
       const prev = (next || cur)[sid]
-      if (!prev || snapTs >= Number(prev.updated_ts || 0)) {
+      if (shouldSkipStaleSnap(sid, snap, prev)) continue
+      const snapGen = Number(snap.stream_gen) || 0
+      const clearedGen = clearedGenBySid.get(sid) || 0
+      const snapTs = Number(snap.updated_ts || 0)
+      const clearedTs = clearedTsBySid.get(sid) || 0
+      if (snapGen > clearedGen && snapGen > 0) clearedGenBySid.delete(sid)
+      if (clearedTs > 0 && snapTs > clearedTs) clearedTsBySid.delete(sid)
+      const merged = mergeSnapWithPrev(prev, snap)
+      if (!prev || merged !== prev) {
         if (!next) next = { ...cur }
-        next[sid] = snap
+        next[sid] = merged
       }
-    } else if (cur[sid] && String(m.state || '').toLowerCase() !== 'active') {
+    } else if (
+      cur[sid] &&
+      !isSettledHoldActive(cur[sid]) &&
+      (String(m.state || '').toLowerCase() !== 'active' || String(cur[sid].phase || '').toLowerCase() === 'settled')
+    ) {
       if (!next) next = { ...cur }
       delete next[sid]
     }
@@ -254,43 +361,94 @@ const pruneMapObj = (obj, maxEntries) => {
 const applyLiveStreamEvent = (evtName, payload) => {
   const sid = String((payload && payload.session_id) || '').trim()
   if (!sid) return
-  const nowSec = Number(payload && payload.ts) || Date.now() / 1000
+  const payloadTs = Number(payload && payload.ts) || 0
+  const nowSec = payloadTs || Date.now() / 1000
+  const inGen = Number(payload && payload.stream_gen) || 0
+  const inSeq = Number(payload && (payload.seq ?? payload.stream_seq)) || 0
   const cur = $liveStreams.get()
+  const notifyLane = () => {
+    const notify = laneSyncListeners.get(sid)
+    if (notify) notify()
+  }
+
   if (evtName === 'stream.clear') {
-    markStreamCleared(sid, nowSec)
-    if (cur[sid]) {
+    const prev = cur[sid]
+    const prevGen = Number(prev && prev.stream_gen) || 0
+    if (inGen > 0 && prevGen > 0 && inGen < prevGen) return
+    markStreamCleared(sid, payloadTs, Math.max(inGen, prevGen))
+    if (prev) {
       const next = { ...cur }
       delete next[sid]
       $liveStreams.set(next)
     }
-    const notify = laneSyncListeners.get(sid)
-    if (notify) notify()
+    notifyLane()
     return
   }
-  const prevCleared = clearedTsBySid.get(sid) || 0
-  if (prevCleared > 0) {
-    if (nowSec + 0.05 < prevCleared) return
+
+  const prevClearedGen = clearedGenBySid.get(sid) || 0
+  const prevClearedTs = clearedTsBySid.get(sid) || 0
+  if (inGen > 0 && prevClearedGen > 0) {
+    if (inGen < prevClearedGen) return
+    if (inGen === prevClearedGen && prevClearedTs > 0 && payloadTs > 0 && payloadTs <= prevClearedTs) return
+    if (inGen > prevClearedGen || (prevClearedTs > 0 && payloadTs > prevClearedTs)) {
+      clearedGenBySid.delete(sid)
+      clearedTsBySid.delete(sid)
+    }
+  } else if (prevClearedTs > 0 && payloadTs > 0) {
+    if (payloadTs <= prevClearedTs) return
     clearedTsBySid.delete(sid)
   }
-  const prev = cur[sid] || {
-    session_id: sid,
-    root_swarm_id: String((payload && payload.root_swarm_id) || ''),
-    scope_id: String((payload && payload.scope_id) || ''),
-    phase: 'thinking',
-    thinking_text: '',
-    thinking_started_ts: 0,
-    assistant_draft: '',
-    active_tools: {},
-    recent_tools: [],
-    turn_started_ts: Number(payload && payload.turn_started_ts) || nowSec,
-    updated_ts: nowSec
+
+  const existing = cur[sid]
+  const existingGen = Number(existing && existing.stream_gen) || 0
+  if (existing && inGen > 0 && existingGen > 0) {
+    if (inGen < existingGen) return
+    const existingSeq = Number(existing.stream_seq) || 0
+    if (inGen === existingGen && inSeq > 0 && existingSeq > 0 && inSeq < existingSeq) return
   }
+  const freshTurn = !existing || (inGen > 0 && existingGen > 0 && inGen > existingGen)
+  const prev = freshTurn
+    ? {
+        session_id: sid,
+        root_swarm_id: String((payload && payload.root_swarm_id) || ''),
+        scope_id: String((payload && payload.scope_id) || ''),
+        phase: 'thinking',
+        thinking_text: '',
+        thinking_started_ts: 0,
+        assistant_draft: '',
+        active_tools: {},
+        recent_tools: [],
+        turn_started_ts: Number(payload && payload.turn_started_ts) || nowSec,
+        settled_ts: 0,
+        stream_gen: inGen,
+        stream_seq: inSeq,
+        updated_ts: nowSec,
+        _settledClientTs: 0,
+        _clientTs: Date.now() / 1000
+      }
+    : existing
   const nextEntry = {
     ...prev,
     active_tools: { ...(prev.active_tools || {}) },
     recent_tools: [...(prev.recent_tools || [])],
-    updated_ts: nowSec
+    stream_gen: Math.max(inGen, Number(prev.stream_gen) || 0),
+    stream_seq: inGen === (Number(prev.stream_gen) || 0) ? Math.max(inSeq, Number(prev.stream_seq) || 0) : inSeq || Number(prev.stream_seq) || 0,
+    updated_ts: Math.max(nowSec, Number(prev.updated_ts) || 0),
+    _clientTs: Date.now() / 1000
   }
+  if (evtName === 'stream.settled') {
+    nextEntry.active_tools = {}
+    nextEntry.phase = 'settled'
+    nextEntry.settled_ts = Number(payload && (payload.settled_ts || payload.ts)) || nowSec
+    nextEntry._settledClientTs = Date.now() / 1000
+    if (payload && payload.thinking_text) nextEntry.thinking_text = tailCap(payload.thinking_text)
+    if (payload && payload.assistant_draft) nextEntry.assistant_draft = tailCap(payload.assistant_draft)
+    $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, STREAM_MAX_SESSIONS))
+    notifyLane()
+    return
+  }
+  nextEntry.settled_ts = 0
+  nextEntry._settledClientTs = 0
   if (evtName === 'reasoning.delta' || evtName === 'thinking.delta') {
     const chunk = String((payload && payload.delta) || '')
     const append = payload && payload.append !== false
@@ -335,32 +493,40 @@ const applyLiveStreamEvent = (evtName, payload) => {
     filteredRecent.push(doneEntry)
     nextEntry.recent_tools = filteredRecent.slice(-8)
     nextEntry.phase = Object.keys(nextEntry.active_tools).length ? 'tool_running' : (payload && payload.phase) || 'awaiting_tool'
-    const notify = laneSyncListeners.get(sid)
-    if (notify) notify()
+    notifyLane()
   } else {
     return
   }
   $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, STREAM_MAX_SESSIONS))
 }
 
-const setLiveStreamSnapshot = (sessionId, snap) => {
+const setLiveStreamSnapshot = (sessionId, snap, msgTs = 0) => {
   const sid = String(sessionId || '').trim()
   if (!sid) return
   const cur = $liveStreams.get()
+  const prev = cur[sid]
   if (!snap || typeof snap !== 'object') {
-    markStreamCleared(sid)
-    if (cur[sid]) {
+    const clientAge = prev && prev._clientTs ? Date.now() / 1000 - prev._clientTs : Infinity
+    if (isSettledHoldActive(prev) || (prev && clientAge < 1.5 && !(msgTs > 0 && msgTs >= Number(prev.updated_ts || 0)))) {
+      return
+    }
+    const prevGen = Number(prev && prev.stream_gen) || 0
+    markStreamCleared(sid, Number(msgTs) || Number(prev && prev.updated_ts) || 0, prevGen)
+    if (prev) {
       const next = { ...cur }
       delete next[sid]
       $liveStreams.set(next)
     }
     return
   }
+  if (shouldSkipStaleSnap(sid, snap, prev)) return
+  const snapGen = Number(snap.stream_gen || 0)
   const snapTs = Number(snap.updated_ts || 0)
-  const clearedTs = clearedTsBySid.get(sid) || 0
-  if (clearedTs > 0 && snapTs <= clearedTs) return
-  clearedTsBySid.delete(sid)
-  $liveStreams.set(pruneMapObj({ ...cur, [sid]: snap }, STREAM_MAX_SESSIONS))
+  if (snapGen > 0) clearedGenBySid.delete(sid)
+  if (snapTs > 0) clearedTsBySid.delete(sid)
+  const merged = mergeSnapWithPrev(prev, snap)
+  if (prev && merged === prev) return
+  $liveStreams.set(pruneMapObj({ ...cur, [sid]: merged }, STREAM_MAX_SESSIONS))
 }
 
 const mergeTranscriptData = (prev, next, fallbackKey = '') => {
@@ -389,20 +555,36 @@ const mergeTranscriptData = (prev, next, fallbackKey = '') => {
 
 function useMemberLiveStream(sessionId, tipSessionId, fallbackSnap) {
   const streams = useSyncExternalStore($liveStreams.subscribe, $liveStreams.get, $liveStreams.get)
+  const clearedGen = Math.max(
+    sessionId ? clearedGenBySid.get(sessionId) || 0 : 0,
+    tipSessionId ? clearedGenBySid.get(tipSessionId) || 0 : 0
+  )
   const clearedTs = Math.max(
     sessionId ? clearedTsBySid.get(sessionId) || 0 : 0,
     tipSessionId ? clearedTsBySid.get(tipSessionId) || 0 : 0
   )
+  const isUnexpired = s => {
+    if (!s || typeof s !== 'object') return false
+    const g = Number(s.stream_gen) || 0
+    const ts = Number(s.updated_ts) || 0
+    if (g > 0 && clearedGen > 0) {
+      if (g < clearedGen) return false
+      if (g === clearedGen && clearedTs > 0 && ts > 0 && ts <= clearedTs) return false
+      return true
+    }
+    return !(clearedTs > 0 && ts > 0 && ts <= clearedTs)
+  }
   const aRaw = sessionId ? streams[sessionId] : null
   const bRaw = tipSessionId && tipSessionId !== sessionId ? streams[tipSessionId] : null
-  const a = aRaw && clearedTs > 0 && Number(aRaw.updated_ts || 0) <= clearedTs ? null : aRaw
-  const b = bRaw && clearedTs > 0 && Number(bRaw.updated_ts || 0) <= clearedTs ? null : bRaw
+  const a = isUnexpired(aRaw) ? aRaw : null
+  const b = isUnexpired(bRaw) ? bRaw : null
   const pick = a && b ? ((Number(b.updated_ts) || 0) > (Number(a.updated_ts) || 0) ? b : a) : a || b || null
-  const validFallback =
-    fallbackSnap && typeof fallbackSnap === 'object' && !(clearedTs > 0 && Number(fallbackSnap.updated_ts || 0) <= clearedTs)
-      ? fallbackSnap
-      : null
+  const validFallback = isUnexpired(fallbackSnap) ? fallbackSnap : null
   if (pick && validFallback) {
+    const pGen = Number(pick.stream_gen) || 0
+    const fGen = Number(validFallback.stream_gen) || 0
+    if (pGen > 0 && fGen > 0 && pGen !== fGen) return pGen > fGen ? pick : validFallback
+    if (isFullLiveSnap(pick) && !isFullLiveSnap(validFallback)) return pick
     return (Number(pick.updated_ts) || 0) >= (Number(validFallback.updated_ts) || 0) ? pick : validFallback
   }
   return pick || validFallback || null
@@ -449,9 +631,11 @@ const ago = seconds => {
 const num = n => {
   const v = Number(n) || 0
   if (v < 1000) return String(v)
+  const digits = v >= 1000000 ? 2 : 1
   try {
-    return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(v)
+    return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: digits }).format(v)
   } catch {
+    if (v >= 1000000) return `${(Math.round(v / 10000) / 100).toFixed(2).replace(/\.?0+$/, '')}M`
     return `${Math.round(v / 100) / 10}k`
   }
 }
@@ -1013,11 +1197,31 @@ const LiveActivityPill = memo(function LiveActivityPill({ activity, working }) {
 })
 
 const MAX_ABSORB_CHIPS = 4
-const ABSORB_IMPACT_MS = 285
-const ABSORB_CHIP_LIFE_MS = 400
-const ABSORB_COUNT_MS = 320
+const ABSORB_IMPACT_MS = 500
+const ABSORB_CHIP_LIFE_MS = 700
+const ABSORB_COUNT_MS = 340
+const ABSORB_FLASH_MS = 440
 const ABSORB_FLASH_COOLDOWN_MS = 340
 const ABSORB_STAGGER_X = [0, -10, 10, -5]
+const MAX_ABSORB_KEYS = 400
+const lastAbsorbByKey = new Map()
+const readAbsorbKey = key => (key && lastAbsorbByKey.has(key) ? lastAbsorbByKey.get(key) : undefined)
+const writeAbsorbKey = (key, val) => {
+  if (!key) return
+  if (lastAbsorbByKey.has(key)) lastAbsorbByKey.delete(key)
+  lastAbsorbByKey.set(key, val)
+  if (lastAbsorbByKey.size > MAX_ABSORB_KEYS) {
+    const oldest = lastAbsorbByKey.keys().next().value
+    if (oldest !== undefined) lastAbsorbByKey.delete(oldest)
+  }
+}
+const scopeMetricKey = (data, slot) => {
+  const root = (data && (data.root_swarm || data.swarm)) || {}
+  const active = (data && data.active_scope) || {}
+  const rId = root.scope_id || root.short || 'room'
+  const aId = active.scope_id || 'all'
+  return `${rId}|${aId}:${slot}`
+}
 const quantizeCents = v => Math.round((Number(v) || 0) * 100)
 
 function useZeroOrigin(val) {
@@ -1046,20 +1250,30 @@ const AbsorbMetric = memo(function AbsorbMetric({
   placement = 'above',
   animate = true,
   animateFrom = null,
+  metricKey = '',
   minCh = 0,
   title = '',
   className = ''
 }) {
   const qTarget = quantize(Number(rawValue) || 0)
-  const initial = animateFrom != null ? quantize(Number(animateFrom) || 0) : qTarget
+  const storedOnMount = animate ? readAbsorbKey(metricKey) : undefined
+  const initial =
+    animate && storedOnMount !== undefined
+      ? storedOnMount
+      : animateFrom != null
+        ? quantize(Number(animateFrom) || 0)
+        : qTarget
   const [display, setDisplay] = useState(initial)
   const [chips, setChips] = useState([])
-  const [impact, setImpact] = useState({ seq: 0, tone })
+  const [impact, setImpact] = useState({ seq: 0, tone, flash: false })
 
   const displayRef = useRef(initial)
   const dispatchedRef = useRef(initial)
+  const committedRef = useRef(initial)
+  const prevKeyRef = useRef(metricKey)
   const rafRef = useRef(0)
   const timersRef = useRef(new Set())
+  const flashTimerRef = useRef(0)
   const nextIdRef = useRef(1)
   const lastFlashTsRef = useRef(0)
 
@@ -1082,22 +1296,52 @@ const AbsorbMetric = memo(function AbsorbMetric({
     rafRef.current = requestAnimationFrame(tick)
   }, [])
 
+  const deltaFormatRef = useRef(deltaFormat)
+  deltaFormatRef.current = deltaFormat
+  const runCountUpRef = useRef(runCountUp)
+  runCountUpRef.current = runCountUp
+
   useEffect(
     () => () => {
       if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
       for (const id of timersRef.current) clearTimeout(id)
       timersRef.current.clear()
+      flashTimerRef.current = 0
+      dispatchedRef.current = committedRef.current
     },
     []
   )
 
   useEffect(() => {
+    if (prevKeyRef.current !== metricKey) {
+      prevKeyRef.current = metricKey
+      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+      if (flashTimerRef.current) {
+        clearTimeout(flashTimerRef.current)
+        timersRef.current.delete(flashTimerRef.current)
+        flashTimerRef.current = 0
+      }
+      const nextStored = animate ? readAbsorbKey(metricKey) : undefined
+      const resetVal = nextStored !== undefined ? nextStored : qTarget
+      displayRef.current = resetVal
+      dispatchedRef.current = resetVal
+      committedRef.current = resetVal
+      setDisplay(resetVal)
+      setChips([])
+      setImpact(s => (s.flash ? { ...s, flash: false } : s))
+      if (nextStored === undefined) writeAbsorbKey(metricKey, qTarget)
+    } else if (metricKey && !lastAbsorbByKey.has(metricKey)) {
+      writeAbsorbKey(metricKey, initial)
+    }
+
     const prev = dispatchedRef.current
     if (prev === qTarget) return
     dispatchedRef.current = qTarget
     const diff = qTarget - prev
 
     if (!animate || typeof window === 'undefined' || prefersReducedMotion() || (diff < 0 && !bidirectional)) {
+      committedRef.current = qTarget
+      writeAbsorbKey(metricKey, qTarget)
       displayRef.current = qTarget
       setDisplay(qTarget)
       return
@@ -1105,8 +1349,11 @@ const AbsorbMetric = memo(function AbsorbMetric({
 
     const chipTone = diff > 0 ? gainTone : dropTone
     const absD = Math.abs(diff)
-    const fmt = deltaFormat ? deltaFormat(absD, diff) : num(absD)
+    const df = deltaFormatRef.current
+    const fmt = df ? df(absD, diff) : num(absD)
     if (fmt === '' || fmt === null || fmt === undefined) {
+      committedRef.current = qTarget
+      writeAbsorbKey(metricKey, qTarget)
       displayRef.current = qTarget
       setDisplay(qTarget)
       return
@@ -1123,11 +1370,24 @@ const AbsorbMetric = memo(function AbsorbMetric({
 
     const tImpact = setTimeout(() => {
       timersRef.current.delete(tImpact)
-      runCountUp(qTarget, ABSORB_COUNT_MS)
+      committedRef.current = qTarget
+      writeAbsorbKey(metricKey, qTarget)
+      runCountUpRef.current(qTarget, ABSORB_COUNT_MS)
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
       if (now - lastFlashTsRef.current >= ABSORB_FLASH_COOLDOWN_MS) {
         lastFlashTsRef.current = now
-        setImpact(s => ({ seq: s.seq + 1, tone: chipTone }))
+        if (flashTimerRef.current) {
+          clearTimeout(flashTimerRef.current)
+          timersRef.current.delete(flashTimerRef.current)
+        }
+        setImpact(s => ({ seq: s.seq + 1, tone: chipTone, flash: true }))
+        const tFlash = setTimeout(() => {
+          timersRef.current.delete(tFlash)
+          if (flashTimerRef.current === tFlash) flashTimerRef.current = 0
+          setImpact(s => (s.flash ? { ...s, flash: false } : s))
+        }, ABSORB_FLASH_MS)
+        flashTimerRef.current = tFlash
+        timersRef.current.add(tFlash)
       }
     }, ABSORB_IMPACT_MS)
 
@@ -1138,11 +1398,11 @@ const AbsorbMetric = memo(function AbsorbMetric({
 
     timersRef.current.add(tImpact)
     timersRef.current.add(tClear)
-  }, [qTarget, animate, bidirectional, gainTone, dropTone, deltaFormat, runCountUp])
+  }, [qTarget, animate, bidirectional, gainTone, dropTone, metricKey])
 
   const impClass = impact.seq ? (impact.seq % 2 === 1 ? 'is-impact-a' : 'is-impact-b') : ''
   return jsxs('span', {
-    className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impClass && `is-imp-${impact.tone}`, impClass, className),
+    className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impact.flash && `is-imp-${impact.tone}`, impClass, className),
     title: title || undefined,
     children: [
       jsx(
@@ -1183,19 +1443,26 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
   bidirectional = false,
   placement = 'above',
   animate = true,
+  metricKey = '',
   title = '',
   className = ''
 }) {
   const qA = Math.round(Number(primary) || 0)
   const qB = Math.round(Number(secondary) || 0)
-  const [display, setDisplay] = useState({ a: qA, b: qB })
+  const storedOnMount = animate ? readAbsorbKey(metricKey) : undefined
+  const initial =
+    storedOnMount && typeof storedOnMount === 'object' ? { a: storedOnMount.a, b: storedOnMount.b } : { a: qA, b: qB }
+  const [display, setDisplay] = useState(initial)
   const [chips, setChips] = useState([])
-  const [impact, setImpact] = useState({ seq: 0, tone })
+  const [impact, setImpact] = useState({ seq: 0, tone, flash: false })
 
-  const displayRef = useRef({ a: qA, b: qB })
-  const dispatchedRef = useRef({ a: qA, b: qB })
+  const displayRef = useRef(initial)
+  const dispatchedRef = useRef(initial)
+  const committedRef = useRef(initial)
+  const prevKeyRef = useRef(metricKey)
   const rafRef = useRef(0)
   const timersRef = useRef(new Set())
+  const flashTimerRef = useRef(0)
   const nextIdRef = useRef(1)
   const lastFlashTsRef = useRef(0)
 
@@ -1219,16 +1486,46 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
     rafRef.current = requestAnimationFrame(tick)
   }, [])
 
+  const primaryDeltaFormatRef = useRef(primaryDeltaFormat)
+  primaryDeltaFormatRef.current = primaryDeltaFormat
+  const secondaryDeltaFormatRef = useRef(secondaryDeltaFormat)
+  secondaryDeltaFormatRef.current = secondaryDeltaFormat
+  const runDualCountRef = useRef(runDualCount)
+  runDualCountRef.current = runDualCount
+
   useEffect(
     () => () => {
       if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
       for (const id of timersRef.current) clearTimeout(id)
       timersRef.current.clear()
+      flashTimerRef.current = 0
+      dispatchedRef.current = committedRef.current
     },
     []
   )
 
   useEffect(() => {
+    if (prevKeyRef.current !== metricKey) {
+      prevKeyRef.current = metricKey
+      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+      if (flashTimerRef.current) {
+        clearTimeout(flashTimerRef.current)
+        timersRef.current.delete(flashTimerRef.current)
+        flashTimerRef.current = 0
+      }
+      const nextStored = animate ? readAbsorbKey(metricKey) : undefined
+      const resetVal = nextStored && typeof nextStored === 'object' ? { a: nextStored.a, b: nextStored.b } : { a: qA, b: qB }
+      displayRef.current = resetVal
+      dispatchedRef.current = resetVal
+      committedRef.current = resetVal
+      setDisplay(resetVal)
+      setChips([])
+      setImpact(s => (s.flash ? { ...s, flash: false } : s))
+      if (nextStored === undefined) writeAbsorbKey(metricKey, { a: qA, b: qB })
+    } else if (metricKey && !lastAbsorbByKey.has(metricKey)) {
+      writeAbsorbKey(metricKey, initial)
+    }
+
     const prev = dispatchedRef.current
     const diffA = qA - prev.a
     const diffB = qB - prev.b
@@ -1238,6 +1535,8 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
     const canAnimA = diffA > 0 || (bidirectional && diffA < 0)
     const canAnimB = diffB > 0 || (bidirectional && diffB < 0)
     if (!animate || typeof window === 'undefined' || prefersReducedMotion() || (!canAnimA && !canAnimB)) {
+      committedRef.current = { a: qA, b: qB }
+      writeAbsorbKey(metricKey, { a: qA, b: qB })
       displayRef.current = { a: qA, b: qB }
       setDisplay({ a: qA, b: qB })
       return
@@ -1245,11 +1544,13 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
 
     const newChips = []
     let impTone = tone
+    const pdf = primaryDeltaFormatRef.current
+    const sdf = secondaryDeltaFormatRef.current
     if (canAnimA && diffA !== 0) {
       const cTone = diffA > 0 ? primaryGainTone : primaryDropTone
       impTone = cTone
       const absA = Math.abs(diffA)
-      const fmtA = primaryDeltaFormat ? primaryDeltaFormat(absA, diffA) : num(absA)
+      const fmtA = pdf ? pdf(absA, diffA) : num(absA)
       if (fmtA !== '' && fmtA !== null && fmtA !== undefined) {
         const idA = nextIdRef.current++
         newChips.push({ id: idA, text: `${diffA > 0 ? '+' : '-'}${fmtA}`, tone: cTone, dx: ABSORB_STAGGER_X[idA % ABSORB_STAGGER_X.length] })
@@ -1259,7 +1560,7 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
       const cTone = diffB > 0 ? secondaryGainTone : primaryDropTone
       if (diffA === 0) impTone = cTone
       const absB = Math.abs(diffB)
-      const fmtB = secondaryDeltaFormat ? secondaryDeltaFormat(absB, diffB) : num(absB)
+      const fmtB = sdf ? sdf(absB, diffB) : num(absB)
       if (fmtB !== '' && fmtB !== null && fmtB !== undefined) {
         const idB = nextIdRef.current++
         newChips.push({ id: idB, text: `${diffB > 0 ? '+' : '-'}${fmtB}`, tone: cTone, dx: ABSORB_STAGGER_X[idB % ABSORB_STAGGER_X.length] })
@@ -1267,6 +1568,8 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
     }
 
     if (!newChips.length) {
+      committedRef.current = { a: qA, b: qB }
+      writeAbsorbKey(metricKey, { a: qA, b: qB })
       displayRef.current = { a: qA, b: qB }
       setDisplay({ a: qA, b: qB })
       return
@@ -1277,11 +1580,24 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
 
     const tImpact = setTimeout(() => {
       timersRef.current.delete(tImpact)
-      runDualCount(qA, qB, ABSORB_COUNT_MS)
+      committedRef.current = { a: qA, b: qB }
+      writeAbsorbKey(metricKey, { a: qA, b: qB })
+      runDualCountRef.current(qA, qB, ABSORB_COUNT_MS)
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
       if (now - lastFlashTsRef.current >= ABSORB_FLASH_COOLDOWN_MS) {
         lastFlashTsRef.current = now
-        setImpact(s => ({ seq: s.seq + 1, tone: impTone }))
+        if (flashTimerRef.current) {
+          clearTimeout(flashTimerRef.current)
+          timersRef.current.delete(flashTimerRef.current)
+        }
+        setImpact(s => ({ seq: s.seq + 1, tone: impTone, flash: true }))
+        const tFlash = setTimeout(() => {
+          timersRef.current.delete(tFlash)
+          if (flashTimerRef.current === tFlash) flashTimerRef.current = 0
+          setImpact(s => (s.flash ? { ...s, flash: false } : s))
+        }, ABSORB_FLASH_MS)
+        flashTimerRef.current = tFlash
+        timersRef.current.add(tFlash)
       }
     }, ABSORB_IMPACT_MS)
 
@@ -1292,11 +1608,11 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
 
     timersRef.current.add(tImpact)
     timersRef.current.add(tClear)
-  }, [qA, qB, animate, bidirectional, tone, primaryGainTone, primaryDropTone, secondaryGainTone, primaryDeltaFormat, secondaryDeltaFormat, runDualCount])
+  }, [qA, qB, animate, bidirectional, tone, primaryGainTone, primaryDropTone, secondaryGainTone, metricKey])
 
   const impClass = impact.seq ? (impact.seq % 2 === 1 ? 'is-impact-a' : 'is-impact-b') : ''
   return jsxs('span', {
-    className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impClass && `is-imp-${impact.tone}`, impClass, className),
+    className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impact.flash && `is-imp-${impact.tone}`, impClass, className),
     title: title || undefined,
     children: [
       jsx('span', { className: 'hsw-stat-val hsw-absorb-val', children: format(display.a, display.b) }, 'val'),
@@ -1320,7 +1636,7 @@ const FootMetric = AbsorbMetric
 
 // ── data hooks ─────────────────────────────────────────────────────────────
 
-function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSession = '', onPushPatch = null, onLaneDelta = null } = {}) {
+function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPatch = null, onLaneDelta = null } = {}) {
   const [live, setLive] = useState(false)
   const [transport, setTransport] = useState('poll')
   const onHintRef = useRef(onHint)
@@ -1339,6 +1655,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSe
     let closed = false
     let wsOpened = false
     let wsFrameSeen = false
+    let roomReady = false
     let fallbackProbe = null
     let stream = null
     let fallbackTimer = null
@@ -1403,11 +1720,11 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSe
 
     const unsubFallbackBoard = () => {
       const handler = () => {
-        if (closed || wsFrameSeen || stream) return
+        if (closed || roomReady || stream) return
         if (fallbackTimer) return
         fallbackTimer = setTimeout(() => {
           fallbackTimer = null
-          if (!closed && !wsFrameSeen && onHintRef.current) onHintRef.current(null)
+          if (!closed && !roomReady && onHintRef.current) onHintRef.current(null)
         }, 120)
       }
       boardFallbackListeners.add(handler)
@@ -1424,7 +1741,6 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSe
     if (typeof ctx.socket === 'function') {
       let dispose = null
       const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
-      const watchParam = watchedSession ? `&watched_session=${encodeURIComponent(watchedSession)}` : ''
       if (isHttpOrigin()) {
         fallbackProbe = setTimeout(() => {
           if (!closed && !wsFrameSeen) startFallbackSse()
@@ -1432,9 +1748,10 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSe
       }
 
       try {
-        dispose = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}${watchParam}`, msg => {
+        dispose = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}`, msg => {
           if (closed || !msg || typeof msg !== 'object') return
           if (msg.type === 'error') {
+            roomReady = false
             setLive(false)
             if (!wsOpened) startFallbackSse()
             return
@@ -1442,26 +1759,38 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSe
           wsOpened = true
           wsFrameSeen = true
           closeFallbackSse()
-          setLive(true)
           setTransport('ws')
 
-          if (msg.type === 'ready' || msg.type === 'heartbeat' || msg.type === 'ping') {
+          if (msg.type === 'ready') {
+            roomReady = msg.ok !== false
+            setLive(roomReady)
+            return
+          }
+          if (msg.type === 'heartbeat' || msg.type === 'ping') {
+            if (roomReady) setLive(true)
             return
           }
           if (msg.type === 'hello' || msg.type === 'patch') {
+            const stOk = msg.state ? msg.state.ok !== false : true
+            roomReady = stOk
+            setLive(stOk)
             if (onPatchRef.current) onPatchRef.current(msg)
             return
           }
           if (msg.type === 'lane_delta') {
+            roomReady = true
+            setLive(true)
             if (msg.session_id) {
-              setLiveStreamSnapshot(msg.session_id, msg.live_stream || null)
+              setLiveStreamSnapshot(msg.session_id, msg.live_stream || null, Number(msg.ts) || 0)
             }
             if (onLaneRef.current) onLaneRef.current(msg)
             return
           }
+          setLive(true)
           if (onHintRef.current) onHintRef.current(msg)
         })
       } catch {
+        roomReady = false
         setLive(false)
         startFallbackSse()
       }
@@ -1485,7 +1814,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSe
       disposeFallbackEv()
       closeFallbackSse()
     }
-  }, [ctx, viewer, alive, scopeId, watchedSession])
+  }, [ctx, viewer, alive, scopeId])
 
   return { live, transport }
 }
@@ -1548,12 +1877,18 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
 
   useEffect(() => {
     if (!enabled || !member) return undefined
+    let timer = null
     const trigger = () => {
-      if (typeof query.refetch === 'function') query.refetch()
+      if (timer) return
+      timer = setTimeout(() => {
+        timer = null
+        if (typeof query.refetch === 'function') query.refetch()
+      }, 120)
     }
     laneSyncListeners.set(member, trigger)
     if (tipSessionId && tipSessionId !== member) laneSyncListeners.set(tipSessionId, trigger)
     return () => {
+      if (timer) clearTimeout(timer)
       if (laneSyncListeners.get(member) === trigger) laneSyncListeners.delete(member)
       if (tipSessionId && laneSyncListeners.get(tipSessionId) === trigger) laneSyncListeners.delete(tipSessionId)
     }
@@ -1576,6 +1911,8 @@ function Band({ t, data, expanded, onToggle, offline }) {
   const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
   const unreadOrigin = useZeroOrigin(unread)
   const awaitOrigin = useZeroOrigin(awaiting)
+  const bandKey = swarmInfo.scope_id || short || 'room'
+  const bandPlace = expanded ? 'compact' : 'below'
 
   return jsxs('button', {
     type: 'button',
@@ -1614,7 +1951,8 @@ function Band({ t, data, expanded, onToggle, offline }) {
               primaryDropTone: 'warn',
               secondaryGainTone: 'good',
               bidirectional: true,
-              placement: 'compact',
+              placement: bandPlace,
+              metricKey: `band:${bandKey}:counts`,
               className: 'hsw-band-count'
             },
             'count'
@@ -1639,8 +1977,9 @@ function Band({ t, data, expanded, onToggle, offline }) {
               deltaFormat: d => String(Math.round(d)),
               tone: 'info',
               gainTone: 'info',
-              placement: 'compact',
+              placement: bandPlace,
               animateFrom: unreadOrigin,
+              metricKey: `band:${bandKey}:unread`,
               title: t('band.unread', unread),
               className: 'hsw-pill'
             },
@@ -1656,8 +1995,9 @@ function Band({ t, data, expanded, onToggle, offline }) {
               deltaFormat: d => String(Math.round(d)),
               tone: 'warn',
               gainTone: 'warn',
-              placement: 'compact',
+              placement: bandPlace,
               animateFrom: awaitOrigin,
+              metricKey: `band:${bandKey}:await`,
               title: t('await', awaiting),
               className: 'hsw-pill hsw-pill-wait'
             },
@@ -1767,6 +2107,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
                             gainTone: name === 'members' ? 'cyan' : 'info',
                             placement: 'above',
                             animateFrom: origin,
+                            metricKey: scopeMetricKey(data, `tab-${name}`),
                             className: 'hsw-tab-n'
                           },
                           'cnt'
@@ -1805,7 +2146,7 @@ function Breadcrumbs({ t, data, onSelectScope }) {
           'aria-current': isAll ? 'page' : undefined,
           onClick: () => onSelectScope('all'),
           children: [
-            jsx('span', { children: t('scope.all') }, 'lbl'),
+            jsx('span', { className: 'hsw-crumb-lbl', children: t('scope.all') }, 'lbl'),
             jsx(
               AbsorbMetric,
               {
@@ -1815,6 +2156,7 @@ function Breadcrumbs({ t, data, onSelectScope }) {
                 tone: 'muted',
                 gainTone: 'cyan',
                 placement: 'compact',
+                metricKey: `${((data.root_swarm || data.swarm || {}).scope_id || 'room')}:crumb-all`,
                 className: 'hsw-crumb-count'
               },
               'cnt'
@@ -1843,7 +2185,7 @@ function Breadcrumbs({ t, data, onSelectScope }) {
                   'aria-current': isCurrent ? 'page' : undefined,
                   onClick: () => onSelectScope(s.scope_id),
                   children: [
-                    jsx('span', { children: s.label || s.scope_id }, 'lbl'),
+                    jsx('span', { className: 'hsw-crumb-lbl', children: s.label || s.scope_id }, 'lbl'),
                     jsx(
                       DualAbsorbMetric,
                       {
@@ -1856,6 +2198,7 @@ function Breadcrumbs({ t, data, onSelectScope }) {
                         secondaryGainTone: 'good',
                         bidirectional: true,
                         placement: 'compact',
+                        metricKey: `crumb:${s.scope_id}`,
                         className: 'hsw-crumb-count'
                       },
                       'cnt'
@@ -1913,6 +2256,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
           secondaryGainTone: 'good',
           bidirectional: true,
           placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-counts'),
           title: t('panel.countsTitle')
         },
         'counts'
@@ -1927,6 +2271,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
           format: v => t('foot.posts', Math.round(v)),
           deltaFormat: d => num(Math.round(d)),
           placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-posts'),
           title: t('foot.postsTitle'),
           className: !headSeq ? 'is-zero' : ''
         },
@@ -1942,6 +2287,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
           format: v => t('panel.calls', num(Math.round(v))),
           deltaFormat: d => num(Math.round(d)),
           placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-calls'),
           title: t('panel.callsTitle'),
           className: !callsVal ? 'is-zero' : ''
         },
@@ -1957,6 +2303,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
           format: v => t('foot.tokens', num(Math.round(v))),
           deltaFormat: d => num(Math.round(d)),
           placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-tok'),
           title: t('foot.tokensTitle'),
           className: !tokVal ? 'is-zero' : ''
         },
@@ -1975,6 +2322,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
               deltaFormat: c => (c >= 1 ? `$${(c / 100).toFixed(2)}` : ''),
               animateFrom: costZeroOrigin,
               placement: 'above',
+              metricKey: scopeMetricKey(data, 'foot-cost'),
               title: t('foot.costTitle')
             },
             'cost'
@@ -1991,6 +2339,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
           format: v => t('foot.cache', Math.round(v)),
           deltaFormat: d => `${Math.round(d)}%`,
           placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-cache'),
           title: t('foot.cacheTitle'),
           className: cn('hsw-foot-right hsw-foot-cache', !cachePct && 'is-zero')
         },
@@ -2164,6 +2513,7 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                             primaryGainTone: 'good',
                             secondaryGainTone: 'info',
                             placement: 'below',
+                            metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:done`,
                             className: 'hsw-mono'
                           },
                           'cnt'
@@ -2202,7 +2552,8 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                           tone: 'muted',
                           gainTone: 'info',
                           placement: 'compact',
-                          animateFrom: stepsOrigin
+                          animateFrom: stepsOrigin,
+                          metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:steps`
                         },
                         'cnt'
                       )
@@ -2256,7 +2607,8 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                           tone: 'muted',
                           gainTone: 'good',
                           placement: 'compact',
-                          animateFrom: delivOrigin
+                          animateFrom: delivOrigin,
+                          metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:deliv`
                         },
                         'cnt'
                       )
@@ -2308,6 +2660,7 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                           gainTone: 'info',
                           placement: 'compact',
                           animateFrom: rawOrigin,
+                          metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:raw`,
                           className: 'hsw-muted'
                         },
                         'lbl'
@@ -2415,6 +2768,7 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
                               gainTone: 'good',
                               placement: 'compact',
                               animateFrom: callsOrigin,
+                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:calls`,
                               title: t('panel.callsTitle')
                             },
                             'calls'
@@ -2432,6 +2786,7 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
                               gainTone: 'good',
                               placement: 'compact',
                               animateFrom: tokOrigin,
+                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:tok`,
                               title: t('foot.tokensTitle')
                             },
                             'tok'
@@ -2468,6 +2823,7 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
                       primaryGainTone: 'good',
                       secondaryGainTone: 'info',
                       placement: 'compact',
+                      metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:done`,
                       className: 'hsw-mono hsw-muted'
                     },
                     'cnt'
@@ -2607,6 +2963,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
                           gainTone: 'good',
                           placement: 'compact',
                           animateFrom: callsOrigin,
+                          metricKey: `tm:${tm.session || name}:calls`,
                           className: 'hsw-mono hsw-dim'
                         },
                         'calls'
@@ -2623,6 +2980,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
                           gainTone: 'good',
                           placement: 'compact',
                           animateFrom: tokOrigin,
+                          metricKey: `tm:${tm.session || name}:tok`,
                           className: 'hsw-mono hsw-dim'
                         },
                         'tok'
@@ -2639,6 +2997,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
                           gainTone: 'info',
                           placement: 'compact',
                           animateFrom: seqOrigin,
+                          metricKey: `tm:${tm.session || name}:seq`,
                           className: 'hsw-mono hsw-dim'
                         },
                         'seq'
@@ -2927,6 +3286,7 @@ const Overview = memo(function Overview({
                           primaryGainTone: 'good',
                           secondaryGainTone: 'info',
                           placement: 'compact',
+                          metricKey: scopeMetricKey(data, 'ov-tasks'),
                           className: 'hsw-tasks-summary'
                         },
                         'sum'
@@ -2947,6 +3307,7 @@ const Overview = memo(function Overview({
                               bidirectional: true,
                               placement: 'compact',
                               animateFrom: locksOrigin,
+                              metricKey: scopeMetricKey(data, 'ov-locks'),
                               className: 'hsw-chip'
                             },
                             'locks'
@@ -3497,9 +3858,16 @@ class ProseBoundary extends Component {
   }
 }
 
-const LaneProse = memo(function LaneProse({ text }) {
+const StreamingProse = memo(function StreamingProse({ text }) {
   const raw = String(text || '')
   if (!raw.trim()) return null
+  return jsx('div', { className: 'hsw-stream-pre', children: raw })
+})
+
+const LaneProse = memo(function LaneProse({ text, streaming = false }) {
+  const raw = String(text || '')
+  if (!raw.trim()) return null
+  if (streaming) return jsx(StreamingProse, { text: raw })
   const fallbackEl = jsx(MdText, { text: raw })
   if (typeof SdkMessageTextContent === 'function') {
     return jsx(ProseBoundary, {
@@ -3754,7 +4122,7 @@ const ThinkingAccordion = memo(function ThinkingAccordion({ entry, t }) {
             {
               className: 'hsw-thinking-body',
               children: [
-                jsx('div', { className: 'hsw-thinking-text', children: jsx(LaneProse, { text: bodyText }) }, 'txt'),
+                jsx('div', { className: 'hsw-thinking-text', children: jsx(LaneProse, { text: bodyText, streaming: Boolean(entry.streaming) }) }, 'txt'),
                 jsx('div', { className: 'hsw-thinking-foot', children: jsx(LaneCopyBtn, { text: bodyText, label: t('lane.copy') }) }, 'foot')
               ]
             },
@@ -4003,7 +4371,7 @@ const TurnProseCard = memo(function TurnProseCard({ entry, t }) {
         {
           className: 'hsw-turn-prose-body',
           children: [
-            jsx(LaneProse, { text: entry.text }, 'md'),
+            jsx(LaneProse, { text: entry.text, streaming: Boolean(entry.streaming) }, 'md'),
             entry.streaming ? jsx('span', { className: 'hsw-dither-dot is-inline', 'aria-hidden': 'true' }, 'cur') : null
           ]
         },
@@ -4202,17 +4570,36 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
   const working = !retired && isWorkingState(member.display_state || member.state)
   const liveAct = working && member.live_activity && member.live_activity.label ? member.live_activity : null
   const streamPhase = String((liveStream && liveStream.phase) || '').toLowerCase()
+  const streamSettled = streamPhase === 'settled'
   const streamAlive = !retired && Boolean(liveStream && (working || (streamPhase && streamPhase !== 'idle')))
 
   if (streamAlive && liveStream) {
+    const turnStart = Number(liveStream.turn_started_ts) || 0
+    const settledDupCheck = text => {
+      if (!streamSettled || !text) return false
+      const norm = String(text).trim()
+      if (!norm) return false
+      for (let i = sorted.length - 1; i >= Math.max(0, sorted.length - 4); i--) {
+        const r = sorted[i]
+        if (!r || String(r.role || '').toLowerCase() !== 'assistant') continue
+        const rowTs = Number(r.ts) || 0
+        if (turnStart > 0 && rowTs > 0 && rowTs + 1.5 < turnStart) continue
+        const rProse = String(r.content || '').trim()
+        const rThink = String(r.reasoning || r.reasoning_content || '').trim()
+        if ((rProse && (rProse === norm || rProse.endsWith(norm))) || (rThink && (rThink === norm || rThink.endsWith(norm)))) {
+          return true
+        }
+      }
+      return false
+    }
     const liveThink = String(liveStream.thinking_text || '').trim()
-    if (showThinking && (liveThink || streamPhase === 'thinking')) {
+    if (showThinking && (liveThink || (!streamSettled && streamPhase === 'thinking')) && !settledDupCheck(liveThink)) {
       entries.push({
         type: 'thinking',
         key: `live-th-${liveStream.turn_started_ts || liveStream.thinking_started_ts || 'cur'}`,
         text: liveThink,
         startedTs: Number(liveStream.thinking_started_ts || liveStream.turn_started_ts) || 0,
-        streaming: streamPhase === 'thinking' || !liveStream.assistant_draft
+        streaming: !streamSettled && (streamPhase === 'thinking' || !liveStream.assistant_draft)
       })
     }
 
@@ -4291,13 +4678,13 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
     }
 
     const draftTxt = String(liveStream.assistant_draft || '')
-    if (draftTxt.trim()) {
+    if (draftTxt.trim() && !(streamSettled && settledDupCheck(draftTxt))) {
       entries.push({
         type: 'prose',
         key: `live-pr-${liveStream.turn_started_ts || 'cur'}`,
         text: draftTxt,
         ts: 0,
-        streaming: true
+        streaming: !streamSettled
       })
     }
   } else if (working && liveAct && showTools && String(liveAct.kind || '').toLowerCase() !== 'think') {
@@ -4510,14 +4897,18 @@ export function LaneDetail({
       .reverse()
   }, [boardMessages, member.session, member.tip_session_id, name])
 
-  const laneLiveVersion = `${member.session || ''}:${member.last_seq || 0}:${(member.live_activity && member.live_activity.since_ts) || 0}:${(member.live_activity && member.live_activity.label) || ''}:${laneCalls}`
-  const prevLaneVerRef = useRef(laneLiveVersion)
+  const laneCommitSig = `${member.session || ''}:${member.last_seq || 0}:${laneCalls}`
+  const laneActSig = `${(member.live_activity && member.live_activity.since_ts) || 0}:${(member.live_activity && member.live_activity.label) || ''}`
+  const prevLaneVerRef = useRef({ commit: laneCommitSig, act: laneActSig })
   useEffect(() => {
-    if (prevLaneVerRef.current !== laneLiveVersion) {
-      prevLaneVerRef.current = laneLiveVersion
-      if (!wsLive && typeof q.refetch === 'function') q.refetch()
+    const prev = prevLaneVerRef.current
+    const commitChanged = prev.commit !== laneCommitSig
+    const actChanged = prev.act !== laneActSig
+    prevLaneVerRef.current = { commit: laneCommitSig, act: laneActSig }
+    if ((commitChanged || (!wsLive && actChanged)) && typeof q.refetch === 'function') {
+      q.refetch()
     }
-  }, [laneLiveVersion, wsLive, q])
+  }, [laneCommitSig, laneActSig, wsLive, q])
 
   const handleScroll = useCallback(() => {
     const el = laneBodyRef.current
@@ -4656,6 +5047,7 @@ export function LaneDetail({
                               gainTone: 'good',
                               placement: 'below',
                               animateFrom: callsOrigin,
+                              metricKey: `lane:${member.session || name}:calls`,
                               title: t('panel.callsTitle'),
                               className: 'hsw-mono hsw-muted'
                             },
@@ -4673,6 +5065,7 @@ export function LaneDetail({
                               gainTone: 'good',
                               placement: 'below',
                               animateFrom: tokOrigin,
+                              metricKey: `lane:${member.session || name}:tok`,
                               title: t('foot.tokensTitle'),
                               className: 'hsw-mono hsw-muted'
                             },
@@ -4779,6 +5172,7 @@ export function LaneDetail({
                                 tone: 'muted',
                                 gainTone: 'info',
                                 placement: 'compact',
+                                metricKey: `lane:${member.session || name}:posts`,
                                 className: 'hsw-lane-tab-cnt'
                               },
                               'cnt'
@@ -4854,6 +5248,7 @@ export function LaneDetail({
                           primaryGainTone: 'good',
                           secondaryGainTone: 'info',
                           placement: 'compact',
+                          metricKey: `lane:${member.session || name}:tasks`,
                           className: 'hsw-section-label-inline'
                         },
                         'lbl'
@@ -5052,7 +5447,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
           tone: 'muted',
           primaryGainTone: 'good',
           secondaryGainTone: 'info',
-          placement: 'compact'
+          placement: 'compact',
+          metricKey: `mb:${m.session || name}:tasks`
         },
         'tasks'
       )
@@ -5068,7 +5464,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
           deltaFormat: d => `${Math.round(d)}×`,
           tone: 'muted',
           gainTone: 'info',
-          placement: 'compact'
+          placement: 'compact',
+          metricKey: `mb:${m.session || name}:wake`
         },
         'wake'
       )
@@ -5086,7 +5483,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
           tone: 'muted',
           gainTone: 'good',
           placement: 'compact',
-          animateFrom: callsOrigin
+          animateFrom: callsOrigin,
+          metricKey: `mb:${m.session || name}:calls`
         },
         'calls'
       )
@@ -5103,7 +5501,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
           tone: 'muted',
           gainTone: 'good',
           placement: 'compact',
-          animateFrom: tokOrigin
+          animateFrom: tokOrigin,
+          metricKey: `mb:${m.session || name}:tok`
         },
         'tok'
       )
@@ -5120,7 +5519,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
           tone: 'muted',
           gainTone: 'info',
           placement: 'compact',
-          animateFrom: seqOrigin
+          animateFrom: seqOrigin,
+          metricKey: `mb:${m.session || name}:seq`
         },
         'seq'
       )
@@ -5190,12 +5590,19 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
                     : null,
                   jsx('span', { className: 'hsw-spacer' }, 'sp'),
                   activeClaims.length
-                    ? jsx(
+                    ? jsxs(
                         'span',
                         {
                           className: 'hsw-lock-pill',
                           title: activeClaims.join(', '),
-                          children: `🔒 ${activeClaims.length === 1 ? activeClaims[0] : activeClaims.length}`
+                          children: [
+                            jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
+                            jsx(
+                              'span',
+                              { className: 'hsw-mono', children: activeClaims.length === 1 ? activeClaims[0] : activeClaims.length },
+                              'it'
+                            )
+                          ]
                         },
                         'claims'
                       )
@@ -5211,6 +5618,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
                           gainTone: 'info',
                           placement: 'compact',
                           animateFrom: unreadOrigin,
+                          metricKey: `mb:${m.session || name}:unread`,
                           className: 'hsw-pill'
                         },
                         'unread'
@@ -5424,6 +5832,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                                     dropTone: 'warn',
                                     bidirectional: true,
                                     placement: 'below',
+                                    metricKey: scopeMetricKey(data, 'team-cnt'),
                                     className: 'hsw-mono hsw-dim'
                                   },
                                   'cnt'
@@ -5476,6 +5885,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                                     tone: 'dim',
                                     gainTone: 'good',
                                     placement: 'compact',
+                                    metricKey: scopeMetricKey(data, 'retired-cnt'),
                                     className: 'hsw-mono hsw-dim'
                                   },
                                   'cnt'
@@ -5900,11 +6310,40 @@ const HiveCanvas = memo(function HiveCanvas({
 }) {
   const nonEmptyClusters = useMemo(() => {
     const centerId = graph.center && graph.center.id
-    return (graph.clusters || []).filter(c => {
+    const base = (graph.clusters || []).filter(c => {
       const ids = Array.isArray(c.member_ids) ? c.member_ids : []
       return ids.some(id => id !== centerId)
     })
-  }, [graph.clusters, graph.center])
+    const assigned = new Set()
+    for (const c of base) {
+      for (const id of c.member_ids || []) assigned.add(id)
+    }
+    const orphanGroups = new Map()
+    for (const n of replay.nodes || []) {
+      if (!n || !n.id || n.id === centerId || n.is_authority || n.cluster_id === '__authority__' || assigned.has(n.id)) continue
+      const cid = String(n.cluster_id || '__other__')
+      if (!orphanGroups.has(cid)) orphanGroups.set(cid, [])
+      orphanGroups.get(cid).push(n)
+    }
+    if (!orphanGroups.size) return base
+    const out = base.slice()
+    const fallbackTitle = (typeof t === 'function' && t('graph.otherLane')) || 'Team'
+    for (const [cid, list] of orphanGroups.entries()) {
+      const done = list.filter(n => n.replayRetired || n.replayState === 'done' || n.replayState === 'waiting').length
+      const hasWait = list.some(n => n.replayState === 'waiting_escalation' || n.replayState === 'failed')
+      const hasActive = list.some(n => n.replayState === 'working' || n.replayState === 'active')
+      out.push({
+        id: cid,
+        title: cid === '__other__' || cid === 'other' ? fallbackTitle : cid,
+        state: list.length && done >= list.length && !hasActive && !hasWait ? 'done' : hasWait ? 'waiting' : hasActive ? 'active' : 'queued',
+        done,
+        total: list.length,
+        member_ids: list.map(n => n.id),
+        step_ids: []
+      })
+    }
+    return out
+  }, [graph.clusters, graph.center, replay.nodes, t])
   const clusters = useMemo(() => nonEmptyClusters.slice(0, 6), [nonEmptyClusters])
 
   const staticGeo = useMemo(() => {
@@ -7044,14 +7483,15 @@ function ScrubberTrack({ events, cursor, onScrub }) {
       ...events.map((ev, idx) => {
         if (count <= 1) return null
         if (ev.kind !== 'need_decision' && ev.kind !== 'verdict_fail') return null
-        const left = `${(idx / (count - 1)) * 100}%`
+        const tickPct = (idx / (count - 1)) * 100
+        const left = `clamp(3px, ${tickPct.toFixed(3)}%, calc(100% - 3px))`
         return jsx('span', { className: 'hsw-scrubber-tick', style: { left } }, `tk-${ev.seq}`)
       }),
       jsx(
         'div',
         {
           className: 'hsw-scrubber-thumb-pos',
-          style: { transform: `translate3d(${pct.toFixed(3)}%, 0, 0)` },
+          style: { left: `clamp(5px, ${pct.toFixed(3)}%, calc(100% - 5px))`, transform: 'translate3d(0, 0, 0)' },
           children: jsx('span', { className: 'hsw-scrubber-thumb' })
         },
         'thumb'
@@ -7074,7 +7514,7 @@ export const GraphTab = memo(function GraphTab({
   const graph = useMemo(
     () => normalizeGraphData(state),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [hasGraphSliceRev ? graphRev : state]
+    [hasGraphSliceRev ? graphRev : state, state && state.graph]
   )
   const events = (graph && graph.timeline && graph.timeline.events) || []
 
@@ -7463,6 +7903,7 @@ export const GraphTab = memo(function GraphTab({
                 gainTone: 'info',
                 placement: 'compact',
                 animate: isLive,
+                metricKey: `graph:${((state && (state.root_swarm || state.swarm)) || {}).scope_id || 'room'}:posts`,
                 className: 'hsw-graph-stats'
               },
               'stats'
@@ -7953,13 +8394,10 @@ function SwarmSurface({ ctx }) {
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
   const scopeKey = `${viewer}|${scopeId || 'all'}`
   const [selectedMember, setSelectedMember] = useState(null)
-  const [defaultMemberSid, setDefaultMemberSid] = useState('')
   const [pushedState, setPushedState] = useState(null)
   const [pushedTele, setPushedTele] = useState(null)
   const committedRef = useRef({ key: '', headSeq: -1, liveRev: -1, rev: '', data: null })
   const refetchRef = useRef(null)
-
-  const watchedSession = expanded && tab === 'members' ? selectedMember || defaultMemberSid || '' : ''
 
   useEffect(() => {
     setPushedState(null)
@@ -8061,7 +8499,6 @@ function SwarmSurface({ ctx }) {
 
   const events = useSwarmEvents(ctx, viewer, Boolean(viewer), onStateHint, {
     scopeId,
-    watchedSession,
     onPushPatch,
     onLaneDelta
   })
@@ -8097,10 +8534,6 @@ function SwarmSurface({ ctx }) {
     if (!prev || prev.known !== ok || prev.open !== open) {
       $swarmStatus.set({ ...cur, [viewer]: { known: ok, open } })
     }
-    const membersList = data && Array.isArray(data.members) ? data.members : []
-    const fallbackMem = membersList.find(m => m && !isRetiredMember(m)) || membersList[0] || null
-    const nextDefaultSid = fallbackMem ? String(fallbackMem.session || '') : ''
-    setDefaultMemberSid(prevSid => (prevSid === nextDefaultSid ? prevSid : nextDefaultSid))
   }, [viewer, data])
 
   const telemetry = useTelemetry(ctx, viewer, scopeId, expanded && Boolean(data), events.live)
@@ -8271,35 +8704,36 @@ function SwarmActionButton({ ctx }) {
 // ── styles (pure dark-mode surfaces; zero --ui-bg-input / native <select>) ──
 
 const CSS = `
-.hsw-root{display:flex;flex-direction:column;gap:6px;width:100%;container:hsw-root / inline-size}
+.hsw-root,.hsw-root *{box-sizing:border-box}
+.hsw-root{display:flex;flex-direction:column;gap:6px;width:100%;min-width:0;max-width:100%;container:hsw-root / inline-size}
 .hsw-mono{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.71rem;color:var(--ui-text-tertiary)}
 .hsw-muted{color:var(--ui-text-tertiary)}
 .hsw-dim{color:var(--ui-text-quaternary)}
 .hsw-sep{color:var(--ui-text-quaternary)}
-.hsw-spacer{flex:1 1 auto}
+.hsw-spacer{flex:1 1 auto;min-width:0}
 .hsw-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 
-.hsw-band{display:flex;align-items:center;gap:8px;width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;text-align:left;cursor:pointer;transition:background-color .1s ease,color .1s ease,border-color .1s ease}
+.hsw-band{display:flex;align-items:center;gap:8px;width:100%;min-width:0;max-width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;text-align:left;cursor:pointer;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,color .1s ease,border-color .1s ease}
 .hsw-band:hover{background:var(--ui-row-hover-background);color:var(--ui-text-secondary)}
 .hsw-band:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-band[data-state="open"]{background:var(--ui-bg-elevated);border-color:var(--ui-stroke-tertiary);color:var(--ui-text-primary)}
-.hsw-band-title{font-weight:600;letter-spacing:.01em;color:var(--ui-text-secondary)}
+.hsw-band-title{font-weight:600;letter-spacing:.01em;color:var(--ui-text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-band[data-state="open"] .hsw-band-title{color:var(--ui-text-primary)}
-.hsw-band-count{flex:none}
+.hsw-band-count{flex:0 1 auto;min-width:0}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
 .hsw-band-caret{margin-left:auto;color:var(--ui-text-quaternary);font-size:.8rem}
 .hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .35rem;border-radius:999px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.62rem;font-weight:700;line-height:1}
 .hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-weight:700}
 
-.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:180px;max-height:72vh;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:color-mix(in srgb,var(--ui-bg-chrome) 88%,#0b0b0c);box-shadow:0 16px 40px rgba(0,0,0,.38);overflow:visible;container:hsw-panel / inline-size}
+.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:180px;max-height:72vh;min-width:0;max-width:100%;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:color-mix(in srgb,var(--ui-bg-chrome) 88%,#0b0b0c);box-shadow:0 16px 40px rgba(0,0,0,.38);overflow:visible;container:hsw-panel / inline-size}
 .hsw-resize{position:absolute;inset:0 0 auto 0;height:7px;cursor:ns-resize;background:transparent;z-index:3}
 .hsw-resize:hover{background:linear-gradient(to bottom,var(--ui-accent) 0 1px,transparent 1px)}
 
-.hsw-head-wrap{display:flex;flex-direction:column;border-radius:11px 11px 0 0;background:color-mix(in srgb,var(--ui-bg-elevated) 70%,#0b0b0c);border-bottom:1px solid var(--ui-stroke-tertiary);overflow:visible}
-.hsw-head{display:flex;align-items:center;gap:8px;min-height:36px;padding:6px 10px 2px 14px}
+.hsw-head-wrap{display:flex;flex-direction:column;border-radius:11px 11px 0 0;background:color-mix(in srgb,var(--ui-bg-elevated) 70%,#0b0b0c);border-bottom:1px solid var(--ui-stroke-tertiary);overflow:visible;min-width:0}
+.hsw-head{display:flex;align-items:center;gap:8px;min-height:36px;min-width:0;padding:6px 10px 2px 14px}
 .hsw-head-title{font-size:.84rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.hsw-head-scope{flex:none;padding:1px 7px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-size:.64rem;color:var(--ui-text-secondary)}
+.hsw-head-scope{flex:0 1 auto;max-width:160px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 7px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-size:.64rem;color:var(--ui-text-secondary)}
 .hsw-live-badge{display:inline-flex;align-items:center;gap:5px;flex:none;font-size:.7rem;font-weight:550;color:var(--ui-text-tertiary);margin-right:4px}
 .hsw-live-dot{width:6px;height:6px;border-radius:50%;background:var(--ui-text-quaternary)}
 .hsw-live-badge.is-live{color:var(--ui-text-secondary)}
@@ -8309,7 +8743,7 @@ const CSS = `
 .hsw-icon-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-icon-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 
-.hsw-tabs{display:flex;align-items:center;gap:14px;padding:0 14px;overflow:visible}
+.hsw-tabs{display:flex;align-items:center;gap:14px;padding:0 14px;overflow:visible;min-width:0}
 .hsw-tab{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 2px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--ui-text-tertiary);font-size:.76rem;font-weight:550;cursor:pointer;overflow:visible;transition:color .12s ease,border-color .12s ease}
 .hsw-tab:hover{color:var(--ui-text-secondary)}
 .hsw-tab.is-on{color:var(--ui-text-primary);border-bottom-color:var(--ui-text-primary)}
@@ -8318,25 +8752,26 @@ const CSS = `
 .hsw-tab.is-on .hsw-tab-n{color:var(--ui-text-secondary)}
 .hsw-tab-alert{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border-radius:999px;background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-size:.62rem;font-weight:700}
 
-.hsw-breadcrumbs{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-height:26px;padding:3px 14px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);font-size:.68rem}
-.hsw-crumb-group{display:inline-flex;align-items:center;gap:4px}
-.hsw-crumb-sep{color:var(--ui-text-quaternary)}
-.hsw-crumb{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border:0;border-radius:5px;background:transparent;color:var(--ui-text-tertiary);font-size:.68rem;cursor:pointer}
+.hsw-breadcrumbs{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-height:26px;min-width:0;max-width:100%;padding:3px 14px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);font-size:.68rem}
+.hsw-crumb-group{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%}
+.hsw-crumb-sep{color:var(--ui-text-quaternary);flex:none}
+.hsw-crumb{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;padding:2px 7px;border:0;border-radius:5px;background:transparent;color:var(--ui-text-tertiary);font-size:.68rem;cursor:pointer}
 .hsw-crumb:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-crumb.is-active{background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-weight:600}
-.hsw-crumb-iter,.hsw-crumb-count{font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-quaternary)}
+.hsw-crumb-lbl{flex:0 1 auto;min-width:0;max-width:min(190px,60cqi);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-crumb-iter,.hsw-crumb-count{font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-quaternary);flex:none;white-space:nowrap}
 .hsw-scope-chip{border:0;cursor:pointer;text-transform:none}
 .hsw-scope-chip:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 
-.hsw-body{display:flex;min-height:0;flex:1;overflow:visible}
-.hsw-rows{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:16px 14px 12px}
+.hsw-body{display:flex;min-width:0;min-height:0;flex:1;overflow:visible}
+.hsw-rows{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:22px 14px 12px}
 .hsw-overview{gap:10px}
-.hsw-section{display:flex;flex-direction:column;gap:6px}
-.hsw-ws-grid,.hsw-team-grid{display:flex;flex-direction:column;gap:6px;overflow:visible}
+.hsw-section{display:flex;flex-direction:column;gap:6px;min-width:0}
+.hsw-ws-grid,.hsw-team-grid{display:flex;flex-direction:column;gap:6px;overflow:visible;min-width:0}
 .hsw-section-label{font-size:.72rem;font-weight:600;color:var(--ui-text-primary);padding:2px 2px 0}
 .hsw-section-label-inline{font-size:.62rem;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--ui-text-quaternary)}
 
-.hsw-card{border:1px solid var(--ui-stroke-tertiary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-secondary) 72%,rgba(11,11,12,.55));padding:10px 12px;text-align:left;color:var(--ui-text-primary)}
+.hsw-card{min-width:0;max-width:100%;border:1px solid var(--ui-stroke-tertiary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-secondary) 72%,rgba(11,11,12,.55));padding:10px 12px;text-align:left;color:var(--ui-text-primary)}
 .hsw-needs-you{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent);border-radius:10px;background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);font-size:.74rem;color:var(--ui-text-primary)}
 .hsw-needs-you-body{display:flex;flex-direction:column;gap:4px;flex:1;min-width:0}
 .hsw-needs-you-list{display:flex;flex-wrap:wrap;gap:6px}
@@ -8365,20 +8800,22 @@ const CSS = `
 .hsw-task-name{color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-task-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-locks-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:4px;padding-top:6px;border-top:1px solid var(--ui-stroke-tertiary)}
-.hsw-lock-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:5px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.64rem;color:var(--ui-text-secondary)}
+.hsw-lock-pill{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-width:0;overflow:hidden;padding:1px 6px;border-radius:5px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.64rem;color:var(--ui-text-secondary)}
+.hsw-lock-pill>*{flex:none}
+.hsw-lock-pill>.hsw-mono{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.hsw-ws-card{display:flex;flex-direction:column;gap:5px;width:100%;text-align:left;cursor:pointer;overflow:visible;transition:background-color .12s ease,border-color .12s ease}
+.hsw-ws-card{display:flex;flex-direction:column;gap:5px;width:100%;min-width:0;max-width:100%;text-align:left;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .12s ease,border-color .12s ease}
 .hsw-ws-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-ws-card.is-live{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 36%,var(--ui-stroke-tertiary))}
-.hsw-ws-top{display:flex;align-items:center;gap:8px;width:100%;min-width:0;overflow:visible}
-.hsw-ws-title{font-size:.78rem;font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-ws-top{display:flex;align-items:center;flex-wrap:wrap;row-gap:4px;gap:8px;width:100%;min-width:0;overflow:visible}
+.hsw-ws-title{flex:1 1 130px;min-width:0;font-size:.78rem;font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-ws-state{font-size:.7rem;color:var(--ui-text-tertiary);flex:none}
 .hsw-ws-state.is-good{color:var(--ui-text-tertiary)}
 .hsw-ws-state.is-active{color:var(--ui-green,rgb(31,138,101))}
 .hsw-ws-state.is-review{color:var(--ui-cyan,rgb(76,127,140))}
 .hsw-ws-state.is-warn{color:var(--ui-yellow,#d9a441)}
 .hsw-ws-state.is-bad{color:var(--ui-red,rgb(207,45,86))}
-.hsw-ws-tele{font-size:.66rem;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums;flex:none}
+.hsw-ws-tele{font-size:.66rem;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums;flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px}
 .hsw-ws-members{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding-left:15px}
 .hsw-ws-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.64rem;line-height:1.35;color:var(--ui-text-secondary);cursor:pointer;transition:border-color .12s ease,background-color .12s ease}
 .hsw-ws-chip:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
@@ -8397,7 +8834,7 @@ const CSS = `
 .hsw-ws-chip-more{font-size:.62rem;color:var(--ui-text-quaternary);padding:0 3px}
 .hsw-ws-whisper{display:flex;align-items:center;gap:5px;padding-left:15px;font-size:.69rem;color:var(--ui-text-secondary);min-width:0}
 .hsw-ws-desc{font-size:.72rem;line-height:1.4;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:15px}
-.hsw-prog-wrap{display:inline-flex;align-items:center;gap:8px;flex:none}
+.hsw-prog-wrap{display:inline-flex;align-items:center;gap:8px;flex:none;max-width:100%;min-width:0}
 .hsw-prog-track{width:46px;height:4px;border-radius:999px;background:var(--ui-bg-quaternary);overflow:hidden}
 .hsw-prog-fill{width:100%;height:100%;border-radius:999px;background:var(--ui-text-tertiary);transform-origin:left center;transition:transform .25s ease}
 .hsw-prog-fill.is-good,.hsw-prog-fill.is-active{background:var(--ui-green,rgb(31,138,101))}
@@ -8421,19 +8858,19 @@ const CSS = `
 .hsw-drill-summary{display:flex;flex-direction:column;gap:6px}
 .hsw-evidence-collapse{border:1px solid var(--ui-stroke-tertiary);border-radius:8px;overflow:visible}
 
-.hsw-team-card{display:flex;align-items:center;gap:10px;width:100%;cursor:pointer;overflow:visible;transition:background-color .12s ease,border-color .12s ease}
+.hsw-team-card{display:flex;align-items:center;gap:10px;width:100%;min-width:0;max-width:100%;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .12s ease,border-color .12s ease}
 .hsw-team-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-team-card.is-live,.hsw-member-card.is-live{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 28%,var(--ui-stroke-tertiary))}
 .hsw-team-info{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;overflow:visible}
-.hsw-team-top{display:flex;align-items:center;gap:6px;overflow:visible}
-.hsw-team-name{font-size:.78rem;font-weight:600;color:var(--ui-text-primary)}
+.hsw-team-top{display:flex;align-items:center;flex-wrap:wrap;row-gap:3px;gap:6px;min-width:0;overflow:visible}
+.hsw-team-name{font-size:.78rem;font-weight:600;color:var(--ui-text-primary);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-team-preview{font-size:.72rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-parked-chip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.4);font-size:.6rem;color:var(--ui-text-tertiary);flex:none}
-.hsw-activity-pill{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:2px 7px;border-radius:6px;border:1px solid color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 28%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 8%,rgba(11,11,12,.5));color:var(--ui-text-primary);font-size:.67rem;line-height:1.25;align-self:flex-start}
+.hsw-activity-pill{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;overflow:hidden;padding:2px 7px;border-radius:6px;border:1px solid color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 28%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 8%,rgba(11,11,12,.5));color:var(--ui-text-primary);font-size:.67rem;line-height:1.25;align-self:flex-start}
 .hsw-activity-pill.is-escalate,.hsw-activity-pill.is-wait{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 8%,rgba(11,11,12,.5))}
 .hsw-act-ico{flex:none;opacity:.9;color:var(--ui-green,rgb(31,138,101))}
 .hsw-activity-pill.is-escalate .hsw-act-ico,.hsw-activity-pill.is-wait .hsw-act-ico{color:var(--ui-yellow,#d9a441)}
-.hsw-activity-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.hsw-activity-label{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-eq-bars{display:inline-flex;align-items:flex-end;gap:1.5px;height:10px;flex:none}
 .hsw-eq-bar{width:2px;height:10px;border-radius:1px;background:var(--ui-green,rgb(31,138,101));transform-origin:bottom center;animation:hsw-eq .9s ease-in-out infinite}
 .hsw-eq-bar:nth-child(2){animation-delay:.2s}
@@ -8466,7 +8903,7 @@ const CSS = `
 .hsw-filter-pill.is-on{background:var(--ui-accent);border-color:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-weight:600}
 
 .hsw-feed-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:10px;overflow-y:auto;overscroll-behavior:contain;padding:8px 14px 12px}
-.hsw-board-card{display:flex;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:10px;border:1px solid transparent;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1),background-color .1s ease,border-color .1s ease}
+.hsw-board-card{display:flex;align-items:flex-start;gap:10px;min-width:0;max-width:100%;overflow-x:clip;overflow-y:visible;padding:8px 10px;border-radius:10px;border:1px solid transparent;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1),background-color .1s ease,border-color .1s ease}
 .hsw-board-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-tertiary)}
 .hsw-board-card.is-need_decision{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 5%,transparent)}
 .hsw-board-card.is-highlighted{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 10%,transparent)}
@@ -8474,7 +8911,7 @@ const CSS = `
 .hsw-feed-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:.74rem}
 .hsw-feed-from{font-weight:650;color:var(--ui-text-primary)}
 .hsw-feed-to{font-size:.7rem;color:var(--ui-text-tertiary)}
-.hsw-chip{padding:1px 6px;border-radius:4px;background:var(--ui-bg-quaternary);border:1px solid var(--ui-stroke-tertiary);font-size:.6rem;letter-spacing:.02em;text-transform:uppercase;color:var(--ui-text-tertiary)}
+.hsw-chip{max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:4px;background:var(--ui-bg-quaternary);border:1px solid var(--ui-stroke-tertiary);font-size:.6rem;letter-spacing:.02em;text-transform:uppercase;color:var(--ui-text-tertiary)}
 .hsw-chip.is-kind-need_decision{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
 .hsw-chip.is-kind-steer{color:var(--ui-accent)}
 .hsw-chip.is-kind-verdict{color:var(--ui-green,rgb(31,138,101))}
@@ -8490,7 +8927,7 @@ const CSS = `
 .hsw-md-h{font-weight:650;color:var(--ui-text-primary);margin:2px 0 0}
 .hsw-md-bold{font-weight:650;color:var(--ui-text-primary)}
 .hsw-md-code{font-family:var(--dt-font-mono,monospace);font-size:.69rem;padding:1px 5px;border-radius:4px;background:var(--ui-bg-quaternary);border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-primary)}
-.hsw-md-pre{margin:2px 0;padding:6px 8px;border-radius:6px;background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);font-family:var(--dt-font-mono,monospace);font-size:.69rem;overflow-x:auto;color:var(--ui-text-secondary)}
+.hsw-md-pre{margin:2px 0;padding:6px 8px;border-radius:6px;background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);font-family:var(--dt-font-mono,monospace);font-size:.69rem;max-width:100%;overflow-x:auto;color:var(--ui-text-secondary)}
 .hsw-md-list{margin:2px 0;padding-left:16px;display:flex;flex-direction:column;gap:2px}
 .hsw-md-mention{color:var(--ui-text-primary);font-weight:550}
 .hsw-md-seq{font-family:var(--dt-font-mono,monospace);font-size:.69rem;color:var(--ui-text-secondary)}
@@ -8498,13 +8935,13 @@ const CSS = `
 .hsw-group-head{display:flex;align-items:center;gap:6px;padding:2px 2px 4px}
 .hsw-group-toggle{display:flex;align-items:center;gap:6px;width:100%;padding:4px 2px;border:0;background:transparent;cursor:pointer;text-align:left}
 .hsw-group-toggle:hover .hsw-section-label-inline{color:var(--ui-text-secondary)}
-.hsw-member-card{display:flex;align-items:flex-start;gap:10px;width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:left;cursor:pointer;overflow:visible;transition:background-color .1s ease,border-color .1s ease}
+.hsw-member-card{display:flex;align-items:flex-start;gap:10px;width:100%;min-width:0;max-width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:left;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,border-color .1s ease}
 .hsw-member-card:hover,.hsw-member-card.is-selected{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-tertiary)}
 .hsw-member-card.is-retired{opacity:.78}
 .hsw-member-body{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;overflow:visible}
 .hsw-member-top{display:flex;align-items:baseline;gap:8px;min-width:0;flex-wrap:wrap;overflow:visible}
-.hsw-member-name{font-size:.78rem;font-weight:650;color:var(--ui-text-primary);white-space:nowrap;flex:none}
-.hsw-member-state{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:.64rem;font-weight:550;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
+.hsw-member-name{font-size:.78rem;font-weight:650;color:var(--ui-text-primary);white-space:nowrap;flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.hsw-member-state{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:.64rem;font-weight:550;color:var(--ui-text-tertiary);white-space:nowrap;flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .hsw-member-state.is-good{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 32%,transparent)}
 .hsw-member-state.is-review{color:var(--ui-cyan,rgb(76,127,140));border-color:color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 35%,transparent)}
 .hsw-member-state.is-parked{color:var(--ui-text-secondary)}
@@ -8512,16 +8949,16 @@ const CSS = `
 .hsw-member-state.is-bad{color:var(--ui-red,rgb(207,45,86));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,transparent)}
 .hsw-member-state.is-muted{color:var(--ui-text-quaternary)}
 .hsw-member-obj{font-size:.73rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 140px}
-.hsw-member-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px;flex:none;font-size:.68rem;color:var(--ui-text-quaternary);overflow:visible}
+.hsw-member-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px;flex:0 1 auto;min-width:0;max-width:100%;font-size:.68rem;color:var(--ui-text-quaternary);overflow:visible}
 .hsw-member-preview{font-size:.72rem;line-height:1.35;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.hsw-drawer{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c);container:hsw-drawer / inline-size;overflow:visible}
-.hsw-drawer-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);overflow:visible}
+.hsw-drawer{display:flex;min-width:0;max-width:100%;min-height:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c);container:hsw-drawer / inline-size;overflow:visible}
+.hsw-drawer-head{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);overflow:visible}
 .hsw-drawer-ident{display:flex;flex-direction:column;min-width:0;flex:1}
 .hsw-drawer-title-row{display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap}
-.hsw-drawer-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;flex:none;overflow:visible}
+.hsw-drawer-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;flex:0 1 auto;min-width:0;max-width:100%;overflow:visible}
 .hsw-drawer-actions{display:inline-flex;align-items:center;gap:4px;flex:none}
-.hsw-lane-name{font-size:.8rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-lane-name{font-size:.8rem;font-weight:650;color:var(--ui-text-primary);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-drawer-obj{font-size:.7rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-retire-btn{flex:none;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer}
 .hsw-retire-btn:hover:not(:disabled){border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 45%,transparent);color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 10%,transparent)}
@@ -8530,7 +8967,7 @@ const CSS = `
 .hsw-lane-tab-cnt{margin-left:5px;font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-tertiary)}
 .hsw-lane-toggles{display:inline-flex;align-items:center;gap:4px}
 .hsw-drawer-tasks{display:flex;flex-direction:column;gap:5px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.2)}
-.hsw-drawer-tasks-toggle{display:flex;align-items:center;gap:6px;border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
+.hsw-drawer-tasks-toggle{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%;border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
 .hsw-drawer-tasks-list{display:flex;flex-wrap:wrap;gap:5px}
 .hsw-task-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.66rem;color:var(--ui-text-secondary)}
 .hsw-drawer-claims{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 12px;border-bottom:1px solid var(--ui-stroke-tertiary)}
@@ -8552,34 +8989,35 @@ const CSS = `
 .hsw-composer-btn:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
 .hsw-composer-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 
-.hsw-elapsed{font-family:var(--dt-font-mono,monospace);font-variant-numeric:tabular-nums;font-size:.66rem;color:var(--ui-text-tertiary)}
+.hsw-elapsed{flex:none;font-family:var(--dt-font-mono,monospace);font-variant-numeric:tabular-nums;font-size:.66rem;color:var(--ui-text-tertiary)}
 .hsw-act-elapsed{opacity:.9}
-.hsw-thinking-block{display:flex;flex-direction:column;border-left:2px solid var(--ui-stroke-secondary);padding-left:8px;opacity:.67;transition:opacity .15s ease,border-color .15s ease}
+.hsw-thinking-block{display:flex;flex-direction:column;min-width:0;max-width:100%;border-left:2px solid var(--ui-stroke-secondary);padding-left:8px;opacity:.67;transition:opacity .15s ease,border-color .15s ease}
 .hsw-thinking-block:hover,.hsw-thinking-block.is-open,.hsw-thinking-block.is-streaming{opacity:1}
 .hsw-thinking-block.is-streaming{border-left-color:var(--ui-accent)}
-.hsw-thinking-head{display:flex;align-items:center;gap:6px;width:100%;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
+.hsw-thinking-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;width:100%;min-width:0;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
 .hsw-thinking-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-thinking-ico{font-size:.7rem;color:var(--ui-accent);flex:none}
-.hsw-thinking-title{font-weight:600;flex:none}
+.hsw-thinking-title{font-weight:600;flex:0 1 auto;min-width:0}
 .hsw-think-shimmer{animation:hsw-pulse 1.5s ease-in-out infinite}
-.hsw-thinking-preview{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-quaternary);font-size:.69rem}
+.hsw-thinking-preview{flex:1 1 100px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-quaternary);font-size:.69rem}
 .hsw-thinking-body{display:flex;flex-direction:column;gap:4px;margin-top:4px;padding:6px 8px;border-radius:6px;background:rgba(11,11,12,.45);border:1px solid var(--ui-stroke-tertiary);font-size:.72rem;color:var(--ui-text-secondary)}
 .hsw-thinking-foot{display:flex;justify-content:flex-end}
 
-.hsw-tool-run{display:flex;flex-direction:column;gap:4px;padding:4px 0}
-.hsw-tool-card{display:flex;flex-direction:column;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.42);overflow:hidden;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
+.hsw-tool-run{display:flex;flex-direction:column;gap:4px;padding:4px 0;min-width:0}
+.hsw-tool-card{display:flex;flex-direction:column;min-width:0;max-width:100%;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.42);overflow:hidden;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
 .hsw-tool-card.is-running{border-color:color-mix(in srgb,var(--ui-accent) 45%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--ui-accent) 5%,rgba(11,11,12,.55))}
 .hsw-tool-card.is-err{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 40%,var(--ui-stroke-tertiary))}
-.hsw-tool-card-head{display:flex;align-items:center;gap:6px;width:100%;padding:5px 8px;border:0;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
+.hsw-tool-card-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:5px 8px;border:0;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
 .hsw-tool-card-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-tool-spin{flex:none;color:var(--ui-accent)}
 .hsw-tool-status{flex:none;font-size:.68rem;font-weight:700}
 .hsw-tool-status.is-ok{color:var(--ui-green,rgb(31,138,101))}
 .hsw-tool-status.is-err{color:var(--ui-red,rgb(207,45,86))}
-.hsw-tool-title{font-weight:600;color:var(--ui-text-primary);flex:none}
-.hsw-tool-preview{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary);font-size:.68rem}
-.hsw-tool-exit{padding:0 5px;border-radius:4px;font-size:.62rem;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary)}
+.hsw-tool-title{font-weight:600;color:var(--ui-text-primary);flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-tool-preview{flex:1 1 60px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary);font-size:.68rem}
+.hsw-tool-exit{flex:none;padding:0 5px;border-radius:4px;font-size:.62rem;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary)}
 .hsw-tool-exit.is-err{color:var(--ui-red,rgb(207,45,86))}
+.hsw-tool-dur,.hsw-tool-caret{flex:none}
 .hsw-tool-card-body{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border-top:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.55)}
 .hsw-tool-sec{display:flex;flex-direction:column;gap:3px}
 .hsw-tool-sec-head{display:flex;align-items:center;justify-content:space-between}
@@ -8597,6 +9035,7 @@ const CSS = `
 .hsw-turn-user-body{font-size:.74rem;line-height:1.45;color:var(--ui-text-primary);word-break:break-word}
 .hsw-turn-prose{display:flex;flex-direction:column;gap:3px;padding:2px 2px;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
 .hsw-turn-prose-body{font-size:.76rem;line-height:1.5;color:var(--ui-text-primary);word-break:break-word}
+.hsw-stream-pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;font:inherit;line-height:inherit;color:inherit}
 .hsw-turn-prose-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;opacity:.6;transition:opacity .15s ease}
 .hsw-turn-prose:hover .hsw-turn-prose-meta{opacity:1}
 .hsw-copy-fallback{border:0;background:transparent;color:var(--ui-text-tertiary);font-size:.68rem;cursor:pointer;padding:0 4px;border-radius:4px}
@@ -8618,8 +9057,8 @@ const CSS = `
 
 .hsw-freeze-badge{padding:1px 6px;border-radius:4px;background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-size:.6rem;font-weight:700;text-transform:uppercase}
 
-.hsw-graph{display:flex;flex-direction:column;min-height:0;flex:1;padding:8px 12px 6px;gap:6px;overflow:visible}
-.hsw-graph-scrubber{display:flex;align-items:center;gap:8px;min-height:26px}
+.hsw-graph{display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;padding:8px 12px 6px;gap:6px;overflow:visible}
+.hsw-graph-scrubber{display:flex;align-items:center;gap:8px;min-height:26px;min-width:0}
 .hsw-scrub-btns{display:inline-flex;align-items:center;gap:2px;flex:none}
 .hsw-scrub-btn{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 5px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.66rem;font-weight:600;cursor:pointer}
 .hsw-scrub-btn:hover:not(:disabled){background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
@@ -8628,13 +9067,13 @@ const CSS = `
 .hsw-scrub-btn:disabled{opacity:.35;cursor:default}
 .hsw-scrub-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 
-.hsw-scrubber-track{position:relative;flex:1;height:20px;display:flex;align-items:center;cursor:pointer;touch-action:none}
+.hsw-scrubber-track{position:relative;flex:1;min-width:0;height:20px;display:flex;align-items:center;cursor:pointer;touch-action:none;overflow:hidden}
 .hsw-scrubber-track.is-disabled{opacity:.45;cursor:default}
 .hsw-scrubber-track:focus-visible{outline:2px solid var(--ui-accent);border-radius:4px}
 .hsw-scrubber-rail{width:100%;height:3px;border-radius:999px;background:var(--ui-bg-quaternary)}
 .hsw-scrubber-fill{position:absolute;left:0;width:100%;height:3px;border-radius:999px;background:var(--ui-text-primary);transform-origin:left center;pointer-events:none}
 .hsw-scrubber-tick{position:absolute;top:50%;width:5px;height:5px;border-radius:50%;background:var(--ui-yellow,#d9a441);transform:translate(-50%,-50%);pointer-events:none;opacity:.85}
-.hsw-scrubber-thumb-pos{position:absolute;top:50%;left:0;width:100%;height:0;pointer-events:none}
+.hsw-scrubber-thumb-pos{position:absolute;top:50%;left:0;width:0;height:0;pointer-events:none}
 .hsw-scrubber-thumb{position:absolute;top:0;left:0;width:10px;height:10px;border-radius:50%;background:var(--ui-text-primary);border:2px solid var(--ui-bg-elevated);transform:translate(-50%,-50%);box-shadow:0 0 0 1px var(--ui-stroke-primary);pointer-events:none}
 
 .hsw-live-btn{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-secondary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer;flex:none}
@@ -8676,7 +9115,7 @@ const CSS = `
 .hsw-hex-link.is-wait{stroke:var(--ui-yellow,#d9a441);stroke-dasharray:4 3;opacity:.75}
 .hsw-hex-fo{overflow:visible}
 
-.hsw-hive-compact{justify-content:flex-start;align-items:stretch;gap:7px;overflow-y:auto;overscroll-behavior:contain;padding:16px 1px 4px}
+.hsw-hive-compact{justify-content:flex-start;align-items:stretch;gap:7px;overflow-y:auto;overscroll-behavior:contain;padding:22px 1px 4px}
 .hsw-hive-hero{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-secondary);color:var(--ui-text-primary);text-align:left;cursor:pointer;flex:none}
 .hsw-hive-hero:hover:not(:disabled){background:var(--ui-row-hover-background)}
 .hsw-hive-hero:disabled{cursor:default}
@@ -8811,7 +9250,7 @@ const CSS = `
 .hsw-leg-line.is-sent{background:var(--ui-blue,var(--ui-accent))}
 .hsw-leg-dash{display:inline-block;width:14px;height:0;border-top:2px dashed var(--ui-yellow,#d9a441)}
 
-.hsw-foot{display:flex;align-items:center;gap:6px;min-height:24px;padding:0 14px;border-radius:0 0 11px 11px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.64rem;color:var(--ui-text-quaternary);background:rgba(11,11,12,.35);overflow:visible}
+.hsw-foot{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;min-height:24px;padding:4px 14px;border-radius:0 0 11px 11px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.64rem;color:var(--ui-text-quaternary);background:rgba(11,11,12,.35);overflow:visible}
 .hsw-foot-right{margin-left:auto}
 .hsw-stat-wrap,.hsw-absorb{position:relative;display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;border-radius:4px;padding:0 2px;z-index:2;overflow:visible}
 .hsw-pill.hsw-absorb{padding:0 .35rem;border-radius:999px}
@@ -8819,26 +9258,26 @@ const CSS = `
 .hsw-hex-wake.hsw-absorb{position:absolute;bottom:-3px;right:-5px;padding:0 3px;border-radius:999px}
 .hsw-stat-wrap.is-zero{opacity:.65}
 .hsw-absorb.is-impact-a,.hsw-absorb.is-impact-b{z-index:12}
-.hsw-stat-val,.hsw-absorb-val{display:inline-block;transform-origin:center center;transition:color .22s ease,text-shadow .22s ease}
+.hsw-stat-val,.hsw-absorb-val{display:inline-block;transform-origin:center center;transition:color .18s ease,text-shadow .18s ease}
 .hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val{will-change:transform}
-.hsw-absorb.is-impact-a .hsw-absorb-val{animation:hsw-impact-pop-a .36s ease-out both;animation-timing-function:linear(0,0.25 18%,0.65 40%,0.92 65%,1.04 82%,1)}
-.hsw-absorb.is-impact-b .hsw-absorb-val{animation:hsw-impact-pop-b .36s ease-out both;animation-timing-function:linear(0,0.25 18%,0.65 40%,0.92 65%,1.04 82%,1)}
+.hsw-absorb.is-impact-a .hsw-absorb-val{animation:hsw-impact-pop-a .42s ease-out both;animation-timing-function:linear(0,0.28 16%,0.72 36%,0.96 58%,1.08 76%,1)}
+.hsw-absorb.is-impact-b .hsw-absorb-val{animation:hsw-impact-pop-b .42s ease-out both;animation-timing-function:linear(0,0.28 16%,0.72 36%,0.96 58%,1.08 76%,1)}
 .hsw-absorb.is-imp-good .hsw-absorb-val{color:var(--ui-green,rgb(31,138,101));text-shadow:0 0 10px color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 55%,transparent)}
 .hsw-absorb.is-imp-cyan .hsw-absorb-val{color:var(--ui-cyan,rgb(76,127,140));text-shadow:0 0 10px color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 60%,transparent)}
 .hsw-absorb.is-imp-info .hsw-absorb-val{color:var(--ui-accent);text-shadow:0 0 10px color-mix(in srgb,var(--ui-accent) 55%,transparent)}
 .hsw-absorb.is-imp-warn .hsw-absorb-val{color:var(--ui-yellow,#d9a441);text-shadow:0 0 10px color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent)}
 .hsw-absorb.is-imp-bad .hsw-absorb-val{color:var(--ui-red,rgb(207,45,86));text-shadow:0 0 10px color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 55%,transparent)}
-.hsw-stat-delta,.hsw-absorb-chip{position:absolute;left:50%;top:0;pointer-events:none;z-index:30;padding:0 5px;border-radius:999px;font-size:.62rem;font-weight:750;line-height:1.35;white-space:nowrap;border:1px solid transparent;box-shadow:0 3px 10px rgba(0,0,0,.45);will-change:transform,opacity;--hsw-spawn-y:-22px;animation:hsw-absorb-dive .4s ease-out both}
-.hsw-absorb.is-place-compact .hsw-absorb-chip{--hsw-spawn-y:-15px;font-size:.58rem}
-.hsw-absorb.is-place-below .hsw-absorb-chip{--hsw-spawn-y:18px}
+.hsw-stat-delta,.hsw-absorb-chip{position:absolute;left:50%;top:0;pointer-events:none;z-index:30;padding:1px 6px;border-radius:999px;font-size:.63rem;font-weight:750;line-height:1.35;white-space:nowrap;border:1px solid transparent;box-shadow:0 3px 10px rgba(0,0,0,.45);will-change:transform,opacity;--hsw-spawn-y:-26px;animation:hsw-absorb-dive .68s ease-out both}
+.hsw-absorb.is-place-compact .hsw-absorb-chip{--hsw-spawn-y:-20px;font-size:.59rem}
+.hsw-absorb.is-place-below .hsw-absorb-chip{--hsw-spawn-y:20px}
 .hsw-absorb-chip.is-tone-good{color:var(--ui-green,rgb(31,138,101));background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 48%,transparent)}
 .hsw-absorb-chip.is-tone-cyan{color:var(--ui-cyan,rgb(76,127,140));background:color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 20%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 50%,transparent)}
 .hsw-absorb-chip.is-tone-info{color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-accent) 48%,transparent)}
 .hsw-absorb-chip.is-tone-warn{color:var(--ui-yellow,#d9a441);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 48%,transparent)}
 .hsw-absorb-chip.is-tone-bad{color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 48%,transparent)}
-@keyframes hsw-absorb-dive{0%{opacity:0;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),calc(var(--hsw-spawn-y) * .55),0) scale(.7);animation-timing-function:ease-out;animation-timing-function:linear(0,0.42 28%,0.94 58%,1.12 80%,1)}24%{opacity:1;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),var(--hsw-spawn-y),0) scale(1.18);animation-timing-function:cubic-bezier(.55,.04,.85,.45)}74%{opacity:.95;transform:translate3d(-50%,-1px,0) scale(.42);animation-timing-function:ease-out}100%{opacity:0;transform:translate3d(-50%,2px,0) scale(.28)}}
-@keyframes hsw-impact-pop-a{0%{transform:scale(1)}30%{transform:scale(1.16)}64%{transform:scale(.97)}84%{transform:scale(1.02)}100%{transform:scale(1)}}
-@keyframes hsw-impact-pop-b{0%{transform:scale(1)}30%{transform:scale(1.16)}64%{transform:scale(.97)}84%{transform:scale(1.02)}100%{transform:scale(1)}}
+@keyframes hsw-absorb-dive{0%{opacity:0;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),calc(var(--hsw-spawn-y) * .35),0) scale(.65);animation-timing-function:ease-out}22%{opacity:1;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),var(--hsw-spawn-y),0) scale(1.18);animation-timing-function:ease-in-out}34%{opacity:1;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),calc(var(--hsw-spawn-y) + 2px),0) scale(1.12);animation-timing-function:ease-in-out}46%{opacity:1;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),var(--hsw-spawn-y),0) scale(1.16);animation-timing-function:cubic-bezier(.55,.04,.85,.45)}74%{opacity:.95;transform:translate3d(-50%,-1px,0) scale(.42);animation-timing-function:ease-out}100%{opacity:0;transform:translate3d(-50%,2px,0) scale(.28)}}
+@keyframes hsw-impact-pop-a{0%{transform:scale(1)}28%{transform:scale(1.18)}64%{transform:scale(.96)}84%{transform:scale(1.03)}100%{transform:scale(1)}}
+@keyframes hsw-impact-pop-b{0%{transform:scale(1)}28%{transform:scale(1.18)}64%{transform:scale(.96)}84%{transform:scale(1.03)}100%{transform:scale(1)}}
 .hsw-foot-status.is-running{color:var(--ui-green,rgb(31,138,101))}
 
 @starting-style{
@@ -8852,35 +9291,47 @@ const CSS = `
   .hsw-band-count{font-size:.66rem}
 }
 
-@container hsw-panel (max-width: 540px){
-  .hsw-head{padding:6px 8px 2px 10px;gap:6px}
-  .hsw-tabs{gap:10px;padding:0 10px}
-  .hsw-breadcrumbs{flex-wrap:nowrap;overflow-x:auto;padding:3px 10px;scrollbar-width:none}
-  .hsw-breadcrumbs::-webkit-scrollbar{display:none}
-  .hsw-crumb{white-space:nowrap;flex:none}
-  .hsw-rows{padding:16px 10px 10px;gap:8px}
-  .hsw-toolbar{padding:8px 10px 6px}
-  .hsw-feed-body{padding:8px 10px 10px}
-  .hsw-needs-you{flex-wrap:wrap;gap:8px;padding:8px 10px}
-  .hsw-needs-you .hsw-link-btn{margin-left:auto}
+@container hsw-root (max-width: 340px){
+  .hsw-band-room{max-width:56px}
+}
+
+@container hsw-card (max-width: 420px){
   .hsw-ws-top{flex-wrap:wrap;row-gap:4px;column-gap:6px}
-  .hsw-ws-title{flex:1 1 130px;min-width:0}
+  .hsw-ws-title{flex:1 1 110px;min-width:0}
   .hsw-ws-top>.hsw-spacer{display:none}
   .hsw-ws-tele{font-size:.64rem}
   .hsw-prog-wrap{margin-left:auto;gap:6px}
   .hsw-ws-members,.hsw-ws-whisper,.hsw-ws-desc{padding-left:0}
-  .hsw-handoff-txt{max-width:200px}
   .hsw-team-card{align-items:flex-start;gap:8px;padding:9px 10px}
   .hsw-team-top{flex-wrap:wrap;row-gap:3px}
-  .hsw-board-card{gap:8px;padding:7px 8px}
-  .hsw-md-pre{max-width:100%;overflow-x:auto}
+  .hsw-team-top>.hsw-spacer{display:none}
   .hsw-member-card{gap:8px;padding:8px 9px}
   .hsw-member-obj{display:none}
+  .hsw-member-top>.hsw-spacer{display:none}
+  .hsw-member-meta{flex:1 1 100%;flex-wrap:wrap;justify-content:flex-start}
+}
+
+@container hsw-card (max-width: 340px){
+  .hsw-prog-track{width:34px}
+}
+
+@container hsw-panel (max-width: 540px){
+  .hsw-head{padding:6px 8px 2px 10px;gap:6px}
+  .hsw-tabs{gap:10px;padding:0 10px}
+  .hsw-breadcrumbs{padding:3px 10px}
+  .hsw-rows{padding:22px 10px 10px;gap:8px}
+  .hsw-toolbar{padding:8px 10px 6px}
+  .hsw-feed-body{padding:8px 10px 10px}
+  .hsw-needs-you{flex-wrap:wrap;gap:8px;padding:8px 10px}
+  .hsw-needs-you .hsw-link-btn{margin-left:auto}
+  .hsw-ws-members,.hsw-ws-whisper,.hsw-ws-desc{padding-left:0}
+  .hsw-handoff-txt{max-width:200px}
+  .hsw-board-card{gap:8px;padding:7px 8px}
   .hsw-graph{padding:6px 8px 6px}
   .hsw-graph-bar{gap:6px}
   .hsw-event-callout{height:auto;min-height:26px;padding:4px 8px}
   .hsw-callout-text{white-space:normal;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical}
-  .hsw-foot{flex-wrap:wrap;padding:5px 10px;gap:4px 6px;min-height:24px}
+  .hsw-foot{padding:5px 10px;gap:4px 6px;min-height:24px}
   .hsw-foot-right{margin-left:0}
 }
 
@@ -8891,9 +9342,8 @@ const CSS = `
   .hsw-tab{font-size:.72rem}
   .hsw-tab-n{display:none}
   .hsw-prog-track{width:36px}
-  .hsw-ws-tele{display:none}
   .hsw-board-card .hsw-avatar,.hsw-member-card .hsw-avatar,.hsw-team-card .hsw-avatar{width:26px!important;height:26px!important;min-width:26px!important}
-  .hsw-foot-cache,.hsw-foot-sep-now,.hsw-foot-updated{display:none}
+  .hsw-foot-sep-now,.hsw-foot-updated{display:none}
 }
 
 @container hsw-panel (max-width: 460px){
@@ -8912,7 +9362,7 @@ const CSS = `
   .hsw-hive-compact-grid{grid-template-columns:minmax(0,1fr)}
 }
 
-@container hsw-drawer (max-width: 560px){
+@container hsw-drawer (max-width: 680px){
   .hsw-drawer-head{flex-wrap:wrap;align-items:flex-start;gap:6px 8px;padding:7px 10px}
   .hsw-drawer-head>.hsw-back-btn{order:0}
   .hsw-drawer-head>.hsw-avatar{order:1}
@@ -8923,6 +9373,12 @@ const CSS = `
   .hsw-lane-bar{flex-wrap:wrap;padding:5px 10px;gap:6px}
   .hsw-say{flex-wrap:wrap;padding:6px 10px;gap:6px}
   .hsw-say-input{flex:1 1 180px}
+}
+
+@container hsw-drawer (max-width: 360px){
+  .hsw-drawer-ident{flex:1 1 80px}
+  .hsw-drawer-meta{gap:6px}
+  .hsw-lane-toggles{flex-wrap:wrap}
 }
 
 @container hsw-panel (min-width: 820px){
@@ -9419,6 +9875,7 @@ export default {
           evtName === 'stream.delta' ||
           evtName === 'tool.start' ||
           evtName === 'tool.complete' ||
+          evtName === 'stream.settled' ||
           evtName === 'stream.clear'
         ) {
           applyLiveStreamEvent(evtName, payload)

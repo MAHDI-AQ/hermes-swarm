@@ -1002,16 +1002,17 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     if is_coordinator_role(profile.name):
         lead_playbook = (
             "COORDINATOR PLAYBOOK: You own specs/contracts, staffing, workstreams, and QA end-to-end — NEVER rely on @primary for execution. "
-            "PLAYBOOK ROUTER: (1) Build: @architect->CONTRACT.md->@coder/@designer+@verifier; "
+            "PLAYBOOK ROUTER: (0) Brownfield Discovery/Sprint: @researcher/@briefer/@architect/@strategist/@auditor(read_only=True map of code/docs/roadmaps/tests, 0 edits)->post '@primary [discovery_ready]' & park warm at $0 (NO retire/close) until '@coordinator [approved]'; "
+            "(1) Build: @architect->CONTRACT.md->@coder/@designer+@verifier; "
             "(2) Debug: @researcher/@auditor->@coder->@verifier; "
-            "(3) Research/Obsidian: @researcher/@librarian(writes KB/notes in allowed_paths)+@auditor; "
+            "(3) Research/Knowledge: @researcher/@librarian(writes docs/KB/notes/roadmaps in allowed_paths)+@auditor; "
             "(4) RFC: scouts+@strategist/@architect+@auditor; "
             "(5) UI/UX: @designer+@verifier(browser/vision); "
             "(6) Audit/Refactor/Ops: @auditor/@researcher->@coder/@documenter->@verifier. "
-            "RULES: (a) Teammates inherit marketplace tools (obsidian/vision/web/browser/MCP) & write inside allowed_paths (set read_only=True only for strict read-only audit/verify); "
+            "RULES: (a) Teammates inherit parent tools (vision/web/browser/skills/MCP) & write inside allowed_paths (set read_only=True only for strict discovery/audit/verify); "
             "(b) Name 3-5 domain teammates once + pass workstream tag (NO *-patcher or duplicate verify clones); "
             "(c) @name wakes peers via hive_post; after spawning/steering a wave END YOUR TURN cleanly ($0 tokens, NEVER loop sleep/hive_wake(wait)); "
-            "(d) Require verdict='PASS'|'FAIL' on verifier/auditor submit; cancel obsolete steps, retire finished lanes before @primary [done]."
+            "(d) Require verdict='PASS'|'FAIL' on verifier/auditor submit; on warm approval promote parked lanes via hive_spawn(name=lane, role_profile=..., allowed_paths=..., read_only=False); cancel obsolete steps, retire finished lanes before final hive_submit & @primary [done]."
         )
         recovery_rules = (
             f"{lead_playbook} "
@@ -2255,6 +2256,16 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
     role_name = str(overrides.get("role_profile") or step.get("role_profile") or "coder")
     profile = get_role_profile(role_name)
+    if str(step.get("role_profile") or "").strip().lower() != profile.name:
+        _db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE steps SET role_profile = ? WHERE scope_id = ? AND step_id = ?",
+                (profile.name, scope_id, int(step_id)),
+            ),
+        )
+        step = dict(step)
+        step["role_profile"] = profile.name
     packet = _json_loads(step.get("work_packet_json"), {})
     lane_key = str(overrides.get("lane_key") or step.get("lane_key") or packet.get("lane_key") or step.get("name") or profile.name)
     caller_session = str(overrides.get("caller_session") or scope.get("owner_session") or "")
@@ -2408,22 +2419,58 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     def _reuse_existing_member(res_row: dict[str, Any]) -> dict[str, Any]:
         _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
         existing_cs = str(res_row["child_session"])
+        prev_role = str(res_row.get("role_profile") or "").strip().lower()
+        new_role = str(profile.name).strip().lower()
+        update_cols: list[str] = []
+        update_vals: list[Any] = []
+        if new_role and prev_role != new_role:
+            update_cols.append("role_profile = ?")
+            update_vals.append(new_role)
         if eff.can_write and allowed_paths:
             prev_paths = _json_loads(res_row.get("allowed_paths_json"), [])
             merged_paths = list(dict.fromkeys([*(str(x) for x in prev_paths if x), *(str(x) for x in allowed_paths if x)]))
             if merged_paths != prev_paths:
-                _db_write(
-                    conn,
-                    lambda: conn.execute(
-                        "UPDATE roster SET allowed_paths_json = ? WHERE scope_id = ? AND child_session = ?",
-                        (json.dumps(merged_paths), scope_id, existing_cs),
-                    ),
-                )
+                update_cols.append("allowed_paths_json = ?")
+                update_vals.append(json.dumps(merged_paths))
+        elif read_only is True:
+            prev_paths = _json_loads(res_row.get("allowed_paths_json"), [])
+            if prev_paths:
+                update_cols.append("allowed_paths_json = ?")
+                update_vals.append("[]")
+        if list(toolsets):
+            prev_ts = _json_loads(res_row.get("toolsets_json"), [])
+            if list(toolsets) != prev_ts:
+                update_cols.append("toolsets_json = ?")
+                update_vals.append(json.dumps(list(toolsets)))
+        if update_cols:
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    f"UPDATE roster SET {', '.join(update_cols)} WHERE scope_id = ? AND child_session = ?",
+                    (*update_vals, scope_id, existing_cs),
+                ),
+            )
+        paths_hdr = (
+            ", ".join(str(p) for p in allowed_paths[:12])
+            if (eff.can_write and allowed_paths)
+            else ("none (read-only)" if not eff.can_write else "role defaults")
+        )
+        cmd_hdr = str(packet.get("acceptance_cmd") or step.get("evidence_cmd") or "none")
+        hdr_bits = [
+            f"step_id=#{step_id}",
+            f"role={profile.name}",
+            f"read_only={not eff.can_write}",
+            f"allowed_paths={paths_hdr}",
+            f"acceptance_cmd={cmd_hdr}",
+        ]
+        if workstream:
+            hdr_bits.append(f"workstream={workstream}")
+        wake_prompt = f"[ROLE/STEP ASSIGNMENT: {' | '.join(hdr_bits)}]\n{goal_text}"
         wres = wake_teammate(
             root_swarm_id,
             scope_id,
             existing_cs,
-            goal_text,
+            wake_prompt,
             ctx=ctx,
             conn=conn,
             by_session=caller_session,

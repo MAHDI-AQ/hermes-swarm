@@ -35,28 +35,46 @@ STALL_AFTER_SECONDS = 900
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
+_MODULE_DIR = Path(__file__).resolve().parent
+_SIBLING_TARGETS = {
+    "bus.py": (_MODULE_DIR / "bus.py").resolve(),
+    "policies.py": (_MODULE_DIR / "policies.py").resolve(),
+    "event_hub.py": (_MODULE_DIR / "event_hub.py").resolve(),
+}
+_SIBLING_CACHE: dict[str, Any] = {}
+_PLUGIN_MOD_CACHE_KEY: tuple[int, str, float] = (-1, "", 0.0)
+_PLUGIN_MOD_CACHE_KEYS: list[str] = []
+
 
 def _load_sibling_module(filename: str, fallback_key: str) -> Any:
-    """Return the single process-wide instance of a sibling module next to this file."""
-    target = (Path(__file__).resolve().parent / filename).resolve()
+    """Return the single process-wide instance of a sibling module next to this file (O(1) hot path)."""
+    cached = sys.modules.get(fallback_key)
+    if cached is not None:
+        return cached
+    local_cached = _SIBLING_CACHE.get(filename)
+    if local_cached is not None:
+        sys.modules[fallback_key] = local_cached
+        return local_cached
+
+    target = _SIBLING_TARGETS.get(filename) or (_MODULE_DIR / filename).resolve()
     stem = Path(filename).stem
     for mod in list(sys.modules.values()):
-        if mod is None or mod.__name__ == fallback_key:
+        if mod is None or getattr(mod, "__name__", None) == fallback_key:
             continue
         mfile = getattr(mod, "__file__", None)
-        if not mfile:
+        if not mfile or os.path.basename(str(mfile)) != filename:
             continue
         try:
             if Path(mfile).resolve() == target:
+                _SIBLING_CACHE[filename] = mod
                 sys.modules[fallback_key] = mod
                 return mod
         except Exception:
             continue
-    if fallback_key in sys.modules:
-        return sys.modules[fallback_key]
     if __package__:
         try:
             mod = importlib.import_module(f".{stem}", package=__package__)
+            _SIBLING_CACHE[filename] = mod
             sys.modules[fallback_key] = mod
             return mod
         except Exception:
@@ -65,6 +83,7 @@ def _load_sibling_module(filename: str, fallback_key: str) -> Any:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {target}")
     module = importlib.util.module_from_spec(spec)
+    _SIBLING_CACHE[filename] = module
     sys.modules[fallback_key] = module
     spec.loader.exec_module(module)
     return module
@@ -132,13 +151,27 @@ def _state_db_path() -> Path:
 
 
 def _plugin_modules() -> list[Any]:
+    global _PLUGIN_MOD_CACHE_KEY, _PLUGIN_MOD_CACHE_KEYS
+    now_m = time.monotonic()
+    mod_cnt = len(sys.modules)
+    pkg = str(__package__ or "")
+    if (
+        _PLUGIN_MOD_CACHE_KEY[0] == mod_cnt
+        and _PLUGIN_MOD_CACHE_KEY[1] == pkg
+        and (now_m - _PLUGIN_MOD_CACHE_KEY[2]) < 1.0
+    ):
+        cached = [m for k in _PLUGIN_MOD_CACHE_KEYS if (m := sys.modules.get(k)) is not None]
+        if len(cached) == len(_PLUGIN_MOD_CACHE_KEYS):
+            return cached
+
     out: list[Any] = []
+    keys_found: list[str] = []
     seen: set[int] = set()
-    candidates: list[Any] = []
-    if __package__:
-        candidates.append(sys.modules.get(__package__))
-    candidates.extend(list(sys.modules.values()))
-    for mod in candidates:
+    items: list[tuple[str, Any]] = []
+    if pkg:
+        items.append((pkg, sys.modules.get(pkg)))
+    items.extend(list(sys.modules.items()))
+    for k, mod in items:
         if mod is None or id(mod) in seen:
             continue
         if (
@@ -151,6 +184,9 @@ def _plugin_modules() -> list[Any]:
         ):
             seen.add(id(mod))
             out.append(mod)
+            keys_found.append(str(k))
+    _PLUGIN_MOD_CACHE_KEY = (mod_cnt, pkg, now_m)
+    _PLUGIN_MOD_CACHE_KEYS = keys_found
     return out
 
 
@@ -1458,7 +1494,22 @@ def state_payload(
         if eff_state != "retired":
             raw_ls = live_streams.get(sid) or (live_streams.get(tip_sid) if tip_sid else None)
             if isinstance(raw_ls, dict):
-                mem_live_stream = raw_ls
+                active_tools = raw_ls.get("active_tools") if isinstance(raw_ls.get("active_tools"), dict) else {}
+                first_tool = next(iter(active_tools.values()), None)
+                active_tool_label = ""
+                if isinstance(first_tool, dict):
+                    active_tool_label = str(first_tool.get("label") or first_tool.get("tool_name") or "")
+                mem_live_stream = {
+                    "session_id": str(raw_ls.get("session_id") or sid),
+                    "phase": str(raw_ls.get("phase") or "idle"),
+                    "active_tool_count": len(active_tools),
+                    "active_tool_label": active_tool_label,
+                    "stream_gen": int(raw_ls.get("stream_gen") or 0),
+                    "settled_ts": float(raw_ls.get("settled_ts") or 0.0),
+                    "thinking_started_ts": float(raw_ls.get("thinking_started_ts") or 0.0),
+                    "turn_started_ts": float(raw_ls.get("turn_started_ts") or 0.0),
+                    "updated_ts": float(raw_ls.get("updated_ts") or 0.0),
+                }
         mem_since_ts: float | None = None
         if eff_state in ("active", "spawning"):
             mem_since_ts = (
@@ -1534,9 +1585,11 @@ def state_payload(
             )
         )
 
-    # Artifacts for target_scope_ids
+    # Artifacts for target_scope_ids (slim preview cap + bounded raw evidence to keep /state < 80KB)
     artifact_rows = conn.execute(
-        f"SELECT id, scope_id, step_id, attempt, name, type, body, meta_json, "
+        f"SELECT id, scope_id, step_id, attempt, name, type, "
+        f"SUBSTR(COALESCE(body,''), 1, 401) AS body_prefix, "
+        f"LENGTH(COALESCE(body,'')) AS body_len, meta_json, "
         f"git_tree_sha, producer_session, created_ts "
         f"FROM artifacts WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 100",
         target_scope_ids,
@@ -1544,6 +1597,7 @@ def state_payload(
     artifacts: list[dict[str, Any]] = []
     evidence_steps: set[int] = set()
     verdict_steps: set[int] = set()
+    ev_included = 0
     for ar in artifact_rows:
         ad = dict(ar)
         stype = str(ad.get("type") or "")
@@ -1552,8 +1606,33 @@ def state_payload(
             evidence_steps.add(st_id)
         if stype == "verdict" and st_id:
             verdict_steps.add(st_id)
+        if stype == "evidence":
+            if ev_included >= 15:
+                continue
+            ev_included += 1
         ad_scope_id = str(ad["scope_id"])
         ad_scope = scope_map.get(ad_scope_id) or root_scope
+        body_limit = 200 if stype == "evidence" else 400
+        meta_str_limit = 160 if stype == "evidence" else 240
+        body_prefix = str(ad.get("body_prefix") or "")
+        body_len = int(ad.get("body_len") or len(body_prefix))
+        raw_meta = ad.get("meta_json")
+        parsed_meta = _json_load(raw_meta, {})
+        if isinstance(parsed_meta, dict):
+            meta_val: Any = {}
+            for k, v in parsed_meta.items():
+                if len(meta_val) >= 8 and k not in ("cmd", "command", "exit_code", "verdict", "git_tree_sha", "summary"):
+                    meta_val["truncated"] = True
+                    continue
+                if isinstance(v, str) and len(v) > meta_str_limit:
+                    meta_val[k] = v[:meta_str_limit] + "…"
+                    meta_val["truncated"] = True
+                elif isinstance(v, (dict, list)) and len(json.dumps(v, default=str)) > meta_str_limit:
+                    meta_val["truncated"] = True
+                else:
+                    meta_val[k] = v
+        else:
+            meta_val = parsed_meta if not isinstance(parsed_meta, str) or len(parsed_meta) <= meta_str_limit else parsed_meta[:meta_str_limit]
         artifacts.append(
             {
                 "id": int(ad["id"]),
@@ -1563,8 +1642,10 @@ def state_payload(
                 "attempt": int(ad.get("attempt") or 1),
                 "name": str(ad.get("name") or ""),
                 "type": stype,
-                "body": str(ad.get("body") or ""),
-                "meta": _json_load(ad.get("meta_json"), {}),
+                "body": body_prefix[:body_limit],
+                "body_len": body_len,
+                "truncated": body_len > body_limit,
+                "meta": meta_val,
                 "git_tree_sha": str(ad.get("git_tree_sha") or ""),
                 "producer_session": str(ad.get("producer_session") or ""),
                 "producer_label": role_label_by_session.get(
@@ -2100,7 +2181,10 @@ def state_payload(
         elif a_type_k in ("verdict", "delta", "scope_digest", "context_pack"):
             deliverable_cnt_by_step[st_id_k] = deliverable_cnt_by_step.get(st_id_k, 0) + cnt_k
 
-    coord_member = next((m for m in members if m["avatar_role"] == "coordinator"), None)
+    coord_member = next(
+        (m for m in members if m["avatar_role"] == "coordinator" and m["group"] != "retired"),
+        None,
+    ) or next((m for m in members if m["avatar_role"] == "coordinator"), None)
     center_assignee = coord_member["session"] if coord_member else ""
     member_by_session = {m["session"]: m for m in members}
     member_by_lower_name_ws = {m["name"].lower(): m["session"] for m in members if m.get("name")}
@@ -2289,6 +2373,89 @@ def state_payload(
                     "step_ids": s_ids,
                     "deliverables_count": sum(deliverable_cnt_by_step.get(i, 0) for i in s_ids),
                     "raw_evidence_count": sum(raw_ev_cnt_by_step.get(i, 0) for i in s_ids),
+                }
+            )
+
+    # Fallback clustering for active/parked teammates whose steps have not been materialized yet
+    covered_ws_sessions: set[str] = set()
+    for w in workstreams:
+        covered_ws_sessions.update(str(ms) for ms in (w.get("member_sessions") or ()) if ms)
+    unassigned_members = [
+        m for m in members
+        if m["session"] not in covered_ws_sessions
+        and m["session"] != center_assignee
+        and m["session"] != root_owner
+        and not (m["avatar_role"] == "coordinator" and m["group"] == "retired")
+        and not (len(child_scopes) >= 2 and _is_coordinator_role(str(m.get("role_profile") or "")))
+    ]
+    if unassigned_members:
+        ws_by_id = {str(w["id"]): w for w in workstreams if not w.get("is_child_scope")}
+        fb_order = ["research", "core", "ui", "integration", "docs", "verification", "other"]
+        fb_buckets: dict[str, dict[str, Any]] = {}
+        for m in unassigned_members:
+            bid, btitle = _classify_workstream(
+                {
+                    "name": m.get("name") or "",
+                    "role_profile": m.get("role_profile") or "",
+                    "goal": m.get("goal") or m.get("objective") or "",
+                    "workstream": "",
+                }
+            )
+            existing_w = ws_by_id.get(bid)
+            if existing_w is not None:
+                m_sids, ws_mems, ws_tele, ws_act = _enrich_workstream(
+                    [],
+                    [*list(existing_w.get("member_sessions") or ()), m["session"]],
+                )
+                existing_w["member_sessions"] = m_sids
+                existing_w["members"] = ws_mems
+                existing_w["telemetry"] = ws_tele
+                if ws_act is not None:
+                    existing_w["active_activity"] = ws_act
+                continue
+            b = fb_buckets.setdefault(bid, {"id": bid, "title": btitle, "members": []})
+            b["members"].append(m)
+
+        fb_ids = [b for b in fb_order if b in fb_buckets] + sorted(
+            b for b in fb_buckets if b not in fb_order
+        )
+        for bid in fb_ids:
+            b = fb_buckets[bid]
+            bmems = b["members"]
+            m_sids, ws_mems, ws_tele, ws_act = _enrich_workstream(
+                [],
+                [m["session"] for m in bmems],
+            )
+            if any(m["state"] == "error" or m.get("display_state") == "waiting_escalation" for m in bmems):
+                fb_state = "blocked"
+            elif any(m["state"] == "active" for m in bmems):
+                fb_state = "active"
+            elif any(m["state"] == "waiting" for m in bmems):
+                fb_state = "waiting"
+            elif bmems and all(m["group"] == "retired" for m in bmems):
+                fb_state = "done"
+            else:
+                fb_state = "queued"
+            done_m = sum(1 for m in bmems if m["group"] == "retired")
+            tot_m = len(bmems)
+            workstreams.append(
+                {
+                    "id": bid,
+                    "title": b["title"],
+                    "description": _clean_preview(", ".join(m["name"] for m in bmems[:4] if m.get("name")), 120),
+                    "state": fb_state,
+                    "done": done_m,
+                    "total": tot_m,
+                    "progress": round(done_m / tot_m, 3) if tot_m else 0.0,
+                    "scope_id": bmems[0].get("scope_id") or active_scope_id,
+                    "is_child_scope": False,
+                    "member_sessions": m_sids,
+                    "members": ws_mems,
+                    "telemetry": ws_tele,
+                    "active_activity": ws_act,
+                    "step_ids": [],
+                    "deliverables_count": 0,
+                    "raw_evidence_count": 0,
                 }
             )
 
@@ -2597,12 +2764,23 @@ def state_payload(
     hub_rev = _event_hub_rev(str(root_scope["root_swarm_id"]))
     eff_live_rev = max(live_rev, hub_rev)
     clusters_digest = [
-        (c.get("id"), c.get("state"), c.get("done"), c.get("total"))
+        (
+            c.get("id"),
+            c.get("title"),
+            c.get("state"),
+            c.get("done"),
+            c.get("total"),
+            tuple(c.get("member_ids") or ()),
+            tuple(c.get("step_ids") or ()),
+        )
         for c in graph_payload["clusters"]
     ]
     nodes_digest = [
         (
             n.get("id"),
+            n.get("label"),
+            n.get("avatar_role"),
+            n.get("cluster_id"),
             n.get("state"),
             n.get("display_state"),
             bool(n.get("retired")),
@@ -2612,6 +2790,16 @@ def state_payload(
         )
         for n in graph_payload["nodes"]
     ]
+    edges_digest = sorted(
+        (
+            e.get("from_id"),
+            e.get("to_id"),
+            e.get("kind"),
+            int(e.get("count") or 0),
+            int(e.get("last_seq") or 0),
+        )
+        for e in graph_payload["edges"]
+    )
     tl_events = graph_payload["timeline"]["events"]
     last_ev_seq = int(tl_events[-1]["seq"]) if tl_events else 0
     slice_revs = {
@@ -2628,7 +2816,7 @@ def state_payload(
                 m["live_activity"],
                 bool(m.get("live_stream")),
                 (m.get("live_stream") or {}).get("phase"),
-                len((m.get("live_stream") or {}).get("active_tools") or {}),
+                int((m.get("live_stream") or {}).get("active_tool_count") or 0),
                 m["telemetry"],
             )
             for m in members
@@ -2638,12 +2826,12 @@ def state_payload(
                 graph_payload["center"],
                 clusters_digest,
                 nodes_digest,
-                len(graph_payload["edges"]),
+                edges_digest,
                 len(tl_events),
                 last_ev_seq,
             )
         ),
-        "activity": f"{eff_live_rev}:{_slice_hash((raw_live_activity, live_streams))}",
+        "activity": f"{eff_live_rev}:{_slice_hash(raw_live_activity)}",
     }
     rev = f"{board_head_seq}:{eff_live_rev}:{watermark}"
 
