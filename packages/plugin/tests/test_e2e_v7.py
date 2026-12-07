@@ -84,7 +84,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         "hive_spawn",
         "hive_wake",
     }
-    assert len(ctx.hooks) == 12
+    assert len(ctx.hooks) == 18
     assert "swarm-status" in ctx.commands
     assert "swarm" not in ctx.commands
     assert "swarm-cooperation" in ctx.skills
@@ -219,13 +219,13 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
             st = bus.step_create(conn, sid, name=f"{role}-step", role_profile=role, work_packet={"objective": f"Coordinate {role}"})
             pkt = loop_driver.compile_work_packet(conn, sid, st)
             assert "COORDINATOR PLAYBOOK" in pkt
-            for kw in ("hive_scope", "hive_spawn", "hive_wake", "briefer", "retire"):
+            for kw in ("hive_scope", "hive_spawn", "hive_wake", "workstream", "retire"):
                 assert kw in pkt
             assert len(pkt) // 4 <= 1200
 
         st_br = bus.step_create(conn, sid, name="env-briefer", role_profile="briefer", work_packet={"objective": "Scout repo"})
         br_pkt = loop_driver.compile_work_packet(conn, sid, st_br)
-        assert "BRIEFER PLAYBOOK" in br_pkt
+        assert "context_pack" in br_pkt and "findings/pointers" in br_pkt.lower()
         assert len(br_pkt) // 4 <= 1200
 
         st_leaf = bus.step_create(conn, sid, name="leaf-step", role_profile="coder", work_packet={"objective": "Write x.py"})

@@ -19,6 +19,23 @@ import weakref
 from typing import Any
 
 from . import bus as _bus
+from . import event_hub as _event_hub
+from . import policies as _policies
+from .policies import (
+    CANONICAL_ROLES,
+    ROLE_ALIASES,
+    ROLE_PROFILES,
+    EffectiveWritePolicy,
+    RoleProfile,
+    get_role_profile,
+    intersect_toolsets,
+    is_coordinator_role,
+    is_leaf_role,
+    normalize_avatar_role,
+    resolve_child_toolsets,
+    resolve_effective_write_policy,
+    resolve_role_profile,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +161,7 @@ _RUNNERS_LOCK = threading.Lock()
 _ACTIVE_RUNNERS: dict[tuple[str, str], dict[str, Any]] = {}
 _IN_FLIGHT_STEERS: dict[tuple[str, str], set[int]] = {}
 _QUEUED_WAKES: dict[tuple[str, str], int] = {}
+_QUEUED_WAKE_TEXTS: dict[tuple[str, str], list[str]] = {}
 _INTENTIONAL_CANCELS: dict[tuple[str, str], str] = {}
 _WAKE_TOKEN_SEQ = itertools.count(1)
 _GLOBAL_CONCURRENCY_SEM = threading.Semaphore(MAX_TREE_ACTIVE_WORKERS)
@@ -153,6 +171,236 @@ _SCOPE_SEMAPHORES: dict[str, threading.Semaphore] = {}
 _PAIR_BOUNCE_LOCK = threading.Lock()
 _PAIR_BOUNCES: dict[tuple[str, frozenset[str]], dict[str, Any]] = {}
 _BOARD_EVENT_COND = threading.Condition()
+_COOLDOWN_LOCK = threading.Lock()
+_COOLDOWN_TIMERS: dict[tuple[str, str], threading.Timer] = {}
+
+
+def _cancel_cooldown_timer(scope_id: str, child_session: str) -> None:
+    key = (str(scope_id or ""), str(child_session or ""))
+    with _COOLDOWN_LOCK:
+        tm = _COOLDOWN_TIMERS.pop(key, None)
+    if tm is not None:
+        with contextlib.suppress(Exception):
+            tm.cancel()
+
+
+def _cancel_scope_cooldown_timers(scope_id: str) -> None:
+    sid = str(scope_id or "")
+    with _COOLDOWN_LOCK:
+        keys = [k for k in _COOLDOWN_TIMERS if k[0] == sid]
+        timers = [_COOLDOWN_TIMERS.pop(k, None) for k in keys]
+    for tm in timers:
+        if tm is not None:
+            with contextlib.suppress(Exception):
+                tm.cancel()
+
+
+def _cancel_all_cooldown_timers() -> None:
+    with _COOLDOWN_LOCK:
+        timers = list(_COOLDOWN_TIMERS.values())
+        _COOLDOWN_TIMERS.clear()
+    for tm in timers:
+        if tm is not None:
+            with contextlib.suppress(Exception):
+                tm.cancel()
+
+
+def _db_write(conn: Any, op: Any) -> Any:
+    """Execute a SQLite write through bus._run_immediate when available."""
+    runner = getattr(_bus, "_run_immediate", None)
+    if callable(runner):
+        return runner(conn, op)
+    res = op()
+    conn.commit()
+    return res
+
+
+def _publish_lifecycle_event(
+    event_type: str,
+    root_swarm_id: str,
+    scope_id: str,
+    session_id: str = "",
+    payload: dict[str, Any] | None = None,
+) -> None:
+    with contextlib.suppress(Exception):
+        _event_hub.EVENT_HUB.publish(
+            event_type,
+            root_swarm_id=str(root_swarm_id or scope_id or ""),
+            scope_id=str(scope_id or ""),
+            session_id=str(session_id or ""),
+            payload=payload or {},
+        )
+
+
+def _tool_preview_str(tool_name: str, preview: Any, args: Any) -> str:
+    if preview:
+        return str(preview)[:200]
+    if isinstance(args, dict):
+        for k in ("path", "file_path", "target_file", "Path", "TargetFile", "command", "CommandLine", "query", "pattern", "to", "name"):
+            v = args.get(k)
+            if v:
+                return str(v)[:200]
+    return ""
+
+
+def _tool_emoji(tool_name: str) -> str:
+    try:
+        from agent.display import get_tool_emoji
+
+        em = str(get_tool_emoji(tool_name or "") or "").strip()
+        if em:
+            return em
+    except Exception:
+        pass
+    low = (tool_name or "").lower()
+    if any(k in low for k in ("read", "view", "search", "grep", "find")):
+        return "🔍"
+    if any(k in low for k in ("write", "edit", "patch", "replace")):
+        return "✏️"
+    if any(k in low for k in ("term", "exec", "shell", "cmd")):
+        return "⚡"
+    if low.startswith("hive_"):
+        return "🐝"
+    return "🔧"
+
+
+def _attach_child_stream_callbacks(
+    child: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    canon_sid: str,
+) -> None:
+    """Wrap ONLY this swarm child's live streaming/reasoning/tool callbacks for LIVE_MEMBER_STREAM & EVENT_HUB."""
+    if child is None or not canon_sid or getattr(child, "_hsw_stream_wrapped", False):
+        return
+    try:
+        setattr(child, "_hsw_stream_wrapped", True)
+    except Exception:
+        return
+
+    tid_lock = threading.Lock()
+    active_tids: dict[str, list[str]] = {}
+    tid_seq = itertools.count(1)
+    streamed_reasoning = {"seen": False}
+
+    orig_stream = getattr(child, "stream_delta_callback", None)
+    orig_reason = getattr(child, "reasoning_callback", None)
+    orig_tgen = getattr(child, "tool_gen_callback", None)
+    orig_tprog = getattr(child, "tool_progress_callback", None)
+
+    def _wrapped_stream(text: Any) -> Any:
+        chunk = str(text or "")
+        if chunk:
+            with contextlib.suppress(Exception):
+                _event_hub.stream_set_text(
+                    canon_sid, chunk, root_swarm_id=root_swarm_id, scope_id=scope_id, append=True
+                )
+        if callable(orig_stream):
+            return orig_stream(text)
+        return None
+
+    def _wrapped_reason(text: Any) -> Any:
+        chunk = str(text or "")
+        if chunk:
+            streamed_reasoning["seen"] = True
+            with contextlib.suppress(Exception):
+                _event_hub.stream_set_thinking(
+                    canon_sid, chunk, root_swarm_id=root_swarm_id, scope_id=scope_id, append=True
+                )
+        if callable(orig_reason):
+            return orig_reason(text)
+        return None
+
+    def _wrapped_tgen(tool_name: Any) -> Any:
+        with contextlib.suppress(Exception):
+            _event_hub.EVENT_HUB.publish(
+                "tool.generating",
+                root_swarm_id=root_swarm_id,
+                scope_id=scope_id,
+                session_id=canon_sid,
+                payload={"tool_name": str(tool_name or "")},
+            )
+        if callable(orig_tgen):
+            return orig_tgen(tool_name)
+        return None
+
+    def _wrapped_tprog(event_type: Any, tool_name: Any = None, preview: Any = None, args: Any = None, **kw: Any) -> Any:
+        ev = str(event_type or "").strip().lower()
+        fn = str(tool_name or "")
+        if ev in ("tool.started", "tool_start", "start"):
+            inner_fn = fn
+            inner_args = args
+            if fn == "tool_call" and isinstance(args, dict):
+                calls = args.get("calls")
+                if isinstance(calls, list) and calls and isinstance(calls[0], dict) and calls[0].get("name"):
+                    inner_fn = str(calls[0]["name"])
+                    inner_args = calls[0].get("arguments")
+            explicit_tid = str(kw.get("tool_call_id") or "").strip()
+            tid = explicit_tid or f"{inner_fn or 'tool'}:{next(tid_seq)}"
+            if not explicit_tid:
+                tid_key = fn or inner_fn or "tool"
+                with tid_lock:
+                    active_tids.setdefault(tid_key, []).append(tid)
+            with contextlib.suppress(Exception):
+                _event_hub.stream_tool_start(
+                    canon_sid,
+                    tid,
+                    inner_fn or "tool",
+                    emoji=_tool_emoji(inner_fn),
+                    label=_tool_preview_str(inner_fn, preview, inner_args) or inner_fn,
+                    args_preview=_tool_preview_str(inner_fn, preview, inner_args),
+                    root_swarm_id=root_swarm_id,
+                    scope_id=scope_id,
+                )
+        elif ev in ("tool.completed", "tool_complete", "complete", "tool_end", "end", "tool.ended", "tool.error", "error"):
+            tid = str(kw.get("tool_call_id") or "").strip()
+            if not tid:
+                tid_key = fn or "tool"
+                with tid_lock:
+                    q = active_tids.get(tid_key)
+                    if q:
+                        tid = q.pop(0)
+                        if not q:
+                            active_tids.pop(tid_key, None)
+            is_err = bool(kw.get("is_error")) or ("error" in ev)
+            with contextlib.suppress(Exception):
+                _event_hub.stream_tool_end(
+                    canon_sid,
+                    tid,
+                    ok=not is_err,
+                    duration_s=float(kw.get("duration") or kw.get("duration_s") or 0.0),
+                    root_swarm_id=root_swarm_id,
+                    scope_id=scope_id,
+                )
+        elif ev in ("_thinking", "thinking"):
+            txt = str(tool_name if preview is None else preview or "")
+            if txt:
+                with contextlib.suppress(Exception):
+                    _event_hub.stream_set_thinking(
+                        canon_sid, txt, root_swarm_id=root_swarm_id, scope_id=scope_id, append=True
+                    )
+        elif ev == "reasoning.available" and not streamed_reasoning["seen"]:
+            txt = str(preview or "")
+            if txt:
+                with contextlib.suppress(Exception):
+                    _event_hub.stream_set_thinking(
+                        canon_sid, txt, root_swarm_id=root_swarm_id, scope_id=scope_id, append=False
+                    )
+        if callable(orig_tprog):
+            return orig_tprog(event_type, tool_name, preview, args, **kw)
+        return None
+
+    try:
+        if callable(orig_tprog):
+            orig_flush = getattr(orig_tprog, "_flush", None)
+            if callable(orig_flush):
+                _wrapped_tprog._flush = orig_flush
+        child.stream_delta_callback = _wrapped_stream
+        child.reasoning_callback = _wrapped_reason
+        child.tool_gen_callback = _wrapped_tgen
+        child.tool_progress_callback = _wrapped_tprog
+    except Exception as exc:
+        logger.debug("attach child stream callbacks skipped (%s): %s", canon_sid, exc)
 
 
 def signal_board_event() -> None:
@@ -384,12 +632,14 @@ def cancel_active_runner(
     child_session: str,
     reason: str = "cancelled",
 ) -> bool:
-    """Cancel any queued wake or running child agent for (scope_id, child_session)."""
+    """Cancel any queued wake, cooldown timer, or running child agent for (scope_id, child_session)."""
     key = (str(scope_id), str(child_session))
     signalled = False
+    _cancel_cooldown_timer(scope_id, child_session)
     with _RUNNERS_LOCK:
         if key in _QUEUED_WAKES:
             _QUEUED_WAKES.pop(key, None)
+            _QUEUED_WAKE_TEXTS.pop(key, None)
             signalled = True
         rec = _ACTIVE_RUNNERS.get(key)
     if rec:
@@ -398,26 +648,70 @@ def cancel_active_runner(
     return signalled
 
 
-def cancel_scope_runners(scope_id: str, reason: str = "scope_closed") -> int:
-    """Cancel all queued/active runners belonging to scope_id."""
+def cancel_scope_runners(
+    scope_id: str,
+    reason: str = "scope_closed",
+    *,
+    mark_intentional: str = "",
+    drain_s: float = 0.0,
+) -> int:
+    """Cancel all queued/cooldown/active runners belonging to scope_id, optionally marking intentional and draining."""
+    _cancel_scope_cooldown_timers(scope_id)
     with _RUNNERS_LOCK:
         keys = {k for k in _ACTIVE_RUNNERS if k[0] == scope_id} | {k for k in _QUEUED_WAKES if k[0] == scope_id}
+        if mark_intentional:
+            for sc, cs in keys:
+                rec = _ACTIVE_RUNNERS.get((sc, cs)) or {}
+                ag = rec.get("agent")
+                tip = str(getattr(ag, "session_id", "") or "") if ag is not None else ""
+                _INTENTIONAL_CANCELS[(str(sc), str(cs))] = (
+                    "retire" if str(mark_intentional).strip().lower() == "retire" else "cancel"
+                )
+                if tip and tip != cs:
+                    _INTENTIONAL_CANCELS[(str(sc), tip)] = (
+                        "retire" if str(mark_intentional).strip().lower() == "retire" else "cancel"
+                    )
+    if mark_intentional:
+        try:
+            conn = _bus.connect(_bus.db_path())
+            for r in _bus.roster_list(conn, scope_id):
+                if str(r.get("state") or "") != "retired":
+                    mark_intentional_cancel(
+                        scope_id,
+                        str(r.get("child_session") or ""),
+                        mark_intentional,
+                        tip_session_id=str(r.get("tip_session_id") or ""),
+                    )
+        except Exception as exc:
+            logger.debug("mark_intentional_cancel failed for scope %s: %s", scope_id, exc)
     count = 0
     for sc, cs in keys:
         if cancel_active_runner(sc, cs, reason=reason):
             count += 1
+    if drain_s > 0 and keys:
+        deadline = time.monotonic() + min(float(drain_s), 2.0)
+        while time.monotonic() < deadline:
+            with _RUNNERS_LOCK:
+                still_running = any(k[0] == scope_id for k in _ACTIVE_RUNNERS)
+            if not still_running:
+                break
+            time.sleep(0.05)
     return count
 
 
 def shutdown_runtime() -> None:
-    """Idempotent teardown: abort queued wakes, interrupt active runners, shutdown pool."""
+    """Idempotent teardown: cancel timers, abort queued wakes, interrupt active runners, shutdown pool."""
     global _SHUTTING_DOWN, _PLUGIN_EXECUTOR
+    _cancel_all_cooldown_timers()
+    with contextlib.suppress(Exception):
+        _event_hub.EVENT_HUB.shutdown()
     with _EXECUTOR_LOCK:
         _SHUTTING_DOWN = True
         executor = _PLUGIN_EXECUTOR
         _PLUGIN_EXECUTOR = None
     with _RUNNERS_LOCK:
         _QUEUED_WAKES.clear()
+        _QUEUED_WAKE_TEXTS.clear()
         active_items = list(_ACTIVE_RUNNERS.items())
     for (_sc, _cs), rec in active_items:
         _interrupt_live_runner(rec, "shutdown")
@@ -456,170 +750,6 @@ def bind_scope_owner(root_swarm_id: str):
     yield None
 
 
-@dataclasses.dataclass(frozen=True)
-class RoleProfile:
-    """Capability & policy profile for a swarm role."""
-
-    name: str
-    allowed_toolsets: tuple[str, ...]
-    allow_write: bool
-    allow_mutating_shell: bool
-    allowed_path_globs: tuple[str, ...]
-    default_model_tier: str
-    max_attempts: int
-    ephemeral: bool
-    hermes_role: str = "leaf"
-
-
-ROLE_PROFILES: dict[str, RoleProfile] = {
-    "coordinator": RoleProfile(
-        name="coordinator",
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
-        allow_write=False,
-        allow_mutating_shell=False,
-        allowed_path_globs=(),
-        default_model_tier="reasoning",
-        max_attempts=2,
-        ephemeral=False,
-        hermes_role="orchestrator",
-    ),
-    "lead": RoleProfile(
-        name="lead",
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
-        allow_write=False,
-        allow_mutating_shell=False,
-        allowed_path_globs=(),
-        default_model_tier="reasoning",
-        max_attempts=2,
-        ephemeral=False,
-        hermes_role="orchestrator",
-    ),
-    "briefer": RoleProfile(
-        name="briefer",
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
-        allow_write=False,
-        allow_mutating_shell=False,
-        allowed_path_globs=(),
-        default_model_tier="fast",
-        max_attempts=2,
-        ephemeral=False,
-        hermes_role="leaf",
-    ),
-    "coder": RoleProfile(
-        name="coder",
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
-        allow_write=True,
-        allow_mutating_shell=True,
-        allowed_path_globs=("**",),
-        default_model_tier="coding",
-        max_attempts=2,
-        ephemeral=False,
-        hermes_role="leaf",
-    ),
-    "documenter": RoleProfile(
-        name="documenter",
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
-        allow_write=True,
-        allow_mutating_shell=True,
-        allowed_path_globs=("docs/**", "*.md", "**/*.md"),
-        default_model_tier="fast",
-        max_attempts=2,
-        ephemeral=False,
-        hermes_role="leaf",
-    ),
-    "verifier": RoleProfile(
-        name="verifier",
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
-        allow_write=False,
-        allow_mutating_shell=False,
-        allowed_path_globs=(),
-        default_model_tier="coding",
-        max_attempts=1,
-        ephemeral=False,
-        hermes_role="leaf",
-    ),
-    "refinery": RoleProfile(
-        name="refinery",
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
-        allow_write=True,
-        allow_mutating_shell=True,
-        allowed_path_globs=("**",),
-        default_model_tier="coding",
-        max_attempts=2,
-        ephemeral=False,
-        hermes_role="leaf",
-    ),
-}
-
-ROLE_ALIASES: dict[str, str] = {
-    # Orchestration
-    "orchestrator": "coordinator",
-    "sub-coordinator": "lead",
-    "manager": "lead",
-    "supervisor": "lead",
-    "cto": "coordinator",
-    # Read-only research / briefing / design
-    "librarian": "briefer",
-    "researcher": "briefer",
-    "architect": "briefer",
-    "strategist": "briefer",
-    "analyst": "briefer",
-    "planner": "briefer",
-    "scout": "briefer",
-    "explorer": "briefer",
-    "reader": "briefer",
-    # Implementation
-    "engineer": "coder",
-    "developer": "coder",
-    "builder": "coder",
-    "implementer": "coder",
-    "specialist": "coder",
-    "worker": "coder",
-    "leaf": "coder",
-    # Docs
-    "docs": "documenter",
-    "writer": "documenter",
-    "technical-writer": "documenter",
-    # Verification
-    "judge": "verifier",
-    "reviewer": "verifier",
-    "auditor": "verifier",
-    "tester": "verifier",
-    "qa": "verifier",
-    # Integration
-    "integrator": "refinery",
-    "merger": "refinery",
-}
-
-
-def get_role_profile(role_name: str, *, strict: bool = False) -> RoleProfile:
-    """Resolve a canonical or aliased role name to its RoleProfile."""
-    key = (role_name or "").strip().lower()
-    canonical = ROLE_ALIASES.get(key, key)
-    if canonical in ROLE_PROFILES:
-        return ROLE_PROFILES[canonical]
-    if strict:
-        valid = ", ".join(sorted(ROLE_PROFILES))
-        raise ValueError(f"unknown role_profile {role_name!r} (expected one of: {valid})")
-    return ROLE_PROFILES["coder"]
-
-
-def intersect_toolsets(
-    requested: tuple[str, ...] | list[str],
-    parent_enabled: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None,
-) -> tuple[str, ...]:
-    """Intersect requested toolsets with parent.enabled_toolsets when non-None.
-
-    Prevents ``SubagentLifecycleError("Requested toolsets would broaden parent permissions.")``
-    when the parent session restricted its toolsets.
-    """
-    req = tuple(str(t) for t in requested if t)
-    if parent_enabled is None:
-        return req
-    allowed = {str(t) for t in parent_enabled}
-    return tuple(t for t in req if t in allowed)
-
-
 def _json_loads(raw: Any, default: Any) -> Any:
     if isinstance(raw, type(default)):
         return raw
@@ -654,9 +784,12 @@ def _steps_in_scope(conn: Any, scope_id: str) -> list[dict]:
 
 def _reopen_closing_scope(conn: Any, scope_id: str) -> None:
     """Reopen a 'closing' (not permanently closed) scope for Wave 2+ steps."""
-    conn.execute(
-        "UPDATE scopes SET state = 'open' WHERE scope_id = ? AND state = 'closing' AND closed_ts IS NULL",
-        (scope_id,),
+    _db_write(
+        conn,
+        lambda: conn.execute(
+            "UPDATE scopes SET state = 'open' WHERE scope_id = ? AND state = 'closing' AND closed_ts IS NULL",
+            (scope_id,),
+        ),
     )
 
 
@@ -725,41 +858,45 @@ def _create_step(
         except Exception as exc:
             logger.debug("bus.step_create adapter fallback: %s", exc)
 
-    cur = conn.execute(
-        """
-        INSERT INTO steps (
-            scope_id, name, role_profile, kind, status, attempt, max_attempts,
-            depends_on_json, work_packet_json, requires_verdict, evidence_cmd, lane_key
-        ) VALUES (?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            scope_id,
-            name or lane,
-            profile.name,
-            profile.name,
-            attempts,
-            json.dumps(deps),
-            json.dumps(packet),
-            1 if requires_verdict else 0,
-            acceptance_cmd.strip(),
-            lane,
-        ),
-    )
-    conn.commit()
-    return int(cur.lastrowid)
+    def _insert_fallback() -> int:
+        cur = conn.execute(
+            """
+            INSERT INTO steps (
+                scope_id, name, role_profile, kind, status, attempt, max_attempts,
+                depends_on_json, work_packet_json, requires_verdict, evidence_cmd, lane_key
+            ) VALUES (?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope_id,
+                name or lane,
+                profile.name,
+                profile.name,
+                attempts,
+                json.dumps(deps),
+                json.dumps(packet),
+                1 if requires_verdict else 0,
+                acceptance_cmd.strip(),
+                lane,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    return int(_db_write(conn, _insert_fallback))
 
 
 def _update_step_packet(conn: Any, scope_id: str, step_id: int, patch: dict[str, Any]) -> None:
-    row = _step_fetch(conn, scope_id, step_id)
-    if not row:
-        return
-    packet = _json_loads(row.get("work_packet_json"), {})
-    packet.update(patch)
-    conn.execute(
-        "UPDATE steps SET work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
-        (json.dumps(packet), scope_id, int(step_id)),
-    )
-    conn.commit()
+    def _op() -> None:
+        row = _step_fetch(conn, scope_id, step_id)
+        if not row:
+            return
+        packet = _json_loads(row.get("work_packet_json"), {})
+        packet.update(patch)
+        conn.execute(
+            "UPDATE steps SET work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+            (json.dumps(packet), scope_id, int(step_id)),
+        )
+
+    _db_write(conn, _op)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -789,11 +926,16 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     lane_key = str(step_dict.get("lane_key") or packet.get("lane_key") or step_dict.get("name") or profile.name)
 
     objective = str(packet.get("objective") or step_dict.get("name") or "")
-    if profile.allow_write:
-        allowed_paths = packet.get("allowed_paths") or list(profile.allowed_path_globs) or ["(any workspace path)"]
+    eff = resolve_effective_write_policy(
+        profile,
+        allowed_paths=packet.get("allowed_paths"),
+        read_only=packet.get("read_only"),
+    )
+    if eff.can_write:
+        allowed_paths = list(eff.write_paths) or ["(any workspace path)"]
         review_paths: list[Any] = list(packet.get("review_paths") or [])
     else:
-        review_paths = list(packet.get("review_paths") or packet.get("allowed_paths") or [])
+        review_paths = list(packet.get("review_paths") or eff.review_paths)
         allowed_paths = ["(read-only)"]
     out_of_scope = str(packet.get("out_of_scope") or vision.get("constraints") or "Do not edit outside allowed_paths.")
     acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or vision.get("acceptance") or "")
@@ -826,24 +968,29 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         ptr = f"{rd.get('name', 'context_pack')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
         context_ptrs.append(ptr)
 
-    if profile.name == "verifier":
+    if profile.can_judge:
         output_schema = (
-            f"Run verification checks, then post '@<coder> [FAIL] <reason>' via hive_post (wakes coder in-place) "
-            f"or submit final verdict via hive_submit(status='done', verdict='PASS'|'FAIL', "
-            f"step_id={step_id}, scope_id='{scope_id}', summary='...', evidence_refs=['<cmd>']) to park in waiting. "
-            f"NEVER run sleep/while polling loops in terminal — end your turn cleanly to park ($0 tokens) and auto-wake on @verifier."
+            f"Run independent checks, then submit REQUIRED verdict via hive_submit(status='done', verdict='PASS'|'FAIL'|'NEEDS_INFO', "
+            f"step_id={step_id}, scope_id='{scope_id}', summary='...', evidence_refs=['<cmd>']) (and optional @<member> post). "
+            f"End turn cleanly to park ($0 tokens); NEVER poll in sleep loops."
         )
-    elif profile.name in ("coordinator", "lead"):
+    elif is_coordinator_role(profile.name):
         output_schema = (
             f"Assemble persistent @name teammates via hive_spawn, collaborate via hive_post('@name ...'), "
-            f"retire finished teammates via hive_wake(action='retire'), close ONLY child scopes you own (depth >= 1) "
-            f"via hive_scope(action='close') — NEVER close @primary's root scope — then call "
-            f"hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', summary='...') and post '@primary [done] ...'."
+            f"retire finished teammates via hive_wake(action='retire'), close child scopes you own (depth >= 1) "
+            f"via hive_scope(action='close'), then hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', summary='...') "
+            f"and post '@primary [done] ...'."
         )
-    elif profile.name == "briefer":
+    elif profile.name in ("briefer", "researcher", "librarian"):
+        write_note = " (and files_changed=[...] if you wrote scoped artifacts)" if eff.can_write else ""
         output_schema = (
             f"hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', "
-            f"summary='<compact brief: layout, key files/symbols, constraints & acceptance cmds>')"
+            f"summary='<compact brief / findings & paths>'{write_note})"
+        )
+    elif not profile.requires_evidence_by_default and not acceptance_cmd:
+        output_schema = (
+            f"Write inside allowed_paths, then call hive_submit(status='done'|'fail'|'blocked', "
+            f"step_id={step_id}, scope_id='{scope_id}', summary='...', files_changed=[...]) (parks cleanly at $0 tokens)."
         )
     else:
         output_schema = (
@@ -852,44 +999,42 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             f"(parks you cleanly in waiting for follow-up @mentions)."
         )
 
-    if profile.name in ("coordinator", "lead"):
+    if is_coordinator_role(profile.name):
         lead_playbook = (
-            "COORDINATOR PLAYBOOK: You own architecture, contracts (docs/CONTRACT.md), scaffolding, "
-            "workstream delegation, and QA (@verifier/smoke) end-to-end — NEVER rely on @primary for "
-            "technical design, files, or testing. Discover tools via tool_describe(['hive_scope','hive_spawn',"
-            "'hive_wake','hive_submit','hive_escalate','hive_inbox','hive_post','hive_claim']). "
-            "(a) Land shared contracts (docs/CONTRACT.md) BEFORE spawning dependent coders; "
-            "(b) Assemble 3-5 persistent domain teammates ONCE via hive_spawn(name='storage', role_profile='coder', "
-            "allowed_paths=[...], acceptance_cmd='<lane-local check>') — NEVER spawn *-patcher clones, and NEVER pass "
-            "writable allowed_paths to read-only @verifier/@briefer; "
-            "(c) @mention wakes teammates automatically via hive_post('@name ...') (@all queues unread without waking); "
-            "after spawning or steering a wave, END YOUR TURN cleanly to park in waiting ($0 tokens) and auto-wake on "
-            "teammate submissions/@mentions — NEVER poll in sleep loops or repeated hive_wake(wait); "
-            "(d) Let persistent @verifier check milestones via @mention; solve worker escalations yourself "
-            "(never forward technical bugs to the human — only @primary asks vision/approval via to='human'); "
-            "(e) Cancel obsolete pending steps with hive_wake(target='<step_id>', action='cancel'), retire finished "
-            "teammates with hive_wake(action='retire'), close child scopes (depth >= 1), then hive_submit(status='done', ...)."
+            "COORDINATOR PLAYBOOK: You own specs/contracts, staffing, workstreams, and QA end-to-end — NEVER rely on @primary for execution. "
+            "PLAYBOOK ROUTER: (1) Build: @architect->CONTRACT.md->@coder/@designer+@verifier; "
+            "(2) Debug: @researcher/@auditor->@coder->@verifier; "
+            "(3) Research/Obsidian: @researcher/@librarian(writes KB/notes in allowed_paths)+@auditor; "
+            "(4) RFC: scouts+@strategist/@architect+@auditor; "
+            "(5) UI/UX: @designer+@verifier(browser/vision); "
+            "(6) Audit/Refactor/Ops: @auditor/@researcher->@coder/@documenter->@verifier. "
+            "RULES: (a) Teammates inherit marketplace tools (obsidian/vision/web/browser/MCP) & write inside allowed_paths (set read_only=True only for strict read-only audit/verify); "
+            "(b) Name 3-5 domain teammates once + pass workstream tag (NO *-patcher or duplicate verify clones); "
+            "(c) @name wakes peers via hive_post; after spawning/steering a wave END YOUR TURN cleanly ($0 tokens, NEVER loop sleep/hive_wake(wait)); "
+            "(d) Require verdict='PASS'|'FAIL' on verifier/auditor submit; cancel obsolete steps, retire finished lanes before @primary [done]."
         )
         recovery_rules = (
             f"{lead_playbook} "
-            f"If blocked by scope/vision constraints, call hive_escalate(action='open', step_id={step_id}, "
-            f"scope_id='{scope_id}', question='...', tried='...'). Check mail via hive_inbox(scope_id='{scope_id}')."
+            f"If blocked by scope/vision limits, hive_escalate(action='open', step_id={step_id}, "
+            f"scope_id='{scope_id}', question='...', tried='...'). Mail: hive_inbox(scope_id='{scope_id}')."
         )
-    elif profile.name == "briefer":
+    elif profile.name in ("briefer", "researcher", "librarian"):
+        posture = (
+            "Write scoped notes/docs/KB files inside allowed_paths; "
+            if eff.can_write
+            else "Gather read-only findings/pointers; "
+        )
         recovery_rules = (
-            "BRIEFER PLAYBOOK: Explore the repo layout, key symbols, tests, and constraints read-only; "
-            "call hive_submit(status='done', ...) with a compact structured brief (stored as context_pack and "
-            "auto-injected downstream) and park in waiting for follow-up @mentions. "
+            f"{posture}submit via hive_submit(status='done', ...) (auto-stored as context_pack downstream) and park in waiting ($0 tokens). "
             f"If blocked, hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', question='...', tried='...')."
         )
     else:
+        step_check = " -> run lane acceptance_cmd" if (acceptance_cmd or profile.requires_evidence_by_default) else ""
         recovery_rules = (
-            f"Golden Loop: edit only allowed_paths -> run lane acceptance_cmd -> hive_submit(status='done', ...) "
-            f"(or hive_post('@verifier ...') to request peer check); you stay parked in waiting ($0 tokens) and "
-            f"wake with full memory if @mentioned. "
-            f"If blocked, call hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', "
-            f"question='...', tried='...') (wakes @coordinator, not the human). "
-            f"Check mail via hive_inbox(scope_id='{scope_id}'). Do NOT spawn children or close scopes."
+            f"Golden Loop: {'edit only allowed_paths' if eff.can_write else 'inspect review_paths read-only'}{step_check} -> hive_submit(status='done', ...) "
+            f"(parks in waiting at $0 tokens, wakes on @mention). "
+            f"If blocked, hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', "
+            f"question='...', tried='...') (wakes @coordinator). Mail: hive_inbox(scope_id='{scope_id}')."
         )
 
     lines = [
@@ -940,16 +1085,37 @@ def _resolve_model_tier(ctx: Any, tier_name: str) -> tuple[str | None, str | Non
     return None, None
 
 
-def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any]) -> Any:
+def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any], root_swarm_id: str = "") -> Any:
     if "parent_enabled_toolsets" in overrides:
         return overrides["parent_enabled_toolsets"]
+    if callable(_get_active_subagent_parent):
+        cur = _get_active_subagent_parent()
+        if cur is not None:
+            ts = getattr(cur, "enabled_toolsets", None)
+            if ts is not None:
+                return ts
+    if root_swarm_id:
+        with _ROOT_OWNERS_LOCK:
+            ref = _ROOT_OWNERS.get(str(root_swarm_id))
+        root = ref() if callable(ref) else None
+        if root is not None:
+            ts = getattr(root, "enabled_toolsets", None)
+            if ts is not None:
+                return ts
     if ctx is None:
         return None
     cli_ref = getattr(getattr(ctx, "_manager", None), "_cli_ref", None)
     agent = getattr(cli_ref, "agent", None) if cli_ref is not None else None
     if agent is not None:
-        return getattr(agent, "enabled_toolsets", None)
-    return None
+        ts = getattr(agent, "enabled_toolsets", None)
+        if ts is not None:
+            return ts
+    direct_ag = getattr(ctx, "agent", None)
+    if direct_ag is not None:
+        ts = getattr(direct_ag, "enabled_toolsets", None)
+        if ts is not None:
+            return ts
+    return getattr(ctx, "parent_enabled_toolsets", None)
 
 
 def _resolve_parent_session(ctx: Any, scope: dict) -> str | None:
@@ -1038,12 +1204,19 @@ def _release_holder_claims(conn: Any, scope_id: str, holder: str) -> int:
             return int(fn(conn, scope_id, holder))
         except Exception as exc:
             logger.debug("bus.claim_release_all fallback: %s", exc)
-    cur = conn.execute(
-        "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
-        (scope_id, holder),
+    return int(
+        _db_write(
+            conn,
+            lambda: int(
+                conn.execute(
+                    "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+                    (scope_id, holder),
+                ).rowcount
+                or 0
+            ),
+        )
+        or 0
     )
-    conn.commit()
-    return int(cur.rowcount or 0)
 
 
 def _is_real_ai_agent(obj: Any) -> bool:
@@ -1291,6 +1464,7 @@ def _record_and_check_breaker(
     scope: dict,
     *,
     bypass_breaker: bool = False,
+    count_bounce: bool = True,
 ) -> tuple[bool, str]:
     """Return (allowed, reason). Enforces MAX_WAKES_PER_MEMBER and MAX_PAIR_BOUNCES."""
     if bypass_breaker:
@@ -1311,6 +1485,10 @@ def _record_and_check_breaker(
     now = time.monotonic()
     with _PAIR_BOUNCE_LOCK:
         st = _PAIR_BOUNCES.get(pair_key)
+        if not count_bounce:
+            if st is not None and (now - float(st.get("last_ts") or 0.0)) <= 1800.0 and int(st["count"]) > MAX_PAIR_BOUNCES:
+                return False, f"peer ping-pong breaker tripped ({st['count']}/{MAX_PAIR_BOUNCES} bounces)"
+            return True, ""
         if st is None or (now - float(st.get("last_ts") or 0.0)) > 1800.0:
             st = {"count": 1, "last_ts": now}
         else:
@@ -1341,6 +1519,7 @@ def _submit_persistent_child_turn(
     key = (str(scope_id), str(canon_sid))
     with _RUNNERS_LOCK:
         _QUEUED_WAKES[key] = wake_token
+        _QUEUED_WAKE_TEXTS.pop(key, None)
 
     def _run_worker() -> None:
         sem_scope = _scope_semaphore(scope_id)
@@ -1348,21 +1527,70 @@ def _submit_persistent_child_turn(
         stand_in_store = None
         active_child = child
         run_token = wake_token
-        _GLOBAL_CONCURRENCY_SEM.acquire()
-        sem_scope.acquire()
+        global_acq = False
+        scope_acq = False
         lifecycle_started = False
         m_now: dict[str, Any] | None = None
         sc_now: dict[str, Any] | None = None
+        effective_wake_text = wakeup_text
         try:
+            if _SHUTTING_DOWN:
+                with _RUNNERS_LOCK:
+                    if _QUEUED_WAKES.get(key) == wake_token:
+                        _QUEUED_WAKES.pop(key, None)
+                    _QUEUED_WAKE_TEXTS.pop(key, None)
+                rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                if callable(rollback_fn):
+                    try:
+                        sc_conn = _bus.connect(_bus.db_path())
+                        rollback_fn(sc_conn, scope_id, canon_sid, next_state="waiting", summary="runtime shutting down")
+                    except Exception as exc:
+                        logger.debug("roster_rollback_wake failed on pre-sem shutdown (%s): %s", canon_sid, exc)
+                return
+
+            _GLOBAL_CONCURRENCY_SEM.acquire()
+            global_acq = True
+            sem_scope.acquire()
+            scope_acq = True
+
+            extra_queued_texts: list[str] = []
             with _RUNNERS_LOCK:
                 if _SHUTTING_DOWN or _QUEUED_WAKES.get(key) != wake_token:
+                    should_rollback = _SHUTTING_DOWN or (key not in _QUEUED_WAKES)
+                    if _SHUTTING_DOWN and _QUEUED_WAKES.get(key) == wake_token:
+                        _QUEUED_WAKES.pop(key, None)
+                    if should_rollback:
+                        _QUEUED_WAKE_TEXTS.pop(key, None)
+                        rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                        if callable(rollback_fn):
+                            try:
+                                sc_conn = _bus.connect(_bus.db_path())
+                                rollback_fn(
+                                    sc_conn,
+                                    scope_id,
+                                    canon_sid,
+                                    next_state="waiting",
+                                    summary="runtime shutting down" if _SHUTTING_DOWN else "queued wake cancelled",
+                                )
+                            except Exception as exc:
+                                logger.debug("roster_rollback_wake failed (%s): %s", canon_sid, exc)
                     return
                 _QUEUED_WAKES.pop(key, None)
+                extra_queued_texts = _QUEUED_WAKE_TEXTS.pop(key, [])
+
+            if extra_queued_texts:
+                parts = [effective_wake_text] if effective_wake_text else []
+                parts.extend(t for t in extra_queued_texts if t and t != effective_wake_text)
+                effective_wake_text = "\n\n".join(parts)
 
             conn = _bus.connect(_bus.db_path())
             sc_now = _bus.scope_get(conn, scope_id)
             m_now = _bus.member_row(conn, scope_id, canon_sid)
             if not sc_now or sc_now.get("state") != "open" or sc_now.get("closed_ts"):
+                rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                if callable(rollback_fn) and m_now and m_now.get("state") == "active":
+                    with contextlib.suppress(Exception):
+                        rollback_fn(conn, scope_id, canon_sid, next_state="waiting", summary="scope closed/closing before start")
                 return
             if not m_now or m_now.get("state") != "active":
                 return
@@ -1372,11 +1600,17 @@ def _submit_persistent_child_turn(
                 stand_in_parent, stand_in_store = _build_stand_in_parent(m_now, sc_now)
                 p_agent = stand_in_parent
             if p_agent is None:
-                conn.execute(
-                    "UPDATE roster SET state='waiting', pending_wake=1 WHERE scope_id=? AND child_session=? AND state='active'",
-                    (scope_id, canon_sid),
+                rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                if callable(rollback_fn):
+                    with contextlib.suppress(Exception):
+                        rollback_fn(conn, scope_id, canon_sid, next_state="waiting", summary="no live parent on wake")
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE roster SET state='waiting', pending_wake=1 WHERE scope_id=? AND child_session=? AND state IN ('active', 'waiting')",
+                        (scope_id, canon_sid),
+                    ),
                 )
-                conn.commit()
                 return
 
             if active_child is None:
@@ -1386,6 +1620,9 @@ def _submit_persistent_child_turn(
                 stored_fn = _lazy_hermes_attr("agent.subagents.sessions", "stored_child_session")
                 build_fn = _lazy_hermes_attr("agent.subagents.results", "_build_child_preserving_parent_tools")
                 if not (callable(open_pers) and callable(prof_scope) and conv_req_cls is not None and callable(build_fn)):
+                    rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                    if callable(rollback_fn):
+                        rollback_fn(conn, scope_id, canon_sid, next_state="error", summary="persistent runner unavailable")
                     return
                 saved_sid = str(m_now.get("subagent_id") or subagent_id or "")
                 root_parent_sid = str(m_now.get("root_parent_session_id") or sc_now.get("owner_session") or "")
@@ -1437,10 +1674,12 @@ def _submit_persistent_child_turn(
                     )
                     active_child._delegate_continue_history = history
                     active_child._delegate_run_origin = "continue"
+                _attach_child_stream_callbacks(active_child, root_swarm_id, scope_id, canon_sid)
                 run_token = register_active_child(
                     scope_id, canon_sid, active_child, subagent_id=saved_sid, run_token=wake_token
                 )
             else:
+                _attach_child_stream_callbacks(active_child, root_swarm_id, scope_id, canon_sid)
                 run_token = register_active_child(
                     scope_id, canon_sid, active_child, subagent_id=subagent_id, run_token=wake_token
                 )
@@ -1449,11 +1688,16 @@ def _submit_persistent_child_turn(
             if callable(run_fn):
                 lifecycle_started = True
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
-                    run_fn(0, wakeup_text, active_child, p_agent)
+                    run_fn(0, effective_wake_text, active_child, p_agent)
+            else:
+                rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                if callable(rollback_fn):
+                    rollback_fn(conn, scope_id, canon_sid, next_state="error", summary="_run_child_lifecycle unavailable")
         except Exception as exc:
             tb_tail = traceback.format_exc()
             logger.warning("PersistentRunner worker failed (%s / %s): %s\n%s", scope_id, canon_sid, exc, tb_tail[-1200:])
-            with contextlib.suppress(Exception):
+            _publish_lifecycle_event("lifecycle.error", root_swarm_id, scope_id, canon_sid, {"error": str(exc)[:300]})
+            try:
                 err_conn = _bus.connect(_bus.db_path())
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if not lifecycle_started and callable(rollback_fn):
@@ -1461,16 +1705,22 @@ def _submit_persistent_child_turn(
                 else:
                     _bus.roster_park(err_conn, scope_id, canon_sid, release_claims=True, next_state="error", summary=str(exc)[:300])
                 _escalate_runner_failure(err_conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, exc, tb_tail, ctx=ctx)
+            except Exception as err_exc:
+                logger.warning("PersistentRunner error handler failed (%s / %s): %s", scope_id, canon_sid, err_exc)
         finally:
             unregister_active_child(scope_id, canon_sid, run_token=run_token)
+            with contextlib.suppress(Exception):
+                _event_hub.stream_clear(canon_sid, root_swarm_id=root_swarm_id, scope_id=scope_id, reason="worker_exit")
             if stand_in_parent is not None:
                 with contextlib.suppress(Exception):
                     stand_in_parent.release_clients()
             if stand_in_store is not None:
                 with contextlib.suppress(Exception):
                     stand_in_store.close()
-            sem_scope.release()
-            _GLOBAL_CONCURRENCY_SEM.release()
+            if scope_acq:
+                sem_scope.release()
+            if global_acq:
+                _GLOBAL_CONCURRENCY_SEM.release()
             signal_board_event()
 
     executor.submit(contextvars.copy_context().run, _run_worker)
@@ -1492,6 +1742,7 @@ def wake_teammate(
     allow_stand_in: bool = True,
     bypass_breaker: bool = False,
     reassign_step: bool = True,
+    _cooldown_retry: bool = False,
 ) -> dict[str, Any]:
     """Wake a parked/errored teammate via atomic CAS + PersistentRunner, or steer if active."""
     c = conn if conn is not None else _bus.connect(_bus.db_path())
@@ -1525,7 +1776,6 @@ def wake_teammate(
         return {"ok": False, "woke": False, "error": f"scope {m_scope_id!r} is closed"}
     if scope.get("state") == "closing":
         _reopen_closing_scope(c, m_scope_id)
-        c.commit()
 
     sub_id_ref = str(member.get("subagent_id") or "")
     is_live, _live_ag = _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
@@ -1537,26 +1787,48 @@ def wake_teammate(
             ticket=int(ticket or 0),
             subagent_id=sub_id_ref,
         )
-        if not steered and ctx is not None and getattr(ctx, "subagent_lifecycle", None) is not None and step_id:
+        queued_stashed = False
+        if not steered and (wakeup_text or "").strip():
+            q_key = (m_scope_id, canon_sid)
+            with _RUNNERS_LOCK:
+                if q_key in _QUEUED_WAKES:
+                    _QUEUED_WAKE_TEXTS.setdefault(q_key, []).append(wakeup_text.strip())
+                    queued_stashed = True
+            if not queued_stashed:
+                steered = steer_or_wake_active_runner(
+                    m_scope_id,
+                    canon_sid,
+                    wakeup_text,
+                    ticket=int(ticket or 0),
+                    subagent_id=sub_id_ref,
+                )
+        if not steered and not queued_stashed and ctx is not None and getattr(ctx, "subagent_lifecycle", None) is not None and step_id:
             st_row = _step_fetch(c, m_scope_id, step_id)
             pkt = _json_loads((st_row or {}).get("work_packet_json"), {})
             if pkt.get("_handle"):
-                with contextlib.suppress(Exception):
+                try:
                     steered = bool(ctx.subagent_lifecycle.steer(pkt["_handle"], wakeup_text))
+                except Exception as exc:
+                    logger.debug("subagent_lifecycle.steer fallback failed (%s): %s", canon_sid, exc)
         if is_live and state not in ("active", "spawning", "retired"):
-            with contextlib.suppress(Exception):
-                c.execute(
-                    "UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? "
-                    "WHERE scope_id=? AND child_session=? AND state!='retired'",
-                    (time.time(), m_scope_id, canon_sid),
+            try:
+                _db_write(
+                    c,
+                    lambda: c.execute(
+                        "UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? "
+                        "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                        (time.time(), m_scope_id, canon_sid),
+                    ),
                 )
-                c.commit()
+            except Exception as exc:
+                logger.debug("roster active state sync failed (%s): %s", canon_sid, exc)
         signal_board_event()
         return {
             "ok": True,
             "woke": False,
             "steered": steered,
             "queued": not steered,
+            "queued_stashed": queued_stashed,
             "live_registry_guard": bool(is_live and state not in ("active", "spawning")),
             "state": "active" if is_live else state,
             "scope_id": m_scope_id,
@@ -1564,10 +1836,16 @@ def wake_teammate(
         }
 
     allowed, trip_reason = _record_and_check_breaker(
-        m_scope_id, by_session, canon_sid, member, scope, bypass_breaker=bypass_breaker
+        m_scope_id,
+        by_session,
+        canon_sid,
+        member,
+        scope,
+        bypass_breaker=bypass_breaker,
+        count_bounce=not _cooldown_retry,
     )
     if not allowed:
-        with contextlib.suppress(Exception):
+        try:
             esc = _bus.escalation_open(
                 c,
                 m_scope_id,
@@ -1589,6 +1867,8 @@ def wake_teammate(
                     audience="coordinator",
                     by_session=canon_sid,
                 )
+        except Exception as exc:
+            logger.warning("wake breaker escalation open failed (%s / %s): %s", m_scope_id, canon_sid, exc)
         return {"ok": False, "woke": False, "breaker_tripped": True, "error": trip_reason}
 
     use_cooldown = (
@@ -1607,9 +1887,13 @@ def wake_teammate(
     if claimed is None:
         refreshed = _bus.member_row(c, m_scope_id, canon_sid)
         if refreshed and str(refreshed.get("state") or "") in ("waiting", "idle", "sleeping", "error") and use_cooldown > 0:
+            timer_key = (m_scope_id, canon_sid)
+
             def _delayed_wake() -> None:
+                with _COOLDOWN_LOCK:
+                    _COOLDOWN_TIMERS.pop(timer_key, None)
                 if not _SHUTTING_DOWN:
-                    with contextlib.suppress(Exception):
+                    try:
                         wake_teammate(
                             root_id,
                             m_scope_id,
@@ -1621,11 +1905,19 @@ def wake_teammate(
                             step_id=step_id,
                             ticket=ticket,
                             allow_stand_in=allow_stand_in,
-                            bypass_breaker=True,
+                            bypass_breaker=bypass_breaker,
+                            _cooldown_retry=True,
                         )
+                    except Exception as exc:
+                        logger.warning("delayed cooldown wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
 
+            _cancel_cooldown_timer(m_scope_id, canon_sid)
             t = threading.Timer(MIN_WAKE_COOLDOWN_S, _delayed_wake)
             t.daemon = True
+            with _COOLDOWN_LOCK:
+                if _SHUTTING_DOWN:
+                    return {"ok": False, "woke": False, "error": "swarm runtime is shutting down"}
+                _COOLDOWN_TIMERS[timer_key] = t
             t.start()
             return {"ok": True, "woke": False, "deferred_cooldown": True, "scope_id": m_scope_id, "child_session": canon_sid}
         if refreshed and str(refreshed.get("state") or "") == "active":
@@ -1641,26 +1933,29 @@ def wake_teammate(
         existing_child = str(st_pre.get("child_session") or "")
         st_role = str(st_pre.get("role_profile") or "").strip().lower()
         member_role = str(claimed.get("role_profile") or "").strip().lower()
-        is_coord_on_leaf = member_role in ("coordinator", "lead") and st_role not in ("coordinator", "lead")
+        is_coord_on_leaf = is_coordinator_role(member_role) and not is_coordinator_role(st_role)
         is_different_owner = bool(existing_child and existing_child != canon_sid)
         if reassign_step and not is_different_owner and not is_coord_on_leaf:
             can_bind_step = True
 
     if can_bind_step:
-        c.execute(
-            "UPDATE steps SET child_session = ?, subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
-            "status = CASE WHEN status IN ('pending', 'waiting', 'failed') THEN 'active' ELSE status END, "
-            "started_ts = COALESCE(started_ts, ?), "
-            "attempt = CASE WHEN status IN ('waiting', 'failed') THEN attempt + 1 ELSE attempt END "
-            "WHERE scope_id = ? AND step_id = ?",
-            (canon_sid, str(claimed.get("subagent_id") or ""), time.time(), m_scope_id, int(step_id)),
+        _db_write(
+            c,
+            lambda: c.execute(
+                "UPDATE steps SET child_session = ?, subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
+                "status = CASE WHEN status IN ('pending', 'waiting', 'failed') THEN 'active' ELSE status END, "
+                "started_ts = COALESCE(started_ts, ?), "
+                "attempt = CASE WHEN status IN ('waiting', 'failed') THEN attempt + 1 ELSE attempt END "
+                "WHERE scope_id = ? AND step_id = ?",
+                (canon_sid, str(claimed.get("subagent_id") or ""), time.time(), m_scope_id, int(step_id)),
+            ),
         )
-        c.commit()
 
     allowed_paths = _json_loads(claimed.get("allowed_paths_json"), [])
     profile = get_role_profile(str(claimed.get("role_profile") or "coder"))
+    eff_wake = resolve_effective_write_policy(profile, allowed_paths=allowed_paths)
     claim_notes: list[str] = []
-    if profile.allow_write and allowed_paths:
+    if eff_wake.can_write and allowed_paths:
         _, claim_notes = _prebind_member_claims(c, m_scope_id, canon_sid, allowed_paths)
 
     unread = _bus.unread_mentions_for(c, m_scope_id, canon_sid, include_broadcast=False)
@@ -1698,17 +1993,27 @@ def wake_teammate(
             allow_stand_in=allow_stand_in,
             ctx=ctx,
         )
-        if dispatch.get("ok") and (max_injected_seq > 0 or injected_steer_ids):
-            adv_fn = getattr(_bus, "roster_advance_wake_seq", None)
-            if callable(adv_fn):
-                with contextlib.suppress(Exception):
-                    adv_fn(
-                        c,
-                        m_scope_id,
-                        canon_sid,
-                        max_injected_seq,
-                        steer_ids=injected_steer_ids or None,
-                    )
+        if dispatch.get("ok"):
+            _publish_lifecycle_event(
+                "lifecycle.wake",
+                root_id,
+                m_scope_id,
+                canon_sid,
+                {"role_name": role_name, "wake_count": int(claimed.get("wake_count") or 1), "reason": reason or "wake"},
+            )
+            if max_injected_seq > 0 or injected_steer_ids:
+                adv_fn = getattr(_bus, "roster_advance_wake_seq", None)
+                if callable(adv_fn):
+                    try:
+                        adv_fn(
+                            c,
+                            m_scope_id,
+                            canon_sid,
+                            max_injected_seq,
+                            steer_ids=injected_steer_ids or None,
+                        )
+                    except Exception as exc:
+                        logger.debug("roster_advance_wake_seq failed (%s / %s): %s", m_scope_id, canon_sid, exc)
         signal_board_event()
         return {
             "ok": bool(dispatch.get("ok")),
@@ -1722,9 +2027,16 @@ def wake_teammate(
 
     subagent_id = str(claimed.get("subagent_id") or "")
     if ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
-        with contextlib.suppress(Exception):
+        try:
             with _suppress_post_tool_call_hook(False):
                 ctx.dispatch_tool("delegate_task", {"action": "continue", "subagent_id": subagent_id, "message": full_wake_msg})
+            _publish_lifecycle_event(
+                "lifecycle.wake",
+                root_id,
+                m_scope_id,
+                canon_sid,
+                {"role_name": role_name, "wake_count": int(claimed.get("wake_count") or 1), "reason": reason or "wake"},
+            )
             signal_board_event()
             return {
                 "ok": True,
@@ -1734,6 +2046,8 @@ def wake_teammate(
                 "child_session": canon_sid,
                 "wake_count": int(claimed.get("wake_count") or 1),
             }
+        except Exception as exc:
+            logger.debug("delegate_task.continue wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
 
     signal_board_event()
     return {
@@ -1744,6 +2058,58 @@ def wake_teammate(
         "child_session": canon_sid,
         "wake_count": int(claimed.get("wake_count") or 1),
     }
+
+
+def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> list[dict[str, Any]]:
+    """Replay durable pending_wake=1 flags on waiting members after gateway restart."""
+    if _SHUTTING_DOWN or not root_swarm_id:
+        return []
+    rows = conn.execute(
+        "SELECT r.scope_id, r.child_session, r.role_name "
+        "FROM roster r JOIN scopes s ON r.scope_id = s.scope_id "
+        "WHERE s.root_swarm_id = ? AND s.state = 'open' AND s.closed_ts IS NULL "
+        "AND r.state IN ('waiting', 'idle', 'sleeping') "
+        "AND COALESCE(r.pending_wake, 0) = 1 "
+        "ORDER BY r.last_seen_ts ASC",
+        (str(root_swarm_id),),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for r in rows:
+        sid = str(r["scope_id"])
+        cs = str(r["child_session"])
+        st_row = conn.execute(
+            "SELECT step_id, name FROM steps WHERE scope_id = ? AND child_session = ? "
+            "AND status IN ('pending', 'active', 'waiting') ORDER BY step_id DESC LIMIT 1",
+            (sid, cs),
+        ).fetchone()
+        unread = _bus.unread_mentions_for(conn, sid, cs, include_broadcast=False)
+        st_id = int(st_row["step_id"]) if st_row is not None else 0
+        if not st_id and not unread:
+            with contextlib.suppress(Exception):
+                _db_write(
+                    conn,
+                    lambda _sid=sid, _cs=cs: conn.execute(
+                        "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                        (_sid, _cs),
+                    ),
+                )
+            continue
+        parts = ["[RESTART REPLAY] Resuming pending wake after gateway restart."]
+        if st_row is not None:
+            parts.append(f"Open step #{st_id}: {st_row['name'] or ''}")
+        wres = wake_teammate(
+            str(root_swarm_id),
+            sid,
+            cs,
+            " ".join(parts),
+            ctx=ctx,
+            conn=conn,
+            reason="gateway_restart_replay",
+            step_id=st_id,
+            allow_stand_in=True,
+        )
+        results.append({"scope_id": sid, "child_session": cs, "step_id": st_id, "wake": wres})
+    return results
 
 
 def notify_owner_or_wake(
@@ -1851,11 +2217,28 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         return {"ok": False, "error": f"scope {scope_id!r} is closed"}
     if scope.get("state") == "closing":
         _reopen_closing_scope(conn, scope_id)
-        conn.commit()
 
     step = _step_fetch(conn, scope_id, step_id)
     if not step:
         return {"ok": False, "error": f"step {step_id} not found in scope {scope_id!r}"}
+
+    # Clear stale prior assignee before Find-or-Spawn/claim binding (fixes retired/pending step respawn)
+    prev_cs = str(step.get("child_session") or "").strip()
+    if prev_cs:
+        prev_m = _bus.member_row(conn, scope_id, prev_cs)
+        if prev_m is None or str(prev_m.get("state") or "") == "retired" or str(step.get("status") or "") == "pending":
+            clear_fn = getattr(_bus, "step_clear_assignee", None)
+            if callable(clear_fn):
+                clear_fn(conn, scope_id, int(step_id))
+            else:
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
+                        (scope_id, int(step_id)),
+                    ),
+                )
+            step = _step_fetch(conn, scope_id, step_id) or step
 
     # Dependency check
     deps = _json_loads(step.get("depends_on_json"), [])
@@ -1875,17 +2258,36 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     packet = _json_loads(step.get("work_packet_json"), {})
     lane_key = str(overrides.get("lane_key") or step.get("lane_key") or packet.get("lane_key") or step.get("name") or profile.name)
     caller_session = str(overrides.get("caller_session") or scope.get("owner_session") or "")
+    read_only_raw = overrides["read_only"] if ("read_only" in overrides and overrides["read_only"] is not None) else packet.get("read_only")
+    read_only: bool | None = bool(read_only_raw) if read_only_raw is not None else None
+    workstream_src = overrides["workstream"] if ("workstream" in overrides and overrides["workstream"] is not None) else packet.get("workstream")
+    workstream = str(workstream_src or "").strip()
 
-    # Strip writable allowed_paths from read-only roles (moving to review_paths)
-    raw_allowed = list(overrides.get("allowed_paths") or packet.get("allowed_paths") or [])
-    if not profile.allow_write:
+    # Resolve write/read_only policy dynamically and persist clean packet boundaries
+    raw_allowed_src = overrides["allowed_paths"] if ("allowed_paths" in overrides and overrides["allowed_paths"] is not None) else packet.get("allowed_paths")
+    raw_allowed = list(raw_allowed_src or [])
+    eff = resolve_effective_write_policy(profile, allowed_paths=raw_allowed, read_only=read_only)
+    pkt_updates: dict[str, Any] = {}
+    if read_only is not None and packet.get("read_only") != read_only:
+        pkt_updates["read_only"] = read_only
+        packet["read_only"] = read_only
+    if workstream and packet.get("workstream") != workstream:
+        pkt_updates["workstream"] = workstream
+        packet["workstream"] = workstream
+    if not eff.can_write:
         if raw_allowed and not packet.get("review_paths"):
-            _update_step_packet(conn, scope_id, step_id, {"review_paths": raw_allowed, "allowed_paths": []})
+            pkt_updates["review_paths"] = raw_allowed
+            pkt_updates["allowed_paths"] = []
             packet["review_paths"] = raw_allowed
             packet["allowed_paths"] = []
         allowed_paths: list[str] = []
     else:
+        if raw_allowed and packet.get("allowed_paths") != raw_allowed:
+            pkt_updates["allowed_paths"] = raw_allowed
+            packet["allowed_paths"] = raw_allowed
         allowed_paths = raw_allowed
+    if pkt_updates:
+        _update_step_packet(conn, scope_id, step_id, pkt_updates)
 
     # Find-or-Spawn check BEFORE budget_check so reusing an existing teammate works at member cap
     existing_member: dict[str, Any] | None = None
@@ -1914,7 +2316,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         or f"step:{step_id}"
     )
     bound_claims: list[str] = []
-    if profile.allow_write and allowed_paths:
+    if eff.can_write and allowed_paths:
         concrete = list(dict.fromkeys(p for p in (_claim_prefix_for(str(x)) for x in allowed_paths) if p))
         if concrete:
             conflicts = _bus.claim_conflicts_prefix(conn, scope_id, pre_holder, concrete)
@@ -1942,8 +2344,13 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if overrides.get("provider"):
         provider = str(overrides["provider"])
 
-    parent_enabled = _parent_enabled_toolsets(ctx, overrides)
-    toolsets = intersect_toolsets(profile.allowed_toolsets, parent_enabled)
+    parent_enabled = _parent_enabled_toolsets(
+        ctx,
+        overrides,
+        root_swarm_id=str(scope.get("root_swarm_id") or scope_id),
+    )
+    explicit_ts = overrides["toolsets"] if ("toolsets" in overrides and overrides["toolsets"] is not None) else packet.get("toolsets")
+    toolsets = resolve_child_toolsets(profile, parent_enabled, explicit_toolsets=explicit_ts)
 
     work_packet = compile_work_packet(conn, scope_id, step)
     goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
@@ -1975,6 +2382,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         "scope_id": scope_id,
         "step_id": step_id,
         "attempt": next_attempt,
+        "read_only": not eff.can_write,
+        **({"workstream": workstream} if workstream else {}),
     }
 
     if ctx is None:
@@ -1999,15 +2408,17 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     def _reuse_existing_member(res_row: dict[str, Any]) -> dict[str, Any]:
         _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
         existing_cs = str(res_row["child_session"])
-        if profile.allow_write and allowed_paths:
+        if eff.can_write and allowed_paths:
             prev_paths = _json_loads(res_row.get("allowed_paths_json"), [])
             merged_paths = list(dict.fromkeys([*(str(x) for x in prev_paths if x), *(str(x) for x in allowed_paths if x)]))
             if merged_paths != prev_paths:
-                conn.execute(
-                    "UPDATE roster SET allowed_paths_json = ? WHERE scope_id = ? AND child_session = ?",
-                    (json.dumps(merged_paths), scope_id, existing_cs),
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE roster SET allowed_paths_json = ? WHERE scope_id = ? AND child_session = ?",
+                        (json.dumps(merged_paths), scope_id, existing_cs),
+                    ),
                 )
-                conn.commit()
         wres = wake_teammate(
             root_swarm_id,
             scope_id,
@@ -2069,15 +2480,17 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     def _cleanup_placeholder() -> None:
         if placeholder_session:
             with contextlib.suppress(Exception):
-                conn.execute(
-                    "DELETE FROM roster WHERE scope_id = ? AND child_session = ? AND state = 'spawning'",
-                    (scope_id, placeholder_session),
-                )
-                conn.execute(
-                    "DELETE FROM cursors WHERE scope_id = ? AND child_session = ?",
-                    (scope_id, placeholder_session),
-                )
-                conn.commit()
+                def _del() -> None:
+                    conn.execute(
+                        "DELETE FROM roster WHERE scope_id = ? AND child_session = ? AND state = 'spawning'",
+                        (scope_id, placeholder_session),
+                    )
+                    conn.execute(
+                        "DELETE FROM cursors WHERE scope_id = ? AND child_session = ?",
+                        (scope_id, placeholder_session),
+                    )
+
+                _db_write(conn, _del)
 
     # Path A: Plugin-native PersistentRunner when real Hermes AIAgent parent is live
     cur_parent = _get_active_subagent_parent() if callable(_get_active_subagent_parent) else None
@@ -2089,7 +2502,69 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         build_fn = _lazy_hermes_attr("agent.subagents.results", "_build_child_preserving_parent_tools")
         run_fn = _lazy_hermes_attr("agent.subagents.results", "_run_child_lifecycle")
         if callable(build_fn) and callable(run_fn):
+            promoted_child_sid = ""
+
+            def _rollback_path_a() -> None:
+                if not promoted_child_sid:
+                    return
+
+                def _rb() -> None:
+                    conn.execute(
+                        "UPDATE steps SET child_session = NULL, subagent_id = NULL, "
+                        "status = CASE WHEN status = 'active' THEN 'pending' ELSE status END "
+                        "WHERE scope_id = ? AND step_id = ? AND child_session = ?",
+                        (scope_id, int(step_id), promoted_child_sid),
+                    )
+                    if bound_claims and pre_holder.startswith("step:"):
+                        conn.execute(
+                            "UPDATE claims SET holder_session = ? WHERE scope_id = ? AND holder_session = ?",
+                            (pre_holder, scope_id, promoted_child_sid),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+                            (scope_id, promoted_child_sid),
+                        )
+                    if placeholder_session:
+                        ex_ph = conn.execute(
+                            "SELECT 1 FROM roster WHERE scope_id = ? AND child_session = ?",
+                            (scope_id, placeholder_session),
+                        ).fetchone()
+                        if ex_ph is None:
+                            conn.execute(
+                                "UPDATE roster SET child_session = ?, tip_session_id = '', subagent_id = '', state = 'spawning' "
+                                "WHERE scope_id = ? AND child_session = ?",
+                                (placeholder_session, scope_id, promoted_child_sid),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM roster WHERE scope_id = ? AND child_session = ?",
+                                (scope_id, promoted_child_sid),
+                            )
+                    else:
+                        conn.execute(
+                            "DELETE FROM roster WHERE scope_id = ? AND child_session = ?",
+                            (scope_id, promoted_child_sid),
+                        )
+                    conn.execute(
+                        "DELETE FROM cursors WHERE scope_id = ? AND child_session = ?",
+                        (scope_id, promoted_child_sid),
+                    )
+
+                try:
+                    _db_write(conn, _rb)
+                except Exception as rb_exc:
+                    logger.warning("Path A rollback failed (%s / %s): %s", scope_id, promoted_child_sid, rb_exc)
+
             try:
+                if lane_key and str(step.get("lane_key") or "") != lane_key:
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET lane_key = ? WHERE scope_id = ? AND step_id = ?",
+                            (lane_key, scope_id, int(step_id)),
+                        ),
+                    )
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
                     child = build_fn(
                         **_build_child_kwargs(
@@ -2104,6 +2579,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     )
                 child_sid = str(getattr(child, "session_id", "") or "")
                 subagent_id = str(getattr(child, "_subagent_id", "") or "")
+                if child_sid:
+                    _attach_child_stream_callbacks(child, root_swarm_id, scope_id, child_sid)
                 resume_meta = getattr(child, "_delegate_resume", {}) or {}
                 ep_json = json.dumps(list(resume_meta.get("endpoint") or ()))
                 root_parent_sid = str(getattr(live_parent, "session_id", "") or "")
@@ -2123,14 +2600,32 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         root_parent_session_id=root_parent_sid,
                         allowed_paths=allowed_paths,
                     )
+                    promoted_child_sid = child_sid
+                    if lane_key:
+                        try:
+                            _db_write(
+                                conn,
+                                lambda: conn.execute(
+                                    "UPDATE roster SET role_name = ?, role_profile = ? "
+                                    "WHERE scope_id = ? AND child_session = ?",
+                                    (lane_key, profile.name, scope_id, child_sid),
+                                ),
+                            )
+                        except Exception as exc:
+                            logger.debug("roster lane_key sync failed (%s / %s): %s", scope_id, child_sid, exc)
                 if bound_claims and pre_holder.startswith("step:") and child_sid:
-                    with contextlib.suppress(Exception):
+                    try:
                         _bus.claim_transfer(conn, scope_id, pre_holder, child_sid)
-                conn.execute(
-                    "UPDATE steps SET child_session = COALESCE(NULLIF(?, ''), child_session), "
-                    "subagent_id = ?, lane_key = ?, status = 'active', started_ts = COALESCE(started_ts, ?) "
-                    "WHERE scope_id = ? AND step_id = ?",
-                    (child_sid, subagent_id, lane_key, time.time(), scope_id, int(step_id)),
+                    except Exception as exc:
+                        logger.debug("claim_transfer failed (%s / %s): %s", pre_holder, child_sid, exc)
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET child_session = COALESCE(NULLIF(?, ''), child_session), "
+                        "subagent_id = ?, lane_key = ?, status = 'active', started_ts = COALESCE(started_ts, ?) "
+                        "WHERE scope_id = ? AND step_id = ?",
+                        (child_sid, subagent_id, lane_key, time.time(), scope_id, int(step_id)),
+                    ),
                 )
                 _update_step_packet(conn, scope_id, step_id, {"lane_key": lane_key})
                 dispatch = _submit_persistent_child_turn(
@@ -2144,6 +2639,13 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     ctx=ctx,
                 )
                 if dispatch.get("ok"):
+                    _publish_lifecycle_event(
+                        "lifecycle.spawn",
+                        root_swarm_id,
+                        scope_id,
+                        child_sid or placeholder_session,
+                        {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
+                    )
                     signal_board_event()
                     return {
                         "ok": True,
@@ -2159,8 +2661,10 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         "bound_claims": bound_claims,
                         **({"kanban": durable_info} if durable_info else {}),
                     }
+                _rollback_path_a()
                 launch_errors.append(f"persistent_runner: {dispatch.get('error') or 'failed'}")
             except Exception as exc:
+                _rollback_path_a()
                 logger.warning("PersistentRunner initial launch error (%s): %s", scope_id, exc)
                 launch_errors.append(f"persistent_runner: {exc}")
 
@@ -2223,16 +2727,29 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             subagent_id = str(handle_dict.get("subagent_id") or "")
             if placeholder_session and subagent_id:
                 with contextlib.suppress(Exception):
-                    conn.execute(
-                        "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
-                        "WHERE scope_id = ? AND child_session = ?",
-                        (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
+                            "WHERE scope_id = ? AND child_session = ?",
+                            (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                        ),
                     )
-            conn.execute(
-                "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
-                (subagent_id, lane_key, scope_id, int(step_id)),
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
+                    (subagent_id, lane_key, scope_id, int(step_id)),
+                ),
             )
             _update_step_packet(conn, scope_id, step_id, {"_handle": handle_dict, "lane_key": lane_key})
+            _publish_lifecycle_event(
+                "lifecycle.spawn",
+                root_swarm_id,
+                scope_id,
+                placeholder_session or subagent_id,
+                {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
+            )
             signal_board_event()
             return {
                 "ok": True,
@@ -2272,17 +2789,29 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     subagent_id = str(parsed["tasks"][0].get("subagent_id") or "")
                 if placeholder_session and subagent_id:
                     with contextlib.suppress(Exception):
-                        conn.execute(
-                            "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
-                            "WHERE scope_id = ? AND child_session = ?",
-                            (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                        _db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
+                                "WHERE scope_id = ? AND child_session = ?",
+                                (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                            ),
                         )
                 if subagent_id:
-                    conn.execute(
-                        "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
-                        (subagent_id, lane_key, scope_id, int(step_id)),
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
+                            (subagent_id, lane_key, scope_id, int(step_id)),
+                        ),
                     )
-                    conn.commit()
+                _publish_lifecycle_event(
+                    "lifecycle.spawn",
+                    root_swarm_id,
+                    scope_id,
+                    placeholder_session or subagent_id,
+                    {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
+                )
                 signal_board_event()
                 return {
                     "ok": True,
@@ -2436,6 +2965,7 @@ def wake_member(
     message: str = "",
     *,
     timeout_s: int = 30,
+    by_session: str = "",
 ) -> dict:
     """Execute wait, wake/continue, steer, cancel, or retire without 2-step JSON copy-paste."""
     act = (action or "").strip().lower()
@@ -2652,7 +3182,7 @@ def wake_member(
                 for s in steps_now[:25]
             ],
         }
-        if timed_out and consec_timeouts >= 2:
+        if timed_out and consec_timeouts >= 1:
             out["consecutive_timeouts"] = consec_timeouts
             out["hint"] = (
                 "Stop polling hive_wake(wait); end your turn cleanly at $0 tokens and you will auto-wake "
@@ -2680,6 +3210,13 @@ def wake_member(
                 return fn()
         return fn()
 
+    actor_sid = str(by_session or scope_row.get("owner_session") or "coordinator")
+    actor_row = _bus.member_row(conn, scope_id, actor_sid) if actor_sid else None
+    actor_name = str(
+        (actor_row or {}).get("role_name")
+        or ("primary" if actor_sid == scope_row.get("owner_session") and not scope_row.get("parent_scope_id") else "coordinator")
+    )
+
     if act == "steer":
         if not (message or "").strip():
             return {"ok": False, "error": "message is required for action='steer'"}
@@ -2687,16 +3224,14 @@ def wake_member(
             return {"ok": False, "error": f"target {target!r} has no active session or subagent_id to steer"}
         if child_session and hasattr(_bus, "escalation_resolve_for_session"):
             with contextlib.suppress(Exception):
-                _bus.escalation_resolve_for_session(
-                    conn, scope_id, child_session, str(scope_row.get("owner_session") or "coordinator")
-                )
+                _bus.escalation_resolve_for_session(conn, scope_id, child_session, actor_sid)
         msg_id = 0
         if child_session:
             msg_res = _bus.post_msg(
                 conn,
                 scope_id,
-                sender_session=str(scope_row.get("owner_session") or "coordinator"),
-                sender_name="coordinator",
+                sender_session=actor_sid,
+                sender_name=actor_name,
                 kind="steer",
                 body=message.strip(),
                 to_session=child_session,
@@ -2738,6 +3273,7 @@ def wake_member(
                         message.strip(),
                         ctx=ctx,
                         conn=conn,
+                        by_session=actor_sid,
                         reason="steer_wake",
                         ticket=msg_id,
                         bypass_breaker=True,
@@ -2758,9 +3294,7 @@ def wake_member(
     if act in ("wake", "continue"):
         if child_session and hasattr(_bus, "escalation_resolve_for_session"):
             with contextlib.suppress(Exception):
-                _bus.escalation_resolve_for_session(
-                    conn, scope_id, child_session, str(scope_row.get("owner_session") or "coordinator")
-                )
+                _bus.escalation_resolve_for_session(conn, scope_id, child_session, actor_sid)
         m_row = _bus.member_row(conn, scope_id, child_session) if child_session else None
         p_ag = _resolve_live_parent_agent(ctx, root_swarm_id)
         if m_row is not None and (_can_persistent_resume(p_ag, m_row, allow_stand_in=True) or not (ctx is not None and hasattr(ctx, "dispatch_tool"))):
@@ -2771,6 +3305,7 @@ def wake_member(
                 message or "Continue your work.",
                 ctx=ctx,
                 conn=conn,
+                by_session=actor_sid,
                 reason=act,
                 step_id=int(info.get("step_id") or 0),
                 bypass_breaker=True,
@@ -2809,11 +3344,13 @@ def wake_member(
                     "result": parsed,
                 }
             if child_session:
-                conn.execute(
-                    "UPDATE roster SET state = 'active', last_seen_ts = ? WHERE scope_id = ? AND child_session = ?",
-                    (time.time(), scope_id, child_session),
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE roster SET state = 'active', last_seen_ts = ? WHERE scope_id = ? AND child_session = ?",
+                        (time.time(), scope_id, child_session),
+                    ),
                 )
-                conn.commit()
             signal_board_event()
             return {
                 "ok": True,
@@ -2848,13 +3385,16 @@ def wake_member(
                 cancelled = True
                 method = "delegate_task.stop"
         if canon_child:
-            conn.execute(
-                "UPDATE roster SET state = 'waiting', pending_wake = 0, stopped_ts = ? "
-                "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
-                (time.time(), scope_id, canon_child),
+            _cancel_cooldown_timer(scope_id, canon_child)
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE roster SET state = 'waiting', pending_wake = 0, stopped_ts = ? "
+                    "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                    (time.time(), scope_id, canon_child),
+                ),
             )
             _release_holder_claims(conn, scope_id, canon_child)
-            conn.commit()
         target_step_id = int(info.get("step_id") or 0)
         if target_step_id:
             st_row = _step_fetch(conn, scope_id, target_step_id)
@@ -2878,6 +3418,7 @@ def wake_member(
     if canon_child or tip_sid:
         mark_intentional_cancel(scope_id, canon_child, "retire", tip_session_id=tip_sid)
     if canon_child:
+        _cancel_cooldown_timer(scope_id, canon_child)
         cancel_active_runner(scope_id, canon_child, reason=message or "retired")
     if lifecycle is not None and handle:
         with contextlib.suppress(Exception):
@@ -2912,6 +3453,14 @@ def wake_member(
             _retire_sql(conn, scope_id, canon_child)
     elif canon_child:
         _retire_sql(conn, scope_id, canon_child)
+    if canon_child or subagent_id:
+        _publish_lifecycle_event(
+            "lifecycle.retire",
+            root_swarm_id,
+            scope_id,
+            canon_child or subagent_id,
+            {"role_name": info["role_name"] or target, "reason": message or "retired"},
+        )
     signal_board_event()
 
     return {
@@ -2925,15 +3474,16 @@ def wake_member(
 
 def _retire_sql(conn: Any, scope_id: str, child_session: str) -> None:
     now = time.time()
-    conn.execute(
-        "UPDATE roster SET state = 'retired', stopped_ts = COALESCE(stopped_ts, ?) WHERE scope_id = ? AND child_session = ?",
-        (now, scope_id, child_session),
-    )
-    conn.execute(
-        "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
-        (scope_id, child_session),
-    )
-    conn.commit()
+    def _do() -> None:
+        conn.execute(
+            "UPDATE roster SET state = 'retired', stopped_ts = COALESCE(stopped_ts, ?) WHERE scope_id = ? AND child_session = ?",
+            (now, scope_id, child_session),
+        )
+        conn.execute(
+            "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+            (scope_id, child_session),
+        )
+    _db_write(conn, _do)
 
 
 def _has_verifier_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> bool:
@@ -3001,11 +3551,13 @@ def _mark_step_terminal(conn: Any, scope_id: str, step_id: int, status: str) -> 
             return
         except Exception as exc:
             logger.debug("bus.step_mark_done fallback: %s", exc)
-    conn.execute(
-        "UPDATE steps SET status = ?, ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
-        (status, time.time(), scope_id, int(step_id)),
+    _db_write(
+        conn,
+        lambda: conn.execute(
+            "UPDATE steps SET status = ?, ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
+            (status, time.time(), scope_id, int(step_id)),
+        ),
     )
-    conn.commit()
 
 
 def _crashed_verifier_count(conn: Any, scope_id: str, target_step_id: int, target_attempt: int) -> int:
@@ -3103,16 +3655,17 @@ def _retire_member_preserving_waiting(conn: Any, scope_id: str, child_session: s
         except Exception as exc:
             logger.debug("bus.roster_retire fallback: %s", exc)
     now = time.time()
-    conn.execute(
-        "UPDATE roster SET state = 'retired', stopped_ts = COALESCE(stopped_ts, ?), last_seen_ts = ? "
-        "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
-        (now, now, scope_id, child_session),
-    )
-    conn.execute(
-        "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
-        (scope_id, child_session),
-    )
-    conn.commit()
+    def _do_retire_fb() -> None:
+        conn.execute(
+            "UPDATE roster SET state = 'retired', stopped_ts = COALESCE(stopped_ts, ?), last_seen_ts = ? "
+            "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+            (now, now, scope_id, child_session),
+        )
+        conn.execute(
+            "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+            (scope_id, child_session),
+        )
+    _db_write(conn, _do_retire_fb)
 
 
 def _scope_needs_refinery(conn: Any, scope_id: str) -> bool:
@@ -3126,13 +3679,16 @@ def _scope_needs_refinery(conn: Any, scope_id: str) -> bool:
     ):
         return True
     rows = conn.execute(
-        "SELECT a.step_id, a.meta_json FROM artifacts a JOIN steps s "
+        "SELECT a.step_id, a.meta_json, s.role_profile FROM artifacts a JOIN steps s "
         "ON a.scope_id = s.scope_id AND a.step_id = s.step_id "
-        "WHERE a.scope_id = ? AND a.type = 'delta' AND lower(s.role_profile) IN ('coder', 'documenter')",
+        "WHERE a.scope_id = ? AND a.type = 'delta'",
         (scope_id,),
     ).fetchall()
     seen_files: dict[str, int] = {}
     for r in rows:
+        prof = resolve_role_profile(str(r["role_profile"] or ""))
+        if not prof.needs_refinery:
+            continue
         sid = int(r["step_id"] or 0)
         meta = _json_loads(r["meta_json"], {})
         for fp in meta.get("files_changed") or []:
@@ -3204,10 +3760,17 @@ def _retry_or_freeze_coder(
             _release_holder_claims(conn, scope_id, prev_holder)
             if prev_member and str(prev_member.get("state") or "") != "retired":
                 _retire_member_preserving_waiting(conn, scope_id, prev_holder, summary="retired before retry")
-        conn.execute(
-            "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
-            (scope_id, int(target_step_id)),
-        )
+        clear_fn = getattr(_bus, "step_clear_assignee", None)
+        if callable(clear_fn):
+            clear_fn(conn, scope_id, int(target_step_id))
+        else:
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
+                    (scope_id, int(target_step_id)),
+                ),
+            )
         spawn_res = spawn_step(ctx, conn, scope_id, int(target_step_id))
         return {
             "ok": True,
@@ -3239,10 +3802,16 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     status = str(step.get("status") or "")
     attempt = max(1, int(step.get("attempt") or 1))
     packet = _json_loads(step.get("work_packet_json"), {})
+    step_prof = resolve_role_profile(role)
+    eff_step = resolve_effective_write_policy(
+        step_prof,
+        allowed_paths=packet.get("allowed_paths"),
+        read_only=packet.get("read_only"),
+    )
 
-    # 1a. Crashed coder/documenter/refinery -> retry in-place or 2-Fail Freeze
-    if role in ("coder", "documenter", "refinery") and status == "failed":
-        crash_reason = "refinery_crashed" if role == "refinery" else "worker_crashed"
+    # 1a. Crashed writer/refinery -> retry in-place or 2-Fail Freeze
+    if eff_step.can_write and not is_coordinator_role(role) and not step_prof.can_judge and status == "failed":
+        crash_reason = "refinery_crashed" if step_prof.name == "refinery" else "worker_crashed"
         return _retry_or_freeze_coder(
             ctx,
             conn,
@@ -3253,9 +3822,12 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             attempt_hint=attempt,
         )
 
-    # 1b. Opt-in requires_verdict=1 coder/documenter -> reuse persistent @verifier or spawn once
+    # 1b. Opt-in requires_verdict=1 writer -> reuse persistent @verifier or spawn once
     if (
-        role in ("coder", "documenter")
+        eff_step.can_write
+        and not is_coordinator_role(role)
+        and not step_prof.can_judge
+        and step_prof.name != "refinery"
         and int(step.get("requires_verdict") or 0) == 1
         and status in ("done", "waiting")
         and tier in ("B", "C")
@@ -3298,8 +3870,8 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 "spawn": spawn_res,
             }
 
-    # 2. Verifier completed or crashed -> handle crash replacement, PASS, or FAIL (retry / 2-Fail Freeze)
-    if role == "verifier":
+    # 2. Verifier/auditor completed or crashed -> handle crash replacement, PASS, or FAIL (retry / 2-Fail Freeze)
+    if step_prof.can_judge:
         target_step_id = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
         target_attempt = int(packet.get("verify_of_attempt") or 1)
         if status == "failed":
@@ -3370,7 +3942,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     open_steps = [s for s in steps if s.get("status") not in ("done", "skipped")]
     if open_steps and steps and scope.get("state") == "open" and not scope.get("closed_ts"):
         worker_steps = [
-            s for s in steps if str(s.get("role_profile") or "").strip().lower() not in ("coordinator", "lead")
+            s for s in steps if not is_coordinator_role(s.get("role_profile"))
         ]
         if worker_steps and all(
             str(s.get("status") or "").lower() in ("done", "skipped", "failed") for s in worker_steps
@@ -3402,7 +3974,8 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 coder_cmds = [
                     str(s.get("evidence_cmd") or "").strip()
                     for s in steps
-                    if s.get("role_profile") in ("coder", "documenter") and str(s.get("evidence_cmd") or "").strip()
+                    if resolve_role_profile(str(s.get("role_profile") or "")).needs_refinery
+                    and str(s.get("evidence_cmd") or "").strip()
                 ]
                 ref_cmd = " && ".join(dict.fromkeys(coder_cmds)) if coder_cmds else ""
                 ref_kwargs: dict[str, Any] = {
@@ -3417,11 +3990,13 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     ref_kwargs["require_multi_mutator"] = True
                 ref_id = claim_ref_fn(conn, scope_id, **ref_kwargs)
                 if ref_id and ref_cmd:
-                    conn.execute(
-                        "UPDATE steps SET evidence_cmd = ? WHERE scope_id = ? AND step_id = ?",
-                        (ref_cmd, scope_id, int(ref_id)),
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET evidence_cmd = ? WHERE scope_id = ? AND step_id = ?",
+                            (ref_cmd, scope_id, int(ref_id)),
+                        ),
                     )
-                    conn.commit()
             else:
                 ref_id = None
             if ref_id:
@@ -3447,15 +4022,17 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
         digest = _compile_scope_digest(conn, scope, steps)
         target_scope = scope.get("parent_scope_id") or scope_id
         with contextlib.suppress(Exception):
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO artifacts
-                    (scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts)
-                VALUES (?, 0, 1, ?, 'scope_digest', ?, '{}', '', ?, ?)
-                """,
-                (target_scope, f"scope_digest:{scope_id}", digest, scope.get("owner_session") or scope_id, time.time()),
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    """
+                    INSERT OR REPLACE INTO artifacts
+                        (scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts)
+                    VALUES (?, 0, 1, ?, 'scope_digest', ?, '{}', '', ?, ?)
+                    """,
+                    (target_scope, f"scope_digest:{scope_id}", digest, scope.get("owner_session") or scope_id, time.time()),
+                ),
             )
-            conn.commit()
         notify_owner_or_wake(
             conn,
             str(scope.get("root_swarm_id") or scope_id),

@@ -1020,10 +1020,13 @@ def test_domain_role_aliases_and_custom_task_fitted_names(env):
     sc = bus.scope_open(conn, root_swarm_id="sw_aliases", owner_session="primary", tier="B", vision_anchor="Aliases", scope_id="sc_al")
     sid = sc["scope_id"]
 
-    # Read-only briefers
-    for alias in ("architect", "researcher", "strategist", "librarian"):
+    # Scoped writers vs read-only-by-default roles
+    for alias in ("architect", "strategist", "librarian"):
         prof = loop_driver.get_role_profile(alias, strict=True)
-        assert prof.name == "briefer" and prof.allow_write is False
+        assert prof.name == alias and prof.allow_write is True
+    for alias in ("researcher", "inspector", "scout"):
+        prof = loop_driver.get_role_profile(alias, strict=True)
+        assert prof.name == "researcher" and prof.allow_write is False
 
     # Write-scoped coders
     for alias in ("engineer", "developer", "builder"):
@@ -1033,13 +1036,17 @@ def test_domain_role_aliases_and_custom_task_fitted_names(env):
     assert loop_driver.get_role_profile("writer", strict=True).name == "documenter"
     assert loop_driver.get_role_profile("tester", strict=True).name == "verifier"
     assert loop_driver.get_role_profile("reviewer", strict=True).name == "verifier"
-    # Silent legacy compatibility aliases
-    assert loop_driver.get_role_profile("cto", strict=True).name == "coordinator"
-    assert loop_driver.get_role_profile("manager", strict=True).name == "lead"
+    assert loop_driver.get_role_profile("curator", strict=True).name == "librarian"
+    # Compatibility orchestration aliases (CEO/CTO purged in v8)
+    assert loop_driver.get_role_profile("orchestrator", strict=True).name == "coordinator"
+    assert loop_driver.get_role_profile("manager", strict=True).name == "coordinator"
+    assert loop_driver.get_role_profile("supervisor", strict=True).name == "lead"
+    with pytest.raises(ValueError):
+        loop_driver.get_role_profile("cto", strict=True)
 
     # hive_spawn preserves custom task-fitted names while normalizing capability profile
     for alias, custom_name, expected_prof in (
-        ("architect", "sqlite-architect", "briefer"),
+        ("architect", "sqlite-architect", "architect"),
         ("engineer", "storage-engineer", "coder"),
         ("developer", "cli-developer", "coder"),
     ):

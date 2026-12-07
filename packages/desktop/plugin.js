@@ -1,24 +1,17 @@
 /**
- * hermes-swarm v7 — the fractal swarm cockpit of a session, inside that session.
+ * hermes-swarm v8 — zero-freeze fractal swarm cockpit of a session, inside that session.
  *
- * One contribution: `composer.top`. The host mounts one instance per composer
- * (main pane and every split/tile) and `useComposerSession()` answers for the
- * session that composer IS, so each chat draws its own swarm and nothing else.
- *
- * Antigravity-parity 4-tab cockpit:
- *   - Overview: NeedsYou banner, concise Goal card, collapsible "X of Y tasks done"
- *     accordion (+ active file locks), grouped Workstream cards with green/amber/red
- *     progress bars & inline drilldown, and "The team" preview cards;
- *   - Board: dark search & custom filter popover (no native <select>), resolved
- *     @sender -> @recipient headers, #seq · time, safe markdown rendering, and
- *     explicit expand/collapse + clean Reply footer;
- *   - Members: full-width TEAM + collapsible RETIRED cards with role-coded SVG
- *     avatars, full readable @name, objective, model, #seq, last-message preview,
- *     and smooth full-width Conversation Drawer on click;
- *   - Graph: Hive hex cluster / Mentions flow / interactive Timeline Scrubber.
+ * One contribution: `composer.top` (+ palette, keybind, composer action & middleware).
+ * Event-driven WS (`hello` / `patch` / `lane_delta` / `heartbeat`) + Gateway `ctx.onEvent`
+ * + SSE `/events` fallback with structural reference-preserving reconciliation and
+ * Hermes-native live member session streaming (`Live Session` | `Board Posts`).
  */
 
-import {
+import * as SdkNs from '@hermes/plugin-sdk'
+import { Component, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+const {
   atom,
   PanelEmpty,
   PALETTE_AREA,
@@ -31,35 +24,33 @@ import {
   usePluginI18n,
   useQuery,
   useValue
-} from '@hermes/plugin-sdk'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { jsx, jsxs } from 'react/jsx-runtime'
+} = SdkNs
 
-const useSafeLayoutEffect = typeof window !== 'undefined' && typeof document !== 'undefined' ? useLayoutEffect : useEffect
+const SdkQueryClient = SdkNs.queryClient || null
+const SdkMessageTextContent = SdkNs.MessageTextContent || null
+const SdkGlyphSpinner = SdkNs.GlyphSpinner || null
+const SdkDisclosureCaret = SdkNs.DisclosureCaret || null
+const SdkCopyButton = SdkNs.CopyButton || null
 
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
   typeof window.matchMedia === 'function' &&
   window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
-// JSX children given as an array need keys; this stamps them in one place.
-const K = (...items) =>
-  items
-    .flat()
-    .filter(item => item !== null && item !== undefined && item !== false)
-    .map((item, index) =>
-      item && typeof item === 'object' ? { ...item, key: item.key ?? `hsw-${index}` } : item
-    )
-
 const ID = 'hermes-swarm'
 const WS_PATH = '/ws'
 const EVENTS_PATH = '/events'
 const STATE_MS = 4000
 const STATE_SLOW_MS = 20000
-const STREAM_FALLBACK_MS = 12000
-const LANE_MS = 8000
-const FEED_LIMIT = 60
+const STREAM_FALLBACK_MS = 25000
+const TELEMETRY_STREAM_MS = 25000
+const WS_FALLBACK_PROBE_MS = 3500
+const LANE_MS = 10000
+const LANE_LIVE_MS = 22000
+const FEED_LIMIT = 80
 const MD_CACHE_MAX = 250
+const STREAM_MAX_CHARS = 16000
+const STREAM_MAX_SESSIONS = 32
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 180
@@ -68,7 +59,354 @@ const MAX_FRACTION = 0.72
 
 const TABS = ['overview', 'board', 'members', 'graph']
 
+const createMiniStore = initial => {
+  let current = initial
+  const subs = new Set()
+  return {
+    get: () => current,
+    set: next => {
+      if (Object.is(current, next)) return
+      current = next
+      for (const fn of subs) {
+        try {
+          fn()
+        } catch {
+          /* isolate subscriber */
+        }
+      }
+    },
+    subscribe: fn => {
+      subs.add(fn)
+      return () => subs.delete(fn)
+    }
+  }
+}
+
 const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {} })
+const $liveStreams = createMiniStore({})
+const $swarmStatus = createMiniStore({})
+const startedAtByKey = new Map()
+const txCacheByKey = new Map()
+const laneSyncListeners = new Map()
+const boardFallbackListeners = new Set()
+
+const tailCap = (text, limit = STREAM_MAX_CHARS) => {
+  const s = String(text || '')
+  return s.length <= limit ? s : s.slice(-limit)
+}
+
+const rememberStartedAt = (key, explicitSec = 0) => {
+  if (!key) return Date.now() / 1000
+  const numExplicit = Number(explicitSec) || 0
+  const existing = startedAtByKey.get(key)
+  if (existing) {
+    if (numExplicit > 0 && numExplicit < existing) {
+      startedAtByKey.set(key, numExplicit)
+      return numExplicit
+    }
+    return existing
+  }
+  const ts = numExplicit > 0 ? numExplicit : Date.now() / 1000
+  if (startedAtByKey.size >= 500) {
+    const oldest = startedAtByKey.keys().next().value
+    if (oldest !== undefined) startedAtByKey.delete(oldest)
+  }
+  startedAtByKey.set(key, ts)
+  return ts
+}
+
+const shallowEqObj = (a, b) => {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  const ka = Object.keys(a)
+  const kb = Object.keys(b)
+  if (ka.length !== kb.length) return false
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i]
+    if (a[k] !== b[k]) {
+      const va = a[k]
+      const vb = b[k]
+      if (!va || !vb || typeof va !== 'object' || JSON.stringify(va) !== JSON.stringify(vb)) return false
+    }
+  }
+  return true
+}
+
+const reuseArrayItems = (prevArr, nextArr, keyFn) => {
+  if (!Array.isArray(nextArr)) return nextArr
+  if (!Array.isArray(prevArr) || !prevArr.length) return nextArr
+  const byKey = new Map()
+  for (let i = 0; i < prevArr.length; i++) {
+    const it = prevArr[i]
+    if (it && typeof it === 'object') byKey.set(keyFn(it, i), it)
+  }
+  let changed = prevArr.length !== nextArr.length
+  const out = nextArr.map((it, i) => {
+    if (!it || typeof it !== 'object') {
+      if (prevArr[i] !== it) changed = true
+      return it
+    }
+    const old = byKey.get(keyFn(it, i))
+    if (old && shallowEqObj(old, it)) return old
+    changed = true
+    return it
+  })
+  return changed ? out : prevArr
+}
+
+const reconcileStateData = (prev, next) => {
+  if (!next || typeof next !== 'object') return next
+  if (!prev || typeof prev !== 'object' || !prev.ok || !next.ok) return next
+  const out = { ...next }
+  const prevRevs = prev.slice_revs || {}
+  const nextRevs = next.slice_revs || {}
+  if (prevRevs.overview && prevRevs.overview === nextRevs.overview) {
+    if (prev.overview) out.overview = prev.overview
+    if (prev.awaiting) out.awaiting = prev.awaiting
+    if (prev.steps) out.steps = prev.steps
+    if (prev.claims) out.claims = prev.claims
+    if (prev.artifacts) out.artifacts = prev.artifacts
+    if (prev.scopes_tree) out.scopes_tree = prev.scopes_tree
+    if (prev.active_scope) out.active_scope = prev.active_scope
+  }
+  if (prevRevs.board && prevRevs.board === nextRevs.board && prev.messages) {
+    out.messages = prev.messages
+  } else if (Array.isArray(next.messages) && Array.isArray(prev.messages)) {
+    out.messages = reuseArrayItems(prev.messages, next.messages, m => String(m.db_id || m.board_seq || m.seq))
+  }
+  if (prevRevs.members && prevRevs.members === nextRevs.members && prevRevs.activity === nextRevs.activity && prev.members) {
+    out.members = prev.members
+  } else if (Array.isArray(next.members) && Array.isArray(prev.members)) {
+    out.members = reuseArrayItems(prev.members, next.members, m => String(m.session || m.name || ''))
+  }
+  if (prevRevs.graph && prevRevs.graph === nextRevs.graph && prev.graph) {
+    out.graph = prev.graph
+  }
+  return out
+}
+
+const mergeStatePatch = (prev, patch) => {
+  if (!prev || typeof prev !== 'object' || !prev.ok || !patch || !patch.data) return null
+  const merged = {
+    ...prev,
+    ...(patch.data || {}),
+    rev: patch.rev ?? prev.rev,
+    live_rev: patch.live_rev ?? prev.live_rev,
+    slice_revs: patch.slice_revs || prev.slice_revs
+  }
+  if (Array.isArray(merged.members) && Array.isArray(prev.members) && merged.members !== prev.members) {
+    merged.members = reuseArrayItems(prev.members, merged.members, m => String(m.session || m.name || ''))
+  }
+  if (Array.isArray(merged.messages) && Array.isArray(prev.messages) && merged.messages !== prev.messages) {
+    merged.messages = reuseArrayItems(prev.messages, merged.messages, m => String(m.db_id || m.board_seq || m.seq))
+  }
+  return merged
+}
+
+const clearedTsBySid = new Map()
+
+const markStreamCleared = (sid, tsSec = 0) => {
+  if (!sid) return
+  const t = Number(tsSec) || Date.now() / 1000
+  if (clearedTsBySid.size >= 64) {
+    const oldest = clearedTsBySid.keys().next().value
+    if (oldest !== undefined) clearedTsBySid.delete(oldest)
+  }
+  clearedTsBySid.set(sid, Math.max(clearedTsBySid.get(sid) || 0, t))
+}
+
+const syncLiveStreamsFromMembers = members => {
+  if (!Array.isArray(members) || !members.length) return
+  const cur = $liveStreams.get()
+  let next = null
+  for (const m of members) {
+    if (!m || !m.session) continue
+    const sid = String(m.session)
+    const snap = m.live_stream
+    const clearedTs = clearedTsBySid.get(sid) || 0
+    if (snap && typeof snap === 'object') {
+      const snapTs = Number(snap.updated_ts || 0)
+      if (clearedTs > 0 && snapTs <= clearedTs) continue
+      if (clearedTs > 0 && snapTs > clearedTs) clearedTsBySid.delete(sid)
+      const prev = (next || cur)[sid]
+      if (!prev || snapTs >= Number(prev.updated_ts || 0)) {
+        if (!next) next = { ...cur }
+        next[sid] = snap
+      }
+    } else if (cur[sid] && String(m.state || '').toLowerCase() !== 'active') {
+      if (!next) next = { ...cur }
+      delete next[sid]
+    }
+  }
+  if (next) $liveStreams.set(pruneMapObj(next, STREAM_MAX_SESSIONS))
+}
+
+const pruneMapObj = (obj, maxEntries) => {
+  const keys = Object.keys(obj)
+  if (keys.length <= maxEntries) return obj
+  keys.sort((a, b) => Number((obj[a] && obj[a].updated_ts) || 0) - Number((obj[b] && obj[b].updated_ts) || 0))
+  const drop = keys.length - maxEntries
+  const out = { ...obj }
+  for (let i = 0; i < drop; i++) delete out[keys[i]]
+  return out
+}
+
+const applyLiveStreamEvent = (evtName, payload) => {
+  const sid = String((payload && payload.session_id) || '').trim()
+  if (!sid) return
+  const nowSec = Number(payload && payload.ts) || Date.now() / 1000
+  const cur = $liveStreams.get()
+  if (evtName === 'stream.clear') {
+    markStreamCleared(sid, nowSec)
+    if (cur[sid]) {
+      const next = { ...cur }
+      delete next[sid]
+      $liveStreams.set(next)
+    }
+    const notify = laneSyncListeners.get(sid)
+    if (notify) notify()
+    return
+  }
+  const prevCleared = clearedTsBySid.get(sid) || 0
+  if (prevCleared > 0) {
+    if (nowSec + 0.05 < prevCleared) return
+    clearedTsBySid.delete(sid)
+  }
+  const prev = cur[sid] || {
+    session_id: sid,
+    root_swarm_id: String((payload && payload.root_swarm_id) || ''),
+    scope_id: String((payload && payload.scope_id) || ''),
+    phase: 'thinking',
+    thinking_text: '',
+    thinking_started_ts: 0,
+    assistant_draft: '',
+    active_tools: {},
+    recent_tools: [],
+    turn_started_ts: Number(payload && payload.turn_started_ts) || nowSec,
+    updated_ts: nowSec
+  }
+  const nextEntry = {
+    ...prev,
+    active_tools: { ...(prev.active_tools || {}) },
+    recent_tools: [...(prev.recent_tools || [])],
+    updated_ts: nowSec
+  }
+  if (evtName === 'reasoning.delta' || evtName === 'thinking.delta') {
+    const chunk = String((payload && payload.delta) || '')
+    const append = payload && payload.append !== false
+    nextEntry.thinking_text = tailCap(append ? (prev.thinking_text || '') + chunk : chunk)
+    nextEntry.thinking_started_ts = Number(payload && payload.thinking_started_ts) || prev.thinking_started_ts || nowSec
+    nextEntry.turn_started_ts = Number(payload && payload.turn_started_ts) || prev.turn_started_ts || nowSec
+    if (!Object.keys(nextEntry.active_tools).length) nextEntry.phase = (payload && payload.phase) || 'thinking'
+  } else if (evtName === 'stream.delta') {
+    const chunk = String((payload && payload.delta) || '')
+    const append = payload && payload.append !== false
+    nextEntry.assistant_draft = tailCap(append ? (prev.assistant_draft || '') + chunk : chunk)
+    nextEntry.turn_started_ts = Number(payload && payload.turn_started_ts) || prev.turn_started_ts || nowSec
+    if (!Object.keys(nextEntry.active_tools).length) nextEntry.phase = (payload && payload.phase) || 'streaming'
+  } else if (evtName === 'tool.start') {
+    const tid = String((payload && payload.tool_call_id) || '') || `t-${Math.round(nowSec * 1000)}`
+    nextEntry.active_tools[tid] = {
+      tool_call_id: tid,
+      tool_name: String((payload && payload.tool_name) || ''),
+      emoji: String((payload && payload.emoji) || ''),
+      label: String((payload && (payload.label || payload.tool_name)) || 'Running tool'),
+      args_preview: String((payload && payload.args_preview) || '').slice(0, 240),
+      started_ts: Number(payload && payload.started_ts) || nowSec
+    }
+    nextEntry.phase = 'tool_running'
+  } else if (evtName === 'tool.complete') {
+    const tid = String((payload && payload.tool_call_id) || '')
+    const prevTool = (tid && nextEntry.active_tools[tid]) || {}
+    if (tid) delete nextEntry.active_tools[tid]
+    const doneEntry = {
+      ...prevTool,
+      tool_call_id: tid || prevTool.tool_call_id || '',
+      tool_name: String((payload && payload.tool_name) || prevTool.tool_name || ''),
+      emoji: String((payload && payload.emoji) || prevTool.emoji || ''),
+      label: String((payload && payload.label) || prevTool.label || ''),
+      args_preview: String((payload && payload.args_preview) || prevTool.args_preview || ''),
+      started_ts: Number((payload && payload.started_ts) || prevTool.started_ts || nowSec),
+      ok: payload ? payload.ok !== false : true,
+      duration_s: Number(payload && payload.duration_s) || 0,
+      ended_ts: Number(payload && payload.ended_ts) || nowSec
+    }
+    const filteredRecent = nextEntry.recent_tools.filter(rt => !doneEntry.tool_call_id || rt.tool_call_id !== doneEntry.tool_call_id)
+    filteredRecent.push(doneEntry)
+    nextEntry.recent_tools = filteredRecent.slice(-8)
+    nextEntry.phase = Object.keys(nextEntry.active_tools).length ? 'tool_running' : (payload && payload.phase) || 'awaiting_tool'
+    const notify = laneSyncListeners.get(sid)
+    if (notify) notify()
+  } else {
+    return
+  }
+  $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, STREAM_MAX_SESSIONS))
+}
+
+const setLiveStreamSnapshot = (sessionId, snap) => {
+  const sid = String(sessionId || '').trim()
+  if (!sid) return
+  const cur = $liveStreams.get()
+  if (!snap || typeof snap !== 'object') {
+    markStreamCleared(sid)
+    if (cur[sid]) {
+      const next = { ...cur }
+      delete next[sid]
+      $liveStreams.set(next)
+    }
+    return
+  }
+  const snapTs = Number(snap.updated_ts || 0)
+  const clearedTs = clearedTsBySid.get(sid) || 0
+  if (clearedTs > 0 && snapTs <= clearedTs) return
+  clearedTsBySid.delete(sid)
+  $liveStreams.set(pruneMapObj({ ...cur, [sid]: snap }, STREAM_MAX_SESSIONS))
+}
+
+const mergeTranscriptData = (prev, next, fallbackKey = '') => {
+  if (!next || typeof next !== 'object') return prev
+  if (next.ok === false) return next
+  const nextItems = Array.isArray(next.items) ? next.items.slice() : []
+  nextItems.sort((a, b) => (Number(a && a.id) || 0) - (Number(b && b.id) || 0))
+  const prevItems = prev && prev.ok && Array.isArray(prev.items) ? prev.items : []
+  const byId = new Map()
+  for (const it of prevItems) if (it && it.id != null) byId.set(Number(it.id), it)
+  for (const it of nextItems) if (it && it.id != null) byId.set(Number(it.id), it)
+  const mergedItems = byId.size ? [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id)) : nextItems
+  const capped = mergedItems.length > 200 ? mergedItems.slice(-200) : mergedItems
+  const maxItemId = capped.length ? Number(capped[capped.length - 1].id) || 0 : 0
+  const head = Math.max(Number((prev && prev.head) || 0), Number(next.head || 0), maxItemId)
+  const merged = { ...(prev && prev.ok ? prev : {}), ...next, items: capped, head, count: capped.length }
+  if (fallbackKey) {
+    if (txCacheByKey.size >= 24) {
+      const oldest = txCacheByKey.keys().next().value
+      if (oldest !== undefined) txCacheByKey.delete(oldest)
+    }
+    txCacheByKey.set(fallbackKey, merged)
+  }
+  return merged
+}
+
+function useMemberLiveStream(sessionId, tipSessionId, fallbackSnap) {
+  const streams = useSyncExternalStore($liveStreams.subscribe, $liveStreams.get, $liveStreams.get)
+  const clearedTs = Math.max(
+    sessionId ? clearedTsBySid.get(sessionId) || 0 : 0,
+    tipSessionId ? clearedTsBySid.get(tipSessionId) || 0 : 0
+  )
+  const aRaw = sessionId ? streams[sessionId] : null
+  const bRaw = tipSessionId && tipSessionId !== sessionId ? streams[tipSessionId] : null
+  const a = aRaw && clearedTs > 0 && Number(aRaw.updated_ts || 0) <= clearedTs ? null : aRaw
+  const b = bRaw && clearedTs > 0 && Number(bRaw.updated_ts || 0) <= clearedTs ? null : bRaw
+  const pick = a && b ? ((Number(b.updated_ts) || 0) > (Number(a.updated_ts) || 0) ? b : a) : a || b || null
+  const validFallback =
+    fallbackSnap && typeof fallbackSnap === 'object' && !(clearedTs > 0 && Number(fallbackSnap.updated_ts || 0) <= clearedTs)
+      ? fallbackSnap
+      : null
+  if (pick && validFallback) {
+    return (Number(pick.updated_ts) || 0) >= (Number(validFallback.updated_ts) || 0) ? pick : validFallback
+  }
+  return pick || validFallback || null
+}
 
 // Older persisted blobs may predate a key; read through defaults, never index raw.
 const uiAt = (ui, key, field) => (ui && ui[field] && ui[field][key]) || undefined
@@ -162,6 +500,7 @@ const isParkedState = state => ['waiting', 'idle', 'sleeping'].includes(String(s
 const isWorkingState = state => ['active', 'working'].includes(String(state || '').toLowerCase())
 
 const toneOf = m => {
+  if (isRetiredMember(m)) return 'muted'
   const ds = String((m && m.display_state) || '').toLowerCase()
   if (ds && TONE[ds]) return TONE[ds]
   const s = String((m && (m.state || m.status)) || '').toLowerCase()
@@ -193,6 +532,34 @@ function StateDot({ m, state, className = '', title = '' }) {
   })
 }
 
+const cleanHandle = v => String(v || '').trim().replace(/^@+/, '')
+
+const clipText = (s, max = 52) => {
+  const txt = String(s || '').replace(/\s+/g, ' ').trim()
+  if (!txt || txt.length <= max) return txt
+  return `${txt.slice(0, max - 1).trimEnd()}…`
+}
+
+const kindLabel = (t, kind) => {
+  const k = String(kind || 'info').toLowerCase()
+  if (k === 'steer') return t('feed.kindSteer')
+  if (k === 'need_decision') return t('feed.kindDecision')
+  if (k === 'verdict_pass') return t('feed.kindPass')
+  if (k === 'verdict_fail') return t('feed.kindFail')
+  if (k === 'verdict') return t('feed.kindVerdict')
+  return t('feed.kindInfo')
+}
+
+const statusLabel = (t, runSt) => {
+  const s = String(runSt || 'empty').toLowerCase()
+  if (s === 'running') return t('foot.statusRunning')
+  if (s === 'idle') return t('foot.statusIdle')
+  if (s === 'done') return t('foot.statusDone')
+  if (s === 'closed') return t('foot.statusClosed')
+  if (s === 'empty') return t('foot.statusEmpty')
+  return t('foot.status', runSt)
+}
+
 const stateWord = (t, m) => {
   const ds = String((m && m.display_state) || '').toLowerCase()
   const state = String((m && m.state) || '').toLowerCase()
@@ -200,7 +567,7 @@ const stateWord = (t, m) => {
   if (ds === 'retired' || status === 'departed' || state === 'retired') return t('state.departed')
   if (ds === 'error' || state === 'error') return t('state.error')
   if (ds === 'working' || state === 'active' || state === 'working') return t('state.active')
-  if (ds === 'waiting_escalation') return t('state.waiting')
+  if (ds === 'waiting_escalation') return t('state.needsReply')
   if (ds === 'waiting' || isParkedState(state)) return t('state.waiting')
   if (status === 'done' || state === 'done') return t('state.done')
   if (state === 'blocked') return t('state.blocked')
@@ -220,7 +587,7 @@ const normalizeAvatarRole = (explicit, roleProfile, name) => {
   const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase()
   if (/\b(coordinator|primary|orchestrator)\b/.test(combined)) return 'coordinator'
   if (/\b(lead|architect|manager|cto)\b/.test(combined)) return 'lead'
-  if (/\b(briefer|brief|planner|research)\b/.test(combined)) return 'briefer'
+  if (/\b(briefer|brief|planner|research|strategist|librarian|curator|inspector|forensics)\b/.test(combined)) return 'briefer'
   if (/\b(verifier|verify|tester|qa|audit|skeptic|review)\b/.test(combined)) return 'verifier'
   if (/\b(documenter|doc|docs|readme|writer)\b/.test(combined)) return 'documenter'
   if (/\b(refinery|merge|integrat)\b/.test(combined)) return 'refinery'
@@ -269,71 +636,71 @@ function RoleAvatarGlyph({ role }) {
   if (role === 'coordinator') {
     return jsxs('svg', {
       ...props,
-      children: K(
-        jsx('path', { d: 'M4 17h16l-1.5-8.5-4.2 3.5L12 6l-2.3 6-4.2-3.5L4 17z' }),
-        jsx('path', { d: 'M6 20h12' })
-      )
+      children: [
+        jsx('path', { d: 'M4 17h16l-1.5-8.5-4.2 3.5L12 6l-2.3 6-4.2-3.5L4 17z' }, 'p1'),
+        jsx('path', { d: 'M6 20h12' }, 'p2')
+      ]
     })
   }
   if (role === 'lead') {
     return jsxs('svg', {
       ...props,
-      children: K(
-        jsx('circle', { cx: '12', cy: '12', r: '8.5' }),
-        jsx('polygon', { points: '14.8 9.2 13 13 9.2 14.8 11 11 14.8 9.2' })
-      )
+      children: [
+        jsx('circle', { cx: '12', cy: '12', r: '8.5' }, 'c1'),
+        jsx('polygon', { points: '14.8 9.2 13 13 9.2 14.8 11 11 14.8 9.2' }, 'poly1')
+      ]
     })
   }
   if (role === 'briefer') {
     return jsxs('svg', {
       ...props,
-      children: K(
-        jsx('path', { d: 'M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z' }),
-        jsx('path', { d: 'M18 16v5' }),
-        jsx('path', { d: 'M15.5 18.5h5' })
-      )
+      children: [
+        jsx('path', { d: 'M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z' }, 'p1'),
+        jsx('path', { d: 'M18 16v5' }, 'p2'),
+        jsx('path', { d: 'M15.5 18.5h5' }, 'p3')
+      ]
     })
   }
   if (role === 'verifier') {
     return jsxs('svg', {
       ...props,
-      children: K(
-        jsx('path', { d: 'M12 3l7 3v5.5c0 4.5-3 8.1-7 9.5-4-1.4-7-5-7-9.5V6l7-3z' }),
-        jsx('path', { d: 'M9 12.2l2.1 2.1 4-4.1' })
-      )
+      children: [
+        jsx('path', { d: 'M12 3l7 3v5.5c0 4.5-3 8.1-7 9.5-4-1.4-7-5-7-9.5V6l7-3z' }, 'p1'),
+        jsx('path', { d: 'M9 12.2l2.1 2.1 4-4.1' }, 'p2')
+      ]
     })
   }
   if (role === 'documenter') {
     return jsxs('svg', {
       ...props,
-      children: K(
-        jsx('path', { d: 'M7 3h7l5 5v13H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z' }),
-        jsx('path', { d: 'M14 3v5h5' }),
-        jsx('path', { d: 'M9 13h6' }),
-        jsx('path', { d: 'M9 17h4' })
-      )
+      children: [
+        jsx('path', { d: 'M7 3h7l5 5v13H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z' }, 'p1'),
+        jsx('path', { d: 'M14 3v5h5' }, 'p2'),
+        jsx('path', { d: 'M9 13h6' }, 'p3'),
+        jsx('path', { d: 'M9 17h4' }, 'p4')
+      ]
     })
   }
   if (role === 'refinery') {
     return jsxs('svg', {
       ...props,
-      children: K(
-        jsx('circle', { cx: '7', cy: '6', r: '2.2' }),
-        jsx('circle', { cx: '17', cy: '8', r: '2.2' }),
-        jsx('circle', { cx: '7', cy: '18', r: '2.2' }),
-        jsx('path', { d: 'M7 8.2v7.6' }),
-        jsx('path', { d: 'M17 10.2c0 3.5-3 4.3-10 4.3' })
-      )
+      children: [
+        jsx('circle', { cx: '7', cy: '6', r: '2.2' }, 'c1'),
+        jsx('circle', { cx: '17', cy: '8', r: '2.2' }, 'c2'),
+        jsx('circle', { cx: '7', cy: '18', r: '2.2' }, 'c3'),
+        jsx('path', { d: 'M7 8.2v7.6' }, 'p1'),
+        jsx('path', { d: 'M17 10.2c0 3.5-3 4.3-10 4.3' }, 'p2')
+      ]
     })
   }
   // coder (default)
   return jsxs('svg', {
     ...props,
-    children: K(
-      jsx('path', { d: 'M8.5 8L4.5 12l4 4' }),
-      jsx('path', { d: 'M15.5 8l4 4-4 4' }),
-      jsx('path', { d: 'M13.2 6.5l-2.4 11' })
-    )
+    children: [
+      jsx('path', { d: 'M8.5 8L4.5 12l4 4' }, 'p1'),
+      jsx('path', { d: 'M15.5 8l4 4-4 4' }, 'p2'),
+      jsx('path', { d: 'M13.2 6.5l-2.4 11' }, 'p3')
+    ]
   })
 }
 
@@ -584,15 +951,48 @@ function ActivityIcon({ kind }) {
   })
 }
 
+const formatElapsed = secs => {
+  const s = Math.max(0, Number(secs) || 0)
+  if (s < 60) return `${s.toFixed(1)}s`
+  const m = Math.floor(s / 60)
+  const rem = Math.round(s % 60)
+  return `${m}m ${String(rem).padStart(2, '0')}s`
+}
+
+const LiveElapsedTimer = memo(function LiveElapsedTimer({ startedTs, active = true, durationS = 0, className = '' }) {
+  const fixedDur = Number(durationS) || 0
+  const startSec = Number(startedTs) || 0
+  const computeNow = () => (fixedDur > 0 ? fixedDur : startSec > 0 ? Math.max(0, Date.now() / 1000 - startSec) : 0)
+  const [elapsed, setElapsed] = useState(computeNow)
+
+  useEffect(() => {
+    setElapsed(computeNow())
+    if (!active || fixedDur > 0 || startSec <= 0 || typeof window === 'undefined') return undefined
+    const stepMs = prefersReducedMotion() ? 1000 : 250
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      setElapsed(Math.max(0, Date.now() / 1000 - startSec))
+    }, stepMs)
+    return () => clearInterval(id)
+  }, [active, fixedDur, startSec])
+
+  if (fixedDur <= 0 && startSec <= 0) return null
+  return jsx('span', { className: cn('hsw-elapsed', className), children: formatElapsed(elapsed) })
+})
+
 const LiveActivityPill = memo(function LiveActivityPill({ activity, working }) {
   if (!activity || !activity.label) return null
   const kind = String(activity.kind || 'think').toLowerCase()
+  const sinceTs = Number(activity.since_ts) || 0
   return jsxs('span', {
     className: cn('hsw-activity-pill', `is-${kind}`),
     title: activity.detail || activity.label,
     children: [
       jsx(ActivityIcon, { kind }, 'ico'),
       jsx('span', { className: 'hsw-activity-label', children: activity.label }, 'lbl'),
+      working && sinceTs > 0
+        ? jsx(LiveElapsedTimer, { startedTs: sinceTs, active: true, className: 'hsw-act-elapsed' }, 'tm')
+        : null,
       working
         ? jsxs(
             'span',
@@ -612,153 +1012,464 @@ const LiveActivityPill = memo(function LiveActivityPill({ activity, working }) {
   })
 })
 
-function useCountUp(target, durationMs = 450) {
-  const numTarget = Number(target) || 0
-  const [state, setState] = useState(() => ({ display: numTarget, delta: 0, bumpId: 0 }))
-  const prevRef = useRef(numTarget)
+const MAX_ABSORB_CHIPS = 4
+const ABSORB_IMPACT_MS = 285
+const ABSORB_CHIP_LIFE_MS = 400
+const ABSORB_COUNT_MS = 320
+const ABSORB_FLASH_COOLDOWN_MS = 340
+const ABSORB_STAGGER_X = [0, -10, 10, -5]
+const quantizeCents = v => Math.round((Number(v) || 0) * 100)
 
-  useEffect(() => {
-    const prev = prevRef.current
-    if (prev === numTarget) return undefined
-    prevRef.current = numTarget
-    const diff = numTarget - prev
-
-    if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function' || prefersReducedMotion()) {
-      setState(s => ({
-        display: numTarget,
-        delta: diff > 0 ? diff : 0,
-        bumpId: diff > 0 ? s.bumpId + 1 : s.bumpId
-      }))
-      return undefined
-    }
-
-    let rafId = 0
-    let clearTimer = 0
-    const startTs = typeof performance !== 'undefined' ? performance.now() : Date.now()
-
-    setState(s => ({
-      display: prev,
-      delta: diff > 0 ? diff : 0,
-      bumpId: diff > 0 ? s.bumpId + 1 : s.bumpId
-    }))
-
-    if (diff > 0) {
-      clearTimer = setTimeout(() => {
-        setState(s => (s.delta ? { ...s, delta: 0 } : s))
-      }, 1050)
-    }
-
-    const tick = now => {
-      const elapsed = (typeof now === 'number' ? now : Date.now()) - startTs
-      const progress = Math.min(1, elapsed / durationMs)
-      const eased = 1 - (1 - progress) ** 3
-      const nextVal = prev + diff * eased
-      setState(s => ({ ...s, display: progress >= 1 ? numTarget : nextVal }))
-      if (progress < 1) rafId = requestAnimationFrame(tick)
-    }
-    rafId = requestAnimationFrame(tick)
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId)
-      if (clearTimer) clearTimeout(clearTimer)
-    }
-  }, [numTarget, durationMs])
-
-  return state
+function useZeroOrigin(val) {
+  const n = Number(val) || 0
+  const sawZeroRef = useRef(n === 0)
+  const originRef = useRef(null)
+  if (n === 0) {
+    sawZeroRef.current = true
+    originRef.current = null
+  } else if (sawZeroRef.current) {
+    originRef.current = 0
+    sawZeroRef.current = false
+  }
+  return originRef.current
 }
 
-const FootMetric = memo(function FootMetric({ rawValue, format, deltaFormat, tone = 'neutral', className = '' }) {
-  const { display, delta, bumpId } = useCountUp(rawValue, 450)
-  const [bumping, setBumping] = useState(false)
+const AbsorbMetric = memo(function AbsorbMetric({
+  rawValue,
+  format,
+  deltaFormat,
+  quantize = Math.round,
+  tone = 'neutral',
+  gainTone = 'good',
+  dropTone = 'warn',
+  bidirectional = false,
+  placement = 'above',
+  animate = true,
+  animateFrom = null,
+  minCh = 0,
+  title = '',
+  className = ''
+}) {
+  const qTarget = quantize(Number(rawValue) || 0)
+  const initial = animateFrom != null ? quantize(Number(animateFrom) || 0) : qTarget
+  const [display, setDisplay] = useState(initial)
+  const [chips, setChips] = useState([])
+  const [impact, setImpact] = useState({ seq: 0, tone })
+
+  const displayRef = useRef(initial)
+  const dispatchedRef = useRef(initial)
+  const rafRef = useRef(0)
+  const timersRef = useRef(new Set())
+  const nextIdRef = useRef(1)
+  const lastFlashTsRef = useRef(0)
+
+  const runCountUp = useCallback((toVal, ms) => {
+    if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+    const fromVal = displayRef.current
+    if (fromVal === toVal || typeof requestAnimationFrame !== 'function' || prefersReducedMotion()) {
+      displayRef.current = toVal
+      setDisplay(toVal)
+      return
+    }
+    const startTs = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const tick = now => {
+      const p = Math.min(1, ((typeof now === 'number' ? now : Date.now()) - startTs) / ms)
+      const val = p >= 1 ? toVal : fromVal + (toVal - fromVal) * (1 - (1 - p) ** 3)
+      displayRef.current = val
+      setDisplay(val)
+      if (p < 1) rafRef.current = requestAnimationFrame(tick)
+    }
+    rafRef.current = requestAnimationFrame(tick)
+  }, [])
+
+  useEffect(
+    () => () => {
+      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+      for (const id of timersRef.current) clearTimeout(id)
+      timersRef.current.clear()
+    },
+    []
+  )
 
   useEffect(() => {
-    if (!bumpId || prefersReducedMotion()) return undefined
-    setBumping(true)
-    const timer = setTimeout(() => setBumping(false), 600)
-    return () => clearTimeout(timer)
-  }, [bumpId])
+    const prev = dispatchedRef.current
+    if (prev === qTarget) return
+    dispatchedRef.current = qTarget
+    const diff = qTarget - prev
 
+    if (!animate || typeof window === 'undefined' || prefersReducedMotion() || (diff < 0 && !bidirectional)) {
+      displayRef.current = qTarget
+      setDisplay(qTarget)
+      return
+    }
+
+    const chipTone = diff > 0 ? gainTone : dropTone
+    const absD = Math.abs(diff)
+    const fmt = deltaFormat ? deltaFormat(absD, diff) : num(absD)
+    if (fmt === '' || fmt === null || fmt === undefined) {
+      displayRef.current = qTarget
+      setDisplay(qTarget)
+      return
+    }
+
+    const id = nextIdRef.current++
+    const chip = {
+      id,
+      text: `${diff > 0 ? '+' : '-'}${fmt}`,
+      tone: chipTone,
+      dx: ABSORB_STAGGER_X[id % ABSORB_STAGGER_X.length]
+    }
+    setChips(cur => [...cur.slice(-(MAX_ABSORB_CHIPS - 1)), chip])
+
+    const tImpact = setTimeout(() => {
+      timersRef.current.delete(tImpact)
+      runCountUp(qTarget, ABSORB_COUNT_MS)
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      if (now - lastFlashTsRef.current >= ABSORB_FLASH_COOLDOWN_MS) {
+        lastFlashTsRef.current = now
+        setImpact(s => ({ seq: s.seq + 1, tone: chipTone }))
+      }
+    }, ABSORB_IMPACT_MS)
+
+    const tClear = setTimeout(() => {
+      timersRef.current.delete(tClear)
+      setChips(cur => cur.filter(c => c.id !== id))
+    }, ABSORB_CHIP_LIFE_MS)
+
+    timersRef.current.add(tImpact)
+    timersRef.current.add(tClear)
+  }, [qTarget, animate, bidirectional, gainTone, dropTone, deltaFormat, runCountUp])
+
+  const impClass = impact.seq ? (impact.seq % 2 === 1 ? 'is-impact-a' : 'is-impact-b') : ''
   return jsxs('span', {
-    className: cn('hsw-stat-wrap', `is-${tone}`, bumping && 'is-bump', className),
+    className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impClass && `is-imp-${impact.tone}`, impClass, className),
+    title: title || undefined,
     children: [
-      jsx('span', { className: 'hsw-stat-val', children: format(display) }, 'val'),
-      delta > 0
-        ? jsx(
-            'span',
-            {
-              className: 'hsw-stat-delta',
-              'aria-hidden': 'true',
-              children: `+${deltaFormat ? deltaFormat(delta) : num(delta)}`
-            },
-            `d-${bumpId}`
-          )
-        : null
+      jsx(
+        'span',
+        {
+          className: 'hsw-stat-val hsw-absorb-val',
+          style: minCh ? { minWidth: `${minCh}ch`, textAlign: 'right' } : undefined,
+          children: format(display)
+        },
+        'val'
+      ),
+      ...chips.map(c =>
+        jsx(
+          'span',
+          {
+            className: cn('hsw-stat-delta hsw-absorb-chip', `is-tone-${c.tone}`),
+            style: { '--hsw-dx': `${c.dx}px` },
+            'aria-hidden': 'true',
+            children: c.text
+          },
+          `c-${c.id}`
+        )
+      )
     ]
   })
 })
 
+const DualAbsorbMetric = memo(function DualAbsorbMetric({
+  primary,
+  secondary,
+  format,
+  primaryDeltaFormat,
+  secondaryDeltaFormat,
+  tone = 'neutral',
+  primaryGainTone = 'good',
+  primaryDropTone = 'warn',
+  secondaryGainTone = 'info',
+  bidirectional = false,
+  placement = 'above',
+  animate = true,
+  title = '',
+  className = ''
+}) {
+  const qA = Math.round(Number(primary) || 0)
+  const qB = Math.round(Number(secondary) || 0)
+  const [display, setDisplay] = useState({ a: qA, b: qB })
+  const [chips, setChips] = useState([])
+  const [impact, setImpact] = useState({ seq: 0, tone })
+
+  const displayRef = useRef({ a: qA, b: qB })
+  const dispatchedRef = useRef({ a: qA, b: qB })
+  const rafRef = useRef(0)
+  const timersRef = useRef(new Set())
+  const nextIdRef = useRef(1)
+  const lastFlashTsRef = useRef(0)
+
+  const runDualCount = useCallback((toA, toB, ms) => {
+    if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+    const from = displayRef.current
+    if ((from.a === toA && from.b === toB) || typeof requestAnimationFrame !== 'function' || prefersReducedMotion()) {
+      displayRef.current = { a: toA, b: toB }
+      setDisplay({ a: toA, b: toB })
+      return
+    }
+    const startTs = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const tick = now => {
+      const p = Math.min(1, ((typeof now === 'number' ? now : Date.now()) - startTs) / ms)
+      const e = 1 - (1 - p) ** 3
+      const next = p >= 1 ? { a: toA, b: toB } : { a: from.a + (toA - from.a) * e, b: from.b + (toB - from.b) * e }
+      displayRef.current = next
+      setDisplay(next)
+      if (p < 1) rafRef.current = requestAnimationFrame(tick)
+    }
+    rafRef.current = requestAnimationFrame(tick)
+  }, [])
+
+  useEffect(
+    () => () => {
+      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+      for (const id of timersRef.current) clearTimeout(id)
+      timersRef.current.clear()
+    },
+    []
+  )
+
+  useEffect(() => {
+    const prev = dispatchedRef.current
+    const diffA = qA - prev.a
+    const diffB = qB - prev.b
+    if (diffA === 0 && diffB === 0) return
+    dispatchedRef.current = { a: qA, b: qB }
+
+    const canAnimA = diffA > 0 || (bidirectional && diffA < 0)
+    const canAnimB = diffB > 0 || (bidirectional && diffB < 0)
+    if (!animate || typeof window === 'undefined' || prefersReducedMotion() || (!canAnimA && !canAnimB)) {
+      displayRef.current = { a: qA, b: qB }
+      setDisplay({ a: qA, b: qB })
+      return
+    }
+
+    const newChips = []
+    let impTone = tone
+    if (canAnimA && diffA !== 0) {
+      const cTone = diffA > 0 ? primaryGainTone : primaryDropTone
+      impTone = cTone
+      const absA = Math.abs(diffA)
+      const fmtA = primaryDeltaFormat ? primaryDeltaFormat(absA, diffA) : num(absA)
+      if (fmtA !== '' && fmtA !== null && fmtA !== undefined) {
+        const idA = nextIdRef.current++
+        newChips.push({ id: idA, text: `${diffA > 0 ? '+' : '-'}${fmtA}`, tone: cTone, dx: ABSORB_STAGGER_X[idA % ABSORB_STAGGER_X.length] })
+      }
+    }
+    if (canAnimB && diffB !== 0) {
+      const cTone = diffB > 0 ? secondaryGainTone : primaryDropTone
+      if (diffA === 0) impTone = cTone
+      const absB = Math.abs(diffB)
+      const fmtB = secondaryDeltaFormat ? secondaryDeltaFormat(absB, diffB) : num(absB)
+      if (fmtB !== '' && fmtB !== null && fmtB !== undefined) {
+        const idB = nextIdRef.current++
+        newChips.push({ id: idB, text: `${diffB > 0 ? '+' : '-'}${fmtB}`, tone: cTone, dx: ABSORB_STAGGER_X[idB % ABSORB_STAGGER_X.length] })
+      }
+    }
+
+    if (!newChips.length) {
+      displayRef.current = { a: qA, b: qB }
+      setDisplay({ a: qA, b: qB })
+      return
+    }
+
+    const batchIds = new Set(newChips.map(c => c.id))
+    setChips(cur => [...cur, ...newChips].slice(-MAX_ABSORB_CHIPS))
+
+    const tImpact = setTimeout(() => {
+      timersRef.current.delete(tImpact)
+      runDualCount(qA, qB, ABSORB_COUNT_MS)
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      if (now - lastFlashTsRef.current >= ABSORB_FLASH_COOLDOWN_MS) {
+        lastFlashTsRef.current = now
+        setImpact(s => ({ seq: s.seq + 1, tone: impTone }))
+      }
+    }, ABSORB_IMPACT_MS)
+
+    const tClear = setTimeout(() => {
+      timersRef.current.delete(tClear)
+      setChips(cur => cur.filter(c => !batchIds.has(c.id)))
+    }, ABSORB_CHIP_LIFE_MS)
+
+    timersRef.current.add(tImpact)
+    timersRef.current.add(tClear)
+  }, [qA, qB, animate, bidirectional, tone, primaryGainTone, primaryDropTone, secondaryGainTone, primaryDeltaFormat, secondaryDeltaFormat, runDualCount])
+
+  const impClass = impact.seq ? (impact.seq % 2 === 1 ? 'is-impact-a' : 'is-impact-b') : ''
+  return jsxs('span', {
+    className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impClass && `is-imp-${impact.tone}`, impClass, className),
+    title: title || undefined,
+    children: [
+      jsx('span', { className: 'hsw-stat-val hsw-absorb-val', children: format(display.a, display.b) }, 'val'),
+      ...chips.map(c =>
+        jsx(
+          'span',
+          {
+            className: cn('hsw-stat-delta hsw-absorb-chip', `is-tone-${c.tone}`),
+            style: { '--hsw-dx': `${c.dx}px` },
+            'aria-hidden': 'true',
+            children: c.text
+          },
+          `c-${c.id}`
+        )
+      )
+    ]
+  })
+})
+
+const FootMetric = AbsorbMetric
+
 // ── data hooks ─────────────────────────────────────────────────────────────
 
-function useSwarmEvents(ctx, viewer, alive, onHint) {
+function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', watchedSession = '', onPushPatch = null, onLaneDelta = null } = {}) {
   const [live, setLive] = useState(false)
+  const [transport, setTransport] = useState('poll')
   const onHintRef = useRef(onHint)
+  const onPatchRef = useRef(onPushPatch)
+  const onLaneRef = useRef(onLaneDelta)
   onHintRef.current = onHint
+  onPatchRef.current = onPushPatch
+  onLaneRef.current = onLaneDelta
 
   useEffect(() => {
     if (!alive || !viewer || !ctx?.rest) {
       setLive(false)
+      setTransport('poll')
       return undefined
     }
     let closed = false
-    let rafId = 0
-    let pendingMsg = null
+    let wsOpened = false
+    let wsFrameSeen = false
+    let fallbackProbe = null
+    let stream = null
+    let fallbackTimer = null
 
-    const scheduleFlush = () => {
-      if (closed || rafId) return
-      const run = () => {
-        rafId = 0
-        if (closed) return
-        const msg = pendingMsg
-        pendingMsg = null
-        if (onHintRef.current) onHintRef.current(msg)
+    const closeFallbackSse = () => {
+      if (fallbackProbe) {
+        clearTimeout(fallbackProbe)
+        fallbackProbe = null
       }
-      if (typeof requestAnimationFrame === 'function') {
-        rafId = requestAnimationFrame(run)
-      } else {
-        rafId = setTimeout(run, 0)
+      if (stream) {
+        try {
+          stream.close()
+        } catch {
+          /* already gone */
+        }
+        stream = null
       }
     }
 
-    const cancelFlush = () => {
-      if (!rafId) return
-      if (typeof cancelAnimationFrame === 'function' && typeof requestAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId)
-      } else {
-        clearTimeout(rafId)
+    const isHttpOrigin = () =>
+      typeof window !== 'undefined' && /^https?:$/i.test(String((window.location && window.location.protocol) || ''))
+
+    const startFallbackSse = () => {
+      if (closed || stream || typeof EventSource === 'undefined' || !isHttpOrigin()) return
+      try {
+        stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}`)
+        const bump = ev => {
+          if (closed || wsFrameSeen) return
+          let parsed = null
+          if (ev && typeof ev.data === 'string' && ev.data) {
+            try {
+              parsed = JSON.parse(ev.data)
+            } catch {
+              parsed = null
+            }
+          }
+          setLive(true)
+          setTransport('sse')
+          if (onHintRef.current) onHintRef.current(parsed)
+        }
+        stream.onopen = () => {
+          if (!closed && !wsFrameSeen) {
+            setLive(true)
+            setTransport('sse')
+          }
+        }
+        stream.onmessage = bump
+        if (typeof stream.addEventListener === 'function') stream.addEventListener('state', bump)
+        stream.onerror = () => {
+          if (!closed && !wsFrameSeen) {
+            setLive(false)
+            setTransport('poll')
+          }
+        }
+      } catch {
+        if (!wsFrameSeen) {
+          setLive(false)
+          setTransport('poll')
+        }
       }
-      rafId = 0
     }
+
+    const unsubFallbackBoard = () => {
+      const handler = () => {
+        if (closed || wsFrameSeen || stream) return
+        if (fallbackTimer) return
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null
+          if (!closed && !wsFrameSeen && onHintRef.current) onHintRef.current(null)
+        }, 120)
+      }
+      boardFallbackListeners.add(handler)
+      return () => {
+        boardFallbackListeners.delete(handler)
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer)
+          fallbackTimer = null
+        }
+      }
+    }
+    const disposeFallbackEv = unsubFallbackBoard()
 
     if (typeof ctx.socket === 'function') {
       let dispose = null
+      const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
+      const watchParam = watchedSession ? `&watched_session=${encodeURIComponent(watchedSession)}` : ''
+      if (isHttpOrigin()) {
+        fallbackProbe = setTimeout(() => {
+          if (!closed && !wsFrameSeen) startFallbackSse()
+        }, WS_FALLBACK_PROBE_MS)
+      }
+
       try {
-        dispose = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}`, msg => {
-          if (closed) return
-          if (msg && msg.type === 'error') {
+        dispose = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}${watchParam}`, msg => {
+          if (closed || !msg || typeof msg !== 'object') return
+          if (msg.type === 'error') {
             setLive(false)
+            if (!wsOpened) startFallbackSse()
             return
           }
+          wsOpened = true
+          wsFrameSeen = true
+          closeFallbackSse()
           setLive(true)
-          pendingMsg = msg || null
-          scheduleFlush()
+          setTransport('ws')
+
+          if (msg.type === 'ready' || msg.type === 'heartbeat' || msg.type === 'ping') {
+            return
+          }
+          if (msg.type === 'hello' || msg.type === 'patch') {
+            if (onPatchRef.current) onPatchRef.current(msg)
+            return
+          }
+          if (msg.type === 'lane_delta') {
+            if (msg.session_id) {
+              setLiveStreamSnapshot(msg.session_id, msg.live_stream || null)
+            }
+            if (onLaneRef.current) onLaneRef.current(msg)
+            return
+          }
+          if (onHintRef.current) onHintRef.current(msg)
         })
       } catch {
         setLive(false)
+        startFallbackSse()
       }
       return () => {
         closed = true
         setLive(false)
-        cancelFlush()
+        disposeFallbackEv()
+        closeFallbackSse()
         try {
           if (typeof dispose === 'function') dispose()
         } catch {
@@ -767,47 +1478,16 @@ function useSwarmEvents(ctx, viewer, alive, onHint) {
       }
     }
 
-    if (typeof EventSource === 'undefined') {
-      setLive(false)
-      return undefined
-    }
-
-    let stream = null
-    const bump = ev => {
-      if (closed) return
-      let parsed = null
-      if (ev && typeof ev.data === 'string' && ev.data) {
-        try {
-          parsed = JSON.parse(ev.data)
-        } catch {
-          parsed = null
-        }
-      }
-      pendingMsg = parsed
-      scheduleFlush()
-    }
-    try {
-      stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}`)
-      stream.onopen = () => !closed && setLive(true)
-      stream.onmessage = bump
-      if (typeof stream.addEventListener === 'function') stream.addEventListener('state', bump)
-      stream.onerror = () => !closed && setLive(false)
-    } catch {
-      setLive(false)
-    }
+    startFallbackSse()
     return () => {
       closed = true
       setLive(false)
-      cancelFlush()
-      try {
-        stream?.close()
-      } catch {
-        /* already gone */
-      }
+      disposeFallbackEv()
+      closeFallbackSse()
     }
-  }, [ctx, viewer, alive])
+  }, [ctx, viewer, alive, scopeId, watchedSession])
 
-  return { live }
+  return { live, transport }
 }
 
 function useSwarm(ctx, viewer, scopeId, expanded, streaming = false) {
@@ -824,38 +1504,62 @@ function useSwarm(ctx, viewer, scopeId, expanded, streaming = false) {
           : expanded
             ? STATE_MS
             : STATE_SLOW_MS,
-    refetchOnWindowFocus: true,
-    staleTime: 1500,
+    refetchOnWindowFocus: !streaming,
+    staleTime: streaming ? 10000 : 1500,
     retry: 0,
     placeholderData: (prev, prevQuery) => (prevQuery && prevQuery.queryKey[2] === viewer ? prev : undefined)
   })
 }
 
-function useTelemetry(ctx, viewer, scopeId, enabled) {
+function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false) {
   const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
   return useQuery({
     queryKey: [ID, 'telemetry', viewer, scopeId || ''],
     queryFn: () => ctx.rest(`/telemetry?viewer=${encodeURIComponent(viewer)}${scopeParam}`),
     enabled: Boolean(viewer && enabled),
-    refetchInterval: 15000,
+    refetchInterval: streaming ? TELEMETRY_STREAM_MS : 15000,
+    refetchOnWindowFocus: !streaming,
     staleTime: 8000,
     retry: 0
   })
 }
 
-function useLane(ctx, viewer, member, scopeId, enabled) {
-  const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
-  return useQuery({
-    queryKey: [ID, 'lane', viewer, member, scopeId || ''],
-    queryFn: () =>
-      ctx.rest(
-        `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}${scopeParam}&limit=${FEED_LIMIT}`
-      ),
+function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, streaming = false) {
+  const scopeParam = effectiveScopeId ? `&scope_id=${encodeURIComponent(effectiveScopeId)}` : ''
+  const cacheKey = `${viewer || ''}|${member || ''}|${effectiveScopeId || ''}`
+  const qKey = [ID, 'lane', viewer, member, effectiveScopeId || '']
+  const query = useQuery({
+    queryKey: qKey,
+    queryFn: async () => {
+      const cached = txCacheByKey.get(cacheKey)
+      const afterId = cached && cached.ok && Number(cached.head) > 0 ? Number(cached.head) : 0
+      const afterParam = afterId > 0 ? `&after=${afterId}` : ''
+      const res = await ctx.rest(
+        `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}${scopeParam}&limit=${FEED_LIMIT}${afterParam}&include_tools=true`
+      )
+      return mergeTranscriptData(cached, res, cacheKey)
+    },
     enabled: Boolean(enabled && viewer && member),
-    refetchInterval: LANE_MS,
-    staleTime: 4000,
+    refetchInterval: streaming ? LANE_LIVE_MS : LANE_MS,
+    refetchOnWindowFocus: !streaming,
+    staleTime: streaming ? 8000 : 4000,
     retry: 0
   })
+
+  useEffect(() => {
+    if (!enabled || !member) return undefined
+    const trigger = () => {
+      if (typeof query.refetch === 'function') query.refetch()
+    }
+    laneSyncListeners.set(member, trigger)
+    if (tipSessionId && tipSessionId !== member) laneSyncListeners.set(tipSessionId, trigger)
+    return () => {
+      if (laneSyncListeners.get(member) === trigger) laneSyncListeners.delete(member)
+      if (tipSessionId && laneSyncListeners.get(tipSessionId) === trigger) laneSyncListeners.delete(tipSessionId)
+    }
+  }, [enabled, member, tipSessionId, query])
+
+  return { query, cacheKey, qKey }
 }
 
 // ── the band (collapsed composer strip) ────────────────────────────────────
@@ -870,6 +1574,8 @@ function Band({ t, data, expanded, onToggle, offline }) {
   const closed = Boolean((data.status || {}).closed)
   const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
   const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
+  const unreadOrigin = useZeroOrigin(unread)
+  const awaitOrigin = useZeroOrigin(awaiting)
 
   return jsxs('button', {
     type: 'button',
@@ -879,40 +1585,88 @@ function Band({ t, data, expanded, onToggle, offline }) {
     'aria-label': t('band.label', short, active, total),
     onClick: onToggle,
     'data-state': expanded ? 'open' : 'closed',
-    children: K(
-      jsx(StatusDot, {
-        tone: closed ? 'muted' : needsYou ? 'warn' : active > 0 ? 'good' : 'muted',
-        className: 'hsw-band-dot',
-        'aria-hidden': 'true'
-      }),
-      jsx('span', { className: 'hsw-band-title', children: t('band.title') }),
-      jsx('span', { className: 'hsw-mono hsw-band-room', children: short }),
-      jsx('span', {
-        className: 'hsw-band-count',
-        children: closed
-          ? t('band.closed')
-          : active > 0
-            ? t('band.active', active, total)
-            : t('band.idle', total)
-      }),
+    children: [
+      jsx(
+        StatusDot,
+        {
+          tone: closed ? 'muted' : needsYou ? 'warn' : active > 0 ? 'good' : 'muted',
+          className: 'hsw-band-dot',
+          'aria-hidden': 'true'
+        },
+        'dot'
+      ),
+      jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'title'),
+      jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
+      closed
+        ? jsx('span', { className: 'hsw-band-count', children: t('band.closed') }, 'count')
+        : jsx(
+            DualAbsorbMetric,
+            {
+              primary: active,
+              secondary: total,
+              format: (a, b) => {
+                const ra = Math.round(a)
+                const rb = Math.round(b)
+                return ra > 0 ? t('band.active', ra, rb) : t('band.idle', rb)
+              },
+              tone: 'muted',
+              primaryGainTone: 'cyan',
+              primaryDropTone: 'warn',
+              secondaryGainTone: 'good',
+              bidirectional: true,
+              placement: 'compact',
+              className: 'hsw-band-count'
+            },
+            'count'
+          ),
       needsYou
-        ? jsx('span', {
-            className: 'hsw-pill hsw-pill-wait',
-            title: t('overview.needsYou'),
-            children: `? ${t('overview.needsYouBadge')}`
-          })
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-pill hsw-pill-wait',
+              title: t('overview.needsYou'),
+              children: `? ${t('overview.needsYouBadge')}`
+            },
+            'needs'
+          )
         : null,
-      unread > 0 ? jsx('span', { className: 'hsw-pill', title: t('band.unread', unread), children: unread }) : null,
+      unread > 0
+        ? jsx(
+            AbsorbMetric,
+            {
+              rawValue: unread,
+              format: v => String(Math.round(v)),
+              deltaFormat: d => String(Math.round(d)),
+              tone: 'info',
+              gainTone: 'info',
+              placement: 'compact',
+              animateFrom: unreadOrigin,
+              title: t('band.unread', unread),
+              className: 'hsw-pill'
+            },
+            'unread'
+          )
+        : null,
       !needsYou && awaiting > 0
-        ? jsx('span', {
-            className: 'hsw-pill hsw-pill-wait',
-            title: t('await', awaiting),
-            children: `⏳ ${awaiting}`
-          })
+        ? jsx(
+            AbsorbMetric,
+            {
+              rawValue: awaiting,
+              format: v => `⏳ ${Math.round(v)}`,
+              deltaFormat: d => String(Math.round(d)),
+              tone: 'warn',
+              gainTone: 'warn',
+              placement: 'compact',
+              animateFrom: awaitOrigin,
+              title: t('await', awaiting),
+              className: 'hsw-pill hsw-pill-wait'
+            },
+            'await'
+          )
         : null,
-      offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }) : null,
-      jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' })
-    )
+      offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }, 'offline') : null,
+      jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' }, 'caret')
+    ]
   })
 }
 
@@ -930,9 +1684,14 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
   const panelHeading = goalTitle || `${t('panel.title')} ${swarmInfo.short || ''}`.trim()
   const activeMembers = Number(headerCounts.active) || 0
 
+  const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
+  const membersCnt = Number(counts.members) || (data.members || []).length || 0
+  const boardOrigin = useZeroOrigin(boardCnt)
+  const membersOrigin = useZeroOrigin(membersCnt)
+
   const tabCount = name => {
-    if (name === 'board') return Number(counts.messages) || (data.messages || []).length || 0
-    if (name === 'members') return Number(counts.members) || (data.members || []).length || 0
+    if (name === 'board') return boardCnt
+    if (name === 'members') return membersCnt
     return 0
   }
 
@@ -955,7 +1714,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
                 className: cn('hsw-live-badge', closed ? 'is-closed' : activeMembers > 0 ? 'is-live' : 'is-idle'),
                 children: [
                   jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
-                  jsx('span', { children: closed ? t('band.closed') : t('panel.live') }, 'lbl')
+                  jsx('span', { className: 'hsw-live-label', children: closed ? t('band.closed') : t('panel.live') }, 'lbl')
                 ]
               },
               'live'
@@ -984,6 +1743,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
           'aria-label': t('panel.tabs'),
           children: TABS.map(name => {
             const cnt = tabCount(name)
+            const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : null
             return jsx(
               'button',
               {
@@ -997,7 +1757,20 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
                   name === 'overview' && needsYou
                     ? jsx('span', { className: 'hsw-tab-alert', children: '!' }, 'alert')
                     : cnt > 0
-                      ? jsx('span', { className: 'hsw-tab-n', children: num(cnt) }, 'cnt')
+                      ? jsx(
+                          AbsorbMetric,
+                          {
+                            rawValue: cnt,
+                            format: v => num(Math.round(v)),
+                            deltaFormat: d => num(Math.round(d)),
+                            tone: 'muted',
+                            gainTone: name === 'members' ? 'cyan' : 'info',
+                            placement: 'above',
+                            animateFrom: origin,
+                            className: 'hsw-tab-n'
+                          },
+                          'cnt'
+                        )
                       : null
                 ]
               },
@@ -1023,53 +1796,90 @@ function Breadcrumbs({ t, data, onSelectScope }) {
   return jsxs('nav', {
     className: 'hsw-breadcrumbs',
     'aria-label': t('scope.breadcrumbs'),
-    children: K(
-      jsxs('button', {
-        type: 'button',
-        className: cn('hsw-crumb', isAll && 'is-active'),
-        'aria-current': isAll ? 'page' : undefined,
-        onClick: () => onSelectScope('all'),
-        children: K(
-          jsx('span', { children: t('scope.all') }),
-          jsx('span', { className: 'hsw-crumb-count', children: `(${allTotal})` })
-        )
-      }),
-      jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '|' }),
+    children: [
+      jsxs(
+        'button',
+        {
+          type: 'button',
+          className: cn('hsw-crumb', isAll && 'is-active'),
+          'aria-current': isAll ? 'page' : undefined,
+          onClick: () => onSelectScope('all'),
+          children: [
+            jsx('span', { children: t('scope.all') }, 'lbl'),
+            jsx(
+              AbsorbMetric,
+              {
+                rawValue: allTotal,
+                format: v => `(${Math.round(v)})`,
+                deltaFormat: d => Math.round(d),
+                tone: 'muted',
+                gainTone: 'cyan',
+                placement: 'compact',
+                className: 'hsw-crumb-count'
+              },
+              'cnt'
+            )
+          ]
+        },
+        'all-btn'
+      ),
+      jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '|' }, 'sep-all'),
       ...tree.map((s, idx) => {
         const isCurrent = activeScope.scope_id === s.scope_id
         const showIter = Number(s.max_attempts) > 1 || Number(s.attempt) > 1 || Number(s.depth) > 0
-        const countLabel =
-          Number(s.active_count) > 0
-            ? `${Number(s.active_count)}/${Number(s.member_count) || 0}`
-            : String(Number(s.member_count) || 0)
+        const sActive = Number(s.active_count) || 0
+        const sTotal = Number(s.member_count) || 0
         return jsxs(
           'span',
           {
             className: 'hsw-crumb-group',
-            children: K(
-              idx > 0 ? jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '▸' }) : null,
-              jsxs('button', {
-                type: 'button',
-                className: cn('hsw-crumb', isCurrent && 'is-active'),
-                'aria-current': isCurrent ? 'page' : undefined,
-                onClick: () => onSelectScope(s.scope_id),
-                children: K(
-                  jsx('span', { children: s.label || s.scope_id }),
-                  jsx('span', { className: 'hsw-crumb-count', children: `(${countLabel})` }),
-                  showIter
-                    ? jsx('span', {
-                        className: 'hsw-crumb-iter',
-                        children: `[iter ${Number(s.attempt) || 1}/${Number(s.max_attempts) || 1}]`
-                      })
-                    : null
-                )
-              })
-            )
+            children: [
+              idx > 0 ? jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '▸' }, 'sep') : null,
+              jsxs(
+                'button',
+                {
+                  type: 'button',
+                  className: cn('hsw-crumb', isCurrent && 'is-active'),
+                  'aria-current': isCurrent ? 'page' : undefined,
+                  onClick: () => onSelectScope(s.scope_id),
+                  children: [
+                    jsx('span', { children: s.label || s.scope_id }, 'lbl'),
+                    jsx(
+                      DualAbsorbMetric,
+                      {
+                        primary: sActive,
+                        secondary: sTotal,
+                        format: (a, b) => (Math.round(a) > 0 ? `(${Math.round(a)}/${Math.round(b)})` : `(${Math.round(b)})`),
+                        tone: 'muted',
+                        primaryGainTone: 'cyan',
+                        primaryDropTone: 'warn',
+                        secondaryGainTone: 'good',
+                        bidirectional: true,
+                        placement: 'compact',
+                        className: 'hsw-crumb-count'
+                      },
+                      'cnt'
+                    ),
+                    showIter
+                      ? jsx(
+                          'span',
+                          {
+                            className: 'hsw-crumb-iter',
+                            children: `[iter ${Number(s.attempt) || 1}/${Number(s.max_attempts) || 1}]`
+                          },
+                          'iter'
+                        )
+                      : null
+                  ]
+                },
+                'btn'
+              )
+            ]
           },
           s.scope_id
         )
       })
-    )
+    ]
   })
 }
 
@@ -1077,80 +1887,126 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
   const status = data.status || {}
   const totals = (telemetry || {}).totals || {}
   const counts = data.tree_counts || data.counts || {}
+  const activeAgents = Number(counts.active) || 0
+  const totalAgents = Number(counts.members) || 0
   const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
   const callsVal = Number(totals.tool_calls || totals.calls) || 0
   const tokVal = Number(totals.proc) || 0
-  const costVal = Number(totals.cost) || 0
+  const costVal = Number(totals.cost_usd ?? totals.cost) || 0
   const hasCost = Boolean(money(costVal))
+  const costZeroOrigin = useZeroOrigin(quantizeCents(costVal))
+  const cachePct = Math.round((Number(totals.cacheHitRate) || 0) * 100)
   const runSt = status.run_status || 'empty'
 
   return jsxs('footer', {
     className: 'hsw-foot',
     children: [
-      jsx('span', { className: 'hsw-stat-wrap', children: t('panel.counts', Number(counts.active) || 0, Number(counts.members) || 0) }, 'counts'),
+      jsx(
+        DualAbsorbMetric,
+        {
+          primary: activeAgents,
+          secondary: totalAgents,
+          format: (a, b) => t('panel.counts', Math.round(a), Math.round(b)),
+          tone: 'neutral',
+          primaryGainTone: 'cyan',
+          primaryDropTone: 'warn',
+          secondaryGainTone: 'good',
+          bidirectional: true,
+          placement: 'above',
+          title: t('panel.countsTitle')
+        },
+        'counts'
+      ),
       jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-seq'),
       jsx(
-        FootMetric,
+        AbsorbMetric,
         {
           rawValue: headSeq,
-          tone: 'info',
-          format: v => t('foot.head', Math.round(v)),
-          deltaFormat: d => Math.round(d)
+          tone: 'neutral',
+          gainTone: 'info',
+          format: v => t('foot.posts', Math.round(v)),
+          deltaFormat: d => num(Math.round(d)),
+          placement: 'above',
+          title: t('foot.postsTitle'),
+          className: !headSeq ? 'is-zero' : ''
         },
-        'seq'
+        'posts'
       ),
-      callsVal ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-calls') : null,
-      callsVal
-        ? jsx(
-            FootMetric,
-            {
-              rawValue: callsVal,
-              tone: 'good',
-              format: v => t('panel.calls', num(Math.round(v))),
-              deltaFormat: d => num(Math.round(d))
-            },
-            'calls'
-          )
-        : null,
-      tokVal ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-tok') : null,
-      tokVal
-        ? jsx(
-            FootMetric,
-            {
-              rawValue: tokVal,
-              tone: 'neutral',
-              format: v => `${num(Math.round(v))} tok`,
-              deltaFormat: d => num(Math.round(d))
-            },
-            'tok'
-          )
-        : null,
+      jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-calls'),
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: callsVal,
+          tone: 'neutral',
+          gainTone: 'good',
+          format: v => t('panel.calls', num(Math.round(v))),
+          deltaFormat: d => num(Math.round(d)),
+          placement: 'above',
+          title: t('panel.callsTitle'),
+          className: !callsVal ? 'is-zero' : ''
+        },
+        'calls'
+      ),
+      jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-tok'),
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: tokVal,
+          tone: 'neutral',
+          gainTone: 'good',
+          format: v => t('foot.tokens', num(Math.round(v))),
+          deltaFormat: d => num(Math.round(d)),
+          placement: 'above',
+          title: t('foot.tokensTitle'),
+          className: !tokVal ? 'is-zero' : ''
+        },
+        'tok'
+      ),
       hasCost ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-cost') : null,
       hasCost
         ? jsx(
-            FootMetric,
+            AbsorbMetric,
             {
               rawValue: costVal,
+              quantize: quantizeCents,
               tone: 'warn',
-              format: v => money(v) || '$0.00',
-              deltaFormat: d => (d >= 0.01 ? `$${d.toFixed(2)}` : '')
+              gainTone: 'warn',
+              format: c => money(c / 100) || '$0.00',
+              deltaFormat: c => (c >= 1 ? `$${(c / 100).toFixed(2)}` : ''),
+              animateFrom: costZeroOrigin,
+              placement: 'above',
+              title: t('foot.costTitle')
             },
             'cost'
           )
         : null,
-      totals.cacheHitRate
-        ? jsx('span', { className: 'hsw-foot-right', children: t('foot.cache', Math.round(totals.cacheHitRate * 100)) }, 'cache')
-        : null,
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: cachePct,
+          tone: 'neutral',
+          gainTone: 'good',
+          dropTone: 'warn',
+          bidirectional: true,
+          format: v => t('foot.cache', Math.round(v)),
+          deltaFormat: d => `${Math.round(d)}%`,
+          placement: 'above',
+          title: t('foot.cacheTitle'),
+          className: cn('hsw-foot-right hsw-foot-cache', !cachePct && 'is-zero')
+        },
+        'cache'
+      ),
       jsx(
         'span',
         {
-          className: cn('hsw-foot-status', totals.cacheHitRate ? '' : 'hsw-foot-right', runSt === 'running' && 'is-running'),
-          children: t('foot.status', runSt)
+          className: cn('hsw-foot-status', runSt === 'running' && 'is-running'),
+          title: t('foot.statusTitle'),
+          children: statusLabel(t, runSt)
         },
         'status'
       ),
-      now > 0 ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-now') : null,
-      now > 0 ? jsx('span', { children: t('foot.updated', now) }, 'updated') : null
+      now > 0 ? jsx('span', { className: 'hsw-sep hsw-foot-sep-now', 'aria-hidden': 'true', children: '·' }, 'sep-now') : null,
+      now > 0 ? jsx('span', { className: 'hsw-foot-updated', children: t('foot.updated', now) }, 'updated') : null
     ]
   })
 })
@@ -1225,151 +2081,272 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
     a => a.type === 'evidence' && (!workstream.scope_id || !a.scope_id || a.scope_id === workstream.scope_id)
   )
   const rawCount = workstream.raw_evidence_count ?? rawEvidence.length
-  const done = Number(workstream.done) || 0
-  const total = Number(workstream.total) || scopedSteps.length || 0
+  const done = Number(workstream.done_only ?? workstream.done) || 0
+  const total = Number(workstream.active_total ?? workstream.total) || scopedSteps.length || 0
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
   const pTone = progressTone(workstream.state, done, total)
+  const stepsOrigin = useZeroOrigin(scopedSteps.length)
+  const delivOrigin = useZeroOrigin(deliverables.length)
+  const rawOrigin = useZeroOrigin(rawCount)
 
   return jsxs('div', {
     className: 'hsw-rows hsw-overview',
-    children: K(
-      jsxs('div', {
-        className: 'hsw-drill-head',
-        children: K(
-          jsx('button', {
-            type: 'button',
-            className: 'hsw-back-btn',
-            onClick: onBack,
-            children: `‹ ${t('overview.back')}`
-          }),
-          jsx('span', { className: 'hsw-spacer' }),
-          workstream.is_child_scope && workstream.scope_id
-            ? jsx('button', {
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-drill-head',
+          children: [
+            jsx(
+              'button',
+              {
                 type: 'button',
-                className: 'hsw-link-btn',
-                onClick: () => onSelectScope(workstream.scope_id),
-                children: t('scope.open')
-              })
-            : null
-        )
-      }),
-      jsxs('div', {
-        className: 'hsw-card hsw-drill-summary',
-        children: K(
-          jsxs('div', {
-            className: 'hsw-ws-top',
-            children: K(
-              jsx(StateDot, { state: workstream.state }),
-              jsx('span', { className: 'hsw-ws-title', children: workstream.title }),
-              jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: workstream.state }) }),
-              jsx('span', { className: 'hsw-spacer' }),
-              jsx('div', {
-                className: 'hsw-prog-wrap',
-                children: K(
-                  jsx('div', {
-                    className: 'hsw-prog-track',
-                    children: jsx('div', {
-                      className: cn('hsw-prog-fill', `is-${pTone}`),
-                      style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
-                    })
-                  }),
-                  jsx('span', { className: 'hsw-mono', children: `${done}/${total}` })
-                )
-              })
-            )
-          }),
-          workstream.description ? jsx('div', { className: 'hsw-ws-desc', children: workstream.description }) : null
-        )
-      }),
-      scopedSteps.length
-        ? jsxs('section', {
-            className: 'hsw-section',
-            children: K(
-              jsx('div', { className: 'hsw-section-label', children: `${t('overview.tasks')} · ${scopedSteps.length}` }),
-              ...scopedSteps.map(s => {
-                const sub = s.sub_progress || null
-                return jsxs(
-                  'div',
+                className: 'hsw-back-btn',
+                onClick: onBack,
+                children: `‹ ${t('overview.back')}`
+              },
+              'back'
+            ),
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            workstream.is_child_scope && workstream.scope_id
+              ? jsx(
+                  'button',
                   {
-                    className: 'hsw-task-row',
-                    title: s.goal || '',
-                    children: K(
-                      jsx(StateDot, { m: s }),
-                      jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }),
-                      s.role_profile ? jsx('span', { className: 'hsw-chip', children: s.role_profile }) : null,
-                      s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }) : null,
-                      sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }) : null,
-                      jsx('span', { className: 'hsw-spacer' }),
-                      jsx('span', { className: 'hsw-task-state', children: stateWord(t, s) })
-                    )
+                    type: 'button',
+                    className: 'hsw-link-btn',
+                    onClick: () => onSelectScope(workstream.scope_id),
+                    children: t('scope.open')
                   },
-                  String(s.id || s.step_id)
+                  'open-scope'
                 )
-              })
-            )
-          })
-        : null,
-      deliverables.length
-        ? jsxs('section', {
-            className: 'hsw-section',
-            children: K(
-              jsx('div', { className: 'hsw-section-label', children: `${t('overview.deliverables')} · ${deliverables.length}` }),
-              ...deliverables.slice(0, 12).map(a =>
+              : null
+          ]
+        },
+        'head'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-card hsw-drill-summary',
+          children: [
+            jsxs(
+              'div',
+              {
+                className: 'hsw-ws-top',
+                children: [
+                  jsx(StateDot, { state: workstream.state }, 'dot'),
+                  jsx('span', { className: 'hsw-ws-title', children: workstream.title }, 'title'),
+                  jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: workstream.state }) }, 'st'),
+                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-prog-wrap',
+                      children: [
+                        jsx(
+                          'div',
+                          {
+                            className: 'hsw-prog-track',
+                            children: jsx('div', {
+                              className: cn('hsw-prog-fill', `is-${pTone}`),
+                              style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
+                            })
+                          },
+                          'track'
+                        ),
+                        jsx(
+                          DualAbsorbMetric,
+                          {
+                            primary: done,
+                            secondary: total,
+                            format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                            tone: 'muted',
+                            primaryGainTone: 'good',
+                            secondaryGainTone: 'info',
+                            placement: 'below',
+                            className: 'hsw-mono'
+                          },
+                          'cnt'
+                        )
+                      ]
+                    },
+                    'prog'
+                  )
+                ]
+              },
+              'top'
+            ),
+            workstream.description ? jsx('div', { className: 'hsw-ws-desc', children: workstream.description }, 'desc') : null
+          ]
+        },
+        'summary'
+      ),
+      scopedSteps.length
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-section',
+              children: [
                 jsxs(
                   'div',
                   {
-                    className: 'hsw-task-row',
-                    children: K(
-                      jsx('span', { className: 'hsw-chip', children: String(a.type || 'artifact') }),
-                      jsx('span', { className: 'hsw-task-name', children: String(a.name || '') }),
-                      jsx('span', { className: 'hsw-spacer' }),
-                      a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }) : null
-                    )
+                    className: 'hsw-section-label',
+                    children: [
+                      jsx('span', { children: `${t('overview.tasks')} · ` }, 'txt'),
+                      jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: scopedSteps.length,
+                          format: v => String(Math.round(v)),
+                          deltaFormat: d => Math.round(d),
+                          tone: 'muted',
+                          gainTone: 'info',
+                          placement: 'compact',
+                          animateFrom: stepsOrigin
+                        },
+                        'cnt'
+                      )
+                    ]
                   },
-                  String(a.id || a.name)
+                  'lbl'
+                ),
+                ...scopedSteps.map(s => {
+                  const sub = s.sub_progress || null
+                  return jsxs(
+                    'div',
+                    {
+                      className: 'hsw-task-row',
+                      title: s.goal || '',
+                      children: [
+                        jsx(StateDot, { m: s }, 'dot'),
+                        jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }, 'nm'),
+                        s.role_profile ? jsx('span', { className: 'hsw-chip', children: s.role_profile }, 'rp') : null,
+                        s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }, 'att') : null,
+                        sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }, 'frz') : null,
+                        jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                        jsx('span', { className: 'hsw-task-state', children: stateWord(t, s) }, 'st')
+                      ]
+                    },
+                    `step-${s.id || s.step_id}`
+                  )
+                })
+              ]
+            },
+            'steps-sec'
+          )
+        : null,
+      deliverables.length
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-section',
+              children: [
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-section-label',
+                    children: [
+                      jsx('span', { children: `${t('overview.deliverables')} · ` }, 'txt'),
+                      jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: deliverables.length,
+                          format: v => String(Math.round(v)),
+                          deltaFormat: d => Math.round(d),
+                          tone: 'muted',
+                          gainTone: 'good',
+                          placement: 'compact',
+                          animateFrom: delivOrigin
+                        },
+                        'cnt'
+                      )
+                    ]
+                  },
+                  'lbl'
+                ),
+                ...deliverables.slice(0, 12).map(a =>
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-task-row',
+                      children: [
+                        jsx('span', { className: 'hsw-chip', children: String(a.type || 'artifact') }, 'tp'),
+                        jsx('span', { className: 'hsw-task-name', children: String(a.name || '') }, 'nm'),
+                        jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                        a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }, 'pr') : null
+                      ]
+                    },
+                    `art-${a.id || a.name}`
+                  )
                 )
-              )
-            )
-          })
+              ]
+            },
+            'deliv-sec'
+          )
         : null,
       rawCount > 0
-        ? jsxs('div', {
-            className: 'hsw-evidence-collapse',
-            children: K(
-              jsxs('button', {
-                type: 'button',
-                className: 'hsw-accordion-btn',
-                'aria-expanded': showRawEvidence,
-                onClick: () => setShowRawEvidence(v => !v),
-                children: K(
-                  jsx('span', { className: 'hsw-muted', children: t('overview.rawEvidence', rawCount) }),
-                  jsx('span', { className: 'hsw-spacer' }),
-                  jsx('span', { className: 'hsw-dim', children: showRawEvidence ? '⌄' : '›' })
-                )
-              }),
-              showRawEvidence && rawEvidence.length
-                ? jsx('div', {
-                    className: 'hsw-accordion-body',
-                    children: rawEvidence.slice(0, 20).map(a =>
-                      jsxs(
-                        'div',
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-evidence-collapse',
+              children: [
+                jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-accordion-btn',
+                    'aria-expanded': showRawEvidence,
+                    onClick: () => setShowRawEvidence(v => !v),
+                    children: [
+                      jsx(
+                        AbsorbMetric,
                         {
-                          className: 'hsw-task-row',
-                          children: K(
-                            jsx('span', { className: 'hsw-mono hsw-muted', children: a.name }),
-                            jsx('span', { className: 'hsw-spacer' }),
-                            a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }) : null
-                          )
+                          rawValue: rawCount,
+                          format: v => t('overview.rawEvidence', Math.round(v)),
+                          deltaFormat: d => Math.round(d),
+                          tone: 'muted',
+                          gainTone: 'info',
+                          placement: 'compact',
+                          animateFrom: rawOrigin,
+                          className: 'hsw-muted'
                         },
-                        String(a.id || a.name)
-                      )
+                        'lbl'
+                      ),
+                      jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                      jsx('span', { className: 'hsw-dim', children: showRawEvidence ? '⌄' : '›' }, 'chv')
+                    ]
+                  },
+                  'tgl'
+                ),
+                showRawEvidence && rawEvidence.length
+                  ? jsx(
+                      'div',
+                      {
+                        className: 'hsw-accordion-body',
+                        children: rawEvidence.slice(0, 20).map(a =>
+                          jsxs(
+                            'div',
+                            {
+                              className: 'hsw-task-row',
+                              children: [
+                                jsx('span', { className: 'hsw-mono hsw-muted', children: a.name }, 'nm'),
+                                jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }, 'pr') : null
+                              ]
+                            },
+                            `ev-${a.id || a.name}`
+                          )
+                        )
+                      },
+                      'body'
                     )
-                  })
-                : null
-            )
-          })
+                  : null
+              ]
+            },
+            'ev-sec'
+          )
         : null
-    )
+    ]
   })
 }
 
@@ -1385,8 +2362,8 @@ function wsChipTone(mm) {
 }
 
 const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream, onSelectMember }) {
-  const done = Number(ws.done) || 0
-  const total = Number(ws.total) || 0
+  const done = Number(ws.done_only ?? ws.done) || 0
+  const total = Number(ws.active_total ?? ws.total) || 0
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
   const pTone = progressTone(ws.state, done, total)
   const wsMembers = Array.isArray(ws.members) ? ws.members : []
@@ -1394,7 +2371,8 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
   const tele = ws.telemetry || {}
   const calls = Number(tele.tool_calls || tele.calls) || 0
   const tok = Number(tele.tokens || tele.proc) || 0
-  const teleLabel = calls || tok ? [calls ? `${num(calls)}c` : '', tok ? `${num(tok)} tok` : ''].filter(Boolean).join(' · ') : ''
+  const callsOrigin = useZeroOrigin(calls)
+  const tokOrigin = useZeroOrigin(tok)
   const activeAct = ws.active_activity && ws.active_activity.label ? ws.active_activity : null
   const shownMembers = wsMembers.slice(0, 6)
   const overflowMembers = Math.max(0, wsMembers.length - 6)
@@ -1420,7 +2398,50 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
             jsx('span', { className: 'hsw-ws-title', children: ws.title }, 'title'),
             jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: ws.state }) }, 'st'),
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
-            teleLabel ? jsx('span', { className: 'hsw-mono hsw-ws-tele', children: teleLabel }, 'tele') : null,
+            calls || tok
+              ? jsxs(
+                  'span',
+                  {
+                    className: 'hsw-mono hsw-ws-tele',
+                    children: [
+                      calls
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: calls,
+                              format: v => t('panel.callsCompact', num(Math.round(v))),
+                              deltaFormat: d => num(Math.round(d)),
+                              tone: 'muted',
+                              gainTone: 'good',
+                              placement: 'compact',
+                              animateFrom: callsOrigin,
+                              title: t('panel.callsTitle')
+                            },
+                            'calls'
+                          )
+                        : null,
+                      calls && tok ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, 'sep') : null,
+                      tok
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: tok,
+                              format: v => t('panel.tokensCompact', num(Math.round(v))),
+                              deltaFormat: d => num(Math.round(d)),
+                              tone: 'muted',
+                              gainTone: 'good',
+                              placement: 'compact',
+                              animateFrom: tokOrigin,
+                              title: t('foot.tokensTitle')
+                            },
+                            'tok'
+                          )
+                        : null
+                    ]
+                  },
+                  'tele'
+                )
+              : null,
             jsxs(
               'div',
               {
@@ -1437,7 +2458,20 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
                     },
                     'track'
                   ),
-                  jsx('span', { className: 'hsw-mono hsw-muted', children: `${done}/${total}` }, 'cnt'),
+                  jsx(
+                    DualAbsorbMetric,
+                    {
+                      primary: done,
+                      secondary: total,
+                      format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                      tone: 'muted',
+                      primaryGainTone: 'good',
+                      secondaryGainTone: 'info',
+                      placement: 'compact',
+                      className: 'hsw-mono hsw-muted'
+                    },
+                    'cnt'
+                  ),
                   jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: '›' }, 'chev')
                 ]
               },
@@ -1456,14 +2490,15 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
                 ...shownMembers.map(mm => {
                   const chipName = String(mm.name || mm.role || mm.session || 'agent').trim()
                   const chipTone = wsChipTone(mm)
+                  const waitClean = cleanHandle(mm.waiting_on_label)
                   return jsxs(
                     'span',
                     {
                       role: mm.session ? 'button' : undefined,
                       tabIndex: mm.session ? 0 : undefined,
                       className: cn('hsw-ws-chip', `is-${chipTone}`),
-                      title: mm.waiting_on_label
-                        ? `${chipName} · ${t('overview.waitingOn', mm.waiting_on_label)}`
+                      title: waitClean
+                        ? `${chipName} · ${t('overview.waitingOn', waitClean)}`
                         : `${chipName} · ${stateWord(t, mm)}`,
                       onClick: e => {
                         e.stopPropagation()
@@ -1512,13 +2547,21 @@ const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream,
   })
 })
 
-const TeamCard = memo(function TeamCard({ t, tm, onSelectMember }) {
+const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
   const name = String(tm.name || tm.role || 'Coordinator').trim()
   const retired = isRetiredMember(tm)
   const working = !retired && isWorkingState(tm.display_state || tm.state)
   const parked = !retired && !working && isParkedState(tm.display_state || tm.state)
   const liveAct = working && tm.live_activity && tm.live_activity.label ? tm.live_activity : null
   const preview = String(tm.last_message_preview || tm.objective || '').trim()
+  const waitClean = cleanHandle(tm.waiting_on_label)
+  const mTel = tel || tm.telemetry || {}
+  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const tokCount = Number(mTel.tokens || mTel.proc) || 0
+  const lastSeq = Number(tm.last_seq) || 0
+  const callsOrigin = useZeroOrigin(callsCount)
+  const tokOrigin = useZeroOrigin(tokCount)
+  const seqOrigin = useZeroOrigin(lastSeq)
 
   return jsxs('button', {
     type: 'button',
@@ -1549,11 +2592,58 @@ const TeamCard = memo(function TeamCard({ t, tm, onSelectMember }) {
                   parked && !liveAct
                     ? jsx('span', { className: 'hsw-parked-chip', title: t('members.parkedHint'), children: t('overview.parkedZero') }, 'pk')
                     : null,
-                  tm.waiting_on_label
-                    ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', tm.waiting_on_label) }, 'wo')
+                  waitClean
+                    ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', waitClean) }, 'wo')
                     : null,
                   jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                  tm.last_seq ? jsx('span', { className: 'hsw-mono hsw-dim', children: `#${tm.last_seq}` }, 'seq') : null
+                  callsCount > 0
+                    ? jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: callsCount,
+                          format: v => t('panel.callsCompact', num(Math.round(v))),
+                          deltaFormat: d => num(Math.round(d)),
+                          tone: 'muted',
+                          gainTone: 'good',
+                          placement: 'compact',
+                          animateFrom: callsOrigin,
+                          className: 'hsw-mono hsw-dim'
+                        },
+                        'calls'
+                      )
+                    : null,
+                  tokCount > 0
+                    ? jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: tokCount,
+                          format: v => t('panel.tokensCompact', num(Math.round(v))),
+                          deltaFormat: d => num(Math.round(d)),
+                          tone: 'muted',
+                          gainTone: 'good',
+                          placement: 'compact',
+                          animateFrom: tokOrigin,
+                          className: 'hsw-mono hsw-dim'
+                        },
+                        'tok'
+                      )
+                    : null,
+                  lastSeq > 0
+                    ? jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: lastSeq,
+                          format: v => `#${Math.round(v)}`,
+                          deltaFormat: d => Math.round(d),
+                          tone: 'dim',
+                          gainTone: 'info',
+                          placement: 'compact',
+                          animateFrom: seqOrigin,
+                          className: 'hsw-mono hsw-dim'
+                        },
+                        'seq'
+                      )
+                    : null
                 ]
               },
               'top'
@@ -1571,6 +2661,7 @@ const TeamCard = memo(function TeamCard({ t, tm, onSelectMember }) {
 const Overview = memo(function Overview({
   t,
   data,
+  telemetry,
   activeWorkstreamId,
   onSelectWorkstream,
   onSelectScope,
@@ -1600,6 +2691,11 @@ const Overview = memo(function Overview({
   const workstreams = useMemo(() => deriveWorkstreamsFallback(data), [data])
   const steps = data.steps || []
   const claims = (overview.claims_summary && overview.claims_summary.active) || data.claims || []
+  const telFor = useMemo(() => {
+    const map = {}
+    for (const entry of (telemetry || {}).members || []) if (entry && entry.session) map[entry.session] = entry.telemetry || {}
+    return map
+  }, [telemetry])
 
   const teamPreview = useMemo(() => {
     if (Array.isArray(overview.team_preview) && overview.team_preview.length) return overview.team_preview
@@ -1629,12 +2725,17 @@ const Overview = memo(function Overview({
   const goalSubtitle = String(overview.goal_subtitle !== undefined ? overview.goal_subtitle : fallbackGoal.subtitle || '').trim()
 
   const summaryProg = overview.summary_progress || {}
-  const totalTasks = Number(summaryProg.total ?? steps.length) || 0
+  const rawTotalTasks = Number(summaryProg.total ?? steps.length) || 0
+  const skippedTasks =
+    Number(summaryProg.skipped ?? steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'skipped').length) || 0
   const doneTasks =
     Number(
-      summaryProg.done ??
-        steps.filter(s => ['done', 'skipped'].includes(String(s.status || s.state || '').toLowerCase())).length
+      summaryProg.done_only ??
+        summaryProg.done ??
+        steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
     ) || 0
+  const totalTasks = Number(summaryProg.active_total ?? Math.max(0, rawTotalTasks - skippedTasks)) || rawTotalTasks
+  const locksOrigin = useZeroOrigin(claims.length)
 
   if (!goalTitle && !workstreams.length && !steps.length && !teamPreview.length && !needsYou) {
     return jsx(PanelEmpty, {
@@ -1766,29 +2867,34 @@ const Overview = memo(function Overview({
               className: 'hsw-handoff-strip',
               children: [
                 jsx('span', { className: 'hsw-section-label-inline', children: t('overview.internalHandoffs') }, 'lbl'),
-                ...internalEscalations.map(esc =>
-                  jsxs(
+                ...internalEscalations.map(esc => {
+                  const target = cleanHandle(esc.waiting_on_label || esc.to_label || 'coordinator')
+                  const sender = cleanHandle(esc.sender_label || '')
+                  const clipped = clipText(esc.summary || '', 52)
+                  const routeText = sender ? `@${sender} → @${target}` : t('overview.waitingOn', target)
+                  const labelText = clipped ? `${routeText}: ${clipped}` : routeText
+                  return jsxs(
                     'button',
                     {
                       type: 'button',
                       className: 'hsw-handoff-chip',
-                      title: esc.summary || '',
+                      title: esc.summary || labelText,
                       onClick: () => onOpenBoardSeq(esc.seq),
                       children: [
-                        jsx('span', { children: t('overview.waitingOn', esc.waiting_on_label || 'coordinator') }, 'wo'),
-                        jsx('span', { className: 'hsw-mono hsw-muted', children: `· #${esc.seq}` }, 'seq')
+                        jsx('span', { className: 'hsw-handoff-txt', children: labelText }, 'wo'),
+                        jsx('span', { className: 'hsw-mono hsw-muted', children: `· ${t('feed.postTag', esc.seq)}` }, 'seq')
                       ]
                     },
                     String(esc.seq)
                   )
-                )
+                })
               ]
             },
             'handoffs'
           )
         : null,
 
-      totalTasks > 0
+      rawTotalTasks > 0
         ? jsxs(
             'div',
             {
@@ -1805,22 +2911,46 @@ const Overview = memo(function Overview({
                       jsx(
                         'span',
                         {
-                          className: cn('hsw-check-ring', doneTasks === totalTasks && 'is-done'),
+                          className: cn('hsw-check-ring', totalTasks > 0 && doneTasks >= totalTasks && 'is-done'),
                           'aria-hidden': 'true',
-                          children: doneTasks === totalTasks ? '✓' : '·'
+                          children: totalTasks > 0 && doneTasks >= totalTasks ? '✓' : '·'
                         },
                         'ring'
                       ),
                       jsx(
-                        'span',
+                        DualAbsorbMetric,
                         {
-                          className: 'hsw-tasks-summary',
-                          children: t('overview.tasksDone', doneTasks, totalTasks)
+                          primary: doneTasks,
+                          secondary: totalTasks,
+                          format: (d, tot) => t('overview.tasksDone', Math.round(d), Math.round(tot)),
+                          tone: 'neutral',
+                          primaryGainTone: 'good',
+                          secondaryGainTone: 'info',
+                          placement: 'compact',
+                          className: 'hsw-tasks-summary'
                         },
                         'sum'
                       ),
+                      skippedTasks > 0
+                        ? jsx('span', { className: 'hsw-mono hsw-muted', children: t('overview.tasksSkipped', skippedTasks) }, 'skip')
+                        : null,
                       claims.length > 0
-                        ? jsx('span', { className: 'hsw-chip', children: t('overview.locksBadge', claims.length) }, 'locks')
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: claims.length,
+                              format: v => t('overview.locksBadge', Math.round(v)),
+                              deltaFormat: d => Math.round(d),
+                              tone: 'neutral',
+                              gainTone: 'warn',
+                              dropTone: 'good',
+                              bidirectional: true,
+                              placement: 'compact',
+                              animateFrom: locksOrigin,
+                              className: 'hsw-chip'
+                            },
+                            'locks'
+                          )
                         : null,
                       jsx('span', { className: 'hsw-spacer' }, 'sp'),
                       jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: tasksOpen ? '⌄' : '›' }, 'chv')
@@ -1898,12 +3028,19 @@ const Overview = memo(function Overview({
               className: 'hsw-section',
               children: [
                 jsx('div', { className: 'hsw-section-label', children: t('overview.threads') }, 'lbl'),
-                ...workstreams.map(ws =>
-                  jsx(
-                    WorkstreamCard,
-                    { t, ws, onSelectWorkstream, onSelectMember },
-                    String(ws.id)
-                  )
+                jsx(
+                  'div',
+                  {
+                    className: 'hsw-ws-grid',
+                    children: workstreams.map(ws =>
+                      jsx(
+                        WorkstreamCard,
+                        { t, ws, onSelectWorkstream, onSelectMember },
+                        String(ws.id)
+                      )
+                    )
+                  },
+                  'grid'
                 )
               ]
             },
@@ -1918,12 +3055,19 @@ const Overview = memo(function Overview({
               className: 'hsw-section',
               children: [
                 jsx('div', { className: 'hsw-section-label', children: t('overview.team') }, 'lbl'),
-                ...teamPreview.map(tm =>
-                  jsx(
-                    TeamCard,
-                    { t, tm, onSelectMember },
-                    String(tm.session || tm.name || tm.role || 'Coordinator')
-                  )
+                jsx(
+                  'div',
+                  {
+                    className: 'hsw-team-grid',
+                    children: teamPreview.map(tm =>
+                      jsx(
+                        TeamCard,
+                        { t, tm, tel: telFor[tm.session], onSelectMember },
+                        String(tm.session || tm.name || tm.role || 'Coordinator')
+                      )
+                    )
+                  },
+                  'grid'
                 )
               ]
             },
@@ -2001,7 +3145,7 @@ const BoardCard = memo(function BoardCard({
                   toLabel ? jsx('span', { className: 'hsw-feed-to', children: `→ @${toLabel}` }, 'to') : null,
                   m.reply_to_seq ? jsx('span', { className: 'hsw-chip hsw-mono', children: `↩ #${m.reply_to_seq}` }, 'rep') : null,
                   kind && kind !== 'info'
-                    ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: kind }, 'kind')
+                    ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: kindLabel(t, kind) }, 'kind')
                     : null,
                   m.woke_recipient ? jsx('span', { className: 'hsw-chip is-kind-woke', children: t('feed.woke') }, 'woke') : null,
                   m.channel && m.channel !== 'main' ? jsx('span', { className: 'hsw-chip', children: `#${m.channel}` }, 'ch') : null,
@@ -2022,7 +3166,7 @@ const BoardCard = memo(function BoardCard({
                     'span',
                     {
                       className: 'hsw-mono hsw-feed-time',
-                      children: `#${boardSeq}${clockOf(m.ts) ? ` · ${clockOf(m.ts)}` : ''}`
+                      children: `${t('feed.postTag', boardSeq)}${clockOf(m.ts) ? ` · ${clockOf(m.ts)}` : ''}`
                     },
                     'time'
                   )
@@ -2156,15 +3300,27 @@ const Board = memo(function Board({ t, data, onAsk, onSelectScope, highlightSeq,
 
   const reversedRows = useMemo(() => rows.slice().reverse(), [rows])
 
-  useSafeLayoutEffect(() => {
+  useEffect(() => {
     const node = feedBodyRef.current
-    if (!node) return
+    if (!node) return undefined
     const prev = prevScrollRef.current
     if (prev.count > 0 && reversedRows.length > prev.count && node.scrollTop > 12) {
+      const id =
+        typeof requestAnimationFrame === 'function'
+          ? requestAnimationFrame(() => {
+              const dh = node.scrollHeight - prev.scrollHeight
+              if (dh > 0) node.scrollTop += dh
+              prevScrollRef.current = { scrollHeight: node.scrollHeight, count: reversedRows.length }
+            })
+          : null
+      if (id !== null) {
+        return () => typeof cancelAnimationFrame === 'function' && cancelAnimationFrame(id)
+      }
       const dh = node.scrollHeight - prev.scrollHeight
       if (dh > 0) node.scrollTop += dh
     }
     prevScrollRef.current = { scrollHeight: node.scrollHeight, count: reversedRows.length }
+    return undefined
   }, [reversedRows.length])
 
   const hasActiveFilter = kindFilter !== 'all' || senderFilter !== 'all'
@@ -2327,6 +3483,853 @@ const Board = memo(function Board({ t, data, onAsk, onSelectScope, highlightSeq,
 
 // ── members & slide-over conversation drawer ──────────────────────────────
 
+class ProseBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { failed: false }
+  }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  render() {
+    if (this.state.failed) return this.props.fallback
+    return this.props.children
+  }
+}
+
+const LaneProse = memo(function LaneProse({ text }) {
+  const raw = String(text || '')
+  if (!raw.trim()) return null
+  const fallbackEl = jsx(MdText, { text: raw })
+  if (typeof SdkMessageTextContent === 'function') {
+    return jsx(ProseBoundary, {
+      fallback: fallbackEl,
+      children: jsx(SdkMessageTextContent, { text: raw, media: false, previewOnly: false })
+    })
+  }
+  return fallbackEl
+})
+
+const LaneCopyBtn = memo(function LaneCopyBtn({ text, label = 'Copy', className = '' }) {
+  const [copied, setCopied] = useState(false)
+  const str = String(text || '')
+  if (!str) return null
+  if (typeof SdkCopyButton === 'function') {
+    return jsx(SdkCopyButton, {
+      text: str,
+      appearance: 'inline',
+      label,
+      stopPropagation: true,
+      className: cn('hsw-copy-btn', className)
+    })
+  }
+  const onCopy = e => {
+    e.stopPropagation()
+    try {
+      if (typeof SdkNs.writeClipboardText === 'function') {
+        Promise.resolve(SdkNs.writeClipboardText(str)).catch(() => {})
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(str).catch(() => {})
+      }
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1200)
+    } catch {
+      /* clipboard unavailable */
+    }
+  }
+  return jsx('button', {
+    type: 'button',
+    className: cn('hsw-copy-fallback', className),
+    onClick: onCopy,
+    title: label,
+    'aria-label': label,
+    children: copied ? '✓' : '⧉'
+  })
+})
+
+const CaretIcon = ({ open, className = '' }) =>
+  typeof SdkDisclosureCaret === 'function'
+    ? jsx(SdkDisclosureCaret, { open: Boolean(open), size: '0.72rem', className })
+    : jsx('span', { className: cn('hsw-item-caret', className), 'aria-hidden': 'true', children: open ? '⌄' : '›' })
+
+const ToolSpinner = ({ label = 'Running' }) =>
+  typeof SdkGlyphSpinner === 'function'
+    ? jsx(SdkGlyphSpinner, { ariaLabel: label, spinner: 'braille', className: 'hsw-tool-spin' })
+    : jsx('span', { className: 'hsw-dither-dot', 'aria-label': label, role: 'status' })
+
+const parseJsonSafe = raw => {
+  if (raw && typeof raw === 'object') return raw
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+const shortPath = p => {
+  const s = String(p || '').trim()
+  if (!s) return ''
+  const norm = s.replace(/\\/g, '/')
+  const parts = norm.split('/').filter(Boolean)
+  return parts.length <= 2 ? norm : parts.slice(-2).join('/')
+}
+
+const describeToolCall = (rawName, rawArgs, labelObj = null) => {
+  let name = String(rawName || '').trim() || 'tool'
+  let parsedArgs = parseJsonSafe(rawArgs)
+  if (name === 'tool_call' && parsedArgs && Array.isArray(parsedArgs.calls) && parsedArgs.calls[0]) {
+    const inner = parsedArgs.calls[0]
+    if (inner && typeof inner === 'object') {
+      name = String(inner.name || (inner.function && inner.function.name) || name)
+      parsedArgs = parseJsonSafe(inner.arguments || (inner.function && inner.function.arguments)) || inner.arguments || parsedArgs
+    }
+  }
+  const low = name.toLowerCase()
+  let kind = 'think'
+  let title = name
+  let emoji = ''
+  if (/read_file|view_file|read/.test(low)) {
+    kind = 'read'
+    title = 'Read'
+  } else if (/edit|patch|replace/.test(low)) {
+    kind = 'edit'
+    title = 'Edit'
+  } else if (/write_file|create/.test(low)) {
+    kind = 'write'
+    title = 'Write'
+  } else if (/terminal|run_command|bash|shell|exec/.test(low)) {
+    kind = 'run'
+    title = 'Terminal'
+  } else if (/search|grep|find|glob|rg/.test(low)) {
+    kind = 'search'
+    title = 'Search'
+  } else if (/browser|web|fetch|navigate/.test(low)) {
+    kind = 'browser'
+    title = 'Web'
+  } else if (/hive_post/.test(low)) {
+    kind = 'post'
+    title = 'Post'
+  } else if (/hive_spawn|hive_scope/.test(low)) {
+    kind = 'spawn'
+    title = low.includes('scope') ? 'Scope' : 'Spawn'
+  } else if (/hive_submit/.test(low)) {
+    kind = 'submit'
+    title = 'Submit'
+  } else if (/hive_escalate/.test(low)) {
+    kind = 'escalate'
+    title = 'Escalate'
+  } else if (/hive_/.test(low)) {
+    kind = 'post'
+    title = name
+  }
+
+  let preview = ''
+  const labelRows = Array.isArray(labelObj)
+    ? labelObj.filter(x => x && typeof x === 'object')
+    : labelObj && typeof labelObj === 'object'
+      ? [labelObj]
+      : []
+  const firstLabel = labelRows[0] || null
+  if (firstLabel) {
+    if (firstLabel.emoji) emoji = String(firstLabel.emoji)
+    const lblTitle = firstLabel.title || firstLabel.label || firstLabel.text
+    if (lblTitle) title = String(lblTitle)
+    const lblPreview = firstLabel.target || firstLabel.detail || firstLabel.preview
+    if (lblPreview) preview = String(lblPreview)
+    if (labelRows.length > 1) {
+      const extraPreviews = labelRows
+        .slice(1)
+        .map(r => String(r.preview || r.target || r.text || '').trim())
+        .filter(Boolean)
+      if (extraPreviews.length) preview = `${preview ? `${preview} · ` : ''}+${labelRows.length - 1}`
+    }
+  } else if (typeof labelObj === 'string' && labelObj.trim()) {
+    title = labelObj.trim()
+  }
+
+  if (!preview && parsedArgs && typeof parsedArgs === 'object') {
+    const cand =
+      parsedArgs.command ||
+      parsedArgs.cmd ||
+      parsedArgs.CommandLine ||
+      parsedArgs.path ||
+      parsedArgs.Path ||
+      parsedArgs.target_file ||
+      parsedArgs.TargetFile ||
+      parsedArgs.pattern ||
+      parsedArgs.query ||
+      parsedArgs.url ||
+      parsedArgs.name ||
+      parsedArgs.action ||
+      parsedArgs.to ||
+      parsedArgs.objective ||
+      parsedArgs.body ||
+      ''
+    if (cand) preview = parsedArgs.path || parsedArgs.Path || parsedArgs.TargetFile ? shortPath(cand) : String(cand)
+  } else if (!preview && typeof rawArgs === 'string') {
+    preview = rawArgs.trim()
+  }
+  preview = preview.replace(/\s+/g, ' ').trim().slice(0, 120)
+  const prettyArgs =
+    parsedArgs && typeof parsedArgs === 'object'
+      ? JSON.stringify(parsedArgs, null, 2)
+      : typeof rawArgs === 'string'
+        ? rawArgs
+        : ''
+  return { name, kind, emoji, title, preview, prettyArgs }
+}
+
+const parseToolOutput = rawContent => {
+  const text = String(rawContent || '').trim()
+  if (!text) return { ok: true, exitCode: null, stdout: '', stderr: '', text: '' }
+  const parsed = parseJsonSafe(text)
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const exitCode = parsed.exit_code ?? parsed.returncode ?? parsed.code ?? null
+    const ok =
+      parsed.ok === false || (exitCode !== null && Number(exitCode) !== 0) || Boolean(parsed.error) ? false : true
+    const stdout = typeof parsed.stdout === 'string' ? parsed.stdout : ''
+    const stderr = typeof parsed.stderr === 'string' ? parsed.stderr : typeof parsed.error === 'string' ? parsed.error : ''
+    const summary = stdout || stderr || (typeof parsed.output === 'string' ? parsed.output : '') || JSON.stringify(parsed, null, 2)
+    return { ok, exitCode, stdout, stderr, text: summary }
+  }
+  const hasErr = /^\s*(?:error|traceback|failed)[:\s]/i.test(text)
+  return { ok: !hasErr, exitCode: null, stdout: '', stderr: '', text }
+}
+
+const ThinkingAccordion = memo(function ThinkingAccordion({ entry, t }) {
+  const userToggledRef = useRef(false)
+  const prevStreamRef = useRef(Boolean(entry.streaming))
+  const [open, setOpen] = useState(Boolean(entry.streaming))
+  const startedTs = rememberStartedAt(entry.key, entry.startedTs)
+
+  useEffect(() => {
+    const wasStreaming = prevStreamRef.current
+    prevStreamRef.current = Boolean(entry.streaming)
+    if (!wasStreaming && entry.streaming && !userToggledRef.current) {
+      setOpen(true)
+    } else if (wasStreaming && !entry.streaming && !userToggledRef.current) {
+      setOpen(false)
+    }
+  }, [entry.streaming])
+
+  const bodyText = String(entry.text || '').trim()
+  const preview = bodyText ? bodyText.replace(/\s+/g, ' ').slice(0, 88) : ''
+
+  return jsxs('div', {
+    className: cn('hsw-thinking-block', entry.streaming && 'is-streaming', open && 'is-open'),
+    children: [
+      jsxs(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-thinking-head',
+          'aria-expanded': open,
+          onClick: () => {
+            userToggledRef.current = true
+            setOpen(v => !v)
+          },
+          children: [
+            jsx(CaretIcon, { open, className: 'hsw-thinking-caret' }, 'caret'),
+            jsx('span', { className: 'hsw-thinking-ico', 'aria-hidden': 'true', children: '✦' }, 'ico'),
+            jsx(
+              'span',
+              {
+                className: cn('hsw-thinking-title', entry.streaming && 'hsw-think-shimmer'),
+                children: entry.streaming ? t('lane.thinking') : t('lane.thought')
+              },
+              'title'
+            ),
+            startedTs > 0 && entry.streaming
+              ? jsx(LiveElapsedTimer, { startedTs, active: true, className: 'hsw-thinking-time' }, 'timer')
+              : null,
+            !open && preview ? jsx('span', { className: 'hsw-thinking-preview', children: preview }, 'prev') : null
+          ]
+        },
+        'head'
+      ),
+      open && bodyText
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-thinking-body',
+              children: [
+                jsx('div', { className: 'hsw-thinking-text', children: jsx(LaneProse, { text: bodyText }) }, 'txt'),
+                jsx('div', { className: 'hsw-thinking-foot', children: jsx(LaneCopyBtn, { text: bodyText, label: t('lane.copy') }) }, 'foot')
+              ]
+            },
+            'body'
+          )
+        : null
+    ]
+  })
+})
+
+const ToolExecutionCard = memo(function ToolExecutionCard({ entry, t }) {
+  const [open, setOpen] = useState(false)
+  const startedTs = entry.running ? rememberStartedAt(entry.key, entry.startedTs) : Number(entry.startedTs) || 0
+  const hasDetail = Boolean(entry.prettyArgs || entry.resultText || entry.stdout || entry.stderr)
+  const heading = entry.emoji ? `${entry.emoji} ${entry.title}` : entry.title
+
+  return jsxs('div', {
+    className: cn('hsw-tool-card', entry.running && 'is-running', !entry.running && entry.ok === false && 'is-err', open && 'is-open'),
+    children: [
+      jsxs(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-tool-card-head',
+          'aria-expanded': hasDetail ? open : undefined,
+          onClick: hasDetail ? () => setOpen(v => !v) : undefined,
+          children: [
+            entry.running
+              ? jsx(ToolSpinner, { label: heading }, 'sp')
+              : jsx(
+                  'span',
+                  {
+                    className: cn('hsw-tool-status', entry.ok === false ? 'is-err' : 'is-ok'),
+                    'aria-hidden': 'true',
+                    children: entry.ok === false ? '✕' : '✓'
+                  },
+                  'st'
+                ),
+            jsx(ActivityIcon, { kind: entry.kind }, 'ico'),
+            jsx('span', { className: 'hsw-tool-title', children: heading }, 'tl'),
+            entry.preview ? jsx('span', { className: 'hsw-tool-preview hsw-mono', children: entry.preview }, 'pv') : null,
+            jsx('span', { className: 'hsw-spacer' }, 'gap'),
+            entry.exitCode != null
+              ? jsx(
+                  'span',
+                  {
+                    className: cn('hsw-tool-exit hsw-mono', Number(entry.exitCode) === 0 ? 'is-ok' : 'is-err'),
+                    children: `exit ${entry.exitCode}`
+                  },
+                  'ex'
+                )
+              : null,
+            entry.running && startedTs > 0
+              ? jsx(LiveElapsedTimer, { startedTs, active: true, className: 'hsw-tool-dur' }, 'tm')
+              : Number(entry.durationS) > 0
+                ? jsx(LiveElapsedTimer, { durationS: entry.durationS, active: false, className: 'hsw-tool-dur' }, 'tm')
+                : null,
+            hasDetail ? jsx(CaretIcon, { open, className: 'hsw-tool-caret' }, 'caret') : null
+          ]
+        },
+        'head'
+      ),
+      open && hasDetail
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-tool-card-body',
+              children: [
+                entry.prettyArgs
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-tool-sec',
+                        children: [
+                          jsxs(
+                            'div',
+                            {
+                              className: 'hsw-tool-sec-head',
+                              children: [
+                                jsx('span', { className: 'hsw-tool-sec-lbl', children: entry.kind === 'run' ? t('lane.commandArgs') : t('lane.arguments') }, 'lbl'),
+                                jsx(LaneCopyBtn, { text: entry.prettyArgs, label: t('lane.copy') }, 'cp')
+                              ]
+                            },
+                            'sh'
+                          ),
+                          jsx('pre', { className: 'hsw-tool-pre', children: entry.prettyArgs }, 'pre')
+                        ]
+                      },
+                      'args'
+                    )
+                  : null,
+                entry.stdout
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-tool-sec',
+                        children: [
+                          jsxs(
+                            'div',
+                            {
+                              className: 'hsw-tool-sec-head',
+                              children: [
+                                jsx('span', { className: 'hsw-tool-sec-lbl', children: t('lane.stdout') }, 'lbl'),
+                                jsx(LaneCopyBtn, { text: entry.stdout, label: t('lane.copy') }, 'cp')
+                              ]
+                            },
+                            'sh'
+                          ),
+                          jsx('pre', { className: 'hsw-tool-pre', children: entry.stdout }, 'pre')
+                        ]
+                      },
+                      'stdout'
+                    )
+                  : null,
+                entry.stderr
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-tool-sec',
+                        children: [
+                          jsxs(
+                            'div',
+                            {
+                              className: 'hsw-tool-sec-head',
+                              children: [
+                                jsx('span', { className: 'hsw-tool-sec-lbl is-err', children: t('lane.stderr') }, 'lbl'),
+                                jsx(LaneCopyBtn, { text: entry.stderr, label: t('lane.copy') }, 'cp')
+                              ]
+                            },
+                            'sh'
+                          ),
+                          jsx('pre', { className: 'hsw-tool-pre is-err', children: entry.stderr }, 'pre')
+                        ]
+                      },
+                      'stderr'
+                    )
+                  : null,
+                !entry.stdout && !entry.stderr && entry.resultText
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-tool-sec',
+                        children: [
+                          jsxs(
+                            'div',
+                            {
+                              className: 'hsw-tool-sec-head',
+                              children: [
+                                jsx('span', { className: 'hsw-tool-sec-lbl', children: t('lane.result') }, 'lbl'),
+                                jsx(LaneCopyBtn, { text: entry.resultText, label: t('lane.copy') }, 'cp')
+                              ]
+                            },
+                            'sh'
+                          ),
+                          jsx('pre', { className: 'hsw-tool-pre', children: entry.resultText }, 'pre')
+                        ]
+                      },
+                      'res'
+                    )
+                  : null
+              ]
+            },
+            'body'
+          )
+        : null
+    ]
+  })
+})
+
+const ToolRunGroup = memo(function ToolRunGroup({ tools, t }) {
+  if (!Array.isArray(tools) || !tools.length) return null
+  return jsx('div', {
+    className: 'hsw-tool-run',
+    children: tools.map(entry => jsx(ToolExecutionCard, { entry, t }, entry.key))
+  })
+})
+
+const TurnSystemCard = memo(function TurnSystemCard({ entry, t }) {
+  const [open, setOpen] = useState(false)
+  const text = String(entry.text || '')
+  return jsxs('div', {
+    className: 'hsw-turn-sys',
+    children: [
+      jsxs(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-turn-sys-head',
+          'aria-expanded': open,
+          onClick: () => setOpen(v => !v),
+          children: [
+            jsx(CaretIcon, { open }, 'c'),
+            jsx('span', { className: 'hsw-chip', children: t('lane.systemNote') }, 'tag'),
+            jsx('span', { className: 'hsw-ellipsis hsw-dim', children: text.replace(/\s+/g, ' ').slice(0, 96) }, 'pv')
+          ]
+        },
+        'h'
+      ),
+      open ? jsx('pre', { className: 'hsw-tool-pre', children: text }, 'b') : null
+    ]
+  })
+})
+
+const TurnUserCard = memo(function TurnUserCard({ entry, t }) {
+  const [open, setOpen] = useState(false)
+  const text = String(entry.text || '').trim()
+  const long = text.length > 520 || text.split('\n').length > 8
+  const shown = long && !open ? `${text.split('\n').slice(0, 6).join('\n').slice(0, 420)}…` : text
+  return jsxs('div', {
+    className: 'hsw-turn-user',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-turn-user-meta',
+          children: [
+            jsx('span', { className: 'hsw-turn-user-tag', children: t('lane.instruction') }, 'tag'),
+            entry.ts ? jsx('span', { className: 'hsw-mono hsw-dim', children: clockOf(entry.ts) }, 'tm') : null,
+            long
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link',
+                    onClick: () => setOpen(v => !v),
+                    children: t(open ? 'lane.collapse' : 'lane.expand')
+                  },
+                  'more'
+                )
+              : null
+          ]
+        },
+        'meta'
+      ),
+      jsx('div', { className: 'hsw-turn-user-body', children: jsx(LaneProse, { text: shown }) }, 'body')
+    ]
+  })
+})
+
+const TurnProseCard = memo(function TurnProseCard({ entry, t }) {
+  return jsxs('div', {
+    className: cn('hsw-turn-prose', entry.streaming && 'is-streaming'),
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-turn-prose-body',
+          children: [
+            jsx(LaneProse, { text: entry.text }, 'md'),
+            entry.streaming ? jsx('span', { className: 'hsw-dither-dot is-inline', 'aria-hidden': 'true' }, 'cur') : null
+          ]
+        },
+        'body'
+      ),
+      !entry.streaming && (entry.ts || entry.text)
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-turn-prose-meta',
+              children: [
+                entry.ts ? jsx('span', { className: 'hsw-mono hsw-dim', children: clockOf(entry.ts) }, 'ts') : null,
+                jsx(LaneCopyBtn, { text: entry.text, label: t('lane.copy') }, 'cp')
+              ]
+            },
+            'meta'
+          )
+        : null
+    ]
+  })
+})
+
+function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThinking) {
+  const sorted = Array.isArray(rawItems)
+    ? rawItems.slice().sort((a, b) => (Number(a && a.id) || 0) - (Number(b && b.id) || 0))
+    : []
+
+  const toolResultById = new Map()
+  const pairedToolRows = new Set()
+  for (const row of sorted) {
+    if (!row || row.role !== 'tool') continue
+    const tcid = String(row.tool_call_id || '').trim()
+    if (tcid) toolResultById.set(tcid, row)
+  }
+
+  const entries = []
+  const persistedToolIds = new Set()
+  let pendingTools = []
+  const flushToolRun = tag => {
+    if (!pendingTools.length) return
+    entries.push({ type: 'tool_run', key: `tr-${tag}`, tools: pendingTools })
+    pendingTools = []
+  }
+
+  for (const row of sorted) {
+    if (!row) continue
+    const rid = String(row.id || entries.length)
+    const role = String(row.role || '').toLowerCase()
+
+    if (role === 'system') {
+      flushToolRun(`pre-${rid}`)
+      const sysTxt = String(row.content || row.text || '').trim()
+      if (sysTxt) entries.push({ type: 'system', key: `sys-${rid}`, text: sysTxt, ts: row.ts })
+      continue
+    }
+
+    if (role === 'user') {
+      flushToolRun(`pre-${rid}`)
+      const uTxt = String(row.content || row.text || '').trim()
+      if (uTxt) entries.push({ type: 'user', key: `usr-${rid}`, text: uTxt, ts: row.ts })
+      continue
+    }
+
+    if (role === 'assistant') {
+      const thinkTxt = String(row.reasoning || row.reasoning_content || '').trim()
+      if (thinkTxt && showThinking) {
+        flushToolRun(`pre-th-${rid}`)
+        entries.push({
+          type: 'thinking',
+          key: `th-${rid}`,
+          text: thinkTxt,
+          startedTs: Number(row.ts) || 0,
+          streaming: false
+        })
+      }
+
+      const rawCalls = Array.isArray(row.tool_calls) ? row.tool_calls : []
+      if (rawCalls.length && showTools) {
+        const labelMap = row.tool_call_labels && typeof row.tool_call_labels === 'object' ? row.tool_call_labels : null
+        rawCalls.forEach((tc, idx) => {
+          if (!tc || typeof tc !== 'object') return
+          const tcid = String(tc.id || '').trim()
+          const fn = tc.function && typeof tc.function === 'object' ? tc.function : tc
+          const tName = String(fn.name || tc.name || row.tool_name || 'tool')
+          const tArgs = fn.arguments !== undefined ? fn.arguments : tc.arguments
+          const matchedRes = tcid ? toolResultById.get(tcid) : null
+          if (matchedRes) {
+            pairedToolRows.add(matchedRes.id)
+          }
+          if (tcid) persistedToolIds.add(tcid)
+          const rawLabelEntry = labelMap ? (Array.isArray(labelMap) ? labelMap[idx] : labelMap[tcid] || labelMap[tName]) : null
+          const outParsed = matchedRes ? parseToolOutput(matchedRes.content || matchedRes.text) : null
+          const parsedBridge = tName === 'tool_call' ? parseJsonSafe(tArgs) : null
+          const innerCalls =
+            parsedBridge && Array.isArray(parsedBridge.calls) && parsedBridge.calls.length > 0 ? parsedBridge.calls : null
+          if (innerCalls) {
+            const labelList = Array.isArray(rawLabelEntry)
+              ? rawLabelEntry
+              : rawLabelEntry && typeof rawLabelEntry === 'object'
+                ? [rawLabelEntry]
+                : []
+            innerCalls.forEach((inner, cIdx) => {
+              const iObj = inner && typeof inner === 'object' ? inner : {}
+              const iFn = iObj.function && typeof iObj.function === 'object' ? iObj.function : iObj
+              const iName = String(iFn.name || iObj.name || tName)
+              const iArgs = iFn.arguments !== undefined ? iFn.arguments : iObj.arguments !== undefined ? iObj.arguments : iObj
+              const iLbl = labelList[cIdx] || (cIdx === 0 ? labelList[0] : null)
+              const desc = describeToolCall(iName, iArgs, iLbl)
+              const isLastInner = cIdx === innerCalls.length - 1
+              pendingTools.push({
+                key: `tc-${rid}-${tcid || idx}-${cIdx}`,
+                id: cIdx === 0 ? tcid || `${rid}-${idx}` : `${tcid || `${rid}-${idx}`}-${cIdx}`,
+                toolName: desc.name,
+                title: desc.title,
+                emoji: desc.emoji,
+                kind: desc.kind,
+                preview: desc.preview,
+                prettyArgs: desc.prettyArgs,
+                startedTs: Number(row.ts) || 0,
+                durationS: 0,
+                running: false,
+                ok: outParsed ? outParsed.ok : true,
+                exitCode: isLastInner && outParsed ? outParsed.exitCode : null,
+                stdout: isLastInner && outParsed ? outParsed.stdout : '',
+                stderr: isLastInner && outParsed ? outParsed.stderr : '',
+                resultText: isLastInner && outParsed ? outParsed.text : ''
+              })
+            })
+            return
+          }
+          const desc = describeToolCall(tName, tArgs, rawLabelEntry)
+          pendingTools.push({
+            key: `tc-${rid}-${tcid || idx}`,
+            id: tcid || `${rid}-${idx}`,
+            toolName: desc.name,
+            title: desc.title,
+            emoji: desc.emoji,
+            kind: desc.kind,
+            preview: desc.preview,
+            prettyArgs: desc.prettyArgs,
+            startedTs: Number(row.ts) || 0,
+            durationS: 0,
+            running: false,
+            ok: outParsed ? outParsed.ok : true,
+            exitCode: outParsed ? outParsed.exitCode : null,
+            stdout: outParsed ? outParsed.stdout : '',
+            stderr: outParsed ? outParsed.stderr : '',
+            resultText: outParsed ? outParsed.text : ''
+          })
+        })
+      } else if (rawCalls.length) {
+        for (const tc of rawCalls) {
+          if (tc && tc.id) {
+            persistedToolIds.add(String(tc.id))
+            const mr = toolResultById.get(String(tc.id))
+            if (mr) pairedToolRows.add(mr.id)
+          }
+        }
+      }
+
+      const proseTxt = String(row.content || '').trim()
+      if (proseTxt) {
+        flushToolRun(`pre-pr-${rid}`)
+        entries.push({ type: 'prose', key: `pr-${rid}`, text: proseTxt, ts: row.ts, streaming: false })
+      }
+      continue
+    }
+
+    if (role === 'tool') {
+      if (pairedToolRows.has(row.id) || !showTools) continue
+      const desc = describeToolCall(row.tool_name || row.tool || 'tool', null, row.tool_call_labels)
+      const outParsed = parseToolOutput(row.content || row.text)
+      pendingTools.push({
+        key: `to-${rid}`,
+        id: String(row.tool_call_id || rid),
+        toolName: desc.name,
+        title: desc.title,
+        emoji: desc.emoji,
+        kind: desc.kind,
+        preview: desc.preview,
+        prettyArgs: '',
+        startedTs: Number(row.ts) || 0,
+        durationS: 0,
+        running: false,
+        ok: outParsed.ok,
+        exitCode: outParsed.exitCode,
+        stdout: outParsed.stdout,
+        stderr: outParsed.stderr,
+        resultText: outParsed.text
+      })
+    }
+  }
+  flushToolRun('settled-end')
+
+  const retired = isRetiredMember(member)
+  const working = !retired && isWorkingState(member.display_state || member.state)
+  const liveAct = working && member.live_activity && member.live_activity.label ? member.live_activity : null
+  const streamPhase = String((liveStream && liveStream.phase) || '').toLowerCase()
+  const streamAlive = !retired && Boolean(liveStream && (working || (streamPhase && streamPhase !== 'idle')))
+
+  if (streamAlive && liveStream) {
+    const liveThink = String(liveStream.thinking_text || '').trim()
+    if (showThinking && (liveThink || streamPhase === 'thinking')) {
+      entries.push({
+        type: 'thinking',
+        key: `live-th-${liveStream.turn_started_ts || liveStream.thinking_started_ts || 'cur'}`,
+        text: liveThink,
+        startedTs: Number(liveStream.thinking_started_ts || liveStream.turn_started_ts) || 0,
+        streaming: streamPhase === 'thinking' || !liveStream.assistant_draft
+      })
+    }
+
+    if (showTools) {
+      const liveToolCards = []
+      const recentList = Array.isArray(liveStream.recent_tools) ? liveStream.recent_tools : []
+      for (const rt of recentList) {
+        const tid = String((rt && rt.tool_call_id) || '')
+        if (tid && persistedToolIds.has(tid)) continue
+        const desc = describeToolCall((rt && rt.tool_name) || 'tool', null, rt && rt.label)
+        liveToolCards.push({
+          key: `lrt-${tid || rt.started_ts || liveToolCards.length}`,
+          id: tid,
+          toolName: desc.name,
+          title: (rt && rt.label) || desc.title,
+          emoji: (rt && rt.emoji) || desc.emoji,
+          kind: desc.kind,
+          preview: (rt && rt.args_preview) || desc.preview,
+          prettyArgs: '',
+          startedTs: Number(rt && rt.started_ts) || 0,
+          durationS: Number(rt && rt.duration_s) || 0,
+          running: false,
+          ok: rt ? rt.ok !== false : true,
+          exitCode: null,
+          stdout: '',
+          stderr: '',
+          resultText: ''
+        })
+      }
+      const activeList = Object.values((liveStream && liveStream.active_tools) || {})
+      for (const at of activeList) {
+        const tid = String((at && at.tool_call_id) || '')
+        const desc = describeToolCall((at && at.tool_name) || 'tool', null, at && at.label)
+        liveToolCards.push({
+          key: `lat-${tid || at.started_ts || liveToolCards.length}`,
+          id: tid,
+          toolName: desc.name,
+          title: (at && at.label) || desc.title,
+          emoji: (at && at.emoji) || desc.emoji,
+          kind: desc.kind,
+          preview: (at && at.args_preview) || desc.preview,
+          prettyArgs: '',
+          startedTs: Number(at && at.started_ts) || (liveAct && liveAct.since_ts) || 0,
+          durationS: 0,
+          running: true,
+          ok: true,
+          exitCode: null,
+          stdout: '',
+          stderr: '',
+          resultText: ''
+        })
+      }
+      if (!activeList.length && liveAct && String(liveAct.kind || '').toLowerCase() !== 'think') {
+        liveToolCards.push({
+          key: `lact-${liveAct.since_ts || liveAct.label}`,
+          id: `lact-${liveAct.label}`,
+          toolName: liveAct.label,
+          title: liveAct.label,
+          emoji: '',
+          kind: String(liveAct.kind || 'run').toLowerCase(),
+          preview: String(liveAct.detail || ''),
+          prettyArgs: '',
+          startedTs: Number(liveAct.since_ts) || 0,
+          durationS: 0,
+          running: true,
+          ok: true,
+          exitCode: null,
+          stdout: '',
+          stderr: '',
+          resultText: ''
+        })
+      }
+      if (liveToolCards.length) {
+        entries.push({ type: 'tool_run', key: 'tr-live', tools: liveToolCards })
+      }
+    }
+
+    const draftTxt = String(liveStream.assistant_draft || '')
+    if (draftTxt.trim()) {
+      entries.push({
+        type: 'prose',
+        key: `live-pr-${liveStream.turn_started_ts || 'cur'}`,
+        text: draftTxt,
+        ts: 0,
+        streaming: true
+      })
+    }
+  } else if (working && liveAct && showTools && String(liveAct.kind || '').toLowerCase() !== 'think') {
+    entries.push({
+      type: 'tool_run',
+      key: 'tr-act-only',
+      tools: [
+        {
+          key: `lact-${liveAct.since_ts || liveAct.label}`,
+          id: `lact-${liveAct.label}`,
+          toolName: liveAct.label,
+          title: liveAct.label,
+          emoji: '',
+          kind: String(liveAct.kind || 'run').toLowerCase(),
+          preview: String(liveAct.detail || ''),
+          prettyArgs: '',
+          startedTs: Number(liveAct.since_ts) || 0,
+          durationS: 0,
+          running: true,
+          ok: true,
+          exitCode: null,
+          stdout: '',
+          stderr: '',
+          resultText: ''
+        }
+      ]
+    })
+  }
+
+  return entries
+}
+
 function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscriptMutate }) {
   const [text, setText] = useState('')
   const [state, setState] = useState('')
@@ -2385,115 +4388,187 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscri
 
   return jsxs('div', {
     className: 'hsw-say',
-    children: K(
-      jsx('input', {
-        className: 'hsw-say-input',
-        value: text,
-        placeholder: parked ? t('say.wakePlaceholder', name) : t('say.steerPlaceholder', name),
-        'aria-label': parked ? t('say.wakePlaceholder', name) : t('say.steerPlaceholder', name),
-        onChange: event => {
-          setText(event.target.value)
-          if (state && state !== 'sending' && state !== 'waking') setState('')
-        },
-        onKeyDown: event => {
-          if (event.key === 'Enter' && !event.shiftKey) {
-            event.preventDefault()
-            send()
+    children: [
+      jsx(
+        'input',
+        {
+          className: 'hsw-say-input',
+          value: text,
+          placeholder: parked ? t('say.wakePlaceholder', name) : t('say.steerPlaceholder', name),
+          'aria-label': parked ? t('say.wakePlaceholder', name) : t('say.steerPlaceholder', name),
+          onChange: event => {
+            setText(event.target.value)
+            if (state && state !== 'sending' && state !== 'waking') setState('')
+          },
+          onKeyDown: event => {
+            if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault()
+              send()
+            }
           }
-        }
-      }),
-      jsx('button', {
-        type: 'button',
-        className: cn('hsw-say-send', parked && 'is-wake'),
-        onClick: send,
-        disabled: state === 'sending' || state === 'waking' || !text.trim(),
-        children: parked ? t('say.wakeSend') : t('say.steer')
-      }),
-      statusText ? jsx('span', { className: 'hsw-say-state', children: statusText }) : null
-    )
+        },
+        'input'
+      ),
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: cn('hsw-say-send', parked && 'is-wake'),
+          onClick: send,
+          disabled: state === 'sending' || state === 'waking' || !text.trim(),
+          children: parked ? t('say.wakeSend') : t('say.steer')
+        },
+        'send'
+      ),
+      statusText ? jsx('span', { className: 'hsw-say-state', children: statusText }, 'state') : null
+    ]
   })
 }
 
-function LaneItem({ t, item }) {
-  const [open, setOpen] = useState(false)
-  const text = String(item.text || '')
-  const isTool = item.role === 'tool'
-  const isJson = /^\s*[{\[]/.test(text)
-  const long = text.length > 700 || text.split('\n').length > 8
-  const collapsible = isTool || isJson || long
-  const firstLine = (text.split('\n')[0] || '').trim()
-  const head = collapsible ? firstLine.slice(0, 180) : text
-
-  return jsxs('div', {
-    className: cn(
-      'hsw-item',
-      isTool && 'is-tool',
-      isJson && 'is-json',
-      item.role === 'user' && 'is-user',
-      collapsible && 'is-collapsible'
-    ),
-    children: K(
-      jsx('button', {
-        type: 'button',
-        className: 'hsw-item-head',
-        onClick: collapsible ? () => setOpen(v => !v) : undefined,
-        'aria-expanded': collapsible ? open : undefined,
-        title: collapsible ? t(open ? 'lane.collapse' : 'lane.expand') : item.tool || item.role || '',
-        children: K(
-          jsx('span', { className: 'hsw-item-glyph', 'aria-hidden': 'true', children: isTool ? '\u2699' : item.role === 'user' ? '\u203a' : '\u00b7' }),
-          jsx('span', { className: 'hsw-item-text', children: head || (isTool ? item.tool : '') || '\u2014' }),
-          collapsible
-            ? jsx('span', { className: 'hsw-item-caret', 'aria-hidden': 'true', children: open ? '\u2304' : '\u203a' })
-            : null
-        )
-      }),
-      collapsible && open ? jsx('pre', { className: 'hsw-item-body', children: text }) : null
-    )
-  })
-}
-
-export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed, isRootOwner, onBack, onAsk, onOpenSession, onMutate }) {
+export function LaneDetail({
+  t,
+  ctx,
+  viewer,
+  scopeId,
+  member,
+  telemetry,
+  closed,
+  isRootOwner,
+  boardMessages = [],
+  allMembers = [],
+  wsLive = false,
+  showBack = true,
+  onSelectScope = null,
+  onBack,
+  onAsk,
+  onOpenSession,
+  onMutate
+}) {
   const [retiring, setRetiring] = useState(false)
   const [tasksExpanded, setTasksExpanded] = useState(false)
+  const [viewMode, setViewMode] = useState('session')
+  const [showTools, setShowTools] = useState(true)
+  const [showThinking, setShowThinking] = useState(true)
+  const [expandedBoardSeqs, setExpandedBoardSeqs] = useState({})
+  const [pinnedBottom, setPinnedBottom] = useState(true)
+  const [unseenCount, setUnseenCount] = useState(0)
+
   const laneBodyRef = useRef(null)
-  const prevLaneScrollRef = useRef({ scrollHeight: 0, count: 0 })
+  const nearBottomRef = useRef(true)
+  const prevMemberRef = useRef(member.session || '')
+  const prevCountRef = useRef(0)
+
   const effectiveScopeId = member.scope_id || (scopeId === 'all' ? '' : scopeId || '')
-  const q = useLane(ctx, viewer, member.session, effectiveScopeId, true)
-  const items = useMemo(() => ((q.data || {}).items || []).slice().reverse(), [q.data])
+  const tipSessionId = member.tip_session_id || ''
+  const { query: q } = useLane(ctx, viewer, member.session, effectiveScopeId, tipSessionId, true, wsLive)
   const name = (q.data || {}).name || label(member)
   const tel = telemetry || member.telemetry || {}
   const avatarRole = normalizeAvatarRole(member.avatar_role, member.role_profile || member.kind, name)
   const retired = isRetiredMember(member)
   const working = !retired && isWorkingState(member.display_state || member.state)
+  const liveStream = useMemberLiveStream(member.session, tipSessionId, (q.data || {}).live_stream || member.live_stream)
   const liveAct = working && member.live_activity && member.live_activity.label ? member.live_activity : null
   const claims = member.active_claims || []
   const modelName = shortModel(member.model)
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
   const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
-  const tasksDone = Number(member.tasks_done ?? taskHistory.filter(x => x.status === 'done' || x.status === 'skipped').length) || 0
+  const tasksDone = Number(member.tasks_done ?? taskHistory.filter(x => x.status === 'done').length) || 0
   const apiError = q.data && q.data.ok === false ? String(q.data.error || t('lane.errorHint')) : ''
   const laneCalls = Number(tel.tool_calls || tel.calls) || 0
   const laneTokens = Number(tel.proc || tel.tokens) || 0
+  const callsOrigin = useZeroOrigin(laneCalls)
+  const tokOrigin = useZeroOrigin(laneTokens)
+  const waitClean = cleanHandle(member.waiting_on_label)
+
+  const sessionEntries = useMemo(
+    () => buildLiveTurnEntries((q.data || {}).items || [], liveStream, member, showTools, showThinking),
+    [q.data, liveStream, member, showTools, showThinking]
+  )
+
+  const memberBySession = useMemo(() => {
+    const map = new Map()
+    for (const mm of allMembers || []) if (mm && mm.session) map.set(String(mm.session), mm)
+    return map
+  }, [allMembers])
+
+  const memberBoardPosts = useMemo(() => {
+    const list = Array.isArray(boardMessages) ? boardMessages : []
+    const sid = String(member.session || '')
+    const tip = String(member.tip_session_id || '')
+    const handleRe = name ? new RegExp(`@${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i') : null
+    return list
+      .filter(m => {
+        if (!m) return false
+        if (sid && (m.sender_session === sid || m.to_session === sid || m.sender_canonical === sid || m.to_canonical === sid)) return true
+        if (tip && (m.sender_session === tip || m.to_session === tip)) return true
+        if (name && (String(m.sender || '').toLowerCase() === name.toLowerCase() || String(m.to_label || '').toLowerCase() === name.toLowerCase())) {
+          return true
+        }
+        return Boolean(handleRe && handleRe.test(String(m.body || '')))
+      })
+      .slice()
+      .reverse()
+  }, [boardMessages, member.session, member.tip_session_id, name])
 
   const laneLiveVersion = `${member.session || ''}:${member.last_seq || 0}:${(member.live_activity && member.live_activity.since_ts) || 0}:${(member.live_activity && member.live_activity.label) || ''}:${laneCalls}`
   const prevLaneVerRef = useRef(laneLiveVersion)
   useEffect(() => {
     if (prevLaneVerRef.current !== laneLiveVersion) {
       prevLaneVerRef.current = laneLiveVersion
-      if (typeof q.refetch === 'function') q.refetch()
+      if (!wsLive && typeof q.refetch === 'function') q.refetch()
     }
-  }, [laneLiveVersion, q])
+  }, [laneLiveVersion, wsLive, q])
 
-  useSafeLayoutEffect(() => {
-    const node = laneBodyRef.current
-    if (!node) return
-    const prev = prevLaneScrollRef.current
-    if (prev.count > 0 && items.length > prev.count && node.scrollTop > 12) {
-      const dh = node.scrollHeight - prev.scrollHeight
-      if (dh > 0) node.scrollTop += dh
+  const handleScroll = useCallback(() => {
+    const el = laneBodyRef.current
+    if (!el) return
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 36
+    if (near !== nearBottomRef.current) {
+      nearBottomRef.current = near
+      setPinnedBottom(near)
+      if (near) setUnseenCount(0)
     }
-    prevLaneScrollRef.current = { scrollHeight: node.scrollHeight, count: items.length }
-  }, [items.length])
+  }, [])
+
+  const scrollToLatest = useCallback(() => {
+    const el = laneBodyRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    nearBottomRef.current = true
+    setPinnedBottom(true)
+    setUnseenCount(0)
+  }, [])
+
+  const tailSig = `${sessionEntries.length}:${liveStream ? (liveStream.assistant_draft || '').length + ':' + (liveStream.thinking_text || '').length + ':' + Object.keys(liveStream.active_tools || {}).length : 0}`
+  useEffect(() => {
+    if (viewMode !== 'session') return undefined
+    const switchedMember = prevMemberRef.current !== (member.session || '')
+    if (switchedMember) {
+      prevMemberRef.current = member.session || ''
+      nearBottomRef.current = true
+      setPinnedBottom(true)
+      setUnseenCount(0)
+      prevCountRef.current = sessionEntries.length
+    }
+    const deltaItems = Math.max(0, sessionEntries.length - prevCountRef.current)
+    prevCountRef.current = sessionEntries.length
+
+    const el = laneBodyRef.current
+    if (!el) return undefined
+    if (switchedMember || nearBottomRef.current) {
+      const snap = () => {
+        if (laneBodyRef.current) laneBodyRef.current.scrollTop = laneBodyRef.current.scrollHeight
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        const id = requestAnimationFrame(snap)
+        return () => typeof cancelAnimationFrame === 'function' && cancelAnimationFrame(id)
+      }
+      snap()
+    } else if (deltaItems > 0) {
+      setUnseenCount(c => c + deltaItems)
+    }
+    return undefined
+  }, [member.session, viewMode, tailSig, sessionEntries.length])
 
   const handleRetire = useCallback(async () => {
     if (retiring || retired || closed || isRootOwner || !viewer) return
@@ -2518,18 +4593,20 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
         {
           className: 'hsw-drawer-head',
           children: [
-            jsx(
-              'button',
-              {
-                type: 'button',
-                className: 'hsw-back-btn',
-                onClick: onBack,
-                'aria-label': t('lane.back'),
-                title: t('lane.back'),
-                children: `‹ ${t('members.back')}`
-              },
-              'back'
-            ),
+            showBack
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-back-btn',
+                    onClick: onBack,
+                    'aria-label': t('lane.back'),
+                    title: t('lane.back'),
+                    children: `‹ ${t('members.back')}`
+                  },
+                  'back'
+                )
+              : null,
             jsx(RoleAvatar, { role: avatarRole, size: 28, retired }, 'av'),
             jsxs(
               'div',
@@ -2544,8 +4621,8 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
                         jsx('span', { className: 'hsw-lane-name', children: `@${name}` }, 'nm'),
                         jsx(StateDot, { m: member }, 'dot'),
                         jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }, 'st'),
-                        member.waiting_on_label
-                          ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', member.waiting_on_label) }, 'wo')
+                        waitClean
+                          ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', waitClean) }, 'wo')
                           : null
                       ]
                     },
@@ -2561,50 +4638,197 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
               'ident'
             ),
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
-            modelName ? jsx('span', { className: 'hsw-mono hsw-dim', children: modelName }, 'mdl') : null,
-            laneCalls ? jsx('span', { className: 'hsw-mono hsw-muted', children: `${num(laneCalls)}c` }, 'calls') : null,
-            laneTokens ? jsx('span', { className: 'hsw-mono hsw-muted', children: `${num(laneTokens)} tok` }, 'tok') : null,
-            !closed && !retired && !isRootOwner
-              ? jsx(
-                  'button',
+            modelName || laneCalls || laneTokens
+              ? jsxs(
+                  'div',
                   {
-                    type: 'button',
-                    className: 'hsw-retire-btn',
-                    disabled: retiring,
-                    onClick: handleRetire,
-                    title: t('lane.retireHint'),
-                    children: retiring ? '…' : t('lane.retire')
+                    className: 'hsw-drawer-meta',
+                    children: [
+                      modelName ? jsx('span', { className: 'hsw-mono hsw-dim', children: modelName }, 'mdl') : null,
+                      laneCalls
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: laneCalls,
+                              format: v => t('panel.callsCompact', num(Math.round(v))),
+                              deltaFormat: d => num(Math.round(d)),
+                              tone: 'muted',
+                              gainTone: 'good',
+                              placement: 'below',
+                              animateFrom: callsOrigin,
+                              title: t('panel.callsTitle'),
+                              className: 'hsw-mono hsw-muted'
+                            },
+                            'calls'
+                          )
+                        : null,
+                      laneTokens
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: laneTokens,
+                              format: v => t('panel.tokensCompact', num(Math.round(v))),
+                              deltaFormat: d => num(Math.round(d)),
+                              tone: 'muted',
+                              gainTone: 'good',
+                              placement: 'below',
+                              animateFrom: tokOrigin,
+                              title: t('foot.tokensTitle'),
+                              className: 'hsw-mono hsw-muted'
+                            },
+                            'tok'
+                          )
+                        : null
+                    ]
                   },
-                  'retire'
+                  'meta'
                 )
               : null,
-            jsx(
-              'button',
+            jsxs(
+              'div',
               {
-                type: 'button',
-                className: 'hsw-icon-btn',
-                onClick: () => onAsk(member),
-                title: t('lane.ask'),
-                'aria-label': t('lane.ask'),
-                children: '@'
+                className: 'hsw-drawer-actions',
+                children: [
+                  !closed && !retired && !isRootOwner
+                    ? jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-retire-btn',
+                          disabled: retiring,
+                          onClick: handleRetire,
+                          title: t('lane.retireHint'),
+                          children: retiring ? '…' : t('lane.retire')
+                        },
+                        'retire'
+                      )
+                    : null,
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-icon-btn',
+                      onClick: () => onAsk(member),
+                      title: t('lane.ask'),
+                      'aria-label': t('lane.ask'),
+                      children: '@'
+                    },
+                    'ask'
+                  ),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-icon-btn',
+                      onClick: () => onOpenSession(member),
+                      title: t('lane.open'),
+                      'aria-label': t('lane.open'),
+                      children: '↗'
+                    },
+                    'open'
+                  )
+                ]
               },
-              'ask'
-            ),
-            jsx(
-              'button',
-              {
-                type: 'button',
-                className: 'hsw-icon-btn',
-                onClick: () => onOpenSession(member),
-                title: t('lane.open'),
-                'aria-label': t('lane.open'),
-                children: '↗'
-              },
-              'open'
+              'actions'
             )
           ]
         },
         'head'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-lane-bar',
+          children: [
+            jsxs(
+              'div',
+              {
+                className: 'hsw-seg',
+                role: 'tablist',
+                'aria-label': t('lane.viewLabel'),
+                children: [
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'tab',
+                      'aria-selected': viewMode === 'session',
+                      className: cn('hsw-seg-btn', viewMode === 'session' && 'is-on'),
+                      onClick: () => setViewMode('session'),
+                      children: t('lane.liveSession')
+                    },
+                    'v-session'
+                  ),
+                  jsxs(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'tab',
+                      'aria-selected': viewMode === 'board',
+                      className: cn('hsw-seg-btn', viewMode === 'board' && 'is-on'),
+                      onClick: () => setViewMode('board'),
+                      children: [
+                        jsx('span', { children: t('lane.boardPosts') }, 'lbl'),
+                        memberBoardPosts.length
+                          ? jsx(
+                              AbsorbMetric,
+                              {
+                                rawValue: memberBoardPosts.length,
+                                format: v => String(Math.round(v)),
+                                deltaFormat: d => Math.round(d),
+                                tone: 'muted',
+                                gainTone: 'info',
+                                placement: 'compact',
+                                className: 'hsw-lane-tab-cnt'
+                              },
+                              'cnt'
+                            )
+                          : null
+                      ]
+                    },
+                    'v-board'
+                  )
+                ]
+              },
+              'seg'
+            ),
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            viewMode === 'session'
+              ? jsxs(
+                  'div',
+                  {
+                    className: 'hsw-lane-toggles',
+                    children: [
+                      jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: cn('hsw-filter-pill', showThinking && 'is-on'),
+                          'aria-pressed': showThinking,
+                          onClick: () => setShowThinking(v => !v),
+                          children: t('lane.toggleThinking')
+                        },
+                        't-think'
+                      ),
+                      jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: cn('hsw-filter-pill', showTools && 'is-on'),
+                          'aria-pressed': showTools,
+                          onClick: () => setShowTools(v => !v),
+                          children: t('lane.toggleTools')
+                        },
+                        't-tools'
+                      )
+                    ]
+                  },
+                  'toggles'
+                )
+              : null
+          ]
+        },
+        'bar'
       ),
       taskHistory.length > 1
         ? jsxs(
@@ -2620,7 +4844,20 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
                     'aria-expanded': tasksExpanded,
                     onClick: () => setTasksExpanded(v => !v),
                     children: [
-                      jsx('span', { className: 'hsw-section-label-inline', children: t('members.tasksLabel', tasksDone, tasksTotal) }, 'lbl'),
+                      jsx(
+                        DualAbsorbMetric,
+                        {
+                          primary: tasksDone,
+                          secondary: tasksTotal,
+                          format: (d, tot) => t('members.tasksLabel', Math.round(d), Math.round(tot)),
+                          tone: 'muted',
+                          primaryGainTone: 'good',
+                          secondaryGainTone: 'info',
+                          placement: 'compact',
+                          className: 'hsw-section-label-inline'
+                        },
+                        'lbl'
+                      ),
                       jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: tasksExpanded ? '⌄' : '›' }, 'chv')
                     ]
                   },
@@ -2676,6 +4913,82 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
             'claims'
           )
         : null,
+      jsxs(
+        'div',
+        {
+          className: 'hsw-lane-scroll-wrap',
+          children: [
+            jsx(
+              'div',
+              {
+                ref: laneBodyRef,
+                className: 'hsw-lane-body',
+                onScroll: viewMode === 'session' ? handleScroll : undefined,
+                children:
+                  viewMode === 'board'
+                    ? memberBoardPosts.length
+                      ? memberBoardPosts.map(m => {
+                          const senderLabel = resolveSenderLabel(m, memberBySession)
+                          const toLabel = resolveToLabel(m, memberBySession)
+                          const senderMem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
+                          const seqNum = m.board_seq ?? m.seq
+                          return jsx(
+                            BoardCard,
+                            {
+                              t,
+                              m,
+                              senderLabel,
+                              toLabel,
+                              avatarRole: normalizeAvatarRole(
+                                senderMem && senderMem.avatar_role,
+                                senderMem && senderMem.role_profile,
+                                senderLabel
+                              ),
+                              retired: isRetiredMember(senderMem),
+                              isAllView: false,
+                              isHighlighted: false,
+                              isExpanded: Boolean(expandedBoardSeqs[seqNum]),
+                              onSelectScope: onSelectScope || (() => {}),
+                              onToggleExpand: seq => setExpandedBoardSeqs(p => ({ ...p, [seq]: !p[seq] })),
+                              onAsk,
+                              onClearHighlight: null
+                            },
+                            `mb-${m.db_id || seqNum}`
+                          )
+                        })
+                      : jsx(PanelEmpty, { icon: 'comment', title: t('lane.boardEmpty'), description: t('lane.boardEmptyHint') }, 'b-empty')
+                    : q.isLoading && !q.data && !liveStream
+                      ? jsx('div', { className: 'hsw-lane-loading', children: t('lane.loading') }, 'loading')
+                      : q.isError || apiError
+                        ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: apiError || t('lane.errorHint') }, 'err')
+                        : sessionEntries.length
+                          ? sessionEntries.map(entry => {
+                              if (entry.type === 'thinking') return jsx(ThinkingAccordion, { entry, t }, entry.key)
+                              if (entry.type === 'tool_run') return jsx(ToolRunGroup, { tools: entry.tools, t }, entry.key)
+                              if (entry.type === 'user') return jsx(TurnUserCard, { entry, t }, entry.key)
+                              if (entry.type === 'system') return jsx(TurnSystemCard, { entry, t }, entry.key)
+                              return jsx(TurnProseCard, { entry, t }, entry.key)
+                            })
+                          : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') }, 'empty')
+              },
+              'body'
+            ),
+            viewMode === 'session' && !pinnedBottom
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-jump-latest',
+                    onClick: scrollToLatest,
+                    children: unseenCount > 0 ? t('lane.jumpLatestN', unseenCount) : t('lane.jumpLatest')
+                  },
+                  'jump'
+                )
+              : null
+          ]
+        },
+        'scroll'
+      ),
       jsx(
         LaneSay,
         {
@@ -2689,22 +5002,6 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
           onTranscriptMutate: () => typeof q.refetch === 'function' && q.refetch()
         },
         'say'
-      ),
-      jsx(
-        'div',
-        {
-          ref: laneBodyRef,
-          className: 'hsw-lane-body',
-          children:
-            q.isLoading && !q.data
-              ? jsx('div', { className: 'hsw-lane-loading', children: t('lane.loading') }, 'loading')
-              : q.isError || apiError
-                ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: apiError || t('lane.errorHint') }, 'err')
-                : items.length
-                  ? items.map(item => jsx(LaneItem, { t, item }, String(item.id)))
-                  : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') }, 'empty')
-        },
-        'body'
       )
     ]
   })
@@ -2716,7 +5013,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
   const objective = String(m.objective || m.role_profile || m.kind || '').trim()
   const modelStr = shortModel(m.model)
-  const lastSeq = m.last_seq
+  const lastSeq = Number(m.last_seq) || 0
   const rawPreview = String(m.last_message_preview || '').trim()
   const activeTaskName = String((m.active_task && m.active_task.name) || '').trim()
   const preview =
@@ -2734,14 +5031,103 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
   const tasksDone = Number(m.tasks_done) || 0
   const mTel = tel || m.telemetry || {}
   const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const tokCount = Number(mTel.tokens || mTel.proc) || 0
+  const unreadCnt = Number(m.unread) || 0
+  const waitClean = cleanHandle(m.waiting_on_label)
 
-  const metaParts = []
-  if (tasksTotal > 1) metaParts.push(`${tasksDone}/${tasksTotal} ${t('members.tasksShort')}`)
-  if (wakeCount > 1) metaParts.push(`×${wakeCount}`)
-  if (modelStr) metaParts.push(modelStr)
-  if (lastSeq) metaParts.push(`#${lastSeq}`)
-  else if (m.last_seen_s != null) metaParts.push(ago(m.last_seen_s))
-  if (callsCount && !lastSeq) metaParts.push(`${num(callsCount)}c`)
+  const callsOrigin = useZeroOrigin(callsCount)
+  const tokOrigin = useZeroOrigin(tokCount)
+  const seqOrigin = useZeroOrigin(lastSeq)
+  const unreadOrigin = useZeroOrigin(unreadCnt)
+
+  const metaNodes = []
+  if (tasksTotal > 1) {
+    metaNodes.push(
+      jsx(
+        DualAbsorbMetric,
+        {
+          primary: tasksDone,
+          secondary: tasksTotal,
+          format: (d, tot) => `${Math.round(d)}/${Math.round(tot)} ${t('members.tasksShort')}`,
+          tone: 'muted',
+          primaryGainTone: 'good',
+          secondaryGainTone: 'info',
+          placement: 'compact'
+        },
+        'tasks'
+      )
+    )
+  }
+  if (wakeCount > 1) {
+    metaNodes.push(
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: wakeCount,
+          format: v => t('members.wakeCount', Math.round(v)),
+          deltaFormat: d => `${Math.round(d)}×`,
+          tone: 'muted',
+          gainTone: 'info',
+          placement: 'compact'
+        },
+        'wake'
+      )
+    )
+  }
+  if (modelStr) metaNodes.push(jsx('span', { children: modelStr }, 'mdl'))
+  if (callsCount > 0) {
+    metaNodes.push(
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: callsCount,
+          format: v => t('panel.callsCompact', num(Math.round(v))),
+          deltaFormat: d => num(Math.round(d)),
+          tone: 'muted',
+          gainTone: 'good',
+          placement: 'compact',
+          animateFrom: callsOrigin
+        },
+        'calls'
+      )
+    )
+  }
+  if (tokCount > 0) {
+    metaNodes.push(
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: tokCount,
+          format: v => t('panel.tokensCompact', num(Math.round(v))),
+          deltaFormat: d => num(Math.round(d)),
+          tone: 'muted',
+          gainTone: 'good',
+          placement: 'compact',
+          animateFrom: tokOrigin
+        },
+        'tok'
+      )
+    )
+  }
+  if (lastSeq > 0) {
+    metaNodes.push(
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: lastSeq,
+          format: v => `#${Math.round(v)}`,
+          deltaFormat: d => Math.round(d),
+          tone: 'muted',
+          gainTone: 'info',
+          placement: 'compact',
+          animateFrom: seqOrigin
+        },
+        'seq'
+      )
+    )
+  } else if (m.last_seen_s != null) {
+    metaNodes.push(jsx('span', { children: ago(m.last_seen_s) }, 'ago'))
+  }
 
   return jsxs('button', {
     type: 'button',
@@ -2770,7 +5156,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
                         jsx(
                           'span',
                           {
-                            children: m.waiting_on_label ? t('overview.waitingOn', m.waiting_on_label) : stateWord(t, m)
+                            children: waitClean ? t('overview.waitingOn', waitClean) : stateWord(t, m)
                           },
                           'txt'
                         )
@@ -2814,8 +5200,34 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
                         'claims'
                       )
                     : null,
-                  Number(m.unread) > 0 ? jsx('span', { className: 'hsw-pill', children: Number(m.unread) }, 'unread') : null,
-                  metaParts.length ? jsx('span', { className: 'hsw-mono hsw-member-meta', children: metaParts.join(' · ') }, 'meta') : null
+                  unreadCnt > 0
+                    ? jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: unreadCnt,
+                          format: v => String(Math.round(v)),
+                          deltaFormat: d => Math.round(d),
+                          tone: 'info',
+                          gainTone: 'info',
+                          placement: 'compact',
+                          animateFrom: unreadOrigin,
+                          className: 'hsw-pill'
+                        },
+                        'unread'
+                      )
+                    : null,
+                  metaNodes.length
+                    ? jsx(
+                        'span',
+                        {
+                          className: 'hsw-mono hsw-member-meta',
+                          children: metaNodes.flatMap((node, idx) =>
+                            idx > 0 ? [jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, `sep-${idx}`), node] : [node]
+                          )
+                        },
+                        'meta'
+                      )
+                    : null
                 ]
               },
               'top'
@@ -2830,11 +5242,30 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
   })
 })
 
-const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect, onSelectScope, onAsk, onOpenSession, onMutate }) {
+const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry, wsLive = false, selected, onSelect, onSelectScope, onAsk, onOpenSession, onMutate }) {
   const [query, setQuery] = useState('')
   const [cursorSession, setCursorSession] = useState(null)
   const [retiredOpen, setRetiredOpen] = useState(null)
+  const [isWide, setIsWide] = useState(false)
+  const membersRootRef = useRef(null)
   const searchWrapRef = useRef(null)
+
+  useEffect(() => {
+    const el = membersRootRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return undefined
+    const update = w => {
+      const width = Number(w) || 0
+      setIsWide(prev => (width >= 820 ? true : width > 0 && width < 800 ? false : prev))
+    }
+    update(el.getBoundingClientRect ? el.getBoundingClientRect().width : 0)
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        update(entry.contentRect ? entry.contentRect.width : 0)
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
   const members = data.members || []
   const isAllView = (data.scopes_tree || []).length > 1
@@ -2903,25 +5334,40 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
     : null
   const closed = Boolean((data.status || {}).closed)
   const rootOwner = (data.root_swarm || data.swarm || {}).owner || (data.viewer || {}).session || ''
-  if (selectedMember) {
-    return jsx(LaneDetail, {
-      t,
-      ctx,
-      viewer,
-      scopeId,
-      member: selectedMember,
-      telemetry: telFor[selectedMember.session],
-      closed,
-      isRootOwner: Boolean(rootOwner && selectedMember.session === rootOwner),
-      onBack: () => onSelect(null),
-      onAsk,
-      onOpenSession,
-      onMutate
-    })
+  const detailMember = isWide ? selectedMember || teamRows[0] || retiredRows[0] || members[0] || null : selectedMember
+  const highlightedSession = detailMember ? detailMember.session : cursorSession
+
+  if (!isWide && selectedMember) {
+    return jsx(
+      'div',
+      {
+        ref: membersRootRef,
+        className: 'hsw-members-root',
+        children: jsx(LaneDetail, {
+          t,
+          ctx,
+          viewer,
+          scopeId,
+          member: selectedMember,
+          telemetry: telFor[selectedMember.session],
+          closed,
+          isRootOwner: Boolean(rootOwner && selectedMember.session === rootOwner),
+          boardMessages: data.messages || [],
+          allMembers: members,
+          wsLive,
+          showBack: true,
+          onSelectScope,
+          onBack: () => onSelect(null),
+          onAsk,
+          onOpenSession,
+          onMutate
+        })
+      }
+    )
   }
 
-  return jsxs('div', {
-    className: 'hsw-members-wrap',
+  const listPane = jsxs('div', {
+    className: cn('hsw-members-wrap', isWide && detailMember && 'hsw-members-master'),
     children: [
       jsxs(
         'div',
@@ -2967,7 +5413,21 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                               className: 'hsw-group-head',
                               children: [
                                 jsx('span', { className: 'hsw-section-label-inline', children: t('members.team') }, 'lbl'),
-                                jsx('span', { className: 'hsw-mono hsw-dim', children: String(teamRows.length) }, 'cnt')
+                                jsx(
+                                  AbsorbMetric,
+                                  {
+                                    rawValue: teamRows.length,
+                                    format: v => String(Math.round(v)),
+                                    deltaFormat: d => Math.round(d),
+                                    tone: 'dim',
+                                    gainTone: 'cyan',
+                                    dropTone: 'warn',
+                                    bidirectional: true,
+                                    placement: 'below',
+                                    className: 'hsw-mono hsw-dim'
+                                  },
+                                  'cnt'
+                                )
                               ]
                             },
                             'head'
@@ -2980,7 +5440,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                                 m,
                                 tel: telFor[m.session],
                                 isAllView,
-                                active: m.session === cursorSession,
+                                active: m.session === highlightedSession,
                                 onSelect,
                                 onSelectScope
                               },
@@ -3007,7 +5467,19 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                               onClick: () => setRetiredOpen(!showRetired),
                               children: [
                                 jsx('span', { className: 'hsw-section-label-inline', children: t('members.retired') }, 'lbl'),
-                                jsx('span', { className: 'hsw-mono hsw-dim', children: String(retiredRows.length) }, 'cnt'),
+                                jsx(
+                                  AbsorbMetric,
+                                  {
+                                    rawValue: retiredRows.length,
+                                    format: v => String(Math.round(v)),
+                                    deltaFormat: d => Math.round(d),
+                                    tone: 'dim',
+                                    gainTone: 'good',
+                                    placement: 'compact',
+                                    className: 'hsw-mono hsw-dim'
+                                  },
+                                  'cnt'
+                                ),
                                 jsx('span', { className: 'hsw-spacer' }, 'sp'),
                                 jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showRetired ? '⌄' : '›' }, 'chv')
                               ]
@@ -3023,7 +5495,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                                     m,
                                     tel: telFor[m.session],
                                     isAllView,
-                                    active: m.session === cursorSession,
+                                    active: m.session === highlightedSession,
                                     onSelect,
                                     onSelectScope
                                   },
@@ -3041,6 +5513,48 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
         'rows'
       )
     ]
+  })
+
+  if (isWide && detailMember) {
+    return jsxs('div', {
+      ref: membersRootRef,
+      className: 'hsw-members-root hsw-members-split',
+      children: [
+        listPane,
+        jsx(
+          'div',
+          {
+            className: 'hsw-members-detail',
+            children: jsx(LaneDetail, {
+              t,
+              ctx,
+              viewer,
+              scopeId,
+              member: detailMember,
+              telemetry: telFor[detailMember.session],
+              closed,
+              isRootOwner: Boolean(rootOwner && detailMember.session === rootOwner),
+              boardMessages: data.messages || [],
+              allMembers: members,
+              wsLive,
+              showBack: false,
+              onSelectScope,
+              onBack: () => onSelect(null),
+              onAsk,
+              onOpenSession,
+              onMutate
+            })
+          },
+          'detail'
+        )
+      ]
+    })
+  }
+
+  return jsx('div', {
+    ref: membersRootRef,
+    className: 'hsw-members-root',
+    children: listPane
   })
 })
 
@@ -3240,6 +5754,50 @@ function edgeTone(kind) {
   return 'info'
 }
 
+function useGraphStageWidth(ref, initialWidth = 0) {
+  const [width, setWidth] = useState(() => (initialWidth > 0 ? initialWidth : 620))
+
+  useEffect(() => {
+    if (initialWidth > 0) {
+      setWidth(initialWidth)
+      return undefined
+    }
+    const el = ref.current
+    if (!el || typeof ResizeObserver === 'undefined') return undefined
+    let rafId = 0
+    const commit = nextW => {
+      const w = Math.round(Number(nextW) || 0)
+      if (!w) return
+      setWidth(prev => {
+        if (prev >= 460 && w < 456) return w
+        if (prev < 460 && w >= 468) return w
+        return Math.abs(prev - w) >= 24 ? w : prev
+      })
+    }
+    if (el.getBoundingClientRect) commit(el.getBoundingClientRect().width)
+    const ro = new ResizeObserver(entries => {
+      const rectW = entries[0] && entries[0].contentRect ? entries[0].contentRect.width : 0
+      if (!rectW) return
+      if (typeof requestAnimationFrame === 'function') {
+        if (rafId) cancelAnimationFrame(rafId)
+        rafId = requestAnimationFrame(() => {
+          rafId = 0
+          commit(rectW)
+        })
+      } else {
+        commit(rectW)
+      }
+    })
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+    }
+  }, [ref, initialWidth])
+
+  return width
+}
+
 function computeHiveLayout(clusterCount) {
   const R = 94
   const H = R * Math.sqrt(3)
@@ -3272,13 +5830,73 @@ function computeHiveLayout(clusterCount) {
   return { viewW: 620, viewH: 552, cx, cy, R, slots }
 }
 
+function computeZoomedViewBox(viewW, viewH, zoom, focusX, focusY) {
+  const z = Number(zoom) || 1
+  if (z <= 1.01) return `0 0 ${viewW} ${viewH}`
+  const zw = viewW / z
+  const zh = viewH / z
+  const fx = Number.isFinite(focusX) ? focusX : viewW / 2
+  const fy = Number.isFinite(focusY) ? focusY : viewH / 2
+  const vx = Math.max(0, Math.min(viewW - zw, fx - zw / 2))
+  const vy = Math.max(0, Math.min(viewH - zh, fy - zh / 2))
+  return `${vx.toFixed(1)} ${vy.toFixed(1)} ${zw.toFixed(1)} ${zh.toFixed(1)}`
+}
+
+const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, offsetBottom = false, t }) {
+  if (!node) return null
+  const dotKind = nodeDotKind(node.replayState, node.replayRetired, node.waiting_on)
+  const working = dotKind === 'working'
+  const parked = dotKind === 'parked'
+  const liveAct = working && liveMeta && liveMeta.live_activity && liveMeta.live_activity.label ? liveMeta.live_activity : null
+  const tel = (liveMeta && liveMeta.telemetry) || {}
+  const tools = Number(tel.tool_calls || tel.calls) || 0
+  const statusTxt = node.waiting_on
+    ? t('overview.waitingOn', cleanHandle(node.waiting_on))
+    : stateWord(t, { state: node.replayState, display_state: node.replayState })
+
+  return jsxs('div', {
+    className: cn('hsw-graph-inspector', offsetBottom && 'is-above-callout'),
+    role: 'status',
+    'aria-live': 'polite',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-inspector-head',
+          children: [
+            jsx(RoleAvatar, { role: node.avatar_role || 'coder', size: 18, retired: Boolean(node.replayRetired) }, 'av'),
+            jsx('span', { className: 'hsw-inspector-name', children: `@${node.label}` }, 'nm'),
+            jsx('span', { className: cn('hsw-inspector-state', `is-${dotKind}`), children: statusTxt }, 'st'),
+            tools > 0
+              ? jsx('span', { className: 'hsw-mono hsw-inspector-meta', children: t('panel.callsCompact', num(tools)) }, 'tl')
+              : null,
+            node.last_seq
+              ? jsx('span', { className: 'hsw-mono hsw-inspector-meta', children: `#${node.last_seq}` }, 'ps')
+              : null
+          ]
+        },
+        'head'
+      ),
+      liveAct
+        ? jsx(LiveActivityPill, { activity: liveAct, working: true }, 'act')
+        : parked
+          ? jsx('span', { className: 'hsw-parked-chip', children: t('overview.parkedZero') }, 'pk')
+          : null
+    ]
+  })
+})
+
 const HiveCanvas = memo(function HiveCanvas({
   graph,
   replay,
   selectedClusterId,
   onSelectCluster,
   onSelectMember,
-  t
+  onHoverNode,
+  zoom = 1,
+  isNarrow = false,
+  t,
+  isLive = true
 }) {
   const nonEmptyClusters = useMemo(() => {
     const centerId = graph.center && graph.center.id
@@ -3287,9 +5905,32 @@ const HiveCanvas = memo(function HiveCanvas({
       return ids.some(id => id !== centerId)
     })
   }, [graph.clusters, graph.center])
-  const clusters = nonEmptyClusters.slice(0, 6)
-  const layout = useMemo(() => computeHiveLayout(clusters.length), [clusters.length])
-  const { viewW, viewH, cx, cy, R, slots } = layout
+  const clusters = useMemo(() => nonEmptyClusters.slice(0, 6), [nonEmptyClusters])
+
+  const staticGeo = useMemo(() => {
+    const layout = computeHiveLayout(clusters.length)
+    const { viewW, viewH, cx, cy, R, slots } = layout
+    const boxW = Math.round(R * 1.56)
+    const boxH = Math.round(R * 1.46)
+    const cBoxW = Math.round(R * 1.48)
+    const cBoxH = Math.round(R * 1.36)
+    const centerPath = hexPath(cx, cy, R, 7)
+    const clusterGeos = clusters.map((c, idx) => {
+      const pos = slots[idx]
+      if (!pos) return null
+      return {
+        id: c.id,
+        hx: pos[0],
+        hy: pos[1],
+        path: hexPath(pos[0], pos[1], R, 7),
+        boxW,
+        boxH
+      }
+    })
+    return { viewW, viewH, cx, cy, R, centerPath, cBoxW, cBoxH, clusterGeos }
+  }, [clusters])
+
+  const { viewW, viewH, cx, cy, R, centerPath, cBoxW, cBoxH, clusterGeos } = staticGeo
 
   const nodeById = useMemo(() => {
     const map = new Map()
@@ -3303,6 +5944,188 @@ const HiveCanvas = memo(function HiveCanvas({
     activeEvent && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id))
   const centerTone = clusterTone(replay.centerState)
 
+  const focusGeo = useMemo(() => {
+    if (!selectedClusterId) return null
+    return clusterGeos.find(g => g && g.id === selectedClusterId) || null
+  }, [clusterGeos, selectedClusterId])
+
+  const svgViewBox = useMemo(
+    () => computeZoomedViewBox(viewW, viewH, zoom, focusGeo ? focusGeo.hx : cx, focusGeo ? focusGeo.hy : cy),
+    [viewW, viewH, zoom, focusGeo, cx, cy]
+  )
+
+  if (isNarrow) {
+    return jsxs('div', {
+      className: 'hsw-graph-stage hsw-hive-compact',
+      children: [
+        jsxs(
+          'button',
+          {
+            type: 'button',
+            className: cn('hsw-hive-hero', `is-${centerTone}`, pulseCenter && 'is-sent'),
+            disabled: !graph.center.session,
+            title: graph.center.session ? t('graph.openMember', graph.center.label) : graph.center.label,
+            onMouseEnter: () => onHoverNode && onHoverNode(graph.center.id),
+            onMouseLeave: () => onHoverNode && onHoverNode(null),
+            onClick: () => graph.center.session && onSelectMember && onSelectMember(graph.center.session),
+            children: [
+              jsx(RoleAvatar, { role: graph.center.avatar_role || 'coordinator', size: 28, retired: false }, 'av'),
+              jsxs(
+                'div',
+                {
+                  className: 'hsw-hive-hero-info',
+                  children: [
+                    jsx('span', { className: 'hsw-hive-hero-name', children: graph.center.label || t('graph.coordinator') }, 'nm'),
+                    jsx(
+                      DualAbsorbMetric,
+                      {
+                        primary: replay.centerDone,
+                        secondary: replay.centerTotal,
+                        format: (d, tot) => t('graph.doneOf', Math.round(d), Math.round(tot)),
+                        tone: 'muted',
+                        primaryGainTone: 'good',
+                        secondaryGainTone: 'info',
+                        placement: 'compact',
+                        animate: isLive,
+                        className: 'hsw-hive-hero-sub'
+                      },
+                      'sub'
+                    )
+                  ]
+                },
+                'info'
+              )
+            ]
+          },
+          'hero'
+        ),
+        jsx(
+          'div',
+          {
+            className: 'hsw-hive-compact-grid',
+            children: clusters.map(c => {
+              const cInfo = replay.clusterMap.get(c.id) || c
+              const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
+              const hasEsc = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'wait')
+              const hasWorking = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'working')
+              const rawTone = clusterTone(cInfo.state)
+              const tone = rawTone === 'done' ? 'done' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
+              const cNodeIds = new Set(c.member_ids || [])
+              const isSentPulse =
+                activeEvent &&
+                (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
+              const isSelected = selectedClusterId === c.id
+              const isDimmed = Boolean(selectedClusterId && !isSelected)
+              const visibleNodes = cNodes.slice(0, 8)
+              const overflow = Math.max(0, cNodes.length - 8)
+
+              return jsxs(
+                'div',
+                {
+                  className: cn('hsw-hive-cell', `is-${tone}`, isSentPulse && 'is-sent', isSelected && 'is-selected', isDimmed && 'is-dimmed'),
+                  children: [
+                    jsxs(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-hive-cell-head',
+                        onClick: () => onSelectCluster && onSelectCluster(c),
+                        title: `${c.title} · ${t('graph.doneOf', cInfo.done, cInfo.total)}`,
+                        children: [
+                          jsx('span', { className: 'hsw-hive-cell-title', children: c.title }, 'ttl'),
+                          jsx(
+                            DualAbsorbMetric,
+                            {
+                              primary: cInfo.done,
+                              secondary: cInfo.total,
+                              format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                              tone: 'muted',
+                              primaryGainTone: 'good',
+                              secondaryGainTone: 'info',
+                              placement: 'compact',
+                              animate: isLive,
+                              className: 'hsw-hive-cell-count'
+                            },
+                            'cnt'
+                          )
+                        ]
+                      },
+                      'head'
+                    ),
+                    jsxs(
+                      'div',
+                      {
+                        className: 'hsw-hive-cell-members',
+                        children: [
+                          ...visibleNodes.map(n => {
+                            const isHot = activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+                            const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
+                            const wakeCount = Number(n.wake_count) || 0
+                            const clickable = Boolean(n.session)
+                            const statusTxt = n.waiting_on
+                              ? t('overview.waitingOn', n.waiting_on)
+                              : stateWord(t, { state: n.replayState, display_state: n.replayState })
+                            const wakeTxt = wakeCount > 1 ? ` · ${t('members.wakeCount', wakeCount)}` : ''
+                            return jsxs(
+                              'button',
+                              {
+                                type: 'button',
+                                className: cn(
+                                  'hsw-hive-cell-member',
+                                  n.replayRetired && 'is-retired',
+                                  n.replayQueued && 'is-queued',
+                                  dotKind === 'working' && 'is-working',
+                                  isHot && 'is-hot'
+                                ),
+                                disabled: !clickable,
+                                title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${statusTxt}${wakeTxt}`,
+                                'aria-label': t('graph.openMember', n.label),
+                                onMouseEnter: () => onHoverNode && onHoverNode(n.id),
+                                onMouseLeave: () => onHoverNode && onHoverNode(null),
+                                onClick: e => {
+                                  e.stopPropagation()
+                                  if (clickable && onSelectMember) onSelectMember(n.session)
+                                },
+                                children: [
+                                  jsxs(
+                                    'span',
+                                    {
+                                      className: 'hsw-hex-av-wrap',
+                                      children: [
+                                        jsx(RoleAvatar, { role: n.avatar_role, size: 22, retired: n.replayRetired }, 'av'),
+                                        jsx('span', { className: cn('hsw-hex-dot', `is-${dotKind}`) }, 'dot')
+                                      ]
+                                    },
+                                    'avw'
+                                  ),
+                                  jsx('span', { className: 'hsw-hive-cell-mname', children: n.label }, 'nm'),
+                                  wakeCount > 1
+                                    ? jsx('span', { className: 'hsw-mono hsw-dim', children: `×${wakeCount}` }, 'wk')
+                                    : null
+                                ]
+                              },
+                              n.id
+                            )
+                          }),
+                          overflow > 0
+                            ? jsx('span', { className: 'hsw-hex-more', children: `+${overflow}` }, 'more')
+                            : null
+                        ]
+                      },
+                      'members'
+                    )
+                  ]
+                },
+                c.id
+              )
+            })
+          },
+          'grid'
+        )
+      ]
+    })
+  }
+
   return jsxs('div', {
     className: 'hsw-graph-stage',
     children: [
@@ -3310,14 +6133,14 @@ const HiveCanvas = memo(function HiveCanvas({
         'svg',
         {
           className: 'hsw-hive-svg',
-          viewBox: `0 0 ${viewW} ${viewH}`,
+          viewBox: svgViewBox,
           preserveAspectRatio: 'xMidYMid meet',
           role: 'img',
           'aria-label': t('graph.hive'),
           children: [
             ...clusters.map((c, idx) => {
-              const pos = slots[idx]
-              if (!pos) return null
+              const geo = clusterGeos[idx]
+              if (!geo) return null
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
                 activeEvent &&
@@ -3332,8 +6155,8 @@ const HiveCanvas = memo(function HiveCanvas({
                 {
                   x1: cx,
                   y1: cy,
-                  x2: pos[0],
-                  y2: pos[1],
+                  x2: geo.hx,
+                  y2: geo.hy,
                   className: cn(
                     'hsw-hex-link',
                     isSentPulse && 'is-pulse',
@@ -3345,9 +6168,9 @@ const HiveCanvas = memo(function HiveCanvas({
             }),
 
             ...clusters.map((c, idx) => {
-              const pos = slots[idx]
-              if (!pos) return null
-              const [hx, hy] = pos
+              const geo = clusterGeos[idx]
+              if (!geo) return null
+              const { hx, hy, path, boxW, boxH } = geo
               const cInfo = replay.clusterMap.get(c.id) || c
               const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
               const hasEsc = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'wait')
@@ -3362,8 +6185,6 @@ const HiveCanvas = memo(function HiveCanvas({
               const isDimmed = Boolean(selectedClusterId && !isSelected)
               const visibleNodes = cNodes.slice(0, 6)
               const overflow = Math.max(0, cNodes.length - 6)
-              const boxW = Math.round(R * 1.56)
-              const boxH = Math.round(R * 1.46)
 
               return jsxs(
                 'g',
@@ -3373,12 +6194,22 @@ const HiveCanvas = memo(function HiveCanvas({
                     jsx(
                       'path',
                       {
-                        d: hexPath(hx, hy, R, 7),
+                        d: path,
                         className: cn('hsw-hex', `is-${tone}`, isSentPulse && 'is-sent', isSelected && 'is-selected'),
                         onClick: () => onSelectCluster && onSelectCluster(c)
                       },
                       'path'
                     ),
+                    isSentPulse && isLive && activeEvent
+                      ? jsx(
+                          'path',
+                          {
+                            d: path,
+                            className: 'hsw-hex-pulse-ring'
+                          },
+                          `pulse-${activeEvent.seq}`
+                        )
+                      : null,
                     jsx(
                       'foreignObject',
                       {
@@ -3396,10 +6227,24 @@ const HiveCanvas = memo(function HiveCanvas({
                                 type: 'button',
                                 className: 'hsw-hex-head',
                                 onClick: () => onSelectCluster && onSelectCluster(c),
-                                title: `${c.title} (${cInfo.done}/${cInfo.total})`,
+                                title: `${c.title} · ${t('graph.doneOf', cInfo.done, cInfo.total)}`,
                                 children: [
                                   jsx('span', { className: 'hsw-hex-title', children: c.title }, 'ttl'),
-                                  jsx('span', { className: 'hsw-hex-count', children: `${cInfo.done}/${cInfo.total}` }, 'cnt')
+                                  jsx(
+                                    DualAbsorbMetric,
+                                    {
+                                      primary: cInfo.done,
+                                      secondary: cInfo.total,
+                                      format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                                      tone: 'muted',
+                                      primaryGainTone: 'good',
+                                      secondaryGainTone: 'info',
+                                      placement: 'compact',
+                                      animate: isLive,
+                                      className: 'hsw-hex-count'
+                                    },
+                                    'cnt'
+                                  )
                                 ]
                               },
                               'head'
@@ -3415,8 +6260,9 @@ const HiveCanvas = memo(function HiveCanvas({
                                     const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
                                     const wakeCount = Number(n.wake_count) || 0
                                     const clickable = Boolean(n.session)
-                                    const waitLabel = n.waiting_on ? ` · waiting on @${n.waiting_on}` : ''
-                                    const wakeLabel = wakeCount > 1 ? ` · ×${wakeCount} wakes` : ''
+                                    const waitLabel = n.waiting_on ? ` · ${t('overview.waitingOn', n.waiting_on)}` : ''
+                                    const wakeLabel = wakeCount > 1 ? ` · ${t('members.wakeCount', wakeCount)}` : ''
+                                    const statusTxt = stateWord(t, { state: n.replayState, display_state: n.replayState })
                                     return jsxs(
                                       'button',
                                       {
@@ -3429,8 +6275,10 @@ const HiveCanvas = memo(function HiveCanvas({
                                           isHot && 'is-hot'
                                         ),
                                         disabled: !clickable,
-                                        title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${n.replayState}${waitLabel}${wakeLabel}`,
+                                        title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${statusTxt}${waitLabel}${wakeLabel}`,
                                         'aria-label': t('graph.openMember', n.label),
+                                        onMouseEnter: () => onHoverNode && onHoverNode(n.id),
+                                        onMouseLeave: () => onHoverNode && onHoverNode(null),
                                         onClick: e => {
                                           e.stopPropagation()
                                           if (clickable && onSelectMember) onSelectMember(n.session)
@@ -3452,7 +6300,20 @@ const HiveCanvas = memo(function HiveCanvas({
                                                 ),
                                                 jsx('span', { className: cn('hsw-hex-dot', `is-${dotKind}`) }, 'dot'),
                                                 wakeCount > 1
-                                                  ? jsx('span', { className: 'hsw-hex-wake', children: `×${wakeCount}` }, 'wake')
+                                                  ? jsx(
+                                                      AbsorbMetric,
+                                                      {
+                                                        rawValue: wakeCount,
+                                                        format: v => `×${Math.round(v)}`,
+                                                        deltaFormat: d => `${Math.round(d)}×`,
+                                                        tone: 'muted',
+                                                        gainTone: 'info',
+                                                        placement: 'compact',
+                                                        animate: isLive,
+                                                        className: 'hsw-hex-wake'
+                                                      },
+                                                      'wake'
+                                                    )
                                                   : null
                                               ]
                                             },
@@ -3490,33 +6351,52 @@ const HiveCanvas = memo(function HiveCanvas({
                   jsx(
                     'path',
                     {
-                      d: hexPath(cx, cy, R, 7),
+                      d: centerPath,
                       className: cn('hsw-hex is-center-hex', `is-${centerTone}`, pulseCenter && 'is-sent')
                     },
                     'path'
                   ),
+                  pulseCenter && isLive && activeEvent
+                    ? jsx(
+                        'path',
+                        {
+                          d: centerPath,
+                          className: 'hsw-hex-pulse-ring'
+                        },
+                        `cpulse-${activeEvent.seq}`
+                      )
+                    : null,
                   jsx(
                     'foreignObject',
                     {
-                      x: cx - Math.round(R * 1.48) / 2,
-                      y: cy - Math.round(R * 1.36) / 2,
-                      width: Math.round(R * 1.48),
-                      height: Math.round(R * 1.36),
+                      x: cx - cBoxW / 2,
+                      y: cy - cBoxH / 2,
+                      width: cBoxW,
+                      height: cBoxH,
                       className: 'hsw-hex-fo',
                       children: jsxs('button', {
                         type: 'button',
                         className: 'hsw-hex-center-btn',
                         disabled: !graph.center.session,
                         title: graph.center.session ? t('graph.openMember', graph.center.label) : graph.center.label,
+                        onMouseEnter: () => onHoverNode && onHoverNode(graph.center.id),
+                        onMouseLeave: () => onHoverNode && onHoverNode(null),
                         onClick: () => graph.center.session && onSelectMember && onSelectMember(graph.center.session),
                         children: [
                           jsx(RoleAvatar, { role: graph.center.avatar_role || 'coordinator', size: 36, retired: false }, 'av'),
                           jsx('span', { className: 'hsw-hex-center-name', children: graph.center.label || t('graph.coordinator') }, 'nm'),
                           jsx(
-                            'span',
+                            DualAbsorbMetric,
                             {
-                              className: 'hsw-hex-center-sub',
-                              children: t('graph.doneOf', replay.centerDone, replay.centerTotal)
+                              primary: replay.centerDone,
+                              secondary: replay.centerTotal,
+                              format: (d, tot) => t('graph.doneOf', Math.round(d), Math.round(tot)),
+                              tone: 'muted',
+                              primaryGainTone: 'good',
+                              secondaryGainTone: 'info',
+                              placement: 'compact',
+                              animate: isLive,
+                              className: 'hsw-hex-center-sub'
                             },
                             'sub'
                           )
@@ -3600,8 +6480,19 @@ const MentionsSvgDefs = memo(function MentionsSvgDefs() {
   })
 })
 
-const MentionsCanvas = memo(function MentionsCanvas({ graph, replay, selectedClusterId, onSelectMember, onOpenBoardSeq, t }) {
-  const [hoverId, setHoverId] = useState(null)
+const MentionsCanvas = memo(function MentionsCanvas({
+  graph,
+  replay,
+  selectedClusterId,
+  onSelectCluster,
+  onSelectMember,
+  onOpenBoardSeq,
+  hoverId = null,
+  onHoverNode,
+  zoom = 1,
+  isNarrow = false,
+  t
+}) {
   const viewW = 620
   const viewH = 384
   const cx = viewW / 2
@@ -3706,6 +6597,231 @@ const MentionsCanvas = memo(function MentionsCanvas({ graph, replay, selectedClu
 
   const allRenderNodes = useMemo(() => [...authorityNodes, ...placedNodes], [authorityNodes, placedNodes])
 
+  const svgViewBox = useMemo(
+    () => computeZoomedViewBox(viewW, viewH, zoom, cx, ringCy),
+    [viewW, viewH, zoom, cx, ringCy]
+  )
+
+  const clusterGroups = useMemo(() => {
+    const byId = new Map(replay.nodes.map(n => [n.id, n]))
+    const used = new Set()
+    const out = []
+    for (const c of graph.clusters || []) {
+      const list = (c.member_ids || [])
+        .map(id => byId.get(id))
+        .filter(n => n && n.id !== graph.center.id && !n.is_authority && n.cluster_id !== '__authority__')
+      if (!list.length) continue
+      list.forEach(n => used.add(n.id))
+      out.push({ id: c.id, title: c.title, cluster: c, members: list })
+    }
+    const rest = placedNodes.filter(n => !used.has(n.id))
+    if (rest.length) out.push({ id: 'other', title: t('graph.otherLane'), cluster: null, members: rest })
+    return out
+  }, [graph.clusters, graph.center.id, replay.nodes, placedNodes, t])
+
+  const edgeStatsFor = useMemo(() => {
+    const map = new Map()
+    for (const e of replay.edges) {
+      if (e.from_id === e.to_id) continue
+      const cur = map.get(e.from_id) || { sent: 0, recv: 0, wait: false, pass: false }
+      cur.sent += Number(e.count) || 1
+      if (e.kind === 'need_decision' || e.kind === 'verdict_fail') cur.wait = true
+      if (e.kind === 'verdict_pass') cur.pass = true
+      map.set(e.from_id, cur)
+      const curTo = map.get(e.to_id) || { sent: 0, recv: 0, wait: false, pass: false }
+      curTo.recv += Number(e.count) || 1
+      map.set(e.to_id, curTo)
+    }
+    return map
+  }, [replay.edges])
+
+  const calloutNode = activeEvent
+    ? jsxs(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-event-callout',
+          title: t('graph.openPost', activeEvent.seq),
+          onClick: () => onOpenBoardSeq && onOpenBoardSeq(activeEvent.seq),
+          children: [
+            jsx('span', { className: 'hsw-mono hsw-callout-seq', children: t('feed.postTag', activeEvent.seq) }, 'seq'),
+            jsx(
+              'span',
+              {
+                className: 'hsw-callout-route',
+                children: `@${activeEvent.from_label} → ${formatEventTargetsLabel(activeEvent)}`
+              },
+              'route'
+            ),
+            jsx(
+              'span',
+              {
+                className: cn('hsw-callout-kind', `is-${edgeTone(activeEvent.kind)}`),
+                children: kindLabel(t, activeEvent.kind)
+              },
+              'kind'
+            ),
+            jsx('span', { className: 'hsw-callout-text', children: activeEvent.summary }, 'txt')
+          ]
+        },
+        'callout'
+      )
+    : jsx('div', { className: 'hsw-event-callout is-empty', children: t('graph.noEvents') }, 'callout-empty')
+
+  const renderFlowPill = (n, { isCenter = false, isAuthority = false } = {}) => {
+    const isHot = activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+    const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
+    const wakeCount = Number(n.wake_count) || 0
+    const statusTxt = n.waiting_on
+      ? t('overview.waitingOn', n.waiting_on)
+      : stateWord(t, { state: n.replayState, display_state: n.replayState })
+    const wakeTxt = wakeCount > 1 ? ` · ${t('members.wakeCount', wakeCount)}` : ''
+    const eStat = edgeStatsFor.get(n.id)
+    const edgeTotal = eStat ? eStat.sent + eStat.recv : 0
+    const isDimmed = Boolean(
+      !isCenter && !isAuthority && selectedMemberSet && !selectedMemberSet.has(n.id) && !isHot
+    )
+
+    return jsxs(
+      'button',
+      {
+        type: 'button',
+        className: cn(
+          'hsw-mnode hsw-mflow-pill',
+          isCenter && 'is-center',
+          isAuthority && 'is-authority',
+          n.replayRetired && 'is-retired',
+          n.replayQueued && 'is-queued',
+          dotKind === 'working' && 'is-working',
+          isHot && 'is-hot',
+          isDimmed && 'is-dimmed'
+        ),
+        disabled: !n.session,
+        title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${statusTxt}${wakeTxt}`,
+        onMouseEnter: () => onHoverNode && onHoverNode(n.id),
+        onMouseLeave: () => onHoverNode && onHoverNode(null),
+        onClick: () => n.session && onSelectMember && onSelectMember(n.session),
+        children: [
+          jsxs(
+            'span',
+            {
+              className: 'hsw-hex-av-wrap',
+              children: [
+                jsx(RoleAvatar, { role: n.avatar_role || 'coder', size: isCenter ? 20 : 18, retired: Boolean(n.replayRetired) }, 'av'),
+                !isCenter ? jsx('span', { className: cn('hsw-hex-dot', `is-${dotKind}`) }, 'dot') : null
+              ]
+            },
+            'avw'
+          ),
+          jsx('span', { className: 'hsw-mnode-label', children: n.label }, 'lbl'),
+          edgeTotal > 0 ? jsx('span', { className: 'hsw-mono hsw-dim hsw-mflow-cnt', children: `⇄${edgeTotal}` }, 'ec') : null
+        ]
+      },
+      n.id
+    )
+  }
+
+  if (isNarrow) {
+    return jsxs('div', {
+      className: 'hsw-graph-stage hsw-mentions-stage hsw-mentions-compact',
+      children: [
+        jsxs(
+          'div',
+          {
+            className: 'hsw-mflow-scroll',
+            children: [
+              authorityNodes.length
+                ? jsxs(
+                    'div',
+                    {
+                      className: 'hsw-mflow-tier',
+                      children: [
+                        jsx('span', { className: 'hsw-mflow-tier-lbl', children: t('graph.primary') }, 'lbl'),
+                        jsx(
+                          'div',
+                          {
+                            className: 'hsw-mflow-row',
+                            children: authorityNodes.map(an => renderFlowPill(an, { isAuthority: true }))
+                          },
+                          'row'
+                        )
+                      ]
+                    },
+                    'auth-tier'
+                  )
+                : null,
+              authorityNodes.length
+                ? jsx('div', { className: 'hsw-mflow-arrow', 'aria-hidden': 'true', children: '↓' }, 'arr-1')
+                : null,
+              jsxs(
+                'div',
+                {
+                  className: 'hsw-mflow-tier',
+                  children: [
+                    jsx('span', { className: 'hsw-mflow-tier-lbl', children: t('graph.coordinator') }, 'lbl'),
+                    jsx(
+                      'div',
+                      {
+                        className: 'hsw-mflow-row',
+                        children: renderFlowPill(
+                          { ...graph.center, replayState: replay.centerState, replayRetired: false, replayQueued: false },
+                          { isCenter: true }
+                        )
+                      },
+                      'row'
+                    )
+                  ]
+                },
+                'center-tier'
+              ),
+              clusterGroups.length
+                ? jsx('div', { className: 'hsw-mflow-arrow', 'aria-hidden': 'true', children: '↓' }, 'arr-2')
+                : null,
+              jsxs(
+                'div',
+                {
+                  className: 'hsw-mflow-lanes',
+                  children: clusterGroups.map(grp =>
+                    jsxs(
+                      'div',
+                      {
+                        className: cn('hsw-mflow-lane', selectedClusterId === grp.id && 'is-selected'),
+                        children: [
+                          jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-mflow-lane-head',
+                              onClick: () => grp.cluster && onSelectCluster && onSelectCluster(grp.cluster),
+                              children: grp.title
+                            },
+                            'head'
+                          ),
+                          jsx(
+                            'div',
+                            {
+                              className: 'hsw-mflow-lane-nodes',
+                              children: grp.members.map(n => renderFlowPill(n))
+                            },
+                            'nodes'
+                          )
+                        ]
+                      },
+                      grp.id
+                    )
+                  )
+                },
+                'lanes'
+              )
+            ]
+          },
+          'flow-scroll'
+        ),
+        calloutNode
+      ]
+    })
+  }
+
   return jsxs('div', {
     className: 'hsw-graph-stage hsw-mentions-stage',
     children: [
@@ -3713,7 +6829,7 @@ const MentionsCanvas = memo(function MentionsCanvas({ graph, replay, selectedClu
         'svg',
         {
           className: 'hsw-mentions-svg',
-          viewBox: `0 0 ${viewW} ${viewH}`,
+          viewBox: svgViewBox,
           preserveAspectRatio: 'xMidYMid meet',
           role: 'img',
           'aria-label': t('graph.mentions'),
@@ -3787,8 +6903,8 @@ const MentionsCanvas = memo(function MentionsCanvas({ graph, replay, selectedClu
                     activeEvent && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id)) && 'is-hot'
                   ),
                   disabled: !graph.center.session,
-                  onMouseEnter: () => setHoverId(graph.center.id),
-                  onMouseLeave: () => setHoverId(null),
+                  onMouseEnter: () => onHoverNode && onHoverNode(graph.center.id),
+                  onMouseLeave: () => onHoverNode && onHoverNode(null),
                   onClick: () => graph.center.session && onSelectMember && onSelectMember(graph.center.session),
                   children: [
                     jsx(RoleAvatar, { role: graph.center.avatar_role || 'coordinator', size: 22, retired: false }, 'av'),
@@ -3805,6 +6921,10 @@ const MentionsCanvas = memo(function MentionsCanvas({ graph, replay, selectedClu
               const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
               const wakeCount = Number(n.wake_count) || 0
               const isDimmed = Boolean(selectedMemberSet && !p.isAuthority && !selectedMemberSet.has(n.id) && !isHot)
+              const statusTxt = n.waiting_on
+                ? t('overview.waitingOn', n.waiting_on)
+                : stateWord(t, { state: n.replayState, display_state: n.replayState })
+              const wakeTxt = wakeCount > 1 ? ` · ${t('members.wakeCount', wakeCount)}` : ''
               return jsx(
                 'foreignObject',
                 {
@@ -3825,9 +6945,9 @@ const MentionsCanvas = memo(function MentionsCanvas({ graph, replay, selectedClu
                       isDimmed && 'is-dimmed'
                     ),
                     disabled: !n.session,
-                    title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${n.replayState}${wakeCount > 1 ? ` · ×${wakeCount}` : ''}`,
-                    onMouseEnter: () => setHoverId(n.id),
-                    onMouseLeave: () => setHoverId(null),
+                    title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${statusTxt}${wakeTxt}`,
+                    onMouseEnter: () => onHoverNode && onHoverNode(n.id),
+                    onMouseLeave: () => onHoverNode && onHoverNode(null),
                     onClick: () => n.session && onSelectMember && onSelectMember(n.session),
                     children: [
                       jsxs(
@@ -3852,38 +6972,7 @@ const MentionsCanvas = memo(function MentionsCanvas({ graph, replay, selectedClu
         },
         'svg'
       ),
-      activeEvent
-        ? jsxs(
-            'button',
-            {
-              type: 'button',
-              className: 'hsw-event-callout',
-              title: t('graph.openPost', activeEvent.seq),
-              onClick: () => onOpenBoardSeq && onOpenBoardSeq(activeEvent.seq),
-              children: [
-                jsx('span', { className: 'hsw-mono hsw-callout-seq', children: `#${activeEvent.seq}` }, 'seq'),
-                jsx(
-                  'span',
-                  {
-                    className: 'hsw-callout-route',
-                    children: `@${activeEvent.from_label} → ${formatEventTargetsLabel(activeEvent)}`
-                  },
-                  'route'
-                ),
-                jsx(
-                  'span',
-                  {
-                    className: cn('hsw-callout-kind', `is-${edgeTone(activeEvent.kind)}`),
-                    children: activeEvent.kind
-                  },
-                  'kind'
-                ),
-                jsx('span', { className: 'hsw-callout-text', children: activeEvent.summary }, 'txt')
-              ]
-            },
-            'callout'
-          )
-        : jsx('div', { className: 'hsw-event-callout is-empty', children: t('graph.noEvents') }, 'callout-empty')
+      calloutNode
     ]
   })
 })
@@ -3971,14 +7060,36 @@ function ScrubberTrack({ events, cursor, onScrub }) {
   })
 }
 
-export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkstream, t, initialMode = 'hive' }) {
-  const graphRev = state && (state.slice_revs?.graph || state.rev || '')
+export const GraphTab = memo(function GraphTab({
+  state,
+  onSelectMember,
+  onOpenBoardSeq,
+  onSelectWorkstream,
+  t,
+  initialMode = 'hive',
+  initialWidth = 0
+}) {
+  const hasGraphSliceRev = Boolean(state && state.slice_revs && state.slice_revs.graph)
+  const graphRev = hasGraphSliceRev ? state.slice_revs.graph : ''
   const graph = useMemo(
     () => normalizeGraphData(state),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [graphRev, state?.graph, state?.members, state?.steps, state?.messages]
+    [hasGraphSliceRev ? graphRev : state]
   )
   const events = (graph && graph.timeline && graph.timeline.events) || []
+
+  const memberLiveMap = useMemo(() => {
+    const map = new Map()
+    const list = (state && Array.isArray(state.members) ? state.members : [])
+    for (const m of list) {
+      if (m && m.session) map.set(m.session, m)
+    }
+    return map
+  }, [state && state.members])
+
+  const graphRef = useRef(null)
+  const stageWidth = useGraphStageWidth(graphRef, initialWidth)
+  const isNarrow = stageWidth > 0 && stageWidth < 460
 
   const [mode, setMode] = useState(initialMode)
   const [isLive, setIsLive] = useState(true)
@@ -3987,6 +7098,12 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
   const [speed, setSpeed] = useState(1)
   const [pacing, setPacing] = useState('even')
   const [selectedClusterId, setSelectedClusterId] = useState(null)
+  const [hoverId, setHoverId] = useState(null)
+  const [zoom, setZoom] = useState(1)
+
+  useEffect(() => {
+    if (isNarrow && zoom !== 1) setZoom(1)
+  }, [isNarrow, zoom])
 
   const effCursor = useMemo(() => {
     if (isLive || events.length === 0) return Math.max(0, events.length - 1)
@@ -4206,8 +7323,27 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
     return (selectedCluster.member_ids || []).map(id => byId.get(id)).filter(Boolean)
   }, [selectedCluster, replay.nodes])
 
+  const hoveredNode = useMemo(() => {
+    if (!hoverId || !graph) return null
+    if (graph.center && graph.center.id === hoverId) {
+      return {
+        ...graph.center,
+        replayState: replay.centerState,
+        replayRetired: false,
+        waiting_on: ''
+      }
+    }
+    return replay.nodes.find(n => n.id === hoverId) || null
+  }, [hoverId, graph, replay])
+
+  const hoveredLiveMeta = hoveredNode ? memberLiveMap.get(hoveredNode.session || hoveredNode.id) || null : null
+
   if (!graph) {
-    return jsx(PanelEmpty, { icon: 'graph', title: t('tab.graph'), description: t('graph.empty') })
+    return jsx('div', {
+      ref: graphRef,
+      className: 'hsw-graph',
+      children: jsx(PanelEmpty, { icon: 'graph', title: t('tab.graph'), description: t('graph.empty') }, 'empty')
+    })
   }
 
   const totalPosts = Number(graph.timeline?.total_posts ?? events.length) || 0
@@ -4215,7 +7351,8 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
   const canStep = events.length > 1
 
   return jsxs('div', {
-    className: 'hsw-graph',
+    ref: graphRef,
+    className: cn('hsw-graph', isNarrow && 'is-narrow'),
     children: [
       jsxs(
         'div',
@@ -4289,11 +7426,19 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
               {
                 type: 'button',
                 className: cn('hsw-live-btn', isLive && 'is-live'),
-                title: t('graph.goLive'),
+                title: isLive ? t('graph.goLive') : `${t('graph.postOf', effCursor + 1, Math.max(1, events.length))} — ${t('graph.goLive')}`,
                 onClick: jumpLive,
                 children: [
                   jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
-                  jsx('span', { children: isLive ? t('graph.live') : `${effCursor + 1}/${Math.max(1, events.length)}` }, 'lbl')
+                  jsx(
+                    'span',
+                    {
+                      children: isLive
+                        ? t('graph.live')
+                        : t('graph.postOf', effCursor + 1, Math.max(1, events.length))
+                    },
+                    'lbl'
+                  )
                 ]
               },
               'live'
@@ -4308,7 +7453,20 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
         {
           className: 'hsw-graph-bar',
           children: [
-            jsx('span', { className: 'hsw-graph-stats', children: t('graph.postsOver', totalPosts, spanStr) }, 'stats'),
+            jsx(
+              AbsorbMetric,
+              {
+                rawValue: totalPosts,
+                format: v => t('graph.postsOver', Math.round(v), spanStr),
+                deltaFormat: d => Math.round(d),
+                tone: 'muted',
+                gainTone: 'info',
+                placement: 'compact',
+                animate: isLive,
+                className: 'hsw-graph-stats'
+              },
+              'stats'
+            ),
             jsxs(
               'div',
               {
@@ -4347,6 +7505,56 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
                     },
                     'seg'
                   ),
+                  !isNarrow
+                    ? jsxs(
+                        'div',
+                        {
+                          className: 'hsw-zoom-group',
+                          role: 'group',
+                          'aria-label': t('graph.zoomLabel'),
+                          children: [
+                            jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'hsw-graph-pill hsw-zoom-btn',
+                                disabled: zoom <= 1.01,
+                                title: t('graph.zoomOut'),
+                                'aria-label': t('graph.zoomOut'),
+                                onClick: () => setZoom(z => Math.max(1, Number((z - 0.25).toFixed(2)))),
+                                children: '−'
+                              },
+                              'zout'
+                            ),
+                            jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: cn('hsw-graph-pill hsw-zoom-fit', zoom <= 1.01 && 'is-on'),
+                                title: t('graph.zoomFit'),
+                                onClick: () => setZoom(1),
+                                children: t('graph.zoomFit')
+                              },
+                              'zfit'
+                            ),
+                            jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'hsw-graph-pill hsw-zoom-btn',
+                                disabled: zoom >= 1.75,
+                                title: t('graph.zoomIn'),
+                                'aria-label': t('graph.zoomIn'),
+                                onClick: () => setZoom(z => Math.min(1.75, Number((z + 0.25).toFixed(2)))),
+                                children: '+'
+                              },
+                              'zin'
+                            )
+                          ]
+                        },
+                        'zoom'
+                      )
+                    : null,
                   jsx(
                     'button',
                     {
@@ -4383,7 +7591,21 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
               className: 'hsw-graph-cluster-bar',
               children: [
                 jsx('span', { className: 'hsw-cluster-bar-title', children: selectedCluster.title }, 'ttl'),
-                jsx('span', { className: 'hsw-mono hsw-dim', children: `${selectedCluster.done}/${selectedCluster.total}` }, 'cnt'),
+                jsx(
+                  DualAbsorbMetric,
+                  {
+                    primary: selectedCluster.done,
+                    secondary: selectedCluster.total,
+                    format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                    tone: 'dim',
+                    primaryGainTone: 'good',
+                    secondaryGainTone: 'info',
+                    placement: 'compact',
+                    animate: isLive,
+                    className: 'hsw-mono hsw-dim'
+                  },
+                  'cnt'
+                ),
                 selectedClusterNodes.length
                   ? jsx(
                       'div',
@@ -4403,6 +7625,18 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
                         )
                       },
                       'mems'
+                    )
+                  : null,
+                !isNarrow && mode === 'hive'
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-cluster-bar-btn hsw-cluster-zoom-btn',
+                        onClick: () => setZoom(z => (z > 1.05 ? 1 : 1.5)),
+                        children: zoom > 1.05 ? t('graph.zoomFit') : t('graph.zoomCluster')
+                      },
+                      'zoom'
                     )
                   : null,
                 onSelectWorkstream
@@ -4434,31 +7668,61 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
           )
         : null,
 
-      mode === 'hive'
-        ? jsx(
-            HiveCanvas,
-            {
-              graph,
-              replay,
-              selectedClusterId,
-              onSelectCluster: handleSelectCluster,
-              onSelectMember,
-              t
-            },
-            'hive-canvas'
-          )
-        : jsx(
-            MentionsCanvas,
-            {
-              graph,
-              replay,
-              selectedClusterId,
-              onSelectMember,
-              onOpenBoardSeq,
-              t
-            },
-            'mentions-canvas'
-          ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-graph-stage-wrap',
+          children: [
+            mode === 'hive'
+              ? jsx(
+                  HiveCanvas,
+                  {
+                    graph,
+                    replay,
+                    selectedClusterId,
+                    onSelectCluster: handleSelectCluster,
+                    onSelectMember,
+                    onHoverNode: setHoverId,
+                    zoom,
+                    isNarrow,
+                    t,
+                    isLive
+                  },
+                  'hive-canvas'
+                )
+              : jsx(
+                  MentionsCanvas,
+                  {
+                    graph,
+                    replay,
+                    selectedClusterId,
+                    onSelectCluster: handleSelectCluster,
+                    onSelectMember,
+                    onOpenBoardSeq,
+                    hoverId,
+                    onHoverNode: setHoverId,
+                    zoom,
+                    isNarrow,
+                    t
+                  },
+                  'mentions-canvas'
+                ),
+            hoveredNode
+              ? jsx(
+                  GraphHoverInspector,
+                  {
+                    node: hoveredNode,
+                    liveMeta: hoveredLiveMeta,
+                    offsetBottom: mode === 'mentions',
+                    t
+                  },
+                  'inspector'
+                )
+              : null
+          ]
+        },
+        'stage-wrap'
+      ),
 
       jsxs(
         'div',
@@ -4495,29 +7759,48 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
       )
     ]
   })
-}
+})
 // ── GRAPH_TAB_END ─────────────────────────────────────────────────────────
 
 // ── the panel ─────────────────────────────────────────────────────────────
 
-function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, onSelectScope, onClose, onAsk, onOpenSession, onMutate, telemetry }) {
-  const [selectedMember, setSelectedMember] = useState(null)
+const Panel = memo(function Panel({
+  t,
+  ctx,
+  viewer,
+  scopeId,
+  data,
+  ui,
+  uiKey,
+  tab,
+  height,
+  wsLive,
+  selectedMember,
+  onSelectMember,
+  onTab,
+  onSelectScope,
+  onClose,
+  onAsk,
+  onOpenSession,
+  onMutate,
+  telemetry
+}) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [highlightSeq, setHighlightSeq] = useState(null)
   const ref = useRef(null)
   const dragRef = useRef(null)
 
   useEffect(() => {
-    if (tab !== 'members') setSelectedMember(null)
+    if (tab !== 'members') onSelectMember(null)
     if (tab !== 'overview') setActiveWorkstreamId(null)
-  }, [tab])
+  }, [tab, onSelectMember])
 
   useEffect(() => {
     const onKey = event => {
       if (event.key !== 'Escape') return
       if (selectedMember) {
         event.stopPropagation()
-        setSelectedMember(null)
+        onSelectMember(null)
         return
       }
       if (activeWorkstreamId) {
@@ -4531,7 +7814,7 @@ function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, o
     if (!node) return undefined
     node.addEventListener('keydown', onKey)
     return () => node.removeEventListener('keydown', onKey)
-  }, [selectedMember, activeWorkstreamId, onClose])
+  }, [selectedMember, activeWorkstreamId, onClose, onSelectMember])
 
   const onPointerDown = useCallback(
     event => {
@@ -4558,9 +7841,9 @@ function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, o
     session => {
       if (!session) return
       onTab('members')
-      setSelectedMember(session)
+      onSelectMember(session)
     },
-    [onTab]
+    [onTab, onSelectMember]
   )
 
   const openBoardSeq = useCallback(
@@ -4584,6 +7867,7 @@ function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, o
       ? jsx(Overview, {
           t,
           data,
+          telemetry,
           activeWorkstreamId,
           onSelectWorkstream: setActiveWorkstreamId,
           onSelectScope,
@@ -4607,8 +7891,9 @@ function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, o
               scopeId,
               data,
               telemetry,
+              wsLive,
               selected: selectedMember,
-              onSelect: m => setSelectedMember(m ? m.session : null),
+              onSelect: m => onSelectMember(m ? m.session : null),
               onSelectScope,
               onAsk,
               onOpenSession,
@@ -4650,7 +7935,7 @@ function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, o
       jsx(Foot, { t, data, telemetry, now: 0 }, 'foot')
     ]
   })
-}
+})
 
 // ── surface ───────────────────────────────────────────────────────────────
 
@@ -4667,19 +7952,123 @@ function SwarmSurface({ ctx }) {
   const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : 'all'
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
   const scopeKey = `${viewer}|${scopeId || 'all'}`
+  const [selectedMember, setSelectedMember] = useState(null)
+  const [defaultMemberSid, setDefaultMemberSid] = useState('')
+  const [pushedState, setPushedState] = useState(null)
+  const [pushedTele, setPushedTele] = useState(null)
   const committedRef = useRef({ key: '', headSeq: -1, liveRev: -1, rev: '', data: null })
   const refetchRef = useRef(null)
 
+  const watchedSession = expanded && tab === 'members' ? selectedMember || defaultMemberSid || '' : ''
+
+  useEffect(() => {
+    setPushedState(null)
+    setPushedTele(null)
+  }, [scopeKey])
+
   const onStateHint = useCallback(msg => {
+    if (msg && (msg.type === 'heartbeat' || msg.type === 'ping')) return
     if (msg && msg.rev && committedRef.current.rev && String(msg.rev) === committedRef.current.rev) {
       return
     }
     if (typeof refetchRef.current === 'function') refetchRef.current()
   }, [])
 
-  const events = useSwarmEvents(ctx, viewer, Boolean(viewer), onStateHint)
+  const onPushPatch = useCallback(
+    msg => {
+      if (!msg || typeof msg !== 'object') return
+      const stateKey = [ID, 'state', viewer, scopeId || '']
+      const teleKey = [ID, 'telemetry', viewer, scopeId || '']
+      if (msg.type === 'hello') {
+        const nextSt = msg.state
+        if (nextSt && typeof nextSt === 'object') {
+          if (nextSt.ok) syncLiveStreamsFromMembers(nextSt.members)
+          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
+            SdkQueryClient.setQueryData(stateKey, prev => reconcileStateData(prev, nextSt))
+          } else {
+            setPushedState(prev => ({ key: scopeKey, data: reconcileStateData(prev && prev.key === scopeKey ? prev.data : null, nextSt) }))
+          }
+        }
+        if (msg.telemetry && msg.telemetry.ok) {
+          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
+            SdkQueryClient.setQueryData(teleKey, msg.telemetry)
+          } else {
+            setPushedTele({ key: scopeKey, data: msg.telemetry })
+          }
+        }
+        return
+      }
+      if (msg.type === 'patch') {
+        const curBase =
+          (SdkQueryClient && typeof SdkQueryClient.getQueryData === 'function' ? SdkQueryClient.getQueryData(stateKey) : null) ||
+          (committedRef.current.key === scopeKey ? committedRef.current.data : null)
+        const merged = mergeStatePatch(curBase, msg)
+        if (merged) {
+          if (Array.isArray(merged.members)) syncLiveStreamsFromMembers(merged.members)
+          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
+            SdkQueryClient.setQueryData(stateKey, merged)
+          } else {
+            setPushedState({ key: scopeKey, data: merged })
+          }
+        } else if (typeof refetchRef.current === 'function') {
+          refetchRef.current()
+        }
+        if (msg.telemetry && msg.telemetry.ok) {
+          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
+            SdkQueryClient.setQueryData(teleKey, msg.telemetry)
+          } else {
+            setPushedTele({ key: scopeKey, data: msg.telemetry })
+          }
+        }
+      }
+    },
+    [viewer, scopeId, scopeKey]
+  )
+
+  const onLaneDelta = useCallback(
+    msg => {
+      if (!msg || !msg.session_id) return
+      const sid = String(msg.session_id)
+      const tail = Array.isArray(msg.transcript_tail) ? msg.transcript_tail : []
+      const newHead = Number(msg.head) || 0
+      const targetScope = scopeId === 'all' ? '' : scopeId || ''
+      const memMatch =
+        committedRef.current.data && Array.isArray(committedRef.current.data.members)
+          ? committedRef.current.data.members.find(m => m && (m.session === sid || m.tip_session_id === sid))
+          : null
+      const effScope = (memMatch && memMatch.scope_id) || targetScope
+      const cacheKey = `${viewer || ''}|${(memMatch && memMatch.session) || sid}|${effScope || ''}`
+      const cached = txCacheByKey.get(cacheKey)
+      const prevHead = Number((cached && cached.head) || 0)
+
+      const mergedOk = tail.length > 0 && Boolean(cached && cached.ok)
+      if (mergedOk) {
+        const merged = mergeTranscriptData(cached, { ok: true, items: tail, head: newHead }, cacheKey)
+        if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
+          SdkQueryClient.setQueryData([ID, 'lane', viewer, (memMatch && memMatch.session) || sid, effScope || ''], merged)
+        }
+      }
+      const lastTailId = tail.length ? Number((tail[tail.length - 1] && tail[tail.length - 1].id) || 0) : 0
+      const hasHiddenToolRow = newHead > lastTailId && tail.some(it => Array.isArray(it.tool_calls) && it.tool_calls.length > 0)
+      const needsToolSync = !mergedOk ? newHead > prevHead : hasHiddenToolRow
+      if (needsToolSync) {
+        const notify = laneSyncListeners.get((memMatch && memMatch.session) || sid) || laneSyncListeners.get(sid)
+        if (notify) notify()
+      }
+    },
+    [viewer, scopeId]
+  )
+
+  const events = useSwarmEvents(ctx, viewer, Boolean(viewer), onStateHint, {
+    scopeId,
+    watchedSession,
+    onPushPatch,
+    onLaneDelta
+  })
   const query = useSwarm(ctx, viewer, scopeId, expanded, events.live)
-  const rawData = query.data && query.data.ok === true ? query.data : null
+  const rawQueryData = query.data && query.data.ok === true ? query.data : null
+  const rawData = pushedState && pushedState.key === scopeKey && pushedState.data && pushedState.data.ok === true ? pushedState.data : rawQueryData
+
   const data = useMemo(() => {
     if (!rawData) return committedRef.current.key === scopeKey ? committedRef.current.data : null
     const headSeq = Number(rawData.board_head_seq ?? rawData.head_seq ?? 0) || 0
@@ -4694,12 +8083,33 @@ function SwarmSurface({ ctx }) {
         return prev.data
       }
     }
-    committedRef.current = { key: scopeKey, headSeq, liveRev, rev, data: rawData }
-    return rawData
+    const reconciled = reconcileStateData(prev.key === scopeKey ? prev.data : null, rawData)
+    committedRef.current = { key: scopeKey, headSeq, liveRev, rev, data: reconciled }
+    return reconciled
   }, [rawData, scopeKey])
 
-  const telemetry = useTelemetry(ctx, viewer, scopeId, expanded && Boolean(data))
-  const tele = telemetry.data && telemetry.data.ok === true ? telemetry.data : null
+  useEffect(() => {
+    if (!viewer) return
+    const ok = Boolean(data && data.ok === true)
+    const open = Boolean(ok && !(data.status || {}).closed)
+    const cur = $swarmStatus.get()
+    const prev = cur[viewer]
+    if (!prev || prev.known !== ok || prev.open !== open) {
+      $swarmStatus.set({ ...cur, [viewer]: { known: ok, open } })
+    }
+    const membersList = data && Array.isArray(data.members) ? data.members : []
+    const fallbackMem = membersList.find(m => m && !isRetiredMember(m)) || membersList[0] || null
+    const nextDefaultSid = fallbackMem ? String(fallbackMem.session || '') : ''
+    setDefaultMemberSid(prevSid => (prevSid === nextDefaultSid ? prevSid : nextDefaultSid))
+  }, [viewer, data])
+
+  const telemetry = useTelemetry(ctx, viewer, scopeId, expanded && Boolean(data), events.live)
+  const tele =
+    pushedTele && pushedTele.key === scopeKey && pushedTele.data && pushedTele.data.ok === true
+      ? pushedTele.data
+      : telemetry.data && telemetry.data.ok === true
+        ? telemetry.data
+        : null
 
   refetchRef.current = () => {
     if (typeof query.refetch === 'function') query.refetch()
@@ -4728,6 +8138,14 @@ function SwarmSurface({ ctx }) {
     [uiKey]
   )
 
+  const onTabChange = useCallback(
+    name => {
+      if (!uiKey) return
+      setTab(uiKey, name)
+    },
+    [uiKey]
+  )
+
   const onAsk = useCallback(
     member => {
       if (!viewer) return
@@ -4740,9 +8158,9 @@ function SwarmSurface({ ctx }) {
   )
 
   const onOpenSession = useCallback(member => {
-    const sid = String(member.session || '')
+    const sid = String((member && (member.tip_session_id || member.session)) || '')
     if (!sid) return
-    host.openSession(sid, { intent: 'open', tabTitle: String(member.name || member.role || '') })
+    host.openSession(sid, { intent: 'tab' })
   }, [])
 
   if (!viewer || !data) return null
@@ -4764,7 +8182,10 @@ function SwarmSurface({ ctx }) {
               uiKey,
               tab,
               height,
-              onTab: name => setTab(uiKey, name),
+              wsLive: events.live,
+              selectedMember,
+              onSelectMember: setSelectedMember,
+              onTab: onTabChange,
               onSelectScope,
               onClose,
               onAsk,
@@ -4784,9 +8205,19 @@ function SwarmActionButton({ ctx }) {
   const t = usePluginI18n(ID)
   const { sessionId } = useComposerSession()
   const viewer = sessionId || ''
-  const query = useSwarm(ctx, viewer, 'all', false)
+  const swarmStatus = useSyncExternalStore($swarmStatus.subscribe, $swarmStatus.get, $swarmStatus.get)
+  const known = viewer ? swarmStatus[viewer] : null
+  const query = useQuery({
+    queryKey: [ID, 'state', viewer, 'all'],
+    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all`),
+    enabled: Boolean(viewer) && !known,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    staleTime: 30000,
+    retry: 0
+  })
   const data = query.data && query.data.ok === true ? query.data : null
-  const hasOpenSwarm = Boolean(data && !(data.status || {}).closed)
+  const hasOpenSwarm = known ? known.open : Boolean(data && !(data.status || {}).closed)
 
   const onClick = useCallback(async () => {
     const target = viewer || null
@@ -4813,30 +8244,34 @@ function SwarmActionButton({ ctx }) {
     onClick,
     title: t('composer.swarmTitle'),
     'aria-label': t('composer.swarmTitle'),
-    children: K(
-      jsxs('svg', {
-        viewBox: '0 0 16 16',
-        width: '13',
-        height: '13',
-        fill: 'none',
-        stroke: 'currentColor',
-        strokeWidth: '1.4',
-        strokeLinejoin: 'round',
-        'aria-hidden': 'true',
-        children: K(
-          jsx('polygon', { points: '8,1.5 13.5,4.7 13.5,11.3 8,14.5 2.5,11.3 2.5,4.7' }),
-          jsx('circle', { cx: '8', cy: '8', r: '1.6', fill: 'currentColor', stroke: 'none' })
-        )
-      }),
-      jsx('span', { children: t('composer.swarm') })
-    )
+    children: [
+      jsxs(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          width: '13',
+          height: '13',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.4',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          children: [
+            jsx('polygon', { points: '8,1.5 13.5,4.7 13.5,11.3 8,14.5 2.5,11.3 2.5,4.7' }, 'poly'),
+            jsx('circle', { cx: '8', cy: '8', r: '1.6', fill: 'currentColor', stroke: 'none' }, 'dot')
+          ]
+        },
+        'ico'
+      ),
+      jsx('span', { children: t('composer.swarm') }, 'lbl')
+    ]
   })
 }
 
 // ── styles (pure dark-mode surfaces; zero --ui-bg-input / native <select>) ──
 
 const CSS = `
-.hsw-root{display:flex;flex-direction:column;gap:6px;width:100%}
+.hsw-root{display:flex;flex-direction:column;gap:6px;width:100%;container:hsw-root / inline-size}
 .hsw-mono{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.71rem;color:var(--ui-text-tertiary)}
 .hsw-muted{color:var(--ui-text-tertiary)}
 .hsw-dim{color:var(--ui-text-quaternary)}
@@ -4857,11 +8292,11 @@ const CSS = `
 .hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .35rem;border-radius:999px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.62rem;font-weight:700;line-height:1}
 .hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-weight:700}
 
-.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:180px;max-height:72vh;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:color-mix(in srgb,var(--ui-bg-chrome) 88%,#0b0b0c);box-shadow:0 16px 40px rgba(0,0,0,.38);overflow:hidden;container-type:inline-size}
+.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:180px;max-height:72vh;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:color-mix(in srgb,var(--ui-bg-chrome) 88%,#0b0b0c);box-shadow:0 16px 40px rgba(0,0,0,.38);overflow:visible;container:hsw-panel / inline-size}
 .hsw-resize{position:absolute;inset:0 0 auto 0;height:7px;cursor:ns-resize;background:transparent;z-index:3}
 .hsw-resize:hover{background:linear-gradient(to bottom,var(--ui-accent) 0 1px,transparent 1px)}
 
-.hsw-head-wrap{display:flex;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-elevated) 70%,#0b0b0c);border-bottom:1px solid var(--ui-stroke-tertiary)}
+.hsw-head-wrap{display:flex;flex-direction:column;border-radius:11px 11px 0 0;background:color-mix(in srgb,var(--ui-bg-elevated) 70%,#0b0b0c);border-bottom:1px solid var(--ui-stroke-tertiary);overflow:visible}
 .hsw-head{display:flex;align-items:center;gap:8px;min-height:36px;padding:6px 10px 2px 14px}
 .hsw-head-title{font-size:.84rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-head-scope{flex:none;padding:1px 7px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-size:.64rem;color:var(--ui-text-secondary)}
@@ -4874,8 +8309,8 @@ const CSS = `
 .hsw-icon-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-icon-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 
-.hsw-tabs{display:flex;align-items:center;gap:14px;padding:0 14px}
-.hsw-tab{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 2px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--ui-text-tertiary);font-size:.76rem;font-weight:550;cursor:pointer;transition:color .12s ease,border-color .12s ease}
+.hsw-tabs{display:flex;align-items:center;gap:14px;padding:0 14px;overflow:visible}
+.hsw-tab{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 2px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--ui-text-tertiary);font-size:.76rem;font-weight:550;cursor:pointer;overflow:visible;transition:color .12s ease,border-color .12s ease}
 .hsw-tab:hover{color:var(--ui-text-secondary)}
 .hsw-tab.is-on{color:var(--ui-text-primary);border-bottom-color:var(--ui-text-primary)}
 .hsw-tab:focus-visible{outline:2px solid var(--ui-accent);outline-offset:-2px;border-radius:4px}
@@ -4893,10 +8328,11 @@ const CSS = `
 .hsw-scope-chip{border:0;cursor:pointer;text-transform:none}
 .hsw-scope-chip:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 
-.hsw-body{display:flex;min-height:0;flex:1;overflow:hidden}
-.hsw-rows{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:12px 14px}
+.hsw-body{display:flex;min-height:0;flex:1;overflow:visible}
+.hsw-rows{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:16px 14px 12px}
 .hsw-overview{gap:10px}
 .hsw-section{display:flex;flex-direction:column;gap:6px}
+.hsw-ws-grid,.hsw-team-grid{display:flex;flex-direction:column;gap:6px;overflow:visible}
 .hsw-section-label{font-size:.72rem;font-weight:600;color:var(--ui-text-primary);padding:2px 2px 0}
 .hsw-section-label-inline{font-size:.62rem;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--ui-text-quaternary)}
 
@@ -4916,7 +8352,8 @@ const CSS = `
 .hsw-goal-sub{font-size:.74rem;line-height:1.45;color:var(--ui-text-tertiary)}
 .hsw-inline-toggle{border:0;background:transparent;color:var(--ui-accent);font-size:.7rem;cursor:pointer;padding:0 0 0 6px}
 
-.hsw-tasks-bar{padding:0;overflow:hidden}
+.hsw-tasks-bar{padding:0;overflow:visible}
+.hsw-tasks-bar>.hsw-accordion-btn{border-radius:10px}
 .hsw-accordion-btn{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border:0;background:transparent;color:var(--ui-text-primary);font-size:.76rem;text-align:left;cursor:pointer}
 .hsw-accordion-btn:hover{background:var(--ui-row-hover-background)}
 .hsw-check-ring{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:700;flex:none}
@@ -4930,10 +8367,10 @@ const CSS = `
 .hsw-locks-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:4px;padding-top:6px;border-top:1px solid var(--ui-stroke-tertiary)}
 .hsw-lock-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:5px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.64rem;color:var(--ui-text-secondary)}
 
-.hsw-ws-card{display:flex;flex-direction:column;gap:5px;width:100%;text-align:left;cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
+.hsw-ws-card{display:flex;flex-direction:column;gap:5px;width:100%;text-align:left;cursor:pointer;overflow:visible;transition:background-color .12s ease,border-color .12s ease}
 .hsw-ws-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-ws-card.is-live{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 36%,var(--ui-stroke-tertiary))}
-.hsw-ws-top{display:flex;align-items:center;gap:8px;width:100%;min-width:0}
+.hsw-ws-top{display:flex;align-items:center;gap:8px;width:100%;min-width:0;overflow:visible}
 .hsw-ws-title{font-size:.78rem;font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-ws-state{font-size:.7rem;color:var(--ui-text-tertiary);flex:none}
 .hsw-ws-state.is-good{color:var(--ui-text-tertiary)}
@@ -4974,20 +8411,21 @@ const CSS = `
 @keyframes hsw-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 45%,transparent)}50%{box-shadow:0 0 0 3px transparent}}
 
 .hsw-handoff-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.35)}
-.hsw-handoff-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent);border-radius:999px;background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);color:var(--ui-yellow,#d9a441);font-size:.66rem;cursor:pointer}
+.hsw-handoff-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 8px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent);border-radius:999px;background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);color:var(--ui-yellow,#d9a441);font-size:.66rem;cursor:pointer;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1),background-color .12s ease}
+.hsw-handoff-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}
 .hsw-handoff-chip:hover{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 18%,transparent)}
 
 .hsw-drill-head{display:flex;align-items:center;gap:8px}
 .hsw-back-btn{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.7rem;font-weight:550;cursor:pointer}
 .hsw-back-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-drill-summary{display:flex;flex-direction:column;gap:6px}
-.hsw-evidence-collapse{border:1px solid var(--ui-stroke-tertiary);border-radius:8px;overflow:hidden}
+.hsw-evidence-collapse{border:1px solid var(--ui-stroke-tertiary);border-radius:8px;overflow:visible}
 
-.hsw-team-card{display:flex;align-items:center;gap:10px;width:100%;cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
+.hsw-team-card{display:flex;align-items:center;gap:10px;width:100%;cursor:pointer;overflow:visible;transition:background-color .12s ease,border-color .12s ease}
 .hsw-team-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-team-card.is-live,.hsw-member-card.is-live{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 28%,var(--ui-stroke-tertiary))}
-.hsw-team-info{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
-.hsw-team-top{display:flex;align-items:center;gap:6px}
+.hsw-team-info{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;overflow:visible}
+.hsw-team-top{display:flex;align-items:center;gap:6px;overflow:visible}
 .hsw-team-name{font-size:.78rem;font-weight:600;color:var(--ui-text-primary)}
 .hsw-team-preview{font-size:.72rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-parked-chip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.4);font-size:.6rem;color:var(--ui-text-tertiary);flex:none}
@@ -5012,7 +8450,7 @@ const CSS = `
 .hsw-avatar.is-refinery{color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 14%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 28%,transparent)}
 .hsw-avatar.is-retired{opacity:.48;filter:grayscale(.75)}
 
-.hsw-feed,.hsw-members-wrap{display:flex;min-height:0;flex:1;flex-direction:column}
+.hsw-feed,.hsw-members-root,.hsw-members-wrap{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column}
 .hsw-toolbar{display:flex;align-items:center;gap:8px;padding:10px 14px 6px}
 .hsw-search-wrap{flex:1;min-width:0}
 .hsw-search{width:100%;background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);border-radius:8px;padding:4px 10px}
@@ -5028,7 +8466,7 @@ const CSS = `
 .hsw-filter-pill.is-on{background:var(--ui-accent);border-color:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-weight:600}
 
 .hsw-feed-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:10px;overflow-y:auto;overscroll-behavior:contain;padding:8px 14px 12px}
-.hsw-board-card{display:flex;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:10px;border:1px solid transparent;transition:background-color .1s ease,border-color .1s ease}
+.hsw-board-card{display:flex;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:10px;border:1px solid transparent;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1),background-color .1s ease,border-color .1s ease}
 .hsw-board-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-tertiary)}
 .hsw-board-card.is-need_decision{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 5%,transparent)}
 .hsw-board-card.is-highlighted{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 10%,transparent)}
@@ -5060,36 +8498,43 @@ const CSS = `
 .hsw-group-head{display:flex;align-items:center;gap:6px;padding:2px 2px 4px}
 .hsw-group-toggle{display:flex;align-items:center;gap:6px;width:100%;padding:4px 2px;border:0;background:transparent;cursor:pointer;text-align:left}
 .hsw-group-toggle:hover .hsw-section-label-inline{color:var(--ui-text-secondary)}
-.hsw-member-card{display:flex;align-items:flex-start;gap:10px;width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:left;cursor:pointer;transition:background-color .1s ease,border-color .1s ease}
+.hsw-member-card{display:flex;align-items:flex-start;gap:10px;width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:left;cursor:pointer;overflow:visible;transition:background-color .1s ease,border-color .1s ease}
 .hsw-member-card:hover,.hsw-member-card.is-selected{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-tertiary)}
 .hsw-member-card.is-retired{opacity:.78}
-.hsw-member-body{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
-.hsw-member-top{display:flex;align-items:baseline;gap:8px;min-width:0;flex-wrap:wrap}
+.hsw-member-body{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;overflow:visible}
+.hsw-member-top{display:flex;align-items:baseline;gap:8px;min-width:0;flex-wrap:wrap;overflow:visible}
 .hsw-member-name{font-size:.78rem;font-weight:650;color:var(--ui-text-primary);white-space:nowrap;flex:none}
 .hsw-member-state{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:.64rem;font-weight:550;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
 .hsw-member-state.is-good{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 32%,transparent)}
+.hsw-member-state.is-review{color:var(--ui-cyan,rgb(76,127,140));border-color:color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 35%,transparent)}
 .hsw-member-state.is-parked{color:var(--ui-text-secondary)}
 .hsw-member-state.is-warn{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
 .hsw-member-state.is-bad{color:var(--ui-red,rgb(207,45,86));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,transparent)}
+.hsw-member-state.is-muted{color:var(--ui-text-quaternary)}
 .hsw-member-obj{font-size:.73rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 140px}
-.hsw-member-meta{flex:none;font-size:.68rem;color:var(--ui-text-quaternary)}
+.hsw-member-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px;flex:none;font-size:.68rem;color:var(--ui-text-quaternary);overflow:visible}
 .hsw-member-preview{font-size:.72rem;line-height:1.35;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.hsw-drawer{display:flex;min-width:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c)}
-.hsw-drawer-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35)}
+.hsw-drawer{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c);container:hsw-drawer / inline-size;overflow:visible}
+.hsw-drawer-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);overflow:visible}
 .hsw-drawer-ident{display:flex;flex-direction:column;min-width:0;flex:1}
 .hsw-drawer-title-row{display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap}
+.hsw-drawer-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;flex:none;overflow:visible}
+.hsw-drawer-actions{display:inline-flex;align-items:center;gap:4px;flex:none}
 .hsw-lane-name{font-size:.8rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-drawer-obj{font-size:.7rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-retire-btn{flex:none;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer}
 .hsw-retire-btn:hover:not(:disabled){border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 45%,transparent);color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 10%,transparent)}
 .hsw-retire-btn:disabled{opacity:.45;cursor:default}
+.hsw-lane-bar{display:flex;align-items:center;gap:8px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.22)}
+.hsw-lane-tab-cnt{margin-left:5px;font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-tertiary)}
+.hsw-lane-toggles{display:inline-flex;align-items:center;gap:4px}
 .hsw-drawer-tasks{display:flex;flex-direction:column;gap:5px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.2)}
 .hsw-drawer-tasks-toggle{display:flex;align-items:center;gap:6px;border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
 .hsw-drawer-tasks-list{display:flex;flex-wrap:wrap;gap:5px}
 .hsw-task-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.66rem;color:var(--ui-text-secondary)}
 .hsw-drawer-claims{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 12px;border-bottom:1px solid var(--ui-stroke-tertiary)}
-.hsw-say{display:flex;align-items:center;gap:6px;padding:7px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.3)}
+.hsw-say{display:flex;align-items:center;gap:6px;padding:7px 12px;border-top:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.36)}
 .hsw-say.is-archived{justify-content:center;padding:6px 12px}
 .hsw-say-archived{font-size:.69rem;color:var(--ui-text-quaternary)}
 .hsw-say-input{flex:1;min-width:0;height:26px;padding:0 9px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:rgba(11,11,12,.6);color:var(--ui-text-primary);font-size:.72rem}
@@ -5098,11 +8543,66 @@ const CSS = `
 .hsw-say-send.is-wake{background:var(--ui-green,rgb(31,138,101));color:var(--ui-text-primary)}
 .hsw-say-send:disabled{opacity:.45;cursor:default}
 .hsw-say-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
-.hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:4px;overflow-y:auto;overscroll-behavior:contain;padding:8px 12px}
+.hsw-lane-scroll-wrap{position:relative;display:flex;flex:1;min-height:0;flex-direction:column}
+.hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:10px 14px}
 .hsw-lane-loading{padding:18px 12px;text-align:center;font-size:.73rem;color:var(--ui-text-tertiary)}
+.hsw-jump-latest{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:2;height:24px;padding:0 11px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:color-mix(in srgb,var(--ui-bg-elevated) 92%,#0b0b0c);color:var(--ui-text-primary);font-size:.68rem;font-weight:600;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+.hsw-jump-latest:hover{border-color:var(--ui-accent);color:var(--ui-accent)}
 .hsw-composer-btn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.71rem;font-weight:550;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
 .hsw-composer-btn:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
 .hsw-composer-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+
+.hsw-elapsed{font-family:var(--dt-font-mono,monospace);font-variant-numeric:tabular-nums;font-size:.66rem;color:var(--ui-text-tertiary)}
+.hsw-act-elapsed{opacity:.9}
+.hsw-thinking-block{display:flex;flex-direction:column;border-left:2px solid var(--ui-stroke-secondary);padding-left:8px;opacity:.67;transition:opacity .15s ease,border-color .15s ease}
+.hsw-thinking-block:hover,.hsw-thinking-block.is-open,.hsw-thinking-block.is-streaming{opacity:1}
+.hsw-thinking-block.is-streaming{border-left-color:var(--ui-accent)}
+.hsw-thinking-head{display:flex;align-items:center;gap:6px;width:100%;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
+.hsw-thinking-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-thinking-ico{font-size:.7rem;color:var(--ui-accent);flex:none}
+.hsw-thinking-title{font-weight:600;flex:none}
+.hsw-think-shimmer{animation:hsw-pulse 1.5s ease-in-out infinite}
+.hsw-thinking-preview{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-quaternary);font-size:.69rem}
+.hsw-thinking-body{display:flex;flex-direction:column;gap:4px;margin-top:4px;padding:6px 8px;border-radius:6px;background:rgba(11,11,12,.45);border:1px solid var(--ui-stroke-tertiary);font-size:.72rem;color:var(--ui-text-secondary)}
+.hsw-thinking-foot{display:flex;justify-content:flex-end}
+
+.hsw-tool-run{display:flex;flex-direction:column;gap:4px;padding:4px 0}
+.hsw-tool-card{display:flex;flex-direction:column;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.42);overflow:hidden;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
+.hsw-tool-card.is-running{border-color:color-mix(in srgb,var(--ui-accent) 45%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--ui-accent) 5%,rgba(11,11,12,.55))}
+.hsw-tool-card.is-err{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 40%,var(--ui-stroke-tertiary))}
+.hsw-tool-card-head{display:flex;align-items:center;gap:6px;width:100%;padding:5px 8px;border:0;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
+.hsw-tool-card-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-tool-spin{flex:none;color:var(--ui-accent)}
+.hsw-tool-status{flex:none;font-size:.68rem;font-weight:700}
+.hsw-tool-status.is-ok{color:var(--ui-green,rgb(31,138,101))}
+.hsw-tool-status.is-err{color:var(--ui-red,rgb(207,45,86))}
+.hsw-tool-title{font-weight:600;color:var(--ui-text-primary);flex:none}
+.hsw-tool-preview{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary);font-size:.68rem}
+.hsw-tool-exit{padding:0 5px;border-radius:4px;font-size:.62rem;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary)}
+.hsw-tool-exit.is-err{color:var(--ui-red,rgb(207,45,86))}
+.hsw-tool-card-body{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border-top:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.55)}
+.hsw-tool-sec{display:flex;flex-direction:column;gap:3px}
+.hsw-tool-sec-head{display:flex;align-items:center;justify-content:space-between}
+.hsw-tool-sec-lbl{font-size:.6rem;font-weight:650;letter-spacing:.06em;text-transform:uppercase;color:var(--ui-text-quaternary)}
+.hsw-tool-sec-lbl.is-err{color:var(--ui-red,rgb(207,45,86))}
+.hsw-tool-pre{margin:0;padding:6px 8px;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:var(--dt-font-mono,monospace);font-size:.69rem;line-height:1.4;color:var(--ui-text-secondary);background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);border-radius:6px}
+.hsw-tool-pre.is-err{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,var(--ui-stroke-tertiary))}
+
+.hsw-turn-sys{display:flex;flex-direction:column;gap:4px}
+.hsw-turn-sys-head{display:flex;align-items:center;gap:6px;width:100%;padding:3px 6px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.69rem;text-align:left;cursor:pointer}
+.hsw-turn-sys-head:hover{background:var(--ui-row-hover-background)}
+.hsw-turn-user{display:flex;flex-direction:column;gap:4px;padding:7px 10px;border-radius:9px;background:color-mix(in srgb,var(--ui-accent) 9%,var(--ui-bg-tertiary));border:1px solid color-mix(in srgb,var(--ui-accent) 24%,var(--ui-stroke-tertiary));transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
+.hsw-turn-user-meta{display:flex;align-items:center;gap:6px;font-size:.65rem}
+.hsw-turn-user-tag{font-weight:650;color:var(--ui-accent);text-transform:uppercase;letter-spacing:.04em}
+.hsw-turn-user-body{font-size:.74rem;line-height:1.45;color:var(--ui-text-primary);word-break:break-word}
+.hsw-turn-prose{display:flex;flex-direction:column;gap:3px;padding:2px 2px;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
+.hsw-turn-prose-body{font-size:.76rem;line-height:1.5;color:var(--ui-text-primary);word-break:break-word}
+.hsw-turn-prose-meta{display:flex;align-items:center;justify-content:flex-end;gap:8px;opacity:.6;transition:opacity .15s ease}
+.hsw-turn-prose:hover .hsw-turn-prose-meta{opacity:1}
+.hsw-copy-fallback{border:0;background:transparent;color:var(--ui-text-tertiary);font-size:.68rem;cursor:pointer;padding:0 4px;border-radius:4px}
+.hsw-copy-fallback:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-dither-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ui-accent);animation:hsw-pulse 1.2s ease-in-out infinite;vertical-align:middle}
+.hsw-dither-dot.is-inline{margin-left:5px}
 
 .hsw-item{display:flex;flex-direction:column;border-bottom:1px solid var(--ui-stroke-tertiary)}
 .hsw-item-head{display:flex;align-items:flex-start;gap:6px;width:100%;padding:5px 6px;border:0;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:.74rem;text-align:left;border-radius:6px;cursor:default}
@@ -5118,7 +8618,7 @@ const CSS = `
 
 .hsw-freeze-badge{padding:1px 6px;border-radius:4px;background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-size:.6rem;font-weight:700;text-transform:uppercase}
 
-.hsw-graph{display:flex;flex-direction:column;min-height:0;flex:1;padding:8px 12px 6px;gap:6px;overflow:hidden}
+.hsw-graph{display:flex;flex-direction:column;min-height:0;flex:1;padding:8px 12px 6px;gap:6px;overflow:visible}
 .hsw-graph-scrubber{display:flex;align-items:center;gap:8px;min-height:26px}
 .hsw-scrub-btns{display:inline-flex;align-items:center;gap:2px;flex:none}
 .hsw-scrub-btn{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 5px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.66rem;font-weight:600;cursor:pointer}
@@ -5143,7 +8643,7 @@ const CSS = `
 .hsw-live-dot{width:6px;height:6px;border-radius:50%;background:var(--ui-text-quaternary)}
 .hsw-live-btn.is-live .hsw-live-dot{background:var(--ui-green)}
 
-.hsw-graph-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.hsw-graph-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;overflow:visible}
 .hsw-graph-stats{font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-graph-controls{display:inline-flex;align-items:center;gap:6px;margin-left:auto}
 .hsw-seg{display:inline-flex;align-items:center;padding:2px;border-radius:7px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary)}
@@ -5151,8 +8651,13 @@ const CSS = `
 .hsw-seg-btn:hover{color:var(--ui-text-secondary)}
 .hsw-seg-btn.is-on{background:var(--ui-bg-elevated);color:var(--ui-text-primary);box-shadow:0 1px 2px rgba(0,0,0,.22)}
 .hsw-graph-pill{height:24px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.66rem;cursor:pointer}
-.hsw-graph-pill:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-graph-pill:hover:not(:disabled){background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-graph-pill:disabled{opacity:.38;cursor:default}
+.hsw-zoom-group{display:inline-flex;align-items:center;gap:2px}
+.hsw-zoom-btn{min-width:22px;padding:0 5px;font-weight:700}
+.hsw-zoom-fit.is-on{background:var(--ui-bg-tertiary);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
 
+.hsw-graph-stage-wrap{position:relative;display:flex;flex-direction:column;min-height:0;flex:1}
 .hsw-graph-stage{position:relative;display:flex;flex-direction:column;min-height:0;flex:1;align-items:center;justify-content:center;overflow:hidden}
 .hsw-hive-svg,.hsw-mentions-svg{width:100%;height:100%;max-height:100%;display:block}
 .hsw-hex{fill:color-mix(in srgb,var(--ui-bg-card) 82%,var(--ui-bg-elevated));stroke:var(--ui-stroke-secondary);stroke-width:1.75;stroke-linejoin:round;cursor:pointer;transition:stroke .15s ease,fill .15s ease}
@@ -5163,10 +8668,69 @@ const CSS = `
 .hsw-hex.is-muted{stroke:var(--ui-stroke-secondary)}
 .hsw-hex.is-sent{stroke:var(--ui-blue,var(--ui-accent));stroke-width:2.3}
 .hsw-hex.is-selected{fill:color-mix(in srgb,var(--ui-bg-tertiary) 92%,var(--ui-bg-elevated));stroke-width:2.4}
+.hsw-hex-pulse-ring{fill:none;stroke:var(--ui-blue,var(--ui-accent));stroke-linejoin:round;pointer-events:none;animation:hsw-ring-pulse .95s ease-out forwards}
+@keyframes hsw-ring-pulse{0%{opacity:.85;stroke-width:2.2}100%{opacity:0;stroke-width:7}}
+@keyframes hsw-flow-dash{to{stroke-dashoffset:-22}}
 .hsw-hex-link{stroke:var(--ui-stroke-tertiary);stroke-width:1;opacity:.45}
-.hsw-hex-link.is-pulse{stroke:var(--ui-blue,var(--ui-accent));stroke-width:2;opacity:.95}
+.hsw-hex-link.is-pulse{stroke:var(--ui-blue,var(--ui-accent));stroke-width:2;opacity:.95;stroke-dasharray:6 5;animation:hsw-flow-dash .9s linear infinite}
 .hsw-hex-link.is-wait{stroke:var(--ui-yellow,#d9a441);stroke-dasharray:4 3;opacity:.75}
 .hsw-hex-fo{overflow:visible}
+
+.hsw-hive-compact{justify-content:flex-start;align-items:stretch;gap:7px;overflow-y:auto;overscroll-behavior:contain;padding:16px 1px 4px}
+.hsw-hive-hero{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-secondary);color:var(--ui-text-primary);text-align:left;cursor:pointer;flex:none}
+.hsw-hive-hero:hover:not(:disabled){background:var(--ui-row-hover-background)}
+.hsw-hive-hero:disabled{cursor:default}
+.hsw-hive-hero.is-done{border-color:color-mix(in srgb,var(--ui-green) 55%,var(--ui-stroke-secondary))}
+.hsw-hive-hero.is-active{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary))}
+.hsw-hive-hero.is-wait{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 60%,var(--ui-stroke-secondary))}
+.hsw-hive-hero.is-sent{border-color:var(--ui-blue,var(--ui-accent));box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 35%,transparent)}
+.hsw-hive-hero-info{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.hsw-hive-hero-name{font-size:.76rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-hive-hero-sub{font-size:.66rem;color:var(--ui-text-tertiary)}
+.hsw-hive-compact-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:100%;overflow:visible}
+.hsw-hive-cell{display:flex;flex-direction:column;gap:5px;padding:7px 8px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-card) 85%,var(--ui-bg-elevated));min-width:0;overflow:visible}
+.hsw-hive-cell.is-done{border-color:color-mix(in srgb,var(--ui-green) 55%,transparent)}
+.hsw-hive-cell.is-active{border-color:color-mix(in srgb,var(--ui-accent) 55%,transparent)}
+.hsw-hive-cell.is-wait{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 65%,transparent)}
+.hsw-hive-cell.is-sent{border-color:var(--ui-blue,var(--ui-accent))}
+.hsw-hive-cell.is-selected{background:color-mix(in srgb,var(--ui-bg-tertiary) 92%,var(--ui-bg-elevated));border-width:1.5px}
+.hsw-hive-cell.is-dimmed{opacity:.42}
+.hsw-hive-cell-head{display:flex;align-items:flex-start;justify-content:space-between;gap:5px;border:0;background:transparent;padding:0;color:inherit;text-align:left;cursor:pointer;width:100%}
+.hsw-hive-cell-title{font-size:10.5px;line-height:1.22;font-weight:650;color:var(--ui-text-primary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.hsw-hive-cell-count{font-size:10px;font-family:var(--dt-font-mono,monospace);color:var(--ui-text-tertiary);flex:none}
+.hsw-hive-cell-members{display:flex;flex-wrap:wrap;gap:4px}
+.hsw-hive-cell-member{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 6px 2px 3px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:rgba(11,11,12,.45);color:var(--ui-text-secondary);font-size:10px;cursor:pointer}
+.hsw-hive-cell-member:hover:not(:disabled){background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
+.hsw-hive-cell-member:disabled{cursor:default}
+.hsw-hive-cell-member.is-retired{opacity:.45}
+.hsw-hive-cell-member.is-queued{opacity:.32}
+.hsw-hive-cell-member.is-working{border-color:color-mix(in srgb,var(--ui-green) 42%,transparent);color:var(--ui-text-primary)}
+.hsw-hive-cell-member.is-hot{border-color:var(--ui-blue,var(--ui-accent));background:color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 16%,transparent)}
+.hsw-hive-cell-mname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:86px;font-size:10px}
+
+.hsw-mentions-compact{justify-content:space-between;align-items:stretch}
+.hsw-mflow-scroll{display:flex;flex-direction:column;gap:5px;min-height:0;flex:1;overflow-y:auto;overscroll-behavior:contain;padding:2px 1px}
+.hsw-mflow-tier{display:flex;flex-direction:column;align-items:center;gap:3px}
+.hsw-mflow-tier-lbl{font-size:.58rem;text-transform:uppercase;letter-spacing:.05em;color:var(--ui-text-quaternary)}
+.hsw-mflow-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:5px}
+.hsw-mflow-arrow{text-align:center;font-size:.72rem;line-height:1;color:var(--ui-text-quaternary)}
+.hsw-mflow-lanes{display:flex;flex-direction:column;gap:6px}
+.hsw-mflow-lane{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:9px;background:rgba(11,11,12,.38)}
+.hsw-mflow-lane.is-selected{border-color:var(--ui-accent);background:var(--ui-bg-secondary)}
+.hsw-mflow-lane-head{border:0;background:transparent;padding:0;text-align:left;font-size:.68rem;font-weight:650;color:var(--ui-text-secondary);cursor:pointer}
+.hsw-mflow-lane-head:hover{color:var(--ui-text-primary)}
+.hsw-mflow-lane-nodes{display:flex;flex-wrap:wrap;gap:5px}
+.hsw-mflow-pill{width:auto;height:auto;min-height:24px;padding:2px 8px 2px 5px;font-size:10px}
+.hsw-mflow-cnt{font-size:.6rem}
+
+.hsw-graph-inspector{position:absolute;left:8px;bottom:8px;z-index:20;pointer-events:none;display:flex;flex-direction:column;gap:3px;max-width:calc(100% - 16px);padding:6px 9px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:color-mix(in srgb,var(--ui-bg-elevated) 94%,#0b0b0c);box-shadow:0 8px 22px rgba(0,0,0,.48)}
+.hsw-graph-inspector.is-above-callout{bottom:38px}
+.hsw-inspector-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.68rem}
+.hsw-inspector-name{font-weight:650;color:var(--ui-text-primary)}
+.hsw-inspector-state{padding:0 5px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);font-size:.6rem;color:var(--ui-text-tertiary)}
+.hsw-inspector-state.is-working{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 38%,transparent)}
+.hsw-inspector-state.is-wait{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 40%,transparent)}
+.hsw-inspector-meta{font-size:.64rem;color:var(--ui-text-tertiary)}
 
 .hsw-hex-inner{display:flex;flex-direction:column;align-items:center;justify-content:space-between;width:100%;height:100%;padding:4px 2px;box-sizing:border-box}
 .hsw-hex-head{display:flex;flex-direction:column;align-items:center;gap:1px;border:0;background:transparent;padding:0;cursor:pointer;width:100%;color:inherit}
@@ -5199,7 +8763,7 @@ const CSS = `
 .hsw-edge{fill:none;stroke:var(--ui-text-quaternary);stroke-width:1.3;opacity:.42;transition:opacity .15s ease,stroke-width .15s ease}
 .hsw-edge.is-pass{stroke:var(--ui-green);opacity:.72}
 .hsw-edge.is-wait{stroke:var(--ui-yellow,#d9a441);stroke-dasharray:4 3;opacity:.82}
-.hsw-edge.is-hot{stroke:var(--ui-blue,var(--ui-accent));stroke-width:2.5;opacity:1}
+.hsw-edge.is-hot{stroke:var(--ui-blue,var(--ui-accent));stroke-width:2.5;opacity:1;stroke-dasharray:6 5;animation:hsw-flow-dash .9s linear infinite}
 .hsw-edge.is-dimmed{opacity:.12}
 .hsw-arr.is-info{fill:var(--ui-text-quaternary)}
 .hsw-arr.is-pass{fill:var(--ui-green)}
@@ -5247,24 +8811,129 @@ const CSS = `
 .hsw-leg-line.is-sent{background:var(--ui-blue,var(--ui-accent))}
 .hsw-leg-dash{display:inline-block;width:14px;height:0;border-top:2px dashed var(--ui-yellow,#d9a441)}
 
-.hsw-foot{display:flex;align-items:center;gap:6px;min-height:24px;padding:0 14px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.64rem;color:var(--ui-text-quaternary);background:rgba(11,11,12,.35)}
+.hsw-foot{display:flex;align-items:center;gap:6px;min-height:24px;padding:0 14px;border-radius:0 0 11px 11px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.64rem;color:var(--ui-text-quaternary);background:rgba(11,11,12,.35);overflow:visible}
 .hsw-foot-right{margin-left:auto}
-.hsw-stat-wrap{position:relative;display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;border-radius:4px;padding:0 2px;transition:color .2s ease}
-.hsw-stat-wrap.is-bump.is-good{color:var(--ui-green,rgb(31,138,101))}
-.hsw-stat-wrap.is-bump.is-warn{color:var(--ui-yellow,#d9a441)}
-.hsw-stat-wrap.is-bump.is-info{color:var(--ui-accent)}
-.hsw-stat-delta{position:absolute;left:50%;bottom:100%;transform:translate3d(-50%,0,0);pointer-events:none;font-size:.6rem;font-weight:700;color:var(--ui-green,rgb(31,138,101));white-space:nowrap;animation:hsw-float-up 1.05s cubic-bezier(.16,1,.3,1) forwards}
-.hsw-stat-wrap.is-warn .hsw-stat-delta{color:var(--ui-yellow,#d9a441)}
-.hsw-stat-wrap.is-info .hsw-stat-delta{color:var(--ui-accent)}
-@keyframes hsw-float-up{0%{opacity:0;transform:translate3d(-50%,4px,0)}18%{opacity:1;transform:translate3d(-50%,-2px,0)}100%{opacity:0;transform:translate3d(-50%,-15px,0)}}
+.hsw-stat-wrap,.hsw-absorb{position:relative;display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;border-radius:4px;padding:0 2px;z-index:2;overflow:visible}
+.hsw-pill.hsw-absorb{padding:0 .35rem;border-radius:999px}
+.hsw-chip.hsw-absorb{padding:1px 6px;border-radius:4px}
+.hsw-hex-wake.hsw-absorb{position:absolute;bottom:-3px;right:-5px;padding:0 3px;border-radius:999px}
+.hsw-stat-wrap.is-zero{opacity:.65}
+.hsw-absorb.is-impact-a,.hsw-absorb.is-impact-b{z-index:12}
+.hsw-stat-val,.hsw-absorb-val{display:inline-block;transform-origin:center center;transition:color .22s ease,text-shadow .22s ease}
+.hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val{will-change:transform}
+.hsw-absorb.is-impact-a .hsw-absorb-val{animation:hsw-impact-pop-a .36s ease-out both;animation-timing-function:linear(0,0.25 18%,0.65 40%,0.92 65%,1.04 82%,1)}
+.hsw-absorb.is-impact-b .hsw-absorb-val{animation:hsw-impact-pop-b .36s ease-out both;animation-timing-function:linear(0,0.25 18%,0.65 40%,0.92 65%,1.04 82%,1)}
+.hsw-absorb.is-imp-good .hsw-absorb-val{color:var(--ui-green,rgb(31,138,101));text-shadow:0 0 10px color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 55%,transparent)}
+.hsw-absorb.is-imp-cyan .hsw-absorb-val{color:var(--ui-cyan,rgb(76,127,140));text-shadow:0 0 10px color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 60%,transparent)}
+.hsw-absorb.is-imp-info .hsw-absorb-val{color:var(--ui-accent);text-shadow:0 0 10px color-mix(in srgb,var(--ui-accent) 55%,transparent)}
+.hsw-absorb.is-imp-warn .hsw-absorb-val{color:var(--ui-yellow,#d9a441);text-shadow:0 0 10px color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent)}
+.hsw-absorb.is-imp-bad .hsw-absorb-val{color:var(--ui-red,rgb(207,45,86));text-shadow:0 0 10px color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 55%,transparent)}
+.hsw-stat-delta,.hsw-absorb-chip{position:absolute;left:50%;top:0;pointer-events:none;z-index:30;padding:0 5px;border-radius:999px;font-size:.62rem;font-weight:750;line-height:1.35;white-space:nowrap;border:1px solid transparent;box-shadow:0 3px 10px rgba(0,0,0,.45);will-change:transform,opacity;--hsw-spawn-y:-22px;animation:hsw-absorb-dive .4s ease-out both}
+.hsw-absorb.is-place-compact .hsw-absorb-chip{--hsw-spawn-y:-15px;font-size:.58rem}
+.hsw-absorb.is-place-below .hsw-absorb-chip{--hsw-spawn-y:18px}
+.hsw-absorb-chip.is-tone-good{color:var(--ui-green,rgb(31,138,101));background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 48%,transparent)}
+.hsw-absorb-chip.is-tone-cyan{color:var(--ui-cyan,rgb(76,127,140));background:color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 20%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-cyan,rgb(76,127,140)) 50%,transparent)}
+.hsw-absorb-chip.is-tone-info{color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-accent) 48%,transparent)}
+.hsw-absorb-chip.is-tone-warn{color:var(--ui-yellow,#d9a441);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 48%,transparent)}
+.hsw-absorb-chip.is-tone-bad{color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 48%,transparent)}
+@keyframes hsw-absorb-dive{0%{opacity:0;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),calc(var(--hsw-spawn-y) * .55),0) scale(.7);animation-timing-function:ease-out;animation-timing-function:linear(0,0.42 28%,0.94 58%,1.12 80%,1)}24%{opacity:1;transform:translate3d(calc(-50% + var(--hsw-dx,0px)),var(--hsw-spawn-y),0) scale(1.18);animation-timing-function:cubic-bezier(.55,.04,.85,.45)}74%{opacity:.95;transform:translate3d(-50%,-1px,0) scale(.42);animation-timing-function:ease-out}100%{opacity:0;transform:translate3d(-50%,2px,0) scale(.28)}}
+@keyframes hsw-impact-pop-a{0%{transform:scale(1)}30%{transform:scale(1.16)}64%{transform:scale(.97)}84%{transform:scale(1.02)}100%{transform:scale(1)}}
+@keyframes hsw-impact-pop-b{0%{transform:scale(1)}30%{transform:scale(1.16)}64%{transform:scale(.97)}84%{transform:scale(1.02)}100%{transform:scale(1)}}
 .hsw-foot-status.is-running{color:var(--ui-green,rgb(31,138,101))}
 
-@container (max-width: 460px){
-  .hsw-tabs{gap:10px}
-  .hsw-tab-n{display:none}
-  .hsw-member-obj{display:none}
+@starting-style{
+  .hsw-board-card,.hsw-handoff-chip,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user{opacity:0;transform:translate3d(0,4px,0)}
 }
-@media (prefers-reduced-motion: reduce){ .hsw-band,.hsw-ws-card,.hsw-ws-chip,.hsw-team-card,.hsw-member-card,.hsw-tab,.hsw-prog-fill,.hsw-stat-wrap{transition:none} .hsw-dot-pulse,.hsw-hex-dot.is-working,.hsw-ws-chip-dot.is-working,.hsw-eq-bar,.hsw-stat-delta{animation:none} }
+
+@container hsw-root (max-width: 420px){
+  .hsw-band{padding:0 6px;gap:6px}
+  .hsw-band-title{white-space:nowrap;flex:none}
+  .hsw-band-room{min-width:0;max-width:86px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
+  .hsw-band-count{font-size:.66rem}
+}
+
+@container hsw-panel (max-width: 540px){
+  .hsw-head{padding:6px 8px 2px 10px;gap:6px}
+  .hsw-tabs{gap:10px;padding:0 10px}
+  .hsw-breadcrumbs{flex-wrap:nowrap;overflow-x:auto;padding:3px 10px;scrollbar-width:none}
+  .hsw-breadcrumbs::-webkit-scrollbar{display:none}
+  .hsw-crumb{white-space:nowrap;flex:none}
+  .hsw-rows{padding:16px 10px 10px;gap:8px}
+  .hsw-toolbar{padding:8px 10px 6px}
+  .hsw-feed-body{padding:8px 10px 10px}
+  .hsw-needs-you{flex-wrap:wrap;gap:8px;padding:8px 10px}
+  .hsw-needs-you .hsw-link-btn{margin-left:auto}
+  .hsw-ws-top{flex-wrap:wrap;row-gap:4px;column-gap:6px}
+  .hsw-ws-title{flex:1 1 130px;min-width:0}
+  .hsw-ws-top>.hsw-spacer{display:none}
+  .hsw-ws-tele{font-size:.64rem}
+  .hsw-prog-wrap{margin-left:auto;gap:6px}
+  .hsw-ws-members,.hsw-ws-whisper,.hsw-ws-desc{padding-left:0}
+  .hsw-handoff-txt{max-width:200px}
+  .hsw-team-card{align-items:flex-start;gap:8px;padding:9px 10px}
+  .hsw-team-top{flex-wrap:wrap;row-gap:3px}
+  .hsw-board-card{gap:8px;padding:7px 8px}
+  .hsw-md-pre{max-width:100%;overflow-x:auto}
+  .hsw-member-card{gap:8px;padding:8px 9px}
+  .hsw-member-obj{display:none}
+  .hsw-graph{padding:6px 8px 6px}
+  .hsw-graph-bar{gap:6px}
+  .hsw-event-callout{height:auto;min-height:26px;padding:4px 8px}
+  .hsw-callout-text{white-space:normal;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical}
+  .hsw-foot{flex-wrap:wrap;padding:5px 10px;gap:4px 6px;min-height:24px}
+  .hsw-foot-right{margin-left:0}
+}
+
+@container hsw-panel (max-width: 380px){
+  .hsw-head-title{font-size:.78rem}
+  .hsw-live-label{display:none}
+  .hsw-tabs{gap:8px}
+  .hsw-tab{font-size:.72rem}
+  .hsw-tab-n{display:none}
+  .hsw-prog-track{width:36px}
+  .hsw-ws-tele{display:none}
+  .hsw-board-card .hsw-avatar,.hsw-member-card .hsw-avatar,.hsw-team-card .hsw-avatar{width:26px!important;height:26px!important;min-width:26px!important}
+  .hsw-foot-cache,.hsw-foot-sep-now,.hsw-foot-updated{display:none}
+}
+
+@container hsw-panel (max-width: 460px){
+  .hsw-graph-scrubber{flex-wrap:wrap;gap:5px 8px}
+  .hsw-scrub-btns{order:0}
+  .hsw-live-btn{order:1;margin-left:auto}
+  .hsw-scrubber-track{order:2;flex:1 1 100%;width:100%}
+  .hsw-graph-bar{gap:5px 8px}
+  .hsw-graph-controls{margin-left:0;flex-wrap:wrap;width:100%;justify-content:space-between}
+  .hsw-event-callout{flex-wrap:wrap;height:auto;min-height:26px;padding:5px 8px;gap:4px 6px}
+  .hsw-callout-text{flex:1 1 100%;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .hsw-graph-inspector.is-above-callout{bottom:48px}
+}
+
+@container hsw-panel (max-width: 340px){
+  .hsw-hive-compact-grid{grid-template-columns:minmax(0,1fr)}
+}
+
+@container hsw-drawer (max-width: 560px){
+  .hsw-drawer-head{flex-wrap:wrap;align-items:flex-start;gap:6px 8px;padding:7px 10px}
+  .hsw-drawer-head>.hsw-back-btn{order:0}
+  .hsw-drawer-head>.hsw-avatar{order:1}
+  .hsw-drawer-ident{order:2;flex:1 1 130px;min-width:0}
+  .hsw-drawer-actions{order:3;margin-left:auto}
+  .hsw-drawer-head>.hsw-spacer{display:none}
+  .hsw-drawer-meta{order:4;flex:1 1 100%;padding-left:0;justify-content:flex-start}
+  .hsw-lane-bar{flex-wrap:wrap;padding:5px 10px;gap:6px}
+  .hsw-say{flex-wrap:wrap;padding:6px 10px;gap:6px}
+  .hsw-say-input{flex:1 1 180px}
+}
+
+@container hsw-panel (min-width: 820px){
+  .hsw-ws-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;overflow:visible}
+  .hsw-team-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:8px;overflow:visible}
+  .hsw-members-split{flex-direction:row;overflow:visible}
+  .hsw-members-split>.hsw-members-master{flex:0 0 clamp(290px,36%,380px);border-right:1px solid var(--ui-stroke-tertiary);min-width:0;min-height:0}
+  .hsw-members-split>.hsw-members-detail{display:flex;flex:1;min-width:0;min-height:0}
+}
+
+@media (prefers-reduced-motion: reduce){ .hsw-prog-fill{transition:none} .hsw-band,.hsw-ws-card,.hsw-ws-chip,.hsw-team-card,.hsw-member-card,.hsw-tab,.hsw-stat-wrap,.hsw-absorb-val,.hsw-thinking-block,.hsw-board-card,.hsw-handoff-chip,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user{transition:none;transform:none} .hsw-dot-pulse,.hsw-hex-dot.is-working,.hsw-ws-chip-dot.is-working,.hsw-eq-bar,.hsw-stat-delta,.hsw-absorb-chip,.hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val,.hsw-think-shimmer,.hsw-dither-dot,.hsw-hex-link.is-pulse,.hsw-edge.is-hot,.hsw-hex-pulse-ring{animation:none!important} }
 `
 
 const STYLE_ID = 'hermes-swarm-surface'
@@ -5286,7 +8955,7 @@ const EN = {
     title: 'Swarm',
     label: (room, active, total) => `Swarm ${room}: ${active} of ${total} agents active. Open the swarm panel.`,
     active: (active, total) => `${active}/${total} active`,
-    idle: total => `${total} idle`,
+    idle: total => `${total} standby`,
     closed: 'closed',
     unread: n => `${n} unread`,
     offline: 'offline'
@@ -5297,7 +8966,11 @@ const EN = {
     tabs: 'Swarm views',
     live: 'Live',
     counts: (active, total) => `${active}/${total} agents`,
-    calls: n => `${n} calls`,
+    countsTitle: 'Active teammates out of total team members',
+    calls: n => (String(n) === '1' ? '1 tool run' : `${n} tool runs`),
+    callsTitle: 'Total tool actions run by teammates',
+    callsCompact: n => `${n} tools`,
+    tokensCompact: n => `${n} tok`,
     close: 'Close the swarm panel',
     resize: 'Resize the swarm panel'
   },
@@ -5310,40 +8983,42 @@ const EN = {
   overview: {
     empty: 'No goal or active workstreams in this scope yet.',
     goal: 'GOAL',
-    threads: 'Threads',
+    threads: 'Workstreams',
     tasks: 'Tasks',
     team: 'The team',
     back: 'Back to Overview',
     deliverables: 'Deliverables',
     tasksDone: (done, total) => `${done} of ${total} tasks done`,
+    tasksSkipped: n => `· ${n} skipped`,
     locksBadge: n => (n === 1 ? '1 file lock' : `${n} file locks`),
-    rawEvidence: n => `${n} raw evidence checks`,
+    rawEvidence: n => (Number(n) === 1 ? '1 verification check' : `${n} verification checks`),
     needsYou: 'Needs your decision',
     needsYouBadge: 'Needs you',
     needsYouHint: 'Primary ended its last message with a question.',
-    internalHandoffs: 'Internal',
-    waitingOn: name => `Waiting on @${name}`,
+    internalHandoffs: 'Pending handoffs',
+    waitingOn: name => `Waiting on @${cleanHandle(name)}`,
     viewBoard: 'View in Board →',
-    parkedZero: 'Parked · $0'
+    parkedZero: 'Standby · $0'
   },
   await: n => `${n} waiting on you`,
   steps: {
-    freeze: '2-Fail Freeze'
+    freeze: 'Paused after 2 retries'
   },
   state: {
     active: 'Working',
     pending: 'Queued',
     queued: 'Queued',
-    waiting: 'Waiting',
+    waiting: 'Standby',
+    needsReply: 'Needs reply',
     review: 'Review',
     blocked: 'Blocked',
     failed: 'Failed',
     error: 'Error',
     skipped: 'Skipped',
-    idle: 'Waiting',
-    sleeping: 'Waiting',
+    idle: 'Standby',
+    sleeping: 'Standby',
     done: 'Done',
-    departed: 'Retired',
+    departed: 'Finished',
     unknown: 'Unknown'
   },
   agents: {
@@ -5353,11 +9028,12 @@ const EN = {
   },
   members: {
     team: 'TEAM',
-    retired: 'RETIRED',
+    retired: 'Completed & Archived',
     back: 'Back to Members',
-    parkedHint: 'Parked at $0 tokens — wakes on @mention or message',
+    parkedHint: 'On standby using $0 tokens — wakes automatically on @mention or message',
     noPostsYet: 'No board posts yet',
     tasksShort: 'tasks',
+    wakeCount: n => `Woke ${n}×`,
     tasksLabel: (done, total) => `Tasks (${done}/${total})`
   },
   lane: {
@@ -5372,19 +9048,38 @@ const EN = {
     retire: 'Retire',
     retireHint: 'Retire this teammate (stops future wakes)',
     expand: 'Show the full text',
-    collapse: 'Collapse'
+    collapse: 'Collapse',
+    viewLabel: 'Member detail views',
+    liveSession: 'Live Session',
+    boardPosts: 'Board Posts',
+    boardEmpty: 'No board posts yet',
+    boardEmptyHint: 'Board posts from or mentioning this member appear here.',
+    toggleThinking: 'Thinking',
+    toggleTools: 'Tools',
+    thinking: 'Thinking…',
+    thought: 'Thought',
+    copy: 'Copy',
+    commandArgs: 'Command',
+    arguments: 'Arguments',
+    stdout: 'Stdout',
+    stderr: 'Stderr',
+    result: 'Result',
+    systemNote: 'System prompt',
+    instruction: 'Instruction',
+    jumpLatest: 'Jump to latest ↓',
+    jumpLatestN: n => `Jump to latest (${n} new) ↓`
   },
   say: {
     placeholder: 'Message this member — lands in its next turn',
     wakePlaceholder: name => `Wake @${name} with a task or follow-up…`,
     steerPlaceholder: name => `Message @${name} — delivers mid-turn`,
     send: 'Send',
-    steer: 'Steer',
-    wakeSend: 'Wake & Send',
+    steer: 'Send guidance',
+    wakeSend: 'Wake & message',
     waking: name => `Waking @${name}…`,
     woke: 'Woke & sent',
     sent: 'sent',
-    retiredNote: name => `@${name} is retired — archived transcript`,
+    retiredNote: name => `@${name} finished — archived transcript`,
     closedNote: 'Swarm closed — read-only transcript',
     failed: 'could not send'
   },
@@ -5393,31 +9088,39 @@ const EN = {
     filter: 'Filter messages',
     kind: 'Type',
     filterAll: 'All',
-    filterDecisions: 'Decisions',
-    filterSteers: 'Steers',
-    filterVerdicts: 'Verdicts',
+    filterDecisions: 'Decision needed',
+    filterSteers: 'Guidance',
+    filterVerdicts: 'Reviews',
+    kindInfo: 'Update',
+    kindSteer: 'Guidance',
+    kindDecision: 'Decision needed',
+    kindVerdict: 'Review',
+    kindPass: 'Review: Pass',
+    kindFail: 'Review: Needs fix',
+    postTag: n => `Post #${n}`,
     sender: 'Sender',
     all: 'Everyone',
     empty: 'No messages',
     emptyHint: 'Agents report here as the swarm runs.',
     live: n => `${n} messages in view`,
     reply: 'Reply',
-    woke: 'woke',
+    woke: 'Woken',
     showMore: 'Show full message',
     collapse: 'Collapse'
   },
   graph: {
     empty: 'No graph data in this scope yet.',
-    hive: 'Hive',
-    mentions: 'Mentions',
+    hive: 'Clusters',
+    mentions: 'Message flow',
     live: 'Live',
     paused: 'History',
-    evenPacing: 'Even pacing',
-    realTime: 'Real time',
+    evenPacing: 'Step-by-step',
+    realTime: 'Actual timing',
     postsOver: (n, span) => (span ? `${n} posts over ${span}` : `${n} posts`),
+    postOf: (idx, total) => `${idx} / ${total}`,
     doneOf: (done, total) => `${done} of ${total} done`,
     tasksDone: 'Tasks done',
-    msgSent: 'Message just sent',
+    msgSent: 'Active post',
     waitingOn: 'Waiting on',
     first: 'Jump to first post',
     prev: 'Previous post',
@@ -5425,18 +9128,36 @@ const EN = {
     pause: 'Pause timeline',
     next: 'Next post',
     goLive: 'Jump to live state',
+    zoomLabel: 'Graph zoom controls',
+    zoomIn: 'Zoom in',
+    zoomOut: 'Zoom out',
+    zoomFit: 'Fit',
+    zoomCluster: 'Zoom',
+    otherLane: 'Other',
     openMember: name => `Open @${name} conversation`,
-    openPost: seq => `Open post #${seq} in Board`,
+    openPost: n => `Open Post #${n} in Board`,
     openOverview: 'Open in Overview →',
     coordinator: 'Coordinator',
     primary: 'Primary',
     noEvents: 'No board messages recorded yet — showing current topology.'
   },
   foot: {
-    head: seq => `seq ${seq}`,
+    head: n => (Number(n) === 1 ? '1 post' : `${n} posts`),
+    posts: n => (Number(n) === 1 ? '1 post' : `${n} posts`),
+    postsTitle: "Total messages posted on this swarm's board",
+    tokens: n => `${n} tokens`,
+    tokensTitle: 'Total tokens processed (input + cached + output)',
+    costTitle: 'Estimated model cost across active and archived teammates',
     updated: ago => `updated ${ago}s ago`,
-    cache: pct => `${pct}% cached`,
-    status: status => String(status)
+    cache: pct => `${pct}% cache saved`,
+    cacheTitle: 'Prompt cache reuse rate (reduces token cost)',
+    status: status => String(status),
+    statusRunning: 'Active',
+    statusIdle: 'Idle',
+    statusDone: 'Completed',
+    statusClosed: 'Closed',
+    statusEmpty: 'Ready',
+    statusTitle: 'Overall swarm execution state'
   },
   cmd: {
     toggle: 'Swarm: show or hide the panel',
@@ -5464,7 +9185,11 @@ const AR = {
     tabs: 'عروض السرب',
     live: 'مباشر',
     counts: (active, total) => `${active}/${total} وكلاء`,
-    calls: n => `${n} استدعاء`,
+    countsTitle: 'الوكلاء النشطون من إجمالي الفريق',
+    calls: n => `${n} أداة`,
+    callsTitle: 'إجمالي تنفيذات الأدوات بواسطة الفريق',
+    callsCompact: n => `${n} أداة`,
+    tokensCompact: n => `${n} رمز`,
     close: 'إغلاق لوحة السرب',
     resize: 'تغيير ارتفاع لوحة السرب'
   },
@@ -5483,34 +9208,36 @@ const AR = {
     back: 'رجوع إلى النظرة العامة',
     deliverables: 'المخرجات',
     tasksDone: (done, total) => `أُنجزت ${done} من ${total} مهمة`,
+    tasksSkipped: n => `· تخطّى ${n}`,
     locksBadge: n => (n === 1 ? 'ملف محجوز واحد' : `${n} ملفات محجوزة`),
-    rawEvidence: n => `${n} فحوصات أدلة أولية`,
+    rawEvidence: n => `${n} فحص تحقق`,
     needsYou: 'بانتظار قرارك',
     needsYouBadge: 'بانتظارك',
     needsYouHint: 'اختتم الرئيسي رسالته الأخيرة بسؤال.',
-    internalHandoffs: 'داخلي',
-    waitingOn: name => `بانتظار @${name}`,
+    internalHandoffs: 'تسليمات معلقة',
+    waitingOn: name => `بانتظار @${cleanHandle(name)}`,
     viewBoard: 'عرض في اللوحة ←',
-    parkedZero: 'متوقف · $0'
+    parkedZero: 'استعداد · $0'
   },
   await: n => `${n} بانتظارك`,
   steps: {
-    freeze: 'تجميد بعد فشلين'
+    freeze: 'متوقف بعد محاولتين'
   },
   state: {
     active: 'يعمل',
     pending: 'في الانتظار',
     queued: 'في الانتظار',
-    waiting: 'بانتظار',
+    waiting: 'استعداد',
+    needsReply: 'بانتظار رد',
     review: 'مراجعة',
     blocked: 'معلّق',
     failed: 'فشل',
     error: 'خطأ',
     skipped: 'تخطّى',
-    idle: 'بانتظار',
-    sleeping: 'بانتظار',
+    idle: 'استعداد',
+    sleeping: 'استعداد',
     done: 'انتهى',
-    departed: 'متقاعد',
+    departed: 'مكتمل',
     unknown: 'غير معروف'
   },
   agents: {
@@ -5520,11 +9247,12 @@ const AR = {
   },
   members: {
     team: 'الفريق',
-    retired: 'المتقاعدون',
+    retired: 'مكتمل ومؤرشف',
     back: 'رجوع إلى الأعضاء',
-    parkedHint: 'متوقف عند 0$ — يستيقظ عند الإشارة أو الإرسال',
+    parkedHint: 'في وضع الاستعداد عند $0 — يستيقظ تلقائياً عند الإشارة أو الإرسال',
     noPostsYet: 'لا توجد منشورات على اللوحة بعد',
     tasksShort: 'مهام',
+    wakeCount: n => `إيقاظ ${n}×`,
     tasksLabel: (done, total) => `المهام (${done}/${total})`
   },
   lane: {
@@ -5539,19 +9267,38 @@ const AR = {
     retire: 'تقاعد',
     retireHint: 'تقاعد هذا العضو (إيقاف الإيقاظات القادمة)',
     expand: 'اعرض النص كاملاً',
-    collapse: 'اطوِ'
+    collapse: 'اطوِ',
+    viewLabel: 'عروض تفاصيل العضو',
+    liveSession: 'الجلسة المباشرة',
+    boardPosts: 'منشورات اللوحة',
+    boardEmpty: 'لا منشورات بعد',
+    boardEmptyHint: 'تظهر هنا منشورات اللوحة من هذا العضو أو التي تذكره.',
+    toggleThinking: 'التفكير',
+    toggleTools: 'الأدوات',
+    thinking: 'يفكّر…',
+    thought: 'التفكير',
+    copy: 'نسخ',
+    commandArgs: 'الأمر',
+    arguments: 'المعطيات',
+    stdout: 'المخرجات',
+    stderr: 'الأخطاء',
+    result: 'النتيجة',
+    systemNote: 'تعليمات النظام',
+    instruction: 'التوجيه',
+    jumpLatest: 'الانتقال للأحدث ↓',
+    jumpLatestN: n => `الانتقال للأحدث (${n} جديد) ↓`
   },
   say: {
     placeholder: 'أرسل رسالة إلى هذا العضو — تصل في خطوته التالية',
     wakePlaceholder: name => `أيقظ @${name} بمهمة أو متابعة…`,
     steerPlaceholder: name => `أرسل توجيهاً إلى @${name} أثناء العمل`,
     send: 'إرسال',
-    steer: 'توجيه',
-    wakeSend: 'إيقاظ وإرسال',
+    steer: 'إرسال توجيه',
+    wakeSend: 'إيقاظ ومراسلة',
     waking: name => `جارٍ إيقاظ @${name}…`,
     woke: 'تم الإيقاظ والإرسال',
     sent: 'أُرسلت',
-    retiredNote: name => `@${name} متقاعد — سجل محادثة للقراءة فقط`,
+    retiredNote: name => `@${name} مكتمل — سجل محادثة للقراءة فقط`,
     closedNote: 'السرب مغلق — سجل محادثة للقراءة فقط',
     failed: 'تعذّر الإرسال'
   },
@@ -5562,29 +9309,37 @@ const AR = {
     filterAll: 'الكل',
     filterDecisions: 'قرارات',
     filterSteers: 'توجيهات',
-    filterVerdicts: 'أحكام',
+    filterVerdicts: 'مراجعات',
+    kindInfo: 'تحديث',
+    kindSteer: 'توجيه',
+    kindDecision: 'بحاجة لقرار',
+    kindVerdict: 'مراجعة',
+    kindPass: 'مراجعة: مقبول',
+    kindFail: 'مراجعة: يحتاج تعديل',
+    postTag: n => `منشور #${n}`,
     sender: 'المرسل',
     all: 'الجميع',
     empty: 'لا رسائل',
     emptyHint: 'يبلّغ الوكلاء هنا أثناء عمل السرب.',
     live: n => `${n} رسالة في العرض`,
     reply: 'رد',
-    woke: 'أيقظ',
+    woke: 'أُوقظ',
     showMore: 'عرض الرسالة كاملة',
     collapse: 'طيّ'
   },
   graph: {
     empty: 'لا توجد بيانات رسم بياني في هذا النطاق بعد.',
-    hive: 'الخلية',
-    mentions: 'الإشارات',
+    hive: 'المجموعات',
+    mentions: 'تدفق الرسائل',
     live: 'مباشر',
     paused: 'سجل',
-    evenPacing: 'وتيرة متساوية',
+    evenPacing: 'خطوة بخطوة',
     realTime: 'الوقت الفعلي',
     postsOver: (n, span) => (span ? `${n} منشوراً خلال ${span}` : `${n} منشوراً`),
+    postOf: (idx, total) => `${idx} / ${total}`,
     doneOf: (done, total) => `أُنجز ${done} من ${total}`,
     tasksDone: 'المهام المنجزة',
-    msgSent: 'رسالة مُرسلة',
+    msgSent: 'منشور نشط',
     waitingOn: 'بانتظار',
     first: 'الانتقال لأول منشور',
     prev: 'المنشور السابق',
@@ -5592,18 +9347,36 @@ const AR = {
     pause: 'إيقاف الخط الزمني',
     next: 'المنشور التالي',
     goLive: 'العودة للحالة المباشرة',
+    zoomLabel: 'تكبير وتصغير الرسم',
+    zoomIn: 'تكبير',
+    zoomOut: 'تصغير',
+    zoomFit: 'ملاءمة',
+    zoomCluster: 'تكبير',
+    otherLane: 'أخرى',
     openMember: name => `فتح محادثة @${name}`,
-    openPost: seq => `فتح المنشور #${seq} في اللوحة`,
+    openPost: n => `فتح المنشور #${n} في اللوحة`,
     openOverview: 'فتح في النظرة العامة ←',
     coordinator: 'المنسق',
     primary: 'الرئيسي',
     noEvents: 'لا توجد رسائل بعد — عرض البنية الحالية.'
   },
   foot: {
-    head: seq => `تسلسل ${seq}`,
+    head: n => `${n} منشوراً`,
+    posts: n => `${n} منشوراً`,
+    postsTitle: 'إجمالي المنشورات على لوحة هذا السرب',
+    tokens: n => `${n} رمز`,
+    tokensTitle: 'إجمالي الرموز المعالجة (إدخال + مخبأ + إخراج)',
+    costTitle: 'التكلفة التقديرية للنموذج',
     updated: ago => `حُدّث قبل ${ago} ثانية`,
-    cache: pct => `${pct}% مخزّن`,
-    status: status => String(status)
+    cache: pct => `وفّر ${pct}%`,
+    cacheTitle: 'نسبة إعادة استخدام ذاكرة التخزين المؤقت',
+    status: status => String(status),
+    statusRunning: 'نشط',
+    statusIdle: 'خامل',
+    statusDone: 'مكتمل',
+    statusClosed: 'مغلق',
+    statusEmpty: 'جاهز',
+    statusTitle: 'حالة تنفيذ السرب'
   },
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',
@@ -5632,6 +9405,42 @@ export default {
     if (saved && typeof saved === 'object') $ui.set(prune(saved))
     const stopPersist = $ui.listen(state => ctx.storage.set(UI_KEY, state))
     ctx.onDispose(stopPersist)
+
+    if (typeof ctx.onEvent === 'function') {
+      const prefix = `plugin.${ID}.`
+      const stopEvents = ctx.onEvent('*', ev => {
+        const type = String((ev && ev.type) || '')
+        if (!type.startsWith(prefix)) return
+        const evtName = type.slice(prefix.length)
+        const payload = ev && ev.payload && typeof ev.payload === 'object' ? ev.payload : ev || {}
+        if (
+          evtName === 'reasoning.delta' ||
+          evtName === 'thinking.delta' ||
+          evtName === 'stream.delta' ||
+          evtName === 'tool.start' ||
+          evtName === 'tool.complete' ||
+          evtName === 'stream.clear'
+        ) {
+          applyLiveStreamEvent(evtName, payload)
+          return
+        }
+        if (
+          evtName.startsWith('board.') ||
+          evtName.startsWith('lifecycle.') ||
+          evtName.startsWith('scope.') ||
+          evtName.startsWith('telemetry.')
+        ) {
+          for (const fn of boardFallbackListeners) {
+            try {
+              fn(evtName, payload)
+            } catch {
+              /* isolate */
+            }
+          }
+        }
+      })
+      if (typeof stopEvents === 'function') ctx.onDispose(stopEvents)
+    }
 
     const toggleFocused = () => {
       const key = host.state.focusedStoredSessionId.get() || host.state.focusedSessionId.get()

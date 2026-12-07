@@ -1,0 +1,523 @@
+"""Single source of truth for swarm role profiles, write policies, and marketplace toolset inheritance."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class RoleProfile:
+    """Capability & policy profile for a swarm role."""
+
+    name: str
+    hermes_role: str = "researcher"
+    can_manage: bool = False
+    allow_write_by_default: bool = False
+    allow_scoped_write: bool = True
+    allow_mutating_shell_by_default: bool = False
+    allow_scoped_shell: bool = False
+    can_judge: bool = False
+    needs_refinery: bool = False
+    requires_evidence_by_default: bool = False
+    default_path_globs: tuple[str, ...] = ()
+    allowed_toolsets: tuple[str, ...] = ("swarm-leaf", "swarm-collab", "file", "terminal")
+    default_model_tier: str = "fast"
+    max_attempts: int = 2
+    ephemeral: bool = False
+
+    # Backward-compatible attribute aliases for v7 callers
+    @property
+    def allow_write(self) -> bool:
+        return self.allow_write_by_default
+
+    @property
+    def allow_mutating_shell(self) -> bool:
+        return self.allow_mutating_shell_by_default
+
+    @property
+    def allowed_path_globs(self) -> tuple[str, ...]:
+        return self.default_path_globs
+
+
+@dataclass(frozen=True)
+class EffectiveWritePolicy:
+    """Resolved runtime write and shell posture for a spawned/woken teammate."""
+
+    can_write: bool
+    can_mutating_shell: bool
+    write_paths: tuple[str, ...]
+    review_paths: tuple[str, ...]
+    read_only: bool
+    profile_name: str
+
+
+ROLE_PROFILES: dict[str, RoleProfile] = {
+    "coordinator": RoleProfile(
+        name="coordinator",
+        hermes_role="orchestrator",
+        can_manage=True,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("docs/**", "*CONTRACT*.md", "*HANDOFF*.md", "*SPEC*.md", "*RFC*.md"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
+        default_model_tier="reasoning",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "lead": RoleProfile(
+        name="lead",
+        hermes_role="orchestrator",
+        can_manage=True,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("docs/**", "*CONTRACT*.md", "*HANDOFF*.md", "*SPEC*.md", "*RFC*.md"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
+        default_model_tier="reasoning",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "briefer": RoleProfile(
+        name="briefer",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="fast",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "architect": RoleProfile(
+        name="architect",
+        hermes_role="architect",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="reasoning",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "strategist": RoleProfile(
+        name="strategist",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="reasoning",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "librarian": RoleProfile(
+        name="librarian",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="fast",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "researcher": RoleProfile(
+        name="researcher",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="fast",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "coder": RoleProfile(
+        name="coder",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=True,
+        requires_evidence_by_default=True,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="coding",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "designer": RoleProfile(
+        name="designer",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=True,
+        requires_evidence_by_default=True,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="coding",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "documenter": RoleProfile(
+        name="documenter",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("docs/**", "*.md", "**/*.md"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="fast",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "auditor": RoleProfile(
+        name="auditor",
+        hermes_role="reviewer",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=True,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="reasoning",
+        max_attempts=1,
+        ephemeral=False,
+    ),
+    "verifier": RoleProfile(
+        name="verifier",
+        hermes_role="reviewer",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=False,
+        can_judge=True,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="coding",
+        max_attempts=1,
+        ephemeral=False,
+    ),
+    "refinery": RoleProfile(
+        name="refinery",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=True,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="coding",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+}
+
+CANONICAL_ROLES: tuple[str, ...] = tuple(ROLE_PROFILES.keys())
+
+ROLE_ALIASES: dict[str, str] = {
+    # Orchestration
+    "orchestrator": "coordinator",
+    "manager": "coordinator",
+    "parent": "coordinator",
+    "sub-coordinator": "lead",
+    "supervisor": "lead",
+    # Research / Strategy / Briefing / Knowledge
+    "analyst": "strategist",
+    "planner": "strategist",
+    "scout": "researcher",
+    "explorer": "researcher",
+    "reader": "researcher",
+    "inspector": "researcher",
+    "forensics": "researcher",
+    "curator": "librarian",
+    # Implementation & Design
+    "engineer": "coder",
+    "developer": "coder",
+    "builder": "coder",
+    "implementer": "coder",
+    "specialist": "coder",
+    "worker": "coder",
+    "leaf": "coder",
+    "helper": "coder",
+    "teammate": "coder",
+    "peer": "coder",
+    "agent": "coder",
+    "default": "coder",
+    "general": "coder",
+    "child": "coder",
+    "subagent": "coder",
+    "sub-agent": "coder",
+    "ui": "designer",
+    "ux": "designer",
+    "visual": "designer",
+    "visual-designer": "designer",
+    # Documentation
+    "docs": "documenter",
+    "writer": "documenter",
+    "scribe": "documenter",
+    "technical-writer": "documenter",
+    # Verification & Audit
+    "judge": "verifier",
+    "reviewer": "verifier",
+    "tester": "verifier",
+    "qa": "verifier",
+    # Integration
+    "integrator": "refinery",
+    "merger": "refinery",
+}
+
+
+def resolve_role_profile(name: str, *, strict: bool = False) -> RoleProfile:
+    """Resolve a canonical or aliased role name to its RoleProfile."""
+    key = (name or "").strip().lower()
+    canonical = ROLE_ALIASES.get(key, key)
+    if canonical in ROLE_PROFILES:
+        return ROLE_PROFILES[canonical]
+    if strict:
+        valid = ", ".join(sorted(ROLE_PROFILES))
+        raise ValueError(f"unknown role_profile {name!r} (expected one of: {valid})")
+    return ROLE_PROFILES["coder"]
+
+
+get_role_profile = resolve_role_profile
+
+
+def _coerce_str_tuple(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return ()
+        if txt.startswith("["):
+            try:
+                parsed = json.loads(txt)
+                if isinstance(parsed, list):
+                    return tuple(str(x).strip() for x in parsed if str(x).strip())
+            except Exception:
+                pass
+        return tuple(p.strip() for p in txt.split(",") if p.strip())
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return tuple(str(x).strip() for x in raw if str(x).strip())
+    return ()
+
+
+def resolve_effective_write_policy(
+    profile: RoleProfile | str,
+    *,
+    allowed_paths: Any = None,
+    read_only: bool | None = None,
+) -> EffectiveWritePolicy:
+    """Compute effective write & mutating-shell rights given role profile + scope overrides."""
+    prof = profile if isinstance(profile, RoleProfile) else resolve_role_profile(str(profile or ""))
+    paths = _coerce_str_tuple(allowed_paths)
+    if read_only is True:
+        return EffectiveWritePolicy(
+            can_write=False,
+            can_mutating_shell=False,
+            write_paths=(),
+            review_paths=paths,
+            read_only=True,
+            profile_name=prof.name,
+        )
+    if paths and (prof.allow_write_by_default or prof.allow_scoped_write or read_only is False):
+        return EffectiveWritePolicy(
+            can_write=True,
+            can_mutating_shell=bool(prof.allow_mutating_shell_by_default or prof.allow_scoped_shell),
+            write_paths=paths,
+            review_paths=(),
+            read_only=False,
+            profile_name=prof.name,
+        )
+    if prof.allow_write_by_default or read_only is False:
+        return EffectiveWritePolicy(
+            can_write=True,
+            can_mutating_shell=bool(prof.allow_mutating_shell_by_default),
+            write_paths=tuple(prof.default_path_globs) or ("**",),
+            review_paths=(),
+            read_only=False,
+            profile_name=prof.name,
+        )
+    return EffectiveWritePolicy(
+        can_write=False,
+        can_mutating_shell=False,
+        write_paths=(),
+        review_paths=paths,
+        read_only=True,
+        profile_name=prof.name,
+    )
+
+
+def _expand_parent_toolsets(parent_set: set[str]) -> set[str]:
+    expanded = set(parent_set)
+    try:
+        from agent.subagents.toolsets import _expand_parent_toolsets as _hermes_expand
+
+        expanded.update(_hermes_expand(set(parent_set)))
+    except Exception:
+        pass
+    return expanded
+
+
+def intersect_toolsets(
+    requested: tuple[str, ...] | list[str],
+    parent_enabled: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None,
+) -> tuple[str, ...]:
+    """Intersect requested toolsets with parent_enabled (composite-aware when available)."""
+    req = tuple(str(t).strip() for t in requested if str(t).strip())
+    if parent_enabled is None:
+        return req
+    parent_set = {str(t).strip() for t in parent_enabled if str(t).strip()}
+    if not parent_set:
+        return ()
+    expanded = _expand_parent_toolsets(parent_set)
+    return tuple(t for t in req if t in expanded)
+
+
+def resolve_child_toolsets(
+    profile: RoleProfile | str,
+    parent_toolsets: Any = None,
+    *,
+    explicit_toolsets: Any = None,
+) -> tuple[str, ...]:
+    """Inherit parent marketplace toolsets while preserving swarm bounds and forbidding delegate_task."""
+    prof = profile if isinstance(profile, RoleProfile) else resolve_role_profile(str(profile or ""))
+    req_swarm = ("swarm-leaf", "swarm-collab", "swarm-manage") if prof.can_manage else ("swarm-leaf", "swarm-collab")
+    banned = {"delegate_task"} if prof.can_manage else {"delegate_task", "swarm-manage"}
+
+    explicit = _coerce_str_tuple(explicit_toolsets)
+    parent = _coerce_str_tuple(parent_toolsets) if parent_toolsets is not None else None
+
+    if explicit:
+        picked = [t for t in explicit if t not in banned]
+        if parent is not None:
+            expanded = _expand_parent_toolsets(set(parent))
+            picked = [t for t in picked if t in expanded]
+        merged = [t for t in (*picked, *req_swarm) if t not in banned]
+        return tuple(dict.fromkeys(merged))
+
+    if parent is not None:
+        inherited = [t for t in parent if t not in banned]
+        merged = [t for t in (*inherited, *req_swarm) if t not in banned]
+        return tuple(dict.fromkeys(merged))
+
+    base = [t for t in (*prof.allowed_toolsets, *req_swarm) if t not in banned]
+    return tuple(dict.fromkeys(base))
+
+
+def is_coordinator_role(role_profile: str) -> bool:
+    """Return True if role_profile represents a coordinator/lead orchestrator."""
+    key = (role_profile or "").strip().lower()
+    if not key:
+        return False
+    return bool(resolve_role_profile(key).can_manage)
+
+
+def is_leaf_role(role_profile: str) -> bool:
+    """Return True if role_profile represents a non-orchestrator leaf teammate."""
+    key = (role_profile or "").strip().lower()
+    if not key:
+        return False
+    return not resolve_role_profile(key).can_manage
+
+
+def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
+    """Map role_name / role_profile cleanly to one of the 13 canonical UI/bus roles."""
+    for candidate in (role_profile, role_name):
+        raw = str(candidate or "").strip().lower()
+        if not raw:
+            continue
+        if raw in ROLE_PROFILES:
+            return raw
+        if raw in ROLE_ALIASES:
+            return ROLE_ALIASES[raw]
+    rn = str(role_name or "").strip().lower()
+    if "coord" in rn or "orchestr" in rn or "manager" in rn:
+        return "coordinator"
+    if "lead" in rn or "supervis" in rn:
+        return "lead"
+    if "arch" in rn:
+        return "architect"
+    if "strat" in rn or "plan" in rn or "analy" in rn:
+        return "strategist"
+    if "librar" in rn or "obsidian" in rn or "vault" in rn or "knowledge" in rn:
+        return "librarian"
+    if "research" in rn or "scout" in rn or "explor" in rn:
+        return "researcher"
+    if "brief" in rn:
+        return "briefer"
+    if "design" in rn or "visual" in rn or "ui" in rn or "ux" in rn or "css" in rn:
+        return "designer"
+    if "audit" in rn:
+        return "auditor"
+    if "verif" in rn or "review" in rn or "test" in rn or "qa" in rn:
+        return "verifier"
+    if "doc" in rn or "readme" in rn or "writ" in rn or "scribe" in rn:
+        return "documenter"
+    if "refin" in rn or "merg" in rn or "integrat" in rn:
+        return "refinery"
+    return "coder"

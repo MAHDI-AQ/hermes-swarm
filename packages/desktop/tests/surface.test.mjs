@@ -67,6 +67,38 @@ const DEFAULT_LOCALE_GUESS = 'ar'
 let queryHandler = ({ queryKey }) => ({ data: undefined, isError: false })
 const recordedRestCalls = []
 const recordedSocketCalls = []
+const recordedEventListeners = []
+let liveTranscriptData = {
+  ok: true,
+  items: [
+    { id: 1, role: 'user', content: 'Implement auth verifier', timestamp: 1796594400 },
+    {
+      id: 2,
+      role: 'assistant',
+      reasoning: 'Checking existing token verifier helpers first.',
+      content: 'Updating auth middleware and running suite.',
+      tool_calls: [
+        { id: 'tc_1', name: 'read_file', arguments: { path: 'src/auth.py' } },
+        {
+          id: 'tc_2',
+          name: 'tool_call',
+          arguments: {
+            calls: [
+              { name: 'terminal', arguments: { command: 'pytest -q' } },
+              { name: 'hive_post', arguments: { to: 'coordinator', body: 'Tests pass' } }
+            ]
+          }
+        }
+      ],
+      tool_call_labels: {
+        tc_1: [{ emoji: '📄', text: 'Read auth.py', preview: 'src/auth.py', kind: 'read' }]
+      },
+      timestamp: 1796594410
+    },
+    { id: 3, role: 'tool', tool_call_id: 'tc_1', tool_name: 'read_file', content: 'def verify(): return True', timestamp: 1796594411 },
+    { id: 4, role: 'tool', tool_call_id: 'tc_2', tool_name: 'tool_call', content: '4 passed in 0.2s', timestamp: 1796594412 }
+  ]
+}
 
 const h = react.createElement
 
@@ -104,7 +136,11 @@ const sdk = {
   PanelList: ({ children }) => h('div', { className: 'panel-list' }, children),
   PanelListRow: ({ title, meta, onSelect, active }) => h('div', { className: 'row', 'data-active': active, onClick: onSelect }, title, meta),
   PanelEmpty: ({ title, description }) => h('div', { className: 'empty' }, title, description),
-  SearchField: ({ placeholder, value }) => h('input', { className: 'search', placeholder: placeholder || '', defaultValue: value || '' })
+  SearchField: ({ placeholder, value }) => h('input', { className: 'search', placeholder: placeholder || '', defaultValue: value || '' }),
+  MessageTextContent: p => h('div', { className: 'sdk-msg-text' }, String((p && p.text) || '')),
+  GlyphSpinner: p => h('span', { className: 'sdk-glyph-spinner', 'data-variant': p && p.variant }),
+  DisclosureCaret: p => h('span', { className: 'sdk-caret', 'data-open': Boolean(p && p.open) }),
+  CopyButton: () => h('button', { type: 'button', className: 'sdk-copy' }, 'Copy')
 }
 
 writeFileSync(join(HERE, '.sdk-stub.mjs'), `export const atom = globalThis.__HSW.sdk.atom
@@ -121,6 +157,23 @@ export const PanelList = (p) => globalThis.__HSW.sdk.PanelList(p)
 export const PanelListRow = (p) => globalThis.__HSW.sdk.PanelListRow(p)
 export const PanelEmpty = (p) => globalThis.__HSW.sdk.PanelEmpty(p)
 export const SearchField = (p) => globalThis.__HSW.sdk.SearchField(p)
+export const MessageTextContent = (p) => globalThis.__HSW.sdk.MessageTextContent(p)
+export const GlyphSpinner = (p) => globalThis.__HSW.sdk.GlyphSpinner(p)
+export const DisclosureCaret = (p) => globalThis.__HSW.sdk.DisclosureCaret(p)
+export const CopyButton = (p) => globalThis.__HSW.sdk.CopyButton(p)
+export class QueryClient {
+  constructor() { this._map = new Map(); this._subs = new Map() }
+  getQueryData(k) { return this._map.get(JSON.stringify(k)) }
+  setQueryData(k, v) {
+    const key = JSON.stringify(k)
+    const prev = this._map.get(key)
+    const next = typeof v === 'function' ? v(prev) : v
+    this._map.set(key, next)
+    for (const cb of this._subs.get(key) || []) cb(next)
+    return next
+  }
+  invalidateQueries() {}
+}
 `)
 globalThis.__HSW = { sdk, react, jsxRuntime }
 
@@ -173,6 +226,10 @@ const ctx = {
   },
   socket: (path, onMessage) => {
     recordedSocketCalls.push({ path, onMessage })
+    return () => {}
+  },
+  onEvent: (pattern, handler) => {
+    recordedEventListeners.push({ pattern, handler })
     return () => {}
   }
 }
@@ -579,7 +636,7 @@ const telemetryFixture = {
 let stateOpts = {}
 queryHandler = ({ queryKey }) => {
   if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
-  if (queryKey[1] === 'lane') return { data: { ok: true, items: [{ id: 1, role: 'assistant', text: 'Ready to implement.' }] }, isError: false }
+  if (queryKey[1] === 'lane') return { data: liveTranscriptData, isError: false }
   const requestedScope = queryKey[3] || ''
   return { data: makeState(requestedScope, stateOpts), isError: false }
 }
@@ -620,18 +677,18 @@ check(
     !expandedOverview.includes('>Inbox<') &&
     !expandedOverview.includes('>Claims<')
 )
-check('Footer renders tree-wide agent counts, cost, cache & head seq', expandedOverview.includes('1/6 agents') && expandedOverview.includes('$1.25') && expandedOverview.includes('60% cached') && expandedOverview.includes('seq 42'))
+check('Footer renders tree-wide agent counts, cost, cache & posts', expandedOverview.includes('1/6 agents') && expandedOverview.includes('$1.25') && expandedOverview.includes('60% cache saved') && expandedOverview.includes('42 posts'))
 check('Overview renders human-only needs_you banner with @primary #41', expandedOverview.includes('hsw-needs-you') && expandedOverview.includes('Needs your decision') && expandedOverview.includes('@primary') && expandedOverview.includes('#41'))
 check('Overview renders calm internal handoff strip (Waiting on @coordinator · #40)', expandedOverview.includes('hsw-handoff-strip') && expandedOverview.includes('Waiting on @coordinator') && expandedOverview.includes('#40'))
 check('Overview renders GOAL card + vision anchor chip', expandedOverview.includes('GOAL') && expandedOverview.includes('Deliver hermes-swarm v7.1 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
 check('Overview renders collapsible X of Y tasks done bar + file locks badge', expandedOverview.includes('hsw-tasks-bar') && expandedOverview.includes('1 of 3 tasks done') && expandedOverview.includes('1 file lock'))
 check('Overview renders grouped workstreams with progress bars', expandedOverview.includes('Auth subsystem') && expandedOverview.includes('Documentation &amp; Polish') && expandedOverview.includes('hsw-prog-fill') && expandedOverview.includes('1/2'))
-check('v7.2 WorkstreamCard renders status-colored .hsw-ws-members + .hsw-ws-tele',
+check('v8.0 WorkstreamCard renders status-colored .hsw-ws-members + .hsw-ws-tele',
   expandedOverview.includes('hsw-ws-members') &&
   expandedOverview.includes('hsw-ws-chip is-working') &&
   expandedOverview.includes('hsw-ws-chip is-warn') &&
   expandedOverview.includes('hsw-ws-tele') &&
-  expandedOverview.includes('12c') &&
+  expandedOverview.includes('12 tools') &&
   expandedOverview.includes('hsw-ws-whisper')
 )
 check('v7.2 LiveActivityPill + .hsw-eq-bars on active member and .hsw-parked-chip on parked member',
@@ -640,11 +697,12 @@ check('v7.2 LiveActivityPill + .hsw-eq-bars on active member and .hsw-parked-chi
   expandedOverview.includes('hsw-eq-bars') &&
   expandedOverview.includes('hsw-parked-chip')
 )
-check('v7.2 FootMetric renders animated stat wrapper and defines .hsw-stat-delta + hsw-float-up',
-  expandedOverview.includes('hsw-stat-wrap') &&
-  expandedOverview.includes('hsw-stat-val') &&
-  source.includes('hsw-stat-delta') &&
-  source.includes('@keyframes hsw-float-up')
+check('v8.0 AbsorbMetric renders animated stat wrapper and defines .hsw-absorb-chip + hsw-absorb-dive + hsw-impact-pop-a',
+  expandedOverview.includes('hsw-stat-wrap hsw-absorb') &&
+  expandedOverview.includes('hsw-absorb-val') &&
+  source.includes('hsw-absorb-chip') &&
+  source.includes('@keyframes hsw-absorb-dive') &&
+  source.includes('@keyframes hsw-impact-pop-a')
 )
 check('Overview omits bogus Open scope on top-level cards', !expandedOverview.includes('Open scope'))
 check('Overview hides raw evidence:deadbeef hash list by default', !expandedOverview.includes('evidence:deadbeef'))
@@ -686,13 +744,13 @@ check('Board tab renders explicit Show full message & Reply controls', boardHtml
 // 7. Members tab (TEAM + RETIRED, 6 calm states, multi-wave pills, auto-expand RETIRED when TEAM empty)
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
 const membersHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Members tab renders TEAM + RETIRED with Working pulse, multi-wave tasks/wake pills, Waiting on @coordinator & claim pill',
+check('Members tab renders TEAM + Completed & Archived with Working pulse, multi-wave tasks/wake pills, Waiting on @coordinator & claim pill',
   membersHtml.includes('TEAM') &&
-  membersHtml.includes('RETIRED') &&
+  membersHtml.includes('Completed &amp; Archived') &&
   membersHtml.includes('@backend') &&
   membersHtml.includes('hsw-dot-pulse') &&
   membersHtml.includes('1/2 tasks') &&
-  membersHtml.includes('×2') &&
+  membersHtml.includes('Woke 2×') &&
   membersHtml.includes('Waiting on @coordinator') &&
   membersHtml.includes('gemini-4-hydrogen') &&
   membersHtml.includes('#42') &&
@@ -723,8 +781,8 @@ check('LaneDetail normalizes scope_id=all to member.scope_id on /transcript',
   recordedRestCalls.some(p => p.includes('/transcript?') && p.includes('scope_id=scope-coord') && !p.includes('scope_id=all')),
   recordedRestCalls.join(', ')
 )
-check('LaneDetail for parked teammate renders Wake & Send, Retire button & multi-task strip',
-  drawerParked.includes('Wake &amp; Send') &&
+check('LaneDetail for parked teammate renders Wake & message, Retire button & multi-task strip',
+  drawerParked.includes('Wake &amp; message') &&
   drawerParked.includes('Wake @cli with a task or follow-up') &&
   drawerParked.includes('>Retire<') &&
   drawerParked.includes('Tasks (2/3)') &&
@@ -819,8 +877,8 @@ check('MemberCard never duplicates goal/Project root or repeats own name into pr
 const drawerActive = renderToStaticMarkup(h(LaneDetail, {
   t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: activeMember, telemetry: { calls: 4, proc: 1200 }, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
 }))
-check('LaneDetail for working teammate renders Steer, live pulse dot & Retire button',
-  drawerActive.includes('>Steer<') &&
+check('LaneDetail for working teammate renders Send guidance, live pulse dot & Retire button',
+  drawerActive.includes('>Send guidance<') &&
   drawerActive.includes('delivers mid-turn') &&
   drawerActive.includes('>Retire<') &&
   drawerActive.includes('hsw-dot-pulse')
@@ -830,7 +888,7 @@ const drawerRetired = renderToStaticMarkup(h(LaneDetail, {
   t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: retiredMember, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
 }))
 check('LaneDetail for retired teammate renders calm archived bar and hides Retire button',
-  drawerRetired.includes('is retired — archived transcript') && !drawerRetired.includes('>Retire<')
+  drawerRetired.includes('finished — archived transcript') && !drawerRetired.includes('>Retire<')
 )
 
 const drawerClosed = renderToStaticMarkup(h(LaneDetail, {
@@ -860,8 +918,8 @@ check('Graph tab renders Hive SVG, working/wait/retired dots, wake count, omits 
   graphHtml.includes('translate3d(') &&
   source.includes('cursorSeq') &&
   graphHtml.includes('3 posts over') &&
-  graphHtml.includes('Hive') &&
-  graphHtml.includes('Mentions') &&
+  graphHtml.includes('Clusters') &&
+  graphHtml.includes('Message flow') &&
   graphHtml.includes('Tasks done') &&
   graphHtml.includes('Waiting on')
 )
@@ -890,6 +948,124 @@ check('CSS supports @media (prefers-reduced-motion: reduce) for telemetry, eq ba
 )
 const hex = [...css.matchAll(/#[0-9a-fA-F]{3,8}/g)].map(m => m[0])
 check('no raw colours beyond documented fallbacks', hex.every(x => ['#0b0b0c', '#d9a441'].includes(x)), hex.join(','))
+
+// 10. v8.0.0 Deep Guarantees (AbsorbMetric, Live Session LaneDetail, Pending handoffs, @container, Narrow/Wide Graph, EN/AR parity)
+check('v8 AbsorbMetric CSS preserves overflow:visible, pill/chip/hex-wake specificity, linear() spring, and excludes .hsw-prog-fill from transform:none',
+  css.includes('.hsw-pill.hsw-absorb') &&
+  css.includes('.hsw-chip.hsw-absorb') &&
+  css.includes('.hsw-hex-wake.hsw-absorb') &&
+  css.includes('linear(') &&
+  css.includes('overflow:visible') &&
+  !/prefers-reduced-motion[^}]*\.hsw-prog-fill\{[^}]*transform:\s*none/.test(css)
+)
+
+check('v8 Pending handoffs auto-hides when internal_escalations is empty and never renders @@ or seq N',
+  expandedOverview.includes('Pending handoffs') &&
+  expandedOverview.includes('@cli → @coordinator') &&
+  !expandedOverview.includes('@@') &&
+  !/\bseq\s+\d+/i.test(expandedOverview) &&
+  !/\bseq\s+\d+/i.test(graphHtml)
+)
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  if (queryKey[1] === 'lane') return { data: liveTranscriptData, isError: false }
+  const st = makeState(queryKey[3] || '')
+  st.awaiting.internal_escalations = []
+  return { data: st, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const noHandoffsHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('v8 empty internal_escalations hides Pending handoffs strip completely',
+  !noHandoffsHtml.includes('Pending handoffs') && !noHandoffsHtml.includes('hsw-handoff-strip')
+)
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  if (queryKey[1] === 'lane') return { data: liveTranscriptData, isError: false }
+  return { data: makeState(queryKey[3] || '', stateOpts), isError: false }
+}
+
+const activeStreamMember = {
+  ...activeMember,
+  live_stream: {
+    phase: 'tool_running',
+    thinking_text: 'Reviewing failing assertion...',
+    assistant_draft: 'Running test suite now.',
+    active_tools: [{ tool_call_id: 'tc_live', tool_name: 'terminal', label: 'Running tests', started_ts: 1796594420 }],
+    updated_ts: 1796594421
+  }
+}
+const drawerLiveHtml = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: activeStreamMember, telemetry: { calls: 4, tool_calls: 12, proc: 1200 }, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+const retiredWithStaleStream = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: { ...retiredMember, live_stream: activeStreamMember.live_stream }, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('v8 LaneDetail renders Live Session | Board Posts, ThinkingAccordion, ToolLabel[] & multi-call unpacking, and guards retired streamAlive',
+  drawerLiveHtml.includes('Live Session') &&
+  drawerLiveHtml.includes('Board Posts') &&
+  drawerLiveHtml.includes('hsw-thinking-block') &&
+  drawerLiveHtml.includes('Thinking') &&
+  drawerLiveHtml.includes('Read auth.py') &&
+  drawerLiveHtml.includes('pytest -q') &&
+  drawerLiveHtml.includes('coordinator') &&
+  drawerLiveHtml.includes('hsw-tool-card') &&
+  drawerLiveHtml.includes('hsw-elapsed') &&
+  !retiredWithStaleStream.includes('Running tests')
+)
+
+check('v8 ctx.onEvent subscribes to plugin.hermes-swarm.* and handles stream.clear tombstone + intent:tab',
+  recordedEventListeners.some(l => l.pattern === '*') &&
+  source.includes('clearedTsBySid') &&
+  source.includes("intent: 'tab'") &&
+  source.includes("type === 'ready'")
+)
+
+check('v8 Named @container responsive queries (hsw-root, hsw-panel, hsw-drawer) and @starting-style present',
+  css.includes('container:hsw-root / inline-size') &&
+  css.includes('container:hsw-panel / inline-size') &&
+  css.includes('container:hsw-drawer / inline-size') &&
+  css.includes('@container hsw-root (max-width: 420px)') &&
+  css.includes('@container hsw-panel (max-width: 540px)') &&
+  css.includes('@container hsw-panel (max-width: 380px)') &&
+  css.includes('@container hsw-drawer (max-width: 560px)') &&
+  css.includes('@container hsw-panel (min-width: 820px)') &&
+  css.includes('.hsw-members-split') &&
+  css.includes('@starting-style')
+)
+
+const graphNarrowHive = renderToStaticMarkup(h(GraphTab, {
+  state: sampleState, initialMode: 'hive', initialWidth: 360, onSelectMember: () => {}, onOpenBoardSeq: () => {}, onSelectWorkstream: () => {}, t: tFn
+}))
+const graphNarrowMentions = renderToStaticMarkup(h(GraphTab, {
+  state: sampleState, initialMode: 'mentions', initialWidth: 360, onSelectMember: () => {}, onOpenBoardSeq: () => {}, onSelectWorkstream: () => {}, t: tFn
+}))
+const graphWideZoom = renderToStaticMarkup(h(GraphTab, {
+  state: sampleState, initialMode: 'hive', initialWidth: 620, onSelectMember: () => {}, onOpenBoardSeq: () => {}, onSelectWorkstream: () => {}, t: tFn
+}))
+check('v8 GraphTab renders narrow (<460px) Clusters & Message flow compact layouts, wide zoom controls, and slice_revs.graph memo',
+  graphNarrowHive.includes('hsw-hive-compact') &&
+  graphNarrowHive.includes('hsw-hive-hero') &&
+  graphNarrowHive.includes('hsw-hive-cell') &&
+  graphNarrowMentions.includes('hsw-mentions-compact') &&
+  graphNarrowMentions.includes('hsw-mflow-lanes') &&
+  graphWideZoom.includes('hsw-zoom-group') &&
+  source.includes('GraphHoverInspector') &&
+  css.includes('@keyframes hsw-flow-dash')
+)
+
+const flatKeys = (obj, pfx = '') => Object.keys(obj || {}).flatMap(k => {
+  const v = obj[k]
+  const p = pfx ? `${pfx}.${k}` : k
+  return v && typeof v === 'object' && !Array.isArray(v) ? flatKeys(v, p) : [p]
+}).sort()
+const enKeys = flatKeys(globalThis.__HSW_BUNDLES.en)
+const arKeys = flatKeys(globalThis.__HSW_BUNDLES.ar)
+check('v8 EN and AR i18n bundles have 100% matching key parity and zero positional K() keys',
+  enKeys.length > 150 &&
+  enKeys.length === arKeys.length &&
+  enKeys.every((k, i) => k === arKeys[i]) &&
+  !/\bK\(/.test(source)
+)
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)
