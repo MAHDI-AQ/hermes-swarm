@@ -623,3 +623,228 @@ def test_v82_watchdog_lifecycle_shutdown_and_cold_non_swarm_zero_db(tmp_path, mo
         bus.close_pooled(db)
         event_hub.EVENT_HUB.shutdown()
         loop_driver.shutdown_runtime()
+
+
+def test_v822_scope_claim_digest_race_wave2_close_and_stranded_closing(v82_env):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    _, db, conn, _ = v82_env
+    sid = "sw-v822dig"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_d", tier="B", vision_anchor="Digest", scope_id=sid)
+    bus.roster_upsert(conn, sid, "coord_d", role_name="coordinator", role_profile="coordinator", parent_session="prim_d")
+    bus.roster_upsert(conn, sid, "w_d1", role_name="lane-1", role_profile="coder", parent_session="coord_d")
+    st1 = bus.step_create(conn, sid, name="lane-1", role_profile="coder", work_packet={"objective": "Wave 1"})
+    bus.step_claim_cas(conn, sid, "w_d1", role_name="lane-1", step_id=st1)
+    bus.step_submit(conn, sid, st1, "w_d1", status="done", summary="W1 ok")
+
+    # 1. 6-thread concurrent scope_claim_digest race: 1 winner, 5 noop, scopes.state STAYS 'open'!
+    barrier = threading.Barrier(6)
+
+    def _race(_idx: int) -> bool:
+        c = bus.connect(db, pooled=False)
+        try:
+            barrier.wait(timeout=3.0)
+            return bus.scope_claim_digest(c, sid)
+        finally:
+            c.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_race, range(6)))
+    assert results.count(True) == 1 and results.count(False) == 5
+    assert bus.scope_get(conn, sid)["state"] == "open"
+
+    # 2. Wave 2 follow-up step advances fingerprint -> scope_claim_digest succeeds again
+    st2 = bus.step_create(conn, sid, name="lane-2", role_profile="documenter", work_packet={"objective": "Wave 2"})
+    bus.roster_upsert(conn, sid, "w_d2", role_name="lane-2", role_profile="documenter", parent_session="coord_d")
+    bus.step_claim_cas(conn, sid, "w_d2", role_name="lane-2", step_id=st2)
+    bus.step_submit(conn, sid, st2, "w_d2", status="done", summary="W2 ok")
+    assert bus.scope_claim_digest(conn, sid) is True
+    assert bus.scope_claim_digest(conn, sid) is False
+    assert bus.scope_get(conn, sid)["state"] == "open"
+
+    # 3. Primary's immediate hive_scope(action='close') succeeds cleanly (never stuck 'closing')
+    bus.roster_retire(conn, sid, "w_d1", fail_waiting=False)
+    bus.roster_retire(conn, sid, "w_d2", fail_waiting=False)
+    bus.roster_retire(conn, sid, "coord_d", fail_waiting=False)
+    close_res = json.loads(tools.hive_scope({"action": "close", "scope_id": sid, "summary": "Shipped"}, session_id="prim_d"))
+    assert close_res["ok"] is True and close_res["closed"] is True and close_res["verified"] is True
+    assert bus.scope_get(conn, sid)["state"] == "closed"
+
+    # 4. Stranded pre-existing state='closing' (0 active workers, terminal steps) recovers cleanly while active two-phase close blocks concurrent close
+    sid_str = "sw-v822strand"
+    bus.scope_open(conn, root_swarm_id=sid_str, owner_session="prim_st", tier="A", vision_anchor="Strand", scope_id=sid_str)
+    bus.roster_upsert(conn, sid_str, "w_st", role_name="w-st", role_profile="documenter", parent_session="prim_st")
+    st_s = bus.step_create(conn, sid_str, name="w-st", role_profile="documenter", work_packet={"objective": "Docs"})
+    bus.step_claim_cas(conn, sid_str, "w_st", role_name="w-st", step_id=st_s)
+    bus.step_submit(conn, sid_str, st_s, "w_st", status="done", summary="Docs ok")
+    bus.roster_park(conn, sid_str, "w_st", next_state="waiting")
+    conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=?", (sid_str,))
+    conn.commit()
+    mk = bus.scope_mark_closing(conn, sid_str, force=False)
+    assert mk["ok"] is True and mk["closing"] is True
+    # Concurrent in-flight two-phase close still rejects "scope is already closing"
+    mk2 = bus.scope_mark_closing(conn, sid_str, force=False)
+    assert mk2["ok"] is False and "closing" in str(mk2.get("error") or "").lower()
+    assert bus.scope_close(conn, sid_str, closed_by="prim_st", force=False)["ok"] is True
+
+
+def test_v822_coordinator_no_root_claim_on_spawn_and_resume_wake(v82_env):
+    tmp_path, _, conn, ctx = v82_env
+    sid = "sw-v822coordrc"
+    proj = (tmp_path / "echo-proj").resolve()
+    (proj / "src").mkdir(parents=True, exist_ok=True)
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_rc", tier="C", vision_anchor="Echo", scope_id=sid, scope_path=str(proj))
+
+    # 1. Initial coordinator placeholder promote + subagent_start with allowed_paths=[proj] binds 0 claims
+    st_c = bus.step_create(
+        conn,
+        sid,
+        name="coordinator",
+        role_profile="coordinator",
+        work_packet={"objective": "Lead", "allowed_paths": [str(proj)]},
+    )
+    bus.roster_try_reserve_spawn(conn, sid, "coordinator", "coordinator", "spawning:coord", parent_session="prim_rc", allowed_paths=[str(proj)])
+    ctx.hooks["subagent_start"](
+        parent_session_id="prim_rc",
+        child_session_id="coord_rc",
+        child_role="coordinator",
+        child_goal=f"[{sid}#{st_c}] Coordinate project",
+        context=f"[WORK PACKET] scope_id={sid} | step_id={st_c} | role=coordinator",
+        allowed_paths=[str(proj)],
+    )
+    assert bus.open_claims(conn, sid) == []
+
+    # 2. Resume wake (is_resume_wake=True when coordinator is waiting) ALSO binds 0 claims!
+    bus.roster_upsert(conn, sid, "coord_rc", role_name="coordinator", role_profile="coordinator", parent_session="prim_rc", allowed_paths=[str(proj)], state="waiting")
+    ctx.hooks["subagent_start"](
+        parent_session_id="prim_rc",
+        child_session_id="coord_rc_tip2",
+        child_role="coordinator",
+        child_goal=f"[{sid}] Wake coordinator",
+        context=f"[WORK PACKET] scope_id={sid} | role=coordinator",
+        allowed_paths=[str(proj)],
+    )
+    assert init._claim_concrete_allowed_paths(conn, sid, "coord_rc", [str(proj)], role_profile="coordinator") == []
+    assert bus.open_claims(conn, sid) == []
+
+    # 3. Leaf coder worker DOES auto-claim concrete allowed_paths cleanly
+    leaf_file = str(proj / "src" / "seafloor.js")
+    warns = init._claim_concrete_allowed_paths(conn, sid, "w_sea", [leaf_file], role_profile="coder")
+    assert warns == [] and len(bus.open_claims(conn, sid)) == 1
+
+
+def test_v822_headless_chrome_tab_cleanup_and_skill_hygiene(v82_env):
+    import http.server
+    import threading
+    import urllib.parse
+
+    tmp_path, _, conn, ctx = v82_env
+    sid = "sw-v822cdp"
+    proj = (tmp_path / "echo-trench").resolve()
+    proj.mkdir(parents=True, exist_ok=True)
+    ws_file_url = (proj / "index.html").as_uri()
+
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_cdp", tier="B", vision_anchor="CDP", scope_id=sid, scope_path=str(proj))
+    bus.roster_upsert(conn, sid, "w_cdp", role_name="ui-cdp", role_profile="designer", parent_session="prim_cdp")
+
+    closed_tabs: list[str] = []
+    guid_ref = {"path": "/devtools/browser/test-guid-822"}
+    targets_state: list[dict] = []
+
+    class _CdpHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            if self.path == "/json/version":
+                body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server.server_port}{guid_ref['path']}"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/json/list":
+                body = json.dumps(targets_state).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/json/close/"):
+                tid = urllib.parse.unquote(self.path[len("/json/close/"):])
+                closed_tabs.append(tid)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"Target is closing")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdpHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        cdp_dir = tmp_path / "browser-profile" / "chrome"
+        cdp_dir.mkdir(parents=True, exist_ok=True)
+        port_file = cdp_dir / "DevToolsActivePort"
+        port_file.write_text(f"{srv.server_port}\n{guid_ref['path']}\n", encoding="utf-8")
+
+        targets_state.extend(
+            [
+                {"id": "tab-8177", "type": "page", "url": "http://127.0.0.1:8177/"},
+                {"id": "tab-8199", "type": "page", "url": "http://localhost:8199/index.html?v=2"},
+                {"id": "tab-file", "type": "page", "url": ws_file_url},
+                {"id": "tab-other", "type": "page", "url": "http://127.0.0.1:3000/dashboard"},
+                {"id": "tab-blank", "type": "page", "url": "about:blank"},
+                {"id": "sw-1", "type": "service_worker", "url": "http://127.0.0.1:8177/sw.js"},
+            ]
+        )
+
+        # Non-swarm call records 0 tracked URLs
+        ctx.hooks["pre_tool_call"](tool_name="browser_exec", args={"url": "http://127.0.0.1:3000/dashboard"}, session_id="plain_non_swarm")
+        assert init._SCOPE_BROWSER_URLS == {}
+
+        # Swarm worker opens 8177 (direct), 8199 (tool_call wrapper), and file:// URL (post_tool_call output)
+        ctx.hooks["pre_tool_call"](tool_name="browser_exec", args={"command": "new_tab('http://127.0.0.1:8177/')"}, session_id="w_cdp")
+        ctx.hooks["pre_tool_call"](
+            tool_name="tool_call",
+            args={"name": "browser_exec", "arguments": {"url": "http://localhost:8199/index.html"}},
+            session_id="w_cdp",
+        )
+        ctx.hooks["post_tool_call"](tool_name="browser_exec", args={}, result=f"Loaded {ws_file_url}", session_id="w_cdp")
+
+        # Stale DevToolsActivePort guid mismatch closes 0 tabs cleanly without crashing
+        port_file.write_text(f"{srv.server_port}\n/devtools/browser/wrong-guid\n", encoding="utf-8")
+        # Re-record after mismatched cleanup test using fresh sub-key then restore guid and run real hive_scope(close)
+        assert init.cleanup_scope_headless_tabs("nonexistent-scope") == 0
+        # Test mismatch on a temporary tracked entry
+        init._record_scope_browser_urls(f"{sid}:mismatch", "http://127.0.0.1:8177/")
+        assert init.cleanup_scope_headless_tabs(f"{sid}:mismatch") == 0
+        assert closed_tabs == []
+
+        # Restore matching DevToolsActivePort guid and trigger hive_scope(action='close')
+        port_file.write_text(f"{srv.server_port}\n{guid_ref['path']}\n", encoding="utf-8")
+        bus.roster_retire(conn, sid, "w_cdp", fail_waiting=False)
+        close_out = json.loads(tools.hive_scope({"action": "close", "scope_id": sid, "summary": "Done"}, session_id="prim_cdp"))
+        assert close_out["ok"] is True and close_out["closed"] is True
+        assert set(closed_tabs) == {"tab-8177", "tab-8199", "tab-file"}
+        assert "tab-other" not in closed_tabs and "tab-blank" not in closed_tabs and "sw-1" not in closed_tabs
+
+        # Verify shutdown cleanup also drains any leftover scope URLs cleanly
+        closed_tabs.clear()
+        bus.scope_open(conn, root_swarm_id="sw-v822sd", owner_session="prim_sd", tier="B", vision_anchor="SD", scope_id="sw-v822sd")
+        init._record_scope_browser_urls("sw-v822sd", "http://127.0.0.1:8177/")
+        init._shutdown_runtime()
+        assert closed_tabs == ["tab-8177"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Skill hygiene assertions (Rule 8 Disjoint Artifact Folders + Rule 9 Browser & Server Cleanup, 0 Obsidian/CEO/CTO)
+    coop_path = Path(__file__).resolve().parent.parent / "skills" / "swarm-cooperation" / "SKILL.md"
+    coop_txt = coop_path.read_text(encoding="utf-8")
+    assert "Disjoint Artifact Folders" in coop_txt
+    assert "Browser & Server Cleanup" in coop_txt
+    assert "obsidian" not in coop_txt.lower()
+    assert "CEO" not in coop_txt and "CTO" not in coop_txt
