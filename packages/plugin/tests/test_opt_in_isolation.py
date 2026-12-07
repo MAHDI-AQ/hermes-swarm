@@ -164,6 +164,29 @@ def test_non_swarm_session_receives_zero_prompt_and_pre_llm_injection(optin_env)
         user_message="What did the first command return?",
     ) is None
 
+    # Legacy v6 auto-opened local-* phantom scope WITH steps > 0 and vision_anchor_json='{}'
+    v6_phantom_sid = "local-4a2998d66c88dc8ba747450327d05f5a"
+    bus.scope_open(
+        conn,
+        root_swarm_id=v6_phantom_sid,
+        owner_session=v6_phantom_sid,
+        tier="B",
+        vision_anchor={},
+        scope_id=v6_phantom_sid,
+    )
+    conn.execute("UPDATE scopes SET vision_anchor_json='{}' WHERE scope_id=?", (v6_phantom_sid,))
+    conn.commit()
+    bus.roster_upsert(conn, v6_phantom_sid, "20261124_sub1", role_name="coordinator", role_profile="coordinator", parent_session=v6_phantom_sid)
+    bus.step_create(conn, v6_phantom_sid, name="legacy-step", role_profile="coder", work_packet={"objective": "Old task"})
+
+    assert init._system_prompt_section({"platform": "desktop", "session_id": v6_phantom_sid}) == ""
+    assert ctx.hooks["pre_llm_call"](
+        session_id=v6_phantom_sid,
+        platform="desktop",
+        user_message="Continue answering my question",
+    ) is None
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "ls -la"}, session_id=v6_phantom_sid) is None
+
 
 def test_unprompted_hive_scope_open_and_hive_spawn_blocked_at_hook_and_tool(optin_env):
     _, _, conn, ctx = optin_env
