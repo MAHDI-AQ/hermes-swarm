@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "8.1.0"
+version: "8.2.0"
 description: "OPT-IN ONLY orchestration playbook for hermes-swarm — activate ONLY when the user explicitly invokes /swarm or explicitly asks to run a swarm. NEVER use unprompted for normal questions, research, or plain delegate_task requests."
 license: MIT
 ---
@@ -67,11 +67,11 @@ Pass `read_only=True` on `hive_spawn` whenever you specifically want strict zero
 
 ## 4. Ironclad Operational Rules (Zero Churn, Zero Polling, Clean Close)
 
-1. **Assemble once, wake on `@name` (NEVER clone bots):** Name teammates cleanly (`@core`, `@ui`, `@librarian`, `@verifier`) and tag `workstream="..."` on `hive_spawn` so the Overview groups workstreams cleanly. If follow-up or fixes are needed, post `hive_post(body="@ui fix ...")` or call `hive_spawn(name="ui", ...)` — **NEVER** spawn `shots`, `shots2`, `eyeball`, `verifyvis`, or `*-patcher` clones!
+1. **Assemble once, wake on `@name` (NEVER clone bots):** Name teammates cleanly (`@core`, `@ui`, `@librarian`, `@verifier`) and tag `workstream="..."` on `hive_spawn` so the Overview groups workstreams cleanly. If follow-up or fixes are needed, post `hive_post(body="@ui fix ...")` or call `hive_spawn(name="ui", ...)` — **NEVER** spawn `shots`, `shots2`, `eyeball`, `verifyvis`, or `*-patcher` clones! Omit `step_id` on `hive_spawn` when creating new worker lanes (`step_id` is ONLY for retrying an existing pending/failed step — **never** pass `@coordinator`'s own `step_id` to child spawns). To dynamically expand a teammate's writable paths mid-run, pass `grant_paths=[...]` on `hive_post(kind="steer", ...)` or `hive_wake(action="steer", ...)` rather than prose-only grants.
 2. **Brownfield-First & Warm Discovery Pause (NEVER cold-restart):** Inside existing projects (`"let's sprint"`, `"recommend next phases"`), run **Archetype 0** (`read_only=True`, zero edits) first: inspect roadmaps, specs, git history, tests, and connected tools before proposing or coding. Send `hive_post(body="@primary [discovery_ready] ...")` and park cleanly at `$0` **WITHOUT** closing scopes or retiring reusable teammates (`@architect`/`@strategist`); when `@primary` sends `[approved]`, wake/promote existing lanes with writable `allowed_paths` (`read_only=False`) alongside builders!
 3. **Zero-Token Turn-End for BOTH Primary & `@coordinator`:** After spawning or steering a wave, **end your turn cleanly ($0 tokens)** — NEVER loop on `hive_wake(action="wait")` or shell `sleep`! You wake automatically when teammates submit, `@mention` you, or escalate.
 4. **Teammates own their tools (don't bypass with `delegate_task`):** Leaves never call `delegate_task`; `@verifier`/`@designer` already inherit `vision`/`browser` tools directly when available on the parent.
-5. **Verifier/Auditor `hive_submit` MUST specify `verdict`:** Always pass `verdict="PASS" | "FAIL" | "NEEDS_INFO"` explicitly — never omit `verdict`. For non-command docs/knowledge/planning tasks (`acceptance_cmd=""`), write-scoped non-code roles submit cleanly without needing dummy shell commands; for code tasks (`coder`/`designer`/`refinery`), run quoteless lane-local `acceptance_cmd` **after** your final edit before `hive_submit`.
+5. **Verifier/Auditor `hive_submit` MUST specify `verdict`:** Standalone `@verifier`/`@auditor` steps do **NOT** need `requires_verdict=true` on `hive_spawn` (they ARE the judge — reserve `requires_verdict=true` for producer steps awaiting a separate judge). Always pass `verdict="PASS" | "FAIL" | "NEEDS_INFO"` explicitly on judge `hive_submit` — never omit `verdict`. For non-command docs/knowledge/planning tasks (`acceptance_cmd=""`), write-scoped non-code roles submit cleanly without needing dummy shell commands; for code tasks (`coder`/`designer`/`refinery`), run quoteless lane-local `acceptance_cmd` **after** your final edit before `hive_submit`.
 6. **3-Tier Escalations:** Teammate blockers → `@coordinator` (solves & resolves via `hive_post`/`hive_escalate(resolve)`). `@coordinator` blockers → `@primary`. **Only `@primary`** uses `to="human"` for vision or irreversible approvals.
 7. **Clean Closeout:** Before final `@primary [done]`, cancel obsolete pending steps (`hive_wake(action="cancel")`), retire finished teammates (`hive_wake(action="retire")`), and ensure zero active teammates/verifiers remain so `hive_scope(close)` records `verified: true`.
 
@@ -84,10 +84,10 @@ Pass `read_only=True` on `hive_spawn` whenever you specifically want strict zero
   - `hive_escalate(action, question?, tried?, answer?, to?, step_id?, scope_id?)` — `open | resolve | up | list` (`to="human"` root-owner only).
   - `hive_inbox(scope_id?, channel?, limit?, since_seq?, advance?)` — read bounded board messages.
 - **`swarm-collab`** (all teammates, `coordinator`, `lead`):
-  - `hive_post(body, kind?, to?, channel?, scope_id?)` — `@name` auto-wakes parked teammates or steers active ones; `@all` queues unread without waking.
+  - `hive_post(body, kind?, to?, channel?, grant_paths?, scope_id?)` — `@name` auto-wakes parked teammates or steers active ones; `@all` queues unread without waking; pass `grant_paths=[...]` on `kind="steer"` (coordinator/lead/owner) to dynamically widen `allowed_paths`.
   - `hive_claim(action, item?, ttl?, scope_id?)` — `claim | release | list` exclusive file/resource leases (auto-released on park).
 - **`swarm-manage`** (`Primary`, `coordinator`, `lead`):
   - `hive_scope(action, scope_id?, tier?, goal?, constraints?, acceptance?, parent_scope_id?, owner?, workstream?, steps?, summary?, force?)` — `open | plan | status | close`.
-  - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, read_only?, workstream?, acceptance_cmd?, depends_on?, model_tier?, requires_verdict?, ephemeral?, durable?)` — Find-or-Spawn persistent teammate (`ephemeral=False`, `requires_verdict=False` by default). Always pass `"name"` and `"arguments"` in `tool_call`.
-  - `hive_wake(target, action, message?, timeout_s?, scope_id?)` — `wake | steer | cancel | retire | wait` (prefer ending turn at `$0` over `wait`).
+  - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, read_only?, workstream?, acceptance_cmd?, depends_on?, model_tier?, requires_verdict?, ephemeral?, durable?)` — Find-or-Spawn persistent teammate (`ephemeral=False`, `requires_verdict=False` by default — leave `requires_verdict` off on standalone `verifier`/`auditor` steps; omit `step_id` for new lanes, passing `step_id` ONLY to retry an existing pending/failed step and NEVER coordinator's own `step_id`). Always pass `"name"` and `"arguments"` in `tool_call`.
+  - `hive_wake(target, action, message?, grant_paths?, timeout_s?, scope_id?)` — `wake | steer | cancel | retire | wait` (prefer ending turn at `$0` over `wait`; pass `grant_paths=[...]` on `action="steer"` to dynamically expand writable `allowed_paths`).
 - **Utility command:** `/swarm-status` (`status`, `stop`, `<scope-id>`).

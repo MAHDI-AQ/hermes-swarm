@@ -1,6 +1,6 @@
 ---
 name: swarm
-version: "8.1.0"
+version: "8.2.0"
 description: "OPT-IN ONLY: Activate ONLY when the user explicitly invokes /swarm or explicitly asks to run a swarm. NEVER use unprompted for normal questions, research, or plain delegate_task requests."
 license: MIT
 ---
@@ -44,7 +44,7 @@ Choose the exact path matching the user's request and workspace before touching 
 ## Primary's Zero-Token Turn-End & Clean Close
 
 1. **End your turn at $0 tokens (do NOT poll):** After `hive_scope(open)` and `hive_spawn(coordinator)` (or steering via `hive_post`), give the user **one** calm status line and **end your turn immediately**. **NEVER** loop on `hive_wake(target="*", action="wait")` or `sleep` — native push wakes you on `@coordinator` updates (`@primary [discovery_ready]` / `@primary [done]`) or escalations.
-2. **Steer via `@coordinator`:** Forward user feedback or Path 4 `[approved]` decisions with `hive_post(body="@coordinator ...")` and end your turn cleanly again.
+2. **Steer & grant paths via `@coordinator`:** Forward user feedback or Path 4 `[approved]` decisions with `hive_post(body="@coordinator ...")` and end your turn cleanly again. When expanding a teammate's writable scope (or launching an unblocked specialist), pass `grant_paths=[...]` on `hive_post(kind="steer", ...)` / `hive_wake(action="steer", ...)` (never prose-only path grants); omit `step_id` on new `hive_spawn` lanes (`step_id` is for retries only) and leave `requires_verdict=false` on standalone `@verifier`/`@auditor` spawns (they ARE the judge).
 3. **Human = Vision & Approvals ONLY:** Never forward worker bugs or test failures to the user. Escalate with `hive_escalate(action="open", to="human", ...)` strictly for product/vision trade-offs or irreversible approvals.
 4. **Close only after `@coordinator` confirms final settled/retired lanes:** Keep the root scope **OPEN** during a Path 3 Discovery pause; call `hive_scope(action="close", summary="...")` ONLY after final Execution (`@primary [done]`) or explicit owner discovery-only completion confirms all active teammates and verifiers have finished/retired so `verified` stays `true`!
 

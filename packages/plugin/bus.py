@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "8.1.0"
+version = VERSION = "8.2.0"
 ensure_v7_columns = _schema.ensure_v7_columns
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
@@ -113,7 +113,7 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def db_path() -> str:
+def _default_db_path() -> str:
     """Resolve swarm_bus.db: HERMES_HOME -> %LOCALAPPDATA%\\hermes (Windows) -> ~/.hermes."""
     env_home = os.environ.get("HERMES_HOME", "").strip()
     if env_home:
@@ -125,6 +125,76 @@ def db_path() -> str:
     else:
         home = Path.home() / ".hermes"
     return str(home / "plugin-data" / "swarm-bus" / "swarm_bus.db")
+
+
+db_path = _default_db_path
+
+
+def is_explicit_swarm_scope_row(scope_id: str, loop_spec_json: Any = "", root_swarm_id: str = "") -> bool:
+    """Return True iff scope belongs to an explicit opt-in swarm (sw-/sw_ prefix or loop_spec opt_in=True)."""
+    sc_id = str(scope_id or "").strip().lower()
+    rt_id = str(root_swarm_id or "").strip().lower()
+    if sc_id.startswith(("sw-", "sw_")) or rt_id.startswith(("sw-", "sw_")):
+        return True
+    if isinstance(loop_spec_json, dict):
+        spec = loop_spec_json
+    else:
+        try:
+            spec = json.loads(loop_spec_json) if isinstance(loop_spec_json, str) and loop_spec_json.strip() else {}
+        except Exception:
+            spec = {}
+    return bool(isinstance(spec, dict) and spec.get("opt_in"))
+
+
+def has_open_scopes(db_path: str | os.PathLike[str] | None = None, *, max_idle_s: float = 86400.0) -> bool:
+    """Zero-write read-only check for active explicit opt-in open scopes; never creates DB files."""
+    target = str(db_path or "").strip() or _default_db_path()
+    if not target or target in (":memory:", "file::memory:") or not os.path.isfile(target):
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = Path(target).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        rows = conn.execute(
+            "SELECT scope_id, root_swarm_id, loop_spec_json, created_ts FROM scopes WHERE state='open' AND closed_ts IS NULL"
+        ).fetchall()
+        if not rows:
+            return False
+        now = _now()
+        for r in rows:
+            sc_id = str(r["scope_id"] or "")
+            if not is_explicit_swarm_scope_row(sc_id, r["loop_spec_json"], str(r["root_swarm_id"] or "")):
+                continue
+            pw = conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' AND COALESCE(pending_wake, 0)=1 LIMIT 1",
+                (sc_id,),
+            ).fetchone()
+            if pw is not None:
+                return True
+            if max_idle_s <= 0:
+                return True
+            last_act = float(r["created_ts"] or 0.0)
+            for sql in (
+                "SELECT COALESCE(MAX(ts), 0.0) AS t FROM messages WHERE scope_id=?",
+                "SELECT COALESCE(MAX(MAX(COALESCE(last_seen_ts, 0.0), COALESCE(last_turn_end_ts, 0.0), COALESCE(started_ts, 0.0))), 0.0) AS t FROM roster WHERE scope_id=?",
+                "SELECT COALESCE(MAX(MAX(COALESCE(started_ts, 0.0), COALESCE(ended_ts, 0.0))), 0.0) AS t FROM steps WHERE scope_id=?",
+            ):
+                row_t = conn.execute(sql, (sc_id,)).fetchone()
+                if row_t is not None and row_t["t"] is not None:
+                    last_act = max(last_act, float(row_t["t"]))
+            if last_act >= now - float(max_idle_s):
+                return True
+        return False
+    except (sqlite3.Error, OSError):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def invalidate_git_sha_cache(cwd: str = "") -> None:
@@ -1027,9 +1097,15 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
 def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], attempt: int) -> bool:
     scope = scope_get(conn, scope_id)
     owner, author = (scope.get("owner_session") or "") if scope else "", step.get("child_session") or ""
+    step_role = str(step.get("role_profile") or "").lower()
+    step_can_judge = bool(
+        step_role in ("verifier", "auditor")
+        or (step_role in _policies.ROLE_PROFILES and _policies.resolve_role_profile(step_role).can_judge)
+    )
     for r in conn.execute("SELECT producer_session, meta_json, body FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='verdict' ORDER BY id DESC",
                           (scope_id, int(step["step_id"]), attempt)).fetchall():
-        if (r["producer_session"] or "") in (author, owner):
+        prod = str(r["producer_session"] or "")
+        if not prod or prod == owner or (not step_can_judge and prod == author):
             continue
         v = str(_parse_meta(r["meta_json"]).get("verdict") or "").upper()
         if not v and (r["body"] or "").strip().upper().startswith("PASS"):
@@ -1037,30 +1113,44 @@ def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, 
         return v == "PASS"
     return False
 
-_CD_PREFIX_RE = re.compile(r"^\s*(?:cd(?:\s+/d)?|pushd|Set-Location)\s+(?:\"[^\"]+\"|'[^']+'|\S+)\s*(?:&&|;)\s*", re.IGNORECASE)
+_CD_PREFIX_RE = re.compile(r"^\s*(?:cd(?:\s+/d)?|pushd|Set-Location)\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))\s*(?:&&|;)\s*", re.IGNORECASE)
 _TAIL_PIPE_RE = re.compile(r"\s*\|\s*(?:tail|head|Select-Object)\b.*$", re.IGNORECASE)
 _NODE_TEST_DIR_RE = re.compile(r"\b(node\s+--test)\s+(?:\./)?tests/?(?=\s|$)", re.IGNORECASE)
 
 def _norm_cmd(text: Any) -> str:
     return " ".join(re.sub(r"""["'`]""", "", str(text or "")).split())
 
-def _clean_evidence_cmd(text: Any) -> str:
+def _extract_cd_dir_and_clean(text: Any) -> tuple[str, str]:
     s = str(text or "").strip()
+    cd_dir = ""
     while True:
-        nxt = _CD_PREFIX_RE.sub("", s, count=1).strip()
-        if nxt == s:
+        m = _CD_PREFIX_RE.match(s)
+        if not m:
             break
-        s = nxt
+        raw_d = next((g for g in m.groups() if g), "")
+        if raw_d:
+            cd_dir = raw_d.replace("\\", "/").rstrip("/")
+        s = s[m.end():].strip()
     for _ in range(3):
         s2 = _TAIL_PIPE_RE.sub("", s).strip()
         s2 = re.sub(r"\s+2>&1\b", "", s2).strip()
         if s2 == s:
             break
         s = s2
-    return _norm_cmd(s)
+    return cd_dir, _norm_cmd(s)
+
+def _clean_evidence_cmd(text: Any) -> str:
+    return _extract_cd_dir_and_clean(text)[1]
+
+def _strip_cd_base(cmd_text: str, base_dir: str) -> str:
+    norm = cmd_text.replace("\\", "/")
+    if base_dir:
+        pref = re.escape(base_dir.rstrip("/") + "/")
+        norm = re.sub(rf"(^|\s)(?:\./)?{pref}", r"\1", norm, flags=re.IGNORECASE if os.name == "nt" else 0)
+    return re.sub(r"(^|\s)\./", r"\1", norm)
 
 def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
-    """Match expected acceptance_cmd against executed command, stripping cd/tail/head/2>&1 wrappers."""
+    """Match expected acceptance_cmd against executed command, stripping cd/tail/head/2>&1 and resolving cd base paths."""
     need_raw = _norm_cmd(need_cmd)
     if not need_raw:
         return True
@@ -1069,12 +1159,22 @@ def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
         return False
     if need_raw in ran_raw:
         return True
-    need = _clean_evidence_cmd(need_cmd)
-    ran = _clean_evidence_cmd(ran_cmd)
+    need_dir, need = _extract_cd_dir_and_clean(need_cmd)
+    ran_dir, ran = _extract_cd_dir_and_clean(ran_cmd)
     if not need:
         return True
     if need in ran:
         return True
+    need_slash, ran_slash = need.replace("\\", "/"), ran.replace("\\", "/")
+    if need_slash in ran_slash:
+        return True
+    if ran_dir or need_dir:
+        base_dir = ran_dir or need_dir
+        n_rel = _strip_cd_base(need_slash, base_dir)
+        r_rel = _strip_cd_base(ran_slash, base_dir)
+        cmp_n, cmp_r = (n_rel.lower(), r_rel.lower()) if os.name == "nt" else (n_rel, r_rel)
+        if cmp_n in cmp_r:
+            return True
     need_nt = _NODE_TEST_DIR_RE.sub(r"\1", need)
     return bool(need_nt != need and need_nt in ran)
 
@@ -1374,16 +1474,26 @@ def head_seq(conn: sqlite3.Connection, scope_id: str) -> int:
     row = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE scope_id=?", (scope_id,)).fetchone()
     return int(row["n"]) if row else 0
 
-def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, since_seq: int = 0,
+def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, since_seq: int | None = None,
                   channel: str = DEFAULT_CHANNEL, limit: int = 10, advance: bool = True, preview_chars: int = PREVIEW_BODY_CHARS) -> dict[str, Any]:
-    """Bounded inbox read: defaults limit=10, per-channel cursor, steer_delivered_ts isolation."""
+    """Bounded inbox read: defaults limit=10, per-channel cursor, explicit since_seq catchup via board_seq."""
     lim = max(1, min(int(limit or 10), 50))
     raw_ch = (channel or "").strip()
     chan = "" if raw_ch in ("", CURSOR_ALL) else normalise_channel(raw_ch)
     m = member_row(conn, scope_id, session_id) if session_id else None
     canon = str(m["child_session"]) if m else session_id
-    sql = "SELECT * FROM messages m WHERE " + _UNREAD_FILTER + (" AND m.id>?" if since_seq and int(since_seq) > 0 else "") + (" AND m.channel=?" if chan else "")
-    params: list[Any] = [scope_id, canon, canon, canon] + ([int(since_seq)] if since_seq and int(since_seq) > 0 else []) + ([chan] if chan else [])
+    if since_seq is not None:
+        seq_floor = max(0, int(since_seq))
+        sql = (
+            "SELECT * FROM messages m WHERE m.scope_id=? AND m.sender_session!=?"
+            " AND (m.to_session IS NULL OR m.to_session='' OR m.to_session=?)"
+            " AND COALESCE(NULLIF(m.board_seq, 0), m.id) > ?"
+            + (" AND m.channel=?" if chan else "")
+        )
+        params: list[Any] = [scope_id, canon, canon, seq_floor] + ([chan] if chan else [])
+    else:
+        sql = "SELECT * FROM messages m WHERE " + _UNREAD_FILTER + (" AND m.channel=?" if chan else "")
+        params = [scope_id, canon, canon, canon] + ([chan] if chan else [])
     rows = conn.execute(sql + " ORDER BY m.id ASC LIMIT ?", (*params, lim + 1)).fetchall()
     has_more, msgs, steer_ids, max_non_steer = len(rows) > lim, [], [], 0
     for r in rows[:lim]:
@@ -1480,10 +1590,15 @@ def claim_release(conn: sqlite3.Connection, scope_id: str, item: str, holder_ses
     return {"ok": True, "item": norm_item} if cnt else {"ok": False, "error": f"{item!r} is not held by you"}
 
 def claim_release_all(conn: sqlite3.Connection, scope_id: str, holder_session: str) -> int:
-    """Atomically release all claims held by holder_session in scope_id."""
+    """Atomically release (delete) all claims held by holder_session in scope_id."""
     if not (scope_id and holder_session):
         return 0
-    return int(_run_immediate(conn, lambda: int(conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, holder_session)).rowcount or 0)))
+    m = member_row(conn, scope_id, holder_session)
+    rel_ids = tuple(dict.fromkeys(x for x in (holder_session, str(m["child_session"]) if m else "", str(m.get("tip_session_id") or "") if m else "") if x))
+    ph = ",".join("?" * len(rel_ids))
+    return int(_run_immediate(conn, lambda: int(conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph})", (scope_id, *rel_ids)).rowcount or 0)))
+
+claim_release_all_for_session = claim_release_all
 
 def claim_transfer(conn: sqlite3.Connection, scope_id: str, old_holder: str, new_holder: str) -> int:
     """Atomically transfer pre-bound claims (e.g. step:<id>) to a live child_session."""
@@ -1533,12 +1648,22 @@ def _resolve_non_human_escalations_tx(
     by_session: str = "resolved",
     now: float = 0.0,
     unwait: bool = True,
+    only_seen_or_escalations: bool = False,
+    seen_floor: int = 0,
 ) -> int:
     """Atomically resolve open non-human need_decision rows AND matching step escalations inside an active transaction."""
     ts = now or _now()
     res_by = (by_session or "resolved")[:120]
     ids = tuple(dict.fromkeys(str(x).strip() for x in (target_sessions or ()) if str(x or "").strip()))
     resolved = 0
+    step_rows = conn.execute("SELECT step_id, status, child_session, escalation_json FROM steps WHERE scope_id=? AND escalation_json IS NOT NULL", (scope_id,)).fetchall()
+    linked_mids: list[int] = []
+    for st in step_rows:
+        esc = _parse_meta(st["escalation_json"])
+        if esc.get("state") == "open" and str(esc.get("audience") or "").lower() != "human":
+            smid = int(esc.get("msg_id") or 0)
+            if smid > 0:
+                linked_mids.append(smid)
     if int(msg_id or 0) > 0:
         resolved += int(conn.execute(
             "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN ? ELSE resolved_by END"
@@ -1547,12 +1672,26 @@ def _resolve_non_human_escalations_tx(
         ).rowcount or 0)
     elif ids:
         ph = ",".join("?" * len(ids))
-        resolved += int(conn.execute(
+        sql = (
             "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN ? ELSE resolved_by END"
-            f" WHERE scope_id=? AND kind='need_decision' AND sender_session IN ({ph}) AND resolved_ts IS NULL AND COALESCE(lower(audience), '')!='human'",
-            (ts, res_by, scope_id, *ids),
-        ).rowcount or 0)
-    for st in conn.execute("SELECT step_id, status, child_session, escalation_json FROM steps WHERE scope_id=? AND escalation_json IS NOT NULL", (scope_id,)).fetchall():
+            f" WHERE scope_id=? AND kind='need_decision' AND sender_session IN ({ph}) AND resolved_ts IS NULL AND COALESCE(lower(audience), '')!='human'"
+        )
+        args: list[Any] = [ts, res_by, scope_id, *ids]
+        if only_seen_or_escalations:
+            preds = [
+                "lower(COALESCE(audience, '')) IN ('coordinator', 'lead', 'primary')",
+                "body LIKE '[Escalation%'",
+                "body LIKE '[Wake Breaker]%'",
+            ]
+            if linked_mids:
+                preds.append(f"id IN ({','.join('?' * len(linked_mids))})")
+                args.extend(linked_mids)
+            if int(seen_floor or 0) > 0:
+                preds.append("id <= ?")
+                args.append(int(seen_floor))
+            sql += " AND (" + " OR ".join(preds) + ")"
+        resolved += int(conn.execute(sql, tuple(args)).rowcount or 0)
+    for st in step_rows:
         esc = _parse_meta(st["escalation_json"])
         if esc.get("state") != "open" or str(esc.get("audience") or "").lower() == "human":
             continue
@@ -1757,8 +1896,40 @@ def escalation_resolve_msg(conn: sqlite3.Connection, scope_id: str, msg_id: int,
         return {"ok": True, "scope_id": scope_id, "message_id": int(msg_id), "resolved_by": by_session, "resolved_ts": now}
     return _run_immediate(conn, _op)
 
+def scope_has_open_human_escalation(conn: sqlite3.Connection, scope_id: str) -> bool:
+    """Return True if scope_id has any unresolved human-audience escalation message or step escalation."""
+    if not scope_id:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM messages WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL AND lower(COALESCE(audience, ''))='human' LIMIT 1",
+        (scope_id,),
+    ).fetchone()
+    if row is not None:
+        return True
+    for st in conn.execute("SELECT escalation_json FROM steps WHERE scope_id=? AND escalation_json IS NOT NULL", (scope_id,)).fetchall():
+        esc = _parse_meta(st["escalation_json"])
+        if esc.get("state") == "open" and str(esc.get("audience") or "").lower() == "human":
+            return True
+    return False
+
+
+def resolve_watchdog_pause(conn: sqlite3.Connection, scope_id: str, resolver_session: str) -> int:
+    """Resolve open [Watchdog Pause] human escalations on scope_id when owner/primary resumes control."""
+    if not scope_id:
+        return 0
+    res_by = (resolver_session or "owner")[:120]
+    def _op() -> int:
+        now = _now()
+        return int(conn.execute(
+            "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN ? ELSE resolved_by END"
+            " WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL"
+            " AND lower(COALESCE(audience, ''))='human' AND body LIKE '[Watchdog Pause]%'",
+            (now, res_by, scope_id),
+        ).rowcount or 0)
+    return int(_run_immediate(conn, _op))
+
 def escalation_resolve_for_session(conn: sqlite3.Connection, scope_id: str, target_session: str, by_session: str) -> int:
-    """Resolve open non-human escalations raised by target_session when coordinator/primary replies or wakes it."""
+    """Resolve open step/audience escalations (or already-read reports) raised by target_session without wiping unread hive_post reports."""
     if not (scope_id and target_session):
         return 0
     def _op() -> int:
@@ -1766,7 +1937,17 @@ def escalation_resolve_for_session(conn: sqlite3.Connection, scope_id: str, targ
         canon = str(m["child_session"]) if m else target_session
         tip = str(m.get("tip_session_id") or "") if m else ""
         sess_ids = tuple(dict.fromkeys(x for x in (canon, target_session, tip) if x))
-        return _resolve_non_human_escalations_tx(conn, scope_id, target_sessions=sess_ids, by_session=by_session or "coordinator", now=_now(), unwait=True)
+        by_m = member_row(conn, scope_id, by_session) if by_session else None
+        by_ids = tuple(dict.fromkeys(x for x in (by_session, str(by_m["child_session"]) if by_m else "", str(by_m.get("tip_session_id") or "") if by_m else "") if x))
+        seen_floor = 0
+        if by_ids:
+            ph = ",".join("?" * len(by_ids))
+            cur_row = conn.execute(f"SELECT COALESCE(MAX(last_read), 0) AS n FROM cursors WHERE scope_id=? AND child_session IN ({ph})", (scope_id, *by_ids)).fetchone()
+            seen_floor = max(int(cur_row["n"]) if cur_row else 0, int(by_m.get("last_wake_seq") or 0) if by_m else 0)
+        return _resolve_non_human_escalations_tx(
+            conn, scope_id, target_sessions=sess_ids, by_session=by_session or "coordinator",
+            now=_now(), unwait=True, only_seen_or_escalations=True, seen_floor=seen_floor,
+        )
     return int(_run_immediate(conn, _op))
 
 
@@ -2001,6 +2182,173 @@ def roster_touch(conn: sqlite3.Connection, scope_id: str, session_id: str) -> bo
         "UPDATE roster SET last_seen_ts=?, owner_pid=? WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?)) AND state!='retired'",
         (_now(), os.getpid(), scope_id, session_id, session_id),
     ).rowcount)))
+
+
+def _merge_allowed_path_list(existing: Any, additions: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    seq = list(existing) if isinstance(existing, list) else []
+    for raw in (*seq, *(additions or [])):
+        txt = str(raw or "").strip()
+        if not txt:
+            continue
+        k = txt.replace("\\", "/").rstrip("/")
+        if os.name == "nt":
+            k = k.lower()
+        if k not in seen:
+            seen.add(k)
+            merged.append(txt)
+    return merged
+
+
+_NON_WRITABLE_GRANT_ROLES = frozenset({"researcher", "briefer", "verifier", "auditor", "architect"})
+_SYS_GRANT_PREFIXES = ("/etc/", "/usr/", "/bin/", "/sbin/", "/var/", "/proc/", "/sys/", "/system/", "c:/windows/", "c:/program files/", "c:/program files (x86)/")
+
+
+def _extract_workspace_root(scope: dict[str, Any], member: dict[str, Any], step_rows: list[Any]) -> str:
+    cands: list[str] = []
+    for sr in step_rows:
+        pkt = _parse_meta(sr["work_packet_json"])
+        for k in ("workspace_root", "cwd", "work_dir"):
+            if pkt.get(k):
+                cands.append(str(pkt[k]))
+    if member.get("worktree_path"):
+        cands.append(str(member["worktree_path"]))
+    for raw_json in (scope.get("loop_spec_json"), scope.get("vision_anchor_json")):
+        obj = _parse_meta(raw_json)
+        for k in ("workspace_root", "cwd", "work_dir"):
+            if obj.get(k):
+                cands.append(str(obj[k]))
+    sp = str(scope.get("scope_path") or "").strip()
+    if sp and sp != "/" and re.match(r"^(?:[A-Za-z]:[/\\]|/(?!sw-|sp-|scope))", sp):
+        cands.append(sp)
+    for c in cands:
+        txt = c.strip()
+        if txt and txt not in ("/", "\\"):
+            return txt
+    return ""
+
+
+def _validate_grant_paths(clean_add: list[str], ws_root: str) -> str:
+    if not clean_add:
+        return "add_paths must be a non-empty list of concrete paths"
+    abs_root: Path | None = Path(ws_root).resolve() if ws_root else None
+    for raw in clean_add:
+        if "\x00" in raw or "\n" in raw or "\r" in raw:
+            return f"invalid characters in path {raw!r}"
+        if "*" in raw or "?" in raw:
+            return f"wildcards are not allowed in grant_paths ({raw!r}); specify concrete file or subdirectory paths"
+        norm_slash = raw.replace("\\", "/").strip()
+        if norm_slash in ("", ".", "./", "/", "//") or norm_slash.startswith("//") or re.match(r"^[A-Za-z]:/?$", norm_slash):
+            return f"bare drive or root paths cannot be granted ({raw!r})"
+        parts = [pt for pt in norm_slash.split("/") if pt and pt != "."]
+        if any(pt == ".." for pt in parts) or re.search(r"(?:^|[\\/])\.\.(?:[\\/]|$)", raw):
+            return f"path traversal ('..') is not allowed in grant_paths ({raw!r})"
+        low_slash = norm_slash.lower().rstrip("/") + "/"
+        if any(low_slash.startswith(sp) for sp in _SYS_GRANT_PREFIXES):
+            return f"system path cannot be granted ({raw!r})"
+        if abs_root is not None:
+            is_abs = Path(raw).is_absolute() or bool(re.match(r"^[A-Za-z]:[/\\]", raw))
+            try:
+                resolved = Path(raw).resolve() if is_abs else (abs_root / raw).resolve()
+            except Exception:
+                return f"unresolvable path {raw!r}"
+            if resolved == abs_root or abs_root not in resolved.parents:
+                return f"path {raw!r} is outside scope workspace_root ({ws_root!r})"
+    return ""
+
+
+def grant_member_paths(conn: sqlite3.Connection, scope_id: str, session_id: str, add_paths: list[str]) -> dict[str, Any]:
+    """Atomically validate and merge add_paths into roster.allowed_paths_json and active steps.work_packet_json."""
+    if not isinstance(add_paths, (list, tuple, set)):
+        return {"ok": False, "error": "add_paths must be a non-empty list of paths", "allowed_paths": []}
+    clean_add = [str(p or "").strip() for p in add_paths if str(p or "").strip()]
+    if not clean_add or len(clean_add) != len(list(add_paths)):
+        return {"ok": False, "error": "add_paths cannot be empty or contain blank entries", "allowed_paths": []}
+    def _op() -> dict[str, Any]:
+        scope = scope_get(conn, scope_id)
+        if scope is None or scope.get("state") == "closed" or scope.get("closed_ts"):
+            return {"ok": False, "error": f"scope {scope_id!r} is missing or closed", "allowed_paths": []}
+        m = member_row(conn, scope_id, session_id) or resolve_member(conn, scope_id, session_id)
+        if m is None:
+            return {"ok": False, "error": f"member {session_id!r} not found in scope {scope_id!r}", "allowed_paths": []}
+        if m.get("state") == STATE_RETIRED:
+            return {"ok": False, "error": f"member {m.get('role_name') or session_id!r} is retired", "allowed_paths": []}
+        canon = str(m["child_session"])
+        tip = str(m.get("tip_session_id") or "")
+        rel_ids = tuple(dict.fromkeys(x for x in (canon, session_id, tip) if x))
+        ph = ",".join("?" * len(rel_ids))
+        step_rows = conn.execute(
+            f"SELECT step_id, role_profile, work_packet_json FROM steps WHERE scope_id=? AND child_session IN ({ph}) AND status IN ('pending', 'active', 'waiting')",
+            (scope_id, *rel_ids),
+        ).fetchall()
+        raw_role = str(m.get("role_profile") or "").strip().lower()
+        prof = _policies.resolve_role_profile(raw_role or "coder")
+        if prof.name in _NON_WRITABLE_GRANT_ROLES or not prof.allow_write_by_default:
+            return {
+                "ok": False,
+                "error": f"Cannot grant writable paths to read-only role {prof.name!r}; spawn or promote to a writable role instead",
+                "allowed_paths": [],
+            }
+        for sr in step_rows:
+            s_prof = _policies.resolve_role_profile(str(sr["role_profile"] or prof.name))
+            pkt = _parse_meta(sr["work_packet_json"])
+            if pkt.get("read_only") is True or s_prof.name in _NON_WRITABLE_GRANT_ROLES or not s_prof.allow_write_by_default:
+                return {
+                    "ok": False,
+                    "error": f"Cannot grant writable paths to read-only role {s_prof.name!r} (step #{sr['step_id']}); spawn or promote to a writable role instead",
+                    "allowed_paths": [],
+                }
+        ws_root = _extract_workspace_root(scope, m, step_rows)
+        val_err = _validate_grant_paths(clean_add, ws_root)
+        if val_err:
+            return {"ok": False, "error": val_err, "allowed_paths": []}
+        conflicts = [c for c in claim_conflicts_prefix(conn, scope_id, canon, clean_add) if c.get("holder_session") not in rel_ids]
+        if conflicts:
+            holder_lbl = conflicts[0].get("holder_label") or conflicts[0].get("holder_session") or "another teammate"
+            return {
+                "ok": False,
+                "error": f"claim conflict granting {clean_add!r}: already held by {holder_lbl}",
+                "conflicts": conflicts,
+                "allowed_paths": [],
+            }
+        try:
+            cur_paths = json.loads(m.get("allowed_paths_json") or "[]")
+            if not isinstance(cur_paths, list):
+                cur_paths = []
+        except Exception:
+            cur_paths = []
+        unbounded_writer = bool(prof.allow_write_by_default and tuple(prof.default_path_globs) == ("**",) and not cur_paths)
+        if unbounded_writer:
+            merged = []
+        else:
+            merged = _merge_allowed_path_list(cur_paths, clean_add)
+            conn.execute(
+                "UPDATE roster SET allowed_paths_json=? WHERE scope_id=? AND child_session=?",
+                (json.dumps(merged, ensure_ascii=False), scope_id, canon),
+            )
+        updated_steps: list[int] = []
+        for sr in step_rows:
+            pkt = _parse_meta(sr["work_packet_json"])
+            s_cur = pkt.get("allowed_paths")
+            if unbounded_writer and not s_cur:
+                continue
+            pkt["allowed_paths"] = _merge_allowed_path_list(s_cur, clean_add)
+            conn.execute(
+                "UPDATE steps SET work_packet_json=? WHERE scope_id=? AND step_id=?",
+                (json.dumps(pkt, ensure_ascii=False), scope_id, int(sr["step_id"])),
+            )
+            updated_steps.append(int(sr["step_id"]))
+        return {
+            "ok": True,
+            "scope_id": scope_id,
+            "session_id": canon,
+            "role_name": m.get("role_name") or "",
+            "already_unbounded": unbounded_writer,
+            "allowed_paths": merged,
+            "updated_steps": updated_steps,
+        }
+    return _run_immediate(conn, _op)
 
 def roster_advance_wake_seq(
     conn: sqlite3.Connection,
