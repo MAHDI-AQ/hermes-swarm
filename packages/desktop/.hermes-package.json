@@ -1,6 +1,6 @@
 {
   "package": "hermes-swarm",
   "name": "Hermes Swarm",
-  "version": "7.2.1",
+  "version": "7.2.2",
   "description": "In-session persistent-teammates swarm cockpit above this session’s composer: Overview, Board, Members, and interactive Graph."
 }

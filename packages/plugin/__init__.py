@@ -57,7 +57,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "7.2.1"
+VERSION = "7.2.2"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -275,6 +275,7 @@ _PENDING_EVIDENCE: dict[str, list[dict[str, Any]]] = {}
 
 _SEEN_STEER_LOCK = threading.Lock()
 _SEEN_STEERS: OrderedDict[tuple[str, int], float] = OrderedDict()
+_COORD_SETTLE_NUDGED: OrderedDict[tuple[str, int], float] = OrderedDict()
 
 _TIP_ALIAS_LOCK = threading.Lock()
 _TIP_ALIAS_MAP: OrderedDict[str, str] = OrderedDict()
@@ -1945,9 +1946,16 @@ def _on_subagent_stop(
 
         step = _step_for_session(conn, scope_id, canon_sid)
         step_st = str(step.get("status") or "") if step is not None else ""
+        role_prof_hint = str((row or {}).get("role_profile") or (step or {}).get("role_profile") or child_role or "").strip().lower()
+        is_coord_or_lead_hint = role_prof_hint in ("coordinator", "lead")
+        clean_depart = bool(
+            depart_low in ("completed", "done", "ok", "")
+            and depart_low not in _CRASH_DEPART_STATUSES
+            and "max_iterations" not in summary.lower()
+        )
         crashed = (
             False
-            if cancel_kind
+            if (cancel_kind or (is_coord_or_lead_hint and clean_depart))
             else bool(
                 depart_low in _CRASH_DEPART_STATUSES
                 or step_st == "active"
@@ -1965,6 +1973,9 @@ def _on_subagent_stop(
                         (time.time(), scope_id, step_id),
                     )
                     conn.commit()
+            elif is_coord_or_lead_hint and clean_depart:
+                # Zero-Token Clean Park: coordinator/lead parked intentionally while lanes run; keep step intact.
+                pass
             # Mark crashed or prematurely exited active steps as 'failed' BEFORE on_step_completed.
             elif step_st == "active" or (crashed and step_st not in ("done", "skipped", "waiting")):
                 mark_active_fn = getattr(_bus, "step_mark_failed_if_active", None)
@@ -2031,7 +2042,7 @@ def _on_subagent_stop(
             if callable(depart_fn):
                 depart_fn(conn, scope_id, canon_sid, status=status, summary=summary)
 
-        if not cancel_kind and step is not None:
+        if not cancel_kind and step is not None and not (is_coord_or_lead_hint and clean_depart and step_st == "active"):
             on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
             if callable(on_done):
                 with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
@@ -2075,6 +2086,7 @@ def _on_subagent_stop(
                                     question,
                                     ctx=_PLUGIN_CTX,
                                     audience=esc_aud,
+                                    step_id=int(step["step_id"]) if step is not None else 0,
                                     ticket=msg_id,
                                 )
                     except Exception as exc:
@@ -2104,6 +2116,56 @@ def _on_subagent_stop(
                                 )
                         except Exception as exc:
                             logger.warning("unread tail-drain wake failed: %s", exc)
+                elif is_coord_or_lead_hint and clean_depart and step_st == "active":
+                    try:
+                        non_coord_rows = conn.execute(
+                            "SELECT status FROM steps WHERE scope_id=? AND role_profile NOT IN ('coordinator', 'lead')",
+                            (scope_id,),
+                        ).fetchall()
+                        if non_coord_rows and all(
+                            str(r["status"] if isinstance(r, Mapping) or hasattr(r, "keys") else r[0]) in ("done", "skipped", "failed")
+                            for r in non_coord_rows
+                        ):
+                            head_row = conn.execute(
+                                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE scope_id=?",
+                                (scope_id,),
+                            ).fetchone()
+                            cur_head = int(
+                                (
+                                    next(iter(head_row.values()), 0)
+                                    if isinstance(head_row, Mapping)
+                                    else (head_row[0] if head_row is not None else 0)
+                                )
+                                or 0
+                            )
+                            nudge_key = (scope_id, cur_head)
+                            should_nudge = False
+                            with _SEEN_STEER_LOCK:
+                                if nudge_key not in _COORD_SETTLE_NUDGED:
+                                    _COORD_SETTLE_NUDGED[nudge_key] = time.monotonic()
+                                    _COORD_SETTLE_NUDGED.move_to_end(nudge_key)
+                                    while len(_COORD_SETTLE_NUDGED) > _SEEN_STEER_CAP:
+                                        _COORD_SETTLE_NUDGED.popitem(last=False)
+                                    should_nudge = True
+                            wake_fn = getattr(ld, "wake_teammate", None) if ld is not None else None
+                            if should_nudge and callable(wake_fn):
+                                settle_msg = (
+                                    f"{DATA_PREFIX} All {len(non_coord_rows)} teammate step(s) have settled "
+                                    "(done/skipped/failed) while you parked. Verify deliverables and call "
+                                    "hive_submit(status='done', ...) + hive_post(to='primary', body='@primary [done] ...') to finish."
+                                )
+                                with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
+                                    wake_fn(
+                                        root_swarm_id,
+                                        scope_id,
+                                        canon_sid,
+                                        settle_msg,
+                                        ctx=_PLUGIN_CTX,
+                                        reason="coord_settle_nudge",
+                                        ticket=cur_head,
+                                    )
+                    except Exception as exc:
+                        logger.debug("coord settle safety-net check skipped: %s", exc)
             return
 
         if (is_ephemeral or not scope_open) and row_after and not is_retired:
@@ -2783,8 +2845,8 @@ def _mark_steer_seen_ram(session_id: str, msg_id: int) -> bool:
         return True
 
 
-def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int] | None:
-    """Parse [swarm-notice ...], [Escalation step=.. #..], or [<sender> #..] header -> (scope_id, msg_id, step_id)."""
+def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int, bool] | None:
+    """Parse [swarm-notice ...], [Escalation step=.. #..], [<sender> #..], or [Scope Ready] -> (scope_id, msg_id, step_id, is_structured)."""
     text = _coerce_text(user_message, 2000).lstrip()
     if not text or not text.startswith("["):
         return None
@@ -2806,15 +2868,15 @@ def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int] | None:
                 msg_id = int(v)
             elif k == "step" and v.isdigit():
                 step_id = int(v)
-        return scope_id, msg_id, step_id
+        return scope_id, msg_id, step_id, True
     m_esc = _ESC_NOTICE_RE.match(text)
     if m_esc:
-        return "", int(m_esc.group(2)), int(m_esc.group(1))
+        return "", int(m_esc.group(2)), int(m_esc.group(1)), False
     m_snd = _SENDER_NOTICE_RE.match(text)
     if m_snd:
-        return "", int(m_snd.group(1)), 0
+        return "", int(m_snd.group(1)), 0, False
     if _SCOPE_READY_RE.match(text):
-        return "", 0, 0
+        return "", 0, 0, False
     return None
 
 
@@ -2822,42 +2884,46 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
     parsed = _parse_swarm_notice(user_message)
     if parsed is None:
         return None
-    notice_scope, msg_id, step_id = parsed
+    notice_scope, msg_id, step_id, is_structured = parsed
     try:
-        msg_row = None
-        if msg_id > 0:
-            try:
-                msg_row = conn.execute(
-                    "SELECT scope_id, resolved_ts FROM messages WHERE id=? LIMIT 1",
-                    (msg_id,),
-                ).fetchone()
-            except Exception:
-                msg_row = None
-        if msg_row is not None:
-            resolved_ts = msg_row["resolved_ts"] if isinstance(msg_row, Mapping) or hasattr(msg_row, "keys") else msg_row[1]
-            if resolved_ts is not None and float(resolved_ts or 0.0) > 0.0:
-                return "Stale swarm notice ignored (scope closed or already resolved)."
-            if not notice_scope:
-                notice_scope = str(msg_row["scope_id"] if isinstance(msg_row, Mapping) or hasattr(msg_row, "keys") else msg_row[0])
-
         eff_scope = notice_scope or (_resolve_scope_for_session(conn, session_id, prefer_owned=True) or "")
-        if eff_scope:
-            sc = _scope_get(conn, eff_scope)
-            if sc is not None and (str(sc.get("state") or "open") == "closed" or sc.get("closed_ts")):
-                return "Stale swarm notice ignored (scope closed or already resolved)."
+        if not eff_scope:
+            return None
+        sc = _scope_get(conn, eff_scope)
+        if sc is not None and (str(sc.get("state") or "open") == "closed" or sc.get("closed_ts")):
+            return "Stale swarm notice ignored (scope closed or already resolved)."
+
+        if msg_id > 0:
+            msg_row = None
+            try:
+                if is_structured and notice_scope:
+                    msg_row = conn.execute(
+                        "SELECT resolved_ts FROM messages WHERE scope_id=? AND id=? LIMIT 1",
+                        (eff_scope, msg_id),
+                    ).fetchone()
+                else:
+                    msg_row = conn.execute(
+                        "SELECT resolved_ts FROM messages WHERE scope_id=? AND (id=? OR board_seq=?) ORDER BY id DESC LIMIT 1",
+                        (eff_scope, msg_id, msg_id),
+                    ).fetchone()
+            except Exception:
+                try:
+                    msg_row = conn.execute(
+                        "SELECT resolved_ts FROM messages WHERE scope_id=? AND id=? LIMIT 1",
+                        (eff_scope, msg_id),
+                    ).fetchone()
+                except Exception:
+                    msg_row = None
+            if msg_row is not None:
+                resolved_ts = msg_row["resolved_ts"] if isinstance(msg_row, Mapping) or hasattr(msg_row, "keys") else msg_row[0]
+                if resolved_ts is not None and float(resolved_ts or 0.0) > 0.0:
+                    return "Stale swarm notice ignored (scope closed or already resolved)."
 
         if step_id > 0:
-            st_row = (
-                conn.execute(
-                    "SELECT escalation_json FROM steps WHERE scope_id=? AND step_id=? LIMIT 1",
-                    (eff_scope, step_id),
-                ).fetchone()
-                if eff_scope
-                else conn.execute(
-                    "SELECT escalation_json FROM steps WHERE step_id=? LIMIT 1",
-                    (step_id,),
-                ).fetchone()
-            )
+            st_row = conn.execute(
+                "SELECT escalation_json FROM steps WHERE scope_id=? AND step_id=? LIMIT 1",
+                (eff_scope, step_id),
+            ).fetchone()
             if st_row is not None:
                 raw_esc = st_row["escalation_json"] if isinstance(st_row, Mapping) or hasattr(st_row, "keys") else st_row[0]
                 if raw_esc:

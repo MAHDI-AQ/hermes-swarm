@@ -14,7 +14,7 @@ except ImportError:
     _schema = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_schema)
 
-version = VERSION = "7.2.1"
+version = VERSION = "7.2.2"
 ensure_v7_columns = _schema.ensure_v7_columns
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"

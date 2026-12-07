@@ -1491,6 +1491,7 @@ def wake_teammate(
     ticket: int = 0,
     allow_stand_in: bool = True,
     bypass_breaker: bool = False,
+    reassign_step: bool = True,
 ) -> dict[str, Any]:
     """Wake a parked/errored teammate via atomic CAS + PersistentRunner, or steer if active."""
     c = conn if conn is not None else _bus.connect(_bus.db_path())
@@ -1634,7 +1635,18 @@ def wake_teammate(
             return {"ok": True, "woke": False, "steered": steered, "race_loser": True, "scope_id": m_scope_id, "child_session": canon_sid}
         return {"ok": False, "woke": False, "error": "wake CAS failed (retired or scope closed)"}
 
-    if step_id:
+    st_pre = _step_fetch(c, m_scope_id, int(step_id)) if step_id else None
+    can_bind_step = False
+    if step_id and st_pre is not None:
+        existing_child = str(st_pre.get("child_session") or "")
+        st_role = str(st_pre.get("role_profile") or "").strip().lower()
+        member_role = str(claimed.get("role_profile") or "").strip().lower()
+        is_coord_on_leaf = member_role in ("coordinator", "lead") and st_role not in ("coordinator", "lead")
+        is_different_owner = bool(existing_child and existing_child != canon_sid)
+        if reassign_step and not is_different_owner and not is_coord_on_leaf:
+            can_bind_step = True
+
+    if can_bind_step:
         c.execute(
             "UPDATE steps SET child_session = ?, subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
             "status = CASE WHEN status IN ('pending', 'waiting', 'failed') THEN 'active' ELSE status END, "
@@ -1661,7 +1673,7 @@ def wake_teammate(
         [int(ticket or 0), *(int(m.get("id") or 0) for m in unread if m.get("id"))]
     )
     lines = [f"[WAKEUP] scope_id={m_scope_id} | teammate=@{role_name} | wave={int(claimed.get('wake_count') or 1)}"]
-    if step_id:
+    if can_bind_step:
         st_obj = _step_fetch(c, m_scope_id, int(step_id))
         if st_obj:
             lines.append(f"assigned_step=#{step_id} ({st_obj.get('name') or ''}): {compile_work_packet(c, m_scope_id, st_obj)}")
@@ -1779,10 +1791,14 @@ def notify_owner_or_wake(
                 return {"ok": True, "woke": False, "deduped": True, "ticket": ticket_int, "board_seq": bseq}
             _RECENT_OWNER_NOTICES[dedup_key] = now_ts
 
+    resolved_target = str(target_session or "").strip()
+    if resolved_target.lstrip("@").lower() in ("owner", "primary"):
+        resolved_target = str((root_scope or {}).get("owner_session") or "")
+
     member = (
-        _bus.roster_find_in_tree(conn, root_id, target_session)
-        if root_id and target_session
-        else _bus.roster_find_by_session(conn, scope_id, target_session)
+        _bus.roster_find_in_tree(conn, root_id, resolved_target)
+        if root_id and resolved_target
+        else _bus.roster_find_by_session(conn, scope_id, resolved_target)
     )
     if member is not None:
         return wake_teammate(
@@ -1797,20 +1813,24 @@ def notify_owner_or_wake(
             ticket=ticket_int,
             step_id=int(step_id or 0),
             bypass_breaker=True,
+            reassign_step=False,
         )
 
     route_key = (
         str(_json_loads((scope or {}).get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
         or str(_json_loads((root_scope or {}).get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
     )
-    dest = route_key or target_session or str((root_scope or {}).get("owner_session") or "")
+    root_owner = str((root_scope or {}).get("owner_session") or "")
+    dest = route_key or resolved_target or root_owner
+    if dest.lstrip("@").lower() in ("owner", "primary"):
+        dest = route_key or root_owner
     notice_tag = f"[swarm-notice scope={scope_id} bseq={bseq} msg_id={ticket_int} step={int(step_id or 0)}]"
     notice_body = message if message.startswith("[swarm-notice ") else f"{notice_tag} {message}".strip()
     injected = False
     if ctx is not None and hasattr(ctx, "inject_message") and dest:
         with contextlib.suppress(Exception):
-            ctx.inject_message(notice_body, session_key=dest)
-            injected = True
+            res_inj = ctx.inject_message(notice_body, session_key=dest)
+            injected = True if res_inj is None else bool(res_inj)
     signal_board_event()
     return {"ok": True, "woke": injected, "mode": "inject_message", "target": dest, "board_seq": bseq}
 
@@ -2665,6 +2685,11 @@ def wake_member(
             return {"ok": False, "error": "message is required for action='steer'"}
         if not child_session and not subagent_id:
             return {"ok": False, "error": f"target {target!r} has no active session or subagent_id to steer"}
+        if child_session and hasattr(_bus, "escalation_resolve_for_session"):
+            with contextlib.suppress(Exception):
+                _bus.escalation_resolve_for_session(
+                    conn, scope_id, child_session, str(scope_row.get("owner_session") or "coordinator")
+                )
         msg_id = 0
         if child_session:
             msg_res = _bus.post_msg(
@@ -2731,6 +2756,11 @@ def wake_member(
         }
 
     if act in ("wake", "continue"):
+        if child_session and hasattr(_bus, "escalation_resolve_for_session"):
+            with contextlib.suppress(Exception):
+                _bus.escalation_resolve_for_session(
+                    conn, scope_id, child_session, str(scope_row.get("owner_session") or "coordinator")
+                )
         m_row = _bus.member_row(conn, scope_id, child_session) if child_session else None
         p_ag = _resolve_live_parent_agent(ctx, root_swarm_id)
         if m_row is not None and (_can_persistent_resume(p_ag, m_row, allow_stand_in=True) or not (ctx is not None and hasattr(ctx, "dispatch_tool"))):
@@ -3338,6 +3368,33 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     # 3. Check if all steps in scope are terminal (done/skipped) using atomic CAS helpers
     steps = _steps_in_scope(conn, scope_id)
     open_steps = [s for s in steps if s.get("status") not in ("done", "skipped")]
+    if open_steps and steps and scope.get("state") == "open" and not scope.get("closed_ts"):
+        worker_steps = [
+            s for s in steps if str(s.get("role_profile") or "").strip().lower() not in ("coordinator", "lead")
+        ]
+        if worker_steps and all(
+            str(s.get("status") or "").lower() in ("done", "skipped", "failed") for s in worker_steps
+        ):
+            coord_row = conn.execute(
+                "SELECT role_name, child_session, state FROM roster "
+                "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+                "ORDER BY started_ts ASC LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            if coord_row is not None and str(coord_row["state"] or "").lower() in ("waiting", "idle", "sleeping"):
+                coord_cs = str(coord_row["child_session"] or "")
+                if coord_cs and coord_cs != str(step.get("child_session") or ""):
+                    cname = str(coord_row["role_name"] or "coordinator")
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        coord_cs,
+                        f"@{cname} All worker steps are now terminal; please verify, retire finished teammates, and submit final [done] to @primary.",
+                        ctx=ctx,
+                        audience="coordinator",
+                        by_session=str(step.get("child_session") or ""),
+                    )
     if not open_steps and steps:
         if tier in ("B", "C") and _scope_needs_refinery(conn, scope_id):
             claim_ref_fn = getattr(_bus, "scope_claim_refinery", None)
