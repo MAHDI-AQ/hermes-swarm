@@ -287,11 +287,11 @@ def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
             session_id="coord_cap",
         )
     )
-    # Free 1 slot so verifier spawn runs
+    # Free 1 slot so verifier spawn runs (read_only=True keeps allowed_paths=[] and review_paths populated)
     bus.roster_retire(conn, sid, "w_6", fail_waiting=False)
     sp_v = json.loads(
         tools.hive_spawn(
-            {"scope_id": sid, "name": "ver-ro", "role_profile": "verifier", "goal": "Verify", "allowed_paths": ["tools/verify/**"]},
+            {"scope_id": sid, "name": "ver-ro", "role_profile": "verifier", "goal": "Verify", "allowed_paths": ["tools/verify/**"], "read_only": True},
             session_id="coord_cap",
         )
     )
@@ -299,6 +299,19 @@ def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
     v_step = conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_v["step_id"],)).fetchone()
     v_wp = json.loads(v_step["work_packet_json"])
     assert v_wp.get("allowed_paths") == [] and "tools/verify/**" in (v_wp.get("review_paths") or [])
+
+    # Scoped verifier without read_only=True empowers scoped report writing
+    ver_cs = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='ver-ro'", (sid,)).fetchone()[0]
+    bus.roster_retire(conn, sid, ver_cs, fail_waiting=False)
+    sp_vw = json.loads(
+        tools.hive_spawn(
+            {"scope_id": sid, "name": "ver-rw", "role_profile": "verifier", "goal": "Write report", "allowed_paths": ["docs/AUDIT.md"]},
+            session_id="coord_cap",
+        )
+    )
+    assert sp_vw["ok"] is True
+    vw_wp = json.loads(conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_vw["step_id"],)).fetchone()["work_packet_json"])
+    assert vw_wp.get("allowed_paths") == ["docs/AUDIT.md"]
 
     # 3. Coordinator blocked from delegate_task and sleep 60
     b_del = ctx.hooks["pre_tool_call"](tool_name="delegate_task", args={"goal": "rogue"}, session_id="coord_cap")
@@ -366,5 +379,5 @@ def test_v72_live_activity_engine_telemetry_and_ws_endpoint(v72_env):
 
     with client.websocket_connect(f"/ws?viewer=prim_lv&swarm={sid}") as ws_ok:
         frame = ws_ok.receive_json()
-        assert frame["type"] == "state"
-        assert "rev" in frame and frame["live_rev"] >= rev_after
+        assert frame["type"] == "hello"
+        assert "rev" in frame and frame["live_rev"] >= rev_after and "state" in frame

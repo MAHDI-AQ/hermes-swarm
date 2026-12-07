@@ -1,32 +1,40 @@
-"""hermes-swarm v7.1: hooks, role/claim/verify gates, telemetry, and runtime wiring.
+"""hermes-swarm v8.0: hooks, role/claim/verify gates, telemetry, event bridge, and runtime wiring.
 
 Wires the 8 flat ``hive_*`` tools across ``swarm-leaf`` / ``swarm-collab`` /
 ``swarm-manage``, registers the KV-cache-safe system prompt section (empty for
-subagent leaves), registers the ``hermes-swarm`` ``DelegationProvider``, exposes
-``LIVE_TELEMETRY`` / ``get_live_telemetry(root_swarm_id)``, and enforces
-non-bypassable runtime gates via Hermes lifecycle hooks:
+subagent leaves and non-swarm sessions), registers the ``hermes-swarm``
+``DelegationProvider``, exposes ``LIVE_TELEMETRY`` / ``get_live_telemetry(root_swarm_id)``
+and ``LIVE_ACTIVITY`` / ``get_live_activity_snapshot()``, bridges live activity
+and telemetry deltas to ``event_hub.EVENT_HUB``, and enforces non-bypassable runtime
+gates via Hermes lifecycle hooks:
 
 1. ``subagent_start`` — atomic CAS step claim, placeholder promotion / resume
-   wake, and best-effort ``allowed_paths`` claim re-acquisition.
+   wake, step/reservation policy preservation, and ``allowed_paths`` claims.
 2. ``subagent_stop`` — flush pending evidence, exact-once steer ticket drain,
-   persistent ``waiting``/``error`` park with claim release + unread tail-drain
-   wake, crash-to-coordinator/primary auto-escalation, and ``ephemeral=1`` retire.
-3. ``pre_tool_call`` — loop-entropy circuit breaker, tree budget ceiling on
-   ``delegate_task``, table-driven ``ROLE_PROFILES`` write/shell/path-glob
-   enforcement, and write-only prefix claim conflict checks (skipping ``hive_*``).
+   closing/closed guard, persistent ``waiting``/``error`` park with claim
+   release + unread tail-drain wake, and ``ephemeral=1`` retire.
+3. ``pre_tool_call`` — ``tool_call`` envelope repair + single-count telemetry,
+   loop-entropy circuit breaker, Layer-3 opt-in guard, Primary Iron Wall,
+   table-driven ``policies.resolve_effective_write_policy`` write/shell/glob
+   enforcement, and write-only prefix claim conflicts (skipping ``hive_*``).
 4. ``transform_terminal_output`` — capture true subprocess ``returncode`` in RAM
    without mutating ``output`` (KV-cache safe).
 5. ``post_tool_call`` — correlate terminal exit codes, reject spoof commands,
    record ``git_tree_sha``-bound evidence per turn/attempt, invalidate evidence
    on writes/mutating shell, and update circuit breaker failure streaks.
-6. ``pre_verify`` — block unverified/unsubmitted mutating coder/documenter turns
-   across Wave 1 and Wave 2+ ``@mention`` fix turns.
-7. ``pre_llm_call`` — 100% KV-cache safe (zero DB writes, zero wake counters):
-   lazy root-owner rebind + 1-shot compaction recovery / queued steer digest.
+6. ``pre_verify`` — enforce current-tree evidence (when required by role or
+   ``acceptance_cmd``) and ``hive_submit`` on mutating turns.
+7. ``pre_llm_call`` — 100% KV-cache safe (zero DB writes on normal turns):
+   stale notice veto, root-owner rebind + restart pending-wake replay, and
+   1-shot compaction recovery merged cleanly with pending ``steer`` digests.
 8. ``post_api_request`` & ``api_request_error`` — aggregate live tokens, cache
-   hits, API calls, and 429 rate limits in ``LIVE_TELEMETRY`` keyed canonically.
+   hits, API calls, real estimated ``cost_usd``, and 429s in ``LIVE_TELEMETRY``.
 9. ``post_compaction`` — update ``tip_session_id`` aliasing and snapshot scope,
    vision anchor, plan, active steps, and open claims into 1-shot rearm buffer.
+10. Safe lifecycle & live-activity observers (never registering global
+    ``on_stream_*``): ``pre_api_request``, ``post_llm_call``, ``on_session_end``,
+    ``agent_loop_stopped``, ``on_interim_message``, ``on_session_reset``,
+    ``pre_approval_request``, and ``post_approval_response``.
 
 Fail-open everywhere on non-gate observer paths: hook exceptions are logged and
 never crash the agent loop.
@@ -43,21 +51,23 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import bus as _bus
+from . import event_hub as _event_hub
+from . import policies as _policies
 from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "7.2.2"
+VERSION = "8.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -82,29 +92,6 @@ WRITE_TOOLS = frozenset(
 )
 _WRITE_ARG_KEYS = ("file_path", "path", "notebook_path", "target", "destination", "source")
 
-# Fallback role table used only if loop_driver is unavailable during isolated import.
-@dataclass(frozen=True)
-class _FallbackRoleProfile:
-    allowed_toolsets: tuple[str, ...]
-    allow_write: bool
-    allow_mutating_shell: bool
-    allowed_path_globs: tuple[str, ...] = ()
-    default_model_tier: str = "standard"
-    max_attempts: int = 2
-    ephemeral: bool = False
-
-
-_FALLBACK_ROLE_PROFILES: dict[str, _FallbackRoleProfile] = {
-    "coordinator": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"), False, False, (), "strong", 2, False),
-    "lead": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"), False, False, (), "strong", 2, False),
-    "briefer": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "file", "terminal"), False, False, (), "fast", 2, False),
-    "coder": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "file", "terminal"), True, True, (), "standard", 2, False),
-    "documenter": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "file", "terminal"), True, True, ("docs/**", "*.md"), "standard", 2, False),
-    "verifier": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "file", "terminal"), False, False, (), "strong", 2, False),
-    "refinery": _FallbackRoleProfile(("swarm-leaf", "swarm-collab", "file", "terminal"), True, True, (), "standard", 2, False),
-}
-
-_LEAF_ROLES = frozenset({"briefer", "librarian", "coder", "documenter", "verifier", "refinery"})
 _GENERIC_ROLES = frozenset(
     {
         "leaf",
@@ -140,18 +127,6 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _SWARM_REF_RE = re.compile(r"^[A-Za-z0-9_:-]{2,96}$")
 
-# Mutating terminal detection: strip safe fd-duplication (e.g. 2>&1) first so
-# read-only verification commands like `pytest 2>&1` are never blocked.
-_FD_DUP_RE = re.compile(
-    r"(?:\d+)?>>?(?:&\d+|\s*(?:/dev/null|\$null|NUL)(?=$|[\s;|&)]))",
-    re.IGNORECASE,
-)
-_CMP_ARROW_RE = re.compile(r"(?:>=|<=|->)")
-_REDIRECT_RE = re.compile(r"(?:^|[^&>=-])>>?(?![=&]|\s*&\d)")
-_PYTHON_CODE_ARG_RE = re.compile(
-    r"((?:^|[\s;|&(])(?:python(?:\d+(?:\.\d+)*)?|py)\s+(?:-\w+\s+)*-c\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')",
-    re.IGNORECASE | re.DOTALL,
-)
 _SHELL_TOOLS = frozenset({"terminal", "bash", "execute_code", "process_manage"})
 _BUS_WRITE_API_RE = re.compile(
     r"\b(?:evidence_record|evidence_invalidate|verdict_record|step_submit|"
@@ -217,8 +192,15 @@ _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 _PYTHON_INLINE_RE = re.compile(
-    r"(?:^|[\s;|&(])(?:python(?:\d+(?:\.\d+)*)?|py)\s+(?:-\w+\s+)*-c\b", re.IGNORECASE
+    r"(?:^|[\s;|&(])(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?\s+(?:-\S+\s+)*(?:-c|-(?=\s|$))",
+    re.IGNORECASE,
 )
+_NODE_INLINE_RE = re.compile(
+    r"(?:^|[\s;|&(])node(?:\.exe)?\s+(?:-\S+\s+)*(?:-e|--eval|-p|--print|-(?=\s|$))",
+    re.IGNORECASE,
+)
+_HEREDOC_START_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]{0,63})\1")
+_NULL_REDIR_RE = re.compile(r"^(?:/dev/null|\$null|nul)$", re.IGNORECASE)
 _PYTHON_MUTATION_INDICATORS: tuple[str, ...] = (
     "write_text",
     "write_bytes",
@@ -237,12 +219,32 @@ _PYTHON_MUTATION_INDICATORS: tuple[str, ...] = (
     "makedirs",
     "rmdir",
 )
+_JS_MUTATION_INDICATORS: tuple[str, ...] = (
+    "writefilesync",
+    "appendfilesync",
+    "fs.write",
+    "fs.promises.write",
+    "fspromises.write",
+    "createwritestream",
+    "unlinksync",
+    "rmsync",
+    "rmdirsync",
+    "mkdirsync",
+    "renamesync",
+    "copyfilesync",
+    "chmodsync",
+    "truncatesync",
+    "bun.write",
+    "deno.write",
+    "child_process",
+    "execsync",
+    "spawnsync",
+)
 _PY_WRITE_OPEN_RE = re.compile(
     r"\bopen\s*\([^)]*(?:,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|mode\s*=\s*['\"][^'\"]*[wax+])",
     re.IGNORECASE,
 )
 
-_REDIRECT_TARGET_RE = re.compile(r"(?:^|[^&>=-])>>?\s*[\"']?([^\s\"';|&>]+)[\"']?")
 _SPOOF_PREFIX_RE = re.compile(r"^\s*(?:echo|printf|write-output|true|:)(?:\s|$)", re.IGNORECASE)
 _SPOOF_FRAGMENT_RE = re.compile(
     r"(?:--help|--collect-only|--version|\|\|\s*true\b|\|\|\s*:\b|\|\s*true\b|;\s*true\b|(?:;\s*|\|\|\s*)exit\s+0\b)",
@@ -303,6 +305,22 @@ _OPT_IN_LOCK = threading.Lock()
 _LIVE_LLM_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _SWARM_OPT_IN_SESSIONS: OrderedDict[str, float] = OrderedDict()
 
+_SESSION_COORDS_LOCK = threading.Lock()
+_SESSION_COORDS: OrderedDict[str, tuple[str, str]] = OrderedDict()
+_SESSION_KEY_TO_IDS: dict[str, set[str]] = {}
+
+_NON_SWARM_LOCK = threading.Lock()
+_NON_SWARM_SEEN: OrderedDict[tuple[str, str], tuple[float, tuple[int, int]]] = OrderedDict()
+_NON_SWARM_TTL_SECONDS = 10.0
+
+_TOOL_CALL_LOCK = threading.Lock()
+_TOOL_CALL_COUNTED: OrderedDict[tuple[str, str], float] = OrderedDict()
+_TOOL_CALL_INNER: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+_REPLAY_LOCK = threading.Lock()
+_REPLAY_COOLDOWN: dict[str, float] = {}
+_REPLAY_COOLDOWN_SECONDS = 2.0
+
 
 def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
     raw = _coerce_text(text, 4000).strip()
@@ -329,6 +347,135 @@ def mark_swarm_opt_in(session_id: str) -> None:
         _SWARM_OPT_IN_SESSIONS.move_to_end(sid)
         while len(_SWARM_OPT_IN_SESSIONS) > _TELEMETRY_CAP:
             _SWARM_OPT_IN_SESSIONS.popitem(last=False)
+    _clear_non_swarm_seen(sid)
+
+
+def _clear_opt_in(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _OPT_IN_LOCK:
+        for sid in sids:
+            _SWARM_OPT_IN_SESSIONS.pop(sid, None)
+            _LIVE_LLM_SESSIONS.pop(sid, None)
+
+
+def _clear_non_swarm_seen(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _NON_SWARM_LOCK:
+        for k in [k for k in _NON_SWARM_SEEN if k[1] in sids]:
+            _NON_SWARM_SEEN.pop(k, None)
+
+
+def _record_session_key_binding(session_id: str, session_key: str = "") -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    skey = str(session_key or "").strip() or _read_session_env("HERMES_SESSION_KEY")
+    if not skey:
+        return
+    with _SESSION_COORDS_LOCK:
+        bucket = _SESSION_KEY_TO_IDS.setdefault(skey, set())
+        bucket.add(sid)
+        if len(_SESSION_KEY_TO_IDS) > _TELEMETRY_CAP:
+            oldest = next(iter(_SESSION_KEY_TO_IDS))
+            if oldest != skey:
+                _SESSION_KEY_TO_IDS.pop(oldest, None)
+
+
+def _sessions_for_key_or_id(session_key: str = "", session_id: str = "", *extra_ids: str) -> list[str]:
+    out: list[str] = []
+    for raw in (session_id, *extra_ids):
+        sid = str(raw or "").strip()
+        if sid and sid not in out:
+            out.append(sid)
+    skey = str(session_key or "").strip()
+    if skey:
+        with _SESSION_COORDS_LOCK:
+            mapped = list(_SESSION_KEY_TO_IDS.get(skey, ()))
+        for item in mapped:
+            if item and item not in out:
+                out.append(item)
+        if skey not in out:
+            if skey in _SESSION_COORDS or skey in LIVE_ACTIVITY or skey in _event_hub.LIVE_MEMBER_STREAM:
+                out.append(skey)
+    return out
+
+
+def _is_opted_in_ram(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _SWARM_OPT_IN_SESSIONS
+
+
+def _session_coords_set(session_id: str, root_swarm_id: str, scope_id: str) -> None:
+    sid = str(session_id or "").strip()
+    root_id = str(root_swarm_id or scope_id or "").strip()
+    sc_id = str(scope_id or root_id or "").strip()
+    if not sid or not (root_id or sc_id):
+        return
+    canon = _tip_alias_get(sid) or sid
+    with _SESSION_COORDS_LOCK:
+        for target in dict.fromkeys((sid, canon)):
+            _SESSION_COORDS[target] = (root_id, sc_id)
+            _SESSION_COORDS.move_to_end(target)
+        while len(_SESSION_COORDS) > _TELEMETRY_CAP:
+            _SESSION_COORDS.popitem(last=False)
+    _clear_non_swarm_seen(sid, canon)
+
+
+def _session_coords_get(session_id: str) -> tuple[str, str] | None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    canon = _tip_alias_get(sid) or sid
+    with _SESSION_COORDS_LOCK:
+        return _SESSION_COORDS.get(canon) or _SESSION_COORDS.get(sid)
+
+
+def _mark_tool_call_counted(session_id: str, tool_call_id: str) -> bool:
+    """Return True if this pre_tool_call invocation should bump tool_calls (dedupes bridged tool_call)."""
+    if not tool_call_id:
+        return True
+    canon = _tip_alias_get(session_id) or session_id
+    key = (canon, str(tool_call_id))
+    now = time.monotonic()
+    with _TOOL_CALL_LOCK:
+        prev = _TOOL_CALL_COUNTED.get(key)
+        if prev is not None and (now - prev) < _TERMINAL_TTL_SECONDS:
+            return False
+        _TOOL_CALL_COUNTED[key] = now
+        _TOOL_CALL_COUNTED.move_to_end(key)
+        while len(_TOOL_CALL_COUNTED) > _TERMINAL_CAP:
+            _TOOL_CALL_COUNTED.popitem(last=False)
+    return True
+
+
+def _remember_tool_call_inner(session_id: str, tool_call_id: str, inner_name: str) -> None:
+    if not session_id or not tool_call_id or not inner_name:
+        return
+    canon = _tip_alias_get(session_id) or session_id
+    key = (canon, str(tool_call_id))
+    with _TOOL_CALL_LOCK:
+        _TOOL_CALL_INNER[key] = str(inner_name)
+        _TOOL_CALL_INNER.move_to_end(key)
+        while len(_TOOL_CALL_INNER) > _TERMINAL_CAP:
+            _TOOL_CALL_INNER.popitem(last=False)
+
+
+def _take_tool_call_inner(session_id: str, tool_call_id: str) -> str:
+    if not session_id or not tool_call_id:
+        return ""
+    canon = _tip_alias_get(session_id) or session_id
+    with _TOOL_CALL_LOCK:
+        val = _TOOL_CALL_INNER.pop((canon, str(tool_call_id)), "")
+        if not val and canon != session_id:
+            val = _TOOL_CALL_INNER.pop((session_id, str(tool_call_id)), "")
+        return val
 
 
 def _record_live_llm_session(session_id: str) -> None:
@@ -376,7 +523,7 @@ def is_swarm_opt_in_allowed(
         opted_in = sid in _SWARM_OPT_IN_SESSIONS
     if not is_live or opted_in:
         return True, ""
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is not None:
         try:
             sc_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
@@ -390,7 +537,7 @@ def is_swarm_opt_in_allowed(
                 ):
                     return True, ""
         finally:
-            _close_conn(conn)
+            _close_conn(conn, force_close=must_close)
     return False, _OPT_IN_BLOCK_MSG
 
 
@@ -421,6 +568,8 @@ def _set_live_activity(
     label: str,
     detail: str = "",
     tool: str = "",
+    root_swarm_id: str = "",
+    scope_id: str = "",
 ) -> None:
     if not session_id:
         return
@@ -439,9 +588,23 @@ def _set_live_activity(
             LIVE_ACTIVITY.pop(oldest, None)
         LIVE_ACTIVITY[canon] = entry
         _LIVE_REV += 1
+        rev = int(_LIVE_REV)
+    coords = (root_swarm_id, scope_id) if (root_swarm_id or scope_id) else _session_coords_get(canon)
+    if coords and (coords[0] or coords[1]):
+        try:
+            _event_hub.EVENT_HUB.publish(
+                "activity.update",
+                root_swarm_id=coords[0],
+                scope_id=coords[1],
+                session_id=canon,
+                payload={"activity": dict(entry), "live_rev": rev},
+            )
+        except Exception:
+            pass
 
 
-def _clear_live_activity(*session_ids: str) -> None:
+def _clear_live_activity(*session_ids: str, reason: str = "") -> None:
+    cleared: list[str] = []
     with LIVE_ACTIVITY_LOCK:
         global _LIVE_REV
         removed = False
@@ -450,11 +613,48 @@ def _clear_live_activity(*session_ids: str) -> None:
                 continue
             if LIVE_ACTIVITY.pop(sid, None) is not None:
                 removed = True
+                cleared.append(sid)
             canon = _tip_alias_get(sid)
             if canon and canon != sid and LIVE_ACTIVITY.pop(canon, None) is not None:
                 removed = True
+                cleared.append(canon)
         if removed:
             _LIVE_REV += 1
+        rev = int(_LIVE_REV)
+    if cleared:
+        seen_pub: set[str] = set()
+        for sid in cleared:
+            canon = _tip_alias_get(sid) or sid
+            if canon in seen_pub:
+                continue
+            seen_pub.add(canon)
+            coords = _session_coords_get(canon) or _session_coords_get(sid)
+            if coords and (coords[0] or coords[1]):
+                try:
+                    _event_hub.EVENT_HUB.publish(
+                        "activity.clear",
+                        root_swarm_id=coords[0],
+                        scope_id=coords[1],
+                        session_id=canon,
+                        payload={"reason": str(reason or ""), "live_rev": rev},
+                    )
+                except Exception:
+                    pass
+
+
+def _publish_telemetry_delta(root_id: str, scope_id: str, step_id: int, session_id: str, rev: int) -> None:
+    if not (root_id or scope_id):
+        return
+    try:
+        _event_hub.EVENT_HUB.publish(
+            "telemetry.delta",
+            root_swarm_id=root_id,
+            scope_id=scope_id,
+            session_id=session_id,
+            payload={"step_id": int(step_id or 0), "live_rev": int(rev)},
+        )
+    except Exception:
+        pass
 
 
 def _unwrap_tool_call(tool_name: str, args: Any) -> tuple[str, dict[str, Any]]:
@@ -532,6 +732,33 @@ def _classify_tool_activity(tool_name: str, args: Any) -> tuple[str, str, str]:
     if tlow in ("hive_inbox", "hive_scope", "hive_claim"):
         return "coord", f"Checking {tlow}", ""
     return "tool", f"Running {tname}"[:48], tname
+
+
+def _tip_alias_clear(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _TIP_ALIAS_LOCK:
+        for k in [k for k, v in _TIP_ALIAS_MAP.items() if k in sids or v in sids]:
+            _TIP_ALIAS_MAP.pop(k, None)
+
+
+def _clear_seen_steers(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _SEEN_STEER_LOCK:
+        for k in [k for k in _SEEN_STEERS if k[0] in sids]:
+            _SEEN_STEERS.pop(k, None)
+
+
+def _clear_rearm(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _REARM_LOCK:
+        for sid in sids:
+            _REARM.pop(sid, None)
 
 
 def _tip_alias_set(tip_sid: str, canonical_sid: str) -> None:
@@ -617,7 +844,7 @@ def _collect_live_active_sessions() -> set[str]:
     try:
         ld = _loop_driver()
         runners = getattr(ld, "_ACTIVE_RUNNERS", None) if ld is not None else None
-        lock = getattr(ld, "_RUNNER_LOCK", None) if ld is not None else None
+        lock = getattr(ld, "_RUNNERS_LOCK", None) if ld is not None else None
         if isinstance(runners, Mapping):
             if lock is not None:
                 with lock:
@@ -683,7 +910,7 @@ def _reconcile_on_boot() -> None:
         if db in _BOOT_RECONCILED_DBS:
             return
         _BOOT_RECONCILED_DBS.add(db)
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is None:
         return
     try:
@@ -700,7 +927,7 @@ def _reconcile_on_boot() -> None:
     except Exception as exc:
         logger.warning("hermes-swarm boot reconciliation failed: %s", exc)
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 def _shutdown_runtime() -> None:
@@ -728,9 +955,85 @@ def _loop_driver():
 
 
 def _role_profiles() -> dict[str, Any]:
-    ld = _loop_driver()
-    profiles = getattr(ld, "ROLE_PROFILES", None) if ld is not None else None
-    return profiles if isinstance(profiles, Mapping) else _FALLBACK_ROLE_PROFILES
+    return _policies.ROLE_PROFILES
+
+
+def _run_write(conn: Any, fn: Any) -> Any:
+    """Serialize SQLite write closures via bus._run_immediate when available."""
+    run_imm = getattr(_bus, "_run_immediate", None)
+    if callable(run_imm):
+        return run_imm(conn, fn)
+    res = fn()
+    conn.commit()
+    return res
+
+
+def _db_file_sig(db_path_str: str) -> tuple[int, int]:
+    """Return (db_mtime_ns, wal_mtime_ns) cleanly without creating missing files."""
+    if not db_path_str or db_path_str.startswith("file:") or ":memory:" in db_path_str:
+        return (0, 0)
+    try:
+        db_mt = os.stat(db_path_str).st_mtime_ns
+    except OSError:
+        db_mt = 0
+    try:
+        wal_mt = os.stat(db_path_str + "-wal").st_mtime_ns
+    except OSError:
+        wal_mt = 0
+    return (db_mt, wal_mt)
+
+
+def _mark_non_swarm_seen(db_key: str, sid: str, now: float, db_sig: tuple[int, int]) -> None:
+    with _NON_SWARM_LOCK:
+        _NON_SWARM_SEEN[(db_key, sid)] = (now, db_sig)
+        _NON_SWARM_SEEN.move_to_end((db_key, sid))
+        while len(_NON_SWARM_SEEN) > _TELEMETRY_CAP:
+            _NON_SWARM_SEEN.popitem(last=False)
+
+
+def _resolve_swarm_coords(session_id: str) -> tuple[str, str] | None:
+    """Resolve (root_swarm_id, scope_id) for active swarm sessions; fast RAM cache + mtime-validated negative cache."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    cached = _session_coords_get(sid)
+    if cached is not None:
+        return cached
+    try:
+        db_key = _db_path()
+    except Exception:
+        db_key = ""
+    if _open is _DEFAULT_OPEN and db_key and not db_key.startswith("file:") and ":memory:" not in db_key and not os.path.exists(db_key):
+        return None
+    db_sig = _db_file_sig(db_key)
+    now = time.monotonic()
+    with _NON_SWARM_LOCK:
+        item = _NON_SWARM_SEEN.get((db_key, sid))
+        if item is not None:
+            neg_ts, neg_sig = item
+            if (now - neg_ts) < _NON_SWARM_TTL_SECONDS and neg_sig == db_sig:
+                return None
+    conn, must_close = _open_unpooled()
+    if conn is None:
+        return None
+    try:
+        scope_id = _resolve_scope_for_session(conn, sid) or ""
+        if not scope_id:
+            _mark_non_swarm_seen(db_key, sid, now, db_sig)
+            return None
+        sc = _scope_get(conn, scope_id)
+        if sc is not None and not _is_explicit_swarm_scope(conn, sc):
+            member = _roster_row(conn, scope_id, sid)
+            if member is None:
+                _mark_non_swarm_seen(db_key, sid, now, db_sig)
+                return None
+        root_id = str((sc or {}).get("root_swarm_id") or scope_id)
+        _session_coords_set(sid, root_id, scope_id)
+        return root_id, scope_id
+    except Exception:
+        return None
+    finally:
+        _close_conn(conn, force_close=must_close)
 
 
 def _db_path() -> str:
@@ -850,27 +1153,145 @@ def _terminal_command(args: Any) -> str:
     return ""
 
 
+_FD_DUP_HEAD_RE = re.compile(
+    r"(?:[0-9*]+)?>>?(?:&\d+|\s*(?:/dev/null|\$null|nul)(?=$|[\s;|&)]))",
+    re.IGNORECASE,
+)
+
+
+def _read_shell_word(s: str, pos: int) -> tuple[str, int]:
+    """Read one shell word (unquoted or quoted) starting at pos; returns (unquoted_value, end_pos)."""
+    n = len(s)
+    if pos >= n:
+        return "", pos
+    ch = s[pos]
+    if ch in ("'", '"'):
+        q = ch
+        i = pos + 1
+        buf: list[str] = []
+        while i < n:
+            c = s[i]
+            if q == '"' and c == "\\" and i + 1 < n and s[i + 1] in ('"', "\\"):
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if c == q:
+                return "".join(buf), i + 1
+            buf.append(c)
+            i += 1
+        return "".join(buf), n
+    i = pos
+    while i < n and s[i] not in (" ", "\t", "\r", "\n", ";", "|", "&", ">", ")"):
+        i += 1
+    return s[pos:i], i
+
+
+def _analyze_shell(cmd: str) -> dict[str, Any]:
+    """Parse quoted literals, heredoc bodies, and genuine unquoted output redirects cleanly."""
+    s = str(cmd or "")
+    n = len(s)
+    skel: list[str] = []
+    targets: list[str] = []
+    quoted_literals: list[str] = []
+    heredoc_bodies: list[str] = []
+    pending_heredocs: list[str] = []
+    has_redirect = False
+    i = 0
+
+    while i < n:
+        ch = s[i]
+        if ch == "\n" and pending_heredocs:
+            skel.append(ch)
+            i += 1
+            while pending_heredocs and i < n:
+                delim = pending_heredocs.pop(0)
+                body_lines: list[str] = []
+                while i < n:
+                    nl = s.find("\n", i)
+                    line = s[i:] if nl == -1 else s[i:nl]
+                    i = n if nl == -1 else nl + 1
+                    if line.strip() == delim:
+                        break
+                    body_lines.append(line)
+                if body_lines:
+                    heredoc_bodies.append("\n".join(body_lines))
+            continue
+
+        if ch in ("'", '"'):
+            val, end = _read_shell_word(s, i)
+            quoted_literals.append(val)
+            skel.append(" ")
+            i = end
+            continue
+
+        if s[i : i + 2] == "<<" and not s[i : i + 3] == "<<<":
+            m_hd = _HEREDOC_START_RE.match(s, i)
+            if m_hd:
+                pending_heredocs.append(m_hd.group(2))
+                skel.append(s[i : m_hd.end()])
+                i = m_hd.end()
+                continue
+
+        if s[i : i + 2] in (">=", "<=", "->", "=>"):
+            skel.append("  ")
+            i += 2
+            continue
+
+        m_fd = _FD_DUP_HEAD_RE.match(s, i)
+        if m_fd:
+            skel.append(" ")
+            i = m_fd.end()
+            continue
+
+        if ch == ">":
+            j = i + 2 if s[i : i + 2] == ">>" else i + 1
+            while j < n and s[j] in (" ", "\t"):
+                j += 1
+            raw_tok, end_tok = _read_shell_word(s, j)
+            skel.append(s[i:end_tok])
+            has_redirect = True
+            clean_tok = raw_tok.strip()
+            if clean_tok and not _NULL_REDIR_RE.match(clean_tok):
+                targets.append(clean_tok)
+            i = end_tok
+            continue
+
+        skel.append(ch)
+        i += 1
+
+    return {
+        "skeleton": "".join(skel),
+        "targets": list(dict.fromkeys(targets)),
+        "quoted_literals": quoted_literals,
+        "heredoc_bodies": heredoc_bodies,
+        "has_redirect": has_redirect,
+    }
+
+
 def _scrub_shell_for_redirects(cmd: str) -> str:
-    """Strip fd-dups, comparison/arrow operators, and inline python -c literals."""
-    scrubbed = _PYTHON_CODE_ARG_RE.sub(r"\1''", cmd)
-    scrubbed = _FD_DUP_RE.sub(" ", scrubbed)
-    return _CMP_ARROW_RE.sub("  ", scrubbed)
+    """Return unquoted/non-heredoc shell skeleton with fd-dups & comparisons neutralized."""
+    return _analyze_shell(cmd)["skeleton"]
 
 
 def _is_mutating_terminal(args: Any) -> bool:
     cmd = _terminal_command(args)
     if not cmd:
         return False
-    scrubbed = _CMP_ARROW_RE.sub("  ", _FD_DUP_RE.sub(" ", cmd))
-    if _REDIRECT_RE.search(_scrub_shell_for_redirects(cmd)):
+    analyzed = _analyze_shell(cmd)
+    if analyzed["has_redirect"]:
         return True
-    if any(pat.search(scrubbed) for pat in _MUTATING_SHELL_PATTERNS):
+    skel = analyzed["skeleton"]
+    if any(pat.search(skel) for pat in _MUTATING_SHELL_PATTERNS):
         return True
-    if _PYTHON_INLINE_RE.search(scrubbed):
-        if _PY_WRITE_OPEN_RE.search(scrubbed):
+    inline_blob = "\n".join([*analyzed["quoted_literals"], *analyzed["heredoc_bodies"], skel])
+    if _PYTHON_INLINE_RE.search(skel):
+        if _PY_WRITE_OPEN_RE.search(inline_blob):
             return True
-        low = scrubbed.lower()
+        low = inline_blob.lower()
         return any(ind in low for ind in _PYTHON_MUTATION_INDICATORS)
+    if _NODE_INLINE_RE.search(skel):
+        low = inline_blob.lower()
+        return any(ind in low for ind in _JS_MUTATION_INDICATORS)
     return False
 
 
@@ -878,9 +1299,7 @@ def _terminal_target_paths(args: Any) -> list[str]:
     cmd = _terminal_command(args)
     if not cmd:
         return []
-    scrubbed = _scrub_shell_for_redirects(cmd)
-    targets = [m.group(1).strip() for m in _REDIRECT_TARGET_RE.finditer(scrubbed) if m.group(1).strip()]
-    return list(dict.fromkeys(t for t in targets if t not in ("/dev/null", "nul", "NUL")))
+    return list(_analyze_shell(cmd)["targets"])
 
 
 def _is_bus_tamper(cmd: str) -> bool:
@@ -1160,23 +1579,46 @@ def _effective_turn_epoch(member: Mapping[str, Any] | None, step: Mapping[str, A
     return max(step_att, int((member or {}).get("wake_count") or 0) + 1)
 
 
-def _step_allowed_paths(step: Mapping[str, Any] | None) -> list[str]:
+def _step_work_packet(step: Mapping[str, Any] | None) -> dict[str, Any]:
     if not step:
-        return []
+        return {}
     raw = step.get("work_packet_json")
     if isinstance(raw, str) and raw.strip():
         try:
-            pkt = json.loads(raw)
+            parsed = json.loads(raw)
+            return dict(parsed) if isinstance(parsed, Mapping) else {}
         except Exception:
-            pkt = {}
-    elif isinstance(raw, Mapping):
-        pkt = raw
-    else:
-        pkt = {}
+            return {}
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    return {}
+
+
+def _step_allowed_paths(step: Mapping[str, Any] | None) -> list[str]:
+    pkt = _step_work_packet(step)
     paths = pkt.get("allowed_paths")
     if isinstance(paths, list):
         return [str(p).strip() for p in paths if str(p).strip()]
     return []
+
+
+def _step_or_roster_read_only(step: Mapping[str, Any] | None, member: Mapping[str, Any] | None) -> bool | None:
+    pkt = _step_work_packet(step)
+    if isinstance(pkt.get("read_only"), bool):
+        return pkt["read_only"]
+    if isinstance(member, Mapping) and isinstance(member.get("read_only"), bool):
+        return member["read_only"]
+    return None
+
+
+def _step_acceptance_cmd(step: Mapping[str, Any] | None) -> str:
+    if not step:
+        return ""
+    ev_cmd = str(step.get("evidence_cmd") or "").strip()
+    if ev_cmd:
+        return ev_cmd
+    pkt = _step_work_packet(step)
+    return str(pkt.get("acceptance_cmd") or pkt.get("evidence_cmd") or "").strip()
 
 
 def _session_or_process_cwd(args: Any = None) -> str:
@@ -1407,36 +1849,23 @@ def _flush_pending_evidence(conn: Any, session_id: str) -> None:
 # ── Lifecycle hooks: subagent_start / subagent_stop ──────────────────────────
 
 
-def _infer_role_profile(declared: str, spawner_exists: bool) -> str:
+_LEGACY_ROLE_HINTS: dict[str, str] = {
+    "impl": "coder",
+    "dev": "coder",
+    "programmer": "coder",
+    "author": "coder",
+    "fixer": "coder",
+    "review": "verifier",
+}
+
+
+def _infer_role_profile(declared: str, spawner_exists: bool = True) -> str:
     low = (declared or "").strip().lower()
-    if low in ("orchestrator", "coordinator", "cto"):
-        return "coordinator"
-    if low in ("lead", "manager", "supervisor", "sub-coordinator"):
-        return "lead"
-    if low in (
-        "briefer",
-        "librarian",
-        "researcher",
-        "architect",
-        "strategist",
-        "analyst",
-        "planner",
-        "scout",
-        "explorer",
-        "reader",
-    ):
-        return "briefer"
-    if low in ("judge", "verifier", "review", "reviewer", "auditor", "tester", "qa"):
-        return "verifier"
-    if low in ("documenter", "docs", "writer"):
-        return "documenter"
-    if low in ("refinery", "merger", "integrator"):
-        return "refinery"
-    if low in ("coder", "impl", "implementer", "builder", "developer", "dev", "engineer", "programmer", "author", "fixer"):
+    if not low:
         return "coder"
-    if low in _role_profiles():
-        return low
-    return "briefer" if spawner_exists else "coordinator"
+    if low in _LEGACY_ROLE_HINTS:
+        return _LEGACY_ROLE_HINTS[low]
+    return _policies.resolve_role_profile(low).name
 
 
 def _claim_concrete_allowed_paths(
@@ -1481,7 +1910,7 @@ def _on_subagent_start(
     parent_sid = str(parent_session_id)
     child_sid = str(child_session_id)
     sub_id_str = str(child_subagent_id or "")
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is None:
         return
     try:
@@ -1632,11 +2061,51 @@ def _on_subagent_start(
                 logger.debug("step_claim_cas skipped: %s", exc)
                 step = None
 
+        if step is None:
+            try:
+                if target_step_id:
+                    s_row = conn.execute(
+                        "SELECT * FROM steps WHERE scope_id=? AND step_id=? LIMIT 1",
+                        (scope_id, int(target_step_id)),
+                    ).fetchone()
+                    if s_row is not None:
+                        step = dict(s_row)
+                if step is None and sub_id_str:
+                    s_row = conn.execute(
+                        "SELECT * FROM steps WHERE scope_id=? AND subagent_id=? ORDER BY step_id DESC LIMIT 1",
+                        (scope_id, sub_id_str),
+                    ).fetchone()
+                    if s_row is not None:
+                        step = dict(s_row)
+                if step is None:
+                    step = _step_for_session(conn, scope_id, claim_sid)
+                if step is None and declared:
+                    s_row = conn.execute(
+                        "SELECT * FROM steps WHERE scope_id=? AND status IN ('active','waiting','pending') "
+                        "AND lower(name)=lower(?) AND (child_session IS NULL OR child_session IN ('', ?, ?) "
+                        "OR child_session LIKE 'pending-%') ORDER BY step_id DESC LIMIT 1",
+                        (scope_id, declared, claim_sid, child_sid),
+                    ).fetchone()
+                    if s_row is not None:
+                        step = dict(s_row)
+            except Exception as exc:
+                logger.debug("non-pending step fallback skipped: %s", exc)
+
         if existing_member is None and step and step.get("name"):
             try:
                 ph_row = conn.execute(
                     "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND lower(role_name)=lower(?) LIMIT 1",
                     (scope_id, str(step["name"])),
+                ).fetchone()
+                if ph_row is not None:
+                    existing_member = dict(ph_row)
+            except Exception:
+                pass
+        if existing_member is None and step and str(step.get("subagent_id") or "").strip():
+            try:
+                ph_row = conn.execute(
+                    "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND subagent_id=? LIMIT 1",
+                    (scope_id, str(step["subagent_id"])),
                 ).fetchone()
                 if ph_row is not None:
                     existing_member = dict(ph_row)
@@ -1662,6 +2131,11 @@ def _on_subagent_start(
             (existing_member or {}).get("wake_count") or 0,
             (existing_member or {}).get("last_turn_end_ts") or 0.0,
         )
+        sc_obj = _scope_get(conn, scope_id)
+        root_swarm_id = str((sc_obj or {}).get("root_swarm_id") or scope_id)
+        _session_coords_set(canon_sid, root_swarm_id, scope_id)
+        if child_sid != canon_sid:
+            _session_coords_set(child_sid, root_swarm_id, scope_id)
 
         if step:
             old_holder = f"step:{step['step_id']}"
@@ -1673,21 +2147,25 @@ def _on_subagent_start(
                     logger.debug("claim_transfer failed: %s", exc)
             else:
                 try:
-                    conn.execute(
-                        "UPDATE claims SET holder_session=? WHERE scope_id=? AND holder_session=?",
-                        (canon_sid, scope_id, old_holder),
+                    _run_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE claims SET holder_session=? WHERE scope_id=? AND holder_session=?",
+                            (canon_sid, scope_id, old_holder),
+                        ),
                     )
-                    conn.commit()
                 except Exception as exc:
                     logger.debug("claim transfer fallback failed: %s", exc)
 
         if step and sub_id_str:
             try:
-                conn.execute(
-                    "UPDATE steps SET subagent_id=? WHERE step_id=? AND (subagent_id IS NULL OR subagent_id='')",
-                    (sub_id_str, int(step["step_id"])),
+                _run_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET subagent_id=? WHERE step_id=? AND (subagent_id IS NULL OR subagent_id='')",
+                        (sub_id_str, int(step["step_id"])),
+                    ),
                 )
-                conn.commit()
             except Exception:
                 pass
 
@@ -1698,7 +2176,7 @@ def _on_subagent_start(
             or _infer_role_profile(declared, bool(spawner_row))
         )
         profiles = _role_profiles()
-        profile_obj = profiles.get(role_profile)
+        profile_obj = _policies.resolve_role_profile(role_profile) if role_profile else profiles.get("coder")
         if existing_member is not None and "ephemeral" in existing_member:
             ephemeral = int(bool(existing_member.get("ephemeral")))
         elif kwargs.get("ephemeral") is not None:
@@ -1730,12 +2208,14 @@ def _on_subagent_start(
                         logger.debug("roster_update_tip on wake skipped: %s", exc)
             if str(existing_member.get("state") or "") != "active":
                 try:
-                    conn.execute(
-                        "UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? "
-                        "WHERE scope_id=? AND child_session=? AND state!='retired'",
-                        (time.time(), scope_id, canon_sid),
+                    _run_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? "
+                            "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                            (time.time(), scope_id, canon_sid),
+                        ),
                     )
-                    conn.commit()
                 except Exception as exc:
                     logger.debug("resume state activate skipped: %s", exc)
         else:
@@ -1806,7 +2286,7 @@ def _on_subagent_start(
     except Exception as exc:
         logger.warning("hermes-swarm subagent_start failed: %s", exc)
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 _CRASH_DEPART_STATUSES = frozenset(
@@ -1898,7 +2378,7 @@ def _on_subagent_stop(
     if not child_session_id:
         return
     child_sid = str(child_session_id)
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is None:
         return
     try:
@@ -1910,7 +2390,31 @@ def _on_subagent_stop(
             _flush_pending_evidence(conn, child_sid)
         _clear_failure_streak_for_session(canon_sid, child_sid)
         _turn_mut_clear(canon_sid, child_sid)
-        _clear_live_activity(canon_sid, child_sid)
+        scope = _scope_get(conn, scope_id) if scope_id else None
+        root_swarm_id = str((scope or {}).get("root_swarm_id") or scope_id or "")
+        if scope_id:
+            _session_coords_set(canon_sid, root_swarm_id, scope_id)
+            if child_sid != canon_sid:
+                _session_coords_set(child_sid, root_swarm_id, scope_id)
+        _clear_live_activity(canon_sid, child_sid, reason="subagent_stop")
+        if (
+            scope_id
+            or canon_sid in _event_hub.LIVE_MEMBER_STREAM
+            or child_sid in _event_hub.LIVE_MEMBER_STREAM
+        ):
+            _event_hub.stream_clear(
+                canon_sid,
+                root_swarm_id=root_swarm_id,
+                scope_id=scope_id or "",
+                reason="subagent_stop",
+            )
+            if child_sid != canon_sid and child_sid in _event_hub.LIVE_MEMBER_STREAM:
+                _event_hub.stream_clear(
+                    child_sid,
+                    root_swarm_id=root_swarm_id,
+                    scope_id=scope_id or "",
+                    reason="subagent_stop",
+                )
         if not scope_id:
             return
 
@@ -1944,6 +2448,12 @@ def _on_subagent_stop(
         if cancel_kind not in ("cancel", "retire"):
             cancel_kind = None
 
+        scope_state = str((scope or {}).get("state") or "open").strip().lower()
+        scope_closing_or_closed = bool(
+            scope is not None and (scope_state in ("closing", "closed") or scope.get("closed_ts"))
+        )
+        scope_open = not scope_closing_or_closed
+
         step = _step_for_session(conn, scope_id, canon_sid)
         step_st = str(step.get("status") or "") if step is not None else ""
         role_prof_hint = str((row or {}).get("role_profile") or (step or {}).get("role_profile") or child_role or "").strip().lower()
@@ -1955,7 +2465,7 @@ def _on_subagent_stop(
         )
         crashed = (
             False
-            if (cancel_kind or (is_coord_or_lead_hint and clean_depart))
+            if (scope_closing_or_closed or cancel_kind or (is_coord_or_lead_hint and clean_depart))
             else bool(
                 depart_low in _CRASH_DEPART_STATUSES
                 or step_st == "active"
@@ -1963,16 +2473,18 @@ def _on_subagent_stop(
             )
         )
 
-        if step is not None:
+        if step is not None and not scope_closing_or_closed:
             step_id = int(step["step_id"])
             if cancel_kind:
                 if step_st in ("pending", "active", "waiting"):
-                    conn.execute(
-                        "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) "
-                        "WHERE scope_id=? AND step_id=? AND status IN ('pending', 'active', 'waiting')",
-                        (time.time(), scope_id, step_id),
+                    _run_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) "
+                            "WHERE scope_id=? AND step_id=? AND status IN ('pending', 'active', 'waiting')",
+                            (time.time(), scope_id, step_id),
+                        ),
                     )
-                    conn.commit()
             elif is_coord_or_lead_hint and clean_depart:
                 # Zero-Token Clean Park: coordinator/lead parked intentionally while lanes run; keep step intact.
                 pass
@@ -1985,20 +2497,19 @@ def _on_subagent_stop(
                 elif callable(mark_done_fn):
                     mark_done_fn(conn, scope_id, step_id, status="failed")
                 else:
-                    conn.execute(
-                        "UPDATE steps SET status='failed', ended_ts=COALESCE(ended_ts, ?) "
-                        "WHERE scope_id=? AND step_id=? AND status IN ('active', 'waiting')",
-                        (time.time(), scope_id, step_id),
+                    _run_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET status='failed', ended_ts=COALESCE(ended_ts, ?) "
+                            "WHERE scope_id=? AND step_id=? AND status IN ('active', 'waiting')",
+                            (time.time(), scope_id, step_id),
+                        ),
                     )
-                    conn.commit()
 
-        scope = _scope_get(conn, scope_id)
-        scope_open = bool(scope is None or (str(scope.get("state") or "open") == "open" and not scope.get("closed_ts")))
-        root_swarm_id = str((scope or {}).get("root_swarm_id") or scope_id)
         is_ephemeral = bool(row and int(row.get("ephemeral") or 0) == 1)
         is_retired = bool(row and str(row.get("state") or "") == "retired")
 
-        if cancel_kind:
+        if cancel_kind or scope_closing_or_closed:
             rel_fn = getattr(_bus, "claim_release_all", None)
             if callable(rel_fn):
                 try:
@@ -2006,13 +2517,24 @@ def _on_subagent_stop(
                     if child_sid != canon_sid:
                         rel_fn(conn, scope_id, child_sid)
                 except Exception as exc:
-                    logger.debug("claim_release_all on intentional %s failed: %s", cancel_kind, exc)
+                    logger.debug("claim_release_all on stop failed: %s", exc)
 
         tip_sid = _refresh_tip_session_id(row, child_sid) if (row and not is_ephemeral) else child_sid
         park_res: dict[str, Any] = {"parked": False, "roster": row, "unread_mentions": []}
         park_fn = getattr(_bus, "roster_park", None)
         retire_fn = getattr(_bus, "roster_retire", None)
-        if cancel_kind == "retire":
+        if scope_closing_or_closed:
+            if row and not is_retired:
+                _run_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE roster SET state='retired', pending_wake=0, "
+                        "stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? "
+                        "WHERE scope_id=? AND child_session=?",
+                        (time.time(), time.time(), scope_id, canon_sid),
+                    ),
+                )
+        elif cancel_kind == "retire":
             if row and not is_retired:
                 if callable(retire_fn):
                     try:
@@ -2020,12 +2542,14 @@ def _on_subagent_stop(
                     except TypeError:
                         retire_fn(conn, scope_id, canon_sid, summary=summary or "intentionally retired")
                 else:
-                    conn.execute(
-                        "UPDATE roster SET state='retired', pending_wake=0, stopped_ts=?, last_seen_ts=? "
-                        "WHERE scope_id=? AND child_session=?",
-                        (time.time(), time.time(), scope_id, canon_sid),
+                    _run_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE roster SET state='retired', pending_wake=0, stopped_ts=?, last_seen_ts=? "
+                            "WHERE scope_id=? AND child_session=?",
+                            (time.time(), time.time(), scope_id, canon_sid),
+                        ),
                     )
-                    conn.commit()
         elif row and not is_ephemeral and not is_retired and scope_open and callable(park_fn):
             park_res = park_fn(
                 conn,
@@ -2042,7 +2566,7 @@ def _on_subagent_stop(
             if callable(depart_fn):
                 depart_fn(conn, scope_id, canon_sid, status=status, summary=summary)
 
-        if not cancel_kind and step is not None and not (is_coord_or_lead_hint and clean_depart and step_st == "active"):
+        if not cancel_kind and scope_open and step is not None and not (is_coord_or_lead_hint and clean_depart and step_st == "active"):
             on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
             if callable(on_done):
                 with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
@@ -2168,7 +2692,7 @@ def _on_subagent_stop(
                         logger.debug("coord settle safety-net check skipped: %s", exc)
             return
 
-        if (is_ephemeral or not scope_open) and row_after and not is_retired:
+        if (is_ephemeral or not scope_open) and not scope_closing_or_closed and row_after and not is_retired:
             rel_fn = getattr(_bus, "claim_release_all", None)
             if callable(rel_fn):
                 try:
@@ -2177,11 +2701,13 @@ def _on_subagent_stop(
                     logger.warning("ephemeral claim release failed: %s", exc)
             else:
                 try:
-                    conn.execute(
-                        "DELETE FROM claims WHERE scope_id=? AND holder_session=?",
-                        (scope_id, canon_sid),
+                    _run_write(
+                        conn,
+                        lambda: conn.execute(
+                            "DELETE FROM claims WHERE scope_id=? AND holder_session=?",
+                            (scope_id, canon_sid),
+                        ),
                     )
-                    conn.commit()
                 except Exception as exc:
                     logger.warning("ephemeral claim release SQL fallback failed: %s", exc)
 
@@ -2205,18 +2731,20 @@ def _on_subagent_stop(
                     elif not step_waiting:
                         retire_fn(conn, scope_id, canon_sid, summary="ephemeral leaf departed")
                     else:
-                        conn.execute(
-                            "UPDATE roster SET state='retired', stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? "
-                            "WHERE scope_id=? AND child_session=?",
-                            (time.time(), time.time(), scope_id, canon_sid),
+                        _run_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE roster SET state='retired', stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? "
+                                "WHERE scope_id=? AND child_session=?",
+                                (time.time(), time.time(), scope_id, canon_sid),
+                            ),
                         )
-                        conn.commit()
                 except Exception as exc:
                     logger.warning("auto-retire ephemeral leaf failed: %s", exc)
     except Exception as exc:
         logger.warning("hermes-swarm subagent_stop failed: %s", exc)
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 # ── Pre-tool gate: circuit breaker, budget, role profile, claims ─────────────
@@ -2238,27 +2766,277 @@ def _is_primary_disallowed_shell(cmd: str, args: Any) -> bool:
     return bool(cmd and _PRIMARY_QA_SHELL_RE.search(cmd))
 
 
+_HIVE_TOOL_NAMES = frozenset(
+    {
+        "hive_scope",
+        "hive_spawn",
+        "hive_wake",
+        "hive_submit",
+        "hive_escalate",
+        "hive_inbox",
+        "hive_post",
+        "hive_claim",
+    }
+)
+_WAKE_ACTIONS = frozenset({"wake", "cancel", "retire", "steer", "wait"})
+_SCOPE_ACTIONS = frozenset({"open", "plan", "status", "close"})
+
+
+def _is_swarm_or_opted_in(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        if sid in _SWARM_OPT_IN_SESSIONS:
+            return True
+    return _resolve_swarm_coords(sid) is not None
+
+
+def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: bool = False) -> str:
+    if not isinstance(arg_map, Mapping) or not arg_map:
+        return ""
+    if "role_profile" in arg_map or "objective" in arg_map:
+        return "hive_spawn"
+    if "step_id" in arg_map and any(k in arg_map for k in ("verdict", "evidence_refs", "files_changed", "status")):
+        return "hive_submit"
+    if "question" in arg_map and "tried" in arg_map:
+        return "hive_escalate"
+    act = str(arg_map.get("action") or "").strip().lower()
+    if act in _WAKE_ACTIONS:
+        return "hive_wake"
+    if "since_seq" in arg_map or "channel" in arg_map:
+        return "hive_inbox"
+    if "items" in arg_map and (allow_generic or "scope_id" in arg_map or "ttl_seconds" in arg_map or "action" in arg_map):
+        return "hive_claim"
+    if any(k in arg_map for k in ("tier", "goal", "steps")):
+        return "hive_scope"
+    if act in _SCOPE_ACTIONS and (allow_generic or "scope_id" in arg_map):
+        return "hive_scope"
+    if ("body" in arg_map or "message" in arg_map) and (allow_generic or "to" in arg_map or "scope_id" in arg_map or "kind" in arg_map):
+        return "hive_post"
+    return ""
+
+
+def _parse_json_mapping(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except Exception:
+            pass
+    return None
+
+
+def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict[str, Any] | None:
+    """Repair malformed tool_call envelopes inside active/opted-in swarms or clearly targeting hive_*."""
+    if not isinstance(args, Mapping):
+        return None
+    payload = dict(args)
+    in_swarm = _is_swarm_or_opted_in(session_id)
+    changed = False
+
+    raw_calls = payload.get("calls")
+    calls_list: list[Any] = []
+    if raw_calls is None:
+        flat_name_raw = (
+            payload.get("name")
+            or payload.get("tool")
+            or payload.get("tool_name")
+            or (payload.get("function", {}).get("name") if isinstance(payload.get("function"), Mapping) else payload.get("function"))
+        )
+        flat_name = str(flat_name_raw or "").strip()
+        flat_args_raw = (
+            payload.get("arguments")
+            if "arguments" in payload
+            else (
+                payload.get("args")
+                if "args" in payload
+                else (
+                    payload.get("params")
+                    if "params" in payload
+                    else (payload.get("function", {}).get("arguments") if isinstance(payload.get("function"), Mapping) else None)
+                )
+            )
+        )
+        has_flat_envelope = any(k in payload for k in ("name", "tool", "tool_name", "function", "arguments", "args", "params"))
+        if has_flat_envelope:
+            entry: dict[str, Any] = {}
+            if flat_name:
+                entry["name"] = flat_name
+            if flat_args_raw is not None:
+                entry["arguments"] = flat_args_raw
+            else:
+                extra = {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls")
+                }
+                if extra:
+                    entry["arguments"] = extra
+            calls_list = [entry]
+            changed = True
+        else:
+            if not in_swarm:
+                return None
+            inferred_top = _infer_hive_tool_from_args(payload, allow_generic=True)
+            if not inferred_top:
+                return None
+            calls_list = [{"name": inferred_top, "arguments": dict(payload)}]
+            changed = True
+    else:
+        if isinstance(raw_calls, str):
+            try:
+                parsed_calls = json.loads(raw_calls)
+            except Exception:
+                return None
+            if isinstance(parsed_calls, Mapping):
+                calls_list = [dict(parsed_calls)]
+            elif isinstance(parsed_calls, list):
+                calls_list = list(parsed_calls)
+            else:
+                return None
+            changed = True
+        elif isinstance(raw_calls, Mapping):
+            calls_list = [dict(raw_calls)]
+            changed = True
+        elif isinstance(raw_calls, (list, tuple)):
+            calls_list = list(raw_calls)
+        else:
+            return None
+
+    if not calls_list:
+        return None
+
+    normalized: list[dict[str, Any]] = []
+    targets_hive = False
+    for raw_item in calls_list:
+        if isinstance(raw_item, str):
+            parsed_item = _parse_json_mapping(raw_item)
+            if parsed_item is None:
+                return None
+            item = parsed_item
+            changed = True
+        elif isinstance(raw_item, Mapping):
+            item = dict(raw_item)
+        else:
+            return None
+
+        fn_obj = item.get("function")
+        if isinstance(fn_obj, Mapping):
+            item.pop("function", None)
+            if not str(item.get("name") or "").strip() and fn_obj.get("name"):
+                item["name"] = str(fn_obj.get("name") or "").strip()
+            if item.get("arguments") is None and "arguments" in fn_obj:
+                item["arguments"] = fn_obj.get("arguments")
+            changed = True
+
+        name = str(item.get("name") or "").strip()
+        if not name:
+            for alias_k in ("tool", "tool_name", "function"):
+                alias_val = item.pop(alias_k, None)
+                if isinstance(alias_val, str) and alias_val.strip():
+                    name = alias_val.strip()
+                    changed = True
+                    break
+
+        raw_arg = item.get("arguments")
+        if raw_arg is None:
+            for arg_alias in ("args", "params"):
+                if arg_alias in item:
+                    raw_arg = item.pop(arg_alias)
+                    changed = True
+                    break
+
+        arg_map = _parse_json_mapping(raw_arg)
+        if arg_map is None and raw_arg is None:
+            extra_fields = {
+                k: v
+                for k, v in item.items()
+                if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params")
+            }
+            if extra_fields and (name in _HIVE_TOOL_NAMES or (in_swarm and _infer_hive_tool_from_args(extra_fields, allow_generic=True))):
+                arg_map = extra_fields
+                raw_arg = extra_fields
+                changed = True
+
+        if not name and arg_map is not None and in_swarm:
+            inferred = _infer_hive_tool_from_args(arg_map, allow_generic=True)
+            if inferred:
+                name = inferred
+                changed = True
+
+        if name.startswith("hive_") or name in _HIVE_TOOL_NAMES:
+            targets_hive = True
+
+        out_entry: dict[str, Any] = {}
+        if name:
+            out_entry["name"] = name
+        if arg_map is not None:
+            out_entry["arguments"] = arg_map
+        elif raw_arg is not None:
+            out_entry["arguments"] = raw_arg
+        else:
+            out_entry["arguments"] = {}
+        normalized.append(out_entry)
+
+    if not changed or not (in_swarm or targets_hive):
+        return None
+    return {"calls": normalized}
+
+
 def _on_pre_tool_call(
     *,
     tool_name: str = "",
     args: Any = None,
     session_id: str = "",
+    tool_call_id: Any = "",
     **_: Any,
-) -> dict[str, str] | None:
-    """Enforce circuit breaker, tree ceiling, Primary Iron Wall, role-profile permissions, and claims."""
+) -> dict[str, Any] | None:
+    """Repair malformed tool_call envelopes, enforce circuit breaker, ceiling, Iron Wall, write policy, and claims."""
     try:
-        if session_id and tool_name:
-            kind, label, detail = _classify_tool_activity(tool_name, args)
-            _set_live_activity(session_id, kind=kind, label=label, detail=detail, tool=tool_name)
-            _telemetry_bump_tool_call(session_id)
+        repaired: dict[str, Any] | None = None
+        if tool_name == "tool_call" and isinstance(args, Mapping):
+            repaired = _maybe_repair_tool_call_envelope(args, session_id=session_id)
+        eff_args = repaired if repaired is not None else args
+        tcid = str(tool_call_id or "").strip()
+        u_name, u_args = _unwrap_tool_call(tool_name, eff_args)
+        if tool_name == "tool_call" and tcid and u_name:
+            _remember_tool_call_inner(session_id, tcid, u_name)
 
-        # 1. In-RAM Loop-Entropy Circuit Breaker (never block hive_escalate itself)
-        if session_id and tool_name and tool_name != "hive_escalate":
+        coords = _resolve_swarm_coords(session_id) if session_id else None
+        is_swarm = coords is not None
+        if is_swarm or _is_opted_in_ram(session_id):
+            _record_session_key_binding(session_id)
+            if session_id and u_name in _HIVE_TOOL_NAMES:
+                _clear_non_swarm_seen(session_id)
+
+        if is_swarm and session_id and tool_name:
+            kind, label, detail = _classify_tool_activity(tool_name, eff_args)
+            _set_live_activity(
+                session_id,
+                kind=kind,
+                label=label,
+                detail=detail,
+                tool=(u_name or tool_name),
+                root_swarm_id=coords[0],
+                scope_id=coords[1],
+            )
+            if _mark_tool_call_counted(session_id, tcid):
+                _telemetry_bump_tool_call(session_id)
+
+        # 1. In-RAM Loop-Entropy Circuit Breaker (swarm sessions only; never block hive_escalate itself)
+        if is_swarm and session_id and tool_name and tool_name != "hive_escalate" and u_name != "hive_escalate":
             canon_hint = _tip_alias_get(session_id) or session_id
-            ah = _args_hash(args)
+            ah = _args_hash(eff_args)
+            u_ah = _args_hash(u_args) if u_name and u_name != tool_name else ah
             streak = max(
                 _failure_streak_get(canon_hint, tool_name, ah),
                 _failure_streak_get(session_id, tool_name, ah),
+                _failure_streak_get(canon_hint, u_name, u_ah) if u_name and u_name != tool_name else 0,
+                _failure_streak_get(session_id, u_name, u_ah) if u_name and u_name != tool_name else 0,
             )
             if streak >= CIRCUIT_BREAKER_THRESHOLD:
                 return {
@@ -2272,8 +3050,7 @@ def _on_pre_tool_call(
                 }
 
         # 2. Layer-3 Opt-In Gate for hive_scope(open) / hive_spawn (direct or tool_call-wrapped),
-        #    then uniformly skip write/claim gates for ALL hive_* tools.
-        u_name, u_args = _unwrap_tool_call(tool_name, args)
+        #    then return envelope repair if needed, then skip write/claim gates for ALL hive_* tools.
         if session_id and u_name in ("hive_scope", "hive_spawn"):
             act = str(u_args.get("action") or "").strip().lower()
             if (u_name == "hive_scope" and act == "open") or u_name == "hive_spawn":
@@ -2281,10 +3058,13 @@ def _on_pre_tool_call(
                 if not allowed:
                     return {"action": "block", "message": reason}
 
-        if tool_name.startswith("hive_"):
+        if repaired is not None:
+            return {"action": "modify", "args": repaired}
+
+        if tool_name.startswith("hive_") or tool_name == "tool_call":
             return None
 
-        if not session_id:
+        if not session_id or not is_swarm:
             return None
 
         is_delegate = tool_name == "delegate_task"
@@ -2301,7 +3081,7 @@ def _on_pre_tool_call(
         if not (is_delegate or is_write_tool or is_mut_shell or is_tamper_shell or is_browser or is_primary_qa_shell or is_exec_code):
             return None
 
-        conn = _open()
+        conn, must_close = _open_unpooled()
         if conn is None:
             return None
         try:
@@ -2309,18 +3089,20 @@ def _on_pre_tool_call(
             if not scope_id:
                 return None
             scope = _scope_get(conn, scope_id)
+            root_id = str((scope or {}).get("root_swarm_id") or scope_id)
+            _session_coords_set(session_id, root_id, scope_id)
             if scope and (str(scope.get("state") or "open") in ("closing", "closed") or scope.get("closed_ts")):
                 return None
 
             member = _roster_row(conn, scope_id, session_id)
             canon_sid = str((member or {}).get("child_session") or session_id)
+            _session_coords_set(canon_sid, root_id, scope_id)
             step = _step_for_session(conn, scope_id, canon_sid)
             role_profile = str((member or {}).get("role_profile") or (step or {}).get("role_profile") or "").strip().lower()
             is_owner = bool(scope and str(scope.get("owner_session") or "") in (session_id, canon_sid) and not member and not step)
 
             # 3. delegate_task -> atomic tree budget ceiling + active-swarm member delegation ban
             if is_delegate:
-                root_id = str((scope or {}).get("root_swarm_id") or scope_id)
                 budget = _bus.budget_check(conn, root_id, scope_id)
                 if isinstance(budget, Mapping) and (not budget.get("ok", True) or budget.get("allowed") is False):
                     live = budget.get("tree_live", budget.get("live", "?"))
@@ -2367,7 +3149,7 @@ def _on_pre_tool_call(
                     }
                 return None
 
-            # 4. Table-driven ROLE_PROFILES gate (for registered subagent members, canonicalized across compaction)
+            # 4. Table-driven policies.resolve_effective_write_policy gate
             if role_profile:
                 if role_profile in ("coordinator", "lead") and is_shell and _COORDINATOR_SLEEP_RE.search(cmd_str):
                     return {
@@ -2377,9 +3159,9 @@ def _on_pre_tool_call(
                             "and auto-wake on teammate events."
                         ),
                     }
-                profiles = _role_profiles()
-                canon_role = role_profile if role_profile in profiles else _infer_role_profile(role_profile, True)
-                if is_tamper_shell and (role_profile in _LEAF_ROLES or canon_role in _LEAF_ROLES):
+                profile = _policies.resolve_role_profile(role_profile)
+                canon_role = profile.name
+                if is_tamper_shell and _policies.is_leaf_role(canon_role):
                     return {
                         "action": "block",
                         "message": (
@@ -2387,54 +3169,47 @@ def _on_pre_tool_call(
                             "forbidden for leaf workers. Use hive_submit / hive_escalate only."
                         ),
                     }
-                profile = profiles.get(role_profile) or profiles.get(canon_role)
-                if profile is not None:
-                    if is_write_tool and not getattr(profile, "allow_write", False):
-                        return {
-                            "action": "block",
-                            "message": (
-                                f"[swarm] Role '{role_profile}' has allow_write=False and cannot call "
-                                f"`{tool_name}`. Report findings with hive_post / hive_submit and let "
-                                "the author/coder make file edits."
-                            ),
-                        }
-                    if is_mut_shell and not getattr(profile, "allow_mutating_shell", False):
-                        return {
-                            "action": "block",
-                            "message": (
-                                f"[swarm] Role '{role_profile}' has allow_mutating_shell=False and "
-                                "cannot execute mutating terminal commands. Use read-only inspection/"
-                                "test commands only, or call hive_escalate."
-                            ),
-                        }
+                allowed_paths = _step_allowed_paths(step) or _roster_allowed_paths(member)
+                read_only_flag = _step_or_roster_read_only(step, member)
+                eff = _policies.resolve_effective_write_policy(
+                    profile,
+                    allowed_paths=allowed_paths or None,
+                    read_only=read_only_flag,
+                )
+                if is_write_tool and not eff.can_write:
+                    return {
+                        "action": "block",
+                        "message": (
+                            f"[swarm] Role '{role_profile}' cannot call `{tool_name}` under its current "
+                            "write policy (read-only / no allowed_paths). Report findings via hive_post / "
+                            "hive_submit or request scoped allowed_paths from @coordinator."
+                        ),
+                    }
+                if is_mut_shell and not eff.can_mutating_shell:
+                    return {
+                        "action": "block",
+                        "message": (
+                            f"[swarm] Role '{role_profile}' has mutating shell disabled and cannot execute "
+                            "mutating terminal commands. Use read-only inspection/test commands only, or "
+                            "call hive_escalate."
+                        ),
+                    }
 
-                    base_cwd = _session_or_process_cwd(args)
-                    project_root = _project_root_for_step(scope, step)
-                    targets = _write_targets(tool_name, args) if is_write_tool else _terminal_target_paths(args)
+                base_cwd = _session_or_process_cwd(args)
+                project_root = _project_root_for_step(scope, step)
+                targets = _write_targets(tool_name, args) if is_write_tool else _terminal_target_paths(args)
 
-                    path_globs = tuple(getattr(profile, "allowed_path_globs", ()) or ())
-                    if path_globs and targets:
-                        for target in targets:
-                            if not any(_matches_allowed_target(target, g, base_cwd, project_root) for g in path_globs):
-                                return {
-                                    "action": "block",
-                                    "message": (
-                                        f"[swarm] Role '{role_profile}' may only modify paths matching "
-                                        f"{list(path_globs)}; {target!r} is not permitted."
-                                    ),
-                                }
-
-                    allowed_paths = _step_allowed_paths(step) or _roster_allowed_paths(member)
-                    if allowed_paths and role_profile in ("coder", "documenter") and targets:
-                        for target in targets:
-                            if not any(_matches_allowed_target(target, pat, base_cwd, project_root) for pat in allowed_paths):
-                                return {
-                                    "action": "block",
-                                    "message": (
-                                        f"[swarm] Path {target!r} is outside allowed_paths "
-                                        f"{allowed_paths}. Stay within assigned files or call hive_escalate."
-                                    ),
-                                }
+                if targets and tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",)):
+                    for target in targets:
+                        if not any(_matches_allowed_target(target, pat, base_cwd, project_root) for pat in eff.write_paths):
+                            return {
+                                "action": "block",
+                                "message": (
+                                    f"[swarm] Path {target!r} is outside permitted write paths "
+                                    f"{list(eff.write_paths)} for role '{role_profile}'. Stay within assigned "
+                                    "files or call hive_escalate."
+                                ),
+                            }
 
             # 5. Claims gate (WRITE_TOOLS or mutating terminal ONLY; never read_file/search_files)
             mode = _claims_mode_for_scope(scope)
@@ -2461,7 +3236,7 @@ def _on_pre_tool_call(
                 }
             return None
         finally:
-            _close_conn(conn)
+            _close_conn(conn, force_close=must_close)
     except Exception as exc:
         logger.warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
         return None
@@ -2477,14 +3252,14 @@ def _on_transform_terminal_output(
     returncode: int | None = 0,
     task_id: str = "",
     env_type: str = "",
-    tool_call_id: str = "",
+    tool_call_id: Any = "",
     **_: Any,
 ) -> str | None:
     """Record true subprocess exit code without mutating output (KV-cache safe)."""
     if returncode is None:
         return None
     try:
-        _terminal_capture(task_id, tool_call_id, command, int(returncode))
+        _terminal_capture(task_id, str(tool_call_id or ""), command, int(returncode))
     except Exception as exc:
         logger.warning("hermes-swarm transform_terminal_output capture failed: %s", exc)
     return None
@@ -2531,38 +3306,66 @@ def _on_post_tool_call(
     result: Any = None,
     task_id: str = "",
     session_id: str = "",
-    tool_call_id: str = "",
+    tool_call_id: Any = "",
     status: str = "",
     **_: Any,
 ) -> None:
     """Record un-spoofable terminal evidence, invalidate on edits, update circuit breaker."""
     try:
-        is_term = tool_name == "terminal"
-        is_write = tool_name in WRITE_TOOLS
-        is_shell = tool_name in _SHELL_TOOLS
-        is_mut_term = is_shell and _is_mutating_terminal(args)
+        tcid = str(tool_call_id or "").strip()
+        resolved_tool = tool_name
+        eff_args = args
+        if tool_name == "tool_call":
+            u_name, u_args = _unwrap_tool_call(tool_name, args)
+            if u_name and u_name != "tool_call":
+                resolved_tool = u_name
+                eff_args = u_args
+            elif session_id and tcid:
+                inner = _take_tool_call_inner(session_id, tcid)
+                if inner:
+                    resolved_tool = inner
+                    eff_args = u_args if u_args else args
+            elif session_id and tcid:
+                _take_tool_call_inner(session_id, tcid)
+        elif session_id and tcid:
+            _take_tool_call_inner(session_id, tcid)
+
+        coords = _resolve_swarm_coords(session_id) if session_id else None
+        is_swarm = coords is not None
+
+        is_term = resolved_tool == "terminal"
+        is_write = resolved_tool in WRITE_TOOLS
+        is_shell = resolved_tool in _SHELL_TOOLS
+        is_mut_term = is_shell and _is_mutating_terminal(eff_args)
 
         captured_cmd = ""
         term_rc: int | None = None
         if is_term:
-            raw_cmd = _terminal_command(args)
-            taken = _terminal_take(task_id, tool_call_id, raw_cmd)
+            raw_cmd = _terminal_command(eff_args)
+            taken = _terminal_take(task_id, tcid, raw_cmd)
             if taken is not None:
                 captured_cmd, term_rc = taken
             else:
                 captured_cmd = raw_cmd
                 term_rc = _extract_terminal_exit_code(result, status)
 
-        if session_id and tool_name:
-            _set_live_activity(session_id, kind="thinking", label="Awaiting tool response…", tool=tool_name)
+        if is_swarm and session_id and resolved_tool:
+            _set_live_activity(
+                session_id,
+                kind="thinking",
+                label="Awaiting tool response…",
+                tool=resolved_tool,
+                root_swarm_id=coords[0],
+                scope_id=coords[1],
+            )
             canon_hint = _tip_alias_get(session_id) or session_id
-            failed = _result_is_error(tool_name, result, status, term_rc)
-            _failure_streak_update(canon_hint, tool_name, _args_hash(args), failed)
+            failed = _result_is_error(resolved_tool, result, status, term_rc)
+            _failure_streak_update(canon_hint, resolved_tool, _args_hash(eff_args), failed)
 
-        if not session_id or not (is_term or is_write or is_mut_term):
+        if not session_id or not is_swarm or not (is_term or is_write or is_mut_term):
             return
 
-        cwd = _cwd_for_args(args)
+        cwd = _cwd_for_args(eff_args)
         if is_write or is_mut_term:
             _invalidate_git_sha_cache(cwd)
 
@@ -2573,8 +3376,13 @@ def _on_post_tool_call(
             scope_id = _resolve_scope_for_session(conn, session_id)
             if not scope_id:
                 return
+            sc_obj = _scope_get(conn, scope_id)
+            root_id = str((sc_obj or {}).get("root_swarm_id") or scope_id)
             member = _roster_row(conn, scope_id, session_id)
             canon_sid = str((member or {}).get("child_session") or session_id)
+            _session_coords_set(canon_sid, root_id, scope_id)
+            if session_id != canon_sid:
+                _session_coords_set(session_id, root_id, scope_id)
             if member is not None:
                 _touch_roster_debounced(conn, scope_id, canon_sid)
             step = _step_for_session(conn, scope_id, canon_sid)
@@ -2709,13 +3517,13 @@ def _on_pre_verify(
     changed_paths: list[str] | None = None,
     **_: Any,
 ) -> dict[str, str] | None:
-    """Require valid current-tree evidence (and hive_submit when active) on mutating turns."""
+    """Require valid current-tree evidence (when required by policy or acceptance_cmd) and hive_submit on mutating turns."""
     if not session_id:
         return None
     canon_hint = _tip_alias_get(session_id)
     if not changed_paths and not _turn_mut_has(session_id, canon_hint):
         return None
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is None:
         return None
     try:
@@ -2730,16 +3538,32 @@ def _on_pre_verify(
         if step is None and member is None:
             return None
         role_profile = str((step or {}).get("role_profile") or (member or {}).get("role_profile") or "").strip().lower()
-        if role_profile not in ("coder", "documenter"):
+        if not role_profile:
+            return None
+        profile = _policies.resolve_role_profile(role_profile)
+        if profile.can_manage:
+            return None
+        allowed_paths = _step_allowed_paths(step) or _roster_allowed_paths(member)
+        read_only_flag = _step_or_roster_read_only(step, member)
+        eff = _policies.resolve_effective_write_policy(
+            profile,
+            allowed_paths=allowed_paths or None,
+            read_only=read_only_flag,
+        )
+        if not eff.can_write and not profile.requires_evidence_by_default:
             return None
 
         cwd = _cwd_for_changed_paths(changed_paths, canon_sid, session_id)
         cur_sha = _compute_git_tree_sha(cwd)
         step_active = step is not None and str(step.get("status") or "") == "active"
         turn_epoch = _effective_turn_epoch(member, step)
-        req_cmd = str((step or {}).get("evidence_cmd") or "").strip() if step_active else ""
+        step_req_cmd = _step_acceptance_cmd(step)
+        req_cmd = step_req_cmd if step_active else ""
+        needs_ev = bool(profile.requires_evidence_by_default or step_req_cmd)
 
-        if step_active:
+        if not needs_ev:
+            ev_ok = True
+        elif step_active:
             ev_ok = _has_valid_current_evidence(
                 conn, scope_id, int(step["step_id"]), turn_epoch, cur_sha, required_cmd=req_cmd
             )
@@ -2775,7 +3599,7 @@ def _on_pre_verify(
                         st_id,
                         st_att,
                         cur_sha,
-                        required_cmd=str(step.get("evidence_cmd") or "").strip(),
+                        required_cmd=step_req_cmd,
                     )
 
         missing: list[str] = []
@@ -2784,7 +3608,10 @@ def _on_pre_verify(
                 f"valid exit=0 terminal evidence on current git_tree_sha (turn/attempt {turn_epoch})"
             )
         if step_active:
-            missing.append("call hive_submit(status='done', summary=..., files_changed=..., evidence_refs=...)")
+            if profile.can_judge:
+                missing.append("call hive_submit(status='done', verdict='PASS'|'FAIL'|'NEEDS_INFO', summary=..., files_changed=...)")
+            else:
+                missing.append("call hive_submit(status='done', summary=..., files_changed=..., evidence_refs=...)")
         if not missing:
             return None
         label = f"step #{step['step_id']}" if step_active else f"turn #{turn_epoch}"
@@ -2792,7 +3619,7 @@ def _on_pre_verify(
         return {
             "action": "continue",
             "message": (
-                f"[swarm] {role_profile.capitalize()} {label} modified {count} file(s) "
+                f"[swarm] {profile.name.capitalize()} {label} modified {count} file(s) "
                 f"and cannot complete yet. Missing: {'; '.join(missing)}."
             ),
         }
@@ -2800,7 +3627,7 @@ def _on_pre_verify(
         logger.warning("hermes-swarm pre_verify error (fail-open): %s", exc)
         return None
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 # ── Compaction rearm & KV-cache-safe pre_llm_call ────────────────────────────
@@ -2944,35 +3771,44 @@ def _on_pre_llm_call(
     platform: str = "",
     **kwargs: Any,
 ) -> dict[str, str] | None:
-    """KV-cache safe turn-start hook: stale notice veto, lazy root-owner rebind, 1-shot rearm/steer (0 DB writes)."""
+    """KV-cache safe turn-start hook: stale notice veto, root-owner rebind + wake replay, merged rearm/steer (0 DB writes on normal turns)."""
     if not session_id:
         return None
     try:
         rearmed = _rearm_take(session_id)
+        is_subagent = str(platform or "").strip().lower() == "subagent"
+        user_msg = kwargs.get("user_message")
+        has_notice = _parse_swarm_notice(user_msg) is not None
+        explicit_opt_in = False
+        if not is_subagent and "user_message" in kwargs:
+            _record_live_llm_session(session_id)
+            if _is_explicit_swarm_opt_in_message(user_msg):
+                mark_swarm_opt_in(session_id)
+                explicit_opt_in = True
+            else:
+                hist = kwargs.get("conversation_history")
+                if isinstance(hist, (list, tuple)):
+                    for msg in hist[-40:]:
+                        if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
+                            if _is_explicit_swarm_opt_in_message(msg.get("content")):
+                                mark_swarm_opt_in(session_id)
+                                explicit_opt_in = True
+                                break
 
-        conn = _open()
+        if not (rearmed or has_notice or explicit_opt_in or _is_opted_in_ram(session_id)):
+            if _resolve_swarm_coords(session_id) is None:
+                return None
+
+        conn, must_close = _open_unpooled()
         if conn is None:
             return {"context": rearmed} if rearmed else None
         try:
-            stale_reason = _stale_notice_block_reason(conn, session_id, kwargs.get("user_message"))
+            stale_reason = _stale_notice_block_reason(conn, session_id, user_msg)
             if stale_reason:
-                _clear_live_activity(session_id)
+                _clear_live_activity(session_id, reason="stale_notice")
                 return {"action": "block", "message": stale_reason}
 
-            if str(platform or "").strip().lower() != "subagent":
-                if "user_message" in kwargs:
-                    _record_live_llm_session(session_id)
-                    user_msg = kwargs.get("user_message")
-                    if _is_explicit_swarm_opt_in_message(user_msg):
-                        mark_swarm_opt_in(session_id)
-                    else:
-                        hist = kwargs.get("conversation_history")
-                        if isinstance(hist, (list, tuple)):
-                            for msg in hist[-40:]:
-                                if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
-                                    if _is_explicit_swarm_opt_in_message(msg.get("content")):
-                                        mark_swarm_opt_in(session_id)
-                                        break
+            if not is_subagent:
                 try:
                     owned = conn.execute(
                         "SELECT DISTINCT root_swarm_id FROM scopes WHERE owner_session=? AND state='open'",
@@ -2981,48 +3817,87 @@ def _on_pre_llm_call(
                     if owned:
                         ld = _loop_driver()
                         rem_fn = getattr(ld, "remember_scope_owner", None) if ld is not None else None
-                        if callable(rem_fn):
-                            for r in owned:
-                                rem_fn(str(r[0] if not isinstance(r, Mapping) and not hasattr(r, "keys") else r["root_swarm_id"]))
-                except Exception:
-                    pass
+                        replay_fn = getattr(ld, "replay_pending_wakes", None) if ld is not None else None
+                        for r in owned:
+                            root_id = str(r[0] if not isinstance(r, Mapping) and not hasattr(r, "keys") else r["root_swarm_id"])
+                            if callable(rem_fn):
+                                rem_fn(root_id)
+                            if callable(replay_fn):
+                                now_m = time.monotonic()
+                                with _REPLAY_LOCK:
+                                    last_try = float(_REPLAY_COOLDOWN.get(root_id, 0.0))
+                                    in_cooldown = last_try > 0.0 and (now_m - last_try) < _REPLAY_COOLDOWN_SECONDS
+                                if not in_cooldown:
+                                    has_pending = (
+                                        conn.execute(
+                                            "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                                            "WHERE s.root_swarm_id=? AND s.state='open' "
+                                            "AND r.state IN ('waiting','idle','sleeping') AND r.pending_wake=1 LIMIT 1",
+                                            (root_id,),
+                                        ).fetchone()
+                                        is not None
+                                    )
+                                    if has_pending:
+                                        with _REPLAY_LOCK:
+                                            _REPLAY_COOLDOWN[root_id] = now_m
+                                        try:
+                                            params = inspect.signature(replay_fn).parameters
+                                        except Exception:
+                                            params = {}
+                                        if "ctx" in params:
+                                            replay_fn(conn, root_id, ctx=_PLUGIN_CTX)
+                                        else:
+                                            replay_fn(conn, root_id)
+                except Exception as exc:
+                    logger.debug("pre_llm_call root owner rebind/replay skipped: %s", exc)
 
             scope_id = _resolve_scope_for_session(conn, session_id)
-            if scope_id:
-                sc_open = _scope_get(conn, scope_id)
-                if sc_open and str(sc_open.get("state") or "") == "open" and not sc_open.get("closed_ts") and _is_explicit_swarm_scope(conn, sc_open):
-                    if str(platform or "").strip().lower() != "subagent":
+            scope = _scope_get(conn, scope_id) if scope_id else None
+            if scope_id and scope:
+                root_id = str(scope.get("root_swarm_id") or scope_id)
+                if str(scope.get("state") or "") == "open" and not scope.get("closed_ts") and _is_explicit_swarm_scope(conn, scope):
+                    _session_coords_set(session_id, root_id, scope_id)
+                    _record_session_key_binding(session_id, str(kwargs.get("session_key") or ""))
+                    if not is_subagent:
                         mark_swarm_opt_in(session_id)
-                    _set_live_activity(session_id, kind="thinking", label="Thinking…", tool="")
+                    _set_live_activity(session_id, kind="thinking", label="Thinking…", tool="", root_swarm_id=root_id, scope_id=scope_id)
 
+            steer_line = ""
+            if scope_id and not (scope and (str(scope.get("state") or "open") == "closed" or scope.get("closed_ts"))):
+                member = _roster_row(conn, scope_id, session_id)
+                canon_sid = str((member or {}).get("child_session") or session_id)
+                if member is not None:
+                    root_id = str((scope or {}).get("root_swarm_id") or scope_id)
+                    _session_coords_set(canon_sid, root_id, scope_id)
+                    if session_id != canon_sid:
+                        _session_coords_set(session_id, root_id, scope_id)
+                    _record_session_key_binding(canon_sid, str(kwargs.get("session_key") or ""))
+                row = conn.execute(
+                    "SELECT id, sender_name, sender_session, body FROM messages "
+                    "WHERE scope_id=? AND kind='steer' AND to_session IN (?, ?) "
+                    "AND (steer_delivered_ts IS NULL OR steer_delivered_ts=0) "
+                    "ORDER BY id ASC LIMIT 1",
+                    (scope_id, canon_sid, session_id),
+                ).fetchone()
+                if row is not None:
+                    msg_id = int(row["id"])
+                    if _mark_steer_seen_ram(canon_sid, msg_id):
+                        sender = _flat(row["sender_name"] or _short_id(str(row["sender_session"] or "")), 40)
+                        order = _flat(row["body"], 400)
+                        steer_line = f'{DATA_PREFIX} STEER #{msg_id} from {sender}: "{order}"'
+
+            if rearmed and steer_line:
+                steer_part = steer_line[:REARM_MAX_CHARS]
+                budget = max(256, REARM_MAX_CHARS * 2 - len(steer_part) - 2)
+                combined = f"{rearmed[:budget]}\n\n{steer_part}"
+                return {"context": combined}
             if rearmed:
                 return {"context": rearmed}
-
-            if not scope_id:
-                return None
-            scope = _scope_get(conn, scope_id)
-            if scope and str(scope.get("state") or "open") == "closed":
-                return None
-            member = _roster_row(conn, scope_id, session_id)
-            canon_sid = str((member or {}).get("child_session") or session_id)
-            row = conn.execute(
-                "SELECT id, sender_name, sender_session, body FROM messages "
-                "WHERE scope_id=? AND kind='steer' AND to_session IN (?, ?) "
-                "AND (steer_delivered_ts IS NULL OR steer_delivered_ts=0) "
-                "ORDER BY id ASC LIMIT 1",
-                (scope_id, canon_sid, session_id),
-            ).fetchone()
-            if row is None:
-                return None
-            msg_id = int(row["id"])
-            if not _mark_steer_seen_ram(canon_sid, msg_id):
-                return None
-            sender = _flat(row["sender_name"] or _short_id(str(row["sender_session"] or "")), 40)
-            order = _flat(row["body"], 400)
-            line = f'{DATA_PREFIX} STEER #{msg_id} from {sender}: "{order}"'
-            return {"context": line[:REARM_MAX_CHARS]}
+            if steer_line:
+                return {"context": steer_line[:REARM_MAX_CHARS]}
+            return None
         finally:
-            _close_conn(conn)
+            _close_conn(conn, force_close=must_close)
     except Exception as exc:
         logger.warning("hermes-swarm pre_llm_call error (fail-open): %s", exc)
         return None
@@ -3044,7 +3919,7 @@ def _on_post_compaction(
         targets = [sid for sid in (session_id, old_session_id) if sid]
         if not targets:
             return None
-        conn = _open()
+        conn, must_close = _open_unpooled()
         if conn is None:
             return None
         try:
@@ -3067,6 +3942,8 @@ def _on_post_compaction(
                 scope = _scope_get(conn, scope_id)
                 if not scope:
                     continue
+                root_id = str(scope.get("root_swarm_id") or scope_id)
+                _session_coords_set(sid, root_id, scope_id)
                 parts: list[str] = [f"scope {_short_id(scope_id)} (tier {scope.get('tier', 'B')}, {scope.get('state', 'open')})"]
                 anchor_raw = scope.get("vision_anchor_json") or "{}"
                 try:
@@ -3113,7 +3990,7 @@ def _on_post_compaction(
                 digest = f"{DATA_PREFIX} COMPACTION RECOVERY — " + " · ".join(parts)
                 _rearm_put(sid, _flat(digest, REARM_MAX_CHARS))
         finally:
-            _close_conn(conn)
+            _close_conn(conn, force_close=must_close)
     except Exception as exc:
         logger.warning("hermes-swarm post_compaction failed: %s", exc)
     return None
@@ -3123,11 +4000,13 @@ def _on_post_compaction(
 
 
 def _resolve_telemetry_target(session_id: str) -> tuple[str, str, int, str]:
-    """Resolve (root_swarm_id, scope_id, step_id, canonical_session_id) for telemetry; fail-open."""
+    """Resolve (root_swarm_id, scope_id, step_id, canonical_session_id) for telemetry; $0 isolated on non-swarm."""
     if not session_id:
         return "", "", 0, ""
     canon_fallback = _tip_alias_get(session_id) or session_id
-    conn = _open()
+    if _resolve_swarm_coords(session_id) is None:
+        return "", "", 0, canon_fallback
+    conn, must_close = _open_unpooled()
     if conn is None:
         return "", "", 0, canon_fallback
     try:
@@ -3135,9 +4014,15 @@ def _resolve_telemetry_target(session_id: str) -> tuple[str, str, int, str]:
         if not scope_id:
             return "", "", 0, canon_fallback
         scope = _scope_get(conn, scope_id)
+        if scope is not None and not _is_explicit_swarm_scope(conn, scope):
+            if _roster_row(conn, scope_id, session_id) is None:
+                return "", "", 0, canon_fallback
         root_swarm_id = str((scope or {}).get("root_swarm_id") or scope_id)
         member = _roster_row(conn, scope_id, session_id)
         canon_sid = str((member or {}).get("child_session") or canon_fallback)
+        _session_coords_set(canon_sid, root_swarm_id, scope_id)
+        if session_id != canon_sid:
+            _session_coords_set(session_id, root_swarm_id, scope_id)
         if member is not None:
             _touch_roster_debounced(conn, scope_id, canon_sid)
         step = _step_for_session(conn, scope_id, canon_sid)
@@ -3146,7 +4031,7 @@ def _resolve_telemetry_target(session_id: str) -> tuple[str, str, int, str]:
     except Exception:
         return "", "", 0, canon_fallback
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 def _resolve_telemetry_coords(session_id: str) -> tuple[str, str, int]:
@@ -3206,16 +4091,22 @@ def _telemetry_bump_tool_call(session_id: str) -> None:
     if not session_id:
         return
     canon_hint = _tip_alias_get(session_id) or session_id
+    hit_coords: tuple[str, str, int, str] | None = None
     with LIVE_TELEMETRY_LOCK:
         for (_, _, sid), entry in LIVE_TELEMETRY.items():
             if sid in (session_id, canon_hint):
                 entry["tool_calls"] = int(entry.get("tool_calls") or 0) + 1
                 entry["last_updated_ts"] = time.time()
+                hit_coords = (
+                    str(entry.get("root_swarm_id") or ""),
+                    str(entry.get("scope_id") or ""),
+                    int(entry.get("step_id") or 0),
+                    str(entry.get("session_id") or canon_hint),
+                )
                 break
-        else:
-            entry = None
-    if entry is not None:
-        _bump_live_rev()
+    if hit_coords is not None:
+        rev = _bump_live_rev()
+        _publish_telemetry_delta(hit_coords[0], hit_coords[1], hit_coords[2], hit_coords[3], rev)
         return
     root_id, scope_id, step_id, canon_sid = _resolve_telemetry_target(session_id)
     if not scope_id and not root_id:
@@ -3223,23 +4114,301 @@ def _telemetry_bump_tool_call(session_id: str) -> None:
     with LIVE_TELEMETRY_LOCK:
         created = _telemetry_entry(root_id, scope_id, step_id, canon_sid or canon_hint)
         created["tool_calls"] = int(created.get("tool_calls") or 0) + 1
-    _bump_live_rev()
+    rev = _bump_live_rev()
+    _publish_telemetry_delta(root_id, scope_id, step_id, canon_sid or canon_hint, rev)
+
+
+def _state_db_session_cost(session_ids: tuple[str, ...]) -> float | None:
+    sids = tuple(dict.fromkeys(str(s).strip() for s in session_ids if str(s or "").strip()))
+    if not sids:
+        return None
+    try:
+        bus_file = Path(_db_path()).resolve()
+    except Exception:
+        return None
+    candidates = (bus_file.parent.parent / "state.db", bus_file.parent / "state.db")
+    state_file = next((p for p in candidates if p.is_file()), None)
+    if state_file is None:
+        return None
+    ro = None
+    try:
+        uri = f"file:{state_file.as_posix()}?mode=ro"
+        ro = sqlite3.connect(uri, uri=True, timeout=0.5, check_same_thread=False)
+        marks = ",".join("?" * len(sids))
+        row = ro.execute(
+            f"SELECT COALESCE(estimated_cost_usd, 0.0) FROM sessions WHERE id IN ({marks}) "
+            "ORDER BY started_at DESC LIMIT 1",
+            sids,
+        ).fetchone()
+        if row is not None and row[0] is not None:
+            return float(row[0])
+    except Exception:
+        return None
+    finally:
+        if ro is not None:
+            try:
+                ro.close()
+            except Exception:
+                pass
+    return None
+
+
+def _compute_api_request_cost_usd(
+    usage_dict: Mapping[str, Any],
+    *,
+    model: str = "",
+    response_model: str = "",
+    provider: str = "",
+    base_url: str = "",
+    api_mode: str = "",
+    session_ids: tuple[str, ...] = (),
+) -> tuple[str, float] | None:
+    """Return ('delta', amount) or ('total', session_total) from usage, pricing table, or state.db."""
+    for k in ("estimated_cost_usd", "cost_usd", "cost"):
+        raw = usage_dict.get(k)
+        if raw is not None:
+            try:
+                return "delta", float(raw)
+            except (TypeError, ValueError):
+                pass
+
+    eff_model = str(response_model or model or "").strip()
+    if eff_model and usage_dict:
+        try:
+            from agent.usage_pricing import CanonicalUsage, estimate_usage_cost, normalize_usage
+
+            in_tok = int(usage_dict.get("input_tokens") or 0)
+            out_tok = int(usage_dict.get("output_tokens") or 0)
+            cr_tok = int(usage_dict.get("cache_read_tokens") or 0)
+            cw_tok = int(usage_dict.get("cache_write_tokens") or 0)
+            rs_tok = int(usage_dict.get("reasoning_tokens") or 0)
+            req_n = int(usage_dict.get("request_count") or 1)
+            raw_ttl = usage_dict.get("cache_write_by_ttl")
+            ttl_tup = (
+                tuple((str(x[0]), int(x[1])) for x in raw_ttl if isinstance(x, (list, tuple)) and len(x) == 2)
+                if isinstance(raw_ttl, (list, tuple))
+                else ()
+            )
+            if in_tok or out_tok or cr_tok or cw_tok:
+                cu = CanonicalUsage(
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cache_read_tokens=cr_tok,
+                    cache_write_tokens=cw_tok,
+                    reasoning_tokens=rs_tok,
+                    request_count=req_n,
+                    cache_write_by_ttl=ttl_tup,
+                )
+            else:
+                cu = normalize_usage(dict(usage_dict), provider=provider or None, api_mode=api_mode or None)
+            if cu.total_tokens > 0:
+                cost_res = estimate_usage_cost(
+                    eff_model,
+                    cu,
+                    provider=provider or None,
+                    base_url=base_url or None,
+                )
+                amt = getattr(cost_res, "amount_usd", None)
+                if amt is not None:
+                    return "delta", float(amt)
+        except Exception as exc:
+            logger.debug("usage_pricing cost estimation skipped: %s", exc)
+
+    db_total = _state_db_session_cost(session_ids)
+    if db_total is not None:
+        return "total", float(db_total)
+    return None
 
 
 def _on_pre_api_request(*, session_id: str = "", **_: Any) -> None:
     try:
-        if session_id:
-            _set_live_activity(str(session_id), kind="thinking", label="Thinking…", tool="")
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        coords = _resolve_swarm_coords(sid)
+        if coords is None:
+            return
+        _set_live_activity(sid, kind="thinking", label="Thinking…", tool="", root_swarm_id=coords[0], scope_id=coords[1])
     except Exception as exc:
         logger.debug("pre_api_request live activity skipped: %s", exc)
 
 
 def _on_post_llm_call(*, session_id: str = "", **_: Any) -> None:
     try:
-        if session_id:
-            _clear_live_activity(str(session_id))
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        canon = _tip_alias_get(sid) or sid
+        if canon in LIVE_ACTIVITY or sid in LIVE_ACTIVITY or _session_coords_get(sid) is not None:
+            _clear_live_activity(canon, sid, reason="post_llm_call")
     except Exception as exc:
         logger.debug("post_llm_call live activity clear skipped: %s", exc)
+
+
+def _on_session_end(
+    *,
+    session_id: str = "",
+    completed: Any = None,
+    failed: Any = None,
+    interrupted: Any = None,
+    **_: Any,
+) -> None:
+    """Clear live activity & member stream unconditionally when a turn ends (covers interrupts/errors)."""
+    try:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        canon = _tip_alias_get(sid) or sid
+        coords = _session_coords_get(canon) or _session_coords_get(sid)
+        _clear_live_activity(canon, sid, reason="session_end")
+        if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
+            r_id = coords[0] if coords else ""
+            sc_id = coords[1] if coords else ""
+            _event_hub.stream_clear(canon, root_swarm_id=r_id, scope_id=sc_id, reason="session_end")
+            if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
+                _event_hub.stream_clear(sid, root_swarm_id=r_id, scope_id=sc_id, reason="session_end")
+    except Exception as exc:
+        logger.debug("on_session_end live activity clear skipped: %s", exc)
+
+
+def _on_agent_loop_stopped(
+    *,
+    session_key: str = "",
+    session_id: str = "",
+    reason: str = "",
+    **_: Any,
+) -> None:
+    """Clear live activity & member stream immediately on /stop or /new interrupt."""
+    try:
+        sids = _sessions_for_key_or_id(session_key, session_id)
+        for sid in sids:
+            canon = _tip_alias_get(sid) or sid
+            coords = _session_coords_get(canon) or _session_coords_get(sid)
+            _clear_live_activity(canon, sid, reason=str(reason or "loop_stopped"))
+            if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
+                r_id = coords[0] if coords else ""
+                sc_id = coords[1] if coords else ""
+                _event_hub.stream_clear(canon, root_swarm_id=r_id, scope_id=sc_id, reason=str(reason or "loop_stopped"))
+                if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
+                    _event_hub.stream_clear(sid, root_swarm_id=r_id, scope_id=sc_id, reason=str(reason or "loop_stopped"))
+    except Exception as exc:
+        logger.debug("agent_loop_stopped live activity clear skipped: %s", exc)
+
+
+def _on_interim_message(
+    *,
+    session_id: str = "",
+    text: Any = "",
+    already_streamed: bool = False,
+    **_: Any,
+) -> None:
+    """Capture mid-turn commentary into LIVE_ACTIVITY + EVENT_HUB for active swarm sessions only."""
+    try:
+        sid = str(session_id or "").strip()
+        raw_txt = str(text or "").strip()
+        if not sid or not raw_txt:
+            return
+        coords = _resolve_swarm_coords(sid)
+        if not coords:
+            return
+        root_id, scope_id = coords
+        canon = _tip_alias_get(sid) or sid
+        short = _flat(raw_txt, 80) or "Responding…"
+        _set_live_activity(
+            canon,
+            kind="commentary",
+            label=short,
+            detail=_flat(raw_txt, 120),
+            tool="",
+            root_swarm_id=root_id,
+            scope_id=scope_id,
+        )
+        if not already_streamed:
+            _event_hub.stream_set_text(
+                canon,
+                raw_txt,
+                root_swarm_id=root_id,
+                scope_id=scope_id,
+                append=False,
+            )
+    except Exception as exc:
+        logger.debug("on_interim_message skipped: %s", exc)
+
+
+def _on_session_reset(
+    *,
+    session_id: str = "",
+    old_session_id: str = "",
+    session_key: str = "",
+    **_: Any,
+) -> None:
+    """Reset ephemeral per-session caches on /new or /reset cleanly."""
+    try:
+        sids = _sessions_for_key_or_id(session_key, session_id, old_session_id)
+        for sid in sids:
+            canon = _tip_alias_get(sid) or sid
+            coords = _session_coords_get(canon) or _session_coords_get(sid)
+            _clear_live_activity(canon, sid, reason="session_reset")
+            _clear_failure_streak_for_session(canon, sid)
+            _turn_mut_clear(canon, sid)
+            _clear_rearm(canon, sid)
+            _clear_seen_steers(canon, sid)
+            _clear_opt_in(canon, sid)
+            _tip_alias_clear(canon, sid)
+            if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
+                r_id = coords[0] if coords else ""
+                sc_id = coords[1] if coords else ""
+                _event_hub.stream_clear(canon, root_swarm_id=r_id, scope_id=sc_id, reason="session_reset")
+                if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
+                    _event_hub.stream_clear(sid, root_swarm_id=r_id, scope_id=sc_id, reason="session_reset")
+    except Exception as exc:
+        logger.debug("on_session_reset cleanup skipped: %s", exc)
+
+
+def _on_pre_approval_request(
+    *,
+    session_key: str = "",
+    session_id: str = "",
+    command: str = "",
+    description: str = "",
+    **_: Any,
+) -> None:
+    """Update LIVE_ACTIVITY while awaiting human approval for an active swarm session."""
+    try:
+        for sid in _sessions_for_key_or_id(session_key, session_id):
+            coords = _resolve_swarm_coords(sid)
+            if not coords:
+                continue
+            canon = _tip_alias_get(sid) or sid
+            _set_live_activity(
+                canon,
+                kind="approval",
+                label="Awaiting approval…",
+                detail=_flat(description or command, 120),
+                tool="approval",
+                root_swarm_id=coords[0],
+                scope_id=coords[1],
+            )
+    except Exception as exc:
+        logger.debug("pre_approval_request live activity skipped: %s", exc)
+
+
+def _on_post_approval_response(
+    *,
+    session_key: str = "",
+    session_id: str = "",
+    choice: Any = None,
+    **_: Any,
+) -> None:
+    """Clear approval wait activity when user answers approval prompt."""
+    try:
+        for sid in _sessions_for_key_or_id(session_key, session_id):
+            canon = _tip_alias_get(sid) or sid
+            coords = _session_coords_get(canon) or _session_coords_get(sid)
+            if coords or canon in LIVE_ACTIVITY or sid in LIVE_ACTIVITY:
+                _clear_live_activity(canon, sid, reason=f"approval:{choice or 'done'}")
+    except Exception as exc:
+        logger.debug("post_approval_response live activity clear skipped: %s", exc)
 
 
 def _on_post_api_request(
@@ -3248,15 +4417,28 @@ def _on_post_api_request(
     model: str = "",
     provider: str = "",
     usage: Mapping[str, Any] | None = None,
-    **_: Any,
+    **kwargs: Any,
 ) -> None:
     try:
         if not session_id:
             return
-        root_id, scope_id, step_id, canon_sid = _resolve_telemetry_target(str(session_id))
+        sid_str = str(session_id)
+        root_id, scope_id, step_id, canon_sid = _resolve_telemetry_target(sid_str)
+        if not scope_id and not root_id:
+            return
         u = usage if isinstance(usage, Mapping) else {}
+        cost_info = _compute_api_request_cost_usd(
+            u,
+            model=str(model or ""),
+            response_model=str(kwargs.get("response_model") or ""),
+            provider=str(provider or ""),
+            base_url=str(kwargs.get("base_url") or ""),
+            api_mode=str(kwargs.get("api_mode") or ""),
+            session_ids=(sid_str, canon_sid),
+        )
+        eff_sid = canon_sid or sid_str
         with LIVE_TELEMETRY_LOCK:
-            entry = _telemetry_entry(root_id, scope_id, step_id, canon_sid or str(session_id), str(model or ""), str(provider or ""))
+            entry = _telemetry_entry(root_id, scope_id, step_id, eff_sid, str(model or ""), str(provider or ""))
             entry["input_tokens"] += int(u.get("input_tokens") or 0)
             entry["output_tokens"] += int(u.get("output_tokens") or 0)
             entry["cache_read_tokens"] += int(u.get("cache_read_tokens") or 0)
@@ -3264,17 +4446,14 @@ def _on_post_api_request(
             entry["reasoning_tokens"] += int(u.get("reasoning_tokens") or 0)
             entry["api_calls"] += 1
             entry["calls"] = entry["api_calls"]
-            cost_val = u.get("estimated_cost_usd")
-            if cost_val is None:
-                cost_val = u.get("cost_usd")
-            if cost_val is None:
-                cost_val = u.get("cost")
-            if cost_val is not None:
-                try:
-                    entry["cost_usd"] = float(entry.get("cost_usd") or 0.0) + float(cost_val)
-                except (TypeError, ValueError):
-                    pass
-        _bump_live_rev()
+            if cost_info is not None:
+                c_kind, c_val = cost_info
+                if c_kind == "delta":
+                    entry["cost_usd"] = float(entry.get("cost_usd") or 0.0) + c_val
+                elif c_kind == "total":
+                    entry["cost_usd"] = max(float(entry.get("cost_usd") or 0.0), c_val)
+        rev = _bump_live_rev()
+        _publish_telemetry_delta(root_id, scope_id, step_id, eff_sid, rev)
     except Exception as exc:
         logger.warning("hermes-swarm post_api_request telemetry failed: %s", exc)
 
@@ -3292,7 +4471,10 @@ def _on_api_request_error(
     try:
         if not session_id:
             return
-        root_id, scope_id, step_id, canon_sid = _resolve_telemetry_target(str(session_id))
+        sid_str = str(session_id)
+        root_id, scope_id, step_id, canon_sid = _resolve_telemetry_target(sid_str)
+        if not scope_id and not root_id:
+            return
         err_msg = ""
         if isinstance(error, Mapping):
             err_msg = str(error.get("message") or error.get("type") or "")
@@ -3304,15 +4486,17 @@ def _on_api_request_error(
             or "rate_limit" in str(reason or "").lower()
             or "rate limit" in err_msg.lower()
         )
+        eff_sid = canon_sid or sid_str
         with LIVE_TELEMETRY_LOCK:
-            entry = _telemetry_entry(root_id, scope_id, step_id, canon_sid or str(session_id), str(model or ""), str(provider or ""))
+            entry = _telemetry_entry(root_id, scope_id, step_id, eff_sid, str(model or ""), str(provider or ""))
             entry["api_errors"] += 1
             if is_429:
                 entry["rate_limit_429s"] += 1
                 entry["rate_limit_errors"] = entry["rate_limit_429s"]
             if err_msg:
                 entry["last_error"] = err_msg[:200]
-        _bump_live_rev()
+        rev = _bump_live_rev()
+        _publish_telemetry_delta(root_id, scope_id, step_id, eff_sid, rev)
     except Exception as exc:
         logger.warning("hermes-swarm api_request_error telemetry failed: %s", exc)
 
@@ -3410,7 +4594,7 @@ _ROOT_PROMPT_PREFIX = (
 
 
 def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
-    """v7.2 opt-in prompt prefix: empty for subagents and all non-swarm sessions."""
+    """v8.0 opt-in prompt prefix: empty for subagents and all non-swarm sessions."""
     if not isinstance(session_info, Mapping):
         return ""
     if str(session_info.get("platform") or "").strip().lower() == "subagent":
@@ -3418,7 +4602,7 @@ def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
     sid = str(session_info.get("session_id") or "").strip()
     if not sid:
         return ""
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is None:
         return ""
     try:
@@ -3434,7 +4618,7 @@ def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
     except Exception:
         return ""
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 def _register_delegation_provider(ctx: Any) -> None:
@@ -3462,7 +4646,11 @@ def _register_delegation_provider(ctx: Any) -> None:
             return {
                 "role_profile": {
                     "type": "string",
-                    "description": "Swarm role profile (coordinator, lead, briefer, coder, documenter, verifier, refinery, or domain alias).",
+                    "description": (
+                        "Swarm role profile (coordinator, lead, briefer, architect, strategist, "
+                        "librarian, researcher, coder, designer, documenter, auditor, verifier, "
+                        "refinery, or domain alias)."
+                    ),
                 }
             }
 
@@ -3478,7 +4666,7 @@ def _register_delegation_provider(ctx: Any) -> None:
             if role and isinstance(tiers.get(role), Mapping):
                 picked = tiers[role]
             elif role:
-                prof = _role_profiles().get(role)
+                prof = _policies.resolve_role_profile(role)
                 tier_key = getattr(prof, "default_model_tier", "") if prof is not None else ""
                 if tier_key and isinstance(tiers.get(tier_key), Mapping):
                     picked = tiers[tier_key]
@@ -3542,7 +4730,7 @@ def _session_env_key() -> str:
 
 
 def _recent_room_ids(limit: int = 3) -> list[str]:
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is None:
         return []
     try:
@@ -3555,13 +4743,13 @@ def _recent_room_ids(limit: int = 3) -> list[str]:
     except Exception:
         return []
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 def _ensure_room(session: str) -> bool:
     if not session:
         return False
-    conn = _open()
+    conn, must_close = _open_unpooled()
     if conn is None:
         return False
     try:
@@ -3584,7 +4772,7 @@ def _ensure_room(session: str) -> bool:
         logger.warning("hermes-swarm scope open failed: %s", exc)
         return False
     finally:
-        _close_conn(conn)
+        _close_conn(conn, force_close=must_close)
 
 
 def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "") -> str:
@@ -3762,9 +4950,22 @@ def _apply_config(ctx: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register the 8 v7.2 tools, 12 hooks, prompt section, provider, /swarm-status, skill, and teardown."""
+    """Register the 8 hive_* tools, 18 safe lifecycle/gate hooks, prompt section, provider, /swarm-status, skill, and teardown."""
     global _PLUGIN_CTX, _ATEXIT_REGISTERED
     _PLUGIN_CTX = ctx
+    ld = _loop_driver()
+    reset_fn = getattr(ld, "reset_runtime_for_start", None) if ld is not None else None
+    if callable(reset_fn):
+        try:
+            reset_fn()
+        except Exception as exc:
+            logger.debug("hermes-swarm reset_runtime_for_start skipped: %s", exc)
+    with _BOOT_LOCK:
+        _BOOT_RECONCILED_DBS.clear()
+    with _REPLAY_LOCK:
+        _REPLAY_COOLDOWN.clear()
+    with _NON_SWARM_LOCK:
+        _NON_SWARM_SEEN.clear()
     if hasattr(_tools, "set_ctx"):
         _tools.set_ctx(ctx)
     _apply_config(ctx)
@@ -3818,6 +5019,12 @@ def register(ctx: Any) -> None:
         ("post_api_request", _on_post_api_request),
         ("api_request_error", _on_api_request_error),
         ("post_compaction", _on_post_compaction),
+        ("on_session_end", _on_session_end),
+        ("agent_loop_stopped", _on_agent_loop_stopped),
+        ("on_interim_message", _on_interim_message),
+        ("on_session_reset", _on_session_reset),
+        ("pre_approval_request", _on_pre_approval_request),
+        ("post_approval_response", _on_post_approval_response),
     ):
         ctx.register_hook(hook_name, fn)
 

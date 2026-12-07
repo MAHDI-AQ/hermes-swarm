@@ -21,10 +21,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# The store is a module, not a package: the plugin loads it as part of itself,
-# and the dashboard API loads this file by path (it has no package to be part
-# of). One key, so both doors get the same object — bus keeps process state.
+# The store is loaded by path by the dashboard API and as a package module by
+# the plugin; resolve siblings by canonical file path first so both entrypoints
+# share the exact same bus, policies, and event_hub instances.
 BUS_MODULE_KEY = "hermes_swarm_bus_for_api"
+POLICIES_MODULE_KEY = "hermes_swarm_policies_for_api"
+EVENT_HUB_MODULE_KEY = "hermes_swarm_event_hub_for_api"
 
 API_VERSION = 3
 FEED_LIMIT = 200
@@ -34,18 +36,57 @@ _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 
-def load_bus():
-    """``bus.py`` beside this file, loaded once per process."""
-    if BUS_MODULE_KEY in sys.modules:
-        return sys.modules[BUS_MODULE_KEY]
-    path = Path(__file__).resolve().parent / "bus.py"
-    spec = importlib.util.spec_from_file_location(BUS_MODULE_KEY, path)
+def _load_sibling_module(filename: str, fallback_key: str) -> Any:
+    """Return the single process-wide instance of a sibling module next to this file."""
+    target = (Path(__file__).resolve().parent / filename).resolve()
+    stem = Path(filename).stem
+    for mod in list(sys.modules.values()):
+        if mod is None or mod.__name__ == fallback_key:
+            continue
+        mfile = getattr(mod, "__file__", None)
+        if not mfile:
+            continue
+        try:
+            if Path(mfile).resolve() == target:
+                sys.modules[fallback_key] = mod
+                return mod
+        except Exception:
+            continue
+    if fallback_key in sys.modules:
+        return sys.modules[fallback_key]
+    if __package__:
+        try:
+            mod = importlib.import_module(f".{stem}", package=__package__)
+            sys.modules[fallback_key] = mod
+            return mod
+        except Exception:
+            pass
+    spec = importlib.util.spec_from_file_location(fallback_key, target)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {path}")
+        raise RuntimeError(f"cannot load {target}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[BUS_MODULE_KEY] = module
+    sys.modules[fallback_key] = module
     spec.loader.exec_module(module)
     return module
+
+
+def load_bus():
+    """``bus.py`` beside this file, loaded once per process."""
+    return _load_sibling_module("bus.py", BUS_MODULE_KEY)
+
+
+def _policies_module():
+    try:
+        return _load_sibling_module("policies.py", POLICIES_MODULE_KEY)
+    except Exception:
+        return None
+
+
+def _event_hub_module():
+    try:
+        return _load_sibling_module("event_hub.py", EVENT_HUB_MODULE_KEY)
+    except Exception:
+        return None
 
 
 try:  # loaded as part of the plugin package
@@ -123,7 +164,7 @@ def _live_telemetry_fn():
 
 
 def get_live_rev() -> int:
-    """Return the monotonic live activity/telemetry revision from the plugin if loaded."""
+    """Return the monotonic live activity/telemetry/event-hub revision if loaded."""
     best = 0
     for mod in _plugin_modules():
         fn = getattr(mod, "get_live_rev", None)
@@ -132,7 +173,40 @@ def get_live_rev() -> int:
                 best = max(best, int(fn() or 0))
             except Exception:
                 pass
+    eh = _event_hub_module()
+    hub = getattr(eh, "EVENT_HUB", None) if eh is not None else None
+    if hub is not None and callable(getattr(hub, "get_rev", None)):
+        try:
+            best = max(best, int(hub.get_rev("") or 0))
+        except Exception:
+            pass
     return best
+
+
+def _event_hub_rev(root_swarm_id: str = "") -> int:
+    eh = _event_hub_module()
+    hub = getattr(eh, "EVENT_HUB", None) if eh is not None else None
+    if hub is not None and callable(getattr(hub, "get_rev", None)):
+        try:
+            return int(hub.get_rev(root_swarm_id) or 0)
+        except Exception:
+            pass
+    return 0
+
+
+def _live_stream_snapshots(sids: Any) -> dict[str, dict[str, Any]]:
+    eh = _event_hub_module()
+    if eh is None:
+        return {}
+    store = getattr(eh, "LIVE_MEMBER_STREAM", None)
+    fn = getattr(store, "snapshots_for_sessions", None) if store is not None else None
+    if not callable(fn):
+        return {}
+    try:
+        snaps = fn(sids)
+        return dict(snaps) if isinstance(snaps, dict) else {}
+    except Exception:
+        return {}
 
 
 def _live_activity_snapshot() -> tuple[int, dict[str, dict[str, Any]]]:
@@ -472,7 +546,31 @@ _MENTION_RE = re.compile(r"@([a-zA-Z0-9][a-zA-Z0-9_.-]{1,48})")
 _AVATAR_ROLES = frozenset({"coordinator", "lead", "briefer", "coder", "documenter", "verifier", "refinery"})
 
 
+_COORDINATOR_ROLE_ALIASES = frozenset({"coordinator", "lead", "cto", "manager", "supervisor", "orchestrator", "parent", "sub-coordinator"})
+
+
+def _is_coordinator_role(profile: str) -> bool:
+    key = str(profile or "").strip().lower()
+    if not key:
+        return False
+    pmod = _policies_module()
+    fn = getattr(pmod, "is_coordinator_role", None) if pmod is not None else None
+    if callable(fn):
+        try:
+            return bool(fn(key))
+        except Exception:
+            pass
+    return key in _COORDINATOR_ROLE_ALIASES
+
+
 def _normalize_avatar_role(profile: str, role_name: str = "") -> str:
+    pmod = _policies_module()
+    fn = getattr(pmod, "normalize_avatar_role", None) if pmod is not None else None
+    if callable(fn):
+        try:
+            return str(fn(role_name=role_name, role_profile=profile))
+        except Exception:
+            pass
     p = str(profile or "").strip().lower()
     if p in _AVATAR_ROLES:
         return p
@@ -591,54 +689,121 @@ def _session_models_from_state_db(sessions: set[str]) -> dict[str, str]:
     return out
 
 
-_WS_VERIFIER_RE = re.compile(r"\b(verify|verifier|verif|audit|review|refinery|release)\b", re.IGNORECASE)
-_WS_DOCS_RE = re.compile(r"\b(readme|doc|docs|changelog|guide|documentation)\b", re.IGNORECASE)
-_WS_TESTING_RE = re.compile(r"\b(test|tests|testing|smoke|qa|e2e|spec|conformance)\b", re.IGNORECASE)
-_WS_BRIEFING_RE = re.compile(r"\b(brief|briefer|architect|architecture|design|plan|scout|research)\b", re.IGNORECASE)
-_WS_STORAGE_RE = re.compile(r"\b(storage|store|db|sqlite|schema)\b", re.IGNORECASE)
-_WS_CORE_RE = re.compile(r"\b(sim|physics|engine|core|game|storage|store|db|sqlite|schema|model|state|backend)\b", re.IGNORECASE)
-_WS_UI_RE = re.compile(r"\b(render|renderer|canvas|visual|visuals|ui|hud|css|frontend|desktop|view|component)\b", re.IGNORECASE)
-_WS_AUDIO_RE = re.compile(r"\b(wiring|audio|sound|music|sfx)\b", re.IGNORECASE)
-_WS_INTEGRATION_RE = re.compile(r"\b(wiring|audio|sound|main|glue|api|hook|integration|network|bridge)\b", re.IGNORECASE)
-_WS_CLI_RE = re.compile(r"\b(cli|command|commands|terminal|shell)\b", re.IGNORECASE)
+_WS_VERIF_RE = re.compile(r"\b(verify|verifier|verif|audit|auditor|review|reviewer|test|tests|testing|smoke|qa|e2e|conformance)\b", re.IGNORECASE)
+_WS_DOCS_RE = re.compile(r"\b(readme|doc|docs|documenter|changelog|guide|documentation|obsidian|vault|knowledge|notes|scribe|librarian)\b", re.IGNORECASE)
+_WS_RESEARCH_RE = re.compile(r"\b(brief|briefer|architect|architecture|strateg|plan|planning|planner|scout|research|researcher|explor|analy|roadmap)\b", re.IGNORECASE)
+_WS_UI_RE = re.compile(r"\b(render|renderer|canvas|visual|visuals|ui|ux|hud|css|html|frontend|desktop|view|component|designer|design|layout|theme)\b", re.IGNORECASE)
+_WS_INTEGRATION_RE = re.compile(r"\b(wiring|glue|api|hook|hooks|integration|integrat|network|bridge|cli|command|commands|terminal|shell|ops|deploy|ci|cd|mcp|plugin|route|router|ws|websocket|refinery|release|audio)\b", re.IGNORECASE)
+_WS_CORE_RE = re.compile(r"\b(sim|physics|engine|core|logic|storage|store|db|sqlite|schema|model|state|backend|domain|service|worker|bus|policy|policies)\b", re.IGNORECASE)
+
+_CANONICAL_WORKSTREAMS: dict[str, tuple[str, str]] = {
+    "research": ("research", "Research & Planning"),
+    "planning": ("research", "Research & Planning"),
+    "architecture": ("research", "Research & Planning"),
+    "briefing": ("research", "Research & Planning"),
+    "research & planning": ("research", "Research & Planning"),
+    "core": ("core", "Core & Logic"),
+    "logic": ("core", "Core & Logic"),
+    "engine": ("core", "Core & Logic"),
+    "storage": ("core", "Core & Logic"),
+    "backend": ("core", "Core & Logic"),
+    "core & logic": ("core", "Core & Logic"),
+    "ui": ("ui", "UI & Design"),
+    "design": ("ui", "UI & Design"),
+    "ux": ("ui", "UI & Design"),
+    "frontend": ("ui", "UI & Design"),
+    "rendering": ("ui", "UI & Design"),
+    "ui & design": ("ui", "UI & Design"),
+    "docs": ("docs", "Docs & Knowledge"),
+    "documentation": ("docs", "Docs & Knowledge"),
+    "knowledge": ("docs", "Docs & Knowledge"),
+    "obsidian": ("docs", "Docs & Knowledge"),
+    "docs & knowledge": ("docs", "Docs & Knowledge"),
+    "verification": ("verification", "Verification & QA"),
+    "qa": ("verification", "Verification & QA"),
+    "testing": ("verification", "Verification & QA"),
+    "audit": ("verification", "Verification & QA"),
+    "review": ("verification", "Verification & QA"),
+    "verification & qa": ("verification", "Verification & QA"),
+    "integration": ("integration", "Integration & Ops"),
+    "ops": ("integration", "Integration & Ops"),
+    "cli": ("integration", "Integration & Ops"),
+    "api": ("integration", "Integration & Ops"),
+    "integration & ops": ("integration", "Integration & Ops"),
+}
+
+
+def _normalize_explicit_workstream(tag: str) -> tuple[str, str]:
+    raw = str(tag or "").strip()
+    if not raw:
+        return "", ""
+    hit = _CANONICAL_WORKSTREAMS.get(raw.lower())
+    if hit:
+        return hit
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "custom"
+    return slug, raw
+
+
+def _match_workstream_text(blob: str, *, allow_verif: bool = True) -> tuple[str, str] | None:
+    if not blob:
+        return None
+    if allow_verif and _WS_VERIF_RE.search(blob):
+        return "verification", "Verification & QA"
+    if _WS_DOCS_RE.search(blob):
+        return "docs", "Docs & Knowledge"
+    if _WS_RESEARCH_RE.search(blob):
+        return "research", "Research & Planning"
+    if _WS_UI_RE.search(blob):
+        return "ui", "UI & Design"
+    if _WS_INTEGRATION_RE.search(blob):
+        return "integration", "Integration & Ops"
+    if _WS_CORE_RE.search(blob):
+        return "core", "Core & Logic"
+    return None
 
 
 def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
+    # 1. Explicit workstream/domain/group tag first (step or work_packet)
+    wp = step.get("work_packet") if isinstance(step.get("work_packet"), dict) else {}
+    for raw_tag in (
+        step.get("workstream"),
+        step.get("domain"),
+        step.get("group"),
+        wp.get("workstream"),
+        wp.get("domain"),
+        wp.get("group"),
+    ):
+        if raw_tag:
+            bid, btitle = _normalize_explicit_workstream(str(raw_tag))
+            if bid:
+                return bid, btitle
+
     prof = str(step.get("role_profile") or "").strip().lower()
-    name = str(step.get("name") or "").strip().lower()
-    goal = _strip_project_boilerplate(str(step.get("goal") or "")).lower()
+    name = str(step.get("name") or "").strip()
+    goal = _strip_project_boilerplate(str(step.get("goal") or ""))
 
-    if prof in ("verifier", "refinery") or _WS_VERIFIER_RE.search(name):
-        return "verification", "Verification"
-    if prof == "documenter" or _WS_DOCS_RE.search(name):
-        return "docs", "Documentation"
-    if _WS_TESTING_RE.search(name) and prof != "verifier":
-        return "testing", "Testing & QA"
-    if prof in ("briefer", "librarian") or _WS_BRIEFING_RE.search(name):
-        return "briefing", "Architecture & Research"
+    # 2. Explicit specialized role_profile and step name BEFORE scanning goal prose
+    if prof in ("verifier", "auditor"):
+        return "verification", "Verification & QA"
+    if prof in ("documenter", "librarian"):
+        return "docs", "Docs & Knowledge"
+    if prof == "designer":
+        return "ui", "UI & Design"
+    if prof in ("briefer", "architect", "strategist", "researcher"):
+        return "research", "Research & Planning"
+    if prof == "refinery":
+        return "integration", "Integration & Ops"
 
-    # Match step name first, then fall back to boilerplate-free objective text
-    for blob in (name, goal):
-        if not blob:
-            continue
-        if _WS_VERIFIER_RE.search(blob) and blob is name:
-            return "verification", "Verification"
-        if _WS_STORAGE_RE.search(blob):
-            return "core", "Storage & Core"
-        if _WS_CORE_RE.search(blob):
-            return "core", "Core & Engine"
-        if _WS_UI_RE.search(blob):
-            return "ui", "UI & Rendering"
-        if _WS_INTEGRATION_RE.search(blob):
-            return "integration", ("Integration & Audio" if _WS_AUDIO_RE.search(f"{name} {goal}") else "API & Integration")
-        if _WS_CLI_RE.search(blob):
-            return "cli", "CLI & Commands"
-        if _WS_TESTING_RE.search(blob) and prof != "verifier":
-            return "testing", "Testing & QA"
-        if _WS_DOCS_RE.search(blob):
-            return "docs", "Documentation"
-        if _WS_BRIEFING_RE.search(blob):
-            return "briefing", "Architecture & Research"
+    hit = _match_workstream_text(name)
+    if hit:
+        return hit
+
+    # 3. Boilerplate-stripped goal fallback
+    hit = _match_workstream_text(goal)
+    if hit:
+        return hit
+    if prof == "coder":
+        return "core", "Core & Logic"
     return "other", "Other"
 
 
@@ -1129,6 +1294,7 @@ def state_payload(
     msg_cols = _table_columns(conn, "messages")
     bseq_by_id, board_head_seq = _board_seq_map_for_root(conn, all_scope_ids, msg_cols)
     live_rev, raw_live_activity = _live_activity_snapshot()
+    live_streams = _live_stream_snapshots(model_query_sessions)
     session_tele = _session_telemetry_map(model_query_sessions | ({root_owner} if root_owner else set()), tip_to_canonical)
 
     # Pre-fetch latest message per sender across target_scope_ids for member previews & last_seq
@@ -1288,6 +1454,24 @@ def state_payload(
                     "tool": str(act_raw.get("tool") or ""),
                     "since_ts": float(act_raw.get("since_ts") or now),
                 }
+        mem_live_stream: dict[str, Any] | None = None
+        if eff_state != "retired":
+            raw_ls = live_streams.get(sid) or (live_streams.get(tip_sid) if tip_sid else None)
+            if isinstance(raw_ls, dict):
+                mem_live_stream = raw_ls
+        mem_since_ts: float | None = None
+        if eff_state in ("active", "spawning"):
+            mem_since_ts = (
+                (mem_live_act or {}).get("since_ts")
+                or ((mem_live_stream or {}).get("thinking_started_ts") or None)
+                or ((mem_live_stream or {}).get("turn_started_ts") or None)
+                or last_seen_ts
+                or d.get("started_ts")
+            )
+        elif eff_state == "retired":
+            mem_since_ts = d.get("stopped_ts") or d.get("last_turn_end_ts") or last_seen_ts or d.get("started_ts")
+        else:
+            mem_since_ts = d.get("last_turn_end_ts") or last_seen_ts or d.get("started_ts")
         mem_tele = session_tele.get(sid) or {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0}
         members.append(
             {
@@ -1310,6 +1494,8 @@ def state_payload(
                 "display_state": disp_state,
                 "waiting_on": "",
                 "live_activity": mem_live_act,
+                "live_stream": mem_live_stream,
+                "since_ts": mem_since_ts,
                 "telemetry": dict(mem_tele),
                 "parent_session": d.get("parent_session") or "",
                 "model": str(d.get("model") or (session_models.get(tip_sid) if tip_sid else "") or session_models.get(sid) or ""),
@@ -1466,6 +1652,7 @@ def state_payload(
                 "attempt": int(st.get("attempt") or 1),
                 "max_attempts": int(st.get("max_attempts") or 2),
                 "depends_on": deps,
+                "workstream": str(st.get("workstream") or wp.get("workstream") or wp.get("domain") or st.get("group") or wp.get("group") or ""),
                 "goal": str(wp.get("objective") or wp.get("brief") or ""),
                 "requires_verdict": bool(st.get("requires_verdict")),
                 "evidence_cmd": str(st.get("evidence_cmd") or ""),
@@ -1607,7 +1794,9 @@ def state_payload(
                 "title": st["name"] or st["goal"] or f"step-{st['id']}",
                 "goal": st["goal"],
                 "state": ov_state,
+                "raw_status": str(st.get("status") or "pending").lower(),
                 "role_profile": st["role_profile"],
+                "workstream": str(st.get("workstream") or ""),
                 "attempt": st["attempt"],
                 "max_attempts": st["max_attempts"],
                 "child_scope_id": st["child_scope_id"],
@@ -1717,21 +1906,81 @@ def state_payload(
     internal_escalations: list[dict[str, Any]] = []
     escalations_resolved: list[dict[str, Any]] = []
     member_waiting_on: dict[str, str] = {}
+    retired_sessions = {m["session"] for m in members if m.get("group") == "retired"}
+    step_by_id_esc = {int(st["id"]): st for st in steps}
+
+    def _has_later_resolution_reply(msg: dict[str, Any], sender_k: str) -> bool:
+        m_seq = int(msg.get("seq") or 0)
+        m_scope = str(msg.get("scope_id") or "")
+        m_to_c = str(msg.get("to_canonical") or "")
+        m_to_raw = str(msg.get("to_session") or "")
+        sender_lbl = str(msg.get("sender_label") or "").strip().lower()
+        sender_raw = str(msg.get("sender_session") or "").strip()
+        for r in messages:
+            if int(r.get("seq") or 0) <= m_seq:
+                continue
+            r_kind = str(r.get("kind") or "info").lower()
+            if r_kind not in ("steer", "info", "verdict"):
+                continue
+            r_sender_c = str(r.get("sender_canonical") or r.get("sender_session") or "")
+            if sender_k and r_sender_c == sender_k:
+                continue
+            r_is_resolver = (
+                (m_to_c and r_sender_c == m_to_c)
+                or (m_to_raw and str(r.get("sender_session") or "") == m_to_raw)
+                or (r_sender_c in coord_sessions)
+                or (root_owner and r_sender_c == root_owner)
+                or (str(r.get("sender_label") or "").strip().lower() in ("coordinator", "lead"))
+            )
+            if not r_is_resolver:
+                continue
+            r_to_c = str(r.get("to_canonical") or "")
+            r_to_raw = str(r.get("to_session") or "")
+            targets_sender = (
+                (sender_k and r_to_c == sender_k)
+                or (sender_raw and r_to_raw == sender_raw)
+                or (sender_lbl and f"@{sender_lbl}" in str(r.get("body") or "").lower())
+            )
+            if targets_sender:
+                return True
+            if str(r.get("scope_id") or "") == m_scope and r_kind == "steer" and not r_to_raw:
+                return True
+        return False
+
     for m in messages:
         if m["kind"] != "need_decision":
             continue
         aud = _classify_escalation_audience(m)
         m_sc = scope_map.get(m["scope_id"]) or root_scope
         sc_closed = bool(root_closed or closed or m_sc.get("state") == "closed" or m_sc.get("closed_ts") is not None)
-        is_resolved = sc_closed or (m.get("resolved_ts") is not None)
-        w_label = m["to_label"] or ("human" if aud == "human" else f"@{aud}")
+        sender_k = str(m.get("sender_canonical") or m.get("sender_session") or "")
+        stale_internal = False
+        if aud != "human" and not (sc_closed or m.get("resolved_ts") is not None):
+            if sender_k and sender_k in retired_sessions:
+                stale_internal = True
+            elif int(m.get("verdict_of_step") or 0) in step_by_id_esc and str(step_by_id_esc[int(m["verdict_of_step"])].get("status") or "").lower() in ("done", "skipped"):
+                stale_internal = True
+            elif sender_k:
+                m_steps_scope = [
+                    s for s in member_steps_map.get(sender_k, [])
+                    if str(s.get("scope_id") or "") == str(m["scope_id"])
+                ]
+                if m_steps_scope and all(str(s.get("status") or "").lower() in ("done", "skipped") for s in m_steps_scope):
+                    stale_internal = True
+                elif step_state_by_child.get(sender_k) in ("done", "skipped"):
+                    stale_internal = True
+            if not stale_internal and _has_later_resolution_reply(m, sender_k):
+                stale_internal = True
+        is_resolved = sc_closed or (m.get("resolved_ts") is not None) or stale_internal
+        raw_w_label = str(m["to_label"] or ("human" if aud == "human" else aud)).strip().lstrip("@")
+        w_label = raw_w_label or ("human" if aud == "human" else aud)
         summary_txt = _clean_preview(m["body"], 120)
         escalations_resolved.append(
             {
                 "seq": m["seq"],
                 "scope_id": m["scope_id"],
                 "sender_label": m["sender_label"],
-                "to_label": m["to_label"] or root_label,
+                "to_label": (m["to_label"] or root_label).lstrip("@"),
                 "summary": summary_txt,
                 "audience": aud,
                 "resolved": is_resolved,
@@ -1763,7 +2012,6 @@ def state_payload(
                         "audience": aud,
                     }
                 )
-                sender_k = str(m.get("sender_canonical") or m.get("sender_session") or "")
                 if sender_k:
                     member_waiting_on[sender_k] = aud
 
@@ -1771,11 +2019,13 @@ def state_payload(
         esc = st.get("escalation")
         if not isinstance(esc, dict) or str(esc.get("state") or "").lower() != "open":
             continue
+        if str(st.get("status") or "").lower() in ("done", "skipped"):
+            continue
         st_sc = scope_map.get(st["scope_id"]) or root_scope
         if root_closed or closed or st_sc.get("state") == "closed" or st_sc.get("closed_ts") is not None:
             continue
         assignee_k = tip_to_canonical.get(str(st.get("assignee") or ""), str(st.get("assignee") or ""))
-        if assignee_k and assignee_k not in member_waiting_on:
+        if assignee_k and assignee_k not in retired_sessions and assignee_k not in member_waiting_on:
             member_waiting_on[assignee_k] = str(
                 esc.get("audience") or ("primary" if assignee_k in coord_sessions else "coordinator")
             ).lower()
@@ -1811,8 +2061,19 @@ def state_payload(
         needs_you = _ends_with_question(last_primary_human_msg) if last_primary_human_msg is not None else False
 
     goal_title, goal_subtitle = _split_goal_headline(goal)
+    done_only_cnt = sum(
+        1 for t in overview_tasks
+        if (t.get("raw_status") == "done" or (not t.get("raw_status") and t["state"] == "done"))
+    )
+    skipped_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "skipped")
+    failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "failed")
+    active_total_cnt = max(0, len(overview_tasks) - skipped_cnt)
     summary_progress = {
-        "done": sum(1 for t in overview_tasks if t["state"] == "done"),
+        "done": done_only_cnt,
+        "done_only": done_only_cnt,
+        "skipped": skipped_cnt,
+        "failed": failed_cnt,
+        "active_total": active_total_cnt,
         "total": len(overview_tasks),
         "active": sum(1 for t in overview_tasks if t["state"] == "active"),
         "review": sum(1 for t in overview_tasks if t["state"] == "review"),
@@ -1862,7 +2123,7 @@ def state_payload(
             mm = member_by_session.get(ms)
             if not mm:
                 continue
-            w_lbl = f"@{mm['waiting_on']}" if mm.get("waiting_on") else ""
+            w_lbl = str(mm.get("waiting_on") or "").lstrip("@")
             m_act = mm.get("live_activity")
             ws_members.append(
                 {
@@ -1973,24 +2234,21 @@ def state_payload(
         bucket_steps = [
             s for s in steps
             if not (len(child_scopes) == 1 and s.get("child_scope_id"))
-            and not (
-                center_assignee
-                and (
-                    s.get("assignee") == center_assignee
-                    or str(s.get("role_profile") or "").lower() == "coordinator"
-                )
-            )
+            and not _is_coordinator_role(str(s.get("role_profile") or ""))
+            and not (center_assignee and s.get("assignee") == center_assignee)
         ]
         if not bucket_steps and not center_assignee:
-            bucket_steps = list(steps)
+            bucket_steps = [s for s in steps if not _is_coordinator_role(str(s.get("role_profile") or ""))]
         buckets: dict[str, dict[str, Any]] = {}
-        bucket_order = ["briefing", "core", "ui", "integration", "cli", "testing", "docs", "verification", "other"]
+        bucket_order = ["research", "core", "ui", "integration", "docs", "verification", "other"]
         for s in bucket_steps:
             bid, btitle = _classify_workstream(s)
             b = buckets.setdefault(bid, {"id": bid, "title": btitle, "steps": []})
             b["steps"].append(s)
 
-        ordered_ids = [b for b in bucket_order if b in buckets]
+        ordered_ids = [b for b in bucket_order if b in buckets] + sorted(
+            b for b in buckets if b not in bucket_order
+        )
         if len(ordered_ids) > 6:
             keep = ordered_ids[:5]
             overflow = ordered_ids[5:]
@@ -2336,21 +2594,65 @@ def state_payload(
     }
 
     watermark = head_seq_for_root(conn, str(root_scope["root_swarm_id"]))
+    hub_rev = _event_hub_rev(str(root_scope["root_swarm_id"]))
+    eff_live_rev = max(live_rev, hub_rev)
+    clusters_digest = [
+        (c.get("id"), c.get("state"), c.get("done"), c.get("total"))
+        for c in graph_payload["clusters"]
+    ]
+    nodes_digest = [
+        (
+            n.get("id"),
+            n.get("state"),
+            n.get("display_state"),
+            bool(n.get("retired")),
+            n.get("waiting_on") or "",
+            int(n.get("wake_count") or 0),
+            n.get("last_seq"),
+        )
+        for n in graph_payload["nodes"]
+    ]
+    tl_events = graph_payload["timeline"]["events"]
+    last_ev_seq = int(tl_events[-1]["seq"]) if tl_events else 0
     slice_revs = {
         "overview": _slice_hash((overview, needs_you, human_escalations, internal_escalations)),
         "board": f"{board_head_seq}:{len(messages)}:{total_messages}",
-        "members": _slice_hash([(m["session"], m["state"], m["display_state"], m["wake_count"], m["last_seq"], m["tasks_done"], m["live_activity"], m["telemetry"]) for m in members]),
-        "graph": f"{len(graph_payload['clusters'])}:{len(graph_payload['nodes'])}:{len(graph_payload['timeline']['events'])}:{_slice_hash(graph_payload['center'])}",
-        "activity": f"{live_rev}:{_slice_hash(raw_live_activity)}",
+        "members": _slice_hash([
+            (
+                m["session"],
+                m["state"],
+                m["display_state"],
+                m["wake_count"],
+                m["last_seq"],
+                m["tasks_done"],
+                m["live_activity"],
+                bool(m.get("live_stream")),
+                (m.get("live_stream") or {}).get("phase"),
+                len((m.get("live_stream") or {}).get("active_tools") or {}),
+                m["telemetry"],
+            )
+            for m in members
+        ]),
+        "graph": _slice_hash(
+            (
+                graph_payload["center"],
+                clusters_digest,
+                nodes_digest,
+                len(graph_payload["edges"]),
+                len(tl_events),
+                last_ev_seq,
+            )
+        ),
+        "activity": f"{eff_live_rev}:{_slice_hash((raw_live_activity, live_streams))}",
     }
-    rev = f"{board_head_seq}:{live_rev}:{watermark}"
+    rev = f"{board_head_seq}:{eff_live_rev}:{watermark}"
 
     return {
         "ok": True,
         "v": API_VERSION,
         "generated_at": now_iso(),
         "rev": rev,
-        "live_rev": live_rev,
+        "live_rev": eff_live_rev,
         "slice_revs": slice_revs,
         "root_swarm": root_swarm_info,
         "swarm": root_swarm_info,

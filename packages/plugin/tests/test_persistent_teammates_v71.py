@@ -357,7 +357,8 @@ def test_scenario_f_strict_three_tier_escalation_and_needs_you_separation(v71_en
     bs1 = board_state.state_payload(conn, root, viewer="primary_f", scope_id="all")
     assert bs1["awaiting"]["needs_you"] is False
     assert bs1["awaiting"]["human_escalations"] == []
-    assert len(bs1["awaiting"]["internal_escalations"]) >= 2
+    assert len(bs1["awaiting"]["internal_escalations"]) == 1
+    assert bs1["awaiting"]["internal_escalations"][0]["waiting_on"] == "primary"
 
     # 3. ONLY @primary with to='human' sets awaiting.needs_you == True
     esc_h = json.loads(
@@ -909,9 +910,9 @@ def test_orbital_drift_7_ui_api_all_scope_workstreams_hex_and_clean_objectives(v
     ws_titles = [w["title"] for w in p["overview"]["workstreams"]]
     assert "CLI & Interface" not in ws_titles
     assert "Briefing & Architecture" not in ws_titles
-    assert "Core & Engine" in ws_titles
-    assert "UI & Rendering" in ws_titles
-    assert "Integration & Audio" in ws_titles
+    assert "Core & Logic" in ws_titles
+    assert "UI & Design" in ws_titles
+    assert "Integration & Ops" in ws_titles
 
     # Empty coordinator cluster excluded from graph.clusters
     cluster_titles = [c["title"] for c in p["graph"]["clusters"]]
