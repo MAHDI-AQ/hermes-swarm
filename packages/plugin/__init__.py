@@ -57,7 +57,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "7.1.0"
+VERSION = "7.2.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -167,6 +167,15 @@ _PRIMARY_QA_SHELL_RE = re.compile(
     r"python(?:\d+(?:\.\d+)*)?\s+(?:-m\s+(?:pytest|unittest|http\.server|pip)\b|[^\s;|&]*\.py\b))",
     re.IGNORECASE,
 )
+_COORDINATOR_SLEEP_RE = re.compile(r"(?:^|[\s;|&(])(?:sleep\s+\d+|Start-Sleep\b)", re.IGNORECASE)
+_TEST_CMD_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:pytest|py\.test|unittest|vitest|jest|mocha|playwright|"
+    r"node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test)\b",
+    re.IGNORECASE,
+)
+_SWARM_NOTICE_KV_RE = re.compile(r"^\[swarm-notice\s+([^\]]+)\]", re.IGNORECASE)
+_ESC_NOTICE_RE = re.compile(r"^\[Escalation\s+step=(\d+)\s+#(\d+)\]", re.IGNORECASE)
+_SENDER_NOTICE_RE = re.compile(r"^\[[A-Za-z0-9_.:@-]{1,40}\s+#(\d+)\]")
 _TOUCH_DEBOUNCE_SECONDS = 30.0
 _GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
 _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -256,6 +265,150 @@ _GIT_SHA_CACHE: dict[str, tuple[float, float, str]] = {}
 
 LIVE_TELEMETRY_LOCK = threading.Lock()
 LIVE_TELEMETRY: dict[tuple[str, int, str], dict[str, Any]] = {}
+
+LIVE_ACTIVITY_LOCK = threading.Lock()
+LIVE_ACTIVITY: dict[str, dict[str, Any]] = {}
+_LIVE_REV: int = 0
+
+
+def _bump_live_rev() -> int:
+    global _LIVE_REV
+    with LIVE_ACTIVITY_LOCK:
+        _LIVE_REV += 1
+        return _LIVE_REV
+
+
+def get_live_rev() -> int:
+    """Return monotonic revision bumped on every live activity or telemetry update."""
+    with LIVE_ACTIVITY_LOCK:
+        return int(_LIVE_REV)
+
+
+def get_live_activity_snapshot() -> tuple[int, dict[str, dict[str, Any]]]:
+    """Return (live_rev, {canonical_session_id: activity_dict}) for board_state / plugin_api."""
+    with LIVE_ACTIVITY_LOCK:
+        snap = {sid: dict(val) for sid, val in LIVE_ACTIVITY.items()}
+        return int(_LIVE_REV), snap
+
+
+def _set_live_activity(
+    session_id: str,
+    *,
+    kind: str,
+    label: str,
+    detail: str = "",
+    tool: str = "",
+) -> None:
+    if not session_id:
+        return
+    canon = _tip_alias_get(session_id) or session_id
+    entry = {
+        "kind": str(kind or "tool"),
+        "label": str(label or "")[:80],
+        "detail": str(detail or "")[:120],
+        "tool": str(tool or "")[:48],
+        "since_ts": time.time(),
+    }
+    with LIVE_ACTIVITY_LOCK:
+        global _LIVE_REV
+        if len(LIVE_ACTIVITY) >= _TELEMETRY_CAP and canon not in LIVE_ACTIVITY:
+            oldest = min(LIVE_ACTIVITY.items(), key=lambda kv: kv[1].get("since_ts", 0.0))[0]
+            LIVE_ACTIVITY.pop(oldest, None)
+        LIVE_ACTIVITY[canon] = entry
+        _LIVE_REV += 1
+
+
+def _clear_live_activity(*session_ids: str) -> None:
+    with LIVE_ACTIVITY_LOCK:
+        global _LIVE_REV
+        removed = False
+        for sid in session_ids:
+            if not sid:
+                continue
+            if LIVE_ACTIVITY.pop(sid, None) is not None:
+                removed = True
+            canon = _tip_alias_get(sid)
+            if canon and canon != sid and LIVE_ACTIVITY.pop(canon, None) is not None:
+                removed = True
+        if removed:
+            _LIVE_REV += 1
+
+
+def _unwrap_tool_call(tool_name: str, args: Any) -> tuple[str, dict[str, Any]]:
+    payload = _args_dict(args)
+    if tool_name == "tool_call":
+        calls = payload.get("calls")
+        if isinstance(calls, (list, tuple)) and calls and isinstance(calls[0], Mapping):
+            inner_name = str(calls[0].get("name") or "").strip()
+            raw_inner = calls[0].get("arguments")
+            if isinstance(raw_inner, str) and raw_inner.strip():
+                try:
+                    parsed = json.loads(raw_inner)
+                    inner_args = dict(parsed) if isinstance(parsed, Mapping) else {}
+                except Exception:
+                    inner_args = {}
+            else:
+                inner_args = _args_dict(raw_inner)
+            if inner_name:
+                return inner_name, inner_args
+    return tool_name, payload
+
+
+def _short_activity_cmd(cmd: str) -> str:
+    s = re.sub(r"^\s*cd\s+(?:\"[^\"]+\"|'[^']+'|\S+)\s*(?:&&|;)\s*", "", str(cmd or "").strip())
+    s = " ".join(s.split())
+    return s[:36]
+
+
+def _classify_tool_activity(tool_name: str, args: Any) -> tuple[str, str, str]:
+    tname, payload = _unwrap_tool_call(tool_name, args)
+    tlow = str(tname or "").strip().lower()
+    raw_path = ""
+    for k in ("path", "file_path", "target", "notebook_path"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            raw_path = v.strip()
+            break
+    bname = os.path.basename(raw_path.replace("\\", "/").rstrip("/")) if raw_path else ""
+
+    if tlow in ("read_file", "view_file", "read_media"):
+        return "read", (f"Reading {bname}" if bname else "Reading file"), bname
+    if tlow in ("patch", "str_replace", "edit_file", "notebook_edit"):
+        return "edit", (f"Editing {bname}" if bname else "Editing file"), bname
+    if tlow in ("write_file", "create_file", "move_file", "copy_file", "delete_file"):
+        return "write", (f"Writing {bname}" if bname else "Writing file"), bname
+    if tlow in ("search_files", "grep", "find_files", "list_dir"):
+        pat = str(payload.get("pattern") or payload.get("query") or bname or "").strip()[:32]
+        return "search", (f"Searching {pat}" if pat else "Searching files"), pat
+    if tlow == "browser_exec" or tlow.startswith("browser_"):
+        return "browser", "Browser QA", tlow
+    if tlow == "vision_analyze":
+        return "vision", "Inspecting image", bname or "screenshot"
+    if tlow in _SHELL_TOOLS:
+        cmd = _terminal_command(payload)
+        short = _short_activity_cmd(cmd)
+        if cmd and _TEST_CMD_RE.search(cmd):
+            return "test", "Running tests", short
+        return "run", (f"Running {short}" if short else "Running command"), short
+    if tlow == "hive_post":
+        to = str(payload.get("to") or "").strip().lstrip("@")[:24]
+        return "post", (f"Posting to @{to}" if to else "Posting update"), to
+    if tlow == "hive_wake":
+        act = str(payload.get("action") or "wake").strip().lower()
+        to = str(payload.get("target") or "").strip().lstrip("@")[:24]
+        if act == "wait":
+            return "wait", "Waiting on board", to
+        return "post", (f"Waking @{to}" if to else "Waking teammate"), to
+    if tlow == "hive_spawn":
+        who = str(payload.get("name") or payload.get("role_profile") or "").strip().lstrip("@")[:24]
+        return "spawn", (f"Spawning @{who}" if who else "Spawning teammate"), who
+    if tlow == "hive_submit":
+        return "submit", "Submitting step", str(payload.get("status") or "")
+    if tlow == "hive_escalate":
+        return "escalate", "Escalating", str(payload.get("to") or payload.get("action") or "")
+    if tlow in ("hive_inbox", "hive_scope", "hive_claim"):
+        return "coord", f"Checking {tlow}", ""
+    return "tool", f"Running {tname}"[:48], tname
 
 
 def _tip_alias_set(tip_sid: str, canonical_sid: str) -> None:
@@ -876,11 +1029,12 @@ def _roster_allowed_paths(member: Mapping[str, Any] | None) -> list[str]:
 def _effective_turn_epoch(member: Mapping[str, Any] | None, step: Mapping[str, Any] | None) -> int:
     if step is not None and str(step.get("status") or "") == "active":
         return max(1, int(step.get("attempt") or 1))
+    step_att = max(1, int(step.get("attempt") or 1)) if step is not None else 1
     canon_sid = str((member or {}).get("child_session") or "")
     pinned, _ = _turn_epoch_pinned(canon_sid)
     if pinned is not None:
-        return pinned
-    return max(1, int((member or {}).get("wake_count") or 0) + 1)
+        return max(step_att, pinned)
+    return max(step_att, int((member or {}).get("wake_count") or 0) + 1)
 
 
 def _step_allowed_paths(step: Mapping[str, Any] | None) -> list[str]:
@@ -1155,9 +1309,11 @@ def _infer_role_profile(declared: str, spawner_exists: bool) -> str:
         return "documenter"
     if low in ("refinery", "merger", "integrator"):
         return "refinery"
+    if low in ("coder", "impl", "implementer", "builder", "developer", "dev", "engineer", "programmer", "author", "fixer"):
+        return "coder"
     if low in _role_profiles():
         return low
-    return "coder" if spawner_exists else "coordinator"
+    return "briefer" if spawner_exists else "coordinator"
 
 
 def _claim_concrete_allowed_paths(
@@ -1606,6 +1762,7 @@ def _on_subagent_stop(
             _flush_pending_evidence(conn, child_sid)
         _clear_failure_streak_for_session(canon_sid, child_sid)
         _turn_mut_clear(canon_sid, child_sid)
+        _clear_live_activity(canon_sid, child_sid)
         if not scope_id:
             return
 
@@ -1881,6 +2038,11 @@ def _on_pre_tool_call(
 ) -> dict[str, str] | None:
     """Enforce circuit breaker, tree ceiling, Primary Iron Wall, role-profile permissions, and claims."""
     try:
+        if session_id and tool_name:
+            kind, label, detail = _classify_tool_activity(tool_name, args)
+            _set_live_activity(session_id, kind=kind, label=label, detail=detail, tool=tool_name)
+            _telemetry_bump_tool_call(session_id)
+
         # 1. In-RAM Loop-Entropy Circuit Breaker (never block hive_escalate itself)
         if session_id and tool_name and tool_name != "hive_escalate":
             canon_hint = _tip_alias_get(session_id) or session_id
@@ -1938,16 +2100,8 @@ def _on_pre_tool_call(
             role_profile = str((member or {}).get("role_profile") or (step or {}).get("role_profile") or "").strip().lower()
             is_owner = bool(scope and str(scope.get("owner_session") or "") in (session_id, canon_sid) and not member and not step)
 
-            # 3. delegate_task -> leaf delegation ban + atomic tree budget ceiling
+            # 3. delegate_task -> atomic tree budget ceiling + active-swarm member delegation ban
             if is_delegate:
-                if member is not None and role_profile not in ("coordinator", "lead"):
-                    return {
-                        "action": "block",
-                        "message": (
-                            f"[swarm] Role '{role_profile or 'worker'}' cannot call `delegate_task` directly. "
-                            "Stay in your domain lane and use hive_post / hive_escalate to coordinate with @coordinator."
-                        ),
-                    }
                 root_id = str((scope or {}).get("root_swarm_id") or scope_id)
                 budget = _bus.budget_check(conn, root_id, scope_id)
                 if isinstance(budget, Mapping) and (not budget.get("ok", True) or budget.get("allowed") is False):
@@ -1962,6 +2116,14 @@ def _on_pre_tool_call(
                             f"{scope_live}/{scope_cap} live members in swarm {root_id}). Retire "
                             "idle lanes with hive_wake(action='retire') or wait for active steps "
                             "to complete before spawning another child."
+                        ),
+                    }
+                if member is not None:
+                    return {
+                        "action": "block",
+                        "message": (
+                            f"[swarm] Role '{role_profile or 'worker'}' cannot call `delegate_task` directly "
+                            "inside an active swarm. Use hive_spawn instead of raw delegate_task."
                         ),
                     }
                 return None
@@ -1988,6 +2150,14 @@ def _on_pre_tool_call(
 
             # 4. Table-driven ROLE_PROFILES gate (for registered subagent members, canonicalized across compaction)
             if role_profile:
+                if role_profile in ("coordinator", "lead") and is_shell and _COORDINATOR_SLEEP_RE.search(cmd_str):
+                    return {
+                        "action": "block",
+                        "message": (
+                            "[swarm] Do not sleep-poll inside terminal; end your turn cleanly at $0 tokens "
+                            "and auto-wake on teammate events."
+                        ),
+                    }
                 profiles = _role_profiles()
                 canon_role = role_profile if role_profile in profiles else _infer_role_profile(role_profile, True)
                 if is_tamper_shell and (role_profile in _LEAF_ROLES or canon_role in _LEAF_ROLES):
@@ -2085,13 +2255,15 @@ def _on_transform_terminal_output(
     *,
     command: str = "",
     output: str = "",
-    returncode: int = 0,
+    returncode: int | None = 0,
     task_id: str = "",
     env_type: str = "",
     tool_call_id: str = "",
     **_: Any,
 ) -> str | None:
     """Record true subprocess exit code without mutating output (KV-cache safe)."""
+    if returncode is None:
+        return None
     try:
         _terminal_capture(task_id, tool_call_id, command, int(returncode))
     except Exception as exc:
@@ -2163,6 +2335,7 @@ def _on_post_tool_call(
                 term_rc = _extract_terminal_exit_code(result, status)
 
         if session_id and tool_name:
+            _set_live_activity(session_id, kind="thinking", label="Awaiting tool response…", tool=tool_name)
             canon_hint = _tip_alias_get(session_id) or session_id
             failed = _result_is_error(tool_name, result, status, term_rc)
             _failure_streak_update(canon_hint, tool_name, _args_hash(args), failed)
@@ -2189,18 +2362,16 @@ def _on_post_tool_call(
             if step is None and member is None:
                 return
 
-            step_active = step is not None and str(step.get("status") or "") == "active"
-            step_id = int(step["step_id"]) if step_active else 0
+            step_id = int(step["step_id"]) if step is not None else 0
             attempt = _effective_turn_epoch(member, step)
             if is_mut_term:
                 _turn_mut_mark(canon_sid, cwd)
             if is_write or is_mut_term:
                 inv_fn = getattr(_bus, "evidence_invalidate", None)
                 if callable(inv_fn):
-                    # Pass empty new_tree_sha so any post-test write unconditionally invalidates prior evidence.
+                    # Pass empty new_tree_sha so any post-test write unconditionally invalidates prior evidence
+                    # for the CURRENT turn/attempt only (never clobbering prior completed attempts).
                     inv_fn(conn, scope_id, step_id, attempt, "")
-                    if step is not None and not step_active:
-                        inv_fn(conn, scope_id, int(step["step_id"]), int(step.get("attempt") or 1), "")
                 return
 
             tree_sha = _compute_git_tree_sha(cwd)
@@ -2359,7 +2530,13 @@ def _on_pre_verify(
                 if isinstance(gate, Mapping) and not gate.get("evidence_ok", gate.get("ok", True)):
                     ev_ok = False
         else:
-            ev_ok = _has_valid_current_evidence(conn, scope_id, 0, turn_epoch, cur_sha)
+            ev_ok = (
+                _has_valid_current_evidence(conn, scope_id, int(step["step_id"]), turn_epoch, cur_sha)
+                if step is not None
+                else False
+            )
+            if not ev_ok:
+                ev_ok = _has_valid_current_evidence(conn, scope_id, 0, turn_epoch, cur_sha)
             if not ev_ok and step is not None:
                 st_id = int(step["step_id"])
                 st_att = max(1, int(step.get("attempt") or 1))
@@ -2449,13 +2626,100 @@ def _mark_steer_seen_ram(session_id: str, msg_id: int) -> bool:
         return True
 
 
+def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int] | None:
+    """Parse [swarm-notice ...], [Escalation step=.. #..], or [<sender> #..] header -> (scope_id, msg_id, step_id)."""
+    text = _coerce_text(user_message, 2000).lstrip()
+    if not text or not text.startswith("["):
+        return None
+    m_kv = _SWARM_NOTICE_KV_RE.match(text)
+    if m_kv:
+        kv_str = m_kv.group(1)
+        scope_id = ""
+        msg_id = 0
+        step_id = 0
+        for tok in kv_str.split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if k == "scope":
+                scope_id = v
+            elif k in ("msg_id", "id") and v.isdigit():
+                msg_id = int(v)
+            elif k == "step" and v.isdigit():
+                step_id = int(v)
+        return scope_id, msg_id, step_id
+    m_esc = _ESC_NOTICE_RE.match(text)
+    if m_esc:
+        return "", int(m_esc.group(2)), int(m_esc.group(1))
+    m_snd = _SENDER_NOTICE_RE.match(text)
+    if m_snd:
+        return "", int(m_snd.group(1)), 0
+    return None
+
+
+def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) -> str | None:
+    parsed = _parse_swarm_notice(user_message)
+    if parsed is None:
+        return None
+    notice_scope, msg_id, step_id = parsed
+    try:
+        msg_row = None
+        if msg_id > 0:
+            try:
+                msg_row = conn.execute(
+                    "SELECT scope_id, resolved_ts FROM messages WHERE id=? LIMIT 1",
+                    (msg_id,),
+                ).fetchone()
+            except Exception:
+                msg_row = None
+        if msg_row is not None:
+            resolved_ts = msg_row["resolved_ts"] if isinstance(msg_row, Mapping) or hasattr(msg_row, "keys") else msg_row[1]
+            if resolved_ts is not None and float(resolved_ts or 0.0) > 0.0:
+                return "Stale swarm notice ignored (scope closed or already resolved)."
+            if not notice_scope:
+                notice_scope = str(msg_row["scope_id"] if isinstance(msg_row, Mapping) or hasattr(msg_row, "keys") else msg_row[0])
+
+        eff_scope = notice_scope or (_resolve_scope_for_session(conn, session_id, prefer_owned=True) or "")
+        if eff_scope:
+            sc = _scope_get(conn, eff_scope)
+            if sc is not None and (str(sc.get("state") or "open") == "closed" or sc.get("closed_ts")):
+                return "Stale swarm notice ignored (scope closed or already resolved)."
+
+        if step_id > 0:
+            st_row = (
+                conn.execute(
+                    "SELECT escalation_json FROM steps WHERE scope_id=? AND step_id=? LIMIT 1",
+                    (eff_scope, step_id),
+                ).fetchone()
+                if eff_scope
+                else conn.execute(
+                    "SELECT escalation_json FROM steps WHERE step_id=? LIMIT 1",
+                    (step_id,),
+                ).fetchone()
+            )
+            if st_row is not None:
+                raw_esc = st_row["escalation_json"] if isinstance(st_row, Mapping) or hasattr(st_row, "keys") else st_row[0]
+                if raw_esc:
+                    try:
+                        esc = json.loads(raw_esc) if isinstance(raw_esc, str) else raw_esc
+                        if isinstance(esc, Mapping) and str(esc.get("state") or "") == "resolved":
+                            return "Stale swarm notice ignored (scope closed or already resolved)."
+                    except Exception:
+                        pass
+    except Exception as exc:
+        logger.debug("stale notice check fail-open: %s", exc)
+    return None
+
+
 def _on_pre_llm_call(
     *,
     session_id: str = "",
     platform: str = "",
     **kwargs: Any,
 ) -> dict[str, str] | None:
-    """KV-cache safe turn-start hook: lazy root-owner rebind + 1-shot rearm/steer digest (0 DB writes)."""
+    """KV-cache safe turn-start hook: stale notice veto, lazy root-owner rebind, 1-shot rearm/steer (0 DB writes)."""
     if not session_id:
         return None
     try:
@@ -2465,6 +2729,11 @@ def _on_pre_llm_call(
         if conn is None:
             return {"context": rearmed} if rearmed else None
         try:
+            stale_reason = _stale_notice_block_reason(conn, session_id, kwargs.get("user_message"))
+            if stale_reason:
+                _clear_live_activity(session_id)
+                return {"action": "block", "message": stale_reason}
+
             if str(platform or "").strip().lower() != "subagent":
                 try:
                     owned = conn.execute(
@@ -2480,10 +2749,13 @@ def _on_pre_llm_call(
                 except Exception:
                     pass
 
+            scope_id = _resolve_scope_for_session(conn, session_id)
+            if scope_id:
+                _set_live_activity(session_id, kind="thinking", label="Thinking…", tool="")
+
             if rearmed:
                 return {"context": rearmed}
 
-            scope_id = _resolve_scope_for_session(conn, session_id)
             if not scope_id:
                 return None
             scope = _scope_get(conn, scope_id)
@@ -2669,6 +2941,7 @@ def _telemetry_entry(
             "reasoning_tokens": 0,
             "api_calls": 0,
             "calls": 0,
+            "tool_calls": 0,
             "rate_limit_429s": 0,
             "rate_limit_errors": 0,
             "api_errors": 0,
@@ -2685,6 +2958,46 @@ def _telemetry_entry(
         entry["provider"] = provider
     entry["last_updated_ts"] = time.time()
     return entry
+
+
+def _telemetry_bump_tool_call(session_id: str) -> None:
+    if not session_id:
+        return
+    canon_hint = _tip_alias_get(session_id) or session_id
+    with LIVE_TELEMETRY_LOCK:
+        for (_, _, sid), entry in LIVE_TELEMETRY.items():
+            if sid in (session_id, canon_hint):
+                entry["tool_calls"] = int(entry.get("tool_calls") or 0) + 1
+                entry["last_updated_ts"] = time.time()
+                break
+        else:
+            entry = None
+    if entry is not None:
+        _bump_live_rev()
+        return
+    root_id, scope_id, step_id, canon_sid = _resolve_telemetry_target(session_id)
+    if not scope_id and not root_id:
+        return
+    with LIVE_TELEMETRY_LOCK:
+        created = _telemetry_entry(root_id, scope_id, step_id, canon_sid or canon_hint)
+        created["tool_calls"] = int(created.get("tool_calls") or 0) + 1
+    _bump_live_rev()
+
+
+def _on_pre_api_request(*, session_id: str = "", **_: Any) -> None:
+    try:
+        if session_id:
+            _set_live_activity(str(session_id), kind="thinking", label="Thinking…", tool="")
+    except Exception as exc:
+        logger.debug("pre_api_request live activity skipped: %s", exc)
+
+
+def _on_post_llm_call(*, session_id: str = "", **_: Any) -> None:
+    try:
+        if session_id:
+            _clear_live_activity(str(session_id))
+    except Exception as exc:
+        logger.debug("post_llm_call live activity clear skipped: %s", exc)
 
 
 def _on_post_api_request(
@@ -2719,6 +3032,7 @@ def _on_post_api_request(
                     entry["cost_usd"] = float(entry.get("cost_usd") or 0.0) + float(cost_val)
                 except (TypeError, ValueError):
                     pass
+        _bump_live_rev()
     except Exception as exc:
         logger.warning("hermes-swarm post_api_request telemetry failed: %s", exc)
 
@@ -2756,6 +3070,7 @@ def _on_api_request_error(
                 entry["rate_limit_errors"] = entry["rate_limit_429s"]
             if err_msg:
                 entry["last_error"] = err_msg[:200]
+        _bump_live_rev()
     except Exception as exc:
         logger.warning("hermes-swarm api_request_error telemetry failed: %s", exc)
 
@@ -2768,6 +3083,7 @@ _TELEMETRY_INT_KEYS = (
     "reasoning_tokens",
     "api_calls",
     "calls",
+    "tool_calls",
     "rate_limit_429s",
     "rate_limit_errors",
     "api_errors",
@@ -3185,7 +3501,7 @@ def _apply_config(ctx: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register the 8 v7.1 tools, 10 hooks, prompt section, provider, /swarm, skill, and lifecycle teardown."""
+    """Register the 8 v7.2 tools, 12 hooks, prompt section, provider, /swarm-status, skill, and teardown."""
     global _PLUGIN_CTX, _ATEXIT_REGISTERED
     _PLUGIN_CTX = ctx
     if hasattr(_tools, "set_ctx"):
@@ -3236,6 +3552,8 @@ def register(ctx: Any) -> None:
         ("post_tool_call", _on_post_tool_call),
         ("pre_verify", _on_pre_verify),
         ("pre_llm_call", _on_pre_llm_call),
+        ("post_llm_call", _on_post_llm_call),
+        ("pre_api_request", _on_pre_api_request),
         ("post_api_request", _on_post_api_request),
         ("api_request_error", _on_api_request_error),
         ("post_compaction", _on_post_compaction),

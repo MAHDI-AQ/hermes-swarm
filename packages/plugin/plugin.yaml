@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "7.1.0"
-description: Persistent-teammate multi-agent orchestration for Hermes — adaptive topologies (Tier A/B/C), Antigravity-style @mention auto-wakeup with full session resume, 3-tier escalations, atomic SQLite claims & evidence gates, and KV-cache-safe messaging across 8 flat hive_* tools.
+version: "7.2.0"
+description: Persistent-teammate multi-agent orchestration for Hermes — adaptive topologies (Tier A/B/C), Antigravity-style @mention auto-wakeup with full session resume, 3-tier escalations, atomic SQLite claims & evidence gates, live WebSocket activity telemetry, and KV-cache-safe messaging across 8 flat hive_* tools.
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
@@ -22,12 +22,15 @@ provides_hooks:
   - subagent_stop
   - pre_verify
   - pre_llm_call
+  - post_llm_call
+  - pre_api_request
   - post_api_request
   - api_request_error
   - post_compaction
 provides_commands:
-  - swarm
+  - swarm-status
 provides_skills:
+  - swarm
   - swarm-cooperation
 requires_env: []
 tags: [multi-agent, subagents, delegation, swarm, cooperation]

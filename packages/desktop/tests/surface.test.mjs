@@ -66,6 +66,7 @@ let composerSession = { sessionId: null, storedSessionId: null }
 const DEFAULT_LOCALE_GUESS = 'ar'
 let queryHandler = ({ queryKey }) => ({ data: undefined, isError: false })
 const recordedRestCalls = []
+const recordedSocketCalls = []
 
 const h = react.createElement
 
@@ -169,9 +170,19 @@ const ctx = {
   rest: async path => {
     recordedRestCalls.push(path)
     return { ok: false }
+  },
+  socket: (path, onMessage) => {
+    recordedSocketCalls.push({ path, onMessage })
+    return () => {}
   }
 }
 plugin.register(ctx)
+check('useSwarmEvents subscribes via ctx.socket(/ws) and queryKeys contain zero tick',
+  typeof ctx.socket === 'function' &&
+  source.includes("WS_PATH = '/ws'") &&
+  source.includes('ctx.socket(`${WS_PATH}?viewer=') &&
+  [...source.matchAll(/queryKey:\s*\[([^\]]+)\]/g)].every(m => !/\btick\b/.test(m[1]))
+)
 
 const areas = registered.map(c => c.area)
 check('registers exactly one in-session surface', areas.filter(a => a === 'composer.top').length === 1, areas.join(','))
@@ -265,6 +276,12 @@ const makeState = (scopeId, { allRetired = false, needsYou = true, closed = fals
           scope_id: 'scope-auth',
           is_child_scope: true,
           member_sessions: ['rt-a', 'rt-cli'],
+          members: [
+            { session: 'rt-a', name: 'backend', role_profile: 'coder', state: allRetired ? 'retired' : 'active', display_state: allRetired ? 'retired' : 'working' },
+            { session: 'rt-cli', name: 'cli', role_profile: 'coder', state: allRetired ? 'retired' : 'waiting', display_state: allRetired ? 'retired' : 'waiting_escalation', waiting_on_label: allRetired ? '' : 'coordinator' }
+          ],
+          telemetry: { tool_calls: 12, tokens: 4200, cost_usd: 0.45 },
+          active_activity: allRetired ? null : { kind: 'edit', label: 'Editing src/auth.py', detail: 'src/auth.py' },
           step_ids: [10],
           deliverables_count: 1,
           raw_evidence_count: 4
@@ -292,8 +309,20 @@ const makeState = (scopeId, { allRetired = false, needsYou = true, closed = fals
           role_profile: 'coordinator',
           avatar_role: 'coordinator',
           state: 'active',
+          display_state: 'working',
+          live_activity: { kind: 'edit', label: 'Editing src/auth.py', detail: 'src/auth.py' },
           last_message_preview: 'Coordinating Auth subsystem wave 2.',
           last_seq: 42
+        },
+        {
+          session: 'rt-docs',
+          name: 'docs',
+          role_profile: 'documenter',
+          avatar_role: 'documenter',
+          state: 'waiting',
+          display_state: 'waiting',
+          last_message_preview: 'Parked after API docs pass.',
+          last_seq: 38
         }
       ],
       claims_summary: {
@@ -321,6 +350,7 @@ const makeState = (scopeId, { allRetired = false, needsYou = true, closed = fals
         state: allRetired ? 'retired' : 'active',
         display_state: allRetired ? 'retired' : 'working',
         status: allRetired ? 'departed' : 'active',
+        live_activity: allRetired ? null : { kind: 'edit', label: 'Editing src/auth.py', detail: 'src/auth.py' },
         objective: 'Implement OAuth verifier and token store',
         model: 'gemini-4-hydrogen',
         wake_count: 2,
@@ -596,6 +626,26 @@ check('Overview renders calm internal handoff strip (Waiting on @coordinator · 
 check('Overview renders GOAL card + vision anchor chip', expandedOverview.includes('GOAL') && expandedOverview.includes('Deliver hermes-swarm v7.1 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
 check('Overview renders collapsible X of Y tasks done bar + file locks badge', expandedOverview.includes('hsw-tasks-bar') && expandedOverview.includes('1 of 3 tasks done') && expandedOverview.includes('1 file lock'))
 check('Overview renders grouped workstreams with progress bars', expandedOverview.includes('Auth subsystem') && expandedOverview.includes('Documentation &amp; Polish') && expandedOverview.includes('hsw-prog-fill') && expandedOverview.includes('1/2'))
+check('v7.2 WorkstreamCard renders status-colored .hsw-ws-members + .hsw-ws-tele',
+  expandedOverview.includes('hsw-ws-members') &&
+  expandedOverview.includes('hsw-ws-chip is-working') &&
+  expandedOverview.includes('hsw-ws-chip is-warn') &&
+  expandedOverview.includes('hsw-ws-tele') &&
+  expandedOverview.includes('12c') &&
+  expandedOverview.includes('hsw-ws-whisper')
+)
+check('v7.2 LiveActivityPill + .hsw-eq-bars on active member and .hsw-parked-chip on parked member',
+  expandedOverview.includes('hsw-activity-pill') &&
+  expandedOverview.includes('Editing src/auth.py') &&
+  expandedOverview.includes('hsw-eq-bars') &&
+  expandedOverview.includes('hsw-parked-chip')
+)
+check('v7.2 FootMetric renders animated stat wrapper and defines .hsw-stat-delta + hsw-float-up',
+  expandedOverview.includes('hsw-stat-wrap') &&
+  expandedOverview.includes('hsw-stat-val') &&
+  source.includes('hsw-stat-delta') &&
+  source.includes('@keyframes hsw-float-up')
+)
 check('Overview omits bogus Open scope on top-level cards', !expandedOverview.includes('Open scope'))
 check('Overview hides raw evidence:deadbeef hash list by default', !expandedOverview.includes('evidence:deadbeef'))
 check('Overview renders The team preview card with RoleAvatar', expandedOverview.includes('The team') && expandedOverview.includes('hsw-team-card') && expandedOverview.includes('hsw-avatar'))
@@ -804,6 +854,11 @@ check('Graph tab renders Hive SVG, working/wait/retired dots, wake count, omits 
   graphHtml.includes('hsw-hex-dot is-retired') &&
   graphHtml.includes('hsw-hex-wake') &&
   graphHtml.includes('hsw-scrubber-track') &&
+  graphHtml.includes('hsw-scrubber-fill') &&
+  graphHtml.includes('scaleX(') &&
+  graphHtml.includes('hsw-scrubber-thumb-pos') &&
+  graphHtml.includes('translate3d(') &&
+  source.includes('cursorSeq') &&
   graphHtml.includes('3 posts over') &&
   graphHtml.includes('Hive') &&
   graphHtml.includes('Mentions') &&
@@ -828,6 +883,11 @@ const css = source.slice(source.indexOf('const CSS = `'), source.indexOf('const 
 check('ships its own stylesheet', css.includes('.hsw-panel'))
 check('styles use app tokens', css.includes('var(--ui-text-primary)') && css.includes('var(--ui-stroke-tertiary)'))
 check('CSS never references --ui-bg-input', !css.includes('--ui-bg-input'))
+check('CSS supports @media (prefers-reduced-motion: reduce) for telemetry, eq bars, and GPU transforms',
+  css.includes('@media (prefers-reduced-motion: reduce)') &&
+  css.includes('.hsw-eq-bar') &&
+  css.includes('.hsw-stat-delta')
+)
 const hex = [...css.matchAll(/#[0-9a-fA-F]{3,8}/g)].map(m => m[0])
 check('no raw colours beyond documented fallbacks', hex.every(x => ['#0b0b0c', '#d9a441'].includes(x)), hex.join(','))
 

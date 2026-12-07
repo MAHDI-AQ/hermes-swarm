@@ -52,7 +52,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         kind TEXT NOT NULL DEFAULT 'info', body TEXT NOT NULL, to_session TEXT,
         channel TEXT NOT NULL DEFAULT 'main', verdict_of_step INTEGER NOT NULL DEFAULT 0,
         verdict_of_attempt INTEGER NOT NULL DEFAULT 0, steer_delivered_ts REAL, ts REAL NOT NULL,
-        audience TEXT NOT NULL DEFAULT '', resolved_ts REAL, resolved_by TEXT NOT NULL DEFAULT ''
+        audience TEXT NOT NULL DEFAULT '', resolved_ts REAL, resolved_by TEXT NOT NULL DEFAULT '',
+        board_seq INTEGER NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(scope_id, id)",
     "CREATE TABLE IF NOT EXISTS cursors (scope_id TEXT NOT NULL, child_session TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '*', last_read INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope_id, child_session, channel))",
@@ -93,6 +94,7 @@ _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("audience", "TEXT NOT NULL DEFAULT ''"),
         ("resolved_ts", "REAL"),
         ("resolved_by", "TEXT NOT NULL DEFAULT ''"),
+        ("board_seq", "INTEGER NOT NULL DEFAULT 0"),
     ),
 }
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
@@ -316,8 +318,34 @@ def _migrate_rest(conn: sqlite3.Connection, tables: set[str]) -> None:
                 }, ensure_ascii=False)
                 conn.execute("UPDATE steps SET escalation_json=? WHERE scope_id=? AND step_id=?", (esc_json, sid, step_id))
 
+def _backfill_board_seq(conn: sqlite3.Connection) -> None:
+    if "messages" not in _objects(conn)["table"] or "board_seq" not in _cols(conn, "messages"):
+        return
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_scope_bseq ON messages(scope_id, board_seq)")
+    if conn.execute("SELECT 1 FROM messages WHERE COALESCE(board_seq, 0) <= 0 LIMIT 1").fetchone() is None:
+        return
+    rows = conn.execute(
+        "SELECT m.id, COALESCE(NULLIF(s.root_swarm_id, ''), m.scope_id) AS root_id, COALESCE(m.board_seq, 0) AS bseq"
+        " FROM messages m LEFT JOIN scopes s ON m.scope_id=s.scope_id ORDER BY m.id ASC"
+    ).fetchall()
+    max_by_root: dict[str, int] = {}
+    for _, rid, bseq in rows:
+        rkey = str(rid)
+        if int(bseq or 0) > max_by_root.get(rkey, 0):
+            max_by_root[rkey] = int(bseq)
+    updates: list[tuple[int, int]] = []
+    for mid, rid, bseq in rows:
+        if int(bseq or 0) <= 0:
+            rkey = str(rid)
+            nxt = max_by_root.get(rkey, 0) + 1
+            max_by_root[rkey] = nxt
+            updates.append((nxt, int(mid)))
+    if updates:
+        conn.executemany("UPDATE messages SET board_seq=? WHERE id=?", updates)
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
-    """Idempotently add v7.1 additive columns and tip index to existing v7 tables."""
+    """Idempotently add v7.1/v7.2 additive columns, indexes, and per-root board_seq backfill."""
     for table, specs in _V71_COLUMNS.items():
         existing = _cols(conn, table)
         if not existing:
@@ -326,6 +354,7 @@ def ensure_v7_columns(conn: sqlite3.Connection) -> None:
             if col not in existing:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
     conn.execute("CREATE INDEX IF NOT EXISTS idx_roster_tip ON roster(tip_session_id)")
+    _backfill_board_seq(conn)
 
 
 _ensure_v7_columns = ensure_v7_columns
@@ -360,6 +389,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
         if "swarms" in tables_now or "slots" in tables_now or "_v6_steps" in tables_now:
             _migrate_swarms_and_slots(conn, tables_now)
         _migrate_rest(conn, tables_now)
+        _backfill_board_seq(conn)
         for tbl in _SHARED_TABLES:
             conn.execute(f'DROP TABLE IF EXISTS "_v6_{tbl}"')
         for tbl in _LEGACY_TABLES:

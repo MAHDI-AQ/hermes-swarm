@@ -555,7 +555,7 @@ def test_scenario_k_scope_close_cascade_guards_and_cleanup(v71_env):
     st_row = conn.execute("SELECT status FROM steps WHERE step_id=?", (st_p,)).fetchone()
     assert st_row["status"] == "skipped"
     esc_msg = conn.execute("SELECT resolved_by, resolved_ts FROM messages WHERE id=?", (esc["message_id"],)).fetchone()
-    assert esc_msg["resolved_by"] == "primary_k" and esc_msg["resolved_ts"] is not None
+    assert esc_msg["resolved_by"] == "scope_closed" and esc_msg["resolved_ts"] is not None
     # Waking teammate in closed scope fails cleanly
     assert loop_driver.wake_teammate(root, "sw_k:sub", "w1", "hi", conn=conn)["ok"] is False
 
@@ -576,8 +576,8 @@ def test_scenario_l_boot_reconcile_legacy_ro_migration_and_say_wake_retire_graph
     assert bus.member_row(conn, "sw_l", "stale_a")["state"] == "waiting"
     assert bus.open_claims(conn, "sw_l") == []
 
-    # 2. Exact 5-route surface preserved; POST /say handles wake + reply_to_seq resolve + retire
-    assert {r.path for r in plugin_api.router.routes} == {"/telemetry", "/state", "/events", "/say", "/transcript"}
+    # 2. Exact 6-route surface preserved (/ws added for Desktop socket push); POST /say handles wake + reply_to_seq resolve + retire
+    assert {r.path for r in plugin_api.router.routes} == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript"}
     esc = bus.escalation_open(conn, "sw_l", asked_by="stale_a", question="Use JSONL?")
     wake_say = plugin_api.say(
         {
