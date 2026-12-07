@@ -1,0 +1,280 @@
+"""v7.2.1 Marketplace Opt-In Isolation Regression Suite.
+
+Covers all 6 marketplace guarantees against unprompted swarm launches:
+  1. Vanilla delegate_task leaves 0 rows in swarm_bus.db and never triggers Primary Iron Wall
+  2. Innocent / old sessions and legacy phantom local-* scopes receive 0 prompt & pre_llm injection
+  3. Unprompted hive_scope(open) and hive_spawn are blocked at both pre_tool_call hook & hive_scope tool
+  4. Explicit opt-in triggers (/swarm, skill scaffold, positive launch phrase, history, Gateway restart, child scope) pass
+  5. Closed-scope [Scope Ready] / kind=scope_ready notices are blocked at 0 API calls in _on_pre_llm_call
+  6. Tool schemas and both SKILL.md manifests enforce strict OPT-IN ONLY wording without proactive nudges
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from _kit import load
+
+bus = load("bus")
+loop_driver = load("loop_driver")
+tools = load("tools")
+init = load("__init__")
+schemas = load("schemas")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+
+
+class _FakeCtx:
+    def __init__(self, config: dict | None = None):
+        self.config = config or {}
+        self.tools: list[dict] = []
+        self.hooks: dict[str, object] = {}
+        self.commands: dict[str, dict] = {}
+        self.skills: dict[str, object] = {}
+        self.prompt_sections: dict[str, object] = {}
+        self.delegation_providers: list[object] = []
+        self.unload_callbacks: list[object] = []
+        self.injected: list[tuple[str, str]] = []
+
+    def register_tool(self, *, name, toolset, schema, handler):
+        self.tools.append({"name": name, "toolset": toolset, "schema": schema, "handler": handler})
+
+    def register_hook(self, name, fn):
+        self.hooks[name] = fn
+
+    def register_command(self, name, fn, **kwargs):
+        self.commands[name] = {"fn": fn, **kwargs}
+
+    def register_skill(self, name, path):
+        self.skills[name] = path
+
+    def register_system_prompt_section(self, name, fn, **kwargs):
+        self.prompt_sections[name] = fn
+
+    def register_delegation_provider(self, provider):
+        self.delegation_providers.append(provider)
+
+    def on_unload(self, fn):
+        self.unload_callbacks.append(fn)
+
+    def inject_message(self, content, *, session_key=""):
+        self.injected.append((session_key, content))
+        return True
+
+    def dispatch_tool(self, name, args=None, *, session_id=""):
+        return json.dumps({"ok": True, "subagent_id": "sub_optin"})
+
+
+def _clear_opt_in_state():
+    with init._OPT_IN_LOCK:
+        init._LIVE_LLM_SESSIONS.clear()
+        init._SWARM_OPT_IN_SESSIONS.clear()
+
+
+@pytest.fixture
+def optin_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = bus.db_path()
+    monkeypatch.setattr(tools, "_db_path", lambda: db)
+    _clear_opt_in_state()
+    loop_driver.reset_runtime_for_start()
+    ctx = _FakeCtx({"claims_enforce": "refuse", "max_members": 8})
+    init.register(ctx)
+    tools.set_ctx(ctx)
+    conn = bus.connect(db)
+    yield tmp_path, db, conn, ctx
+    _clear_opt_in_state()
+    loop_driver.shutdown_runtime()
+    loop_driver.reset_runtime_for_start()
+    tools.set_ctx(None)
+    init._PLUGIN_CTX = None
+    bus.close_pooled(db)
+
+
+def test_vanilla_delegate_task_leaves_zero_swarm_rows_and_never_triggers_iron_wall(optin_env):
+    _, _, conn, ctx = optin_env
+    parent_sid = "local-cd0368f49ad52c814b84d3f4f952d6fb"
+
+    # Replay exact incident: normal session receives "give it to a couple of sub agents please"
+    pre_llm = ctx.hooks["pre_llm_call"](
+        session_id=parent_sid,
+        platform="desktop",
+        user_message="give it to a couple of sub agents please",
+    )
+    assert pre_llm is None
+
+    # Plain delegate_task starts 3 background subagents -> must leave 0 rows in swarm_bus.db
+    for idx in range(3):
+        ctx.hooks["subagent_start"](
+            parent_session_id=parent_sid,
+            child_session_id=f"20261207_081400_sub{idx}",
+            child_subagent_id=f"sa-{idx}-f2330c",
+            child_role="leaf",
+            child_goal="Investigate duplicate files in Drive",
+        )
+
+    assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM roster").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0] == 0
+
+    # Interrupting one of those plain subagents must not inject phantom swarm escalation
+    ctx.hooks["subagent_stop"](
+        parent_session_id=parent_sid,
+        child_session_id="20261207_081400_sub0",
+        child_subagent_id="sa-0-f2330c",
+        reason="interrupted",
+        error="interrupted",
+    )
+    assert ctx.injected == []
+
+    # Primary session keeps full normal access to terminal / write_file (no Iron Wall)
+    term_res = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "pkill -f rclone"}, session_id=parent_sid)
+    assert term_res is None
+
+
+def test_non_swarm_session_receives_zero_prompt_and_pre_llm_injection(optin_env):
+    _, _, conn, ctx = optin_env
+    innocent_sid = "local-innocent-old-session"
+    phantom_sid = "local-98e0a025b8eeba533e5fa766ffee3127"
+
+    # Legacy auto-opened local-* phantom scope without explicit sw- prefix / opt_in / steps
+    bus.scope_open(
+        conn,
+        root_swarm_id=phantom_sid,
+        owner_session=phantom_sid,
+        tier="B",
+        vision_anchor="Legacy phantom",
+        scope_id=phantom_sid,
+    )
+
+    assert init._system_prompt_section({"platform": "desktop", "session_id": innocent_sid}) == ""
+    assert init._system_prompt_section({"platform": "desktop", "session_id": phantom_sid}) == ""
+    assert init._system_prompt_section({"platform": "subagent", "session_id": innocent_sid}) == ""
+
+    assert ctx.hooks["pre_llm_call"](
+        session_id=innocent_sid,
+        platform="desktop",
+        user_message="Compare NVMe vs SATA power draw",
+    ) is None
+    assert ctx.hooks["pre_llm_call"](
+        session_id=phantom_sid,
+        platform="desktop",
+        user_message="What did the first command return?",
+    ) is None
+
+
+def test_unprompted_hive_scope_open_and_hive_spawn_blocked_at_hook_and_tool(optin_env):
+    _, _, conn, ctx = optin_env
+    prompts = (
+        "give it to a couple of sub agents",
+        "research duplicate files in my Google Drive",
+        "why did the swarm start?",
+        "don't use a swarm for this",
+    )
+    for idx, prompt in enumerate(prompts):
+        sid = f"sess_unprompted_{idx}"
+        assert ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=prompt) is None
+
+        # Hook blocks direct hive_scope(open) & tool_call-wrapped hive_scope(open) & hive_spawn
+        b_direct = ctx.hooks["pre_tool_call"](
+            tool_name="hive_scope",
+            args={"action": "open", "goal": prompt},
+            session_id=sid,
+        )
+        assert isinstance(b_direct, dict) and b_direct.get("action") == "block"
+
+        b_wrapped = ctx.hooks["pre_tool_call"](
+            tool_name="tool_call",
+            args={"calls": [{"name": "hive_scope", "arguments": {"action": "open", "goal": prompt}}]},
+            session_id=sid,
+        )
+        assert isinstance(b_wrapped, dict) and b_wrapped.get("action") == "block"
+
+        b_spawn = ctx.hooks["pre_tool_call"](
+            tool_name="hive_spawn",
+            args={"name": "coordinator", "role_profile": "coordinator", "goal": prompt},
+            session_id=sid,
+        )
+        assert isinstance(b_spawn, dict) and b_spawn.get("action") == "block"
+
+        # Tool layer ALSO deterministically refuses unprompted hive_scope(open)
+        tool_out = json.loads(tools.hive_scope({"action": "open", "goal": prompt}, session_id=sid))
+        assert tool_out["ok"] is False
+        assert "blocked" in tool_out["error"].lower()
+
+    assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
+
+
+def test_explicit_opt_in_triggers_and_restart_persistence_allowed(optin_env):
+    _, _, conn, ctx = optin_env
+
+    positive_cases = [
+        ("sess_slash", "/swarm build a game", None),
+        ("sess_skill", '[IMPORTANT: The user has invoked the "swarm" skill]\nBuild a synthesizer', None),
+        ("sess_phrase", "Please start a swarm for building the telemetry API", None),
+        ("sess_verb", "Let's swarm this project across backend and UI", None),
+        (
+            "sess_hist",
+            "What is the progress now?",
+            [{"role": "user", "content": "/swarm build a telemetry app"}, {"role": "assistant", "content": "Opened."}],
+        ),
+    ]
+    for idx, (sid, msg, hist) in enumerate(positive_cases):
+        kw = {"conversation_history": hist} if hist is not None else {}
+        ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=msg, **kw)
+        assert ctx.hooks["pre_tool_call"](tool_name="hive_scope", args={"action": "open", "goal": "Goal"}, session_id=sid) is None
+
+        opened = json.loads(tools.hive_scope({"action": "open", "scope_id": f"sw-opt-{idx}", "goal": "Goal"}, session_id=sid))
+        assert opened["ok"] is True
+
+        # Child scope with parent_scope_id also passes opt-in gate
+        child = json.loads(
+            tools.hive_scope(
+                {"action": "open", "parent_scope_id": opened["scope_id"], "scope_id": f"sw-opt-{idx}:sub", "goal": "Sub"},
+                session_id=f"coord_{idx}",
+            )
+        )
+        assert child["ok"] is True
+
+    # Simulate Gateway restart: clear in-memory _LIVE_LLM_SESSIONS & _SWARM_OPT_IN_SESSIONS,
+    # then resume an already-open sw-* scope owner on a normal follow-up turn.
+    _clear_opt_in_state()
+    ctx.hooks["pre_llm_call"](
+        session_id="sess_slash",
+        platform="desktop",
+        user_message="Continue working on the remaining module",
+    )
+    allowed, reason = init.is_swarm_opt_in_allowed("sess_slash", {"action": "open"})
+    assert allowed is True and reason == ""
+    assert init._system_prompt_section({"platform": "desktop", "session_id": "sess_slash"}) != ""
+
+
+def test_closed_scope_scope_ready_notice_blocked_at_zero_api_calls(optin_env):
+    _, _, conn, ctx = optin_env
+    sid = "sw-closenotice"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_cn", tier="B", vision_anchor="Close notice", scope_id=sid)
+    bus.scope_close(conn, sid, closed_by="prim_cn", force=True)
+
+    blk = ctx.hooks["pre_llm_call"](
+        session_id="prim_cn",
+        platform="desktop",
+        user_message=f"[swarm-notice scope={sid} kind=scope_ready] [Scope Ready] All work completed.",
+    )
+    assert isinstance(blk, dict) and blk.get("action") == "block"
+
+
+def test_schemas_and_skills_enforce_strict_opt_in_copy():
+    for schema in (schemas.HIVE_SCOPE, schemas.HIVE_SPAWN):
+        desc = schema["description"].lower()
+        assert "opt-in only" in desc
+        assert "never" in desc and "unprompted" in desc
+
+    for rel in ("packages/plugin/skills/swarm/SKILL.md", "packages/plugin/skills/swarm-cooperation/SKILL.md"):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        head = "\n".join(txt.splitlines()[:15]).lower()
+        assert "opt-in only" in head, rel
+        assert "never" in head and "unprompted" in head, rel
+        assert "on every multi-file project" not in txt.lower(), rel
+        assert "single-file / trivial edit" not in txt.lower(), rel
