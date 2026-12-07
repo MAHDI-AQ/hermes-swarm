@@ -28,6 +28,7 @@ class FakePluginContext:
         self.skills: dict[str, object] = {}
         self.prompt_sections: dict[str, object] = {}
         self.delegation_providers: list[object] = []
+        self.injected: list[tuple[str, str]] = []
 
     def register_tool(self, *, name, toolset, schema, handler):
         self.tools.append({"name": name, "toolset": toolset, "schema": schema, "handler": handler})
@@ -83,12 +84,13 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         "hive_wake",
     }
     assert len(ctx.hooks) == 10
-    assert "swarm" in ctx.commands
+    assert "swarm-status" in ctx.commands
+    assert "swarm" not in ctx.commands
     assert "swarm-cooperation" in ctx.skills
     assert "hermes-swarm" in ctx.prompt_sections
 
-    # 1. Start swarm via /swarm command (queues launch without creating orphan scope) -> Primary opens real scope
-    cmd_out = ctx.commands["swarm"]["fn"]("Build checkout endpoint")
+    # 1. Utility /swarm-status command reports status cleanly without creating orphan scope -> Primary opens real scope
+    cmd_out = ctx.commands["swarm-status"]["fn"]("status")
     assert "swarm" in cmd_out.lower()
     assert not bus.db_path().endswith("missing")
 
@@ -234,22 +236,21 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         # Root vs subagent prompt section
         root_sec = init._system_prompt_section({"platform": "desktop"})
         assert root_sec and len(root_sec) <= 1200
-        assert "Primary" in root_sec and "Coordinator" in root_sec and "Briefer" in root_sec
+        assert "primary" in root_sec.lower() and "@coordinator" in root_sec.lower() and "@briefer" in root_sec.lower()
         assert init._system_prompt_section({"platform": "subagent"}) == ""
 
-        # /swarm command: goal launches autonomous Primary -> Coordinator -> Briefer kickoff; colon ref inspects scope status
+        # /swarm-status utility command: help prints usage; colon ref inspects scope status without injecting
         ctx = FakePluginContext()
         init.register(ctx)
-        kickoff = ctx.commands["swarm"]["fn"]("Build a multi-module tool")
-        assert "queued" in kickoff.lower()
-        assert any("Primary -> Coordinator" in msg and "persistent-teammates" in msg for _, msg in ctx.injected)
+        usage = ctx.commands["swarm-status"]["fn"]("help")
+        assert "/swarm" in usage and "swarm-status" in usage
 
         # Scope status ref with colon resolves cleanly (does NOT queue another kickoff)
         child = bus.scope_open(
             conn, root_swarm_id="sw_prompt", parent_scope_id=sid, owner_session="coord_child", tier="B", vision_anchor="Sub", scope_id="sw-abc:12345678"
         )
         prev_len = len(ctx.injected)
-        status_out = ctx.commands["swarm"]["fn"](child["scope_id"])
+        status_out = ctx.commands["swarm-status"]["fn"](child["scope_id"])
         assert len(ctx.injected) == prev_len
         assert "sw-abc:12345678" in status_out
     finally:
@@ -301,29 +302,24 @@ def test_swarm_command_and_notify_parent_route_via_session_key(tmp_path, monkeyp
 
     ctx = FakePluginContext()
     init.register(ctx)
-    handler = ctx.commands["swarm"]["fn"]
+    handler = ctx.commands["swarm-status"]["fn"]
 
     conn = bus.connect(db)
     try:
-        # 1. Explicit kwargs: session_key routes inject_message; 0 orphan scopes created
-        out_kw = handler(
+        # 1. Free-form text to /swarm-status returns usage without creating orphan scopes
+        out_help = handler(
             "Build pulse",
             session_key="agent:main:local:dm:local-xyz",
             session_id="local-xyz",
         )
-        assert "queued" in out_kw.lower()
-        assert ctx.injected[-1][0] == "agent:main:local:dm:local-xyz"
+        assert "/swarm" in out_help
         assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
 
-        # 2. Env fallback: HERMES_SESSION_KEY wins over HERMES_SESSION_ID for inject_message
+        # 2. Env setup: HERMES_SESSION_KEY persists on hive_scope(open); /swarm-status resolves via HERMES_SESSION_ID
         monkeypatch.setenv("HERMES_SESSION_ID", "local-env")
         monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:local:dm:local-env")
-        out_env = handler("Build env pulse")
-        assert "queued" in out_env.lower()
-        assert ctx.injected[-1][0] == "agent:main:local:dm:local-env"
-        assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
 
-        # 3. hive_scope(open) persists owner_route_key from HERMES_SESSION_KEY; /swarm status resolves via HERMES_SESSION_ID
+        # 3. hive_scope(open) persists owner_route_key from HERMES_SESSION_KEY; /swarm-status status resolves via HERMES_SESSION_ID
         opened = json.loads(
             tools.hive_scope(
                 {"action": "open", "tier": "B", "goal": "Env wave"},

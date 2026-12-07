@@ -692,3 +692,253 @@ def test_scenario_l_boot_reconcile_legacy_ro_migration_and_say_wake_retire_graph
         assert rw_conn.execute("SELECT COUNT(*) FROM messages WHERE scope_id='sw_leg'").fetchone()[0] == 1
     finally:
         bus.close_pooled(str(legacy_path))
+
+
+
+def test_orbital_drift_1_hermes_kwarg_binding_and_max_iterations(v71_env):
+    import inspect
+
+    parent_stub = SimpleNamespace(max_iterations=300)
+    kw = loop_driver._build_child_kwargs(
+        goal="Build physics",
+        context="Context",
+        toolsets=["swarm-leaf", "swarm-collab", "file", "terminal"],
+        model="gemini-flash",
+        parent_agent=parent_stub,
+        subagent_id="sa-od-1",
+        session_id="sess-od-1",
+    )
+    assert kw["task_index"] == 0
+    assert kw["max_iterations"] >= 250
+
+    try:
+        from agent.subagents.results import _build_child_preserving_parent_tools
+        from agent.subagents.spawn import _build_child_agent
+    except ImportError:
+        return
+
+    sig_wrap = inspect.signature(_build_child_preserving_parent_tools)
+    sig_wrap.bind(**kw)
+    sig_inner = inspect.signature(_build_child_agent)
+    valid_kw = {k: v for k, v in kw.items() if k in sig_inner.parameters}
+    sig_inner.bind(**valid_kw)
+
+
+def test_orbital_drift_2_cross_process_pid_and_active_sessions_boot_reconcile_protection(v71_env):
+    import sys as _sys
+
+    _, _, conn, _ = v71_env
+    sc = bus.scope_open(conn, root_swarm_id="sw_od2", owner_session="coord", tier="B", vision_anchor="Boot PID", scope_id="sw_od2")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "live_pid", role_name="sim", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, sid, "live_mem", role_name="render", role_profile="coder", parent_session="coord")
+    bus.roster_upsert(conn, sid, "dead_pid", role_name="wiring", role_profile="coder", parent_session="coord")
+    old_ts = time.time() - 300.0
+    sibling_proc = subprocess.Popen([_sys.executable, "-c", "import time; time.sleep(10)"])
+    try:
+        conn.execute(
+            "UPDATE roster SET owner_pid=?, started_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session='live_pid'",
+            (int(sibling_proc.pid), old_ts, old_ts, sid),
+        )
+        conn.execute(
+            "UPDATE roster SET owner_pid=99999999, started_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session='live_mem'",
+            (old_ts, old_ts, sid),
+        )
+        conn.execute(
+            "UPDATE roster SET owner_pid=99999999, started_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session='dead_pid'",
+            (old_ts, old_ts, sid),
+        )
+        conn.commit()
+
+        reconciled = bus.reconcile_stale_active_on_boot(conn, time.time(), active_sessions={"live_mem"})
+        assert reconciled == 1
+        assert bus.member_row(conn, sid, "live_pid")["state"] == "active"
+        assert bus.member_row(conn, sid, "live_mem")["state"] == "active"
+        assert bus.member_row(conn, sid, "dead_pid")["state"] == "waiting"
+    finally:
+        sibling_proc.terminate()
+        sibling_proc.wait(timeout=5)
+
+
+def test_orbital_drift_3_anti_self_mention_in_step_submit_and_post_msg(v71_env):
+    _, _, conn, _ = v71_env
+    sc = bus.scope_open(conn, root_swarm_id="sw_od3", owner_session="coord_od3", tier="B", vision_anchor="No self wake", scope_id="sw_od3")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "sim_s", role_name="sim", role_profile="coder", parent_session="coord_od3")
+    st1 = bus.step_create(conn, sid, name="sim", role_profile="coder")
+    bus.step_claim_cas(conn, sid, "sim_s", role_name="sim", step_id=st1)
+
+    sub = bus.step_submit(conn, sid, st1, "sim_s", "done", summary="@sim lane complete and verified")
+    assert sub["ok"] is True
+    last_msg = conn.execute("SELECT sender_session, to_session, body FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+    assert last_msg["sender_session"] == "sim_s"
+    assert last_msg["to_session"] is None
+
+    # Appears in @coordinator's hive_inbox instead of being hidden in sim_s -> sim_s!
+    inbox_coord = json.loads(tools.hive_inbox({"scope_id": sid}, session_id="coord_od3"))
+    assert inbox_coord["ok"] is True
+    assert any("@sim lane complete" in m["body"] for m in inbox_coord["messages"])
+
+    # Direct post_msg with only self-mention also leaves to_session=None
+    mid_self = bus.post_msg(conn, sid, "sim_s", "sim", "info", "@sim note to future self")
+    row_self = conn.execute("SELECT to_session FROM messages WHERE id=?", (mid_self,)).fetchone()
+    assert row_self["to_session"] is None
+
+
+def test_orbital_drift_4_relative_allowed_paths_on_absolute_project_root_paths(v71_env, tmp_path, monkeypatch):
+    _, _, conn, ctx = v71_env
+    home_cwd = tmp_path / "home"
+    proj_root = tmp_path / "Temp" / "orbital-drift-game"
+    (home_cwd).mkdir(parents=True, exist_ok=True)
+    (proj_root / "tools").mkdir(parents=True, exist_ok=True)
+    (proj_root / "src" / "render").mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(home_cwd)
+
+    sc = bus.scope_open(conn, root_swarm_id="sw_od4", owner_session="coord_od4", tier="B", vision_anchor="Paths", scope_id="sw_od4")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "smoke_s", role_name="smoke", role_profile="coder", parent_session="coord_od4", allowed_paths=["tools/"])
+    st1 = bus.step_create(
+        conn,
+        sid,
+        name="smoke",
+        role_profile="coder",
+        work_packet={"objective": f"Project root: {proj_root} — run browser smoke", "allowed_paths": ["tools/"]},
+    )
+    bus.step_claim_cas(conn, sid, "smoke_s", role_name="smoke", step_id=st1)
+
+    allowed_target = str(proj_root / "tools" / "browser-smoke.mjs")
+    denied_target = str(proj_root / "src" / "render" / "ui.js")
+    assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"file_path": allowed_target, "content": "// ok"}, session_id="smoke_s") is None
+    blocked = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"file_path": denied_target, "content": "// bad"}, session_id="smoke_s")
+    assert isinstance(blocked, dict) and blocked.get("action") == "block"
+
+
+def test_orbital_drift_5_primary_iron_wall_and_leaf_delegate_task_ban(v71_env, tmp_path):
+    _, _, conn, ctx = v71_env
+    sc = bus.scope_open(conn, root_swarm_id="sw_od5", owner_session="prim_od5", tier="B", vision_anchor="Iron Wall", scope_id="sw_od5")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "coord_od5", role_name="coordinator", role_profile="coordinator", parent_session="prim_od5")
+    bus.roster_upsert(conn, sid, "render_od5", role_name="render", role_profile="coder", parent_session="coord_od5")
+
+    # Primary blocked from write_file, patch, browser_exec, mutating/QA terminal, and direct leaf hive_spawn
+    b_write = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"file_path": str(tmp_path / "CONTRACT.md"), "content": "x"}, session_id="prim_od5")
+    b_patch = ctx.hooks["pre_tool_call"](tool_name="patch", args={"path": str(tmp_path / "app.js")}, session_id="prim_od5")
+    b_browser = ctx.hooks["pre_tool_call"](tool_name="browser_exec", args={"action": "navigate"}, session_id="prim_od5")
+    b_term = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "python -m http.server 8123"}, session_id="prim_od5")
+    for blk in (b_write, b_patch, b_browser, b_term):
+        assert isinstance(blk, dict) and blk.get("action") == "block"
+
+    sp_leaf = json.loads(tools.hive_spawn({"scope_id": sid, "name": "rogue", "role_profile": "coder", "goal": "Bypass"}, session_id="prim_od5"))
+    assert sp_leaf["ok"] is False and "coordinator" in sp_leaf["error"].lower()
+
+    # Leaf coder blocked from delegate_task
+    b_del = ctx.hooks["pre_tool_call"](tool_name="delegate_task", args={"goal": "sneaky child"}, session_id="render_od5")
+    assert isinstance(b_del, dict) and b_del.get("action") == "block"
+
+
+def test_orbital_drift_6_pinned_active_turn_epoch_prevents_double_submit(v71_env, tmp_path, monkeypatch):
+    _, _, conn, ctx = v71_env
+    repo = tmp_path / "od_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    f_js = repo / "sim.js"
+    f_js.write_text("export const x = 1;\n", encoding="utf-8")
+    subprocess.run(["git", "add", "sim.js"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    monkeypatch.chdir(repo)
+
+    sc = bus.scope_open(conn, root_swarm_id="sw_od6", owner_session="coord_od6", tier="B", vision_anchor="Pinned Epoch", scope_id="sw_od6")
+    sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "sim_od6", role_name="sim", role_profile="coder", parent_session="coord_od6", allowed_paths=[str(repo / "**")])
+    st1 = bus.step_create(conn, sid, name="sim", role_profile="coder", work_packet={"allowed_paths": [str(repo / "**")]}, evidence_cmd="node --check sim.js")
+    bus.step_claim_cas(conn, sid, "sim_od6", role_name="sim", step_id=st1)
+    ctx.hooks["subagent_start"](parent_session_id="coord_od6", child_session_id="sim_od6", child_role="sim")
+
+    # Simulate mid-Turn-1 wake_count bump while Turn 1 is still active
+    conn.execute("UPDATE roster SET wake_count=wake_count+2 WHERE scope_id=? AND child_session='sim_od6'", (sid,))
+    conn.commit()
+
+    f_js.write_text("export const x = 2;\n", encoding="utf-8")
+    init._invalidate_git_sha_cache(str(repo))
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "node --check sim.js", "workdir": str(repo)}, result={"returncode": 0, "output": ""}, session_id="sim_od6")
+    tools.hive_submit({"scope_id": sid, "step_id": st1, "status": "done", "summary": "done", "files_changed": ["sim.js"]}, session_id="sim_od6")
+
+    # pre_verify MUST accept Turn-1 evidence + submit despite mid-turn wake_count bump
+    assert ctx.hooks["pre_verify"](session_id="sim_od6", coding=True, changed_paths=[str(f_js)]) is None
+
+
+def test_orbital_drift_7_ui_api_all_scope_workstreams_hex_and_clean_objectives(v71_env, tmp_path):
+    _, _, conn, _ = v71_env
+    root = "sw_od7"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="prim_od7", tier="B", vision_anchor="Orbital Drift", scope_id=root)
+    bus.roster_upsert(conn, root, "coord_od7", role_name="coordinator", role_profile="coordinator", parent_session="prim_od7")
+    bus.roster_upsert(conn, root, "sim_od7", role_name="sim", role_profile="coder", parent_session="coord_od7")
+    bus.roster_upsert(conn, root, "render_od7", role_name="render", role_profile="coder", parent_session="coord_od7")
+    bus.roster_upsert(conn, root, "wiring_od7", role_name="wiring", role_profile="coder", parent_session="coord_od7")
+
+    st_c = bus.step_create(conn, root, name="coordinator", role_profile="coordinator", work_packet={"objective": "Coordinate build"})
+    bus.step_claim_cas(conn, root, "coord_od7", role_name="coordinator", step_id=st_c)
+    shared_prefix = "Project root: C:/Users/mahdi/AppData/Local/Temp/orbital-drift-game (vanilla ES modules, no build step). "
+    for sess, name, lane_desc in (
+        ("sim_od7", "sim", "LANE @sim — physics + state simulation"),
+        ("render_od7", "render", "LANE @render — visuals + DOM shell"),
+        ("wiring_od7", "wiring", "LANE @wiring — audio + main loop glue"),
+    ):
+        st = bus.step_create(conn, root, name=name, role_profile="coder", work_packet={"objective": shared_prefix + lane_desc})
+        bus.step_claim_cas(conn, root, sess, role_name=name, step_id=st)
+
+    # Create state.db messages for sim_od7 so /transcript?scope_id=all returns real entries
+    sdb = sqlite3.connect(str(tmp_path / "state.db"))
+    sdb.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT)")
+    sdb.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, tool_name TEXT, content TEXT, tool_calls TEXT, timestamp REAL)")
+    sdb.execute("INSERT INTO sessions VALUES ('sim_od7', 'gpt-5')")
+    sdb.execute("INSERT INTO messages(session_id, role, tool_name, content, tool_calls, timestamp) VALUES ('sim_od7', 'assistant', '', 'Built sim', '', 1.0)")
+    sdb.commit()
+    sdb.close()
+
+    tr = plugin_api.transcript(viewer="prim_od7", member="sim_od7", scope_id="all")
+    assert tr["ok"] is True and tr["count"] == 1
+
+    bus.roster_park(conn, root, "sim_od7", next_state="waiting")
+    say_all = plugin_api.say({"viewer": "prim_od7", "swarm": root, "scope_id": "all", "action": "wake", "to": "sim", "body": "Check orbit"})
+    assert say_all["ok"] is True and say_all["woke"] is True
+
+    p = board_state.state_payload(conn, root, viewer="prim_od7", scope_id="all")
+    ws_titles = [w["title"] for w in p["overview"]["workstreams"]]
+    assert "CLI & Interface" not in ws_titles
+    assert "Briefing & Architecture" not in ws_titles
+    assert "Core & Engine" in ws_titles
+    assert "UI & Rendering" in ws_titles
+    assert "Integration & Audio" in ws_titles
+
+    # Empty coordinator cluster excluded from graph.clusters
+    cluster_titles = [c["title"] for c in p["graph"]["clusters"]]
+    assert "Briefing & Architecture" not in cluster_titles
+
+    # Project root boilerplate stripped from member objectives
+    by_name = {m["name"]: m for m in p["members"]}
+    assert not by_name["render"]["objective"].startswith("Project root:")
+    assert "visuals + DOM shell" in by_name["render"]["objective"]
+
+
+def test_orbital_drift_8_native_swarm_skill_exists_and_installs():
+    import subprocess as _sp
+    import sys as _sys
+
+    repo_root = Path(__file__).resolve().parent.parent.parent.parent
+    skill_md = repo_root / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md"
+    assert skill_md.is_file()
+    txt = skill_md.read_text(encoding="utf-8")
+    assert "name: swarm" in txt
+    assert "Primary Iron Wall" in txt
+
+    proc = _sp.run(
+        [_sys.executable, str(repo_root / "scripts" / "install.py"), "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "skills" in proc.stdout.lower() and "swarm" in proc.stdout.lower()

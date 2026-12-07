@@ -176,16 +176,42 @@ plugin.register(ctx)
 const areas = registered.map(c => c.area)
 check('registers exactly one in-session surface', areas.filter(a => a === 'composer.top').length === 1, areas.join(','))
 check('registers no route / nav / pane / status chip', !areas.some(a => /route|sidebar|panes|statusBar/.test(a)), areas.join(','))
-check('registers a palette row and one keybind', areas.includes('palette') && areas.includes('keybinds'))
+check('registers a palette row, one keybind, composer.actions and composer.middleware',
+  areas.includes('palette') &&
+  areas.includes('keybinds') &&
+  areas.includes('composer.actions') &&
+  areas.includes('composer.middleware')
+)
 
 const surface = registered.find(c => c.area === 'composer.top').render
+const swarmAction = registered.find(c => c.area === 'composer.actions').render
+const swarmMiddleware = registered.find(c => c.area === 'composer.middleware').data.handler
 
-// 1. no room in this session -> renders nothing at all
+// 0. composer.middleware rewrites only utility subcommands and leaves /swarm <vision> untouched
+const mwStatus = await swarmMiddleware({ text: '/swarm status' })
+const mwStop = await swarmMiddleware({ text: '/swarm stop' })
+const mwId = await swarmMiddleware({ text: '/swarm sw-123' })
+const mwVision = await swarmMiddleware({ text: '/swarm Build an arcade game' })
+const mwBare = await swarmMiddleware({ text: '/swarm' })
+check('composer.middleware rewrites utility subcommands to /swarm-status',
+  mwStatus.text === '/swarm-status status' &&
+  mwStop.text === '/swarm-status stop' &&
+  mwId.text === '/swarm-status sw-123'
+)
+check('composer.middleware leaves /swarm <vision> and bare /swarm untouched',
+  mwVision.text === '/swarm Build an arcade game' && mwBare.text === '/swarm'
+)
+
+// 1. no room in this session -> renders nothing at all + SwarmActionButton is visible
 composerSession = { sessionId: 'rt-this-chat', storedSessionId: 'stored-this-chat' }
 globalThis.__HSW_STORE = store
 queryHandler = () => ({ data: { ok: false, error: 'no swarm room in this session yet' }, isError: false })
 const empty = renderToStaticMarkup(h(surface, { ctx }))
+const actionWhenNoSwarm = renderToStaticMarkup(h(swarmAction, { ctx }))
 check('a chat with no room renders nothing', empty === '', JSON.stringify(empty).slice(0, 120))
+check('SwarmActionButton renders Swarm pill when no open swarm exists',
+  actionWhenNoSwarm.includes('hsw-composer-btn') && actionWhenNoSwarm.includes('Swarm')
+)
 
 // 2. rich v7.1 Persistent-Teammates state fixture
 const makeState = (scopeId, { allRetired = false, needsYou = true, closed = false, internalOnly = false } = {}) => {
@@ -540,9 +566,14 @@ stateOpts = { internalOnly: true }
 const collapsedInternal = renderToStaticMarkup(h(surface, { ctx }))
 check('Band suppresses Needs you and hourglass when only internal escalations exist', !collapsedInternal.includes('Needs you') && !collapsedInternal.includes('⏳'))
 
+const actionWhenOpenSwarm = renderToStaticMarkup(h(swarmAction, { ctx }))
+check('SwarmActionButton hides when an open swarm is active', actionWhenOpenSwarm === '')
+
 stateOpts = { closed: true }
 const collapsedClosed = renderToStaticMarkup(h(surface, { ctx }))
+const actionWhenClosedSwarm = renderToStaticMarkup(h(swarmAction, { ctx }))
 check('Band suppresses Needs you and shows closed on closed swarm', collapsedClosed.includes('closed') && !collapsedClosed.includes('Needs you') && !collapsedClosed.includes('⏳'))
+check('SwarmActionButton shows again when swarm is closed', actionWhenClosedSwarm.includes('hsw-composer-btn'))
 stateOpts = {}
 
 // 4. Expanded -> Overview tab (Human-only NeedsYouBanner + calm internal handoff strip + closed suppression)
@@ -634,15 +665,105 @@ const parkedMember = { ...sampleState.members[1], display_state: 'waiting', wait
 const activeMember = sampleState.members[0]
 const retiredMember = sampleState.members[2]
 
+recordedRestCalls.length = 0
 const drawerParked = renderToStaticMarkup(h(LaneDetail, {
   t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: parkedMember, telemetry: { calls: 4, proc: 1200 }, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
 }))
+check('LaneDetail normalizes scope_id=all to member.scope_id on /transcript',
+  recordedRestCalls.some(p => p.includes('/transcript?') && p.includes('scope_id=scope-coord') && !p.includes('scope_id=all')),
+  recordedRestCalls.join(', ')
+)
 check('LaneDetail for parked teammate renders Wake & Send, Retire button & multi-task strip',
   drawerParked.includes('Wake &amp; Send') &&
   drawerParked.includes('Wake @cli with a task or follow-up') &&
   drawerParked.includes('>Retire<') &&
   drawerParked.includes('Tasks (2/3)') &&
   drawerParked.includes('hsw-dot-parked')
+)
+
+recordedRestCalls.length = 0
+const memberWithoutScope = { ...parkedMember, scope_id: '' }
+renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: memberWithoutScope, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('LaneDetail omits scope_id=all when member.scope_id is empty',
+  recordedRestCalls.some(p => p.includes('/transcript?') && !p.includes('scope_id=all')),
+  recordedRestCalls.join(', ')
+)
+
+const prevHandler = queryHandler
+queryHandler = () => ({ data: undefined, isLoading: true, isError: false })
+const drawerLoading = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: parkedMember, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('LaneDetail loading state shows calm loading text and never Nothing on this lane yet',
+  drawerLoading.includes('Loading conversation') && !drawerLoading.includes('Nothing on this lane yet')
+)
+
+queryHandler = () => ({ data: { ok: false, error: 'owner only: room locked' }, isLoading: false, isError: false })
+const drawerApiErr = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: parkedMember, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('LaneDetail surfaces q.data.ok===false error instead of empty state',
+  drawerApiErr.includes('owner only: room locked') && !drawerApiErr.includes('Nothing on this lane yet')
+)
+queryHandler = prevHandler
+
+// 7c. Flat 1-scope swarm cleanup: zero spurious PRIMARY scope chips, zero duplicated objective->preview, team preview fallback
+const flatState = {
+  ...makeState('all'),
+  active_scope: { scope_id: 'all', label: 'All Scopes', depth: 0, state: 'open', cost_usd: 0.42, breadcrumbs: [] },
+  scopes_tree: [{ scope_id: 'local-abc', label: 'Primary', depth: 0, member_count: 2, active_count: 1 }],
+  overview: {
+    ...makeState('all').overview,
+    team_preview: [
+      { session: 'rt-render', name: 'render', role_profile: 'coder', avatar_role: 'coder', state: 'active', objective: 'LANE @render — visuals + DOM shell', last_message_preview: '' }
+    ]
+  },
+  members: [
+    {
+      session: 'rt-render',
+      scope_id: 'local-abc',
+      scope_label: 'Primary',
+      name: 'render',
+      role: 'render',
+      role_profile: 'coder',
+      avatar_role: 'coder',
+      group: 'team',
+      state: 'active',
+      display_state: 'working',
+      objective: 'LANE @render — visuals + DOM shell',
+      goal: 'Project root: /tmp/game (vanilla ES modules). LANE @render — visuals + DOM shell',
+      active_task: { step_id: 56, name: 'render', status: 'active', attempt: 1 },
+      last_message_preview: '',
+      active_claims: []
+    }
+  ],
+  messages: [
+    { seq: 1, scope_id: 'local-abc', scope_label: 'Primary', sender: 'render', sender_session: 'rt-render', sender_label: 'render', kind: 'info', ts: 1796594400, body: 'Canvas shell ready.' }
+  ]
+}
+const flatPrevHandler = queryHandler
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: flatState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const flatOverviewHtml = renderToStaticMarkup(h(surface, { ctx }))
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'board' }, scopeId: {}, openSteps: {} }
+const flatBoardHtml = renderToStaticMarkup(h(surface, { ctx }))
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
+const flatMembersHtml = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = flatPrevHandler
+
+check('Overview -> The team falls back subtitle to objective when no post yet',
+  flatOverviewHtml.includes('hsw-team-preview') && flatOverviewHtml.includes('LANE @render — visuals + DOM shell')
+)
+check('Flat 1-scope swarm omits spurious PRIMARY chip on Board and Members',
+  !flatBoardHtml.includes('hsw-scope-chip') && !flatMembersHtml.includes('hsw-scope-chip')
+)
+check('MemberCard never duplicates goal/Project root or repeats own name into preview',
+  !flatMembersHtml.includes('Project root: /tmp/game') && flatMembersHtml.includes('No board posts yet')
 )
 
 const drawerActive = renderToStaticMarkup(h(LaneDetail, {
@@ -672,11 +793,12 @@ check('LaneDetail on closed swarm renders read-only closed bar and hides Retire 
 // 8. Graph tab (Hive mode + Mentions mode)
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'graph' }, scopeId: {}, openSteps: {} }
 const graphHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Graph tab renders Hive SVG, working/wait/retired dots, wake count, scrubber & legend',
+check('Graph tab renders Hive SVG, working/wait/retired dots, wake count, omits 0-member clusters, scrubber & legend',
   graphHtml.includes('<svg') &&
   graphHtml.includes('hsw-hive-svg') &&
   graphHtml.includes('hsw-hex') &&
   graphHtml.includes('Auth subsystem') &&
+  !graphHtml.includes('Documentation &amp; Polish') &&
   graphHtml.includes('hsw-hex-dot is-working') &&
   graphHtml.includes('hsw-hex-dot is-wait') &&
   graphHtml.includes('hsw-hex-dot is-retired') &&

@@ -1,7 +1,7 @@
 ---
 name: swarm-cooperation
 version: "7.1.0"
-description: "Persistent-teammate orchestration guide for hermes-swarm v7.1 — adaptive Tier A/B/C topologies, assemble-once domain owners, @mention auto-wakeup, and human-only vision escalations."
+description: "Persistent-teammate orchestration guide for hermes-swarm v7.1 — Primary Iron Wall, adaptive Tier A/B/C topologies, assemble-once domain owners, @mention auto-wakeup, and human-only vision escalations."
 license: MIT
 ---
 
@@ -10,16 +10,19 @@ license: MIT
 `hermes-swarm` runs explicit **scopes** (`scope_id`) with **persistent domain teammates** backed by SQLite (`swarm_bus.db`) and full Hermes session persistence.
 Teammates work, park in **`waiting` ($0 tokens, 0 held threads)** when idle, and **wake up in their exact same conversation** with full history when `@mentioned`.
 
-Whenever the user invokes `/swarm` or requests a multi-role build, act as **Primary**: hold the user's vision, open a scope, choose the lightest topology that fits, and only escalate to the human for **vision, product trade-offs, or irreversible approvals** — never for worker bugs or internal blockers.
-
 ---
 
-## 1. Adaptive Topologies (Pick the Lightest Fit)
+## 1. The Primary Iron Wall & Adaptive Topologies
+
+**Primary = user's vision partner ONLY.** On every multi-file project (or `/swarm <vision>`):
+1. Primary opens the root scope (`hive_scope(action="open", ...)`) and **immediately spawns `@coordinator`** (`hive_spawn(role_profile="coordinator", name="coordinator", ...)`).
+2. **Primary NEVER runs `mkdir`, NEVER writes contracts/code/docs/tests, NEVER runs `http.server`/`browser_exec`/QA, and NEVER spawns leaf workers behind `@coordinator`'s back.**
+3. **`@coordinator` owns 100% of execution:** architecture, contracts, scaffolding, staffing `3–5` persistent domain specialists + a persistent read-only `@verifier`, and closing out verified work.
 
 | Tier | Structure | When to Use | Rituals & Flow |
 |---|---|---|---|
-| **Tier A — Direct Team** | **Primary** + **2–3 persistent teammates** (`@builder`, `@verifier`, optional `@docs`) | Small/focused task (`1–2` modules, `<= ~5` files) | **No Coordinator, no Briefer, no `hive_scope(plan)`.** Primary spawns 2–3 teammates directly; peers iterate via `@mention`; Primary retires them and closes scope. |
-| **Tier B — Standard Team** | **Primary** → **`@coordinator`** + **3–5 persistent domain owners** (`@storage`, `@cli`, `@docs`, `@verifier`) | Standard multi-domain feature/app (`2–5` coupled modules) | Optional `@briefer` **only** on large/unfamiliar existing repos. `@coordinator` staffs 3–5 owners **once** with disjoint `allowed_paths`, waits with `hive_wake(wait)`, and lets peers collaborate via `@mention`. |
+| **Tier A — Trivial Edit** | **Primary** + **1–2 persistent teammates** (`@builder`, `@verifier`) | Single-file / trivial edit only (zero scaffolding, no multi-file architecture) | Primary opens scope and delegates the edit + verification directly without writing code itself. |
+| **Tier B — Standard Project** | **Primary** → **`@coordinator`** + **3–5 persistent domain owners** (`@core`, `@cli`, `@docs`, `@verifier`) | Any multi-file feature or app (`2–5` modules) | `@coordinator` owns contracts/architecture (with optional `@briefer` on unfamiliar repos), staffs 3–5 owners **once** with disjoint `allowed_paths`, waits via `hive_wake(wait)`, and lets peers collaborate via `@mention`. |
 | **Tier C — Fractal Multi-Team** | **Primary** → **`@coordinator`** → **2–3 Domain Leads** (`@backend-lead`, `@ui-lead`) → **2–4 persistent specialists** each | Large multi-subsystem build (`>5` domains or `2+` independent subsystems) | Each Lead opens a child scope (`parent_scope_id`) with its own local team and `@verifier`. Intra-scope `@mentions` stay isolated; cross-team contracts flow Lead → `@coordinator` → Lead. |
 
 **Cold-Start Rule:** If the goal and constraints are clear (or `/swarm <goal>` is explicit), open the scope and start immediately. Ask the human **at most 1 brief vision question** before spawning *only* if `/swarm` was empty, product direction is genuinely ambiguous, or irreversible external actions are involved.
@@ -28,8 +31,9 @@ Whenever the user invokes `/swarm` or requests a multi-role build, act as **Prim
 
 ## 2. Persistent Domain Teammates (Assemble Once, Wake on `@mention`)
 
-- **Name teammates for their domain, once:** e.g. `@storage`, `@cli`, `@docs`, `@verifier`, `@scout`.
+- **Name teammates for their domain, once:** e.g. `@storage`, `@core`, `@ui`, `@cli`, `@docs`, `@verifier`, `@scout`.
 - **Never spawn `*-patcher` or `*-fix` clones:** If `@cli` has a bug or `@verifier` finds an issue, post `@cli [FAIL] <exact issue>` via `hive_post` (or call `hive_spawn(..., name="cli", ...)` which automatically finds-or-wakes `@cli` in-place).
+- **Leaves never call `delegate_task`:** Domain specialists work strictly inside their assigned `allowed_paths` and collaborate via `hive_post` / `hive_submit`.
 - **Retire only when finished:** Keep teammates parked in `waiting` across review waves; call `hive_wake(target="<name>", action="retire")` when a workstream is completely done (or let `hive_scope(action="close")` retire remaining parked teammates cleanly).
 
 ### The 3-Bullet Golden Loop
@@ -40,7 +44,7 @@ Whenever the user invokes `/swarm` or requests a multi-role build, act as **Prim
 
 ---
 
-## 3. The 8 Tools (3 Toolsets)
+## 3. The 8 Tools (3 Toolsets) & Utility Command
 
 - **`swarm-leaf`** (every teammate):
   - `hive_submit(status, summary, step_id?, scope_id?, verdict?, files_changed?, evidence_refs?)` — record deliverable (`done`/`fail`/`blocked`) or verifier verdict (`PASS`/`FAIL`) and park cleanly in `waiting`.
@@ -53,6 +57,7 @@ Whenever the user invokes `/swarm` or requests a multi-role build, act as **Prim
   - `hive_scope(action, scope_id?, tier?, goal?, constraints?, acceptance?, parent_scope_id?, steps?, summary?, force?)` — `open | plan | status | close` (`plan` is optional, only for explicit step DAGs).
   - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, acceptance_cmd?, depends_on?, model_tier?, requires_verdict?, durable?)` — **Find-or-Spawn** a persistent teammate by `name` (defaults: `ephemeral=False`, `requires_verdict=False`).
   - `hive_wake(target, action, message?, timeout_s?, scope_id?)` — `wait | wake | steer | cancel | retire` (`wait` blocks cleanly on board/step wakeups without `sleep`; `retire` dismisses finished teammates).
+- **Utility command:** `/swarm-status` (`status`, `stop`, `<scope-id>`) inspects or stops swarms without hijacking `/swarm <vision>`.
 
 ---
 

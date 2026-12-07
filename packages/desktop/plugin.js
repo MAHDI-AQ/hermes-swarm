@@ -48,6 +48,7 @@ const ID = 'hermes-swarm'
 const EVENTS_PATH = '/events'
 const STATE_MS = 4000
 const STATE_SLOW_MS = 20000
+const STREAM_FALLBACK_MS = 12000
 const LANE_MS = 8000
 const FEED_LIMIT = 60
 const UI_KEY = 'ui.v3'
@@ -421,7 +422,7 @@ function MdText({ text }) {
 
 // ── data hooks ─────────────────────────────────────────────────────────────
 
-function useSwarmEvents(ctx, viewer, alive) {
+function useSwarmEvents(ctx, viewer, alive, swarmId = '') {
   const [n, setN] = useState(0)
   const [live, setLive] = useState(false)
   const src = useRef(null)
@@ -432,7 +433,8 @@ function useSwarmEvents(ctx, viewer, alive) {
     }
     let closed = false
     try {
-      const stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}`)
+      const swarmParam = swarmId ? `&swarm=${encodeURIComponent(swarmId)}` : ''
+      const stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}${swarmParam}`)
       src.current = stream
       const bump = () => !closed && setN(v => v + 1)
       stream.onopen = () => !closed && setLive(true)
@@ -452,7 +454,7 @@ function useSwarmEvents(ctx, viewer, alive) {
       }
       src.current = null
     }
-  }, [ctx, viewer, alive])
+  }, [ctx, viewer, alive, swarmId])
   return { tick: n, live }
 }
 
@@ -466,7 +468,7 @@ function useSwarm(ctx, viewer, scopeId, expanded, tick = 0, streaming = false) {
       typeof document !== 'undefined' && document.hidden
         ? false
         : streaming
-          ? STATE_SLOW_MS * 3
+          ? STREAM_FALLBACK_MS
           : expanded
             ? STATE_MS
             : STATE_SLOW_MS,
@@ -1264,7 +1266,7 @@ function Overview({
               jsx('div', { className: 'hsw-section-label', children: t('overview.team') }),
               ...teamPreview.map(tm => {
                 const name = String(tm.name || tm.role || 'Coordinator').trim()
-                const preview = String(tm.last_message_preview || tm.objective || tm.goal || '').trim()
+                const preview = String(tm.last_message_preview || tm.objective || '').trim()
                 return jsxs(
                   'button',
                   {
@@ -1335,7 +1337,7 @@ function Board({ t, data, onAsk, onSelectScope, highlightSeq, onClearHighlight }
 
   const messages = data.messages || []
   const members = data.members || []
-  const isAllView = (data.active_scope || {}).scope_id === 'all' || (data.scopes_tree || []).length > 1
+  const isAllView = (data.scopes_tree || []).length > 1
 
   const memberBySession = useMemo(() => {
     const map = new Map()
@@ -1718,7 +1720,8 @@ function LaneItem({ t, item }) {
 export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed, isRootOwner, onBack, onAsk, onOpenSession, onMutate }) {
   const [retiring, setRetiring] = useState(false)
   const [tasksExpanded, setTasksExpanded] = useState(false)
-  const q = useLane(ctx, viewer, member.session, scopeId, true)
+  const effectiveScopeId = member.scope_id || (scopeId === 'all' ? '' : scopeId || '')
+  const q = useLane(ctx, viewer, member.session, effectiveScopeId, true)
   const items = ((q.data || {}).items || []).slice().reverse()
   const name = (q.data || {}).name || label(member)
   const tel = telemetry || {}
@@ -1729,6 +1732,7 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
   const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
   const tasksDone = Number(member.tasks_done ?? taskHistory.filter(x => x.status === 'done' || x.status === 'skipped').length) || 0
+  const apiError = q.data && q.data.ok === false ? String(q.data.error || t('lane.errorHint')) : ''
 
   const handleRetire = useCallback(async () => {
     if (retiring || retired || closed || isRootOwner || !viewer) return
@@ -1736,13 +1740,13 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
-        body: { viewer, scope_id: scopeId || '', to: member.session || name, action: 'retire' }
+        body: { viewer, scope_id: effectiveScopeId, to: member.session || name, action: 'retire' }
       })
       if (out && out.ok && onMutate) onMutate()
     } finally {
       setRetiring(false)
     }
-  }, [retiring, retired, closed, isRootOwner, viewer, ctx, scopeId, member, name, onMutate])
+  }, [retiring, retired, closed, isRootOwner, viewer, ctx, effectiveScopeId, member, name, onMutate])
 
   return jsxs('section', {
     className: 'hsw-drawer',
@@ -1862,14 +1866,16 @@ export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed,
             )
           })
         : null,
-      jsx(LaneSay, { t, ctx, viewer, scopeId, member, closed, onMutate }),
+      jsx(LaneSay, { t, ctx, viewer, scopeId: effectiveScopeId, member, closed, onMutate }),
       jsx('div', {
         className: 'hsw-lane-body',
-        children: q.isError
-          ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: t('lane.errorHint') })
-          : items.length
-            ? items.map(item => jsx(LaneItem, { t, item }, String(item.id)))
-            : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') })
+        children: q.isLoading && !q.data
+          ? jsx('div', { className: 'hsw-lane-loading', children: t('lane.loading') })
+          : q.isError || apiError
+            ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: apiError || t('lane.errorHint') })
+            : items.length
+              ? items.map(item => jsx(LaneItem, { t, item }, String(item.id)))
+              : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') })
       })
     )
   })
@@ -1882,7 +1888,13 @@ function MemberCard({ t, m, tel, isAllView, active, onSelect, onSelectScope }) {
   const objective = String(m.objective || m.role_profile || m.kind || '').trim()
   const modelStr = shortModel(m.model)
   const lastSeq = m.last_seq
-  const preview = String(m.last_message_preview || m.goal || '').trim()
+  const rawPreview = String(m.last_message_preview || '').trim()
+  const activeTaskName = String((m.active_task && m.active_task.name) || '').trim()
+  const preview =
+    rawPreview ||
+    (activeTaskName && activeTaskName.toLowerCase() !== name.toLowerCase() && activeTaskName !== objective
+      ? activeTaskName
+      : t('members.noPostsYet'))
   const activeClaims = m.active_claims || []
   const stateTone = toneOf(m)
   const parked = !retired && isParkedState(m.display_state || m.state)
@@ -1969,7 +1981,7 @@ function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect,
   const searchWrapRef = useRef(null)
 
   const members = data.members || []
-  const isAllView = (data.active_scope || {}).scope_id === 'all' || (data.scopes_tree || []).length > 1
+  const isAllView = (data.scopes_tree || []).length > 1
 
   const telFor = useMemo(() => {
     const map = {}
@@ -2384,7 +2396,14 @@ function HiveCanvas({
   onSelectMember,
   t
 }) {
-  const clusters = graph.clusters.slice(0, 6)
+  const nonEmptyClusters = useMemo(() => {
+    const centerId = graph.center && graph.center.id
+    return (graph.clusters || []).filter(c => {
+      const ids = Array.isArray(c.member_ids) ? c.member_ids : []
+      return ids.some(id => id !== centerId)
+    })
+  }, [graph.clusters, graph.center])
+  const clusters = nonEmptyClusters.slice(0, 6)
   const layout = useMemo(() => computeHiveLayout(clusters.length), [clusters.length])
   const { viewW, viewH, cx, cy, R, slots } = layout
 
@@ -3487,10 +3506,15 @@ function SwarmSurface({ ctx }) {
   const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : 'all'
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
   const [manualTick, setManualTick] = useState(0)
-  const events = useSwarmEvents(ctx, viewer, Boolean(viewer))
+  const [knownSwarmId, setKnownSwarmId] = useState('')
+  const events = useSwarmEvents(ctx, viewer, Boolean(viewer), knownSwarmId)
   const query = useSwarm(ctx, viewer, scopeId, expanded, events.tick + manualTick, events.live)
   const onMutate = useCallback(() => setManualTick(v => v + 1), [])
   const data = query.data && query.data.ok === true ? query.data : null
+  const resolvedSwarmId = (data && (data.root_swarm || data.swarm || {}).id) || ''
+  useEffect(() => {
+    if (resolvedSwarmId && resolvedSwarmId !== knownSwarmId) setKnownSwarmId(resolvedSwarmId)
+  }, [resolvedSwarmId, knownSwarmId])
   const telemetry = useTelemetry(ctx, viewer, scopeId, expanded && Boolean(data))
   const tele = telemetry.data && telemetry.data.ok === true ? telemetry.data : null
 
@@ -3556,6 +3580,59 @@ function SwarmSurface({ ctx }) {
           })
         : null,
       jsx(Band, { t, data, expanded, onToggle, offline: Boolean(query.isError) })
+    )
+  })
+}
+
+function SwarmActionButton({ ctx }) {
+  const t = usePluginI18n(ID)
+  const { sessionId } = useComposerSession()
+  const viewer = sessionId || ''
+  const query = useSwarm(ctx, viewer, 'all', false)
+  const data = query.data && query.data.ok === true ? query.data : null
+  const hasOpenSwarm = Boolean(data && !(data.status || {}).closed)
+
+  const onClick = useCallback(async () => {
+    const target = viewer || null
+    try {
+      if (typeof host?.composer?.getDraft === 'function') {
+        const cur = await host.composer.getDraft(target)
+        if (typeof cur === 'string' && /^\s*\/swarm\b/i.test(cur)) {
+          host.composer.focus?.(target)
+          return
+        }
+      }
+      await host?.composer?.insertText?.(target, '/swarm ', { mode: 'prefix' })
+      host?.composer?.focus?.(target)
+    } catch {
+      /* host composer unavailable in stub/test */
+    }
+  }, [viewer])
+
+  if (hasOpenSwarm) return null
+
+  return jsxs('button', {
+    type: 'button',
+    className: 'hsw-composer-btn',
+    onClick,
+    title: t('composer.swarmTitle'),
+    'aria-label': t('composer.swarmTitle'),
+    children: K(
+      jsxs('svg', {
+        viewBox: '0 0 16 16',
+        width: '13',
+        height: '13',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: '1.4',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        children: K(
+          jsx('polygon', { points: '8,1.5 13.5,4.7 13.5,11.3 8,14.5 2.5,11.3 2.5,4.7' }),
+          jsx('circle', { cx: '8', cy: '8', r: '1.6', fill: 'currentColor', stroke: 'none' })
+        )
+      }),
+      jsx('span', { children: t('composer.swarm') })
     )
   })
 }
@@ -3795,6 +3872,10 @@ const CSS = `
 .hsw-say-send:disabled{opacity:.45;cursor:default}
 .hsw-say-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:4px;overflow-y:auto;overscroll-behavior:contain;padding:8px 12px}
+.hsw-lane-loading{padding:18px 12px;text-align:center;font-size:.73rem;color:var(--ui-text-tertiary)}
+.hsw-composer-btn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.71rem;font-weight:550;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
+.hsw-composer-btn:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
+.hsw-composer-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 
 .hsw-item{display:flex;flex-direction:column;border-bottom:1px solid var(--ui-stroke-tertiary)}
 .hsw-item-head{display:flex;align-items:flex-start;gap:6px;width:100%;padding:5px 6px;border:0;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:.74rem;text-align:left;border-radius:6px;cursor:default}
@@ -4027,11 +4108,13 @@ const EN = {
     retired: 'RETIRED',
     back: 'Back to Members',
     parkedHint: 'Parked at $0 tokens — wakes on @mention or message',
+    noPostsYet: 'No board posts yet',
     tasksShort: 'tasks',
     tasksLabel: (done, total) => `Tasks (${done}/${total})`
   },
   lane: {
     back: 'Back to Members',
+    loading: 'Loading conversation…',
     empty: 'Nothing on this lane yet',
     emptyHint: 'This member has not written a message yet.',
     error: 'This lane could not be read',
@@ -4109,6 +4192,10 @@ const EN = {
   cmd: {
     toggle: 'Swarm: show or hide the panel',
     toggleKeywords: 'swarm overview board members graph panel'
+  },
+  composer: {
+    swarm: 'Swarm',
+    swarmTitle: 'Start a persistent multi-agent swarm (/swarm)'
   }
 }
 
@@ -4186,11 +4273,13 @@ const AR = {
     retired: 'المتقاعدون',
     back: 'رجوع إلى الأعضاء',
     parkedHint: 'متوقف عند 0$ — يستيقظ عند الإشارة أو الإرسال',
+    noPostsYet: 'لا توجد منشورات على اللوحة بعد',
     tasksShort: 'مهام',
     tasksLabel: (done, total) => `المهام (${done}/${total})`
   },
   lane: {
     back: 'رجوع إلى الأعضاء',
+    loading: 'جارٍ تحميل المحادثة…',
     empty: 'لا شيء في هذا المسار بعد',
     emptyHint: 'لم يكتب هذا العضو أي رسالة بعد.',
     error: 'تعذّرت قراءة هذا المسار',
@@ -4268,6 +4357,10 @@ const AR = {
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',
     toggleKeywords: 'سرب نظرة عامة لوحة أعضاء رسم'
+  },
+  composer: {
+    swarm: 'سرب',
+    swarmTitle: 'ابدأ سرب وكلاء متواصلاً (/swarm)'
   }
 }
 
@@ -4325,6 +4418,26 @@ export default {
       id: 'surface',
       area: 'composer.top',
       render: () => jsx(SwarmSurface, { ctx })
+    })
+
+    ctx.register({
+      id: 'swarm-action',
+      area: 'composer.actions',
+      render: () => jsx(SwarmActionButton, { ctx })
+    })
+
+    ctx.register({
+      id: 'swarm-middleware',
+      area: 'composer.middleware',
+      data: {
+        handler: async draft => {
+          const text = String((draft && draft.text) || '')
+          const m = text.match(/^\s*\/swarm\s+(status|stop|sw-[a-z0-9_-]+)(\s[\s\S]*)?$/i)
+          if (!m) return draft
+          const rest = m[2] || ''
+          return { ...draft, text: `/swarm-status ${m[1]}${rest}` }
+        }
+      }
     })
 
     let dispose = labels()

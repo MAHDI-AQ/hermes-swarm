@@ -42,6 +42,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         wake_count INTEGER NOT NULL DEFAULT 0, last_turn_end_ts REAL,
         last_wake_seq INTEGER NOT NULL DEFAULT 0, root_parent_session_id TEXT NOT NULL DEFAULT '',
         pending_wake INTEGER NOT NULL DEFAULT 0, compaction_count INTEGER NOT NULL DEFAULT 0,
+        owner_pid INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (scope_id, child_session)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_roster_child ON roster(child_session)",
@@ -86,6 +87,7 @@ _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("root_parent_session_id", "TEXT NOT NULL DEFAULT ''"),
         ("pending_wake", "INTEGER NOT NULL DEFAULT 0"),
         ("compaction_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("owner_pid", "INTEGER NOT NULL DEFAULT 0"),
     ),
     "messages": (
         ("audience", "TEXT NOT NULL DEFAULT ''"),
