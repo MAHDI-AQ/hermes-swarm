@@ -21,6 +21,14 @@ Transforms `hermes-swarm` from ephemeral single-shot bots into persistent, wakea
 - **Primary Iron Wall & leaf isolation.** Root Primary is blocked from direct edits, `browser_exec`, QA/mutating shells, and spawning leaf workers behind an active `@coordinator`; leaf workers are blocked from calling `delegate_task`.
 - **UI/API `All scopes`, Graph & domain classification fixes.** Normalized `scope_id="all"` across `/transcript` and `/say` (plus loading/API error states in `LaneDetail`, `1.0s` SSE ticks, and `12s` fallback polling); counted `'spawning'` in active counts; excluded empty coordinator wrapper hexagons from `graph.clusters`; fixed word-boundary domain workstream classification (`"ui"` no longer matches `"build"`); stripped repeated `Project root:` boilerplate from `members[].objective`; and hid spurious `PRIMARY` chips on flat 1-scope swarms.
 
+### Completed-run coordination & lifecycle polish (Wave D1)
+
+- **Owner-only `hive_scope(action="close")` & closed-scope guards.** Prevents `@coordinator` from closing `@primary`'s root scope (`depth == 0`) while allowing child-scope close (`depth >= 1`) and ancestor `force=True`; adds explicit `"already closed"` guards on `hive_post` and `hive_scope(action="plan")`.
+- **Rich, non-blind `hive_wake(action="wait")`.** Returns `change_reason`, `head_seq`, `members`, and up to 8 resolved `new_messages` (eliminating silent polling loops); step/member-targeted waits wake immediately on `roster.state == "error"` or relevant messages.
+- **Resolved names & `member_counts`.** Resolves `sender_name` through `roster` / scope owners in `bus.py` (`verdict_record`, escalations, `step_submit`) and `hive_scope(action="status", include_messages=True)`, and exposes `member_counts`.
+- **Intentional cancel/retire & cursor parity.** Tracks `mark_intentional_cancel` / `consume_intentional_cancel` so `hive_wake(action="cancel"|"retire")` skips open steps and releases claims without triggering crash auto-retry; advances `roster.last_wake_seq` and `steer_delivered_ts` via `roster_advance_wake_seq` inside `wake_teammate` to suppress phantom tail wakes.
+- **Iron Wall & shell parser polish.** Allows read-only `2>/dev/null` / `$null` / `NUL` redirects for Primary and `@verifier`, blocks Primary `sleep` / `Start-Sleep` / `execute_code` once a team exists, forbids verifier `terminal` polling loops, and advises against `%TEMP%` greenfield paths in `/swarm` `SKILL.md`.
+
 ## 7.0.0 — fractal scopes, deterministic outer loop, and 8-tool surface
 
 Major architectural simplification and hardening for hierarchical cheap-model swarms.

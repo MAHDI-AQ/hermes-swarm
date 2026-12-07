@@ -640,7 +640,7 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
             conn.execute("UPDATE steps SET status=? WHERE scope_id=? AND step_id=?", (final_status, scope_id, int(step_id)))
         if summary.strip():
             try:
-                post_msg(conn, scope_id, canon, step.get("name") or canon[-8:], "info",
+                post_msg(conn, scope_id, canon, step.get("name") or _resolve_sender_name(conn, scope_id, canon, member=m), "info",
                          f"step #{step_id} ({final_status}): {summary.strip()}"[:MAX_BODY], to_session=None, parse_mentions=False)
             except Exception:
                 pass
@@ -740,7 +740,7 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
         att = max(1, int(attempt or step["attempt"] or 1))
         art = artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=(body or word)[:MAX_ARTIFACT_BODY],
                            meta={"verdict": word, "evidence_refs": list(evidence_refs or [])}, step_id=int(step_id), attempt=att)
-        msg_id = post_msg(conn, scope_id, canon, canon[-8:], "verdict",
+        msg_id = post_msg(conn, scope_id, canon, _resolve_sender_name(conn, scope_id, canon, scope=scope, member=jm), "verdict",
                           f"{word}: {(body or '').strip()}"[:MAX_BODY], verdict_of_step=int(step_id), verdict_of_attempt=att)
         if word == "PASS" and step["status"] in ("active", "waiting"):
             conn.execute("UPDATE steps SET status='done', ended_ts=? WHERE scope_id=? AND step_id=?", (_now(), scope_id, int(step_id)))
@@ -847,6 +847,41 @@ def _parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, 
 parse_mentions = _parse_mentions
 
 
+def _resolve_sender_name(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    session_id: str,
+    *,
+    scope: dict[str, Any] | None = None,
+    member: dict[str, Any] | None = None,
+) -> str:
+    """Resolve human-readable sender label from roster or scope owner before [-8:] fallback."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return "system"
+    m = member if member is not None else member_row(conn, scope_id, sid)
+    if m and (m.get("role_name") or "").strip():
+        return str(m["role_name"]).strip()
+    sc = scope if scope is not None else scope_get(conn, scope_id)
+    if sc:
+        if sid == str(sc.get("owner_session") or ""):
+            return "coordinator" if int(sc.get("depth") or 0) > 0 else "primary"
+        root_id = str(sc.get("root_swarm_id") or "")
+        if root_id and root_id != scope_id:
+            root = scope_get(conn, root_id)
+            if root and sid == str(root.get("owner_session") or ""):
+                return "primary"
+        if sc.get("parent_scope_id"):
+            parent = scope_get(conn, str(sc["parent_scope_id"]))
+            if parent and sid == str(parent.get("owner_session") or ""):
+                return "coordinator" if int(parent.get("depth") or 0) > 0 else "primary"
+        if root_id:
+            tm = roster_find_in_tree(conn, root_id, sid)
+            if tm and (tm.get("role_name") or "").strip():
+                return str(tm["role_name"]).strip()
+    return sid[-8:]
+
+
 def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sender_name: str, kind: str, body: str,
              *, to_session: str | None = None, channel: str = DEFAULT_CHANNEL, verdict_of_step: int = 0,
              verdict_of_attempt: int = 0, audience: str = "", parse_mentions: bool = True) -> int:
@@ -912,19 +947,22 @@ def unread_mentions_for(conn: sqlite3.Connection, scope_id: str, session_id: str
         return []
     m = member_row(conn, scope_id, session_id)
     canon = str(m["child_session"]) if m else session_id
-    cur_row = conn.execute("SELECT COALESCE(MAX(last_read), 0) AS n FROM cursors WHERE scope_id=? AND child_session IN (?, ?)", (scope_id, canon, session_id)).fetchone()
+    tip = str(m.get("tip_session_id") or "") if m else ""
+    ids = tuple(dict.fromkeys(x for x in (canon, session_id, tip) if x))
+    ph = ",".join("?" * len(ids))
+    cur_row = conn.execute(f"SELECT COALESCE(MAX(last_read), 0) AS n FROM cursors WHERE scope_id=? AND child_session IN ({ph})", (scope_id, *ids)).fetchone()
     floor = max(int(after_seq or 0), int(cur_row["n"]) if cur_row else 0, int(m.get("last_wake_seq") or 0) if m else 0)
-    rows = conn.execute("SELECT * FROM messages WHERE scope_id=? AND id>? AND sender_session NOT IN (?, ?) ORDER BY id ASC",
-                        (scope_id, floor, canon, session_id)).fetchall()
+    rows = conn.execute(f"SELECT * FROM messages WHERE scope_id=? AND id>? AND sender_session NOT IN ({ph}) ORDER BY id ASC",
+                        (scope_id, floor, *ids)).fetchall()
     names = _roster_names(conn, scope_id)
     out: list[dict[str, Any]] = []
     for r in rows:
         to_s = str(r["to_session"] or "")
         if to_s:
-            hit = to_s in (canon, session_id)
+            hit = to_s in ids
         else:
             targets, bcast, _ = parse_mentions(str(r["body"] or ""), names)
-            hit = (canon in targets or session_id in targets) or (include_broadcast and bcast)
+            hit = any(x in targets for x in ids) or (include_broadcast and bcast)
         if hit:
             out.append(dict(r))
     return out
@@ -1123,7 +1161,7 @@ def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0
             found = step_for_session(conn, scope_id, canon_asked)
             sid = int(found["step_id"]) if found else 0
         msg_to = None if (holder == OWNER or aud == "human") else holder
-        msg_id = post_msg(conn, scope_id, canon_asked, (am.get("role_name") if am else "") or canon_asked[-8:], "need_decision",
+        msg_id = post_msg(conn, scope_id, canon_asked, _resolve_sender_name(conn, scope_id, canon_asked, scope=scope, member=am), "need_decision",
                           question[:MAX_BODY], to_session=msg_to, audience=aud)
         esc = {"state": "open", "holder": holder, "audience": aud, "asked_by": canon_asked, "question": question[:1000],
                "tried": (tried or "")[:1000], "msg_id": msg_id, "created_ts": now, "updated_ts": now}
@@ -1165,7 +1203,7 @@ def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by
                 conn.execute("UPDATE messages SET resolved_ts=?, resolved_by=? WHERE scope_id=? AND kind='need_decision' AND sender_session=? AND resolved_ts IS NULL",
                              (now, by_session, scope_id, asked))
         try:
-            post_msg(conn, scope_id, by_session, by_session[-8:], "info", f"escalation resolved (step #{step_id}): {ans}"[:MAX_BODY],
+            post_msg(conn, scope_id, by_session, _resolve_sender_name(conn, scope_id, by_session, scope=scope), "info", f"escalation resolved (step #{step_id}): {ans}"[:MAX_BODY],
                      to_session=str(esc.get("asked_by") or step.get("child_session") or "") or None)
         except Exception:
             pass
@@ -1195,7 +1233,7 @@ def escalation_resolve_msg(conn: sqlite3.Connection, scope_id: str, msg_id: int,
         ans = (answer or "").strip()
         if ans and str(row["sender_session"] or ""):
             try:
-                post_msg(conn, scope_id, by_session, by_session[-8:], "info", f"reply (#{msg_id}): {ans}"[:MAX_BODY], to_session=str(row["sender_session"]))
+                post_msg(conn, scope_id, by_session, _resolve_sender_name(conn, scope_id, by_session, scope=scope), "info", f"reply (#{msg_id}): {ans}"[:MAX_BODY], to_session=str(row["sender_session"]))
             except Exception:
                 pass
         return {"ok": True, "scope_id": scope_id, "message_id": int(msg_id), "resolved_by": by_session, "resolved_ts": now}
@@ -1457,6 +1495,38 @@ def roster_touch(conn: sqlite3.Connection, scope_id: str, session_id: str) -> bo
         (_now(), os.getpid(), scope_id, session_id, session_id),
     ).rowcount)))
 
+def roster_advance_wake_seq(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    wake_seq: int,
+    steer_ids: list[int] | None = None,
+) -> int:
+    """Advance roster.last_wake_seq and ack injected steer IDs on wake dispatch."""
+    if not (scope_id and child_session):
+        return 0
+    wseq = max(0, int(wake_seq or 0))
+    clean_steers = [int(x) for x in (steer_ids or []) if int(x or 0) > 0]
+    def _op() -> int:
+        now = _now()
+        if wseq > 0:
+            conn.execute(
+                "UPDATE roster SET last_wake_seq=MAX(COALESCE(last_wake_seq, 0), ?) WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?))",
+                (wseq, scope_id, child_session, child_session),
+            )
+        if clean_steers:
+            conn.execute(
+                f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?) WHERE scope_id=? AND id IN ({','.join('?' * len(clean_steers))})",
+                (now, scope_id, *clean_steers),
+            )
+        row = conn.execute(
+            "SELECT COALESCE(last_wake_seq, 0) AS n FROM roster WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?)) LIMIT 1",
+            (scope_id, child_session, child_session),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+    return int(_run_immediate(conn, _op))
+
+
 def roster_park(
     conn: sqlite3.Connection, scope_id: str, child_session: str, *, tip_session_id: str = "",
     release_claims: bool = True, next_state: str = STATE_WAITING, last_wake_seq: int = 0, summary: str = "",
@@ -1471,14 +1541,19 @@ def roster_park(
             return {"parked": False, "roster": m, "unread_mentions": []}
         now = _now()
         st = next_state if next_state in (STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR) else STATE_WAITING
-        new_wake_seq = max(int(m.get("last_wake_seq") or 0), int(last_wake_seq or 0))
+        cur_row = conn.execute(
+            "SELECT COALESCE(MAX(last_read), 0) AS n FROM cursors WHERE scope_id=? AND child_session IN (?, ?)",
+            (scope_id, cs, child_session),
+        ).fetchone()
+        new_wake_seq = max(int(m.get("last_wake_seq") or 0), int(last_wake_seq or 0), int(cur_row["n"]) if cur_row else 0)
         conn.execute(
             "UPDATE roster SET state=?, tip_session_id=CASE WHEN ?!='' THEN ? ELSE tip_session_id END,"
             " stopped_ts=?, last_seen_ts=?, last_turn_end_ts=?, last_wake_seq=? WHERE scope_id=? AND child_session=? AND state!='retired'",
             (st, tip_session_id or "", tip_session_id or "", now, now, now, new_wake_seq, scope_id, cs),
         )
         if release_claims:
-            conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session IN (?, ?)", (scope_id, cs, child_session))
+            rel_ids = tuple(dict.fromkeys(x for x in (cs, child_session, tip_session_id or str(m.get("tip_session_id") or "")) if x))
+            conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({','.join('?' * len(rel_ids))})", (scope_id, *rel_ids))
         unread = unread_mentions_for(conn, scope_id, cs, after_seq=new_wake_seq, include_broadcast=False)
         return {"parked": True, "roster": member_row(conn, scope_id, cs), "unread_mentions": unread}
     return _run_immediate(conn, _op)

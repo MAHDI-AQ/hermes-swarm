@@ -942,3 +942,215 @@ def test_orbital_drift_8_native_swarm_skill_exists_and_installs():
     )
     assert proc.returncode == 0
     assert "skills" in proc.stdout.lower() and "swarm" in proc.stdout.lower()
+
+
+
+def test_wave_d1_bug_b_owner_only_scope_close_and_closed_scope_guards(v71_env):
+    _, _, conn, _ = v71_env
+    root = "sw_bugb"
+    bus.scope_open(conn, root_swarm_id=root, owner_session="prim_b", tier="C", vision_anchor="Root B", scope_id=root)
+    bus.roster_upsert(conn, root, "coord_b", role_name="coordinator", role_profile="coordinator", parent_session="prim_b")
+    bus.roster_upsert(conn, root, "ver_b", role_name="verifier", role_profile="verifier", parent_session="coord_b")
+    bus.scope_open(conn, root_swarm_id=root, parent_scope_id=root, owner_session="coord_b", tier="B", vision_anchor="Child B", scope_id="sw_bugb:sub")
+    bus.roster_upsert(conn, "sw_bugb:sub", "w_b", role_name="cli", role_profile="coder", parent_session="coord_b")
+
+    # 1. @coordinator is refused from closing @primary's depth=0 root scope
+    bad_close = json.loads(tools.hive_scope({"action": "close", "scope_id": root, "force": True}, session_id="coord_b"))
+    assert bad_close["ok"] is False and "owner" in bad_close["error"].lower()
+    assert bus.scope_get(conn, root)["state"] == "open"
+    assert bus.member_row(conn, root, "ver_b")["state"] == "active"
+
+    # 2. @coordinator CAN close its own depth=1 child scope
+    sub_close = json.loads(tools.hive_scope({"action": "close", "scope_id": "sw_bugb:sub", "force": True}, session_id="coord_b"))
+    assert sub_close["ok"] is True and bus.scope_get(conn, "sw_bugb:sub")["state"] == "closed"
+
+    # 3. Ancestor @primary CAN force-close a child scope, and root owner closes root scope cleanly
+    bus.scope_open(conn, root_swarm_id=root, parent_scope_id=root, owner_session="coord_b", tier="B", vision_anchor="Child B2", scope_id="sw_bugb:sub2")
+    anc_close = json.loads(tools.hive_scope({"action": "close", "scope_id": "sw_bugb:sub2", "force": True}, session_id="prim_b"))
+    assert anc_close["ok"] is True and bus.scope_get(conn, "sw_bugb:sub2")["state"] == "closed"
+
+    root_close = json.loads(tools.hive_scope({"action": "close", "scope_id": root, "force": True}, session_id="prim_b"))
+    assert root_close["ok"] is True and bus.scope_get(conn, root)["state"] == "closed"
+
+    # 4. Closed-scope guards on hive_post and hive_scope(plan) return "already closed"
+    p_closed = json.loads(tools.hive_post({"scope_id": root, "body": "@verifier check", "to": "verifier"}, session_id="prim_b"))
+    assert p_closed["ok"] is False and "already closed" in p_closed["error"].lower()
+    pl_closed = json.loads(tools.hive_scope({"action": "plan", "scope_id": root, "steps": [{"name": "late", "role_profile": "coder"}]}, session_id="prim_b"))
+    assert pl_closed["ok"] is False and "already closed" in pl_closed["error"].lower()
+
+
+def test_wave_d1_bug_c_rich_wait_payload_and_fast_error_wakeup(v71_env):
+    _, db, conn, _ = v71_env
+    sid = "sw_bugc"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_c", tier="B", vision_anchor="Rich Wait", scope_id=sid)
+    bus.roster_upsert(conn, sid, "sim_c", role_name="sim", role_profile="coder", parent_session="prim_c")
+    st1 = bus.step_create(conn, sid, name="sim", role_profile="coder")
+    bus.step_claim_cas(conn, sid, "sim_c", role_name="sim", step_id=st1)
+
+    # 1. Wildcard wait wakes on new message and returns rich change_reason, head_seq, members, and new_messages with resolved from/to
+    def _post_soon() -> None:
+        time.sleep(0.15)
+        c2 = bus.connect(db)
+        try:
+            bus.post_msg(c2, sid, "sim_c", "", "info", "@primary physics ready", to_session="prim_c")
+            loop_driver.signal_board_event()
+        finally:
+            bus.close_pooled(db)
+
+    t1 = threading.Thread(target=_post_soon, daemon=True)
+    t1.start()
+    w_res = json.loads(tools.hive_wake({"scope_id": sid, "target": "*", "action": "wait", "timeout_s": 4}, session_id="prim_c"))
+    t1.join(timeout=5)
+    assert w_res["ok"] is True and w_res["timed_out"] is False
+    assert w_res["change_reason"] in ("new_messages", "step_changed")
+    assert w_res["head_seq"] > 0
+    assert any(m["name"] == "sim" for m in w_res["members"])
+    assert any(m["from"] == "sim" and m["to"] == "primary" and "physics ready" in m["preview"] for m in w_res["new_messages"])
+
+    # 2. Targeted wait breaks immediately (< 2s) when roster.state flips to 'error' even while steps.status == 'active'
+    def _flip_error() -> None:
+        time.sleep(0.15)
+        c2 = bus.connect(db)
+        try:
+            bus.roster_park(c2, sid, "sim_c", next_state="error")
+            loop_driver.signal_board_event()
+        finally:
+            bus.close_pooled(db)
+
+    t2 = threading.Thread(target=_flip_error, daemon=True)
+    t2.start()
+    t0 = time.monotonic()
+    err_wait = json.loads(tools.hive_wake({"scope_id": sid, "target": "sim", "action": "wait", "timeout_s": 5}, session_id="prim_c"))
+    elapsed = time.monotonic() - t0
+    t2.join(timeout=5)
+    assert err_wait["ok"] is True and err_wait["timed_out"] is False
+    assert err_wait["change_reason"] == "member_error"
+    assert elapsed < 2.0
+
+
+def test_wave_d1_bug_d_resolved_verdict_and_status_names_and_member_counts(v71_env):
+    _, _, conn, _ = v71_env
+    sid = "sw_bugd"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_d", tier="B", vision_anchor="Resolved Names", scope_id=sid)
+    bus.roster_upsert(conn, sid, "sim_d", role_name="sim", role_profile="coder", parent_session="prim_d")
+    bus.roster_upsert(conn, sid, "20261207_042720_0_7b3843", role_name="verifier", role_profile="verifier", parent_session="prim_d")
+    bus.roster_update_tip(conn, "20261207_042720_0_7b3843", "tip_ver_d")
+    st1 = bus.step_create(conn, sid, name="sim", role_profile="coder")
+    bus.step_claim_cas(conn, sid, "sim_d", role_name="sim", step_id=st1)
+
+    # 1. verdict_record via tip_session_id records resolved sender_name='verifier' (not raw suffix)
+    bus.verdict_record(conn, sid, st1, 1, "tip_ver_d", "PASS", "verified cleanly", standalone=True)
+    v_msg = conn.execute("SELECT sender_name FROM messages WHERE scope_id=? AND kind='verdict' ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+    assert v_msg["sender_name"] == "verifier"
+
+    # 2. Legacy raw suffix row '0_7b3843' is resolved via roster in hive_scope(status, include_messages=True) + member_counts present
+    bus.post_msg(conn, sid, "20261207_042720_0_7b3843", "0_7b3843", "info", "All checks green", to_session="prim_d")
+    st_out = json.loads(tools.hive_scope({"action": "status", "scope_id": sid, "include_messages": True}, session_id="prim_d"))
+    assert st_out["ok"] is True
+    assert st_out["member_counts"]["active"] == 2
+    assert any(m.get("from") == "verifier" and m.get("to") == "primary" for m in st_out["messages"])
+
+
+def test_wave_d1_bug_e_intentional_cancel_and_retire_skip_crash_retry(v71_env):
+    _, _, conn, ctx = v71_env
+    sid = "sw_buge"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="coord_e", tier="B", vision_anchor="Intentional Cancel", scope_id=sid)
+    bus.roster_upsert(conn, sid, "render_e", role_name="render", role_profile="coder", parent_session="coord_e", subagent_id="sa-re")
+    bus.roster_upsert(conn, sid, "smoke_e", role_name="smoke", role_profile="coder", parent_session="coord_e", subagent_id="sa-sm")
+    st_r = bus.step_create(conn, sid, name="render", role_profile="coder", max_attempts=2)
+    bus.step_claim_cas(conn, sid, "render_e", role_name="render", step_id=st_r)
+    st_s = bus.step_create(conn, sid, name="smoke", role_profile="coder", max_attempts=2)
+    bus.step_claim_cas(conn, sid, "smoke_e", role_name="smoke", step_id=st_s)
+
+    # 1. wake_member(action='cancel') -> _on_subagent_stop('interrupted') parks waiting, skips step (no attempt=2, no 'failed', no 'error')
+    bus.claim_upsert(conn, sid, "src/render/ui.js", "render_e")
+    c_out = json.loads(tools.hive_wake({"scope_id": sid, "target": "render", "action": "cancel", "message": "stop turn"}, session_id="coord_e"))
+    assert c_out["ok"] is True and c_out["cancelled"] is True
+    ctx.hooks["subagent_stop"](
+        parent_session_id="coord_e",
+        child_session_id="render_e",
+        child_role="render",
+        child_status="interrupted",
+        child_summary="interrupted_by_system(subagent_cancellation_requested)",
+    )
+    assert bus.member_row(conn, sid, "render_e")["state"] == "waiting"
+    r_step = conn.execute("SELECT status, attempt FROM steps WHERE step_id=?", (st_r,)).fetchone()
+    assert r_step["status"] == "skipped" and r_step["attempt"] == 1
+    assert bus.open_claims(conn, sid) == []
+
+    # 2. wake_member(action='retire') -> _on_subagent_stop('interrupted') ends in 'retired', step 'skipped', no crash retry
+    r_out = json.loads(tools.hive_wake({"scope_id": sid, "target": "smoke", "action": "retire", "reason": "done"}, session_id="coord_e"))
+    assert r_out["ok"] is True
+    ctx.hooks["subagent_stop"](
+        parent_session_id="coord_e",
+        child_session_id="smoke_e",
+        child_role="smoke",
+        child_status="interrupted",
+        child_summary="interrupted_by_system(subagent_cancellation_requested)",
+    )
+    assert bus.member_row(conn, sid, "smoke_e")["state"] == "retired"
+    s_step = conn.execute("SELECT status, attempt FROM steps WHERE step_id=?", (st_s,)).fetchone()
+    assert s_step["status"] == "skipped" and s_step["attempt"] == 1
+
+
+def test_wave_d1_bug_f_wake_teammate_advances_wake_seq_no_phantom_tail_wake(v71_env, monkeypatch):
+    _, _, conn, ctx = v71_env
+    sid = "sw_bugf"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="coord_f", tier="B", vision_anchor="Advance Wake Seq", scope_id=sid)
+    bus.roster_upsert(
+        conn,
+        sid,
+        "ver_f",
+        role_name="verifier",
+        role_profile="verifier",
+        parent_session="coord_f",
+        subagent_id="sa-vf",
+        goal="Verify build",
+        endpoint="openrouter",
+    )
+    bus.roster_park(conn, sid, "ver_f", next_state="waiting")
+
+    m_steer = bus.post_msg(conn, sid, "coord_f", "coordinator", "steer", "@verifier check build", to_session="ver_f")
+    monkeypatch.setattr(loop_driver, "_can_persistent_resume", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        loop_driver,
+        "_submit_persistent_child_turn",
+        lambda **kw: {"ok": True, "queued": True, "mode": "persistent_runner"},
+    )
+
+    wk = loop_driver.wake_teammate(sid, sid, "ver_f", "@verifier check build", ctx=ctx, conn=conn, by_session="coord_f", ticket=m_steer)
+    assert wk["ok"] is True and wk["woke"] is True
+    assert bus.member_row(conn, sid, "ver_f")["last_wake_seq"] >= m_steer
+    assert conn.execute("SELECT steer_delivered_ts FROM messages WHERE id=?", (m_steer,)).fetchone()["steer_delivered_ts"] is not None
+
+    # Subsequent park must see ZERO phantom unread mentions and ZERO spurious follow-up tail wake
+    park_res = bus.roster_park(conn, sid, "ver_f", next_state="waiting")
+    assert park_res["unread_mentions"] == []
+
+
+def test_wave_d1_bug_g_dev_null_allow_and_sleep_execute_code_iron_wall(v71_env):
+    _, _, conn, ctx = v71_env
+    sid = "sw_bugg"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_g", tier="B", vision_anchor="Iron Wall Polish", scope_id=sid)
+    bus.roster_upsert(conn, sid, "coord_g", role_name="coordinator", role_profile="coordinator", parent_session="prim_g")
+    bus.roster_upsert(conn, sid, "ver_g", role_name="verifier", role_profile="verifier", parent_session="coord_g")
+
+    # 1. Read-only /dev/null, $null, NUL redirects are ALLOWED for both Primary (with team) and @verifier
+    for caller in ("prim_g", "ver_g"):
+        for cmd in ("ls -la src 2>/dev/null", "git status 2> $null", "dir src 2> NUL"):
+            assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": cmd}, session_id=caller) is None, (caller, cmd)
+
+    # Unsafe redirects stay BLOCKED
+    for caller in ("prim_g", "ver_g"):
+        for bad_cmd in ("ls > /dev/nullfoo", "echo hi > out.txt"):
+            blk = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": bad_cmd}, session_id=caller)
+            assert isinstance(blk, dict) and blk.get("action") == "block", (caller, bad_cmd)
+
+    # 2. Primary Iron Wall blocks sleep, Start-Sleep, and execute_code when team exists
+    for blocked_tool, blocked_args in (
+        ("terminal", {"command": "sleep 45; ls -la"}),
+        ("terminal", {"command": "Start-Sleep 30"}),
+        ("execute_code", {"code": "open('hack.txt','w').write('x')"}),
+    ):
+        blk = ctx.hooks["pre_tool_call"](tool_name=blocked_tool, args=blocked_args, session_id="prim_g")
+        assert isinstance(blk, dict) and blk.get("action") == "block", (blocked_tool, blocked_args)
