@@ -57,7 +57,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "7.2.0"
+VERSION = "7.2.1"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -176,6 +176,34 @@ _TEST_CMD_RE = re.compile(
 _SWARM_NOTICE_KV_RE = re.compile(r"^\[swarm-notice\s+([^\]]+)\]", re.IGNORECASE)
 _ESC_NOTICE_RE = re.compile(r"^\[Escalation\s+step=(\d+)\s+#(\d+)\]", re.IGNORECASE)
 _SENDER_NOTICE_RE = re.compile(r"^\[[A-Za-z0-9_.:@-]{1,40}\s+#(\d+)\]")
+_SCOPE_READY_RE = re.compile(r"^\[Scope\s+Ready\]", re.IGNORECASE)
+_SKILL_SWARM_INVOKED_RE = re.compile(
+    r"""(?:\bThe user has invoked the ["']swarm["'] skill\b|^/swarm(?:\s|$))""",
+    re.IGNORECASE,
+)
+_SWARM_STATUS_CMD_RE = re.compile(r"^/swarm(?:-status|\s+(?:status|stop)\b)", re.IGNORECASE)
+_OPT_IN_NEGATION_RE = re.compile(
+    r"\b(?:don't|do\s+not|didn't|did\s+not|never|not|without|no|stop|cancel|disable|avoid|skip)\s+(?:\w+\s+){0,3}swarm\b",
+    re.IGNORECASE,
+)
+_OPT_IN_QUESTION_RE = re.compile(
+    r"\b(?:why\s+(?:did|was|is|would|are)|how\s+(?:did|does|do)|what\s+(?:is|was|did)|unexpected|unprompted|accidentally|hijack)\b[^?\n]{0,80}\bswarm\b",
+    re.IGNORECASE,
+)
+_OPT_IN_LAUNCH_RE = re.compile(
+    r"(?:"
+    r"\b(?:use|start|launch|run|create|spin\s+up|open|invoke|activate|trigger|deploy)\s+"
+    r"(?:a\s+|the\s+|an\s+)?(?:hermes[- ]?)?swarm\b"
+    r"|\b(?:with|via|using|as)\s+(?:a\s+|the\s+)?(?:hermes[- ]?)?swarm\b"
+    r"|\bswarm\s+(?:this|it|them|the\s+(?:task|project|repo|app|codebase)|our\s+agents|a\s+team)\b"
+    r")",
+    re.IGNORECASE,
+)
+_OPT_IN_BLOCK_MSG = (
+    "[swarm] Blocked unprompted swarm launch: the user did not invoke /swarm or explicitly ask for a swarm "
+    "in this session. Answer the user directly using your normal tools (or delegate_task if requested) and "
+    "never start a swarm unprompted."
+)
 _TOUCH_DEBOUNCE_SECONDS = 30.0
 _GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
 _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -269,6 +297,106 @@ LIVE_TELEMETRY: dict[tuple[str, int, str], dict[str, Any]] = {}
 LIVE_ACTIVITY_LOCK = threading.Lock()
 LIVE_ACTIVITY: dict[str, dict[str, Any]] = {}
 _LIVE_REV: int = 0
+
+_OPT_IN_LOCK = threading.Lock()
+_LIVE_LLM_SESSIONS: OrderedDict[str, float] = OrderedDict()
+_SWARM_OPT_IN_SESSIONS: OrderedDict[str, float] = OrderedDict()
+
+
+def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
+    raw = _coerce_text(text, 4000).strip()
+    if not raw:
+        return False
+    if _SWARM_STATUS_CMD_RE.match(raw):
+        return False
+    if raw.startswith("[swarm] Start an autonomous"):
+        return True
+    if _SKILL_SWARM_INVOKED_RE.search(raw):
+        return True
+    if _OPT_IN_NEGATION_RE.search(raw) or _OPT_IN_QUESTION_RE.search(raw):
+        return False
+    return bool(_OPT_IN_LAUNCH_RE.search(raw))
+
+
+def mark_swarm_opt_in(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _OPT_IN_LOCK:
+        _SWARM_OPT_IN_SESSIONS[sid] = now
+        _SWARM_OPT_IN_SESSIONS.move_to_end(sid)
+        while len(_SWARM_OPT_IN_SESSIONS) > _TELEMETRY_CAP:
+            _SWARM_OPT_IN_SESSIONS.popitem(last=False)
+
+
+def _record_live_llm_session(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _OPT_IN_LOCK:
+        _LIVE_LLM_SESSIONS[sid] = now
+        _LIVE_LLM_SESSIONS.move_to_end(sid)
+        while len(_LIVE_LLM_SESSIONS) > _TELEMETRY_CAP:
+            _LIVE_LLM_SESSIONS.popitem(last=False)
+
+
+def _is_explicit_swarm_scope(conn: Any, scope: Mapping[str, Any] | None) -> bool:
+    if not scope:
+        return False
+    sc_id = str(scope.get("scope_id") or "").strip().lower()
+    root_id = str(scope.get("root_swarm_id") or "").strip().lower()
+    if sc_id.startswith(("sw-", "sw_")) or root_id.startswith(("sw-", "sw_")):
+        return True
+    raw_spec = scope.get("loop_spec_json")
+    try:
+        spec = json.loads(raw_spec) if isinstance(raw_spec, str) and raw_spec.strip() else (raw_spec if isinstance(raw_spec, Mapping) else {})
+    except Exception:
+        spec = {}
+    if isinstance(spec, Mapping) and spec.get("opt_in"):
+        return True
+    try:
+        has_step = conn.execute("SELECT 1 FROM steps WHERE scope_id=? LIMIT 1", (str(scope.get("scope_id") or ""),)).fetchone() is not None
+        if has_step:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_swarm_opt_in_allowed(
+    session_id: str,
+    args: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Enforce Layer-3 opt-in gate: block unprompted hive_scope(open) in live non-opted-in sessions."""
+    payload = _args_dict(args)
+    if str(payload.get("parent_scope_id") or "").strip():
+        return True, ""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return True, ""
+    with _OPT_IN_LOCK:
+        is_live = sid in _LIVE_LLM_SESSIONS
+        opted_in = sid in _SWARM_OPT_IN_SESSIONS
+    if not is_live or opted_in:
+        return True, ""
+    conn = _open()
+    if conn is not None:
+        try:
+            sc_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
+            if sc_id:
+                sc = _scope_get(conn, sc_id)
+                if (
+                    sc is not None
+                    and str(sc.get("state") or "") == "open"
+                    and not sc.get("closed_ts")
+                    and _is_explicit_swarm_scope(conn, sc)
+                ):
+                    return True, ""
+        finally:
+            _close_conn(conn)
+    return False, _OPT_IN_BLOCK_MSG
 
 
 def _bump_live_rev() -> int:
@@ -1369,6 +1497,7 @@ def _on_subagent_start(
 
         scope_id = str(kwargs.get("scope_id") or "")
         target_step_id: int | None = tagged_step_id if (scope_id and tagged_scope == scope_id) else None
+        sub_registered = False
         if not scope_id and tagged_scope and _scope_get(conn, tagged_scope) is not None:
             scope_id = tagged_scope
             target_step_id = tagged_step_id
@@ -1382,6 +1511,7 @@ def _on_subagent_start(
                 ).fetchone()
                 if r_sub is not None:
                     scope_id = str(r_sub["scope_id"])
+                    sub_registered = True
             except Exception:
                 pass
         if not scope_id and sub_id_str:
@@ -1393,25 +1523,14 @@ def _on_subagent_start(
                 if sub_row is not None:
                     scope_id = str(sub_row["scope_id"])
                     target_step_id = int(sub_row["step_id"])
+                    sub_registered = True
             except Exception:
                 pass
         if not scope_id:
             scope_id = _resolve_scope_for_session(conn, parent_sid, prefer_owned=True) or ""
+        # Layer-1 Opt-In Isolation: NEVER auto-open a scope on vanilla delegate_task!
         if not scope_id:
-            route_key = _session_env_key()
-            opened = _bus.scope_open(
-                conn,
-                root_swarm_id=parent_sid,
-                parent_scope_id=None,
-                parent_step_id=0,
-                owner_session=parent_sid,
-                tier="B",
-                vision_anchor={"goal": goal},
-                plan_json={},
-                loop_spec={"owner_route_key": route_key} if route_key else {},
-                max_members=0,
-            )
-            scope_id = str(opened["scope_id"]) if isinstance(opened, Mapping) else str(opened)
+            return
 
         declared = str(child_role or "").strip()
 
@@ -1426,8 +1545,42 @@ def _on_subagent_start(
                 ).fetchone()
                 if r_row is not None:
                     existing_member = dict(r_row)
+                    sub_registered = True
             except Exception:
                 existing_member = None
+        if existing_member is None and not sub_registered and sub_id_str:
+            try:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM steps WHERE scope_id=? AND subagent_id=? LIMIT 1",
+                        (scope_id, sub_id_str),
+                    ).fetchone()
+                    is not None
+                ):
+                    sub_registered = True
+            except Exception:
+                pass
+        pending_placeholder = False
+        if existing_member is None and not tagged_scope and not target_step_id and not sub_registered and declared:
+            try:
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM roster WHERE scope_id=? AND state='spawning' AND lower(role_name)=lower(?) LIMIT 1",
+                        (scope_id, declared),
+                    ).fetchone()
+                    is not None
+                    or conn.execute(
+                        "SELECT 1 FROM steps WHERE scope_id=? AND status='pending' AND lower(name)=lower(?) LIMIT 1",
+                        (scope_id, declared),
+                    ).fetchone()
+                    is not None
+                ):
+                    pending_placeholder = True
+            except Exception:
+                pass
+        # Never hijack an untracked vanilla delegate_task child into roster/steps!
+        if not (tagged_scope or existing_member is not None or target_step_id or sub_registered or pending_placeholder):
+            return
 
         step: dict[str, Any] | None = None
         cas_fn = getattr(_bus, "step_claim_cas", None)
@@ -2062,7 +2215,16 @@ def _on_pre_tool_call(
                     ),
                 }
 
-        # 2. Uniformly skip write/claim gates for ALL hive_* tools
+        # 2. Layer-3 Opt-In Gate for hive_scope(open) / hive_spawn (direct or tool_call-wrapped),
+        #    then uniformly skip write/claim gates for ALL hive_* tools.
+        u_name, u_args = _unwrap_tool_call(tool_name, args)
+        if session_id and u_name in ("hive_scope", "hive_spawn"):
+            act = str(u_args.get("action") or "").strip().lower()
+            if (u_name == "hive_scope" and act == "open") or u_name == "hive_spawn":
+                allowed, reason = is_swarm_opt_in_allowed(session_id, u_args)
+                if not allowed:
+                    return {"action": "block", "message": reason}
+
         if tool_name.startswith("hive_"):
             return None
 
@@ -2091,7 +2253,7 @@ def _on_pre_tool_call(
             if not scope_id:
                 return None
             scope = _scope_get(conn, scope_id)
-            if scope and str(scope.get("state") or "open") == "closed":
+            if scope and (str(scope.get("state") or "open") in ("closing", "closed") or scope.get("closed_ts")):
                 return None
 
             member = _roster_row(conn, scope_id, session_id)
@@ -2128,10 +2290,11 @@ def _on_pre_tool_call(
                     }
                 return None
 
-            # 3b. Primary Iron Wall: once a coordinator/team is spawned, Primary holds the user's vision ONLY.
+            # 3b. Primary Iron Wall: once an explicit swarm has a live coordinator/team, Primary holds vision ONLY.
             if is_owner:
                 has_team = (
-                    conn.execute(
+                    _is_explicit_swarm_scope(conn, scope)
+                    and conn.execute(
                         "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' LIMIT 1",
                         (scope_id,),
                     ).fetchone()
@@ -2656,6 +2819,8 @@ def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int] | None:
     m_snd = _SENDER_NOTICE_RE.match(text)
     if m_snd:
         return "", int(m_snd.group(1)), 0
+    if _SCOPE_READY_RE.match(text):
+        return "", 0, 0
     return None
 
 
@@ -2735,6 +2900,19 @@ def _on_pre_llm_call(
                 return {"action": "block", "message": stale_reason}
 
             if str(platform or "").strip().lower() != "subagent":
+                if "user_message" in kwargs:
+                    _record_live_llm_session(session_id)
+                    user_msg = kwargs.get("user_message")
+                    if _is_explicit_swarm_opt_in_message(user_msg):
+                        mark_swarm_opt_in(session_id)
+                    else:
+                        hist = kwargs.get("conversation_history")
+                        if isinstance(hist, (list, tuple)):
+                            for msg in hist[-40:]:
+                                if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
+                                    if _is_explicit_swarm_opt_in_message(msg.get("content")):
+                                        mark_swarm_opt_in(session_id)
+                                        break
                 try:
                     owned = conn.execute(
                         "SELECT DISTINCT root_swarm_id FROM scopes WHERE owner_session=? AND state='open'",
@@ -2751,7 +2929,11 @@ def _on_pre_llm_call(
 
             scope_id = _resolve_scope_for_session(conn, session_id)
             if scope_id:
-                _set_live_activity(session_id, kind="thinking", label="Thinking…", tool="")
+                sc_open = _scope_get(conn, scope_id)
+                if sc_open and str(sc_open.get("state") or "") == "open" and not sc_open.get("closed_ts") and _is_explicit_swarm_scope(conn, sc_open):
+                    if str(platform or "").strip().lower() != "subagent":
+                        mark_swarm_opt_in(session_id)
+                    _set_live_activity(session_id, kind="thinking", label="Thinking…", tool="")
 
             if rearmed:
                 return {"context": rearmed}
@@ -3152,7 +3334,7 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
 # ── System prompt section & DelegationProvider ───────────────────────────────
 
 _ROOT_PROMPT_PREFIX = (
-    "hermes-swarm v7.1 — Persistent Domain Teammates via 8 `hive_*` tools "
+    "hermes-swarm v7.2 — OPT-IN ONLY Persistent Domain Teammates via 8 `hive_*` tools "
     "(`hive_scope`, `hive_spawn`, `hive_wake`, `hive_submit`, `hive_escalate`, "
     "`hive_inbox`, `hive_post`, `hive_claim`; see `hermes-swarm:swarm-cooperation`).\n"
     "Primary Iron Wall (you represent the user's vision ONLY — NEVER run mkdir, write contracts/code/docs/tests, "
@@ -3162,18 +3344,37 @@ _ROOT_PROMPT_PREFIX = (
     "with the user's full vision.\n"
     "2) `@coordinator` owns architecture, contracts, scaffolding, staffing (`@briefer` + 3-6 persistent "
     "`coder`/`documenter`/`verifier` teammates), and QA; teammates park in `waiting` ($0 tokens) and wake on `@mention`.\n"
-    "3) Wait with `hive_wake(target='*', action='wait', timeout_s=60)`, interrupt user ONLY via `to='human'` "
-    "for vision/approvals, and finish with `hive_scope(action='close')`."
+    "3) End your turn cleanly at $0 tokens (never poll `hive_wake(wait)` or shell `sleep`); you auto-wake on "
+    "`@coordinator` `[done]` or escalations. Close with `hive_scope(action='close')`."
 )
 
 
 def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
-    """Frozen root/lead prompt prefix; empty for subagent leaves (zero standing bloat)."""
+    """v7.2 opt-in prompt prefix: empty for subagents and all non-swarm sessions."""
     if not isinstance(session_info, Mapping):
         return ""
     if str(session_info.get("platform") or "").strip().lower() == "subagent":
         return ""
-    return _ROOT_PROMPT_PREFIX
+    sid = str(session_info.get("session_id") or "").strip()
+    if not sid:
+        return ""
+    conn = _open()
+    if conn is None:
+        return ""
+    try:
+        scope_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
+        if not scope_id:
+            return ""
+        scope = _scope_get(conn, scope_id)
+        if not scope or str(scope.get("state") or "") != "open" or scope.get("closed_ts"):
+            return ""
+        if not _is_explicit_swarm_scope(conn, scope):
+            return ""
+        return _ROOT_PROMPT_PREFIX
+    except Exception:
+        return ""
+    finally:
+        _close_conn(conn)
 
 
 def _register_delegation_provider(ctx: Any) -> None:
@@ -3236,7 +3437,7 @@ def _register_delegation_provider(ctx: Any) -> None:
 # ── /swarm command UX ────────────────────────────────────────────────────────
 
 _SWARM_USAGE = (
-    "hermes-swarm v7.1 usage:\n"
+    "hermes-swarm v7.2 usage:\n"
     "  /swarm <goal>           — start a swarm cleanly in chat (native /swarm skill)\n"
     "  /swarm-status           — show THIS session's scope (steps, roster, claims, messages)\n"
     "  /swarm-status <scope>   — show another scope by id\n"
@@ -3244,14 +3445,14 @@ _SWARM_USAGE = (
 )
 
 _SWARM_LAUNCH_TEXT = (
-    "[swarm] Start an autonomous v7.1 persistent-teammates swarm immediately for {target}. "
+    "[swarm] Start an autonomous v7.2 persistent-teammates swarm immediately for {target}. "
     "Primary Iron Wall: you represent the user's vision ONLY — BEFORE any mkdir/file write/test/server, "
     "load `hermes-swarm:swarm-cooperation`, call `hive_scope(action='open', ...)`, and IMMEDIATELY spawn "
     "`@coordinator` (`hive_spawn(name='coordinator', role_profile='coordinator', ...)`) with the full vision. "
     "`@coordinator` owns contracts, scaffolding, optional `Briefer` + 3-6 persistent domain owners, and QA; "
     "teammates park in `waiting` and wake on `@mention` via `hive_post` (never spawn `*-patcher` clones; "
-    "keep worker bugs internal — human is for vision/approvals only). Wait with "
-    "`hive_wake(target='*', action='wait', timeout_s=60)`, then close with `hive_scope(action='close')`."
+    "keep worker bugs internal — human is for vision/approvals only). End your turn cleanly at $0 tokens "
+    "instead of polling `hive_wake(wait)`, then close with `hive_scope(action='close')`."
 )
 
 

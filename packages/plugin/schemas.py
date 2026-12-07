@@ -10,8 +10,8 @@ TOOLSET_MANAGE = "swarm-manage"
 HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
-        "Submit deliverable or verifier verdict, mark step done, and park cleanly in waiting ($0 tokens). "
-        "Verifiers pass verdict ('PASS'|'FAIL') with evidence_refs."
+        "Active swarm only: submit deliverable or verifier verdict ('PASS'|'FAIL'), "
+        "mark step done, and park in waiting ($0 tokens)."
     ),
     "parameters": {
         "type": "object",
@@ -30,17 +30,17 @@ HIVE_SUBMIT = {
 
 HIVE_ESCALATE = {
     "name": "hive_escalate",
-    "description": "Route blocker: worker->@coordinator, coordinator->@primary; to='human' ONLY from @primary. Supports resolve/list.",
+    "description": "Active swarm only: route blocker (worker->@coordinator, coord->@primary; to='human' root-owner only).",
     "parameters": {
         "type": "object",
         "properties": {
             "action": {"type": "string", "description": "open | resolve | up | list (default open)."},
             "question": {"type": "string", "description": "Decision needed (for open)."},
-            "tried": {"type": "string", "description": "Approaches already attempted."},
+            "tried": {"type": "string", "description": "Approaches tried."},
             "answer": {"type": "string", "description": "Decision text (for resolve)."},
-            "to": {"type": "string", "description": "Target ('coordinator'|'primary'|'human'; 'human' root-owner only)."},
-            "step_id": {"type": "integer", "description": "Step id (defaults to active step)."},
-            "scope_id": {"type": "string", "description": "Explicit scope id."},
+            "to": {"type": "string", "description": "'coordinator' | 'primary' | 'human' (root-owner only)."},
+            "step_id": {"type": "integer", "description": "Step id."},
+            "scope_id": {"type": "string", "description": "Scope id."},
         },
         "required": ["action"],
     },
@@ -48,14 +48,14 @@ HIVE_ESCALATE = {
 
 HIVE_INBOX = {
     "name": "hive_inbox",
-    "description": "Read bounded messages for your session in a scope (advances only the read channel cursor).",
+    "description": "Active swarm only: read bounded scope messages (advances read cursor).",
     "parameters": {
         "type": "object",
         "properties": {
-            "scope_id": {"type": "string", "description": "Explicit scope id."},
-            "channel": {"type": "string", "description": "Channel filter (default 'main'; '*' for all)."},
+            "scope_id": {"type": "string", "description": "Scope id."},
+            "channel": {"type": "string", "description": "Channel filter (default 'main'; '*' all)."},
             "limit": {"type": "integer", "description": "Max messages (1-25, default 10)."},
-            "since_seq": {"type": "integer", "description": "Read after this seq."},
+            "since_seq": {"type": "integer", "description": "Read after seq."},
             "advance": {"type": "boolean", "description": "Advance read cursor (default true)."},
         },
         "required": [],
@@ -64,15 +64,15 @@ HIVE_INBOX = {
 
 HIVE_POST = {
     "name": "hive_post",
-    "description": "Post to board. @name wakes parked teammates or steers active ones; @all queues unread without waking.",
+    "description": "Active swarm only: post to board. @name wakes parked teammates or steers active ones; @all queues unread.",
     "parameters": {
         "type": "object",
         "properties": {
-            "body": {"type": "string", "description": "Message body (<=2000 chars)."},
+            "body": {"type": "string", "description": "Message body (<=6000 chars)."},
             "kind": {"type": "string", "description": "info | need_decision | verdict | steer (default info)."},
             "to": {"type": "string", "description": "Addressee: name, session id, owner, or all."},
-            "channel": {"type": "string", "description": "Topic channel (default 'main')."},
-            "scope_id": {"type": "string", "description": "Explicit scope id."},
+            "channel": {"type": "string", "description": "Channel (default 'main')."},
+            "scope_id": {"type": "string", "description": "Scope id."},
         },
         "required": ["body"],
     },
@@ -80,14 +80,14 @@ HIVE_POST = {
 
 HIVE_CLAIM = {
     "name": "hive_claim",
-    "description": "Claim, release, or list exclusive file/resource leases in a scope.",
+    "description": "Active swarm only: claim, release, or list exclusive leases in a scope.",
     "parameters": {
         "type": "object",
         "properties": {
             "action": {"type": "string", "description": "claim | release | list."},
-            "item": {"type": "string", "description": "Path or resource key (for claim/release)."},
-            "ttl": {"type": "integer", "description": "Lease TTL seconds (default 600, max 3600)."},
-            "scope_id": {"type": "string", "description": "Explicit scope id."},
+            "item": {"type": "string", "description": "Path/resource key."},
+            "ttl": {"type": "integer", "description": "TTL seconds (default 600, max 3600)."},
+            "scope_id": {"type": "string", "description": "Scope id."},
         },
         "required": ["action"],
     },
@@ -95,7 +95,10 @@ HIVE_CLAIM = {
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": "Manage scope: open (Tier A/B/C), plan (optional steps), status (O(k)), or close.",
+    "description": (
+        "OPT-IN ONLY: Use ONLY when user invoked /swarm, asked for a swarm, or has an active swarm "
+        "(NEVER unprompted for normal questions/research/delegate_task). Manage scope: open (A/B/C), plan, status, close."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -123,7 +126,10 @@ HIVE_SCOPE = {
 
 HIVE_SPAWN = {
     "name": "hive_spawn",
-    "description": "Find-or-Spawn persistent teammate (@name). Reuses/wakes existing @name; never clone *-patcher bots. ephemeral=false default.",
+    "description": (
+        "OPT-IN ONLY: Use ONLY inside /swarm or an active swarm (NEVER unprompted). "
+        "Find-or-Spawn persistent teammate (@name); ephemeral=false default."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -152,15 +158,15 @@ HIVE_SPAWN = {
 
 HIVE_WAKE = {
     "name": "hive_wake",
-    "description": "Control or wait on a teammate: wait, wake (resume parked), steer, cancel, or retire.",
+    "description": "Active swarm only: wait, wake, steer, cancel, or retire a teammate.",
     "parameters": {
         "type": "object",
         "properties": {
-            "target": {"type": "string", "description": "Member name, child_session, step_id, or '*' for wait."},
-            "action": {"type": "string", "description": "wait | wake | steer | cancel | retire (continue=wake)."},
+            "target": {"type": "string", "description": "Member name, session, step_id, or '*' for wait."},
+            "action": {"type": "string", "description": "wait | wake | steer | cancel | retire."},
             "message": {"type": "string", "description": "Instruction or reason."},
-            "timeout_s": {"type": "integer", "description": "For wait: timeout seconds (1-60, default 30)."},
-            "scope_id": {"type": "string", "description": "Explicit scope id."},
+            "timeout_s": {"type": "integer", "description": "For wait: seconds (1-60, default 30)."},
+            "scope_id": {"type": "string", "description": "Scope id."},
         },
         "required": ["target", "action"],
     },

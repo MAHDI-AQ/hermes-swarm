@@ -7,6 +7,7 @@ api_request_error, pre_verify, subagent_stop) -> hive_submit -> board_state & pl
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -233,11 +234,15 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         assert "hive_scope" not in leaf_pkt and "hive_spawn" not in leaf_pkt
         assert len(leaf_pkt) // 4 <= 1200
 
-        # Root vs subagent prompt section
-        root_sec = init._system_prompt_section({"platform": "desktop"})
+        # Root vs subagent prompt section (v7.2.1 strict opt-in: empty unless session owns/belongs to open sw-* scope)
+        assert init._system_prompt_section({"platform": "desktop"}) == ""
+        assert init._system_prompt_section({"platform": "desktop", "session_id": "innocent_no_swarm"}) == ""
+        root_sec = init._system_prompt_section({"platform": "desktop", "session_id": "sess_primary_prompts"})
         assert root_sec and len(root_sec) <= 1200
         assert "primary" in root_sec.lower() and "@coordinator" in root_sec.lower() and "@briefer" in root_sec.lower()
-        assert init._system_prompt_section({"platform": "subagent"}) == ""
+        assert "end your turn cleanly" in root_sec.lower()
+        assert not re.search(r"\b(?:CEO|CTO)\b", root_sec)
+        assert init._system_prompt_section({"platform": "subagent", "session_id": "sess_primary_prompts"}) == ""
 
         # /swarm-status utility command: help prints usage; colon ref inspects scope status without injecting
         ctx = FakePluginContext()

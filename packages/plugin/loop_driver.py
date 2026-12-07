@@ -3404,7 +3404,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             str(scope.get("root_swarm_id") or scope_id),
             str(target_scope),
             str(scope.get("owner_session") or ""),
-            f"[Scope Ready] {digest}",
+            f"[swarm-notice scope={scope_id} kind=scope_ready] [Scope Ready] {digest}",
             ctx=ctx,
             audience="primary" if not scope.get("parent_scope_id") else "coordinator",
         )

@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -1135,6 +1136,17 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                     return _fail(f"parent_scope_id {parent_scope_id!r} not found")
                 root_swarm_id = str(parent_scope.get("root_swarm_id") or parent_scope_id)
             else:
+                pkg = sys.modules.get(__package__) if __package__ else None
+                if pkg is None:
+                    pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin")
+                gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
+                if callable(gate_fn):
+                    allowed, gate_reason = gate_fn(session_id, args)
+                    if not allowed:
+                        return _fail(
+                            gate_reason
+                            or "Swarm launch blocked: user did not invoke /swarm or explicitly request a swarm."
+                        )
                 root_swarm_id = _text(args.get("scope_id"), "scope_id").strip() or f"sw-{uuid.uuid4().hex[:10]}"
 
             vision_anchor = {
@@ -1146,6 +1158,8 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             parent_step_id = _int(args.get("parent_step_id"), 0, low=0) or None
 
             loop_spec: dict[str, Any] = {"tier": tier}
+            if not parent_scope_id:
+                loop_spec["opt_in"] = True
             route_key = _current_session_key()
             if route_key:
                 loop_spec["owner_route_key"] = route_key

@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "7.2.0"
-description: Persistent-teammate multi-agent orchestration for Hermes — adaptive topologies (Tier A/B/C), Antigravity-style @mention auto-wakeup with full session resume, 3-tier escalations, atomic SQLite claims & evidence gates, live WebSocket activity telemetry, and KV-cache-safe messaging across 8 flat hive_* tools.
+version: "7.2.1"
+description: OPT-IN ONLY persistent-teammate multi-agent orchestration for Hermes — activates strictly when the user invokes /swarm or explicitly asks for a swarm (dormant in normal sessions); adaptive topologies (Tier A/B/C), @mention auto-wakeup with full session resume, 3-tier escalations, atomic SQLite claims & evidence gates, and live WebSocket telemetry across 8 flat hive_* tools.
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone

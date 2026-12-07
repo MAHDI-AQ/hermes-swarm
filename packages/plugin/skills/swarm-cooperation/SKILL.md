@@ -1,11 +1,13 @@
 ---
 name: swarm-cooperation
-version: "7.2.0"
-description: "Persistent-teammate orchestration guide for hermes-swarm v7.2 — Primary Iron Wall, Zero-Token Turn-End, adaptive Tier A/B/C topologies, contract-first staffing, and @mention auto-wakeup."
+version: "7.2.1"
+description: "OPT-IN ONLY orchestration guide for hermes-swarm v7.2 — activate ONLY when the user explicitly invokes /swarm or explicitly asks to run a swarm. NEVER use unprompted for normal questions, research, or plain delegate_task requests."
 license: MIT
 ---
 
 # Swarm Cooperation (v7.2 Persistent-Teammates Guide)
+
+> **STRICT OPT-IN LAW:** ONLY activate `hermes-swarm` when the user explicitly invoked `/swarm`, explicitly asked to run a swarm, or this session already has an active swarm. For normal questions, research, single-agent coding, or plain `delegate_task` requests, stay completely silent and do **NOT** call `hive_scope` or `hive_spawn`.
 
 `hermes-swarm` runs explicit **scopes** (`scope_id`) with **persistent domain teammates** backed by SQLite (`swarm_bus.db`) and full Hermes session persistence.
 Teammates work, park in **`waiting` ($0 tokens, 0 held threads)** when idle, and **wake up in their exact same conversation** with full history when `@mentioned`.
@@ -14,19 +16,19 @@ Teammates work, park in **`waiting` ($0 tokens, 0 held threads)** when idle, and
 
 ## 1. The Primary Iron Wall & Adaptive Topologies
 
-**Primary = user's vision partner ONLY.** On every multi-file project (or `/swarm <vision>`):
+**Primary = user's vision partner ONLY.** When the user explicitly invokes `/swarm <vision>` (or explicitly asks to run a swarm):
 1. Primary opens the root scope (`hive_scope(action="open", ...)`) and **immediately spawns `@coordinator`** (`hive_spawn(role_profile="coordinator", name="coordinator", ...)`), then sends one calm status line and **ends its turn immediately ($0 tokens)** — native push wakes Primary when `@coordinator` finishes or escalates (`to="primary"`/`human`).
    - Tool-call JSON shape (always include `"name"` + `"arguments"`): `{"calls":[{"name":"hive_spawn","arguments":{"name":"coordinator","role_profile":"coordinator","objective":"..."}}]}`
 2. **Primary NEVER runs `mkdir`, NEVER writes contracts/code/docs/tests, NEVER runs `http.server`/`browser_exec`/QA, and NEVER spawns leaf workers behind `@coordinator`'s back.**
 3. **`@coordinator` owns 100% of execution:** architecture, contracts (`docs/CONTRACT.md` landed **before** spawning dependent coders), scaffolding, staffing `3–5` persistent domain specialists + a persistent read-only `@verifier`, and closing out verified work.
 
-| Tier | Structure | When to Use | Rituals & Flow |
+| Tier | Structure | When to Use (Opted-In Swarms Only) | Rituals & Flow |
 |---|---|---|---|
-| **Tier A — Trivial Edit** | **Primary** + **1–2 persistent teammates** (`@builder`, `@verifier`) | Single-file / trivial edit only (zero scaffolding, no multi-file architecture) | Primary opens scope, delegates edit + verification, and ends its turn cleanly ($0 tokens) to auto-wake on results. |
-| **Tier B — Standard Project** | **Primary** → **`@coordinator`** + **3–5 persistent domain owners** (`@core`, `@cli`, `@docs`, `@verifier`) | Any multi-file feature or app (`2–5` modules) | `@coordinator` lands `docs/CONTRACT.md` first, staffs 3–5 owners **once** with disjoint `allowed_paths`, **ends its turn cleanly ($0 tokens)** to auto-wake on leaf submits/@mentions, and lets peers collaborate via `@mention`. |
-| **Tier C — Fractal Multi-Team** | **Primary** → **`@coordinator`** → **2–3 Domain Leads** (`@backend-lead`, `@ui-lead`) → **2–4 persistent specialists** each | Large multi-subsystem build (`>5` domains or `2+` independent subsystems) | Each Lead opens a child scope (`parent_scope_id`) with its own local team and `@verifier`. Intra-scope `@mentions` stay isolated; cross-team contracts flow Lead → `@coordinator` → Lead. |
+| **Tier A — Small Opted-In Swarm** | **Primary** + **1–2 persistent teammates** (`@builder`, `@verifier`) | User explicitly invoked `/swarm` / requested a swarm on a small 1-module task | Primary opens scope, delegates edit + verification, and ends its turn cleanly ($0 tokens) to auto-wake on results. |
+| **Tier B — Standard Swarm** | **Primary** → **`@coordinator`** + **3–5 persistent domain owners** (`@core`, `@cli`, `@docs`, `@verifier`) | Opted-in multi-file feature or app (`2–5` modules) | `@coordinator` lands `docs/CONTRACT.md` first, staffs 3–5 owners **once** with disjoint `allowed_paths`, **ends its turn cleanly ($0 tokens)** to auto-wake on leaf submits/@mentions, and lets peers collaborate via `@mention`. |
+| **Tier C — Fractal Multi-Team** | **Primary** → **`@coordinator`** → **2–3 Domain Leads** (`@backend-lead`, `@ui-lead`) → **2–4 persistent specialists** each | Opted-in large multi-subsystem build (`>5` domains or `2+` independent subsystems) | Each Lead opens a child scope (`parent_scope_id`) with its own local team and `@verifier`. Intra-scope `@mentions` stay isolated; cross-team contracts flow Lead → `@coordinator` → Lead. |
 
-**Cold-Start Rule:** If the goal and constraints are clear (or `/swarm <goal>` is explicit), open the scope and start immediately. Ask the human **at most 1 brief vision question** before spawning *only* if `/swarm` was empty, product direction is genuinely ambiguous, or irreversible external actions are involved.
+**Opt-In Cold-Start Rule:** Only AFTER confirming the user invoked `/swarm` or explicitly requested a swarm, open the scope and start immediately. Ask the human **at most 1 brief vision question** before spawning *only* if `/swarm` was empty, product direction is genuinely ambiguous, or irreversible external actions are involved.
 
 ---
 
