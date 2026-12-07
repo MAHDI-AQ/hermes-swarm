@@ -855,17 +855,28 @@ def _tele_signature(tele: dict[str, Any] | None) -> Any:
     if not isinstance(tele, dict) or not tele.get("ok"):
         return None
     t = tele.get("totals") or {}
-    mem_sigs = tuple(
-        (
-            m.get("session"),
-            (m.get("telemetry") or {}).get("calls"),
-            (m.get("telemetry") or {}).get("tool_calls"),
-            (m.get("telemetry") or {}).get("proc"),
-            (m.get("telemetry") or {}).get("cost"),
+    mem_sigs = []
+    for m in tele.get("members") or []:
+        mt = m.get("telemetry") or {}
+        mem_cache = mt.get("cacheHitRate") if mt.get("cacheHitRate") is not None else m.get("cacheHitRate")
+        mem_sigs.append(
+            (
+                m.get("session"),
+                mt.get("calls"),
+                mt.get("tool_calls"),
+                mt.get("proc"),
+                mt.get("cost"),
+                round(float(mem_cache or 0.0), 4),
+            )
         )
-        for m in (tele.get("members") or [])
+    return (
+        t.get("calls"),
+        t.get("tool_calls"),
+        t.get("proc"),
+        t.get("cost"),
+        round(float(t.get("cacheHitRate") or 0.0), 4),
+        tuple(mem_sigs),
     )
-    return (t.get("calls"), t.get("tool_calls"), t.get("proc"), t.get("cost"), mem_sigs)
 
 
 def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[str, Any]:

@@ -26,7 +26,7 @@ const DEFAULT_PLUGIN = resolve(HERE, '..', 'plugin.js')
 
 const args = process.argv.slice(2)
 let pluginPath = DEFAULT_PLUGIN
-let screenshotsDir = null
+let screenshotsDir = process.env.HSW_SHOT_DIR ? resolve(process.env.HSW_SHOT_DIR) : null
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--screenshots' && args[i + 1]) {
     screenshotsDir = resolve(args[++i])
@@ -479,7 +479,17 @@ const HTML_PAGE = `<!doctype html>
   #composer-host {
     width: var(--host-width, 480px);
     max-width: 100%;
-    margin: 24px auto;
+    margin: 72px auto 24px;
+  }
+  /* Faithful replica of Hermes Desktop's blanket reduced-motion kill rule
+     (apps/desktop/src/styles.css:24-33 / main-D_KmFY7t.css) */
+  @media (prefers-reduced-motion: reduce) {
+    *, :before, :after {
+      scroll-behavior: auto !important;
+      transition-duration: .01ms !important;
+      animation-duration: .01ms !important;
+      animation-iteration-count: 1 !important;
+    }
   }
   /* Faithful replica of apps/desktop/src/app/chat/composer/index.tsx:1460,1489 */
   .composer-surface {
@@ -840,8 +850,13 @@ const browser = await chromium.launch({
 })
 
 try {
-  const context = await browser.newContext({ viewport: { width: 1400, height: 960 }, deviceScaleFactor: 1 })
+  const context = await browser.newContext({
+    viewport: { width: 1400, height: 960 },
+    deviceScaleFactor: 1,
+    reducedMotion: 'reduce'
+  })
   const page = await context.newPage()
+  await page.emulateMedia({ reducedMotion: 'reduce' })
 
   const consoleErrors = []
   const pageErrors = []
@@ -854,6 +869,9 @@ try {
 
   await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' })
   await page.waitForFunction(() => Boolean(window.__HSW_TEST))
+
+  const reducedActive = await page.evaluate(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  assertCheck('Chromium reducedMotion media query active (Electron Windows host simulation)', reducedActive)
 
   if (screenshotsDir) mkdirSync(screenshotsDir, { recursive: true })
 
@@ -936,6 +954,12 @@ try {
     '.hsw-foot'
   ]
 
+  // Ultra-narrow 280px collapsed Band overflow check (desktop @container <= 340px compacts telemetry)
+  await page.evaluate(() => window.__HSW_TEST.setWidth(280))
+  await page.waitForTimeout(80)
+  let bandIssues280 = await measureOverflow(['.hsw-root', '.hsw-band'])
+  assertCheck('Overflow [280px] collapsed Band compacts telemetry cleanly', bandIssues280.length === 0, bandIssues280.slice(0, 3).join('; '))
+
   for (const w of WIDTHS) {
     await page.evaluate(px => window.__HSW_TEST.setWidth(px), w)
     await page.waitForTimeout(80)
@@ -1004,64 +1028,143 @@ try {
     await page.getByRole('button', { name: /Clusters/i }).click()
   }
 
-  // ── SUITE 2: Real <AbsorbMetric> Live Motion, Zero Clipping & Repeat Re-Flash ──
+  // ── SUITE 2: Top-Layer WAAPI Arcade Gamification under reducedMotion:'reduce' + .01ms !important CSS ──
   await page.evaluate(() => window.__HSW_TEST.setWidth(760))
   await page.getByRole('tab', { name: /Overview/i }).click()
   await page.waitForSelector('.hsw-foot')
-  await page.waitForTimeout(80)
+  await page.waitForTimeout(100)
 
-  async function sampleAbsorbBurst(targetSelector, patchFn) {
-    const restColor = await page.evaluate(sel => {
-      const val = document.querySelector(`${sel} .hsw-absorb-val`)
-      return val ? getComputedStyle(val).color : ''
+  async function sampleWaapiBurst({ targetSelector, fxKeySubstr = '', durationMs = 1420 }, patchFn) {
+    const before = await page.evaluate(sel => {
+      const val = document.querySelector(`${sel} .hsw-absorb-val`) || document.querySelector(sel)
+      return {
+        restColor: val ? getComputedStyle(val).color : '',
+        startText: val ? val.textContent || '' : ''
+      }
     }, targetSelector)
 
-    const samplingPromise = page.evaluate(sel => {
-      return new Promise(resolveSampling => {
-        const root = document.querySelector(sel)
-        const val = root ? root.querySelector('.hsw-absorb-val') : null
-        const fade = document.querySelector('.composer-fade')
-        const samples = []
-        const t0 = performance.now()
-        let timer = null
-        function step() {
-          const chips = root ? [...root.querySelectorAll('.hsw-absorb-chip')] : []
-          const chipRects = chips.map(c => {
-            const r = c.getBoundingClientRect()
-            const cs = getComputedStyle(c)
-            return {
-              top: r.top,
-              bottom: r.bottom,
-              animName: cs.animationName,
-              playState: cs.animationPlayState
+    const samplingPromise = page.evaluate(
+      ({ sel, keySub, dur }) => {
+        return new Promise(resolveSampling => {
+          const root = document.querySelector(sel)
+          const val = root ? root.querySelector('.hsw-absorb-val') || root : null
+          const fade = document.querySelector('.composer-fade')
+          const rows = document.querySelector('.hsw-rows')
+          const band = document.querySelector('.hsw-band')
+          const samples = []
+          const t0 = performance.now()
+          function step() {
+            const layer = document.querySelector('.hsw-fx-layer')
+            const allChips = layer ? [...layer.querySelectorAll('[data-hsw-fx-chip="1"]')] : []
+            const matchingChips = keySub
+              ? allChips.filter(c => (c.getAttribute('data-fx-key') || '').includes(keySub))
+              : allChips
+            const rings = layer ? [...layer.querySelectorAll('[data-hsw-fx-ring="1"]')] : []
+            const chipRects = matchingChips.map(c => {
+              const r = c.getBoundingClientRect()
+              const anims = typeof c.getAnimations === 'function' ? c.getAnimations() : []
+              return {
+                key: c.getAttribute('data-fx-key') || '',
+                text: c.textContent || '',
+                top: r.top,
+                bottom: r.bottom,
+                running: anims.some(a => a.playState === 'running'),
+                animCount: anims.length,
+                inFxLayer: Boolean(layer && layer.contains(c)),
+                inRows: Boolean(rows && rows.contains(c))
+              }
+            })
+            const ringInfo = rings.map(rg => {
+              const anims = typeof rg.getAnimations === 'function' ? rg.getAnimations() : []
+              return {
+                running: anims.some(a => a.playState === 'running'),
+                animCount: anims.length
+              }
+            })
+            const valCs = val ? getComputedStyle(val) : null
+            const valRect = val ? val.getBoundingClientRect() : null
+            const valAnims = val && typeof val.getAnimations === 'function' ? val.getAnimations() : []
+            const fadeRect = fade ? fade.getBoundingClientRect() : null
+            const rowsRect = rows ? rows.getBoundingClientRect() : null
+            const bandRect = band ? band.getBoundingClientRect() : null
+            samples.push({
+              t: Math.round(performance.now() - t0),
+              chipCount: matchingChips.length,
+              allChipCount: allChips.length,
+              ringCount: rings.length,
+              ringRunning: ringInfo.some(r => r.running),
+              layerChildren: layer ? layer.childElementCount : 0,
+              chipRects,
+              valTop: valRect ? valRect.top : null,
+              valText: val ? val.textContent || '' : '',
+              valColor: valCs ? valCs.color : '',
+              valAnimCount: valAnims.length,
+              valAnimRunning: valAnims.some(a => a.playState === 'running'),
+              hasImpClass: root ? /is-imp-/.test(root.className) : false,
+              fadeTop: fadeRect ? fadeRect.top : null,
+              fadeBottom: fadeRect ? fadeRect.bottom : null,
+              rowsTop: rowsRect ? rowsRect.top : null,
+              bandTop: bandRect ? bandRect.top : null
+            })
+            if (performance.now() - t0 < dur) {
+              setTimeout(step, 30)
+            } else {
+              resolveSampling(samples)
             }
-          })
-          const valCs = val ? getComputedStyle(val) : null
-          const valRect = val ? val.getBoundingClientRect() : null
-          const fadeRect = fade ? fade.getBoundingClientRect() : null
-          samples.push({
-            t: Math.round(performance.now() - t0),
-            chipCount: chips.length,
-            chipRects,
-            valTop: valRect ? valRect.top : null,
-            valColor: valCs ? valCs.color : '',
-            hasImpClass: root ? /is-imp-/.test(root.className) : false,
-            fadeTop: fadeRect ? fadeRect.top : null,
-            fadeBottom: fadeRect ? fadeRect.bottom : null
-          })
-          if (performance.now() - t0 < 1250) {
-            timer = setTimeout(step, 35)
-          } else {
-            resolveSampling(samples)
           }
-        }
-        step()
-      })
-    }, targetSelector)
+          step()
+        })
+      },
+      { sel: targetSelector, keySub: fxKeySubstr, dur: durationMs }
+    )
 
     await patchFn()
     const samples = await samplingPromise
-    return { restColor, samples }
+    return { restColor: before.restColor, startText: before.startText, samples }
+  }
+
+  function analyzeBurst(burst) {
+    const spawned = burst.samples.filter(s => s.chipCount > 0)
+    const waapiRunning = spawned.some(s => s.chipRects.some(c => c.running && c.inFxLayer))
+    const apexSamples = spawned.filter(s => s.t >= 140 && s.t <= 480)
+    const minApexTop = apexSamples.length
+      ? Math.min(...apexSamples.flatMap(s => s.chipRects.map(c => c.top)))
+      : spawned.length
+        ? Math.min(...spawned.flatMap(s => s.chipRects.map(c => c.top)))
+        : 0
+    const apexT = apexSamples.length
+      ? apexSamples.reduce((best, s) => {
+          const top = Math.min(...s.chipRects.map(c => c.top))
+          return top < best.top ? { top, t: s.t } : best
+        }, { top: Infinity, t: 220 }).t
+      : 220
+    const diveSamples = spawned.filter(s => s.t > apexT && s.t <= 670)
+    const maxDiveTop = diveSamples.length ? Math.max(...diveSamples.flatMap(s => s.chipRects.map(c => c.top))) : 0
+    const aboveAnchor = spawned.some(s => s.chipRects.some(c => s.valTop !== null && c.top < s.valTop - 8))
+    const impactSamples = burst.samples.filter(s => s.t >= 620)
+    const ringFired = impactSamples.some(s => s.ringCount > 0)
+    const valWaapiFired = impactSamples.some(s => s.valAnimCount > 0)
+    const uniqueTexts = [...new Set(burst.samples.map(s => s.valText).filter(Boolean))]
+    const settled = burst.samples[burst.samples.length - 1]
+    const cleanSettle = Boolean(
+      settled &&
+      settled.layerChildren === 0 &&
+      !settled.hasImpClass &&
+      settled.valColor === burst.restColor
+    )
+    return {
+      spawned,
+      waapiRunning,
+      minApexTop,
+      maxDiveTop,
+      divesIntoCounter: maxDiveTop > minApexTop + 8,
+      aboveAnchor,
+      ringFired,
+      valWaapiFired,
+      uniqueTexts,
+      settled,
+      cleanSettle
+    }
   }
 
   // Locate Footer Tokens AbsorbMetric cleanly via title attribute
@@ -1069,91 +1172,410 @@ try {
   const tokTitleOk = await page.evaluate(sel => Boolean(document.querySelector(sel)), tokSelector)
   assertCheck('AbsorbMetric target selector resolves Footer tokens', tokTitleOk)
 
-  // Patch #1
-  const burst1 = await sampleAbsorbBurst(tokSelector, () =>
-    page.evaluate(
-      ({ st, tel }) => window.__HSW_TEST.pushWs({ type: 'patch', rev: 2, slice_revs: st.slice_revs, data: st, telemetry: tel }),
-      {
-        st: {
-          ...initState,
-          slice_revs: { ...initState.slice_revs, overview: 2, activity: 2 },
-          counts: { active: 4, members: 5, messages: 13 },
-          tree_counts: { active: 4, members: 5 },
-          board_head_seq: 13
-        },
-        tel: makeStressTelemetry(2502, 81964094)
-      }
+  // Consecutive Bursts #1, #2, #3 (verify WAAPI 4-beat choreography, ring, bounce, odometer & zero-leak settle under .01ms CSS override)
+  const burstsSpec = [
+    { label: 'Patch #1', rev: 2, calls: 2502, proc: 81964094, msgs: 13, expectTxt: '81.964M' },
+    { label: 'Patch #2', rev: 3, calls: 2505, proc: 81999094, msgs: 14, expectTxt: '81.999M' },
+    { label: 'Patch #3', rev: 4, calls: 2509, proc: 82041094, msgs: 15, expectTxt: '82.041M' }
+  ]
+  for (const b of burstsSpec) {
+    const burst = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok' }, () =>
+      page.evaluate(
+        ({ st, tel }) => window.__HSW_TEST.pushWs({ type: 'patch', rev: st.rev, slice_revs: st.slice_revs, data: st, telemetry: tel }),
+        {
+          st: {
+            ...initState,
+            rev: b.rev,
+            live_rev: b.rev,
+            slice_revs: { ...initState.slice_revs, overview: b.rev, activity: b.rev },
+            counts: { active: 4, members: 5, messages: b.msgs },
+            tree_counts: { active: 4, members: 5 },
+            board_head_seq: b.msgs
+          },
+          tel: makeStressTelemetry(b.calls, b.proc)
+        }
+      )
+    )
+    const m = analyzeBurst(burst)
+    assertCheck(
+      `WAAPI ${b.label} spawns top-layer chip under reducedMotion:'reduce' + .01ms CSS`,
+      m.spawned.length > 0 && m.waapiRunning && m.aboveAnchor && m.divesIntoCounter,
+      `frames=${m.spawned.length}, apex->dive=${m.minApexTop.toFixed(1)}->${m.maxDiveTop.toFixed(1)}`
+    )
+    assertCheck(
+      `WAAPI ${b.label} Beat 4 triggers ring, counter bounce/glow, odometer (${b.expectTxt}) & zero-leak reset`,
+      m.ringFired && m.valWaapiFired && m.settled?.valText.includes(b.expectTxt) && m.cleanSettle,
+      `texts=${m.uniqueTexts.join('->')}, ring=${m.ringFired}, valAnims=${m.valWaapiFired}, layerEnd=${m.settled?.layerChildren}, rest=${burst.restColor}->${m.settled?.valColor}`
+    )
+  }
+
+  // WorkstreamCard live `telFor` merge + `.hsw-rows` (`overflow-y: auto`) scrollport escape check
+  const wsCardTokSel = '.hsw-ws-card:nth-of-type(2) .hsw-ws-tele .hsw-absorb:last-of-type'
+  const wsBeforeTxt = await page.locator('.hsw-ws-card').nth(1).innerText()
+  const wsBurst = await sampleWaapiBurst({ targetSelector: wsCardTokSel, fxKeySubstr: 'ws-ui:tok' }, () =>
+    page.evaluate(() =>
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 5,
+        telemetry: {
+          ok: true,
+          totals: { tool_calls: 2540, proc: 82104094, cost_usd: 1.89, cacheHitRate: 0.79 },
+          members: [
+            { session: 's-coord', telemetry: { tool_calls: 1248, proc: 64950000 } },
+            { session: 's-phy', telemetry: { tool_calls: 842, proc: 12400000 } },
+            { session: 's-ui', telemetry: { tool_calls: 345, proc: 3745000 } }
+          ]
+        }
+      })
     )
   )
-  const spawned1 = burst1.samples.filter(s => s.chipCount > 0)
-  const animOk1 = spawned1.some(s => s.chipRects.some(c => c.animName !== 'none' && c.playState === 'running'))
-  const aboveAnchor1 = spawned1.some(s => s.chipRects.some(c => s.valTop !== null && c.top < s.valTop))
-  const minChipTop1 = spawned1.length ? Math.min(...spawned1.flatMap(s => s.chipRects.map(c => c.top))) : 0
-  const maxChipTop1 = spawned1.length ? Math.max(...spawned1.flatMap(s => s.chipRects.map(c => c.top))) : 0
-  const flashed1 = burst1.samples.some(s => s.hasImpClass || (s.valColor && s.valColor !== burst1.restColor))
-  const settled1 = burst1.samples[burst1.samples.length - 1]
-  const resetAfter1 = Boolean(settled1 && !settled1.hasImpClass && settled1.valColor === burst1.restColor)
-
-  assertCheck('AbsorbMetric Patch #1 spawns running delta chip', spawned1.length > 0 && animOk1, `frames=${spawned1.length}`)
-  assertCheck('AbsorbMetric Patch #1 dives downward from above anchor', aboveAnchor1 && maxChipTop1 > minChipTop1 + 2, `top=${minChipTop1.toFixed(1)}->${maxChipTop1.toFixed(1)}`)
-  assertCheck('AbsorbMetric Patch #1 flashes impact color then resets to resting color', flashed1 && resetAfter1, `rest=${burst1.restColor}, settled=${settled1 && settled1.valColor}, impEnd=${settled1 && settled1.hasImpClass}`)
-
-  // Patch #2 (verify repeat flash!)
-  const burst2 = await sampleAbsorbBurst(tokSelector, () =>
-    page.evaluate(
-      ({ st, tel }) => window.__HSW_TEST.pushWs({ type: 'patch', rev: 3, slice_revs: st.slice_revs, data: st, telemetry: tel }),
-      {
-        st: {
-          ...initState,
-          slice_revs: { ...initState.slice_revs, overview: 3, activity: 3 },
-          counts: { active: 4, members: 5, messages: 14 },
-          tree_counts: { active: 4, members: 5 },
-          board_head_seq: 14
-        },
-        tel: makeStressTelemetry(2505, 81999094)
-      }
-    )
+  const wsM = analyzeBurst(wsBurst)
+  const wsAfterTxt = await page.locator('.hsw-ws-card').nth(1).innerText()
+  const wsEscapesRows = wsM.spawned.some(s => s.chipRects.some(c => c.inFxLayer && !c.inRows && s.valTop !== null && c.top < s.valTop))
+  assertCheck(
+    'WorkstreamCard merges live /ws telemetry (telFor) & escapes .hsw-rows overflow-y:auto cleanly',
+    !wsBeforeTxt.includes('3.745M') && wsAfterTxt.includes('3.745M') && wsAfterTxt.includes('345 tools') && wsM.waapiRunning && wsEscapesRows && wsM.ringFired,
+    `afterTok=${wsAfterTxt.includes('3.745M')}, afterCalls=${wsAfterTxt.includes('345 tools')}, escapedRows=${wsEscapesRows}`
   )
-  const spawned2 = burst2.samples.filter(s => s.chipCount > 0)
-  const flashed2 = burst2.samples.some(s => s.hasImpClass || (s.valColor && s.valColor !== burst2.restColor))
-  const settled2 = burst2.samples[burst2.samples.length - 1]
-  const resetAfter2 = Boolean(settled2 && !settled2.hasImpClass && settled2.valColor === burst2.restColor)
-  assertCheck('AbsorbMetric Patch #2 spawns chip & re-flashes again', spawned2.length > 0 && flashed2 && resetAfter2, `frames=${spawned2.length}`)
 
-  // Collapsed Band inside composer-fade (`overflow: hidden`) zero-clipping check
+  // Foot StatusPulse WAAPI transition check ('running' -> 'idle' -> 'running')
+  const statusBurst = await sampleWaapiBurst({ targetSelector: '.hsw-foot .hsw-foot-status', durationMs: 1150 }, () =>
+    page.evaluate(st =>
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 6,
+        live_rev: 6,
+        slice_revs: { ...st.slice_revs, overview: 6 },
+        data: {
+          ...st,
+          rev: 6,
+          live_rev: 6,
+          slice_revs: { ...st.slice_revs, overview: 6 },
+          counts: { active: 0, members: 5, messages: 15 },
+          tree_counts: { active: 0, members: 5 },
+          board_head_seq: 15,
+          status: { run_status: 'idle', closed: false }
+        }
+      }),
+    initState)
+  )
+  const statusChanged = statusBurst.samples.some(s => s.valText === 'Idle')
+  const statusRing = statusBurst.samples.some(s => s.ringCount > 0)
+  const statusWaapi = statusBurst.samples.some(s => s.valAnimCount > 0)
+  assertCheck(
+    'Footer StatusPulse fires WAAPI pop + radial ring on run_status transition',
+    statusChanged && statusRing && statusWaapi && statusBurst.samples[statusBurst.samples.length - 1]?.layerChildren === 0,
+    `changed=${statusChanged}, ring=${statusRing}, valAnim=${statusWaapi}`
+  )
+  // Restore active status and let Band odometer + impact settle cleanly before collapsed Band test
+  await page.evaluate(st =>
+    window.__HSW_TEST.pushWs({
+      type: 'patch',
+      rev: 7,
+      live_rev: 7,
+      slice_revs: { ...st.slice_revs, overview: 7 },
+      data: {
+        ...st,
+        rev: 7,
+        live_rev: 7,
+        slice_revs: { ...st.slice_revs, overview: 7 },
+        counts: { active: 4, members: 5, messages: 15 },
+        tree_counts: { active: 4, members: 5 },
+        board_head_seq: 15,
+        status: { run_status: 'running', closed: false }
+      }
+    }),
+  initState)
+  await page.waitForTimeout(1150)
+
+  // Collapsed Band live telemetry counters & top-layer escape ABOVE .composer-fade
   await page.click('.hsw-band')
   await page.waitForSelector('.hsw-panel', { state: 'detached' })
-  const bandSelector = '.hsw-band .hsw-pill.hsw-absorb'
-  const burstBand = await sampleAbsorbBurst(bandSelector, () =>
-    page.evaluate(st => window.__HSW_TEST.pushWs({ type: 'patch', rev: 4, slice_revs: st.slice_revs, data: st }), {
-      ...initState,
-      board_head_seq: 15,
-      live_rev: 4,
-      slice_revs: { ...initState.slice_revs, overview: 4, activity: 4 },
-      counts: { active: 4, members: 5, messages: 15 },
-      tree_counts: { active: 4, members: 5 },
-      viewer: { session: 's-viewer', unread: 5 }
-    })
+  await page.waitForTimeout(80)
+  const bandUiTxt = await page.locator('.hsw-band').innerText()
+  assertCheck(
+    'Collapsed Band displays live active/total, posts, tools, tokens & cache%',
+    bandUiTxt.includes('/5') && bandUiTxt.includes('#15') && bandUiTxt.includes('2,540') && bandUiTxt.includes('82.104M') && bandUiTxt.includes('79%'),
+    `band=${JSON.stringify(bandUiTxt)}`
   )
-  const bandSpawned = burstBand.samples.filter(s => s.chipCount > 0)
-  const bandUnclipped =
-    bandSpawned.length > 0 &&
-    bandSpawned.every(s =>
-      s.chipRects.every(c => (s.fadeTop === null || c.top >= s.fadeTop - 1) && (s.fadeBottom === null || c.bottom <= s.fadeBottom + 1))
-    )
-  assertCheck('AbsorbMetric collapsed Band chips stay unclipped inside composer-fade', bandUnclipped, `frames=${bandSpawned.length}`)
 
-  // ── SUITE 3: Real Volt Cascade Graph Progression (Unclustered Members -> Explicit Clusters) ──
+  const bandTokSel = '.hsw-band .hsw-band-m-tok'
+  const bandBurst = await sampleWaapiBurst({ targetSelector: bandTokSel, fxKeySubstr: 'band:' }, () =>
+    page.evaluate(st =>
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 8,
+        live_rev: 8,
+        slice_revs: { ...st.slice_revs, overview: 8, activity: 8 },
+        data: {
+          ...st,
+          rev: 8,
+          live_rev: 8,
+          slice_revs: { ...st.slice_revs, overview: 8, activity: 8 },
+          counts: { active: 4, members: 5, messages: 16 },
+          tree_counts: { active: 4, members: 5 },
+          board_head_seq: 16,
+          viewer: { session: 's-viewer', unread: 6 }
+        },
+        telemetry: {
+          ok: true,
+          totals: { tool_calls: 2562, proc: 82284094, cost_usd: 1.94, cacheHitRate: 0.81 },
+          members: [
+            { session: 's-coord', telemetry: { tool_calls: 1260, proc: 65080000 } },
+            { session: 's-phy', telemetry: { tool_calls: 850, proc: 12440000 } },
+            { session: 's-ui', telemetry: { tool_calls: 347, proc: 3755000 } }
+          ]
+        }
+      }),
+    initState)
+  )
+  const bandM = analyzeBurst(bandBurst)
+  const bandAboveFade = bandM.spawned.some(s =>
+    s.chipRects.some(c => c.inFxLayer && s.fadeTop !== null && s.bandTop !== null && c.top < s.fadeTop && c.top < s.bandTop)
+  )
+  assertCheck(
+    'Collapsed Band delta chips escape ABOVE .composer-fade (overflow:hidden) & dive cleanly',
+    bandM.waapiRunning && bandAboveFade && bandM.divesIntoCounter && bandM.ringFired && bandM.cleanSettle,
+    `aboveFade=${bandAboveFade}, apex->dive=${bandM.minApexTop.toFixed(1)}->${bandM.maxDiveTop.toFixed(1)}, ring=${bandM.ringFired}, layerEnd=${bandM.settled?.layerChildren}`
+  )
+
+  // Capture crisp visual frame screenshots when HSW_SHOT_DIR or --screenshots is set
+  if (screenshotsDir) {
+    // 1. band-apex.png — Collapsed Band at apex (~260ms into multi-metric WS patch)
+    await page.evaluate(st =>
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 9,
+        live_rev: 9,
+        slice_revs: { ...st.slice_revs, overview: 9, activity: 9 },
+        data: {
+          ...st,
+          rev: 9,
+          live_rev: 9,
+          slice_revs: { ...st.slice_revs, overview: 9, activity: 9 },
+          counts: { active: 5, members: 5, messages: 18 },
+          tree_counts: { active: 5, members: 5 },
+          board_head_seq: 18,
+          viewer: { session: 's-viewer', unread: 8 }
+        },
+        telemetry: {
+          ok: true,
+          totals: { tool_calls: 2588, proc: 82540000, cost_usd: 2.01, cacheHitRate: 0.84 },
+          members: [
+            { session: 's-coord', telemetry: { tool_calls: 1272, proc: 65210000 } },
+            { session: 's-phy', telemetry: { tool_calls: 860, proc: 12550000 } },
+            { session: 's-ui', telemetry: { tool_calls: 351, proc: 3775000 } }
+          ]
+        }
+      }),
+    initState)
+    await page.waitForTimeout(260)
+    const bandBox = await page.locator('#composer-host').boundingBox()
+    if (bandBox) {
+      await page.screenshot({
+        path: join(screenshotsDir, 'band-apex.png'),
+        clip: {
+          x: Math.max(0, bandBox.x - 16),
+          y: Math.max(0, bandBox.y - 56),
+          width: Math.min(1400, bandBox.width + 32),
+          height: bandBox.height + 68
+        }
+      })
+    }
+    await page.waitForTimeout(950)
+  }
+
+  // Re-expand Panel for Footer screenshots + FX / FX Lite toggle & persistence checks
   await page.click('.hsw-band')
   await page.waitForSelector('.hsw-panel')
+  await page.getByRole('tab', { name: /Overview/i }).click()
+  await page.waitForSelector('.hsw-foot')
+  await page.waitForTimeout(100)
+
+  if (screenshotsDir) {
+    // 2. foot-apex.png — Expanded Panel Foot metrics hovering above counters (~260ms)
+    await page.evaluate(st =>
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 10,
+        live_rev: 10,
+        slice_revs: { ...st.slice_revs, overview: 10, activity: 10 },
+        data: {
+          ...st,
+          rev: 10,
+          live_rev: 10,
+          slice_revs: { ...st.slice_revs, overview: 10, activity: 10 },
+          counts: { active: 4, members: 5, messages: 21 },
+          tree_counts: { active: 4, members: 5 },
+          board_head_seq: 21
+        },
+        telemetry: {
+          ok: true,
+          totals: { tool_calls: 2615, proc: 82810000, cost_usd: 2.08, cacheHitRate: 0.87 },
+          members: [
+            { session: 's-coord', telemetry: { tool_calls: 1285, proc: 65350000 } },
+            { session: 's-phy', telemetry: { tool_calls: 870, proc: 12640000 } },
+            { session: 's-ui', telemetry: { tool_calls: 355, proc: 3810000 } }
+          ]
+        }
+      }),
+    initState)
+    await page.waitForTimeout(260)
+    const footBox1 = await page.locator('.hsw-foot').boundingBox()
+    const hostBox1 = await page.locator('#composer-host').boundingBox()
+    if (footBox1 && hostBox1) {
+      await page.screenshot({
+        path: join(screenshotsDir, 'foot-apex.png'),
+        clip: {
+          x: Math.max(0, hostBox1.x - 16),
+          y: Math.max(0, footBox1.y - 96),
+          width: Math.min(1400, hostBox1.width + 32),
+          height: footBox1.height + 128
+        }
+      })
+    }
+    await page.waitForTimeout(950)
+
+    // 3. foot-impact.png — Expanded Panel Foot right at Beat 4 impact (~690ms)
+    await page.evaluate(st =>
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 11,
+        live_rev: 11,
+        slice_revs: { ...st.slice_revs, overview: 11, activity: 11 },
+        data: {
+          ...st,
+          rev: 11,
+          live_rev: 11,
+          slice_revs: { ...st.slice_revs, overview: 11, activity: 11 },
+          counts: { active: 5, members: 5, messages: 24 },
+          tree_counts: { active: 5, members: 5 },
+          board_head_seq: 24
+        },
+        telemetry: {
+          ok: true,
+          totals: { tool_calls: 2642, proc: 83150000, cost_usd: 2.15, cacheHitRate: 0.9 },
+          members: [
+            { session: 's-coord', telemetry: { tool_calls: 1295, proc: 65500000 } },
+            { session: 's-phy', telemetry: { tool_calls: 882, proc: 12780000 } },
+            { session: 's-ui', telemetry: { tool_calls: 360, proc: 3860000 } }
+          ]
+        }
+      }),
+    initState)
+    await page.waitForTimeout(690)
+    const footBox2 = await page.locator('.hsw-foot').boundingBox()
+    const hostBox2 = await page.locator('#composer-host').boundingBox()
+    if (footBox2 && hostBox2) {
+      await page.screenshot({
+        path: join(screenshotsDir, 'foot-impact.png'),
+        clip: {
+          x: Math.max(0, hostBox2.x - 16),
+          y: Math.max(0, footBox2.y - 72),
+          width: Math.min(1400, hostBox2.width + 32),
+          height: footBox2.height + 104
+        }
+      })
+    }
+    await page.waitForTimeout(650)
+  }
+
+  // FX / FX Lite toggle & persistence across page reload
+  const fxBtn = page.locator('.hsw-fx-btn')
+  const fxInitial = await page.evaluate(() => ({
+    attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
+    btn: document.querySelector('.hsw-fx-btn')?.textContent?.trim(),
+    pressed: document.querySelector('.hsw-fx-btn')?.getAttribute('aria-pressed')
+  }))
+  assertCheck('Head defaults to full FX mode', fxInitial.attr === 'full' && fxInitial.btn === 'FX' && fxInitial.pressed === 'true')
+
+  await fxBtn.click()
+  await page.waitForTimeout(60)
+  const fxLiteAfterClick = await page.evaluate(() => ({
+    attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
+    btn: document.querySelector('.hsw-fx-btn')?.textContent?.trim(),
+    pressed: document.querySelector('.hsw-fx-btn')?.getAttribute('aria-pressed'),
+    stored: window.localStorage.getItem('hsw:fxMode')
+  }))
+  assertCheck(
+    'Clicking FX toggles to FX Lite & persists localStorage',
+    fxLiteAfterClick.attr === 'lite' && fxLiteAfterClick.btn === 'FX Lite' && fxLiteAfterClick.pressed === 'false' && fxLiteAfterClick.stored === 'lite'
+  )
+
+  const liteBurst = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok', durationMs: 650 }, () =>
+    page.evaluate(st =>
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 12,
+        live_rev: 12,
+        slice_revs: { ...st.slice_revs, overview: 12, activity: 12 },
+        data: { ...st, rev: 12, live_rev: 12, board_head_seq: 25 },
+        telemetry: { ok: true, totals: { tool_calls: 2660, proc: 83420000, cost_usd: 2.2, cacheHitRate: 0.91 }, members: [] }
+      }),
+    initState)
+  )
+  const liteAnyChip = liteBurst.samples.some(s => s.allChipCount > 0 || s.ringCount > 0)
+  const liteFlashRan = liteBurst.samples.some(s => s.valAnimCount > 0)
+  const liteUpdated = liteBurst.samples[liteBurst.samples.length - 1]?.valText.includes('83.420M')
+  assertCheck(
+    'FX Lite spawns 0 spatial flight chips/rings while preserving non-spatial WAAPI flash + instant value update',
+    !liteAnyChip && liteFlashRan && liteUpdated,
+    `chipsOrRings=${liteAnyChip}, flash=${liteFlashRan}, updated=${liteUpdated}`
+  )
+
+  // Reload page & verify FX Lite persists across boot
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(() => Boolean(window.__HSW_TEST))
+  await page.evaluate(
+    ({ st, tel, tx }) => {
+      window.__HSW_TEST.mount(st, tel, tx)
+      window.__HSW_TEST.pushWs({ type: 'hello', state: st, telemetry: tel })
+    },
+    { st: initState, tel: initTele, tx: initTx }
+  )
+  await page.waitForSelector('.hsw-band')
+  await page.evaluate(() => window.__HSW_TEST.setWidth(760))
+  const persistedAttrCollapsed = await page.evaluate(() => document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'))
+  await page.click('.hsw-band')
+  await page.waitForSelector('.hsw-panel')
+  const persistedPanel = await page.evaluate(() => ({
+    attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
+    btn: document.querySelector('.hsw-fx-btn')?.textContent?.trim(),
+    stored: window.localStorage.getItem('hsw:fxMode')
+  }))
+  assertCheck(
+    'FX Lite mode persists across full page reload',
+    persistedAttrCollapsed === 'lite' && persistedPanel.attr === 'lite' && persistedPanel.btn === 'FX Lite' && persistedPanel.stored === 'lite'
+  )
+
+  // Toggle back to Full FX & verify full dive + ring return cleanly
+  await page.locator('.hsw-fx-btn').click()
+  await page.waitForTimeout(60)
+  const restoredFull = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok' }, () =>
+    page.evaluate(
+      ({ st, tel }) => window.__HSW_TEST.pushWs({ type: 'patch', rev: 13, slice_revs: st.slice_revs, data: st, telemetry: tel }),
+      {
+        st: { ...initState, rev: 13, live_rev: 13, slice_revs: { ...initState.slice_revs, overview: 13, activity: 13 }, board_head_seq: 26 },
+        tel: makeStressTelemetry(2685, 83790000)
+      }
+    )
+  )
+  const restoredM = analyzeBurst(restoredFull)
+  assertCheck(
+    'Toggling back to FX restores full WAAPI flight + Beat 4 ring',
+    restoredM.waapiRunning && restoredM.ringFired && restoredM.valWaapiFired && restoredM.cleanSettle,
+    `frames=${restoredM.spawned.length}, ring=${restoredM.ringFired}, layerEnd=${restoredM.settled?.layerChildren}`
+  )
+
+  // ── SUITE 3: Real Volt Cascade Graph Progression (Unclustered Members -> Explicit Clusters) ──
   await page.getByRole('tab', { name: /Graph/i }).click()
 
   const voltUnclusteredState = {
     ...initState,
-    board_head_seq: 20,
-    rev: 'r20',
-    live_rev: 20,
-    slice_revs: { overview: 20, members: 20, board: 20, graph: 20, activity: 20 },
+    board_head_seq: 30,
+    rev: 'r30',
+    live_rev: 30,
+    slice_revs: { overview: 30, members: 30, board: 30, graph: 30, activity: 30 },
     overview: { ...initState.overview, workstreams: [] },
     graph: {
       clusters: [],
@@ -1170,7 +1592,10 @@ try {
       }
     }
   }
-  await page.evaluate(st => window.__HSW_TEST.setScenario(st), voltUnclusteredState)
+  await page.evaluate(st => {
+    window.__HSW_TEST.setScenario(st)
+    window.__HSW_TEST.pushWs({ type: 'hello', state: st })
+  }, voltUnclusteredState)
   await page.waitForTimeout(140)
 
   const hiveInitial = await page.evaluate(() => ({
@@ -1187,10 +1612,10 @@ try {
 
   const voltClusteredState = {
     ...voltUnclusteredState,
-    board_head_seq: 21,
-    rev: 'r21',
-    live_rev: 21,
-    slice_revs: { overview: 21, members: 21, board: 21, graph: 21, activity: 21 },
+    board_head_seq: 31,
+    rev: 'r31',
+    live_rev: 31,
+    slice_revs: { overview: 31, members: 31, board: 31, graph: 31, activity: 31 },
     graph: {
       clusters: [
         { id: 'ws-phys', title: 'Physics Engine', state: 'active', done: 1, total: 2, member_ids: ['s-coord', 's-phy'] },

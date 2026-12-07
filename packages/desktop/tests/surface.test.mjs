@@ -1070,5 +1070,73 @@ check('v8 EN and AR i18n bundles have 100% matching key parity and zero position
   !/\bK\(/.test(source)
 )
 
+// 11. v8.2.1 Top-Layer WAAPI Gamification, FX Toggle, StatusPulse, High-Precision num() & Band Telemetry
+check('v8.2.1 hsw-fx-layer, popover="manual", FX toggle & StatusPulse contracts hold',
+  source.includes("FX_LAYER_ID = 'hermes-swarm-fx-layer'") &&
+  source.includes("el.setAttribute('popover', 'manual')") &&
+  source.includes("FX_MODE_KEY = 'hsw:fxMode'") &&
+  source.includes('const StatusPulse =') &&
+  source.includes('const FootUpdated =') &&
+  css.includes('.hsw-fx-layer') &&
+  css.includes('.hsw-fx-ring') &&
+  css.includes('.hsw-fx-btn') &&
+  expandedOverview.includes('data-hsw-fx="full"') &&
+  expandedOverview.includes('hsw-fx-btn') &&
+  expandedOverview.includes('>FX<') &&
+  expandedOverview.includes('hsw-foot-status is-running') &&
+  Boolean(globalThis.__HSW_BUNDLES.en.panel.fxFull) &&
+  Boolean(globalThis.__HSW_BUNDLES.en.panel.fxLite) &&
+  Boolean(globalThis.__HSW_BUNDLES.ar.panel.fxFull) &&
+  Boolean(globalThis.__HSW_BUNDLES.ar.panel.fxLite)
+)
+
+const hiPrecState = makeState('', { closed: false })
+const hiPrecTeleM = {
+  ok: true,
+  swarm_id: 'local-abc',
+  scope_id: 'local-abc',
+  totals: { pure: 1000, cached: 1500, out: 500, proc: 3684100, tool_calls: 4825, calls: 8, cost: 1.25, cacheHitRate: 0.6 },
+  scopes: {},
+  members: []
+}
+const hiPrecTeleK = {
+  ...hiPrecTeleM,
+  totals: { ...hiPrecTeleM.totals, proc: 14250, tool_calls: 120 }
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleM, isError: false }
+  if (queryKey[1] === 'lane') return { data: liveTranscriptData, isError: false }
+  return { data: hiPrecState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: {}, tab: {}, scopeId: {}, openSteps: {} }
+const collapsedWithBandTele = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+  if (queryKey[1] === 'lane') return { data: liveTranscriptData, isError: false }
+  return { data: hiPrecState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const expandedMidTok = renderToStaticMarkup(h(surface, { ctx }))
+
+check('v8.2.1 collapsed Band renders live compact telemetry pills (tok, tools, #posts, cache%) & CSS breakpoints',
+  collapsedWithBandTele.includes('hsw-band-tele') &&
+  collapsedWithBandTele.includes('hsw-band-m-tok') &&
+  collapsedWithBandTele.includes('hsw-band-m-calls') &&
+  collapsedWithBandTele.includes('hsw-band-m-posts') &&
+  collapsedWithBandTele.includes('hsw-band-m-cache') &&
+  collapsedWithBandTele.includes('#42') &&
+  collapsedWithBandTele.includes('60%') &&
+  css.includes('@container hsw-root (max-width: 560px)') &&
+  css.includes('@container hsw-root (max-width: 480px)') &&
+  css.includes('@container hsw-root (max-width: 420px)') &&
+  css.includes('@container hsw-root (max-width: 340px)')
+)
+check('v8.2.1 num() high-precision formatting renders 3.684M, 14.25K, and 4,825',
+  collapsedWithBandTele.includes('3.684M') &&
+  collapsedWithBandTele.includes('4,825') &&
+  expandedMidTok.includes('14.25K'),
+  `has3.684M=${collapsedWithBandTele.includes('3.684M')} has4825=${collapsedWithBandTele.includes('4,825')} has14.25K=${expandedMidTok.includes('14.25K')}`
+)
+
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

@@ -2802,8 +2802,19 @@ def state_payload(
     )
     tl_events = graph_payload["timeline"]["events"]
     last_ev_seq = int(tl_events[-1]["seq"]) if tl_events else 0
+    overview_claims_stable = [
+        {k: v for k, v in c.items() if k != "expires_in"}
+        for c in (claims_summary.get("active") or [])
+    ]
+    overview_for_hash = {
+        **overview,
+        "claims_summary": {
+            **claims_summary,
+            "active": overview_claims_stable,
+        },
+    }
     slice_revs = {
-        "overview": _slice_hash((overview, needs_you, human_escalations, internal_escalations)),
+        "overview": _slice_hash((overview_for_hash, needs_you, human_escalations, internal_escalations)),
         "board": f"{board_head_seq}:{len(messages)}:{total_messages}",
         "members": _slice_hash([
             (
