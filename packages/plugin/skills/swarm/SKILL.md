@@ -20,7 +20,7 @@ If the user gave no goal after `/swarm` (empty prompt), ask **one** brief questi
 
 ### Mandatory Step 1 (Before Any Other Tool)
 1. Call `hive_scope(action="open", tier="B"|"C", goal=..., constraints=..., acceptance=...)` using the user's goal and constraints (`"C"` for multi-subsystem builds, `"B"` for standard multi-file projects).
-2. **Immediately** call `hive_spawn(role_profile="coordinator", name="coordinator", objective=...)` handing `@coordinator` the user's full vision, project path/root, constraints, and acceptance criteria.
+2. **Immediately** call `hive_spawn(role_profile="coordinator", name="coordinator", objective=...)` handing `@coordinator` the user's full vision, project path/root, constraints, and acceptance criteria. *(For new greenfield directories, recommend a clean folder outside `%TEMP%` such as `Projects/...` unless the user specifies otherwise.)*
 
 ### Hard Prohibitions for Primary
 - **NEVER** run `mkdir`, create directories, or scaffold project files yourself.

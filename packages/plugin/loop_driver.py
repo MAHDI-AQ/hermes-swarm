@@ -89,6 +89,7 @@ _RUNNERS_LOCK = threading.Lock()
 _ACTIVE_RUNNERS: dict[tuple[str, str], dict[str, Any]] = {}
 _IN_FLIGHT_STEERS: dict[tuple[str, str], set[int]] = {}
 _QUEUED_WAKES: dict[tuple[str, str], int] = {}
+_INTENTIONAL_CANCELS: dict[tuple[str, str], str] = {}
 _WAKE_TOKEN_SEQ = itertools.count(1)
 _GLOBAL_CONCURRENCY_SEM = threading.Semaphore(MAX_TREE_ACTIVE_WORKERS)
 _SCOPE_SEMAPHORES_LOCK = threading.Lock()
@@ -135,6 +136,35 @@ def reset_runtime_for_start() -> None:
         _SHUTTING_DOWN = False
 
 
+def mark_intentional_cancel(
+    scope_id: str,
+    child_session: str,
+    action: str = "cancel",
+    *,
+    tip_session_id: str = "",
+) -> None:
+    """Record an intentional cancel/retire before stopping a runner so subagent_stop skips crash retry."""
+    act = "retire" if str(action or "").strip().lower() == "retire" else "cancel"
+    if not scope_id:
+        return
+    with _RUNNERS_LOCK:
+        if child_session:
+            _INTENTIONAL_CANCELS[(str(scope_id), str(child_session))] = act
+        if tip_session_id and tip_session_id != child_session:
+            _INTENTIONAL_CANCELS[(str(scope_id), str(tip_session_id))] = act
+
+
+def consume_intentional_cancel(
+    scope_id: str,
+    child_session: str,
+) -> str | None:
+    """Pop and return intentional cancel/retire reason ('cancel' | 'retire' | None)."""
+    if not (scope_id and child_session):
+        return None
+    with _RUNNERS_LOCK:
+        return _INTENTIONAL_CANCELS.pop((str(scope_id), str(child_session)), None)
+
+
 def register_active_child(
     scope_id: str,
     child_session: str,
@@ -146,6 +176,7 @@ def register_active_child(
     tok = int(run_token) if run_token is not None else next(_WAKE_TOKEN_SEQ)
     key = (str(scope_id), str(child_session))
     with _RUNNERS_LOCK:
+        _INTENTIONAL_CANCELS.pop(key, None)
         _ACTIVE_RUNNERS[key] = {
             "agent": child_agent,
             "subagent_id": str(subagent_id or ""),
@@ -739,13 +770,15 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         output_schema = (
             f"Run verification checks, then post '@<coder> [FAIL] <reason>' via hive_post (wakes coder in-place) "
             f"or submit final verdict via hive_submit(status='done', verdict='PASS'|'FAIL', "
-            f"step_id={step_id}, scope_id='{scope_id}', summary='...', evidence_refs=['<cmd>']) to park in waiting."
+            f"step_id={step_id}, scope_id='{scope_id}', summary='...', evidence_refs=['<cmd>']) to park in waiting. "
+            f"NEVER run sleep/while polling loops in terminal — end your turn cleanly to park ($0 tokens) and auto-wake on @verifier."
         )
     elif profile.name in ("coordinator", "lead"):
         output_schema = (
             f"Assemble persistent @name teammates via hive_spawn, collaborate via hive_post('@name ...'), "
-            f"retire finished teammates via hive_wake(action='retire'), close child scopes via hive_scope(action='close'), "
-            f"then hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', summary='...')."
+            f"retire finished teammates via hive_wake(action='retire'), close ONLY child scopes you own (depth >= 1) "
+            f"via hive_scope(action='close') — NEVER close @primary's root scope — then call "
+            f"hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', summary='...') and post '@primary [done] ...'."
         )
     elif profile.name == "briefer":
         output_schema = (
@@ -1552,6 +1585,14 @@ def wake_teammate(
         _, claim_notes = _prebind_member_claims(c, m_scope_id, canon_sid, allowed_paths)
 
     unread = _bus.unread_mentions_for(c, m_scope_id, canon_sid, include_broadcast=False)
+    injected_steer_ids = [
+        int(m["id"])
+        for m in unread
+        if str(m.get("kind") or "").lower() == "steer" and m.get("id")
+    ]
+    max_injected_seq = max(
+        [int(ticket or 0), *(int(m.get("id") or 0) for m in unread if m.get("id"))]
+    )
     lines = [f"[WAKEUP] scope_id={m_scope_id} | teammate=@{role_name} | wave={int(claimed.get('wake_count') or 1)}"]
     if step_id:
         st_obj = _step_fetch(c, m_scope_id, int(step_id))
@@ -1578,6 +1619,17 @@ def wake_teammate(
             allow_stand_in=allow_stand_in,
             ctx=ctx,
         )
+        if dispatch.get("ok") and (max_injected_seq > 0 or injected_steer_ids):
+            adv_fn = getattr(_bus, "roster_advance_wake_seq", None)
+            if callable(adv_fn):
+                with contextlib.suppress(Exception):
+                    adv_fn(
+                        c,
+                        m_scope_id,
+                        canon_sid,
+                        max_injected_seq,
+                        steer_ids=injected_steer_ids or None,
+                    )
         signal_board_event()
         return {
             "ok": bool(dispatch.get("ok")),
@@ -2188,6 +2240,39 @@ def _resolve_target(conn: Any, scope_id: str, target: str) -> dict[str, Any]:
     raise ValueError(f"no member or step matching {target!r} in scope {scope_id!r}")
 
 
+def _scope_session_labels(conn: Any, scope_id: str, scope: dict | None = None) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    sc = scope or _bus.scope_get(conn, scope_id) or {}
+    root_id = str(sc.get("root_swarm_id") or scope_id)
+    root_sc = _bus.scope_get(conn, root_id) if root_id != scope_id else sc
+    root_owner = str((root_sc or sc).get("owner_session") or "")
+    scope_owner = str(sc.get("owner_session") or "")
+    if root_owner:
+        labels[root_owner] = "primary"
+    if scope_owner and scope_owner != root_owner:
+        labels[scope_owner] = "coordinator"
+    for r in _bus.roster_list(conn, scope_id):
+        rn = str(r.get("role_name") or "").strip()
+        if not rn:
+            continue
+        cs = str(r.get("child_session") or "")
+        tip = str(r.get("tip_session_id") or "")
+        if cs:
+            labels[cs] = rn
+        if tip:
+            labels[tip] = rn
+    return labels
+
+
+def _resolve_wait_sender(sess: str, raw_name: str, labels: dict[str, str]) -> str:
+    if sess and sess in labels:
+        return labels[sess]
+    rn = (raw_name or "").strip()
+    if rn and (not sess or rn != sess[-8:]):
+        return rn
+    return sess[-8:] if sess else rn
+
+
 def wake_member(
     ctx: Any,
     conn: Any,
@@ -2228,18 +2313,28 @@ def wake_member(
             (str(r.get("child_session") or ""), str(r.get("state") or ""), int(r.get("wake_count") or 0))
             for r in _bus.roster_list(conn, scope_id)
         )
+        init_roster_states = {cs: st for cs, st, _ in init_roster}
         init_target_state: tuple[str, int] | None = None
+        init_target_member_state = ""
         if not wild and target_step_id:
             st0 = _step_fetch(conn, scope_id, target_step_id)
             if st0 is not None:
                 init_target_state = (str(st0.get("status") or ""), int(st0.get("attempt") or 1))
+                if not target_child:
+                    target_child = str(st0.get("child_session") or "")
+        if not wild and target_child:
+            r0 = _bus.roster_find_by_session(conn, scope_id, target_child)
+            if r0 is not None:
+                init_target_member_state = str(r0.get("state") or "")
         timed_out = False
+        change_reason = "timeout"
 
         while True:
             scope_now = _bus.scope_get(conn, scope_id) or {}
             scope_state = str(scope_now.get("state") or "open")
             steps_now = _steps_in_scope(conn, scope_id)
             if scope_state in ("closed", "closing") or scope_now.get("closed_ts"):
+                change_reason = "scope_closed"
                 break
             cur_head = _bus.head_seq(conn, scope_id) if hasattr(_bus, "head_seq") else init_head
             roster_now = _bus.roster_list(conn, scope_id)
@@ -2254,42 +2349,122 @@ def wake_member(
                 )
                 any_active_member = any(str(r.get("state") or "") in ("active", "spawning") for r in roster_now)
                 if (not steps_now or not non_terminal) and not any_active_member:
+                    change_reason = "all_settled"
                     break
                 cur_snap = tuple(
                     (int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1))
                     for s in steps_now
                 )
-                if cur_snap != init_snap or cur_head > init_head or cur_roster != init_roster:
+                if cur_snap != init_snap:
+                    change_reason = "step_changed"
+                    break
+                if cur_head > init_head:
+                    change_reason = "new_messages"
+                    break
+                if cur_roster != init_roster:
+                    entered_error = any(
+                        st == "error" and init_roster_states.get(cs) != "error"
+                        for cs, st, _ in cur_roster
+                    )
+                    change_reason = "member_error" if entered_error else "member_state_changed"
                     break
             elif target_step_id:
                 st = _step_fetch(conn, scope_id, target_step_id)
                 if st is None:
+                    change_reason = "step_changed"
                     break
                 cur_state = (str(st.get("status") or ""), int(st.get("attempt") or 1))
                 if cur_state[0] in ("done", "skipped", "failed") or (
                     init_target_state is not None and cur_state != init_target_state
                 ):
+                    change_reason = "step_changed"
                     break
+                step_child = str(st.get("child_session") or target_child or "")
+                if step_child:
+                    rrow = _bus.roster_find_by_session(conn, scope_id, step_child)
+                    if rrow is not None:
+                        mst = str(rrow.get("state") or "")
+                        if mst == "error":
+                            change_reason = "member_error"
+                            break
+                        if mst == "retired" or (init_target_member_state and mst != init_target_member_state):
+                            change_reason = "member_state_changed"
+                            break
+                    if cur_head > init_head:
+                        rel_msg = conn.execute(
+                            "SELECT 1 FROM messages WHERE scope_id = ? AND id > ? "
+                            "AND (sender_session = ? OR to_session = ?) LIMIT 1",
+                            (scope_id, init_head, step_child, step_child),
+                        ).fetchone()
+                        if rel_msg is not None:
+                            change_reason = "new_messages"
+                            break
             elif target_child:
                 rrow = _bus.roster_find_by_session(conn, scope_id, target_child)
-                if rrow is None or str(rrow.get("state") or "") != "active":
+                if rrow is None:
+                    change_reason = "member_state_changed"
                     break
+                mst = str(rrow.get("state") or "")
+                if mst != "active":
+                    change_reason = "member_error" if mst == "error" else "member_state_changed"
+                    break
+                if cur_head > init_head:
+                    rel_msg = conn.execute(
+                        "SELECT 1 FROM messages WHERE scope_id = ? AND id > ? "
+                        "AND (sender_session = ? OR to_session = ?) LIMIT 1",
+                        (scope_id, init_head, target_child, target_child),
+                    ).fetchone()
+                    if rel_msg is not None:
+                        change_reason = "new_messages"
+                        break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
+                change_reason = "timeout"
                 break
             with _BOARD_EVENT_COND:
                 _BOARD_EVENT_COND.wait(timeout=min(0.35, remaining))
 
         scope_now = _bus.scope_get(conn, scope_id) or {}
         steps_now = _steps_in_scope(conn, scope_id)
+        roster_now = _bus.roster_list(conn, scope_id)
+        final_head = _bus.head_seq(conn, scope_id) if hasattr(_bus, "head_seq") else init_head
+        labels = _scope_session_labels(conn, scope_id, scope_now)
+        msg_rows = conn.execute(
+            "SELECT id, sender_session, sender_name, to_session, kind, body FROM messages "
+            "WHERE scope_id = ? AND id > ? ORDER BY id ASC LIMIT 8",
+            (scope_id, init_head),
+        ).fetchall()
+        new_messages = [
+            {
+                "id": int(mr["id"]),
+                "from": _resolve_wait_sender(str(mr["sender_session"] or ""), str(mr["sender_name"] or ""), labels),
+                **({"to": _resolve_wait_sender(str(mr["to_session"] or ""), "", labels)} if mr["to_session"] else {}),
+                "kind": str(mr["kind"] or "info"),
+                "preview": _clip(str(mr["body"] or ""), 160),
+            }
+            for mr in msg_rows
+        ]
+        members = [
+            {
+                "name": str(r.get("role_name") or ""),
+                "role_profile": str(r.get("role_profile") or ""),
+                "state": str(r.get("state") or ""),
+                "wake_count": int(r.get("wake_count") or 0),
+            }
+            for r in roster_now[:25]
+        ]
         return {
             "ok": True,
             "action": "wait",
             "scope_id": scope_id,
             "target": ref,
             "timed_out": timed_out,
+            "change_reason": change_reason,
+            "head_seq": int(final_head),
             "scope_state": str(scope_now.get("state") or "open"),
+            "members": members,
+            "new_messages": new_messages,
             "steps": [
                 {
                     "step_id": int(s["step_id"]),
@@ -2456,10 +2631,16 @@ def wake_member(
             }
         return {"ok": False, "error": f"ctx.dispatch_tool unavailable for {act}"}
 
+    member_for_cancel = _bus.roster_find_by_session(conn, scope_id, child_session) if child_session else None
+    canon_child = str((member_for_cancel or {}).get("child_session") or child_session or "")
+    tip_sid = str((member_for_cancel or {}).get("tip_session_id") or "")
+
     if act == "cancel":
+        if canon_child or tip_sid:
+            mark_intentional_cancel(scope_id, canon_child, "cancel", tip_session_id=tip_sid)
         cancelled = False
         method = "none"
-        if child_session and cancel_active_runner(scope_id, child_session, reason=message or "cancelled"):
+        if canon_child and cancel_active_runner(scope_id, canon_child, reason=message or "cancelled"):
             cancelled = True
             method = "persistent_runner.cancel"
         if not cancelled and lifecycle is not None and handle:
@@ -2472,17 +2653,18 @@ def wake_member(
                 _run_bound(lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id}))
                 cancelled = True
                 method = "delegate_task.stop"
-        if child_session:
+        if canon_child:
             conn.execute(
                 "UPDATE roster SET state = 'waiting', pending_wake = 0, stopped_ts = ? "
                 "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
-                (time.time(), scope_id, child_session),
+                (time.time(), scope_id, canon_child),
             )
+            _release_holder_claims(conn, scope_id, canon_child)
             conn.commit()
         target_step_id = int(info.get("step_id") or 0)
         if target_step_id:
             st_row = _step_fetch(conn, scope_id, target_step_id)
-            if st_row and str(st_row.get("status") or "") == "pending":
+            if st_row and str(st_row.get("status") or "") in ("pending", "active", "waiting"):
                 _mark_step_terminal(conn, scope_id, target_step_id, "skipped")
                 _release_holder_claims(conn, scope_id, f"step:{target_step_id}")
                 if not cancelled:
@@ -2499,8 +2681,10 @@ def wake_member(
         }
 
     # retire
-    if child_session:
-        cancel_active_runner(scope_id, child_session, reason=message or "retired")
+    if canon_child or tip_sid:
+        mark_intentional_cancel(scope_id, canon_child, "retire", tip_session_id=tip_sid)
+    if canon_child:
+        cancel_active_runner(scope_id, canon_child, reason=message or "retired")
     if lifecycle is not None and handle:
         with contextlib.suppress(Exception):
             _run_bound(lambda: lifecycle.cancel(handle, reason=message or "retired"))
@@ -2508,18 +2692,32 @@ def wake_member(
         with contextlib.suppress(Exception):
             _run_bound(lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id}))
 
+    if canon_child:
+        _release_holder_claims(conn, scope_id, canon_child)
+        open_bound = conn.execute(
+            "SELECT step_id FROM steps WHERE scope_id = ? AND child_session = ? AND status IN ('pending', 'active', 'waiting')",
+            (scope_id, canon_child),
+        ).fetchall()
+        for obr in open_bound:
+            _mark_step_terminal(conn, scope_id, int(obr["step_id"]), "skipped")
+            _release_holder_claims(conn, scope_id, f"step:{int(obr['step_id'])}")
+
     retire_fn = getattr(_bus, "roster_retire", None)
-    if callable(retire_fn) and child_session:
+    if callable(retire_fn) and canon_child:
         try:
             sig = inspect.signature(retire_fn)
+            kw: dict[str, Any] = {}
+            if "fail_waiting" in sig.parameters:
+                kw["fail_waiting"] = False
             if "reason" in sig.parameters:
-                retire_fn(conn, scope_id, child_session, reason=message or "retired")
-            else:
-                retire_fn(conn, scope_id, child_session)
+                kw["reason"] = message or "retired"
+            elif "summary" in sig.parameters:
+                kw["summary"] = message or "retired"
+            retire_fn(conn, scope_id, canon_child, **kw)
         except Exception:
-            _retire_sql(conn, scope_id, child_session)
-    elif child_session:
-        _retire_sql(conn, scope_id, child_session)
+            _retire_sql(conn, scope_id, canon_child)
+    elif canon_child:
+        _retire_sql(conn, scope_id, canon_child)
     signal_board_event()
 
     return {

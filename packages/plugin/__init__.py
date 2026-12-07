@@ -142,7 +142,10 @@ _SWARM_REF_RE = re.compile(r"^[A-Za-z0-9_:-]{2,96}$")
 
 # Mutating terminal detection: strip safe fd-duplication (e.g. 2>&1) first so
 # read-only verification commands like `pytest 2>&1` are never blocked.
-_FD_DUP_RE = re.compile(r"(?:\d+)?>>?&\d+")
+_FD_DUP_RE = re.compile(
+    r"(?:\d+)?>>?(?:&\d+|\s*(?:/dev/null|\$null|NUL)(?=$|[\s;|&)]))",
+    re.IGNORECASE,
+)
 _CMP_ARROW_RE = re.compile(r"(?:>=|<=|->)")
 _REDIRECT_RE = re.compile(r"(?:^|[^&>=-])>>?(?![=&]|\s*&\d)")
 _PYTHON_CODE_ARG_RE = re.compile(
@@ -160,6 +163,7 @@ _PROJECT_ROOT_RE = re.compile(r"Project\s+root\s*:\s*([A-Za-z]:[^\s()'\"]+|/[^\s
 _PRIMARY_QA_SHELL_RE = re.compile(
     r"(?:^|[\s;|&(])(?:pytest|py\.test|unittest|vitest|jest|mocha|playwright|"
     r"node\b|npm\b|npx\b|pnpm\b|yarn\b|uv\b|pip\b|http\.server|uvicorn|flask|"
+    r"(?:sleep\s+\d+|Start-Sleep\b)|"
     r"python(?:\d+(?:\.\d+)*)?\s+(?:-m\s+(?:pytest|unittest|http\.server|pip)\b|[^\s;|&]*\.py\b))",
     re.IGNORECASE,
 )
@@ -1623,18 +1627,42 @@ def _on_subagent_stop(
         eligible_consumed = [int(t) for t in consumed_ids if min_missed is None or int(t) < int(min_missed)]
         safe_wake_seq = max([prior_wake_seq, *eligible_consumed])
 
+        consume_cancel_fn = getattr(ld, "consume_intentional_cancel", None) if ld is not None else None
+        cancel_kind: str | None = None
+        if callable(consume_cancel_fn):
+            try:
+                cancel_kind = consume_cancel_fn(scope_id, canon_sid)
+                if not cancel_kind and child_sid != canon_sid:
+                    cancel_kind = consume_cancel_fn(scope_id, child_sid)
+            except Exception as exc:
+                logger.debug("consume_intentional_cancel failed: %s", exc)
+        if cancel_kind not in ("cancel", "retire"):
+            cancel_kind = None
+
         step = _step_for_session(conn, scope_id, canon_sid)
         step_st = str(step.get("status") or "") if step is not None else ""
-        crashed = bool(
-            depart_low in _CRASH_DEPART_STATUSES
-            or step_st == "active"
-            or (depart_low not in ("completed", "done", "ok", "") and "max_iterations" in summary.lower())
+        crashed = (
+            False
+            if cancel_kind
+            else bool(
+                depart_low in _CRASH_DEPART_STATUSES
+                or step_st == "active"
+                or (depart_low not in ("completed", "done", "ok", "") and "max_iterations" in summary.lower())
+            )
         )
 
         if step is not None:
             step_id = int(step["step_id"])
+            if cancel_kind:
+                if step_st in ("pending", "active", "waiting"):
+                    conn.execute(
+                        "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) "
+                        "WHERE scope_id=? AND step_id=? AND status IN ('pending', 'active', 'waiting')",
+                        (time.time(), scope_id, step_id),
+                    )
+                    conn.commit()
             # Mark crashed or prematurely exited active steps as 'failed' BEFORE on_step_completed.
-            if step_st == "active" or (crashed and step_st not in ("done", "skipped", "waiting")):
+            elif step_st == "active" or (crashed and step_st not in ("done", "skipped", "waiting")):
                 mark_active_fn = getattr(_bus, "step_mark_failed_if_active", None)
                 mark_done_fn = getattr(_bus, "step_mark_done", None)
                 if step_st == "active" and callable(mark_active_fn):
@@ -1655,10 +1683,35 @@ def _on_subagent_stop(
         is_ephemeral = bool(row and int(row.get("ephemeral") or 0) == 1)
         is_retired = bool(row and str(row.get("state") or "") == "retired")
 
+        if cancel_kind:
+            rel_fn = getattr(_bus, "claim_release_all", None)
+            if callable(rel_fn):
+                try:
+                    rel_fn(conn, scope_id, canon_sid)
+                    if child_sid != canon_sid:
+                        rel_fn(conn, scope_id, child_sid)
+                except Exception as exc:
+                    logger.debug("claim_release_all on intentional %s failed: %s", cancel_kind, exc)
+
         tip_sid = _refresh_tip_session_id(row, child_sid) if (row and not is_ephemeral) else child_sid
         park_res: dict[str, Any] = {"parked": False, "roster": row, "unread_mentions": []}
         park_fn = getattr(_bus, "roster_park", None)
-        if row and not is_ephemeral and not is_retired and scope_open and callable(park_fn):
+        retire_fn = getattr(_bus, "roster_retire", None)
+        if cancel_kind == "retire":
+            if row and not is_retired:
+                if callable(retire_fn):
+                    try:
+                        retire_fn(conn, scope_id, canon_sid, summary=summary or "intentionally retired", fail_waiting=False)
+                    except TypeError:
+                        retire_fn(conn, scope_id, canon_sid, summary=summary or "intentionally retired")
+                else:
+                    conn.execute(
+                        "UPDATE roster SET state='retired', pending_wake=0, stopped_ts=?, last_seen_ts=? "
+                        "WHERE scope_id=? AND child_session=?",
+                        (time.time(), time.time(), scope_id, canon_sid),
+                    )
+                    conn.commit()
+        elif row and not is_ephemeral and not is_retired and scope_open and callable(park_fn):
             park_res = park_fn(
                 conn,
                 scope_id,
@@ -1674,7 +1727,7 @@ def _on_subagent_stop(
             if callable(depart_fn):
                 depart_fn(conn, scope_id, canon_sid, status=status, summary=summary)
 
-        if step is not None:
+        if not cancel_kind and step is not None:
             on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
             if callable(on_done):
                 with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
@@ -1684,7 +1737,7 @@ def _on_subagent_stop(
         row_after = _roster_row(conn, scope_id, canon_sid) or row
         state_after = str((row_after or {}).get("state") or "")
 
-        if row_after and not is_ephemeral and not is_retired and scope_open and state_after != "retired":
+        if not cancel_kind and row_after and not is_ephemeral and not is_retired and scope_open and state_after != "retired":
             if crashed and state_after == "error" and not _step_has_open_escalation(step):
                 role_prof = str((row_after or {}).get("role_profile") or child_role or "").strip().lower()
                 is_coord_or_lead = role_prof in ("coordinator", "lead") or (
@@ -1861,10 +1914,11 @@ def _on_pre_tool_call(
         is_mut_shell = is_shell and _is_mutating_terminal(args)
         is_tamper_shell = is_shell and _is_bus_tamper(cmd_str)
         is_browser = tool_name == "browser_exec" or tool_name.startswith("browser_")
+        is_exec_code = tool_name == "execute_code"
         is_primary_qa_shell = is_shell and _is_primary_disallowed_shell(cmd_str, args)
 
         # Fast-path: read-only tools (read_file, search_files, view_file, safe non-mutating terminal)
-        if not (is_delegate or is_write_tool or is_mut_shell or is_tamper_shell or is_browser or is_primary_qa_shell):
+        if not (is_delegate or is_write_tool or is_mut_shell or is_tamper_shell or is_browser or is_primary_qa_shell or is_exec_code):
             return None
 
         conn = _open()
@@ -1921,7 +1975,7 @@ def _on_pre_tool_call(
                     ).fetchone()
                     is not None
                 )
-                if has_team and (is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell):
+                if has_team and (is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell or is_exec_code):
                     return {
                         "action": "block",
                         "message": (

@@ -791,6 +791,10 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         if not scope_id:
             return _fail("no active scope for this session")
         scope = _bus.scope_get(conn, scope_id) or {}
+        if not scope:
+            return _fail(f"scope {scope_id!r} not found")
+        if scope.get("state") == "closed" or scope.get("closed_ts"):
+            return _fail(f"scope {scope_id!r} is already closed")
         root_id = str(scope.get("root_swarm_id") or scope_id)
         root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope
         root_owner = str((root_scope or scope).get("owner_session") or "")
@@ -1033,6 +1037,10 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             if not isinstance(raw_steps, list) or not raw_steps:
                 return _fail("steps must be a non-empty list of step specs")
             scope_row = _bus.scope_get(conn, scope_id) or {}
+            if not scope_row:
+                return _fail(f"scope {scope_id!r} not found")
+            if scope_row.get("state") == "closed" or scope_row.get("closed_ts"):
+                return _fail(f"scope {scope_id!r} is already closed")
             scope_tier = str(scope_row.get("tier") or "B").upper()
             _driver.remember_scope_owner(str(scope_row.get("root_swarm_id") or scope_id))
             created: list[dict[str, Any]] = []
@@ -1110,20 +1118,38 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                     "child": (r["child_session"] or "")[-8:] if r["child_session"] else None,
                 })
             member_rows = conn.execute(
-                "SELECT role_name, role_profile, state, child_session, subagent_id "
+                "SELECT role_name, role_profile, state, child_session, tip_session_id, subagent_id "
                 "FROM roster WHERE scope_id = ? ORDER BY started_ts DESC LIMIT 25",
                 (scope_id,),
             ).fetchall()
-            members = [
-                {
-                    "name": r["role_name"],
+            member_counts = {"active": 0, "spawning": 0, "waiting": 0, "error": 0, "retired": 0}
+            session_labels: dict[str, str] = {}
+            root_sc = _bus.scope_get(conn, root_id) if root_id != scope_id else scope
+            root_owner = str((root_sc or scope).get("owner_session") or "")
+            scope_owner = str(scope.get("owner_session") or "")
+            if root_owner:
+                session_labels[root_owner] = "primary"
+            if scope_owner and scope_owner != root_owner:
+                session_labels[scope_owner] = "coordinator"
+            members = []
+            for r in member_rows:
+                mst = str(r["state"] or "")
+                if mst in member_counts:
+                    member_counts[mst] += 1
+                rn = str(r["role_name"] or "")
+                cs = str(r["child_session"] or "")
+                tip = str(r["tip_session_id"] or "")
+                if rn and cs:
+                    session_labels[cs] = rn
+                if rn and tip:
+                    session_labels[tip] = rn
+                members.append({
+                    "name": rn,
                     "role_profile": r["role_profile"],
-                    "state": r["state"],
-                    "child": (r["child_session"] or "")[-8:],
+                    "state": mst,
+                    "child": cs[-8:],
                     "subagent_id": r["subagent_id"] or None,
-                }
-                for r in member_rows
-            ]
+                })
             now = time.time()
             claim_rows = conn.execute(
                 "SELECT item, holder_session, lease_gen, expires_ts FROM claims "
@@ -1151,6 +1177,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 "vision_anchor": _driver._json_loads(scope.get("vision_anchor_json"), {}),
                 "budget": budget,
                 "counts": counts,
+                "member_counts": member_counts,
                 "steps": steps_out,
                 "members": members,
                 "claims": claims,
@@ -1158,14 +1185,24 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             }
             if args.get("include_messages"):
                 msgs = conn.execute(
-                    "SELECT id, sender_name, kind, channel, body FROM messages "
+                    "SELECT id, sender_session, sender_name, to_session, kind, channel, body FROM messages "
                     "WHERE scope_id = ? ORDER BY id DESC LIMIT 10",
                     (scope_id,),
                 ).fetchall()
+
+                def _lbl(sess: str, raw_name: str = "") -> str:
+                    if sess and sess in session_labels:
+                        return session_labels[sess]
+                    rn = (raw_name or "").strip()
+                    if rn and (not sess or rn != sess[-8:]):
+                        return rn
+                    return sess[-8:] if sess else rn
+
                 payload["messages"] = [
                     {
                         "id": int(m["id"]),
-                        "from": m["sender_name"],
+                        "from": _lbl(str(m["sender_session"] or ""), str(m["sender_name"] or "")),
+                        **({"to": _lbl(str(m["to_session"] or ""))} if m["to_session"] else {}),
                         "kind": m["kind"],
                         "channel": m["channel"],
                         "preview": _driver._clip(str(m["body"] or ""), 120),
@@ -1175,8 +1212,34 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             return _ok(**payload)
 
         if action == "close":
+            scope = _bus.scope_get(conn, scope_id)
+            if not scope:
+                return _fail(f"scope {scope_id!r} not found")
             summary = _text(args.get("summary"), "summary", limit=2000).strip()
             force = bool(args.get("force"))
+            if session_id:
+                canon_caller = _canonical_session(conn, scope_id, session_id)
+                scope_owner = str(scope.get("owner_session") or "")
+                is_direct_owner = bool(scope_owner and (canon_caller == scope_owner or session_id == scope_owner))
+                is_ancestor_owner = False
+                if not is_direct_owner and scope.get("parent_scope_id") and force:
+                    cur_pid = str(scope.get("parent_scope_id") or "")
+                    seen_p: set[str] = set()
+                    while cur_pid and cur_pid not in seen_p:
+                        seen_p.add(cur_pid)
+                        psc = _bus.scope_get(conn, cur_pid)
+                        if not psc:
+                            break
+                        p_own = str(psc.get("owner_session") or "")
+                        if p_own and (canon_caller == p_own or session_id == p_own):
+                            is_ancestor_owner = True
+                            break
+                        cur_pid = str(psc.get("parent_scope_id") or "")
+                if not (is_direct_owner or is_ancestor_owner):
+                    return _fail(
+                        "Only the scope owner may close this scope; call hive_submit(status='done') "
+                        "and hive_post(to='primary', body='@primary [done] ...') instead."
+                    )
             res = _bus.scope_close(
                 conn,
                 scope_id,
