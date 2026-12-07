@@ -782,11 +782,12 @@ def test_wave3_scope_close_releases_claims_and_claim_digest_checks_gates(env):
     assert bus.scope_claim_digest(conn, root) is False
     assert bus.scope_get(conn, root)["state"] == "open"
 
-    # Record valid evidence -> digest succeeds -> scope_close releases all claims
+    # Record valid evidence -> digest succeeds while keeping scope 'open' -> scope_close releases all claims
     bus.evidence_record(conn, root, st, 1, "w1", "pytest -q", 0, git_tree_sha="")
     assert bus.gate_eval(conn, root, st)["ok"] is True
     assert bus.scope_claim_digest(conn, root) is True
-    assert bus.scope_get(conn, root)["state"] == "closing"
+    assert bus.scope_claim_digest(conn, root) is False
+    assert bus.scope_get(conn, root)["state"] == "open"
     closed = bus.scope_close(conn, root, "coord", summary="Done")
     assert closed["ok"] is True
     assert conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=?", (root,)).fetchone()[0] == 0
@@ -805,12 +806,13 @@ def test_wave3_multi_wave_closing_to_open_reopen_and_closed_refusal(env):
     bus.step_claim_cas(conn, csid, "w1", role_name="w1")
     bus.step_submit(conn, csid, st1, "w1", "done", summary="w1 ok")
 
-    # Wave 1 completes -> child enters 'closing' and emits scope_digest in parent
+    # Wave 1 completes -> child stays 'open' and emits scope_digest in parent once per wave
     d1 = loop_driver.on_step_completed(None, conn, csid, st1)
     assert d1["action"] == "scope_digest_ready"
-    assert bus.scope_get(conn, csid)["state"] == "closing"
+    assert bus.scope_get(conn, csid)["state"] == "open"
+    assert loop_driver.on_step_completed(None, conn, csid, st1)["action"] == "noop"
 
-    # Wave 2: spawn_step / _create_step reopens 'closing' -> 'open'
+    # Wave 2: spawn_step still reopens legacy 'closing' -> 'open' cleanly
     st2 = loop_driver._create_step(conn, csid, name="wave2", role_profile="documenter", objective="Write docs")
     assert bus.scope_get(conn, csid)["state"] == "open"
     conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=?", (csid,))

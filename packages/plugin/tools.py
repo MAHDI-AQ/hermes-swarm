@@ -67,6 +67,34 @@ def _cmd_satisfies_compat(need_cmd: str, ran_cmd: str) -> bool:
     return False
 
 
+def _plugin_module() -> Any:
+    pkg = sys.modules.get(__package__) if __package__ else None
+    if pkg is None:
+        pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin") or sys.modules.get("plugin")
+    return pkg
+
+
+def _cleanup_scope_headless_tabs(scope_id: str) -> None:
+    if not scope_id:
+        return
+    candidates = [
+        sys.modules.get(__package__) if __package__ else None,
+        sys.modules.get("hermes_swarm"),
+        sys.modules.get("packages.plugin"),
+        sys.modules.get("plugin"),
+    ]
+    seen: set[int] = set()
+    for pkg in candidates:
+        if pkg is None or id(pkg) in seen:
+            continue
+        seen.add(id(pkg))
+        fn = getattr(pkg, "cleanup_scope_headless_tabs", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(scope_id)
+            return
+
+
 def _ensure_watchdog_started(ctx: Any) -> None:
     if ctx is None:
         return
@@ -1453,9 +1481,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     return _fail(f"parent_scope_id {parent_scope_id!r} not found")
                 root_swarm_id = str(parent_scope.get("root_swarm_id") or parent_scope_id)
             else:
-                pkg = sys.modules.get(__package__) if __package__ else None
-                if pkg is None:
-                    pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin")
+                pkg = _plugin_module()
                 gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
                 if callable(gate_fn):
                     allowed, gate_reason = gate_fn(session_id, args)
@@ -1817,6 +1843,8 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             if isinstance(res, dict) and res.get("ok") is False:
                 _rollback_closing([scope_id, *descendants])
                 return json.dumps({**res, "scope_id": scope_id})
+            for closed_sid in [*descendants, scope_id]:
+                _cleanup_scope_headless_tabs(closed_sid)
             with contextlib.suppress(Exception):
                 _driver._publish_lifecycle_event(
                     "lifecycle.scope_close",

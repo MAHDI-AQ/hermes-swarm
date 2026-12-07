@@ -4312,18 +4312,32 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
 
         digest = _compile_scope_digest(conn, scope, steps)
         target_scope = scope.get("parent_scope_id") or scope_id
-        with contextlib.suppress(Exception):
-            _db_write(
-                conn,
-                lambda: conn.execute(
+        now_dig = time.time()
+        dig_producer = scope.get("owner_session") or scope_id
+        dig_name = f"scope_digest:{scope_id}"
+
+        def _upsert_digest_artifact() -> None:
+            # Preserve any wave fingerprint stored in artifacts.meta_json by bus.scope_claim_digest.
+            cur = conn.execute(
+                """
+                UPDATE artifacts
+                   SET body = ?, producer_session = ?, created_ts = ?
+                 WHERE scope_id = ? AND step_id = 0 AND attempt = 1 AND name = ? AND type = 'scope_digest'
+                """,
+                (digest, dig_producer, now_dig, target_scope, dig_name),
+            )
+            if not cur.rowcount:
+                conn.execute(
                     """
                     INSERT OR REPLACE INTO artifacts
                         (scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts)
                     VALUES (?, 0, 1, ?, 'scope_digest', ?, '{}', '', ?, ?)
                     """,
-                    (target_scope, f"scope_digest:{scope_id}", digest, scope.get("owner_session") or scope_id, time.time()),
-                ),
-            )
+                    (target_scope, dig_name, digest, dig_producer, now_dig),
+                )
+
+        with contextlib.suppress(Exception):
+            _db_write(conn, _upsert_digest_artifact)
         notify_owner_or_wake(
             conn,
             str(scope.get("root_swarm_id") or scope_id),

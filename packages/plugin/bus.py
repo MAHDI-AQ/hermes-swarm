@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "8.2.1"
+version = VERSION = "8.2.2"
 ensure_v7_columns = _schema.ensure_v7_columns
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
@@ -549,15 +549,55 @@ def _scope_descendants_bottom_up(conn: sqlite3.Connection, scope_id: str) -> lis
     return out
 
 
+_ACTIVE_CLOSING_LOCK = threading.Lock()
+_ACTIVE_CLOSING_MARKS: dict[tuple[str, str], float] = {}
+_ACTIVE_CLOSING_TTL_S = 15.0
+
+def _closing_mark_key(conn: sqlite3.Connection, scope_id: str) -> tuple[str, str]:
+    db_id = f"mem:{id(conn)}"
+    try:
+        for _seq, name, filename in conn.execute("PRAGMA database_list").fetchall():
+            if str(name) == "main":
+                fpath = str(filename or "").strip()
+                db_id = os.path.normcase(os.path.abspath(fpath)) if fpath else db_id
+                break
+    except Exception:
+        pass
+    return (db_id, str(scope_id))
+
+def _is_closing_mark_active(conn: sqlite3.Connection, scope_id: str) -> bool:
+    key = _closing_mark_key(conn, scope_id)
+    now_m = time.monotonic()
+    with _ACTIVE_CLOSING_LOCK:
+        for stale_k in [k for k, ts in _ACTIVE_CLOSING_MARKS.items() if (now_m - ts) >= _ACTIVE_CLOSING_TTL_S]:
+            _ACTIVE_CLOSING_MARKS.pop(stale_k, None)
+        ts = _ACTIVE_CLOSING_MARKS.get(key)
+        return ts is not None and (now_m - ts) < _ACTIVE_CLOSING_TTL_S
+
+def _set_closing_mark(conn: sqlite3.Connection, scope_id: str, active: bool) -> None:
+    key = _closing_mark_key(conn, scope_id)
+    with _ACTIVE_CLOSING_LOCK:
+        if active:
+            if len(_ACTIVE_CLOSING_MARKS) > 512:
+                now_m = time.monotonic()
+                for stale_k in [k for k, ts in _ACTIVE_CLOSING_MARKS.items() if (now_m - ts) >= _ACTIVE_CLOSING_TTL_S]:
+                    _ACTIVE_CLOSING_MARKS.pop(stale_k, None)
+            _ACTIVE_CLOSING_MARKS[key] = time.monotonic()
+        else:
+            _ACTIVE_CLOSING_MARKS.pop(key, None)
+
+
 def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool = False) -> dict[str, Any]:
     """Phase 1 of two-phase close: evaluate readiness and CAS state='open' -> 'closing'."""
+    marked: list[str] = []
     def _op() -> dict[str, Any]:
         scope = scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
         if scope.get("closed_ts") or scope.get("state") == "closed":
             return {"ok": True, "already": True, "closed": True, "closing": False, "scope_id": scope_id, "descendants": []}
-        if scope.get("state") == "closing":
+        cur_state = str(scope.get("state") or "open")
+        if cur_state == "closing" and _is_closing_mark_active(conn, scope_id):
             return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
         descendants = _scope_descendants_bottom_up(conn, scope_id)
         open_desc = [d for d in descendants if d.get("state") != "closed" and not d.get("closed_ts")]
@@ -573,6 +613,13 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
                 open_steps.append({"step_id": int(st["step_id"]), "name": st["name"], "status": status, "gate_ok": ev["ok"], "reason": ev.get("reason", "")})
             elif status == "done" and not ev["ok"]:
                 unverified.append({"step_id": int(st["step_id"]), "name": st["name"], "reason": ev.get("reason", "")})
+        if cur_state == "closing" and not force:
+            has_live_workers = conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id=? AND state IN ('active', 'spawning') LIMIT 1",
+                (scope_id,),
+            ).fetchone() is not None
+            if has_live_workers:
+                return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
         if not force and (direct_open or open_steps or unverified):
             return {
                 "ok": False, "closed": False, "closing": False, "scope_id": scope_id,
@@ -580,16 +627,26 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
                 "error": "scope has open child scopes" if direct_open else "scope has non-terminal or unverified steps",
             }
         pre_verified = (not open_desc and not open_steps and not unverified)
-        if conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (scope_id,)).rowcount != 1:
+        if cur_state == "open":
+            if conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (scope_id,)).rowcount != 1:
+                return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
+        elif cur_state != "closing":
             return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
         for d in open_desc:
             conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (str(d["scope_id"]),))
+        _set_closing_mark(conn, scope_id, True)
+        marked.append(scope_id)
         return {
             "ok": True, "already": False, "closed": False, "closing": True, "scope_id": scope_id,
             "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
             "pre_force_verified": pre_verified, "descendants": [str(d["scope_id"]) for d in open_desc],
         }
-    res = _run_immediate(conn, _op)
+    try:
+        res = _run_immediate(conn, _op)
+    except Exception:
+        for mid in marked:
+            _set_closing_mark(conn, mid, False)
+        raise
     if res.get("closing"):
         try:
             EVENT_HUB.publish(
@@ -607,14 +664,18 @@ def scope_reopen_from_closing(conn: sqlite3.Connection, scope_id: str, *, descen
     """Roll back state='closing' scopes back to 'open' if a two-phase close aborts."""
     if not scope_id:
         return False
+    cleared_ids: list[str] = []
     def _op() -> bool:
         desc_ids = [str(d["scope_id"]) for d in _scope_descendants_bottom_up(conn, scope_id)]
         targets = list(dict.fromkeys([scope_id, *(descendants or ()), *desc_ids]))
+        cleared_ids.extend(targets)
         reopened = 0
         for tid in targets:
             reopened += int(conn.execute("UPDATE scopes SET state='open' WHERE scope_id=? AND state='closing' AND closed_ts IS NULL", (tid,)).rowcount or 0)
         return reopened > 0
     ok = bool(_run_immediate(conn, _op))
+    for tid in cleared_ids:
+        _set_closing_mark(conn, tid, False)
     if ok:
         try:
             sc = scope_get(conn, scope_id)
@@ -697,6 +758,8 @@ def scope_close(
                 "closed_ts": now, "closed_by": closed_by or "", "summary": final_summary, "digest": digest,
                 "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified}
     res = _run_immediate(conn, _op)
+    if res.get("closed"):
+        _set_closing_mark(conn, scope_id, False)
     if res.get("closed") and not res.get("already"):
         try:
             EVENT_HUB.publish(
@@ -737,7 +800,7 @@ def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet
     return _run_immediate(conn, _op)
 
 def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
-    """Atomically flip an eligible scope from 'open' to 'closing' to prevent double-digest/double-wake."""
+    """Atomically claim digest readiness once per terminal wave under BEGIN IMMEDIATE without altering scopes.state."""
     def _op() -> bool:
         scope = scope_get(conn, scope_id)
         if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
@@ -746,7 +809,48 @@ def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
         if any(s["status"] in ("pending", "active", "waiting", "failed") for s in steps) or any(
                 s["status"] != "skipped" and not gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps):
             return False
-        return conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (scope_id,)).rowcount == 1
+        wave_sig = [[int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1)] for s in steps]
+        fp = hashlib.sha256(json.dumps(wave_sig, separators=(",", ":")).encode("utf-8")).hexdigest()
+        target_scope = str(scope.get("parent_scope_id") or scope_id)
+        dig_name = f"scope_digest:{scope_id}"
+        dig_producer = str(scope.get("owner_session") or scope_id)
+        now = _now()
+        row = conn.execute(
+            "SELECT id, meta_json FROM artifacts"
+            " WHERE scope_id=? AND step_id=0 AND attempt=1 AND name=? AND type='scope_digest'"
+            " ORDER BY id DESC LIMIT 1",
+            (target_scope, dig_name),
+        ).fetchone()
+        if row is not None:
+            meta = _parse_meta(row["meta_json"])
+            if str(meta.get("wave_fingerprint") or "") == fp:
+                return False
+            meta["wave_fingerprint"] = fp
+            meta["wave_steps"] = wave_sig
+            meta["claimed_ts"] = now
+            conn.execute(
+                "UPDATE artifacts SET meta_json=?, created_ts=? WHERE id=?",
+                (json.dumps(meta, ensure_ascii=False), now, int(row["id"])),
+            )
+            return True
+        digest_preview = _compile_scope_digest(scope, steps, str(scope.get("summary") or ""), True)
+        meta_s = json.dumps({"wave_fingerprint": fp, "wave_steps": wave_sig, "claimed_ts": now}, ensure_ascii=False)
+        conflict = conn.execute(
+            "SELECT id FROM artifacts WHERE scope_id=? AND producer_session=? AND step_id=0 AND name=? AND attempt=1 LIMIT 1",
+            (target_scope, dig_producer, dig_name),
+        ).fetchone()
+        if conflict is not None:
+            conn.execute(
+                "UPDATE artifacts SET type='scope_digest', body=?, meta_json=?, created_ts=? WHERE id=?",
+                (digest_preview, meta_s, now, int(conflict["id"])),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO artifacts(scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts)"
+                " VALUES(?, 0, 1, ?, 'scope_digest', ?, ?, '', ?, ?)",
+                (target_scope, dig_name, digest_preview, meta_s, dig_producer, now),
+            )
+        return True
     return bool(_run_immediate(conn, _op))
 
 

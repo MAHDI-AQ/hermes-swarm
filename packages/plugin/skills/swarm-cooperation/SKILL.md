@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "8.2.1"
+version: "8.2.2"
 description: "OPT-IN ONLY orchestration playbook for hermes-swarm — activate ONLY when the user explicitly invokes /swarm or explicitly asks to run a swarm. NEVER use unprompted for normal questions, research, or plain delegate_task requests."
 license: MIT
 ---
@@ -74,6 +74,8 @@ Pass `read_only=True` on `hive_spawn` whenever you specifically want strict zero
 5. **Verifier/Auditor `hive_submit` MUST specify `verdict`:** Standalone `@verifier`/`@auditor` steps do **NOT** need `requires_verdict=true` on `hive_spawn` (they ARE the judge — reserve `requires_verdict=true` for producer steps awaiting a separate judge). Always pass `verdict="PASS" | "FAIL" | "NEEDS_INFO"` explicitly on judge `hive_submit` — never omit `verdict`. For non-command docs/knowledge/planning tasks (`acceptance_cmd=""`), write-scoped non-code roles submit cleanly without needing dummy shell commands; for code tasks (`coder`/`designer`/`refinery`), run quoteless lane-local `acceptance_cmd` **after** your final edit before `hive_submit`.
 6. **3-Tier Escalations:** Teammate blockers → `@coordinator` (solves & resolves via `hive_post`/`hive_escalate(resolve)`). `@coordinator` blockers → `@primary`. **Only `@primary`** uses `to="human"` for vision or irreversible approvals.
 7. **Clean Closeout:** Before final `@primary [done]`, cancel obsolete pending steps (`hive_wake(action="cancel")`), retire finished teammates (`hive_wake(action="retire")`), and ensure zero active teammates/verifiers remain so `hive_scope(close)` records `verified: true`.
+8. **Disjoint Artifact Folders:** Never assign the same shared directory (such as `artifacts/`) to multiple parallel workers' `allowed_paths` — give each lane its own subfolder (e.g. `artifacts/<lane>/`) or reserve `artifacts/` for `@verifier` / `@coordinator`.
+9. **Browser & Server Cleanup:** Reuse a single `browser_exec` tab (`goto()`) instead of spawning multiple `new_tab()` calls, close opened test tabs before `hive_submit`, and stop temporary HTTP servers before retiring so no zombie audio or background processes linger.
 
 ---
 

@@ -57,6 +57,8 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
@@ -69,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "8.2.1"
+VERSION = "8.2.2"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -341,6 +343,15 @@ _SETTLE_LOCK = threading.Lock()
 _SETTLED_TIMERS: dict[str, tuple[int, threading.Timer]] = {}
 _SETTLE_SEQ: int = 0
 _SETTLE_GRACE_SECONDS = 2.5
+
+_BROWSER_URLS_LOCK = threading.Lock()
+_SCOPE_BROWSER_URLS: OrderedDict[str, set[str]] = OrderedDict()
+_SCOPE_BROWSER_CAP = 128
+_LOOPBACK_URL_RE = re.compile(
+    r"\b(https?)://(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})(?=[\s/\"'`<>),;?]|$)",
+    re.IGNORECASE,
+)
+_FILE_URL_RE = re.compile(r"file:///?([^\s\"'`<>)]+)", re.IGNORECASE)
 
 
 def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
@@ -1235,8 +1246,182 @@ def _has_open_scopes_ro(db_file: str) -> bool:
         return False
 
 
+def _norm_file_url_path(raw_path: str) -> str:
+    clean = urllib.parse.unquote(str(raw_path or "")).split("?", 1)[0].split("#", 1)[0]
+    clean = clean.replace("\\", "/").lstrip("/")
+    return clean.lower() if os.name == "nt" else clean
+
+
+def _extract_local_browser_targets(blob: Any) -> set[str]:
+    """Extract loopback HTTP(S) origins and local file:// targets touched by browser_exec."""
+    if blob is None:
+        return set()
+    if isinstance(blob, Mapping):
+        text = "\n".join(str(v) for v in blob.values() if isinstance(v, str))
+    elif isinstance(blob, (list, tuple)):
+        text = "\n".join(str(v) for v in blob if isinstance(v, str))
+    else:
+        text = str(blob)
+    if not text or ("://" not in text and "file:" not in text.lower()):
+        return set()
+    targets: set[str] = set()
+    for m in _LOOPBACK_URL_RE.finditer(text):
+        scheme = m.group(1).lower()
+        try:
+            port = int(m.group(2))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= port <= 65535:
+            targets.add(f"loopback:{scheme}:{port}")
+    for m in _FILE_URL_RE.finditer(text):
+        norm_p = _norm_file_url_path(m.group(1))
+        if not norm_p:
+            continue
+        targets.add(f"file:{norm_p}")
+        parts = [p for p in norm_p.split("/") if p]
+        if len(parts) >= 3 and "." in parts[-1]:
+            parent_p = norm_p.rsplit("/", 1)[0].rstrip("/") + "/"
+            targets.add(f"file:{parent_p}")
+    return targets
+
+
+def _record_scope_browser_urls(scope_id: str, *blobs: Any) -> None:
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    found: set[str] = set()
+    for b in blobs:
+        found |= _extract_local_browser_targets(b)
+    if not found:
+        return
+    with _BROWSER_URLS_LOCK:
+        bucket = _SCOPE_BROWSER_URLS.get(sid)
+        if bucket is None:
+            bucket = set()
+            _SCOPE_BROWSER_URLS[sid] = bucket
+        bucket |= found
+        _SCOPE_BROWSER_URLS.move_to_end(sid)
+        while len(_SCOPE_BROWSER_URLS) > _SCOPE_BROWSER_CAP:
+            _SCOPE_BROWSER_URLS.popitem(last=False)
+
+
+def _hermes_home_dir() -> Path:
+    raw = str(os.environ.get("HERMES_HOME") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".hermes"
+
+
+def _read_hermes_devtools_endpoint() -> tuple[int, str] | None:
+    """Read ONLY Hermes's dedicated headless browser DevToolsActivePort (never port 9222/real Chrome)."""
+    home = _hermes_home_dir()
+    for cand in (
+        home / "browser-profile" / "chrome" / "DevToolsActivePort",
+        home / "browser-profile" / "DevToolsActivePort",
+    ):
+        try:
+            if not cand.is_file():
+                continue
+            lines = cand.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except OSError:
+            continue
+        if len(lines) < 2:
+            continue
+        port_s = lines[0].strip()
+        ws_path = lines[1].strip()
+        if not port_s.isdigit() or not ws_path.startswith("/devtools/browser/"):
+            continue
+        port = int(port_s)
+        if 1 <= port <= 65535:
+            return port, ws_path
+    return None
+
+
+def _cdp_loopback_get(url: str, timeout_s: float = 0.5) -> bytes:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=timeout_s) as resp:
+        return resp.read()
+
+
+def _browser_target_matches(raw_url: str, tracked: set[str]) -> bool:
+    url = str(raw_url or "").strip()
+    if not url or url.startswith(("about:", "chrome:", "devtools:", "edge:", "data:")):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1"):
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return f"loopback:{scheme}:{port}" in tracked
+    if scheme == "file":
+        cand = _norm_file_url_path(parsed.path or "")
+        if not cand:
+            return False
+        cand_key = f"file:{cand}"
+        for pat in tracked:
+            if not pat.startswith("file:"):
+                continue
+            if cand_key == pat or (pat.endswith("/") and cand_key.startswith(pat)):
+                return True
+    return False
+
+
+def cleanup_scope_headless_tabs(scope_id: str) -> int:
+    """Close Hermes headless-Chrome tabs matching URLs opened by ``scope_id``; returns closed count."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return 0
+    with _BROWSER_URLS_LOCK:
+        targets: set[str] = set()
+        for k in [k for k in _SCOPE_BROWSER_URLS if k == sid or k.startswith(f"{sid}:")]:
+            targets |= _SCOPE_BROWSER_URLS.pop(k, set())
+    if not targets:
+        return 0
+    endpoint = _read_hermes_devtools_endpoint()
+    if endpoint is None:
+        return 0
+    port, ws_path = endpoint
+    base = f"http://127.0.0.1:{port}"
+    try:
+        ver_raw = _cdp_loopback_get(f"{base}/json/version", timeout_s=0.5)
+        ver = json.loads(ver_raw.decode("utf-8", errors="replace"))
+        ws_url = str((ver or {}).get("webSocketDebuggerUrl") or "")
+        if not ws_url.endswith(ws_path):
+            return 0
+        tabs_raw = _cdp_loopback_get(f"{base}/json/list", timeout_s=0.5)
+        tabs = json.loads(tabs_raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return 0
+    if not isinstance(tabs, list):
+        return 0
+    closed = 0
+    for tab in tabs:
+        if not isinstance(tab, Mapping):
+            continue
+        if str(tab.get("type") or "").lower() != "page":
+            continue
+        if not _browser_target_matches(str(tab.get("url") or ""), targets):
+            continue
+        tid = str(tab.get("id") or "").strip()
+        if not tid:
+            continue
+        try:
+            _cdp_loopback_get(f"{base}/json/close/{urllib.parse.quote(tid, safe='')}", timeout_s=0.5)
+            closed += 1
+        except Exception:
+            pass
+    return closed
+
+
 def _shutdown_runtime() -> None:
     _cancel_all_settle_timers()
+    try:
+        with _BROWSER_URLS_LOCK:
+            pending_sids = list(_SCOPE_BROWSER_URLS.keys())
+        for sid in pending_sids:
+            cleanup_scope_headless_tabs(sid)
+    except Exception as exc:
+        logger.debug("hermes-swarm browser tab cleanup on shutdown skipped: %s", exc)
     try:
         wd = _watchdog()
         stop_fn = getattr(wd, "stop", None) if wd is not None else None
@@ -2506,10 +2691,12 @@ def _infer_role_profile(declared: str, spawner_exists: bool = True) -> str:
 
 
 def _claim_concrete_allowed_paths(
-    conn: Any, scope_id: str, canon_sid: str, allowed_paths: list[str]
+    conn: Any, scope_id: str, canon_sid: str, allowed_paths: list[str], role_profile: str = ""
 ) -> list[str]:
     """Best-effort re-acquire concrete allowed_paths claims on wake; return conflict descriptions."""
     if not scope_id or not canon_sid or not allowed_paths:
+        return []
+    if role_profile and _policies.is_coordinator_role(role_profile):
         return []
     upsert_fn = getattr(_bus, "claim_upsert", None)
     if not callable(upsert_fn):
@@ -2933,8 +3120,10 @@ def _on_subagent_start(
                             upsert_kw[opt_k] = opt_v
                     roster_fn(conn, scope_id, child_sid, **upsert_kw)
 
-        if allowed_paths:
-            conflicts = _claim_concrete_allowed_paths(conn, scope_id, canon_sid, allowed_paths)
+        if allowed_paths and not _policies.is_coordinator_role(role_profile):
+            conflicts = _claim_concrete_allowed_paths(
+                conn, scope_id, canon_sid, allowed_paths, role_profile=role_profile
+            )
             if conflicts:
                 _rearm_put(
                     child_sid,
@@ -3690,6 +3879,9 @@ def _on_pre_tool_call(
                 _clear_non_swarm_seen(session_id)
 
         if is_swarm and session_id and tool_name:
+            eff_tool = u_name or tool_name
+            if eff_tool == "browser_exec" or eff_tool.startswith("browser_"):
+                _record_scope_browser_urls(coords[1], eff_args, u_args)
             kind, label, detail = _classify_tool_activity(tool_name, eff_args)
             _set_live_activity(
                 session_id,
@@ -4027,6 +4219,8 @@ def _on_post_tool_call(
                 term_rc = _extract_terminal_exit_code(result, status)
 
         if is_swarm and session_id and resolved_tool:
+            if resolved_tool == "browser_exec" or resolved_tool.startswith("browser_"):
+                _record_scope_browser_urls(coords[1], eff_args, result)
             _set_live_activity(
                 session_id,
                 kind="thinking",
@@ -5734,6 +5928,8 @@ def register(ctx: Any) -> None:
         _REPLAY_COOLDOWN.clear()
     with _NON_SWARM_LOCK:
         _NON_SWARM_SEEN.clear()
+    with _BROWSER_URLS_LOCK:
+        _SCOPE_BROWSER_URLS.clear()
     if hasattr(_tools, "set_ctx"):
         _tools.set_ctx(ctx)
     _apply_config(ctx)
