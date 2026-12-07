@@ -356,12 +356,6 @@ def _is_explicit_swarm_scope(conn: Any, scope: Mapping[str, Any] | None) -> bool
         spec = {}
     if isinstance(spec, Mapping) and spec.get("opt_in"):
         return True
-    try:
-        has_step = conn.execute("SELECT 1 FROM steps WHERE scope_id=? LIMIT 1", (str(scope.get("scope_id") or ""),)).fetchone() is not None
-        if has_step:
-            return True
-    except Exception:
-        pass
     return False
 
 
