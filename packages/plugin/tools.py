@@ -348,6 +348,24 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             return _fail(f"no matching step found in scope {scope_id!r}")
         step_id = int(step["step_id"])
 
+        canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+        caller_member = _bus.member_row(conn, scope_id, canon_caller) if canon_caller else None
+        caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
+        scope_row = _bus.scope_get(conn, scope_id) or {}
+        step_owner = str(step.get("child_session") or "")
+        step_role = str(step.get("role_profile") or "").strip().lower()
+        if (
+            session_id
+            and step_owner
+            and canon_caller != step_owner
+            and (caller_role in ("coordinator", "lead") or canon_caller == str(scope_row.get("owner_session") or ""))
+            and step_role in ("coder", "documenter", "refinery", "verifier")
+        ):
+            return _fail(
+                f"Cannot call hive_submit on teammate step #{step_id} ({step.get('name') or step_role}). "
+                "Wake or steer that teammate to submit its own step, or omit step_id to submit your own step."
+            )
+
         raw_status = _text(args.get("status"), "status").strip().lower()
         raw_verdict = _text(args.get("verdict"), "verdict").strip().upper()
         summary = _text(args.get("summary"), "summary", limit=2000).strip()
@@ -436,7 +454,8 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
         tree_sha = _git_tree_sha(cwd)
         if (
             status_norm == "done"
-            and str(step.get("role_profile") or "").lower() in ("coder", "documenter", "refinery")
+            and step_role in ("coder", "documenter", "refinery")
+            and caller_role not in ("coordinator", "lead")
             and (files_changed or str(step.get("evidence_cmd") or "").strip())
         ):
             attempt_cur = max(1, int(step.get("attempt") or 1))
@@ -787,6 +806,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         sender_name = _caller_name(conn, scope_id, session_id)
         names = _roster_names_map(conn, scope_id, scope)
 
+        self_sids = {s for s in (canon_sender, session_id) if s}
         targets: list[str | None] = []
         if explicit_to:
             low = explicit_to.lower()
@@ -815,7 +835,8 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             if is_broadcast:
                 targets = [None]
             elif mentioned_sessions:
-                targets = list(mentioned_sessions)
+                filtered_mentions = [s for s in mentioned_sessions if s not in self_sids]
+                targets = filtered_mentions if filtered_mentions else [None]
             else:
                 retired_tok = _retired_mention_match(conn, scope_id, body)
                 if retired_tok:
@@ -845,9 +866,9 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             and canon_sender in {str(scope.get("owner_session") or ""), root_owner}
         )
         wake_results: list[dict[str, Any]] = []
-        # Concrete non-None addressees wake automatically; @all (None) queues unread only
+        # Concrete non-None addressees wake automatically; @all (None) and self never wake
         for target_sess, mid in zip(targets, msg_ids):
-            if not target_sess:
+            if not target_sess or target_sess in self_sids:
                 continue
             if is_authority_sender and hasattr(_bus, "escalation_resolve_for_session"):
                 try:
@@ -1206,7 +1227,31 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         ephemeral = bool(args.get("ephemeral", False))
 
         scope_row = _bus.scope_get(conn, scope_id) or {}
-        _driver.remember_scope_owner(str(scope_row.get("root_swarm_id") or scope_id))
+        root_id = str(scope_row.get("root_swarm_id") or scope_id)
+        root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
+        root_owner = str((root_scope or scope_row).get("owner_session") or "")
+        canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+        if (
+            session_id
+            and root_owner
+            and canon_caller == root_owner
+            and not scope_row.get("parent_scope_id")
+            and profile.name not in ("coordinator", "lead")
+        ):
+            coord_row = conn.execute(
+                "SELECT role_name, child_session FROM roster "
+                "WHERE scope_id = ? AND role_profile = 'coordinator' AND state != 'retired' AND child_session != ? "
+                "ORDER BY started_ts ASC LIMIT 1",
+                (scope_id, root_owner),
+            ).fetchone()
+            if coord_row is not None:
+                cname = str(coord_row["role_name"] or "coordinator")
+                return _fail(
+                    f"Primary orchestrator guard: @{cname} is already active in scope {scope_id!r}. "
+                    f"Delegate new lanes, scaffolding, and QA to @{cname} via hive_post(to={cname!r}, ...) "
+                    "instead of spawning leaf workers directly."
+                )
+        _driver.remember_scope_owner(root_id)
 
         created_here = step_id == 0
         if created_here:

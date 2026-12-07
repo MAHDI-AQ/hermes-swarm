@@ -1,7 +1,7 @@
 """Swarm bus v7.0 storage: thread-local SQLite WAL pool, scopes, steps, gates, claims, and inbox."""
 from __future__ import annotations
 
-import hashlib, importlib.util, json, os, re, sqlite3, subprocess, threading, time, uuid
+import ctypes, hashlib, importlib.util, json, os, re, sqlite3, subprocess, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,40 @@ _GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), {}
 
 def _now() -> float:
     return time.time()
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if OS process `pid` is currently alive."""
+    try:
+        p = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    if p == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = k32.OpenProcess(0x1000, False, p)
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                code = ctypes.c_ulong(0)
+                return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code)) and int(code.value) == 259)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def db_path() -> str:
@@ -202,7 +236,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
             try:
                 if (conn.execute("SELECT 1 FROM scopes LIMIT 1").fetchone() is None
                     or int(conn.execute("PRAGMA user_version").fetchone()[0]) != _schema.SCHEMA_VERSION
-                    or "tip_session_id" not in _schema._cols(conn, "roster")
+                    or "owner_pid" not in _schema._cols(conn, "roster")
                     or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarms'").fetchone() is not None):
                     raise sqlite3.OperationalError("re-migrate needed")
             except sqlite3.OperationalError:
@@ -606,7 +640,8 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
             conn.execute("UPDATE steps SET status=? WHERE scope_id=? AND step_id=?", (final_status, scope_id, int(step_id)))
         if summary.strip():
             try:
-                post_msg(conn, scope_id, canon, step.get("name") or canon[-8:], "info", f"step #{step_id} ({final_status}): {summary.strip()}"[:MAX_BODY])
+                post_msg(conn, scope_id, canon, step.get("name") or canon[-8:], "info",
+                         f"step #{step_id} ({final_status}): {summary.strip()}"[:MAX_BODY], to_session=None, parse_mentions=False)
             except Exception:
                 pass
         return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt,
@@ -785,7 +820,7 @@ def _roster_names(conn: sqlite3.Connection, scope_id: str) -> dict[str, str]:
             names.setdefault("owner", str(root["owner_session"]))
     return names
 
-def parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, str]:
+def _parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, str]:
     """Extract (sessions, broadcast, channel) from @name, @group, @all, @#channel."""
     found, broadcast, channel, body = [], False, "", text or ""
     for i, ch in enumerate(body):
@@ -808,9 +843,13 @@ def parse_mentions(text: str, names: dict[str, str]) -> tuple[list[str], bool, s
             found.extend(sid for n, sid in names.items() if n.startswith(token + "-") and n[len(token) + 1 :].isdigit())
     return list(dict.fromkeys(found)), broadcast, channel
 
+
+parse_mentions = _parse_mentions
+
+
 def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sender_name: str, kind: str, body: str,
              *, to_session: str | None = None, channel: str = DEFAULT_CHANNEL, verdict_of_step: int = 0,
-             verdict_of_attempt: int = 0, audience: str = "") -> int:
+             verdict_of_attempt: int = 0, audience: str = "", parse_mentions: bool = True) -> int:
     if kind not in MESSAGE_KINDS:
         raise ValueError(f"kind must be one of {', '.join(MESSAGE_KINDS)}")
     body = (body or "").strip()
@@ -824,7 +863,13 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
         chan = normalise_channel(channel)
-        named, _b, named_chan = parse_mentions(body, _roster_names(conn, scope_id))
+        sm = member_row(conn, scope_id, sender_session) if sender_session else None
+        sender_ids = {x for x in (sender_session, str(sm["child_session"]) if sm else "") if x}
+        if parse_mentions:
+            named, _b, named_chan = _parse_mentions(body, _roster_names(conn, scope_id))
+            named = [x for x in named if x not in sender_ids]
+        else:
+            named, named_chan = [], ""
         if named_chan and chan == DEFAULT_CHANNEL:
             chan = normalise_channel(named_chan)
         target = to_session or (named[0] if named else None)
@@ -1237,12 +1282,12 @@ def roster_try_reserve_spawn(
         bud = _budget_snapshot(conn, str(scope["root_swarm_id"]), scope_id, max_members_override=max_members)
         if not bud["ok"]:
             return False, None, f"member budget reached ({bud['tree_live']}/{bud['tree_cap']})"
-        now = _now()
+        now, pid = _now(), os.getpid()
         conn.execute(
             "INSERT INTO roster(scope_id, child_session, role_name, role_profile, parent_session, ephemeral, state,"
-            " channels, started_ts, last_seen_ts, tip_session_id, allowed_paths_json)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, '*', ?, ?, ?, ?)",
-            (scope_id, placeholder_session, clean_name, prof, parent_session or "", 1 if ephemeral else 0, STATE_SPAWNING, now, now, placeholder_session, paths_s),
+            " channels, started_ts, last_seen_ts, tip_session_id, allowed_paths_json, owner_pid)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, '*', ?, ?, ?, ?, ?)",
+            (scope_id, placeholder_session, clean_name, prof, parent_session or "", 1 if ephemeral else 0, STATE_SPAWNING, now, now, placeholder_session, paths_s, pid),
         )
         conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', COALESCE((SELECT MAX(id) FROM messages WHERE scope_id=?), 0))",
                      (scope_id, placeholder_session, scope_id))
@@ -1260,7 +1305,7 @@ def roster_promote_spawn(
     ts_json = _to_json(list(toolsets) if isinstance(toolsets, (list, tuple, set)) else (toolsets if toolsets is not None else []), "[]")
     ap_json = _to_json(list(allowed_paths) if isinstance(allowed_paths, (list, tuple, set)) else (allowed_paths if allowed_paths is not None else []), "[]")
     def _op() -> dict[str, Any] | None:
-        now = _now()
+        now, pid = _now(), os.getpid()
         ph = conn.execute("SELECT * FROM roster WHERE scope_id=? AND child_session=?", (scope_id, placeholder_session)).fetchone() if placeholder_session else None
         ex = conn.execute("SELECT * FROM roster WHERE scope_id=? AND child_session=?", (scope_id, child_session)).fetchone()
         if placeholder_session and placeholder_session != child_session:
@@ -1279,10 +1324,10 @@ def roster_promote_spawn(
                 " endpoint=CASE WHEN ?='' THEN endpoint ELSE ? END,"
                 " root_parent_session_id=CASE WHEN root_parent_session_id='' THEN ? ELSE root_parent_session_id END,"
                 " allowed_paths_json=CASE WHEN ? IN ('','[]') THEN allowed_paths_json ELSE ? END,"
-                " state='active', stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=?",
+                " state='active', stopped_ts=NULL, last_seen_ts=?, owner_pid=? WHERE scope_id=? AND child_session=?",
                 (child_session, child_session, subagent_id or "", goal or "", context or "", ts_json,
                  model or "", model or "", provider or "", provider or "", endpoint or "", endpoint or "",
-                 root_parent_session_id or "", ap_json, ap_json, now, scope_id, placeholder_session),
+                 root_parent_session_id or "", ap_json, ap_json, now, pid, scope_id, placeholder_session),
             )
         elif ex is not None:
             if ph is not None and placeholder_session != child_session:
@@ -1296,10 +1341,10 @@ def roster_promote_spawn(
                 " endpoint=CASE WHEN ?='' THEN endpoint ELSE ? END,"
                 " root_parent_session_id=CASE WHEN root_parent_session_id='' THEN ? ELSE root_parent_session_id END,"
                 " allowed_paths_json=CASE WHEN ? IN ('','[]') THEN allowed_paths_json ELSE ? END,"
-                " state='active', stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=?",
+                " state='active', stopped_ts=NULL, last_seen_ts=?, owner_pid=? WHERE scope_id=? AND child_session=?",
                 (child_session, subagent_id or "", goal or "", context or "", ts_json,
                  model or "", model or "", provider or "", provider or "", endpoint or "", endpoint or "",
-                 root_parent_session_id or "", ap_json, ap_json, now, scope_id, child_session),
+                 root_parent_session_id or "", ap_json, ap_json, now, pid, scope_id, child_session),
             )
         else:
             return roster_upsert(conn, scope_id, child_session, subagent_id=subagent_id or None, model=model, provider=provider,
@@ -1327,19 +1372,19 @@ def roster_upsert(
         ex = member_row(conn, scope_id, child_session)
         canon = str(ex["child_session"]) if ex else child_session
         tip = tip_session_id or (child_session if ex and canon != child_session else "") or canon
-        now = _now()
+        now, pid = _now(), os.getpid()
         conn.execute(
             "INSERT INTO roster(scope_id, child_session, subagent_id, role_name, role_profile, parent_session,"
             " model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts,"
-            " goal, context, toolsets_json, endpoint, tip_session_id, allowed_paths_json, root_parent_session_id)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id, child_session) DO UPDATE SET"
+            " goal, context, toolsets_json, endpoint, tip_session_id, allowed_paths_json, root_parent_session_id, owner_pid)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id, child_session) DO UPDATE SET"
             " subagent_id=COALESCE(excluded.subagent_id, roster.subagent_id),"
             " role_name=CASE WHEN excluded.role_name!='' THEN excluded.role_name ELSE roster.role_name END,"
             " role_profile=excluded.role_profile, parent_session=CASE WHEN excluded.parent_session!='' THEN excluded.parent_session ELSE roster.parent_session END,"
             " model=CASE WHEN excluded.model!='' THEN excluded.model ELSE roster.model END,"
             " provider=CASE WHEN excluded.provider!='' THEN excluded.provider ELSE roster.provider END,"
             " worktree_path=CASE WHEN excluded.worktree_path!='' THEN excluded.worktree_path ELSE roster.worktree_path END,"
-            " ephemeral=excluded.ephemeral, state=excluded.state, channels=excluded.channels, stopped_ts=NULL, last_seen_ts=excluded.last_seen_ts,"
+            " ephemeral=excluded.ephemeral, state=excluded.state, channels=excluded.channels, stopped_ts=NULL, last_seen_ts=excluded.last_seen_ts, owner_pid=excluded.owner_pid,"
             " goal=CASE WHEN roster.goal='' THEN excluded.goal ELSE roster.goal END,"
             " context=CASE WHEN roster.context='' THEN excluded.context ELSE roster.context END,"
             " toolsets_json=CASE WHEN roster.toolsets_json IN ('','[]') THEN excluded.toolsets_json ELSE roster.toolsets_json END,"
@@ -1349,7 +1394,7 @@ def roster_upsert(
             " root_parent_session_id=CASE WHEN roster.root_parent_session_id='' THEN excluded.root_parent_session_id ELSE roster.root_parent_session_id END",
             (scope_id, canon, subagent_id, (role_name or "").strip()[:80], (role_profile or "coder").strip().lower(),
              parent_session or "", model or "", provider or "", worktree_path or "", 1 if ephemeral else 0, st, stored_ch, now, now,
-             goal or "", context or "", ts_json, endpoint or "", tip, ap_json, root_parent_session_id or "", tip_session_id or ""),
+             goal or "", context or "", ts_json, endpoint or "", tip, ap_json, root_parent_session_id or "", pid, tip_session_id or ""),
         )
         conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', COALESCE((SELECT MAX(id) FROM messages WHERE scope_id=?), 0))",
                      (scope_id, canon, scope_id))
@@ -1378,11 +1423,39 @@ def roster_try_wake(
             return None
         cs = str(m["child_session"])
         cur = conn.execute(
-            f"UPDATE roster SET state=?, wake_count=wake_count+1, stopped_ts=NULL, pending_wake=0, last_seen_ts=? WHERE scope_id=? AND child_session=? AND state IN ({','.join('?' * len(expected_states))})",
-            (target_state, now, scope_id, cs, *expected_states),
+            f"UPDATE roster SET state=?, wake_count=wake_count+1, stopped_ts=NULL, pending_wake=0, last_seen_ts=?, owner_pid=? WHERE scope_id=? AND child_session=? AND state IN ({','.join('?' * len(expected_states))})",
+            (target_state, now, os.getpid(), scope_id, cs, *expected_states),
         )
         return member_row(conn, scope_id, cs) if cur.rowcount == 1 else None
     return _run_immediate(conn, _op)
+
+def roster_rollback_wake(
+    conn: sqlite3.Connection, scope_id: str, child_session: str, *, next_state: str = STATE_ERROR, summary: str = "",
+) -> dict[str, Any] | None:
+    """Roll back wake_count increment when wake dispatch fails before _run_child_lifecycle."""
+    if not (scope_id and child_session):
+        return None
+    st = next_state if next_state in (STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR) else STATE_ERROR
+    def _op() -> dict[str, Any] | None:
+        m = member_row(conn, scope_id, child_session)
+        if m is None or m.get("state") == STATE_RETIRED:
+            return m
+        cs, now = str(m["child_session"]), _now()
+        conn.execute(
+            "UPDATE roster SET state=?, wake_count=MAX(0, wake_count-1), stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=? AND state!='retired'",
+            (st, now, now, scope_id, cs),
+        )
+        return member_row(conn, scope_id, cs)
+    return _run_immediate(conn, _op)
+
+def roster_touch(conn: sqlite3.Connection, scope_id: str, session_id: str) -> bool:
+    """Heartbeat active roster row with current timestamp and owner_pid."""
+    if not (scope_id and session_id):
+        return False
+    return bool(_run_immediate(conn, lambda: bool(conn.execute(
+        "UPDATE roster SET last_seen_ts=?, owner_pid=? WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?)) AND state!='retired'",
+        (_now(), os.getpid(), scope_id, session_id, session_id),
+    ).rowcount)))
 
 def roster_park(
     conn: sqlite3.Connection, scope_id: str, child_session: str, *, tip_session_id: str = "",
@@ -1410,20 +1483,35 @@ def roster_park(
         return {"parked": True, "roster": member_row(conn, scope_id, cs), "unread_mentions": unread}
     return _run_immediate(conn, _op)
 
-def reconcile_stale_active_on_boot(conn: sqlite3.Connection, boot_ts: float) -> int:
-    """Reconcile prior-process spawning/active roster rows to waiting and sweep their stale claims."""
+def reconcile_stale_active_on_boot(conn: sqlite3.Connection, boot_ts: float, *, active_sessions: Any = None) -> int:
+    """Reconcile prior-process stale spawning/active roster rows to waiting without wiping live PIDs."""
+    live_set = {str(x) for x in (active_sessions or ()) if x}
+    cur_pid = os.getpid()
     def _op() -> int:
-        rows = conn.execute("SELECT scope_id, child_session, tip_session_id FROM roster WHERE state IN ('spawning', 'active') AND COALESCE(last_seen_ts, started_ts)<?",
-                            (float(boot_ts),)).fetchall()
+        rows = conn.execute(
+            "SELECT scope_id, child_session, tip_session_id, started_ts, last_seen_ts, owner_pid"
+            " FROM roster WHERE state IN ('spawning', 'active')"
+        ).fetchall()
         if not rows:
             return 0
-        now = _now()
+        now, reconciled = _now(), 0
         for r in rows:
             sid, cs, tip = str(r["scope_id"]), str(r["child_session"]), str(r["tip_session_id"] or "")
+            if cs in live_set or (tip and tip in live_set):
+                continue
+            pid = int(r["owner_pid"] or 0)
+            if pid > 0 and pid != cur_pid:
+                if _pid_is_alive(pid):
+                    continue
+            else:
+                seen = float(r["last_seen_ts"] if r["last_seen_ts"] is not None else (r["started_ts"] or 0.0))
+                if seen >= float(boot_ts):
+                    continue
             conn.execute("UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? WHERE scope_id=? AND child_session=? AND state IN ('spawning','active')",
                          (now, now, sid, cs))
             conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session IN (?, ?)", (sid, cs, tip or cs))
-        return len(rows)
+            reconciled += 1
+        return reconciled
     return int(_run_immediate(conn, _op))
 
 def roster_depart(conn: sqlite3.Connection, scope_id: str, child_session: str, status: str = "done", summary: str = "") -> bool:

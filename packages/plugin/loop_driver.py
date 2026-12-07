@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 import uuid
 import weakref
 from typing import Any
@@ -186,6 +187,17 @@ def steer_or_wake_active_runner(
         rec = _ACTIVE_RUNNERS.get(key)
     child = rec.get("agent") if rec else None
     sid_ref = str((rec or {}).get("subagent_id") or subagent_id or "")
+    if child is None and sid_ref:
+        active_map = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents")
+        active_lock = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents_lock")
+        if isinstance(active_map, dict):
+            if active_lock is not None:
+                with active_lock:
+                    reg_rec = active_map.get(sid_ref)
+                    child = reg_rec.get("agent") if isinstance(reg_rec, dict) else None
+            else:
+                reg_rec = active_map.get(sid_ref)
+                child = reg_rec.get("agent") if isinstance(reg_rec, dict) else None
     tkt = int(ticket or 0)
     if child is not None and hasattr(child, "steer"):
         ok = False
@@ -206,6 +218,35 @@ def steer_or_wake_active_runner(
             with contextlib.suppress(Exception):
                 return bool(steer_fn(sid_ref, text, owner_session_id=None))
     return False
+
+
+def _is_live_in_runtime(
+    scope_id: str,
+    canon_sid: str,
+    subagent_id: str = "",
+) -> tuple[bool, Any]:
+    """Check _ACTIVE_RUNNERS, _QUEUED_WAKES, and Hermes _active_subagents before spawning/waking."""
+    key = (str(scope_id), str(canon_sid))
+    with _RUNNERS_LOCK:
+        rec = _ACTIVE_RUNNERS.get(key)
+        if rec is not None:
+            return True, rec.get("agent")
+        if key in _QUEUED_WAKES:
+            return True, None
+    if subagent_id:
+        active_map = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents")
+        active_lock = _lazy_hermes_attr("agent.subagents.registry", "_active_subagents_lock")
+        if isinstance(active_map, dict):
+            if active_lock is not None:
+                with active_lock:
+                    reg_rec = active_map.get(subagent_id)
+                    if isinstance(reg_rec, dict):
+                        return True, reg_rec.get("agent")
+            else:
+                reg_rec = active_map.get(subagent_id)
+                if isinstance(reg_rec, dict):
+                    return True, reg_rec.get("agent")
+    return False, None
 
 
 def drain_steer_tickets_for_session(
@@ -720,8 +761,10 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
 
     if profile.name in ("coordinator", "lead"):
         lead_playbook = (
-            "COORDINATOR PLAYBOOK: Discover tools via tool_describe(['hive_scope','hive_spawn','hive_wake',"
-            "'hive_submit','hive_escalate','hive_inbox','hive_post','hive_claim']). "
+            "COORDINATOR PLAYBOOK: You own architecture, contracts (docs/CONTRACT.md), scaffolding, "
+            "workstream delegation, and QA (@verifier/smoke) end-to-end — NEVER rely on @primary for "
+            "technical design, files, or testing. Discover tools via tool_describe(['hive_scope','hive_spawn',"
+            "'hive_wake','hive_submit','hive_escalate','hive_inbox','hive_post','hive_claim']). "
             "(a) Assemble 3-5 persistent domain teammates ONCE via hive_spawn(name='storage', role_profile='coder', "
             "allowed_paths=[...], acceptance_cmd='<lane-local check>') — NEVER spawn *-patcher clones; "
             "(b) Use a briefer only on unfamiliar/large repos (skip ceremony on small 1-2 module scopes); "
@@ -988,16 +1031,136 @@ def _can_persistent_resume(parent_agent: Any, member: dict | None, allow_stand_i
 
 
 def _parse_endpoint_tuple(raw: Any) -> tuple[str, str] | None:
-    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+    if isinstance(raw, (list, tuple)) and len(raw) == 2 and (raw[0] or raw[1]):
         return (str(raw[0]), str(raw[1]))
     if isinstance(raw, str) and raw.strip():
         try:
             parsed = json.loads(raw)
-            if isinstance(parsed, list) and len(parsed) == 2:
+            if isinstance(parsed, list) and len(parsed) == 2 and (parsed[0] or parsed[1]):
                 return (str(parsed[0]), str(parsed[1]))
         except Exception:
             pass
     return None
+
+
+def _resolve_child_max_iterations(parent_agent: Any) -> int:
+    cfg_val: Any = None
+    load_cfg = _lazy_hermes_attr("agent.subagents.config", "_load_config")
+    if callable(load_cfg):
+        with contextlib.suppress(Exception):
+            cfg = load_cfg()
+            if isinstance(cfg, dict):
+                cfg_val = cfg.get("max_iterations")
+    parent_val = getattr(parent_agent, "max_iterations", None)
+    try:
+        chosen = int(cfg_val or parent_val or 250)
+    except (TypeError, ValueError):
+        chosen = 250
+    return max(250, chosen)
+
+
+def _build_child_kwargs(
+    *,
+    goal: str,
+    context: str | None,
+    toolsets: list[str] | None,
+    model: str | None,
+    parent_agent: Any,
+    override_provider: str | None = None,
+    role: str = "leaf",
+    subagent_id: str | None = None,
+    session_id: str | None = None,
+    expect_endpoint: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """Keyword-only argument dict matching agent.subagents.results._build_child_preserving_parent_tools."""
+    kw: dict[str, Any] = {
+        "task_index": 0,
+        "goal": goal,
+        "context": context,
+        "toolsets": list(toolsets) if toolsets else None,
+        "model": model,
+        "max_iterations": _resolve_child_max_iterations(parent_agent),
+        "task_count": 1,
+        "parent_agent": parent_agent,
+        "role": role or "leaf",
+    }
+    if override_provider:
+        kw["override_provider"] = override_provider
+    if subagent_id:
+        kw["subagent_id"] = subagent_id
+    if session_id:
+        kw["session_id"] = session_id
+    if expect_endpoint is not None:
+        kw["expect_endpoint"] = expect_endpoint
+    builder_impl = _lazy_hermes_attr("agent.subagents.spawn", "_build_child_agent")
+    if callable(builder_impl):
+        with contextlib.suppress(Exception):
+            params = inspect.signature(builder_impl).parameters
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kw = {k: v for k, v in kw.items() if k in params}
+    return kw
+
+
+def _escalate_runner_failure(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    canon_sid: str,
+    member: dict | None,
+    scope: dict | None,
+    exc: Exception | str,
+    tb_tail: str = "",
+    *,
+    ctx: Any = None,
+) -> None:
+    """Open an escalation and notify coordinator/primary so PersistentRunner failures never sit silent."""
+    if conn is None or not scope_id or not canon_sid:
+        return
+    m = member or _bus.member_row(conn, scope_id, canon_sid) or {}
+    sc = scope or _bus.scope_get(conn, scope_id) or {}
+    role_prof = str(m.get("role_profile") or "").strip().lower()
+    is_coord_or_lead = role_prof in ("coordinator", "lead") or canon_sid == str(sc.get("owner_session") or "")
+    esc_aud = "primary" if is_coord_or_lead else "coordinator"
+    who = str(m.get("role_name") or canon_sid)
+    err_txt = str(exc or "worker failed")
+    question = f"Teammate '@{who}' wake/run failed: {_clip(err_txt, 260)}"
+    step_row = None
+    with contextlib.suppress(Exception):
+        step_row = conn.execute(
+            "SELECT step_id FROM steps WHERE scope_id = ? AND child_session = ? "
+            "ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
+            (scope_id, canon_sid),
+        ).fetchone()
+    sid_int = int(step_row["step_id"]) if step_row is not None else 0
+    holder = str(sc.get("owner_session") or "")
+    msg_id = 0
+    esc_fn = getattr(_bus, "escalation_open", None)
+    if callable(esc_fn):
+        with contextlib.suppress(Exception):
+            esc = esc_fn(
+                conn,
+                scope_id,
+                step_id=sid_int,
+                asked_by=canon_sid,
+                question=question,
+                tried=(tb_tail or err_txt)[-500:],
+                audience=esc_aud,
+            )
+            holder = str((esc or {}).get("holder") or holder)
+            msg_id = int((esc or {}).get("message_id") or 0)
+    if holder and holder not in ("owner", canon_sid):
+        with contextlib.suppress(Exception):
+            notify_owner_or_wake(
+                conn,
+                root_swarm_id,
+                scope_id,
+                holder,
+                question,
+                ctx=ctx,
+                audience=esc_aud,
+                ticket=msg_id,
+                by_session=canon_sid,
+            )
 
 
 def _prebind_member_claims(conn: Any, scope_id: str, holder: str, allowed_paths: list[str]) -> tuple[list[str], list[str]]:
@@ -1068,6 +1231,7 @@ def _submit_persistent_child_turn(
     child: Any = None,
     parent_agent: Any = None,
     allow_stand_in: bool = True,
+    ctx: Any = None,
 ) -> dict[str, Any]:
     """Dispatch initial or resumed child execution onto _PLUGIN_EXECUTOR."""
     executor = _get_executor()
@@ -1086,6 +1250,9 @@ def _submit_persistent_child_turn(
         run_token = wake_token
         _GLOBAL_CONCURRENCY_SEM.acquire()
         sem_scope.acquire()
+        lifecycle_started = False
+        m_now: dict[str, Any] | None = None
+        sc_now: dict[str, Any] | None = None
         try:
             with _RUNNERS_LOCK:
                 if _SHUTTING_DOWN or _QUEUED_WAKES.get(key) != wake_token:
@@ -1136,11 +1303,12 @@ def _submit_persistent_child_turn(
                         for m in (raw_msgs or [])
                     ]
                     if not history:
-                        conn.execute(
-                            "UPDATE roster SET state='error' WHERE scope_id=? AND child_session=?",
-                            (scope_id, canon_sid),
-                        )
-                        conn.commit()
+                        rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                        if callable(rollback_fn):
+                            rollback_fn(conn, scope_id, canon_sid, next_state="error", summary="empty conversation history on resume")
+                        else:
+                            _bus.roster_park(conn, scope_id, canon_sid, release_claims=True, next_state="error", summary="empty conversation history on resume")
+                        _escalate_runner_failure(conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, "empty conversation history on resume", ctx=ctx)
                         return
                     store.sessions.reopen(tip_sid)
                 if tip_sid != str(m_now.get("tip_session_id") or ""):
@@ -1151,20 +1319,21 @@ def _submit_persistent_child_turn(
                 orig_model = str(m_now.get("model") or "").strip() or None
                 orig_provider = str(m_now.get("provider") or "").strip() or None
                 orig_endpoint = _parse_endpoint_tuple(m_now.get("endpoint"))
+                orig_role = get_role_profile(str(m_now.get("role_profile") or "coder")).hermes_role
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
                     active_child = build_fn(
-                        0,
-                        orig_goal,
-                        orig_ctx,
-                        list(orig_toolsets) if orig_toolsets else None,
-                        orig_model,
-                        60,
-                        1,
-                        p_agent,
-                        override_provider=orig_provider,
-                        subagent_id=saved_sid or None,
-                        session_id=tip_sid,
-                        expect_endpoint=orig_endpoint,
+                        **_build_child_kwargs(
+                            goal=orig_goal,
+                            context=orig_ctx,
+                            toolsets=list(orig_toolsets) if orig_toolsets else None,
+                            model=orig_model,
+                            parent_agent=p_agent,
+                            override_provider=orig_provider,
+                            role=orig_role,
+                            subagent_id=saved_sid or None,
+                            session_id=tip_sid,
+                            expect_endpoint=orig_endpoint,
+                        )
                     )
                     active_child._delegate_continue_history = history
                     active_child._delegate_run_origin = "continue"
@@ -1178,13 +1347,20 @@ def _submit_persistent_child_turn(
 
             run_fn = _lazy_hermes_attr("agent.subagents.results", "_run_child_lifecycle")
             if callable(run_fn):
+                lifecycle_started = True
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
                     run_fn(0, wakeup_text, active_child, p_agent)
         except Exception as exc:
-            logger.warning("PersistentRunner worker failed (%s / %s): %s", scope_id, canon_sid, exc)
+            tb_tail = traceback.format_exc()
+            logger.warning("PersistentRunner worker failed (%s / %s): %s\n%s", scope_id, canon_sid, exc, tb_tail[-1200:])
             with contextlib.suppress(Exception):
-                conn = _bus.connect(_bus.db_path())
-                _bus.roster_park(conn, scope_id, canon_sid, release_claims=True, next_state="error")
+                err_conn = _bus.connect(_bus.db_path())
+                rollback_fn = getattr(_bus, "roster_rollback_wake", None)
+                if not lifecycle_started and callable(rollback_fn):
+                    rollback_fn(err_conn, scope_id, canon_sid, next_state="error", summary=str(exc)[:300])
+                else:
+                    _bus.roster_park(err_conn, scope_id, canon_sid, release_claims=True, next_state="error", summary=str(exc)[:300])
+                _escalate_runner_failure(err_conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, exc, tb_tail, ctx=ctx)
         finally:
             unregister_active_child(scope_id, canon_sid, run_token=run_token)
             if stand_in_parent is not None:
@@ -1239,6 +1415,9 @@ def wake_teammate(
     state = str(member.get("state") or "").lower()
     if state == "retired":
         return {"ok": False, "woke": False, "retired": True, "error": f"teammate {role_name!r} is retired"}
+    tip_sid = str(member.get("tip_session_id") or "")
+    if by_session and by_session in {canon_sid, tip_sid, str(target_session)}:
+        return {"ok": False, "woke": False, "self_wake_blocked": True, "error": f"teammate @{role_name} cannot wake self"}
 
     scope = _bus.scope_get(c, m_scope_id)
     if not scope or scope.get("state") == "closed" or scope.get("closed_ts"):
@@ -1247,13 +1426,15 @@ def wake_teammate(
         _reopen_closing_scope(c, m_scope_id)
         c.commit()
 
-    if state in ("active", "spawning"):
+    sub_id_ref = str(member.get("subagent_id") or "")
+    is_live, _live_ag = _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
+    if state in ("active", "spawning") or is_live:
         steered = steer_or_wake_active_runner(
             m_scope_id,
             canon_sid,
             wakeup_text,
             ticket=int(ticket or 0),
-            subagent_id=str(member.get("subagent_id") or ""),
+            subagent_id=sub_id_ref,
         )
         if not steered and ctx is not None and getattr(ctx, "subagent_lifecycle", None) is not None and step_id:
             st_row = _step_fetch(c, m_scope_id, step_id)
@@ -1261,13 +1442,22 @@ def wake_teammate(
             if pkt.get("_handle"):
                 with contextlib.suppress(Exception):
                     steered = bool(ctx.subagent_lifecycle.steer(pkt["_handle"], wakeup_text))
+        if is_live and state not in ("active", "spawning", "retired"):
+            with contextlib.suppress(Exception):
+                c.execute(
+                    "UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? "
+                    "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                    (time.time(), m_scope_id, canon_sid),
+                )
+                c.commit()
         signal_board_event()
         return {
             "ok": True,
             "woke": False,
             "steered": steered,
             "queued": not steered,
-            "state": state,
+            "live_registry_guard": bool(is_live and state not in ("active", "spawning")),
+            "state": "active" if is_live else state,
             "scope_id": m_scope_id,
             "child_session": canon_sid,
         }
@@ -1386,6 +1576,7 @@ def wake_teammate(
             wakeup_text=full_wake_msg,
             parent_agent=p_agent,
             allow_stand_in=allow_stand_in,
+            ctx=ctx,
         )
         signal_board_event()
         return {
@@ -1695,15 +1886,15 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             try:
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
                     child = build_fn(
-                        0,
-                        tagged_goal,
-                        work_packet,
-                        list(toolsets),
-                        model,
-                        60,
-                        1,
-                        live_parent,
-                        override_provider=provider,
+                        **_build_child_kwargs(
+                            goal=tagged_goal,
+                            context=work_packet,
+                            toolsets=list(toolsets),
+                            model=model,
+                            parent_agent=live_parent,
+                            override_provider=provider,
+                            role=profile.hermes_role,
+                        )
                     )
                 child_sid = str(getattr(child, "session_id", "") or "")
                 subagent_id = str(getattr(child, "_subagent_id", "") or "")
@@ -1744,6 +1935,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     wakeup_text=tagged_goal,
                     child=child,
                     parent_agent=live_parent,
+                    ctx=ctx,
                 )
                 if dispatch.get("ok"):
                     signal_board_event()

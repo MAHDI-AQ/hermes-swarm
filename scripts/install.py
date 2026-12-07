@@ -24,6 +24,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_SRC = ROOT / "packages" / "plugin"
 DESKTOP_SRC = ROOT / "packages" / "desktop"
+SWARM_SKILL_SRC = PLUGIN_SRC / "skills" / "swarm"
 ID = "hermes-swarm"
 IGNORE = shutil.ignore_patterns(
     "__pycache__", "*.pyc", "*.db", "*.db-wal", "*.db-shm", "node_modules", ".venv-test"
@@ -173,12 +174,15 @@ def main() -> int:
     home = hermes_home()
     plugin_dst = home / "plugins" / ID
     desktop_dst = home / "desktop-plugins" / ID
+    skill_dst = home / "skills" / "swarm"
 
     if args.uninstall:
-        for d in (plugin_dst, desktop_dst):
+        for d in (plugin_dst, desktop_dst, skill_dst):
             if d.exists() and not args.dry_run:
                 shutil.rmtree(d)
                 print(f"files: removed {d}")
+            elif d.exists() and args.dry_run:
+                print(f"files: would remove {d}")
             elif not d.exists():
                 print(f"files: {d} not present")
         patch_config(home, enable=False, dry=args.dry_run)
@@ -187,6 +191,7 @@ def main() -> int:
 
     copy_tree(PLUGIN_SRC, plugin_dst, args.dry_run)
     copy_tree(DESKTOP_SRC, desktop_dst, args.dry_run)
+    copy_tree(SWARM_SKILL_SRC, skill_dst, args.dry_run)
     patch_config(home, enable=True, dry=args.dry_run)
     print("\nNext: open a NEW chat — plugin tools and hooks load at session start.")
     print("      Reload the desktop app for the /swarm page, the right pane and the status chip.")

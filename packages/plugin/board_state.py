@@ -369,13 +369,31 @@ def _split_goal_headline(goal: str) -> tuple[str, str]:
     return head, tail
 
 
-def _clean_objective(raw: str, fallback: str = "") -> str:
+_PROJECT_PREFIX_RE = re.compile(
+    r"^(?:\[?WORK\s+PACKET\]?:?\s*)?(?:(?:Project\s+root|Repo(?:\s+root)?|Workspace|ENV|Working\s+dir(?:ectory)?)\s*:\s*\S+(?:\s*\([^)]*\))?[\s.—–:;-]*)+",
+    re.IGNORECASE,
+)
+_LANE_PREFIX_RE = re.compile(r"(LANE\s+@[a-zA-Z0-9_.-]+\s*[—–:-]\s*.+)", re.IGNORECASE)
+
+
+def _strip_project_boilerplate(raw: str) -> str:
     txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    cleaned = _PROJECT_PREFIX_RE.sub("", txt).strip()
+    lane_m = _LANE_PREFIX_RE.search(cleaned or txt)
+    if lane_m:
+        return lane_m.group(1).strip()
+    return cleaned or txt
+
+
+def _clean_objective(raw: str, fallback: str = "") -> str:
+    txt = _strip_project_boilerplate(str(raw or ""))
     if not txt:
         return fallback
     first_line = txt.splitlines()[0].strip()
     first_line = re.sub(r"^\[?WORK PACKET\]?:?\s*", "", first_line, flags=re.IGNORECASE)
-    return _clean_preview(first_line, 90)
+    return _clean_preview(first_line, 90) or fallback
 
 
 def _session_models_from_state_db(sessions: set[str]) -> dict[str, str]:
@@ -408,23 +426,54 @@ def _session_models_from_state_db(sessions: set[str]) -> dict[str, str]:
     return out
 
 
+_WS_VERIFIER_RE = re.compile(r"\b(verify|verifier|verif|audit|review|refinery|release)\b", re.IGNORECASE)
+_WS_DOCS_RE = re.compile(r"\b(readme|doc|docs|changelog|guide|documentation)\b", re.IGNORECASE)
+_WS_TESTING_RE = re.compile(r"\b(test|tests|testing|smoke|qa|e2e|spec|conformance)\b", re.IGNORECASE)
+_WS_BRIEFING_RE = re.compile(r"\b(brief|briefer|architect|architecture|design|plan|scout|research)\b", re.IGNORECASE)
+_WS_STORAGE_RE = re.compile(r"\b(storage|store|db|sqlite|schema)\b", re.IGNORECASE)
+_WS_CORE_RE = re.compile(r"\b(sim|physics|engine|core|game|storage|store|db|sqlite|schema|model|state|backend)\b", re.IGNORECASE)
+_WS_UI_RE = re.compile(r"\b(render|renderer|canvas|visual|visuals|ui|hud|css|frontend|desktop|view|component)\b", re.IGNORECASE)
+_WS_AUDIO_RE = re.compile(r"\b(wiring|audio|sound|music|sfx)\b", re.IGNORECASE)
+_WS_INTEGRATION_RE = re.compile(r"\b(wiring|audio|sound|main|glue|api|hook|integration|network|bridge)\b", re.IGNORECASE)
+_WS_CLI_RE = re.compile(r"\b(cli|command|commands|terminal|shell)\b", re.IGNORECASE)
+
+
 def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
     prof = str(step.get("role_profile") or "").strip().lower()
     name = str(step.get("name") or "").strip().lower()
-    goal = str(step.get("goal") or "").strip().lower()
-    blob = f"{name} {goal}"
-    if prof in ("briefer", "librarian") or any(k in blob for k in ("brief", "architect", "design", "scout", "research")):
-        return "briefing", "Briefing & Architecture"
-    if prof in ("verifier", "refinery") or name.startswith("verify") or "verifier" in name or "release" in name:
+    goal = _strip_project_boilerplate(str(step.get("goal") or "")).lower()
+
+    if prof in ("verifier", "refinery") or _WS_VERIFIER_RE.search(name):
         return "verification", "Verification"
-    if prof == "documenter" or any(k in name for k in ("readme", "doc", "docs")):
-        return "docs", "Documentation & Polish"
-    if any(k in name for k in ("test", "qa", "spec", "conformance")) and prof != "verifier":
+    if prof == "documenter" or _WS_DOCS_RE.search(name):
+        return "docs", "Documentation"
+    if _WS_TESTING_RE.search(name) and prof != "verifier":
         return "testing", "Testing & QA"
-    if any(k in blob for k in ("cli", "interface", "api", "ui", "frontend", "desktop", "endpoint", "hook")):
-        return "interface", "CLI & Interface"
-    if any(k in blob for k in ("storage", "store", "db", "sqlite", "schema", "core", "engine", "support", "backend")):
-        return "core", "Storage & Core"
+    if prof in ("briefer", "librarian") or _WS_BRIEFING_RE.search(name):
+        return "briefing", "Architecture & Research"
+
+    # Match step name first, then fall back to boilerplate-free objective text
+    for blob in (name, goal):
+        if not blob:
+            continue
+        if _WS_VERIFIER_RE.search(blob) and blob is name:
+            return "verification", "Verification"
+        if _WS_STORAGE_RE.search(blob):
+            return "core", "Storage & Core"
+        if _WS_CORE_RE.search(blob):
+            return "core", "Core & Engine"
+        if _WS_UI_RE.search(blob):
+            return "ui", "UI & Rendering"
+        if _WS_INTEGRATION_RE.search(blob):
+            return "integration", ("Integration & Audio" if _WS_AUDIO_RE.search(f"{name} {goal}") else "API & Integration")
+        if _WS_CLI_RE.search(blob):
+            return "cli", "CLI & Commands"
+        if _WS_TESTING_RE.search(blob) and prof != "verifier":
+            return "testing", "Testing & QA"
+        if _WS_DOCS_RE.search(blob):
+            return "docs", "Documentation"
+        if _WS_BRIEFING_RE.search(blob):
+            return "briefing", "Architecture & Research"
     return "other", "Other"
 
 
@@ -649,7 +698,7 @@ def state_payload(
     # Fetch per-scope counts across the whole root tree for scopes_tree & tree_counts
     roster_counts_by_scope: dict[str, tuple[int, int]] = {}
     for rc_row in conn.execute(
-        f"SELECT scope_id, COUNT(*), COALESCE(SUM(CASE WHEN state='active' THEN 1 ELSE 0 END), 0) "
+        f"SELECT scope_id, COUNT(*), COALESCE(SUM(CASE WHEN state IN ('active','spawning') THEN 1 ELSE 0 END), 0) "
         f"FROM roster WHERE scope_id IN ({marks}) GROUP BY scope_id",
         all_scope_ids,
     ):
@@ -1597,6 +1646,9 @@ def state_payload(
         elif a_type_k in ("verdict", "delta", "scope_digest", "context_pack"):
             deliverable_cnt_by_step[st_id_k] = deliverable_cnt_by_step.get(st_id_k, 0) + cnt_k
 
+    coord_member = next((m for m in members if m["avatar_role"] == "coordinator"), None)
+    center_assignee = coord_member["session"] if coord_member else ""
+
     child_scopes = [sc for sc in raw_scopes if int(sc.get("depth") or 0) >= 1]
     workstreams: list[dict[str, Any]] = []
     if len(child_scopes) >= 2 and (is_all_scopes or active_scope_id == str(root_scope["scope_id"])):
@@ -1663,12 +1715,22 @@ def state_payload(
             }
         )
     else:
-        # Flat swarm or single-coordinator wrapper: group steps into semantic domain buckets
-        bucket_steps = [s for s in steps if not (len(child_scopes) == 1 and s.get("child_scope_id"))]
-        if not bucket_steps:
+        # Flat swarm or single-coordinator wrapper: group worker steps into semantic domain buckets
+        bucket_steps = [
+            s for s in steps
+            if not (len(child_scopes) == 1 and s.get("child_scope_id"))
+            and not (
+                center_assignee
+                and (
+                    s.get("assignee") == center_assignee
+                    or str(s.get("role_profile") or "").lower() == "coordinator"
+                )
+            )
+        ]
+        if not bucket_steps and not center_assignee:
             bucket_steps = list(steps)
         buckets: dict[str, dict[str, Any]] = {}
-        bucket_order = ["briefing", "core", "interface", "testing", "docs", "verification", "other"]
+        bucket_order = ["briefing", "core", "ui", "integration", "cli", "testing", "docs", "verification", "other"]
         for s in bucket_steps:
             bid, btitle = _classify_workstream(s)
             b = buckets.setdefault(bid, {"id": bid, "title": btitle, "steps": []})
@@ -1734,7 +1796,7 @@ def state_payload(
                 "role_profile": m["role_profile"],
                 "avatar_role": m["avatar_role"],
                 "state": m["state"],
-                "last_message_preview": m["last_message_preview"],
+                "last_message_preview": m["last_message_preview"] or m["objective"],
                 "last_seq": m["last_seq"],
             }
         )
@@ -1816,7 +1878,6 @@ def state_payload(
     }
 
     # Graph payload (Hive clusters + Mentions arcs + Timeline scrubber)
-    coord_member = next((m for m in members if m["avatar_role"] == "coordinator"), None)
     if coord_member:
         center_id = coord_member["session"]
         center_session = coord_member["session"]
@@ -1838,10 +1899,11 @@ def state_payload(
             "done": w["done"],
             "total": w["total"],
             "scope_id": w["scope_id"],
-            "member_ids": list(w["member_sessions"]),
+            "member_ids": [ms for ms in w["member_sessions"] if ms != center_id],
             "step_ids": list(w["step_ids"]),
         }
         for w in workstreams
+        if w.get("is_child_scope") or any(ms != center_id for ms in w["member_sessions"])
     ]
 
     cluster_for_member: dict[str, str] = {}
@@ -1976,14 +2038,17 @@ def state_payload(
     ev_timestamps = [float(ev["ts"]) for ev in timeline_events if ev.get("ts")]
     start_ts = min(ev_timestamps) if ev_timestamps else (root_scope.get("created_ts") or 0.0)
     end_ts = max(ev_timestamps) if ev_timestamps else (root_scope.get("closed_ts") or start_ts)
+    worker_tasks = [t for t in overview_tasks if not (coord_member and str(t.get("role_profile") or "").lower() == "coordinator")]
+    center_done = sum(1 for t in worker_tasks if t["state"] == "done") if worker_tasks else summary_progress["done"]
+    center_total = len(worker_tasks) if worker_tasks else summary_progress["total"]
     graph_payload = {
         "center": {
             "id": center_id,
             "session": center_session,
             "label": center_label,
             "avatar_role": center_avatar,
-            "done": summary_progress["done"],
-            "total": summary_progress["total"],
+            "done": center_done,
+            "total": center_total,
             "state": center_state,
         },
         "clusters": graph_clusters,
@@ -2094,7 +2159,7 @@ def stream_payload(conn: Any, room: str, head: int | str) -> dict:
     msg_cnt = int(conn.execute(f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({marks})", scope_ids).fetchone()[0])
     total_members = int(conn.execute(f"SELECT COUNT(*) FROM roster WHERE scope_id IN ({marks})", scope_ids).fetchone()[0])
     active_members = int(
-        conn.execute(f"SELECT COUNT(*) FROM roster WHERE scope_id IN ({marks}) AND state='active'", scope_ids).fetchone()[0]
+        conn.execute(f"SELECT COUNT(*) FROM roster WHERE scope_id IN ({marks}) AND state IN ('active','spawning')", scope_ids).fetchone()[0]
     )
     claims_cnt = int(
         conn.execute(f"SELECT COUNT(*) FROM claims WHERE scope_id IN ({marks}) AND expires_ts>?", (*scope_ids, now)).fetchone()[0]

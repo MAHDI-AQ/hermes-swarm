@@ -30,7 +30,7 @@ router = APIRouter()
 DATA_DIRNAME = "swarm-bus"
 AUDIT_FILENAME = "audit.log"
 SSE_RETRY_MS = 3000
-SSE_TICK_S = 1.5
+SSE_TICK_S = 1.0
 SSE_PING_S = 15.0
 SAY_KINDS = ("steer", "info", "need_decision")
 _SAY_LEGACY_KIND_MAP = {
@@ -686,6 +686,8 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             return {"ok": False, "error": "only the root room's primary owner_session may post via /say"}
 
         req_scope = str(payload.get("scope_id") or "").strip()
+        if req_scope.lower() == "all":
+            req_scope = ""
         target_scope = root_id
         if req_scope:
             sc_row = conn.execute(
@@ -948,6 +950,8 @@ def transcript(
             }
 
         req_scope = (scope_id or "").strip()
+        if req_scope.lower() == "all":
+            req_scope = ""
         has_tip = any(str(r[1]) == "tip_session_id" for r in bus.execute("PRAGMA table_info(roster)").fetchall())
         tip_col = "r.tip_session_id" if has_tip else "'' AS tip_session_id"
         tip_where = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
