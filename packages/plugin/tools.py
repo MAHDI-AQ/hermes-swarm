@@ -67,6 +67,42 @@ def _cmd_satisfies_compat(need_cmd: str, ran_cmd: str) -> bool:
     return False
 
 
+def _ensure_watchdog_started(ctx: Any) -> None:
+    if ctx is None:
+        return
+    try:
+        from . import watchdog as _watchdog
+        fn = getattr(_watchdog, "ensure_started", None)
+        if callable(fn):
+            fn(ctx)
+    except Exception as exc:
+        logger.debug("watchdog.ensure_started skipped: %s", exc)
+
+
+def _resolve_watchdog_pause_if_owner(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+    session_id: str,
+) -> None:
+    if not session_id:
+        return
+    canon = _canonical_session(conn, scope_id, session_id)
+    root_id = str(scope_row.get("root_swarm_id") or scope_id)
+    root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
+    owners = {
+        str(scope_row.get("owner_session") or ""),
+        str((root_scope or {}).get("owner_session") or ""),
+    }
+    owners.discard("")
+    if canon not in owners and session_id not in owners:
+        return
+    fn = getattr(_bus, "resolve_watchdog_pause", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(conn, scope_id, canon or session_id)
+
+
 def _wake_coordinator_on_leaf_submit(
     conn: Any,
     scope_id: str,
@@ -78,7 +114,7 @@ def _wake_coordinator_on_leaf_submit(
     summary: str,
     ctx: Any,
 ) -> dict[str, Any] | None:
-    """Coalesce-wake the scope's unretired @coordinator when a non-coordinator leaf submits."""
+    """Coalesce-wake the active @coordinator/@lead (or fallback owner_session) when a leaf submits."""
     if _driver.is_coordinator_role(caller_role):
         return None
     if not scope_row or scope_row.get("state") == "closed" or scope_row.get("closed_ts"):
@@ -89,23 +125,28 @@ def _wake_coordinator_on_leaf_submit(
         "ORDER BY started_ts ASC LIMIT 1",
         (scope_id,),
     ).fetchone()
-    if coord is None:
+    if coord is not None:
+        dest_sess = str(coord["child_session"] or "")
+        dest_name = str(coord["role_name"] or "coordinator")
+        audience = "coordinator"
+    else:
+        dest_sess = str(scope_row.get("owner_session") or "")
+        is_root = not scope_row.get("parent_scope_id")
+        dest_name = "primary" if is_root else "coordinator"
+        audience = dest_name
+    if not dest_sess or (canon_caller and dest_sess == canon_caller):
         return None
-    coord_sess = str(coord["child_session"] or "")
-    if not coord_sess or (canon_caller and coord_sess == canon_caller):
-        return None
-    coord_name = str(coord["role_name"] or "coordinator")
     root_id = str(scope_row.get("root_swarm_id") or scope_id)
-    notice = f"@{coord_name} step #{step_id} ({caller_label}) submitted: {_driver._clip(summary, 220)}"
+    notice = f"@{dest_name} step #{step_id} ({caller_label}) submitted: {_driver._clip(summary, 220)}"
     try:
         return _driver.notify_owner_or_wake(
             conn,
             root_id,
             scope_id,
-            coord_sess,
+            dest_sess,
             notice,
             ctx=ctx,
-            audience="coordinator",
+            audience=audience,
             step_id=0,
             by_session=canon_caller,
         )
@@ -590,23 +631,29 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                             (time.time(), scope_id, int(step_id)),
                         ),
                     )
-            _wake_coordinator_on_leaf_submit(
-                conn,
-                scope_id,
-                scope_row,
-                canon_caller,
-                caller_role,
-                _caller_name(conn, scope_id, session_id),
-                step_id,
-                f"[{verdict_val}] {summary}",
-                ctx,
-            )
+            comp_res: dict[str, Any] | None = None
+            if standalone:
+                with contextlib.suppress(Exception):
+                    comp_res = _driver.on_step_completed(ctx, conn, scope_id, step_id)
+            if not (isinstance(comp_res, dict) and comp_res.get("action") == "scope_digest_ready"):
+                _wake_coordinator_on_leaf_submit(
+                    conn,
+                    scope_id,
+                    scope_row,
+                    canon_caller,
+                    caller_role,
+                    _caller_name(conn, scope_id, session_id),
+                    step_id,
+                    f"[{verdict_val}] {summary}",
+                    ctx,
+                )
             return _ok(
                 scope_id=scope_id,
                 step_id=step_id,
                 target_step_id=target_step_id,
                 verdict=verdict_val,
                 verdict_result=vres,
+                **({"on_step_completed": comp_res} if isinstance(comp_res, dict) else {}),
             )
 
         status_map = {"completed": "done", "complete": "done", "ok": "done", "success": "done"}
@@ -1031,7 +1078,8 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             return _fail("no active scope for this session")
         channel = _text(args.get("channel"), "channel").strip() or "main"
         limit = _int(args.get("limit"), 10, low=1, high=25)
-        since_seq = _int(args.get("since_seq"), 0, low=0)
+        raw_since = args.get("since_seq")
+        since_seq = _int(raw_since, 0, low=0) if raw_since is not None else None
         advance = True if args.get("advance") is None else bool(args.get("advance"))
         res = _bus.inbox_bounded(
             conn,
@@ -1199,24 +1247,6 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         if kind == "steer" and (len(targets) != 1 or targets[0] is None):
             return _fail("kind='steer' requires a single addressee (pass 'to' or @name)")
 
-        msg_refs = [
-            _driver._unpack_msg_ref(
-                _bus.post_msg(
-                    conn,
-                    scope_id,
-                    sender_session=canon_sender or sender_name,
-                    sender_name=sender_name,
-                    kind=kind,
-                    body=body,
-                    to_session=target,
-                    channel=channel,
-                )
-            )
-            for target in targets
-        ]
-        msg_ids = [m for m, _ in msg_refs]
-        board_seqs = [b for _, b in msg_refs]
-
         ctx = kwargs.get("ctx") or get_ctx()
         canon_member = _bus.member_row(conn, scope_id, canon_sender) if canon_sender else None
         canon_role = str((canon_member or {}).get("role_profile") or "").strip().lower()
@@ -1227,6 +1257,64 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 or _driver.is_coordinator_role(canon_role)
             )
         )
+        grant_paths = _str_list(args.get("grant_paths"))
+        granted_paths: list[str] = []
+        post_body = body
+        if grant_paths:
+            if not is_authority_sender:
+                return _fail("only scope owner or coordinator may pass grant_paths")
+            if kind != "steer":
+                return _fail("grant_paths requires kind='steer'")
+            concrete_targets = [t for t in targets if t and t not in self_sids]
+            if len(concrete_targets) != 1:
+                return _fail("grant_paths requires a single live teammate addressee (pass 'to' or single @name)")
+            t_sess = concrete_targets[0]
+            grant_fn = getattr(_bus, "grant_member_paths", None)
+            if callable(grant_fn):
+                gres = grant_fn(conn, scope_id, t_sess, grant_paths)
+                if isinstance(gres, dict) and gres.get("ok") is False:
+                    return json.dumps({**gres, "scope_id": scope_id})
+                if isinstance(gres, dict) and gres.get("allowed_paths"):
+                    granted_paths = list(gres["allowed_paths"])
+                else:
+                    granted_paths = list(grant_paths)
+            else:
+                mrow = _bus.member_row(conn, scope_id, t_sess) or {}
+                prev_p = _driver._json_loads(mrow.get("allowed_paths_json"), [])
+                merged_p = list(dict.fromkeys([*(str(x) for x in prev_p if x), *grant_paths]))
+                _driver._db_write(
+                    conn,
+                    lambda ts=t_sess, mp=merged_p: conn.execute(
+                        "UPDATE roster SET allowed_paths_json = ? WHERE scope_id = ? AND child_session = ?",
+                        (json.dumps(mp), scope_id, ts),
+                    ),
+                )
+                granted_paths = merged_p
+            post_body = f"{body}\n[GRANTED writable paths: {', '.join(grant_paths)}]"
+            if max_body > 0:
+                post_body = post_body[:max_body]
+
+        if kind == "steer":
+            _resolve_watchdog_pause_if_owner(conn, scope_id, scope, session_id)
+
+        msg_refs = [
+            _driver._unpack_msg_ref(
+                _bus.post_msg(
+                    conn,
+                    scope_id,
+                    sender_session=canon_sender or sender_name,
+                    sender_name=sender_name,
+                    kind=kind,
+                    body=post_body,
+                    to_session=target,
+                    channel=channel,
+                )
+            )
+            for target in targets
+        ]
+        msg_ids = [m for m, _ in msg_refs]
+        board_seqs = [b for _, b in msg_refs]
+
         wake_results: list[dict[str, Any]] = []
         # Concrete non-None addressees wake automatically; @all (None) and self never wake
         for target_sess, (mid, bseq) in zip(targets, msg_refs):
@@ -1254,7 +1342,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 root_id,
                 scope_id,
                 target_sess,
-                f"[{sender_name} #{bseq}] {body}",
+                f"[{sender_name} #{bseq}] {post_body}",
                 ctx=ctx,
                 ticket=mid,
                 board_seq=bseq,
@@ -1271,6 +1359,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             channel=channel,
             to_sessions=targets,
             wake_results=wake_results,
+            **({"granted_paths": granted_paths} if granted_paths else {}),
         )
     except ValueError as exc:
         return _fail(str(exc))
@@ -1345,7 +1434,7 @@ def _current_session_key() -> str:
     return str(os.environ.get("HERMES_SESSION_KEY") or "").strip()
 
 
-def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     try:
         conn = _connect()
     except Exception as exc:
@@ -1421,6 +1510,9 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
 
             scope = _bus.scope_open(conn, **open_kwargs)
             _driver.remember_scope_owner(root_swarm_id)
+            ctx = kwargs.get("ctx") or get_ctx()
+            if ctx is not None:
+                _ensure_watchdog_started(ctx)
             return json.dumps({"ok": True, **scope}) if isinstance(scope, dict) else _ok(scope=scope)
 
         scope_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
@@ -1466,7 +1558,9 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 eff = _driver.resolve_effective_write_policy(step_prof, allowed_paths=allowed_paths, read_only=step_ro)
                 plan_allowed = list(allowed_paths) if eff.can_write else []
                 plan_review = list(eff.review_paths) if not eff.can_write else []
-                if "requires_verdict" in item and item["requires_verdict"] is not None:
+                if step_prof.can_judge:
+                    req_verdict = False
+                elif "requires_verdict" in item and item["requires_verdict"] is not None:
                     req_verdict = bool(item["requires_verdict"])
                 else:
                     req_verdict = False
@@ -1772,6 +1866,10 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         read_only: bool | None = bool(read_only_raw) if read_only_raw is not None else None
         workstream = _text(args.get("workstream"), "workstream", limit=80).strip()
 
+        eff = _driver.resolve_effective_write_policy(profile, allowed_paths=allowed_paths, read_only=read_only)
+        review_paths = list(eff.review_paths) if not eff.can_write else []
+        spawn_allowed_paths = list(allowed_paths) if eff.can_write else []
+
         scope_row = _bus.scope_get(conn, scope_id) or {}
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
         root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
@@ -1792,20 +1890,119 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             ).fetchone()
             if coord_row is not None:
                 cname = str(coord_row["role_name"] or "coordinator")
-                return _fail(
-                    f"Primary orchestrator guard: @{cname} is already active in scope {scope_id!r}. "
-                    f"Delegate new lanes, scaffolding, and QA to @{cname} via hive_post(to={cname!r}, ...) "
-                    "instead of spawning leaf workers directly."
+                coord_sid = str(coord_row["child_session"] or "")
+                coord_has_blocker = (
+                    conn.execute(
+                        "SELECT 1 FROM messages WHERE scope_id = ? AND kind = 'need_decision' "
+                        "AND resolved_ts IS NULL AND lower(audience) != 'human' "
+                        "AND sender_session = ? LIMIT 1",
+                        (scope_id, coord_sid),
+                    ).fetchone()
+                    is not None
                 )
+                allow_specialist = False
+                if profile.name in ("verifier", "auditor", "documenter"):
+                    if not eff.can_write:
+                        allow_specialist = True
+                    elif spawn_allowed_paths:
+                        concrete = [
+                            p
+                            for p in (_driver._claim_prefix_for(str(x)) for x in spawn_allowed_paths)
+                            if p and p != "."
+                        ]
+                        if len(concrete) == len(spawn_allowed_paths):
+                            conflicts = _bus.claim_conflicts_prefix(conn, scope_id, "__primary_guard__", concrete)
+                            roster_overlap = False
+                            if not conflicts:
+                                other_rows = conn.execute(
+                                    "SELECT allowed_paths_json FROM roster "
+                                    "WHERE scope_id = ? AND state != 'retired' AND child_session NOT IN (?, ?)",
+                                    (scope_id, root_owner, coord_sid),
+                                ).fetchall()
+                                for rr in other_rows:
+                                    op_raw = _driver._json_loads(rr["allowed_paths_json"], [])
+                                    other_prefixes = [
+                                        p for p in (_driver._claim_prefix_for(str(x)) for x in (op_raw or [])) if p
+                                    ]
+                                    for c_item in concrete:
+                                        for o_item in other_prefixes:
+                                            overlap_fn = getattr(_bus, "_paths_overlap", None)
+                                            if callable(overlap_fn):
+                                                is_ov = bool(overlap_fn(c_item, o_item))
+                                            else:
+                                                cn = c_item.replace("\\", "/").rstrip("/").lower()
+                                                on = o_item.replace("\\", "/").rstrip("/").lower()
+                                                is_ov = bool(cn == on or cn.startswith(on + "/") or on.startswith(cn + "/"))
+                                            if is_ov:
+                                                roster_overlap = True
+                                                break
+                                        if roster_overlap:
+                                            break
+                                    if roster_overlap:
+                                        break
+                            allow_specialist = not conflicts and not roster_overlap
+                if not (coord_has_blocker or allow_specialist):
+                    return _fail(
+                        f"Primary orchestrator guard: @{cname} is already active in scope {scope_id!r}. "
+                        f"Delegate overlapping execution lanes to @{cname} via hive_post(to={cname!r}, ...) "
+                        "instead of spawning leaf workers directly."
+                    )
         _driver.remember_scope_owner(root_id)
 
-        eff = _driver.resolve_effective_write_policy(profile, allowed_paths=allowed_paths, read_only=read_only)
-        review_paths = list(eff.review_paths) if not eff.can_write else []
-        spawn_allowed_paths = list(allowed_paths) if eff.can_write else []
-
         created_here = step_id == 0
+        if not created_here:
+            existing_step = _driver._step_fetch(conn, scope_id, step_id)
+            if not existing_step:
+                return _fail(f"step_id={step_id} not found in scope {scope_id!r}. Omit step_id to create a dedicated step.")
+            ex_status = str(existing_step.get("status") or "").strip().lower()
+            ex_role = str(existing_step.get("role_profile") or "").strip().lower()
+            ex_cs = str(existing_step.get("child_session") or "").strip()
+            ex_m = _bus.member_row(conn, scope_id, ex_cs) if ex_cs else None
+            ex_live = bool(ex_cs and ex_m is not None and str(ex_m.get("state") or "") != "retired")
+            if ex_status in ("done", "skipped"):
+                return _fail(
+                    f"step_id={step_id} is already terminal ({ex_status}). "
+                    "Omit step_id so a dedicated step is created."
+                )
+            if ex_status == "active":
+                return _fail(
+                    f"step_id={step_id} is already active"
+                    + (f" for @{ex_m.get('role_name') or ex_cs}" if ex_m or ex_cs else "")
+                    + ". Omit step_id so a dedicated step is created."
+                )
+            if ex_role and _driver.is_coordinator_role(ex_role) != _driver.is_coordinator_role(profile.name):
+                return _fail(
+                    f"step_id={step_id} has role_profile={ex_role!r}, incompatible with {profile.name!r}. "
+                    "Omit step_id so a dedicated step is created."
+                )
+            if ex_status == "waiting" and ex_role and ex_role != profile.name.lower():
+                return _fail(
+                    f"step_id={step_id} is waiting with role_profile={ex_role!r}, incompatible with {profile.name!r}. "
+                    "Omit step_id so a dedicated step is created."
+                )
+            active_conflict = conn.execute(
+                "SELECT step_id FROM steps "
+                "WHERE scope_id = ? AND step_id != ? AND LOWER(lane_key) = LOWER(?) AND status = 'active' LIMIT 1",
+                (scope_id, int(step_id), lane_name),
+            ).fetchone()
+            if active_conflict is not None:
+                return _fail(
+                    f"lane_key {lane_name!r} is already owned by active step #{active_conflict['step_id']}; "
+                    "omit step_id so a dedicated step is created."
+                )
+            if ex_live and (
+                str(ex_m.get("role_name") or "").strip().lower() not in ("", lane_name.lower())
+                or str(ex_m.get("role_profile") or ex_role or "").strip().lower() not in ("", profile.name.lower())
+            ):
+                return _fail(
+                    f"step_id={step_id} already belongs to @{ex_m.get('role_name') or ex_cs} "
+                    f"({ex_m.get('role_profile') or ex_role}); "
+                    "omit step_id so a dedicated step is created."
+                )
         if created_here:
-            if "requires_verdict" in args and args["requires_verdict"] is not None:
+            if profile.can_judge:
+                req_verdict = False
+            elif "requires_verdict" in args and args["requires_verdict"] is not None:
                 req_verdict = bool(args["requires_verdict"])
             else:
                 req_verdict = False
@@ -1837,6 +2034,7 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             "durable": durable,
             "ephemeral": ephemeral,
             "caller_session": session_id,
+            **({"explicit_step_id": True} if not created_here else {}),
         }
         if spawn_allowed_paths:
             spawn_overrides["allowed_paths"] = spawn_allowed_paths
@@ -1847,6 +2045,8 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if workstream:
             spawn_overrides["workstream"] = workstream
         res = _driver.spawn_step(ctx, conn, scope_id, step_id, **spawn_overrides)
+        if isinstance(res, dict) and res.get("ok"):
+            _resolve_watchdog_pause_if_owner(conn, scope_id, scope_row, session_id)
         if (
             created_here
             and isinstance(res, dict)
@@ -1891,10 +2091,15 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         if action == "wait" and not target:
             target = "*"
         timeout_s = _int(args.get("timeout_s"), 30, low=1, high=60)
+        grant_paths = _str_list(args.get("grant_paths"))
         ctx = kwargs.get("ctx") or get_ctx()
-        res = _driver.wake_member(
-            ctx, conn, scope_id, target, action, message=message, timeout_s=timeout_s, by_session=session_id
-        )
+        wake_kwargs: dict[str, Any] = {"message": message, "timeout_s": timeout_s, "by_session": session_id}
+        if grant_paths:
+            wake_kwargs["grant_paths"] = grant_paths
+        res = _driver.wake_member(ctx, conn, scope_id, target, action, **wake_kwargs)
+        if action == "steer" and isinstance(res, dict) and res.get("ok"):
+            sc_row = _bus.scope_get(conn, scope_id) or {}
+            _resolve_watchdog_pause_if_owner(conn, scope_id, sc_row, session_id)
         return json.dumps(res)
     except ValueError as exc:
         return _fail(str(exc))

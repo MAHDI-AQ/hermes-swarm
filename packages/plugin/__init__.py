@@ -42,6 +42,7 @@ never crash the agent loop.
 
 from __future__ import annotations
 
+import ast
 import atexit
 import contextlib
 import fnmatch
@@ -51,6 +52,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -67,7 +69,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "8.1.0"
+VERSION = "8.2.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -244,6 +246,20 @@ _PY_WRITE_OPEN_RE = re.compile(
     r"\bopen\s*\([^)]*(?:,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|mode\s*=\s*['\"][^'\"]*[wax+])",
     re.IGNORECASE,
 )
+_PY_OPEN_WRITE_CHARS = frozenset("wax+")
+_PY_PATHLIB_CTORS = frozenset({"Path", "PurePath", "PurePosixPath", "PureWindowsPath"})
+_PY_PATHLIB_MUT_METHODS = frozenset(
+    {"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "symlink_to", "hardlink_to", "chmod", "lchmod"}
+)
+_PY_PATHLIB_TWO_ARG_MUT = frozenset({"replace", "rename"})
+_PY_OS_SINGLE_MUT = frozenset({"remove", "unlink", "rmdir", "mkdir", "makedirs", "chmod", "chown", "lchown", "truncate"})
+_PY_OS_TWO_MUT = frozenset({"rename", "replace", "renames", "symlink", "link"})
+_PY_OS_SHELL_MUT = frozenset({"system", "popen", "write", "fdopen"})
+_PY_SHUTIL_TWO_DST = frozenset({"copy", "copy2", "copyfile", "copytree", "move", "make_archive"})
+_PY_SHUTIL_FIRST_MUT = frozenset({"rmtree", "chown"})
+_PY_ARCHIVE_OPENERS = frozenset({"ZipFile", "zipfile.ZipFile", "tarfile.open", "gzip.open", "bz2.open", "lzma.open"})
+_PY_SUBPROCESS_CALLS = frozenset({"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"})
+_PY_SQL_EXEC_METHODS = frozenset({"execute", "executemany", "executescript"})
 
 _SPOOF_PREFIX_RE = re.compile(r"^\s*(?:echo|printf|write-output|true|:)(?:\s|$)", re.IGNORECASE)
 _SPOOF_FRAGMENT_RE = re.compile(
@@ -566,6 +582,12 @@ def get_live_activity_snapshot() -> tuple[int, dict[str, dict[str, Any]]]:
         return int(_LIVE_REV), snap
 
 
+def get_live_activity_map() -> dict[str, dict[str, Any]]:
+    """Return a thread-safe {session_id: activity_dict} copy for watchdog liveness checks."""
+    with LIVE_ACTIVITY_LOCK:
+        return {sid: dict(val) for sid, val in LIVE_ACTIVITY.items()}
+
+
 def _set_live_activity(
     session_id: str,
     *,
@@ -579,12 +601,14 @@ def _set_live_activity(
     if not session_id:
         return
     canon = _tip_alias_get(session_id) or session_id
+    now_ts = time.time()
     entry = {
         "kind": str(kind or "tool"),
         "label": str(label or "")[:80],
         "detail": str(detail or "")[:120],
         "tool": str(tool or "")[:48],
-        "since_ts": time.time(),
+        "since_ts": now_ts,
+        "updated_ts": now_ts,
     }
     with LIVE_ACTIVITY_LOCK:
         global _LIVE_REV
@@ -1121,21 +1145,33 @@ def _touch_roster_debounced(conn: Any, scope_id: str, canon_sid: str) -> None:
         logger.debug("roster_touch skipped: %s", exc)
 
 
-def _reconcile_on_boot() -> None:
+def _db_missing_for_default_open(db_file: str) -> bool:
+    return bool(
+        _open is _DEFAULT_OPEN
+        and db_file
+        and not db_file.startswith("file:")
+        and ":memory:" not in db_file
+        and not os.path.exists(db_file)
+    )
+
+
+def _reconcile_on_boot() -> int:
     reconcile_fn = getattr(_bus, "reconcile_stale_active_on_boot", None)
     if not callable(reconcile_fn):
-        return
+        return 0
     try:
         db = _db_path()
     except Exception:
-        return
+        return 0
+    if _db_missing_for_default_open(db):
+        return 0
     with _BOOT_LOCK:
         if db in _BOOT_RECONCILED_DBS:
-            return
+            return 0
         _BOOT_RECONCILED_DBS.add(db)
     conn, must_close = _open_unpooled()
     if conn is None:
-        return
+        return 0
     try:
         live_active = _collect_live_active_sessions()
         supports_active = False
@@ -1143,18 +1179,71 @@ def _reconcile_on_boot() -> None:
             supports_active = "active_sessions" in inspect.signature(reconcile_fn).parameters
         except Exception:
             supports_active = False
-        if supports_active:
+        res = (
             reconcile_fn(conn, _BOOT_TS, active_sessions=live_active)
-        else:
-            reconcile_fn(conn, _BOOT_TS)
+            if supports_active
+            else reconcile_fn(conn, _BOOT_TS)
+        )
+        if isinstance(res, Mapping):
+            return int(res.get("reconciled", res.get("count", 0)) or 0)
+        return int(res or 0)
     except Exception as exc:
         logger.warning("hermes-swarm boot reconciliation failed: %s", exc)
+        return 0
     finally:
         _close_conn(conn, force_close=must_close)
 
 
+def _watchdog():
+    try:
+        from . import watchdog
+        return watchdog
+    except Exception:
+        return None
+
+
+def _has_open_scopes_ro(db_file: str) -> bool:
+    if not db_file or not os.path.exists(db_file):
+        return False
+    has_fn = getattr(_bus, "has_open_scopes", None)
+    if callable(has_fn):
+        try:
+            return bool(has_fn(db_file))
+        except Exception:
+            return False
+    try:
+        uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
+        rconn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        try:
+            for row in rconn.execute(
+                "SELECT scope_id, loop_spec_json FROM scopes WHERE state='open' AND closed_ts IS NULL"
+            ).fetchall():
+                sid = str(row[0] or "")
+                if sid.startswith(("sw-", "sw_")):
+                    return True
+                try:
+                    if isinstance(row[1], str) and row[1].strip():
+                        spec = json.loads(row[1])
+                        if isinstance(spec, Mapping) and bool(spec.get("opt_in")):
+                            return True
+                except Exception:
+                    pass
+            return False
+        finally:
+            rconn.close()
+    except Exception:
+        return False
+
+
 def _shutdown_runtime() -> None:
     _cancel_all_settle_timers()
+    try:
+        wd = _watchdog()
+        stop_fn = getattr(wd, "stop", None) if wd is not None else None
+        if callable(stop_fn):
+            stop_fn(timeout_s=2.0)
+    except Exception as exc:
+        logger.debug("hermes-swarm watchdog stop skipped: %s", exc)
     try:
         ld = _loop_driver()
         fn = getattr(ld, "shutdown_runtime", None) if ld is not None else None
@@ -1227,7 +1316,7 @@ def _resolve_swarm_coords(session_id: str) -> tuple[str, str] | None:
         db_key = _db_path()
     except Exception:
         db_key = ""
-    if _open is _DEFAULT_OPEN and db_key and not db_key.startswith("file:") and ":memory:" not in db_key and not os.path.exists(db_key):
+    if _db_missing_for_default_open(db_key):
         return None
     db_sig = _db_file_sig(db_key)
     now = time.monotonic()
@@ -1526,7 +1615,331 @@ def _terminal_target_paths(args: Any) -> list[str]:
     return list(_analyze_shell(cmd)["targets"])
 
 
-def _is_bus_tamper(cmd: str) -> bool:
+def _ast_collect_env(tree: ast.AST) -> tuple[dict[str, str], dict[str, str], dict[str, ast.AST]]:
+    """Collect import aliases and simple variable bindings from a Python AST."""
+    mod_aliases: dict[str, str] = {}
+    sym_aliases: dict[str, str] = {}
+    bindings: dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                as_name = alias.asname or alias.name.split(".", 1)[0]
+                mod_aliases[as_name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                as_name = alias.asname or alias.name
+                sym_aliases[as_name] = f"{node.module}.{alias.name}"
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            bindings[node.targets[0].id] = node.value
+    return mod_aliases, sym_aliases, bindings
+
+
+def _ast_qual_name(node: ast.AST | None, mod_aliases: dict[str, str], sym_aliases: dict[str, str]) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, ast.Name):
+        resolved = sym_aliases.get(node.id, node.id)
+        if resolved in ("builtins.open",):
+            return "open"
+        return resolved
+    if isinstance(node, ast.Attribute):
+        parts = [node.attr]
+        cur = node.value
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            head = sym_aliases.get(cur.id) or mod_aliases.get(cur.id) or cur.id
+            parts.append(head)
+            return ".".join(reversed(parts))
+        return "<expr>." + ".".join(reversed(parts))
+    return ""
+
+
+def _ast_kw_or_arg(call: ast.Call, pos: int, *kw_names: str) -> ast.AST | None:
+    if 0 <= pos < len(call.args):
+        return call.args[pos]
+    for kw in call.keywords:
+        if kw.arg in kw_names:
+            return kw.value
+    return None
+
+
+def _ast_str_value(node: ast.AST | None, bindings: dict[str, ast.AST], _seen: set[str] | None = None) -> str | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        seen = _seen or set()
+        if node.id in seen or node.id not in bindings:
+            return None
+        return _ast_str_value(bindings[node.id], bindings, seen | {node.id})
+    return None
+
+
+def _ast_path_str(
+    node: ast.AST | None,
+    mod_aliases: dict[str, str],
+    sym_aliases: dict[str, str],
+    bindings: dict[str, ast.AST],
+    _seen: set[str] | None = None,
+    _depth: int = 0,
+) -> str:
+    if node is None or _depth > 8:
+        return ""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.strip()
+    if isinstance(node, ast.Name):
+        seen = _seen or set()
+        if node.id in seen or node.id not in bindings:
+            return ""
+        return _ast_path_str(bindings[node.id], mod_aliases, sym_aliases, bindings, seen | {node.id}, _depth + 1)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = _ast_path_str(node.left, mod_aliases, sym_aliases, bindings, _seen, _depth + 1)
+        right = _ast_path_str(node.right, mod_aliases, sym_aliases, bindings, _seen, _depth + 1)
+        if left and right:
+            return left.rstrip("/\\") + "/" + right.lstrip("/\\")
+        return left or right
+    if isinstance(node, ast.Call):
+        q = _ast_qual_name(node.func, mod_aliases, sym_aliases)
+        short = q.split(".")[-1]
+        if (
+            q in ("str", "os.fspath", "os.path.join", "os.path.abspath", "os.path.realpath", "os.path.normpath", "os.path.expanduser")
+            or q.endswith(".path.join")
+            or short in _PY_PATHLIB_CTORS
+        ):
+            parts = [_ast_path_str(a, mod_aliases, sym_aliases, bindings, _seen, _depth + 1) for a in node.args]
+            clean = [p for p in parts if p]
+            if not clean:
+                return ""
+            return "/".join(p.strip("/\\") if idx > 0 else p.rstrip("/\\") for idx, p in enumerate(clean)) if len(clean) > 1 else clean[0]
+    return ""
+
+
+def _ast_is_path_receiver(
+    node: ast.AST | None,
+    mod_aliases: dict[str, str],
+    sym_aliases: dict[str, str],
+    bindings: dict[str, ast.AST],
+    _seen: set[str] | None = None,
+    _depth: int = 0,
+) -> bool:
+    if node is None or _depth > 6:
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return True
+    if isinstance(node, ast.Call):
+        q = _ast_qual_name(node.func, mod_aliases, sym_aliases)
+        if q.split(".")[-1] in _PY_PATHLIB_CTORS:
+            return True
+    if isinstance(node, ast.Name):
+        seen = _seen or set()
+        if node.id not in seen and node.id in bindings:
+            return _ast_is_path_receiver(bindings[node.id], mod_aliases, sym_aliases, bindings, seen | {node.id}, _depth + 1)
+    return False
+
+
+def _ast_mode_writes(mode_node: ast.AST | None, default_mode: str, bindings: dict[str, ast.AST], *, is_shelve: bool = False) -> bool:
+    if mode_node is None:
+        return default_mode != "r" if is_shelve else any(c in _PY_OPEN_WRITE_CHARS for c in default_mode.lower())
+    m_str = _ast_str_value(mode_node, bindings)
+    if m_str is None:
+        return True
+    if is_shelve:
+        return m_str.lower() != "r"
+    return any(c in _PY_OPEN_WRITE_CHARS for c in m_str.lower())
+
+
+def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str]]:
+    """Inspect Python ``execute_code`` AST for file/db/subprocess mutations and resolved target paths."""
+    src = str(code or "").strip()
+    if not src:
+        return False, []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        low = src.lower()
+        mut = bool(_PY_WRITE_OPEN_RE.search(src) or any(ind in low for ind in _PYTHON_MUTATION_INDICATORS))
+        return mut, []
+
+    mod_aliases, sym_aliases, bindings = _ast_collect_env(tree)
+    mutating = False
+    targets: list[str] = []
+
+    def _add_target(node: ast.AST | None) -> None:
+        p = _ast_path_str(node, mod_aliases, sym_aliases, bindings)
+        if p:
+            targets.append(p)
+
+    # Pre-scan SQLite execution calls for write SQL statements.
+    sql_writes = False
+    sql_dynamic = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _PY_SQL_EXEC_METHODS:
+            sql_arg = _ast_kw_or_arg(node, 0, "sql")
+            sql_str = _ast_str_value(sql_arg, bindings)
+            if sql_str is None:
+                sql_dynamic = True
+            elif _SQL_WRITE_KW_RE.search(sql_str):
+                sql_writes = True
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        qual = _ast_qual_name(node.func, mod_aliases, sym_aliases)
+        short = qual.split(".")[-1]
+
+        # 1. Standard / archive / db opens
+        if qual in ("open", "io.open", "codecs.open"):
+            file_node = _ast_kw_or_arg(node, 0, "file", "filename")
+            mode_node = _ast_kw_or_arg(node, 1, "mode")
+            if _ast_mode_writes(mode_node, "r", bindings):
+                mutating = True
+                _add_target(file_node)
+            continue
+
+        if qual in _PY_ARCHIVE_OPENERS or qual == "shelve.open":
+            is_shelve = qual == "shelve.open"
+            file_node = _ast_kw_or_arg(node, 0, "file", "name", "filename")
+            mode_node = _ast_kw_or_arg(node, 1, "mode", "flag")
+            if _ast_mode_writes(mode_node, "c" if is_shelve else "r", bindings, is_shelve=is_shelve):
+                mutating = True
+                _add_target(file_node)
+            continue
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+            if qual == "webbrowser.open":
+                continue
+            mode_node = _ast_kw_or_arg(node, 0, "mode")
+            if _ast_mode_writes(mode_node, "r", bindings):
+                mutating = True
+                _add_target(node.func.value)
+            continue
+
+        # 2. Pathlib mutators
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _PY_PATHLIB_MUT_METHODS:
+            mutating = True
+            _add_target(node.func.value)
+            continue
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _PY_PATHLIB_TWO_ARG_MUT and not qual.startswith("os."):
+            if _ast_is_path_receiver(node.func.value, mod_aliases, sym_aliases, bindings):
+                mutating = True
+                _add_target(node.func.value)
+                _add_target(_ast_kw_or_arg(node, 0, "target"))
+                continue
+
+        # 3. os.* mutations
+        if qual.startswith("os."):
+            if short in _PY_OS_SINGLE_MUT:
+                mutating = True
+                _add_target(_ast_kw_or_arg(node, 0, "path"))
+                continue
+            if short in _PY_OS_TWO_MUT:
+                mutating = True
+                _add_target(_ast_kw_or_arg(node, 0, "src"))
+                _add_target(_ast_kw_or_arg(node, 1, "dst"))
+                continue
+            if short in _PY_OS_SHELL_MUT or short.startswith(("exec", "spawn")):
+                mutating = True
+                if short == "system":
+                    cmd_s = _ast_str_value(_ast_kw_or_arg(node, 0, "command"), bindings)
+                    if cmd_s:
+                        targets.extend(_terminal_target_paths({"command": cmd_s}))
+                continue
+
+        # 4. shutil.* mutations
+        if qual.startswith("shutil."):
+            if short in _PY_SHUTIL_FIRST_MUT:
+                mutating = True
+                _add_target(_ast_kw_or_arg(node, 0, "path"))
+                continue
+            if short in _PY_SHUTIL_TWO_DST:
+                mutating = True
+                if short == "move":
+                    _add_target(_ast_kw_or_arg(node, 0, "src"))
+                _add_target(_ast_kw_or_arg(node, 1, "dst", "base_name"))
+                continue
+            if short == "unpack_archive":
+                mutating = True
+                _add_target(_ast_kw_or_arg(node, 1, "extract_dir"))
+                continue
+
+        # 5. sqlite3.connect
+        if qual == "sqlite3.connect":
+            db_node = _ast_kw_or_arg(node, 0, "database")
+            uri_node = _ast_kw_or_arg(node, 6, "uri")
+            db_str = _ast_str_value(db_node, bindings)
+            is_uri = isinstance(uri_node, ast.Constant) and uri_node.value is True
+            is_ro = bool(is_uri and db_str and "mode=ro" in db_str.lower() and not sql_writes and not sql_dynamic)
+            if not is_ro:
+                mutating = True
+                if db_str and ":memory:" not in db_str:
+                    clean_db = re.sub(r"^file:", "", db_str, flags=re.IGNORECASE).split("?", 1)[0].strip()
+                    if clean_db:
+                        targets.append(clean_db)
+                elif db_str is None:
+                    _add_target(db_node)
+            continue
+
+        # 6. subprocess.* (allow verified read-only invocations like subprocess.run(['node', '--check', ...]))
+        if qual.startswith("subprocess.") and short in _PY_SUBPROCESS_CALLS:
+            cmd_node = _ast_kw_or_arg(node, 0, "args", "cmd")
+            cmd_str = _ast_str_value(cmd_node, bindings)
+            if cmd_str is None and isinstance(cmd_node, (ast.List, ast.Tuple)):
+                elem_strs: list[str] = []
+                all_const = True
+                for el in cmd_node.elts:
+                    s_el = _ast_str_value(el, bindings)
+                    if s_el is None:
+                        all_const = False
+                        break
+                    elem_strs.append(s_el)
+                if all_const and elem_strs:
+                    cmd_str = " ".join(shlex.quote(tok) for tok in elem_strs)
+            if cmd_str is None:
+                mutating = True
+            elif _is_mutating_terminal({"command": cmd_str}):
+                mutating = True
+                targets.extend(_terminal_target_paths({"command": cmd_str}))
+            continue
+
+        # 7. Dynamic exec / eval / __import__
+        if qual in ("exec", "eval") and _depth < 2:
+            arg_str = _ast_str_value(_ast_kw_or_arg(node, 0), bindings)
+            if arg_str is None:
+                mutating = True
+            else:
+                sub_mut, sub_targets = _inspect_execute_code(arg_str, _depth=_depth + 1)
+                if sub_mut:
+                    mutating = True
+                    targets.extend(sub_targets)
+            continue
+
+    return mutating, list(dict.fromkeys(targets))
+
+
+def _is_mutating_execute_code(args: Any) -> bool:
+    """Detect Python file/db/process mutations in ``execute_code`` cleanly via AST inspection."""
+    mut, _ = _inspect_execute_code(_terminal_command(args))
+    return mut
+
+
+def _execute_code_target_paths(args: Any) -> list[str]:
+    _, targets = _inspect_execute_code(_terminal_command(args))
+    return targets
+
+
+def _mut_target_paths(tool_name: str, args: Any, *, is_write_tool: bool, is_exec_code: bool) -> list[str]:
+    if is_write_tool:
+        return _write_targets(tool_name, args)
+    if is_exec_code:
+        return _execute_code_target_paths(args)
+    return _terminal_target_paths(args)
+
+
+def _is_bus_tamper(cmd: str, *, is_exec_code: bool = False) -> bool:
     """Detect direct mutation of swarm_bus.db or internal bus write APIs from shell/code."""
     if not cmd:
         return False
@@ -1538,7 +1951,7 @@ def _is_bus_tamper(cmd: str) -> bool:
             return True
         if "sqlite3" in low and "mode=ro" not in low:
             return True
-        if _is_mutating_terminal({"command": cmd}):
+        if _is_mutating_execute_code({"code": cmd}) if is_exec_code else _is_mutating_terminal({"command": cmd}):
             return True
     return False
 
@@ -2218,8 +2631,9 @@ def _on_subagent_start(
                     ).fetchone()
                     is not None
                     or conn.execute(
-                        "SELECT 1 FROM steps WHERE scope_id=? AND status='pending' AND lower(name)=lower(?) LIMIT 1",
-                        (scope_id, declared),
+                        "SELECT 1 FROM steps WHERE scope_id=? AND status='pending' "
+                        "AND (lower(name)=lower(?) OR lower(COALESCE(lane_key,''))=lower(?)) LIMIT 1",
+                        (scope_id, declared, declared),
                     ).fetchone()
                     is not None
                 ):
@@ -2306,25 +2720,28 @@ def _on_subagent_start(
                 if step is None and declared:
                     s_row = conn.execute(
                         "SELECT * FROM steps WHERE scope_id=? AND status IN ('active','waiting','pending') "
-                        "AND lower(name)=lower(?) AND (child_session IS NULL OR child_session IN ('', ?, ?) "
+                        "AND (lower(name)=lower(?) OR lower(COALESCE(lane_key,''))=lower(?)) "
+                        "AND (child_session IS NULL OR child_session IN ('', ?, ?) "
                         "OR child_session LIKE 'pending-%') ORDER BY step_id DESC LIMIT 1",
-                        (scope_id, declared, claim_sid, child_sid),
+                        (scope_id, declared, declared, claim_sid, child_sid),
                     ).fetchone()
                     if s_row is not None:
                         step = dict(s_row)
             except Exception as exc:
                 logger.debug("non-pending step fallback skipped: %s", exc)
 
-        if existing_member is None and step and step.get("name"):
-            try:
-                ph_row = conn.execute(
-                    "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND lower(role_name)=lower(?) LIMIT 1",
-                    (scope_id, str(step["name"])),
-                ).fetchone()
-                if ph_row is not None:
-                    existing_member = dict(ph_row)
-            except Exception:
-                pass
+        if existing_member is None and step:
+            pending_child = str(step.get("child_session") or "").strip()
+            if pending_child.startswith("pending-"):
+                try:
+                    ph_row = conn.execute(
+                        "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND child_session=? LIMIT 1",
+                        (scope_id, pending_child),
+                    ).fetchone()
+                    if ph_row is not None:
+                        existing_member = dict(ph_row)
+                except Exception:
+                    pass
         if existing_member is None and step and str(step.get("subagent_id") or "").strip():
             try:
                 ph_row = conn.execute(
@@ -2335,10 +2752,33 @@ def _on_subagent_start(
                     existing_member = dict(ph_row)
             except Exception:
                 pass
+        if existing_member is None and step and str(step.get("lane_key") or "").strip():
+            try:
+                ph_row = conn.execute(
+                    "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND lower(role_name)=lower(?) "
+                    "ORDER BY started_ts DESC LIMIT 1",
+                    (scope_id, str(step["lane_key"]).strip()),
+                ).fetchone()
+                if ph_row is not None:
+                    existing_member = dict(ph_row)
+            except Exception:
+                pass
+        if existing_member is None and step and step.get("name"):
+            try:
+                ph_row = conn.execute(
+                    "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND lower(role_name)=lower(?) "
+                    "ORDER BY started_ts DESC LIMIT 1",
+                    (scope_id, str(step["name"])),
+                ).fetchone()
+                if ph_row is not None:
+                    existing_member = dict(ph_row)
+            except Exception:
+                pass
         if existing_member is None and declared:
             try:
                 ph_row = conn.execute(
-                    "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND lower(role_name)=lower(?) LIMIT 1",
+                    "SELECT * FROM roster WHERE scope_id=? AND state='spawning' AND lower(role_name)=lower(?) "
+                    "ORDER BY started_ts DESC LIMIT 1",
                     (scope_id, declared),
                 ).fetchone()
                 if ph_row is not None:
@@ -3306,11 +3746,11 @@ def _on_pre_tool_call(
         is_delegate = tool_name == "delegate_task"
         is_write_tool = tool_name in WRITE_TOOLS
         is_shell = tool_name in _SHELL_TOOLS
-        cmd_str = _terminal_command(args) if is_shell else ""
-        is_mut_shell = is_shell and _is_mutating_terminal(args)
-        is_tamper_shell = is_shell and _is_bus_tamper(cmd_str)
-        is_browser = tool_name == "browser_exec" or tool_name.startswith("browser_")
         is_exec_code = tool_name == "execute_code"
+        cmd_str = _terminal_command(args) if is_shell else ""
+        is_mut_shell = _is_mutating_execute_code(args) if is_exec_code else (is_shell and _is_mutating_terminal(args))
+        is_tamper_shell = is_shell and _is_bus_tamper(cmd_str, is_exec_code=is_exec_code)
+        is_browser = tool_name == "browser_exec" or tool_name.startswith("browser_")
         is_primary_qa_shell = is_shell and _is_primary_disallowed_shell(cmd_str, args)
 
         # Fast-path: read-only tools (read_file, search_files, view_file, safe non-mutating terminal)
@@ -3433,7 +3873,7 @@ def _on_pre_tool_call(
 
                 base_cwd = _session_or_process_cwd(args)
                 project_root = _project_root_for_step(scope, step)
-                targets = _write_targets(tool_name, args) if is_write_tool else _terminal_target_paths(args)
+                targets = _mut_target_paths(tool_name, args, is_write_tool=is_write_tool, is_exec_code=is_exec_code)
 
                 if targets and tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",)):
                     for target in targets:
@@ -3451,7 +3891,7 @@ def _on_pre_tool_call(
             mode = _claims_mode_for_scope(scope)
             if mode == "off":
                 return None
-            items = _write_targets(tool_name, args) if is_write_tool else _terminal_target_paths(args)
+            items = _mut_target_paths(tool_name, args, is_write_tool=is_write_tool, is_exec_code=is_exec_code)
             if not items:
                 return None
             conflict_fn = getattr(_bus, "claim_conflicts_prefix", None) or getattr(_bus, "claim_conflicts", None)
@@ -3572,7 +4012,8 @@ def _on_post_tool_call(
         is_term = resolved_tool == "terminal"
         is_write = resolved_tool in WRITE_TOOLS
         is_shell = resolved_tool in _SHELL_TOOLS
-        is_mut_term = is_shell and _is_mutating_terminal(eff_args)
+        is_exec_code = resolved_tool == "execute_code"
+        is_mut_term = _is_mutating_execute_code(eff_args) if is_exec_code else (is_shell and _is_mutating_terminal(eff_args))
 
         captured_cmd = ""
         term_rc: int | None = None
@@ -3948,6 +4389,11 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
     if parsed is None:
         return None
     notice_scope, msg_id, step_id, is_structured = parsed
+    raw_text = _coerce_text(user_message, 2000).lstrip()
+    rest_text = _SWARM_NOTICE_KV_RE.sub("", raw_text, count=1).lstrip()
+    is_escalation_notice = bool(
+        _ESC_NOTICE_RE.match(rest_text) or rest_text.lower().startswith("[escalation ")
+    )
     try:
         eff_scope = notice_scope or (_resolve_scope_for_session(conn, session_id, prefer_owned=True) or "")
         if not eff_scope:
@@ -3961,28 +4407,52 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
             try:
                 if is_structured and notice_scope:
                     msg_row = conn.execute(
-                        "SELECT resolved_ts FROM messages WHERE scope_id=? AND id=? LIMIT 1",
+                        "SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND id=? LIMIT 1",
                         (eff_scope, msg_id),
                     ).fetchone()
                 else:
                     msg_row = conn.execute(
-                        "SELECT resolved_ts FROM messages WHERE scope_id=? AND (id=? OR board_seq=?) ORDER BY id DESC LIMIT 1",
+                        "SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND (id=? OR board_seq=?) ORDER BY id DESC LIMIT 1",
                         (eff_scope, msg_id, msg_id),
                     ).fetchone()
             except Exception:
                 try:
                     msg_row = conn.execute(
-                        "SELECT resolved_ts FROM messages WHERE scope_id=? AND id=? LIMIT 1",
+                        "SELECT id, resolved_ts, '' AS kind, '' AS resolved_by FROM messages WHERE scope_id=? AND id=? LIMIT 1",
                         (eff_scope, msg_id),
                     ).fetchone()
                 except Exception:
                     msg_row = None
             if msg_row is not None:
-                resolved_ts = msg_row["resolved_ts"] if isinstance(msg_row, Mapping) or hasattr(msg_row, "keys") else msg_row[0]
+                is_map = isinstance(msg_row, Mapping) or hasattr(msg_row, "keys")
+                db_msg_id = int((msg_row["id"] if is_map else msg_row[0]) or 0)
+                resolved_ts = msg_row["resolved_ts"] if is_map else msg_row[1]
+                msg_kind = str((msg_row["kind"] if is_map else msg_row[2]) or "").strip().lower()
+                resolved_by = str((msg_row["resolved_by"] if is_map else msg_row[3]) or "").strip()
                 if resolved_ts is not None and float(resolved_ts or 0.0) > 0.0:
-                    return "Stale swarm notice ignored (scope closed or already resolved)."
+                    if is_escalation_notice or msg_kind != "need_decision":
+                        return "Stale swarm notice ignored (scope closed or already resolved)."
+                    canon_hint = _tip_alias_get(session_id) or session_id
+                    if resolved_by and resolved_by in (session_id, canon_hint):
+                        return "Stale swarm notice ignored (scope closed or already resolved)."
+                    # Never block unread teammate need_decision reports (e.g. [SHINE LANE DONE ...])
+                    # unless the recipient explicitly resolved them or already read db_msg_id.
+                    try:
+                        c_row = conn.execute(
+                            "SELECT COALESCE(MAX(last_read), 0) AS lr FROM cursors WHERE scope_id=? AND child_session IN (?, ?)",
+                            (eff_scope, session_id, canon_hint),
+                        ).fetchone()
+                        owner_last_read = (
+                            int((c_row["lr"] if isinstance(c_row, Mapping) or hasattr(c_row, "keys") else c_row[0]) or 0)
+                            if c_row is not None
+                            else 0
+                        )
+                    except Exception:
+                        owner_last_read = 0
+                    if db_msg_id > 0 and owner_last_read >= db_msg_id:
+                        return "Stale swarm notice ignored (scope closed or already resolved)."
 
-        if step_id > 0:
+        if step_id > 0 and is_escalation_notice:
             st_row = conn.execute(
                 "SELECT escalation_json FROM steps WHERE scope_id=? AND step_id=? LIMIT 1",
                 (eff_scope, step_id),
@@ -4097,6 +4567,15 @@ def _on_pre_llm_call(
                     if not is_subagent:
                         mark_swarm_opt_in(session_id)
                     _set_live_activity(session_id, kind="thinking", label="Thinking…", tool="", root_swarm_id=root_id, scope_id=scope_id)
+                    try:
+                        ld_rt = _loop_driver()
+                        if not bool(getattr(ld_rt, "_SHUTTING_DOWN", False)):
+                            wd = _watchdog()
+                            ensure_fn = getattr(wd, "ensure_started", None) if wd is not None else None
+                            if callable(ensure_fn):
+                                ensure_fn(_PLUGIN_CTX)
+                    except Exception:
+                        pass
 
             steer_line = ""
             if scope_id and not (scope and (str(scope.get("state") or "open") == "closed" or scope.get("closed_ts"))):
@@ -4879,6 +5358,13 @@ def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
     sid = str(session_info.get("session_id") or "").strip()
     if not sid:
         return ""
+    if _open is _DEFAULT_OPEN:
+        try:
+            db_file = _db_path()
+        except Exception:
+            return ""
+        if not db_file or _db_missing_for_default_open(db_file):
+            return ""
     conn, must_close = _open_unpooled()
     if conn is None:
         return ""
@@ -5251,7 +5737,24 @@ def register(ctx: Any) -> None:
     if hasattr(_tools, "set_ctx"):
         _tools.set_ctx(ctx)
     _apply_config(ctx)
-    _reconcile_on_boot()
+    reconciled_n = _reconcile_on_boot()
+    try:
+        wd = _watchdog()
+        if wd is not None:
+            set_ctx_fn = getattr(wd, "set_plugin_ctx", None)
+            if callable(set_ctx_fn):
+                set_ctx_fn(ctx)
+            db_file = _db_path()
+            if _has_open_scopes_ro(db_file):
+                ensure_fn = getattr(wd, "ensure_started", None)
+                if callable(ensure_fn):
+                    ensure_fn(ctx)
+                if reconciled_n > 0:
+                    nudge_fn = getattr(wd, "nudge_wakeup", None)
+                    if callable(nudge_fn):
+                        nudge_fn()
+    except Exception as exc:
+        logger.debug("hermes-swarm watchdog boot wiring skipped: %s", exc)
 
     if hasattr(ctx, "on_unload") and callable(ctx.on_unload):
         try:
