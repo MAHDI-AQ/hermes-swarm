@@ -216,7 +216,7 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
             st = bus.step_create(conn, sid, name=f"{role}-step", role_profile=role, work_packet={"objective": f"Coordinate {role}"})
             pkt = loop_driver.compile_work_packet(conn, sid, st)
             assert "COORDINATOR PLAYBOOK" in pkt
-            for kw in ("hive_scope", "hive_spawn", "hive_wake", "briefer", "timed_out"):
+            for kw in ("hive_scope", "hive_spawn", "hive_wake", "briefer", "retire"):
                 assert kw in pkt
             assert len(pkt) // 4 <= 1200
 
@@ -242,7 +242,7 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         init.register(ctx)
         kickoff = ctx.commands["swarm"]["fn"]("Build a multi-module tool")
         assert "queued" in kickoff.lower()
-        assert any("Primary -> Coordinator -> Briefer" in msg for _, msg in ctx.injected)
+        assert any("Primary -> Coordinator" in msg and "persistent-teammates" in msg for _, msg in ctx.injected)
 
         # Scope status ref with colon resolves cleanly (does NOT queue another kickoff)
         child = bus.scope_open(

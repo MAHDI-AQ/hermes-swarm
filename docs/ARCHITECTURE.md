@@ -1,207 +1,132 @@
-# Architecture — 7.0.0
+# Architecture — 7.1.0
 
-This describes the code as shipped. `store_schema.py`, `bus.py`, `loop_driver.py`, `tools.py`, `__init__.py`,
-`board_state.py` and `dashboard/plugin_api.py` are the authority; a line here the code does not do is a bug in the
-document.
+This describes the v7.1 Persistent-Teammates architecture across `store_schema.py`, `bus.py`, `loop_driver.py`, `tools.py`, `schemas.py`, `__init__.py`, `board_state.py`, `dashboard/plugin_api.py`, and `packages/desktop/plugin.js`.
 
-**What changed from 6.0.** The plugin stopped being a board that agents consult and became **the driver of the wave**.
-Hermes exposes `PluginContext.subagent_lifecycle` (async child launch), `ctx.inject_message`, and the hooks
-`pre_verify` / `transform_terminal_output` / `post_tool_call` / `post_api_request` / `api_request_error`. Those make a
-Python-owned loop possible, so 7.0 takes it: retries, freeze, verification and digests are now deterministic code
-instead of instructions a model may follow. **The trade is explicit: a bug in the driver halts the wave; in 6.0 a bug
-in the bus merely annoyed it.**
-
-Size: `bus.py` ~1 060 · `loop_driver.py` ~1 280 · `__init__.py` ~2 050 · `store_schema.py` 325 · `board_state.py`
-~1 170 · `tools.py` ~1 050. 46 tests.
+**What changed from 7.0.** In v7.0, leaves were `ephemeral=True` single-shot runners auto-retired on `subagent_stop`, forcing coordinators to spawn dozens of `*-patcher` and `verify-*` clones while internal worker errors leaked into `"Waiting on you"`. **v7.1 keeps the 100% plugin-only design (zero Hermes core edits) and upgrades teammates to persistent, wakeable conversations** that park at `$0` tokens / `0` held threads in `waiting` and resume their exact `state.db` transcript + KV-cache prefix on `@mention`, `hive_wake`, or Desktop UI `"Wake & Send"`.
 
 ---
 
-## 1. What it is
+## 1. Persistent Teammate Lifecycle & `PersistentRunner`
 
-A Hermes plugin that runs *scoped* swarms: a chat session opens a **scope**, declares a plan, and the plugin spawns
-role-profiled subagents, drives them through a Tier A/B/C loop, verifies their work in a fresh context, retries or
-freezes on failure, integrates, and rolls a digest up to the parent.
+Teammates follow a single durable state machine persisted in SQLite (`roster.state`) with `BEGIN IMMEDIATE` CAS transitions:
 
-It has six verbs, and nothing else:
-
-| verb | mechanism |
-|---|---|
-| **observe** | 10 host hooks |
-| **persist** | one SQLite file, 7 tables, WAL, pooled connections, `BEGIN IMMEDIATE` CAS |
-| **refuse** | `pre_tool_call` / `pre_verify` returning block |
-| **speak** | `ctx.inject_message` into a live child, and the next-model-call wake line |
-| **drive** | `loop_driver.py`, reacting to `subagent_stop` (after child teardown) |
-| **serve** | the gateway's Board API v3, read-only |
-
-No daemon. No listener. Stdlib only.
-
----
-
-## 2. The topology
-
-```
-owner (human) → primary chat session
-                  └─ hive_scope(open)            a scope, owner = the session
-                       └─ hive_spawn(step)       launch a role child (async)
-                            └─ child submits → loop_driver decides the next step
-                                 ├─ verifier (fresh context, no write, no mutating shell)
-                                 ├─ retry with a failure delta (max_attempts, default 2)
-                                 ├─ 2-Fail Freeze → escalation one scope up
-                                 └─ refinery → scope digest (≤600 chars) → parent
+```text
+  hive_spawn (roster_try_reserve_spawn)
+        │
+        ▼
+    spawning ──(launch failure)──▶ retired
+        │
+        ▼ (_on_subagent_start binds child_session)
+     active ◀─────────────────────────────┐
+     │    │                               │
+     │    └──(crash / 429 / max_iter)──▶ error (auto-wakes @coordinator; resumable)
+     │                                    │
+     └──(clean exit: roster_park)──▶ waiting ($0 tokens, 0 threads; claims released)
+                                          │
+     ┌────────────────────────────────────┘
+     ├─▶ active  (@mention / hive_wake / UI Wake via roster_try_wake CAS)
+     └─▶ retired (explicit hive_wake(retire) / UI Retire / scope_close)
 ```
 
-Scopes nest: a step may open a **child scope** (`parent_scope_id`, `scope_path`, `depth`), each with an immutable
-`vision_anchor`. Every scope belongs to one `root_swarm_id`, and the member budget is enforced **per root**, not per
-scope — the tree-wide ceiling Hermes itself does not offer.
+### Plugin-Only `state.db` Session Resume (`PersistentRunner`)
 
-**Tiers** decide how much ceremony a scope gets: `A` (docs, renames, small fixes) runs without a verifier; `B` and `C`
-default `requires_verdict=1` on `coder`/`documenter` steps and trigger `refinery` when 2+ mutators or worktrees exist (single-coder non-worktree scopes emit a `ScopeDigest` directly).
+Because `ctx.inject_message` silently drops on finished subagents (`ROUTING: []`) and `delegate_task(action="continue")` rejects `subagent_lifecycle.launch()` children (`route_request = null`), `loop_driver.py` implements `PersistentRunner` directly over Hermes's public/internal subagent primitives:
 
-**Roles** are profiles, not titles — `coordinator`, `lead`, `briefer`, `coder`, `documenter`, `verifier`, `refinery`
-(`RoleProfile` in `loop_driver.py`, with domain role aliases such as engineer, developer, researcher, architect, strategist, and QA mapped cleanly, plus Briefer `context_pack` auto-injection). A profile carries its allowed toolsets, whether it may write files, whether it
-may run mutating shell, its default model tier, and its Hermes role string. The profile is what the tool gate
-enforces; the model's own claim about what it is allowed to do is never trusted.
-
----
-
-## 3. The store (7 tables, `user_version = 7`)
-
-| table | key columns |
-|---|---|
-| `scopes` | `scope_id` PK · `root_swarm_id` · `parent_scope_id` · `parent_step_id` · `scope_path` · `depth` · `owner_session` · `tier` · `vision_anchor_json` · `plan_json` · `loop_spec_json` · `max_members` · `state` · `closed_ts/by` |
-| `steps` | `step_id` PK · `scope_id` · `name` · `role_profile` · `kind` · `status` · `attempt` · `max_attempts` · `depends_on_json` · `work_packet_json` · `requires_verdict` · `evidence_cmd` · `git_base_sha` · `child_session` · `subagent_id` · `lane_key` · `escalation_json` |
-| `roster` | `(scope_id, child_session)` · `role_profile` · `state` · `subagent_id` · `lane_key` · timestamps |
-| `messages` | `id` (the seq) · `scope_id` · `sender_session` · `sender_name` · `kind` · `body` · `to_child` |
-| `cursors` | `(scope_id, child_session, channel)` → `last_read` |
-| `claims` | `(scope_id, item)` → `holder_session` · `expires_ts` · `lease_gen` · heartbeat |
-| `artifacts` | `id` · `scope_id` · `step_id` · `attempt` · `name` · `type` · `body` · `meta_json` · `git_tree_sha` · `producer_session` |
-
-No views and no triggers: ordering across tables is `head_seq_for_root`, computed per read. The 6.x `trail_seq`
-counter and `trail` view were removed with the tables that needed them.
-
-**Invariants:** messages are append-only · the board opens the DB `?mode=ro` · claims are keyed by the holder's
-*scope-bound* session and matched by **normalised path prefix** (`src/` covers `src/a.py`) · an artifact carries the
-`git_tree_sha` it was produced against, and a later write invalidates it · every mutation is a `BEGIN IMMEDIATE`
-compare-and-set, so two concurrent transitions cannot both win.
-
-**Migration** is automatic and lossless: `migrate_v6_to_v7` detects legacy tables, recreates what it can (a 6.x
-`swarms` row becomes a root scope), and leaves the old data readable. A hybrid database (7 tables + recreated 6.x
-`swarms`) migrates cleanly, and the migration is idempotent — both are tested.
+1. **Park (`0` tokens, `0` threads):** When a turn finishes, `_on_subagent_stop` calls `bus.roster_park(...)`, releasing active file `claims`, updating `tip_session_id` + `last_turn_end_ts`, and transitioning `roster.state = 'waiting'` (or `'error'` on unsubmitted crash).
+2. **Resume on Wake (`full history` + `KV-cache prefix`):**
+   - Resolve compaction tip via `stored_child_session(store, subagent_id, [root_parent_session_id, child_session])`.
+   - Load exact message dicts via `store.messages.read_conversation(tip_sid, ConversationRequest(repair_alternation=True))` (preserving object identity `id(item)` for Hermes's `_DB_PERSISTED_MARKER` so zero duplicate rows are inserted).
+   - Call `store.sessions.reopen(tip_sid)` and `_build_child_preserving_parent_tools(...)` using the **immutable Turn-1 `goal`, `context`, `toolsets`, `model`, `endpoint`** to preserve prompt-cache prefix hits.
+   - Attach `child._delegate_continue_history = history` and `child._delegate_run_origin = "continue"`, then run `_run_child_lifecycle(0, wakeup_delta, child, parent_agent)` on a dedicated plugin `DaemonThreadPoolExecutor(max_workers=8)` gated by a bounded active-worker semaphore + FIFO wake queue (`MAX_ACTIVE_WORKERS`), inside `bind_scope_owner(root_swarm_id)` and `suppress_post_tool_call_hook(False)`.
+3. **Exact-Once Mid-Turn Steer & Tail Drain:** When `hive_post` targets an `active` teammate, it calls `child.steer(formatted_msg, ticket=msg_id)`. Before `roster_park`, `PersistentRunner` calls `child.withdraw_steer(msg_id)`: `False` confirms the LLM consumed the steer mid-turn (advance `last_wake_seq`, zero duplicates); `True` means it arrived after the final tool batch (leave `last_wake_seq` unadvanced so `roster_park`'s atomic `unread_mentions_for` schedules **one** clean follow-up wake, zero drops).
+4. **Compaction Aliasing & Restart Recovery:**
+   - The `"post_compaction"` hook + `_on_subagent_stop` keep `roster.tip_session_id` synced; all bus/hook lookups (`_roster_row`, `scope_of_session`, `step_for_session`, `LIVE_TELEMETRY`) resolve `WHERE child_session = ? OR tip_session_id = ?`.
+   - On process boot, `reconcile_stale_active_on_boot` resets prior-process `spawning`/`active` rows to `'waiting'` and sweeps stale `claims`. Primary sessions lazily re-bind `bound_root_agent` on next turn; cold Desktop UI wakes construct a temporary headless `_stand_in_parent` `AIAgent` and close its `Persistence` handle + clients in `finally:`.
 
 ---
 
-## 4. The loop, as a decision table
+## 2. Adaptive Topologies (Tier A / B / C)
 
-`on_step_completed(ctx, conn, scope_id, step_id)` runs in this order:
-
-1. **coder/documenter, status `done`|`waiting`, tier B|C, has a delta, no open escalation** → create a *fresh*
-   verifier step and spawn it (`spawned_verifier`). Once per attempt (`_has_verifier_for`).
-2. **verifier finished** → read its verdict artifact. `FAIL` (or a crashed verifier) → `step_retry_or_freeze`:
-   - attempt < `max_attempts` → clear the lane, stamp a `failure_delta` into the packet, respawn the coder
-     (`retried_coder`);
-   - otherwise → **2-Fail Freeze**: step `waiting`, escalation recorded, message posted one scope up, parent woken
-     (`frozen_escalated`).
-3. **no open steps** → tier B|C with deltas and no refinery yet → spawn `refinery` (`spawned_refinery`); else compile
-   the `ScopeDigest` (≤600 chars), write it as an artifact into the **parent** scope, notify up
-   (`scope_digest_ready`).
-4. otherwise → return the steps that are now ready (`step_completed`).
-
-`spawn_step` is the other half: it validates scope state, budget (per root), `depends_on`, pre-binds exclusive claims
-for concrete allowed paths, resolves the role's model tier, **intersects the role's toolsets with what the parent
-session actually enabled** (a child can never gain a tool the parent lacks), compiles a ≤4 400-char work packet, then
-launches. Three launch paths, in order: `subagent_lifecycle.launch` (async, the real one), `ctx.dispatch_tool(
-"delegate_task")` (sync fallback), and finally returning a `launch_spec` for the caller to perform.
+| Tier | Topology | Depth | Use Case |
+|---|---|---|---|
+| **Tier A (Direct)** | `Primary` + `2–3` persistent teammates (`@builder`, `@verifier`, optional `@docs`) | `depth=0` | Small/focused tasks (`1–2` modules, `<= ~5` files); no Coordinator/Briefer ceremony. |
+| **Tier B (Standard)** | `Primary` → `@coordinator` + `3–5` persistent domain owners (`@storage`, `@cli`, `@docs`, `@verifier`) | `depth=0..1` | Multi-domain builds (`2–5` coupled modules); optional `@briefer` only on unfamiliar repos. |
+| **Tier C (Fractal)** | `Primary` → `@coordinator` → `2–3` Domain Leads → `2–4` persistent teammates each | `depth=0..2` (`max 4`) | Large multi-subsystem projects; strict intra-scope `@mention` isolation, `ScopeDigest` (`<= 600` chars) rollups, default Tier C `max_members = 16` (ceiling `24`). |
 
 ---
 
-## 5. Hooks (10)
+## 3. The Store (7 Tables, `user_version = 7`, Additive v7.1 Columns)
 
-| hook | job |
-|---|---|
-| `subagent_start` | bind the child to its step, write the roster row, arm the loop |
-| `subagent_stop` | retire the lane, release its claims, mark its step, drive `on_step_completed` |
-| `pre_tool_call` | role enforcement: write tools only for write roles, mutating shell only where allowed, glob/prefix confinement to `allowed_paths`, claim refusal |
-| `transform_terminal_output` | capture the real `returncode` and `git_tree_sha` as evidence |
-| `post_tool_call` | **invalidate** artifacts when a later write changes the tree |
-| `pre_verify` | the edit-turn Stop gate: a verifier cannot be waved through on an edit turn |
-| `pre_llm_call` | the wake line; deliberately **no** database write (KV-cache safety) |
-| `post_api_request` | live cost / token / 429 telemetry into `LIVE_TELEMETRY` |
-| `api_request_error` | same, for failures |
-| `post_compaction` | one-shot re-injection of scope context |
+`store_schema.py` keeps exact **`7` tables, `0` views, `0` triggers**, and `SCHEMA_VERSION = 7` for lossless backward compatibility and safe rollback (`sw-746e2ceecc` untouched). Idempotent `_ensure_v7_columns` runs once per process on writable `connect()` via `ALTER TABLE ... ADD COLUMN`:
 
-All are fail-open. `pre_llm_call` doing no I/O is a deliberate 7.0 change: touching the DB there invalidated the
-provider's prompt cache on every turn.
-
----
-
-## 6. Tools (8) and toolsets (3)
-
-| toolset | tools | ≈ tokens |
+| Table | Key v7.0 Columns | v7.1 Additive Columns & Role |
 |---|---|---|
-| `swarm-leaf` | `hive_submit`, `hive_escalate`, `hive_inbox` | 559 |
-| `swarm-collab` | `hive_post`, `hive_claim` | — |
-| `swarm-manage` | `hive_scope`, `hive_spawn`, `hive_wake` | — |
-| **total** | 8 | ~1 564 |
+| `scopes` | `scope_id` PK · `root_swarm_id` · `parent_scope_id` · `parent_step_id` · `depth` · `owner_session` · `tier` · `vision_anchor_json` · `plan_json` · `loop_spec_json` · `max_members` · `state` · `closed_ts/by` | `loop_spec_json.owner_route_key` captured on both `hive_scope(open)` and `_on_subagent_start` auto-open |
+| `steps` | `step_id` PK · `scope_id` · `name` · `role_profile` · `status` · `attempt` · `max_attempts` · `depends_on_json` · `work_packet_json` · `requires_verdict` · `evidence_cmd` · `child_session` · `subagent_id` · `lane_key` · `escalation_json` | Lightweight updatable task ledger decoupled from persistent `roster` identity (`requires_verdict` defaults `False`) |
+| `roster` | `(scope_id, child_session)` · `role_name` · `role_profile` · `state` · `subagent_id` · `ephemeral` · timestamps | `goal` · `context` · `toolsets_json` · `endpoint` · `tip_session_id` · `allowed_paths_json` · `wake_count` · `last_turn_end_ts` · `last_wake_seq` · `root_parent_session_id` · `pending_wake` · `compaction_count` |
+| `messages` | `id` (seq) · `scope_id` · `sender_session` · `sender_name` · `kind` · `body` · `to_session` · `channel` | `audience` (`'' | 'coordinator' | 'primary' | 'human'`) · `resolved_ts` · `resolved_by` |
+| `cursors` | `(scope_id, child_session, channel)` → `last_read` | Per-channel bounded inbox cursor |
+| `claims` | `(scope_id, item)` → `holder_session` · `expires_ts` · `lease_gen` | Released cleanly on `waiting` park; re-acquired on wake |
+| `artifacts` | `id` · `scope_id` · `step_id` · `attempt` · `name` · `type` · `body` · `meta_json` · `git_tree_sha` · `producer_session` | `git_tree_sha`-bound `delta`, `evidence`, `verdict`, `context_pack`, `scope_digest` |
 
-Every handler returns JSON and never raises. `hive_scope` opens/closes/lists scopes; `hive_spawn` launches a step;
-`hive_submit` is the leaf's one way to finish (it writes the delta artifact and drives the loop); `hive_escalate` is
-the baton up one scope; `hive_wake` resumes or steers a lane. A leaf sees three schemas — it cannot close a scope,
-spawn a peer, or read another lane's state.
-
----
-
-## 7. The board
-
-Board API **v3**, served by the gateway, read-only, strictly resolved: an empty `viewer` is refused rather than
-defaulting to a room, and `?viewer=` spoofing is refused unless that session owns the room. `head_seq_for_root`
-gives one sequence per root across tables; `overview` and `needs_you` are deterministic; `/telemetry` is recursive per
-scope.
-
-Desktop: a 5-tab cockpit — **Overview**, **Agents**, **Steps**, **Inbox**, **Claims** — with a scope breadcrumb and
-nested step accordions.
+All multi-statement and read-then-write bus mutations run inside `_run_immediate` (`BEGIN IMMEDIATE`) to eliminate Windows WAL `SQLITE_BUSY` upgrade failures.
 
 ---
 
-## 8. Security boundaries
+## 4. Strict 3-Tier Escalation & Human-Only `Needs you`
 
-| boundary | enforced by |
+```text
+Worker blocker / crash / freeze ──(audience="coordinator", auto-wakes @coordinator)──▶ @coordinator
+Coordinator blocker             ──(audience="primary", auto-wakes @primary)──────────▶ @primary
+Vision / product / approval     ──(ONLY @primary explicit to="human")────────────────▶ Human User
+```
+
+- Leaf workers and coordinators cannot set `audience="human"`.
+- `board_state.py` excludes internal coordinator/lead roles (`"coordinator"`, `"lead"`, `"manager"`, and legacy aliases) from human `authority_sessions`, surfacing internal blockers under `awaiting.internal_escalations` (`Waiting on @coordinator` / `Waiting on @primary`) while gating `awaiting.needs_you` strictly on open `audience == "human"` items.
+- Internal escalations auto-resolve when addressed, when the teammate is woken/reassigned, or on `scope_close`. Closed scopes suppress `needs_you` and treat legacy `idle` members as `retired`.
+
+---
+
+## 5. Hooks (10) & Reshaped 8 Tools (`8 + 7` Disjoint with Bridge)
+
+| Hook | Responsibility in v7.1 |
 |---|---|
-| scope isolation | every query keys on `scope_id`; a session resolves to the scopes it owns or belongs to |
-| role confinement | `pre_tool_call`: write tools for write roles only, **path prefix** confinement, mutating-shell allowlist |
-| evidence | a tool event with a real `returncode` and the `git_tree_sha` it ran against; a later write invalidates it |
-| verifier independence | fresh context, no write tool, no mutating shell, `pre_verify` Stop gate |
-| claims | normalised prefix matching, `BEGIN IMMEDIATE` CAS, lease generation |
-| budget | per-root member ceiling, checked before a spawn |
-| board | read-only connection, strict viewer resolution |
-| toolsets | a child's set is the **intersection** of its role and the parent's enabled toolsets |
+| `subagent_start` | Promote `spawning → active` (or re-bind on wake), sync `tip_session_id`, best-effort re-acquire `allowed_paths` claims, arm loop |
+| `subagent_stop` | Flush pending evidence, release all claims, sync `tip_session_id`, mark crash → `'error'` + auto-wake `@coordinator`/`@primary`, else `roster_park` → `'waiting'` + atomic tail-drain wake if unread `@mentions` arrived after last steer |
+| `pre_tool_call` | Role write/mutating-shell enforcement (`ROLE_PROFILES` via canonical `child_session` or `tip_session_id`), `allowed_paths` prefix confinement, `swarm_bus.db` tamper block, write-only claim conflict refusal, per-turn loop-entropy breaker |
+| `transform_terminal_output` | Capture true subprocess `returncode` and `git_tree_sha` in RAM (KV-cache safe) |
+| `post_tool_call` | Record `git_tree_sha`-bound `evidence`; invalidate stale evidence on writes or mutating `terminal` |
+| `pre_verify` | Edit-turn Stop gate across Turn 1 and resumed Turn 2+ (`turn_epoch = wake_count + 1` + live `git_tree_sha` check when `changed_paths` or mutating `terminal` landed; zero friction on read-only Q&A turns) |
+| `pre_llm_call` | Lazy root re-bind for primary sessions + 1-shot `post_compaction` recovery digest (zero DB writes) |
+| `post_api_request` / `api_request_error` | Thread-safe token, cache-hit, 429, and cost aggregation in `LIVE_TELEMETRY` (aliased across `tip_session_id`) |
+| `post_compaction` | Refresh `roster.tip_session_id` + `compaction_count` and snapshot recovery digest |
+
+### The 8 `hive_*` Tools (3 Toolsets)
+
+| Toolset | Tools | v7.1 Semantics |
+|---|---|---|
+| `swarm-leaf` | `hive_submit`, `hive_escalate`, `hive_inbox` | `hive_submit` records deliverable/verdict and parks in `waiting`; `hive_escalate` enforces 3-tier `audience` + `resolve` |
+| `swarm-collab` | `hive_post`, `hive_claim` | Granted to all persistent teammates (`coordinator`, `lead`, `briefer`, `coder`, `documenter`, `verifier`, `refinery`). `hive_post` auto-wakes `@name` (anti-storm `@all` queues unread only) |
+| `swarm-manage` | `hive_scope`, `hive_spawn`, `hive_wake` | `hive_spawn` is Find-or-Spawn (`ephemeral=False`, `requires_verdict=False`); `hive_scope(plan)` is optional; `hive_wake` supports `wait | wake | steer | cancel | retire` |
 
 ---
 
-## 9. Live Hermes runtime & loop recovery guarantees
+## 6. Desktop Cockpit & Board API v3
 
-1. **Non-suppressed child `post_tool_call` & clean hook correlation.** `loop_driver.spawn_step` wraps `ctx.subagent_lifecycle.launch` in `suppress_post_tool_call_hook(False)` so child threads do not inherit Hermes's tool-dispatch ContextVar suppression. `_on_transform_terminal_output` / `_on_post_tool_call` correlate via `tool_call_id` (across `task_id='default'` vs `'t1'`) using non-pooled SQLite connections (`pooled=False`).
-2. **Wave advancement decoupled from dying leaves.** `hive_submit` only records artifacts/verdicts; `_on_subagent_stop` advances the wave after child teardown, re-binding the captured alive depth-0 root `AIAgent` via `bind_scope_owner` (falling back to `ctx.inject_message` when the root agent is closed).
-3. **Crash recovery across coders, verifiers, and refinery.** `_on_subagent_stop` flips crashed or un-submitted `active` steps to `'failed'` before `on_step_completed` runs, driving retry or 2-Fail Freeze across `coder`, `documenter`, `verifier` (`skipped` + replacement), and `refinery`.
-4. **Tier B/C defaults, glob prefix claims & `hive_wake(wait)`.** Tier B/C `hive_scope(plan)` and `hive_spawn` default `requires_verdict=1`; `allowed_paths` globs (e.g. `.../wave-1/**`) pre-bind concrete directory prefixes; read-only `python -c` (`>=`) is permitted for verifiers and test evidence; `hive_wake(action='wait', timeout_s)` polls cleanly without `sleep`.
-5. **Remaining runtime boundaries:** `delegate_task` fallback is synchronous; `hive_*` tools use Hermes deferred discovery (`tool_search`/`tool_call`); `post_api_request` does not receive a cost field from `hermes-agent` so live `cost_usd` remains `0` until `state.db` is read.
+- **Preserved 5-Route HTTP Surface (`dashboard/plugin_api.py`):** `/telemetry`, `/state`, `/events`, `/say`, `/transcript`. `POST /say` supports `action="say" | "wake" | "retire"` and `reply_to_seq` under strict viewer auth, rate limits, and audit logging.
+- **4-Tab Cockpit (`packages/desktop/plugin.js`: `Overview` · `Board` · `Members` · `Graph`):**
+  - **6 Calm States:** `Working` (pulsing green), `Waiting` (calm hollow ready ring — `$0` tokens, never `BLOCKED`), `Review` (cyan/indigo), `Waiting on @coordinator/@primary` (subtle internal handoff chip), `Blocked` (red strictly for unresolved failures/freezes), `Retired` (desaturated grayscale in collapsible `RETIRED` section).
+  - **`Members` & `LaneDetail`:** Live `Working`/`Waiting` badge beside full `@name`, multi-wave `tasks_done`/`wake_count` pill, state-aware `LaneSay` (**"Wake & Send"** when parked, read-only archived bar when retired/closed), and owner **"Retire"** action.
+  - **`Graph` (`Hive` & `Mentions`):** `@primary` authority node pinned top-center so `@primary ↔ @coordinator` edges never drop, `ended_ts` reserved strictly for permanent retirement for accurate multi-wave timeline scrubbing, and multi-mention `to_ids` fan-out arcs.
 
 ---
 
-## 10. Files
+## 7. Security & Concurrency Invariants
 
-```
-packages/plugin/__init__.py        hooks, gates, tool registration, /swarm
-packages/plugin/store_schema.py    the 7 tables and the v6→v7 migration
-packages/plugin/bus.py             store access, CAS, claims, artifacts, messages
-packages/plugin/loop_driver.py     role profiles, work packets, spawn, wake, the loop
-packages/plugin/tools.py           the 8 handlers
-packages/plugin/schemas.py         tool schemas
-packages/plugin/board_state.py     Board API v3 payloads
-packages/plugin/dashboard/        gateway routes
-packages/plugin/skills/swarm-cooperation/SKILL.md   what teaches an agent to use this
-packages/desktop/plugin.js         the 5-tab cockpit
-scripts/install.py · scripts/check_tool_namespaces.py
-tests: 46 (store, loop, gates, migration, e2e, concurrency, schemas)
-```
-
-Removed in 7.0.0 and preserved only at tag `v6.0.0-pre-v7`: `packages/mcp`, `packages/board`.
+| Boundary | Enforcement |
+|---|---|
+| **Scope & cross-team isolation** | Every query keys on `scope_id`; intra-scope `@mentions` cannot wake sibling child scopes (`Tier C`). |
+| **Role & path confinement** | `pre_tool_call` enforces `ROLE_PROFILES` and `allowed_paths` via canonical `child_session` / `tip_session_id` lookup. |
+| **Anti-self-judge verification** | `bus.verdict_record` bans `coder`/`documenter` roles, `delta` producers, and `scope.owner_session` from judging. |
+| **Multi-wave evidence & claims** | Claims release on `waiting` park and re-acquire on wake; `pre_verify` requires fresh `git_tree_sha`-matched `exit=0` evidence on every mutating turn. |
+| **Concurrency & loop safety** | `BEGIN IMMEDIATE` CAS (`roster_try_reserve_spawn`, `roster_try_wake`, `roster_park`), ticketed `child.steer`/`withdraw_steer`, ping-pong circuit breaker (`MIN_WAKE_COOLDOWN_S=1.0`, `MAX_PAIR_BOUNCES=4`, `MAX_WAKES_PER_MEMBER=20`), `scope_close` cascade, and `on_unload`/`atexit` teardown of `DaemonThreadPoolExecutor`. |

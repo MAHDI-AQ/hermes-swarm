@@ -1,4 +1,4 @@
-"""Tool schemas for hermes-swarm v7.0 — 8 flat hive_* tools across 3 toolsets."""
+"""Tool schemas for hermes-swarm v7.1 — 8 flat hive_* tools across 3 toolsets."""
 
 from __future__ import annotations
 
@@ -10,20 +10,19 @@ TOOLSET_MANAGE = "swarm-manage"
 HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
-        "Submit step output or verifier verdict. "
-        "Briefers submit structured context_pack briefs; coders submit deliverables with "
-        "files_changed; verifiers pass verdict ('PASS'|'FAIL') with evidence_refs."
+        "Submit deliverable or verifier verdict, mark step done, and park cleanly in waiting ($0 tokens). "
+        "Verifiers pass verdict ('PASS'|'FAIL') with evidence_refs."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "status": {"type": "string", "description": "done | fail | pass | blocked."},
             "summary": {"type": "string", "description": "Deliverable summary or verdict reason (<=2000 chars)."},
-            "step_id": {"type": "integer", "description": "Step id (defaults to caller's active step)."},
-            "scope_id": {"type": "string", "description": "Explicit scope id."},
+            "step_id": {"type": "integer", "description": "Step id (defaults to active step)."},
+            "scope_id": {"type": "string", "description": "Scope id."},
             "verdict": {"type": "string", "description": "Verifier only: PASS or FAIL."},
-            "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Modified file paths."},
-            "evidence_refs": {"type": "array", "items": {"type": "string"}, "description": "Test commands or artifact refs."},
+            "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Modified paths."},
+            "evidence_refs": {"type": "array", "items": {"type": "string"}, "description": "Test commands/refs."},
         },
         "required": ["status", "summary"],
     },
@@ -31,7 +30,7 @@ HIVE_SUBMIT = {
 
 HIVE_ESCALATE = {
     "name": "hive_escalate",
-    "description": "Escalate a blocker one scope up (open), forward (up), resolve (resolve), or list.",
+    "description": "Route blocker: worker->@coordinator, coordinator->@primary; to='human' ONLY from @primary. Supports resolve/list.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -39,7 +38,8 @@ HIVE_ESCALATE = {
             "question": {"type": "string", "description": "Decision needed (for open)."},
             "tried": {"type": "string", "description": "Approaches already attempted."},
             "answer": {"type": "string", "description": "Decision text (for resolve)."},
-            "step_id": {"type": "integer", "description": "Step id (defaults to caller's active step)."},
+            "to": {"type": "string", "description": "Target ('coordinator'|'primary'|'human'; 'human' root-owner only)."},
+            "step_id": {"type": "integer", "description": "Step id (defaults to active step)."},
             "scope_id": {"type": "string", "description": "Explicit scope id."},
         },
         "required": ["action"],
@@ -64,7 +64,7 @@ HIVE_INBOX = {
 
 HIVE_POST = {
     "name": "hive_post",
-    "description": "Post to the scope board. Supports @name, @prefix, @#channel, and @all when 'to' is omitted.",
+    "description": "Post to board. @name wakes parked teammates or steers active ones; @all queues unread without waking.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -95,27 +95,27 @@ HIVE_CLAIM = {
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": "Manage a scope: open (Tier A/B/C), plan (add steps), status (O(k)), or close (gates + ScopeDigest).",
+    "description": "Manage scope: open (Tier A/B/C), plan (optional steps), status (O(k)), or close.",
     "parameters": {
         "type": "object",
         "properties": {
             "action": {"type": "string", "description": "open | plan | status | close."},
-            "scope_id": {"type": "string", "description": "Target scope id."},
+            "scope_id": {"type": "string", "description": "Scope id."},
             "tier": {"type": "string", "description": "For open: A | B | C (default B)."},
-            "goal": {"type": "string", "description": "For open: vision anchor goal."},
-            "constraints": {"type": "string", "description": "For open: non-goals or constraints."},
+            "goal": {"type": "string", "description": "For open: vision goal."},
+            "constraints": {"type": "string", "description": "For open: constraints."},
             "acceptance": {"type": "string", "description": "For open: done criteria."},
-            "parent_scope_id": {"type": "string", "description": "For open: parent scope id."},
-            "parent_step_id": {"type": "integer", "description": "For open: parent step id."},
+            "parent_scope_id": {"type": "string", "description": "For open: parent scope."},
+            "parent_step_id": {"type": "integer", "description": "For open: parent step."},
             "max_members": {"type": "integer", "description": "For open: member cap."},
             "steps": {
                 "type": "array",
                 "items": {"type": "object"},
                 "description": "For plan: [{name, role_profile, objective, allowed_paths, acceptance_cmd, depends_on}].",
             },
-            "summary": {"type": "string", "description": "For close: closure summary."},
-            "force": {"type": "boolean", "description": "For close: bypass open gates."},
-            "include_messages": {"type": "boolean", "description": "For status: include recent messages."},
+            "summary": {"type": "string", "description": "For close: summary."},
+            "force": {"type": "boolean", "description": "For close: bypass gates."},
+            "include_messages": {"type": "boolean", "description": "For status: include recent msgs."},
         },
         "required": ["action"],
     },
@@ -123,27 +123,28 @@ HIVE_SCOPE = {
 
 HIVE_SPAWN = {
     "name": "hive_spawn",
-    "description": "Create/claim a step, compile its <=1200-tok work packet, pre-bind claims, and launch a subagent.",
+    "description": "Find-or-Spawn persistent teammate (@name). Reuses/wakes existing @name; never clone *-patcher bots. ephemeral=false default.",
     "parameters": {
         "type": "object",
         "properties": {
             "role_profile": {
                 "type": "string",
-                "description": "coordinator | lead | briefer | coder | documenter | verifier | refinery (or domain alias: engineer, developer, researcher, architect, strategist).",
+                "description": "coordinator | lead | briefer | coder | documenter | verifier | refinery (or engineer, developer, researcher, architect).",
             },
-            "objective": {"type": "string", "description": "Self-contained step objective."},
+            "objective": {"type": "string", "description": "Task/domain brief."},
             "name": {
                 "type": "string",
-                "description": "Task-fitted role/lane display name (e.g. env-briefer, storage-engineer, cli-developer, architect).",
+                "description": "Persistent teammate name (e.g. storage, cli, verifier, briefer).",
             },
-            "scope_id": {"type": "string", "description": "Explicit scope id."},
-            "step_id": {"type": "integer", "description": "Existing pending step id to launch."},
+            "scope_id": {"type": "string", "description": "Scope id."},
+            "step_id": {"type": "integer", "description": "Existing pending step id."},
             "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Writable path globs."},
-            "acceptance_cmd": {"type": "string", "description": "Verification command."},
+            "acceptance_cmd": {"type": "string", "description": "Lane-local check command."},
             "depends_on": {"type": "array", "items": {"type": "integer"}, "description": "Prerequisite step ids."},
-            "model_tier": {"type": "string", "description": "Optional tier key in swarm_model_tiers."},
-            "requires_verdict": {"type": "boolean", "description": "Require independent verifier PASS (default true on Tier B/C)."},
-            "durable": {"type": "boolean", "description": "Bridge step to Kanban board."},
+            "model_tier": {"type": "string", "description": "swarm_model_tiers key."},
+            "requires_verdict": {"type": "boolean", "description": "Require verifier PASS (default false)."},
+            "ephemeral": {"type": "boolean", "description": "Auto-retire after 1 turn (default false)."},
+            "durable": {"type": "boolean", "description": "Bridge to Kanban."},
         },
         "required": ["role_profile", "objective"],
     },
@@ -151,14 +152,14 @@ HIVE_SPAWN = {
 
 HIVE_WAKE = {
     "name": "hive_wake",
-    "description": "Control or wait on a member: steer, continue, cancel, retire, or wait for completion.",
+    "description": "Control or wait on a teammate: wait, wake (resume parked), steer, cancel, or retire.",
     "parameters": {
         "type": "object",
         "properties": {
             "target": {"type": "string", "description": "Member name, child_session, step_id, or '*' for wait."},
-            "action": {"type": "string", "description": "steer | continue | cancel | retire | wait."},
+            "action": {"type": "string", "description": "wait | wake | steer | cancel | retire (continue=wake)."},
             "message": {"type": "string", "description": "Instruction or reason."},
-            "timeout_s": {"type": "integer", "description": "For wait: timeout in seconds (1-60, default 30)."},
+            "timeout_s": {"type": "integer", "description": "For wait: timeout seconds (1-60, default 30)."},
             "scope_id": {"type": "string", "description": "Explicit scope id."},
         },
         "required": ["target", "action"],

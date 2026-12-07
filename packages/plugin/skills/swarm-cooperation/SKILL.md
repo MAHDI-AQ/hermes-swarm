@@ -1,63 +1,79 @@
 ---
 name: swarm-cooperation
-version: "7.0.0"
-description: "Primary -> Coordinator -> Briefer + Task-Fitted Specialist Team orchestration guide for hermes-swarm v7.0"
+version: "7.1.0"
+description: "Persistent-teammate orchestration guide for hermes-swarm v7.1 — adaptive Tier A/B/C topologies, assemble-once domain owners, @mention auto-wakeup, and human-only vision escalations."
 license: MIT
 ---
 
-# Swarm Cooperation (v7.0 Orchestration Guide)
+# Swarm Cooperation (v7.1 Persistent-Teammates Guide)
 
-`hermes-swarm` runs explicit **scopes** (`scope_id`) backed by a Python outer loop (`loop_driver`).
-Whenever the user invokes `/swarm` or asks for a multi-role project build, act as **Primary**: hold the user's vision, open a scope, delegate execution to a `coordinator` (Tier C) or specialist leaves (Tier B), wait with `hive_wake`, and close the scope. **Never code leaf tasks yourself.**
+`hermes-swarm` runs explicit **scopes** (`scope_id`) with **persistent domain teammates** backed by SQLite (`swarm_bus.db`) and full Hermes session persistence.
+Teammates work, park in **`waiting` ($0 tokens, 0 held threads)** when idle, and **wake up in their exact same conversation** with full history when `@mentioned`.
 
-## 1. Execution Tiers & Topology
+Whenever the user invokes `/swarm` or requests a multi-role build, act as **Primary**: hold the user's vision, open a scope, choose the lightest topology that fits, and only escalate to the human for **vision, product trade-offs, or irreversible approvals** — never for worker bugs or internal blockers.
 
-| Tier | Topology | Use When | Verification / Merge |
+---
+
+## 1. Adaptive Topologies (Pick the Lightest Fit)
+
+| Tier | Structure | When to Use | Rituals & Flow |
 |---|---|---|---|
-| **A** | 1–2 direct leaf steps | Small isolated edit | Advisory claims (`warn`), optional verifier |
-| **B** | Primary -> `briefer` + parallel specialists | Focused single-module build | Auto `verifier` (`PASS`/`FAIL`) + `refinery` (2+ mutators or worktree); **refuse** claims |
-| **C** | Primary -> `coordinator` -> `lead` child scopes -> leaf teams | Multi-module / full-system build | Child scopes verify & emit `ScopeDigest` (<=600 chars) upward |
+| **Tier A — Direct Team** | **Primary** + **2–3 persistent teammates** (`@builder`, `@verifier`, optional `@docs`) | Small/focused task (`1–2` modules, `<= ~5` files) | **No Coordinator, no Briefer, no `hive_scope(plan)`.** Primary spawns 2–3 teammates directly; peers iterate via `@mention`; Primary retires them and closes scope. |
+| **Tier B — Standard Team** | **Primary** → **`@coordinator`** + **3–5 persistent domain owners** (`@storage`, `@cli`, `@docs`, `@verifier`) | Standard multi-domain feature/app (`2–5` coupled modules) | Optional `@briefer` **only** on large/unfamiliar existing repos. `@coordinator` staffs 3–5 owners **once** with disjoint `allowed_paths`, waits with `hive_wake(wait)`, and lets peers collaborate via `@mention`. |
+| **Tier C — Fractal Multi-Team** | **Primary** → **`@coordinator`** → **2–3 Domain Leads** (`@backend-lead`, `@ui-lead`) → **2–4 persistent specialists** each | Large multi-subsystem build (`>5` domains or `2+` independent subsystems) | Each Lead opens a child scope (`parent_scope_id`) with its own local team and `@verifier`. Intra-scope `@mentions` stay isolated; cross-team contracts flow Lead → `@coordinator` → Lead. |
 
-## 2. The 8 Tools (3 Toolsets)
+**Cold-Start Rule:** If the goal and constraints are clear (or `/swarm <goal>` is explicit), open the scope and start immediately. Ask the human **at most 1 brief vision question** before spawning *only* if `/swarm` was empty, product direction is genuinely ambiguous, or irreversible external actions are involved.
 
-- **`swarm-leaf`** (every member):
-  - `hive_submit(status, summary, step_id?, scope_id?, verdict?, files_changed?, evidence_refs?)`
-  - `hive_escalate(action, question?, tried?, answer?, step_id?, scope_id?)`
-  - `hive_inbox(scope_id?, channel?, limit?, since_seq?, advance?)`
-- **`swarm-collab`** (`coordinator`, `lead`):
-  - `hive_post(body, kind?, to?, channel?, scope_id?)` — `@name`, `@prefix`, `@#channel`, `@all`
-  - `hive_claim(action, item?, ttl?, scope_id?)` — `claim | release | list`
-- **`swarm-manage`** (Primary, `coordinator`, `lead`):
-  - `hive_scope(action, scope_id?, tier?, goal?, constraints?, acceptance?, parent_scope_id?, steps?, summary?, force?)` — `open | plan | status | close`
-  - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, acceptance_cmd?, depends_on?, model_tier?, requires_verdict?, durable?)`
-  - `hive_wake(target, action, message?, timeout_s?, scope_id?)` — `steer | continue | cancel | retire | wait`
+---
 
-## 3. Role Profiles & Dynamic Specialist Naming
+## 2. Persistent Domain Teammates (Assemble Once, Wake on `@mention`)
 
-Use descriptive `name` values for task-fitted roles (`env-briefer`, `architect`, `researcher`, `storage-engineer`, `cli-developer`, `readme-documenter`) backed by 7 capability profiles:
+- **Name teammates for their domain, once:** e.g. `@storage`, `@cli`, `@docs`, `@verifier`, `@scout`.
+- **Never spawn `*-patcher` or `*-fix` clones:** If `@cli` has a bug or `@verifier` finds an issue, post `@cli [FAIL] <exact issue>` via `hive_post` (or call `hive_spawn(..., name="cli", ...)` which automatically finds-or-wakes `@cli` in-place).
+- **Retire only when finished:** Keep teammates parked in `waiting` across review waves; call `hive_wake(target="<name>", action="retire")` when a workstream is completely done (or let `hive_scope(action="close")` retire remaining parked teammates cleanly).
+
+### The 3-Bullet Golden Loop
+
+1. **Assign & Build:** `@coordinator` spawns `@storage`, `@cli`, and `@verifier` once (`ephemeral=False`, `requires_verdict=False` by default) with disjoint `allowed_paths` and lane-local `acceptance_cmd`. `@cli` edits `cli/**`, runs its tests, calls `hive_submit(status="done", ...)`, and runs `hive_post(body="@verifier ready to check pulse/cli.py --json")` → `@cli` parks in `waiting` ($0 tokens).
+2. **Verify & Fix In-Place:** `@verifier` wakes automatically, inspects/tests read-only, and finds an edge case. It calls `hive_post(body="@cli [FAIL] --json crashes on empty input")` + `hive_submit(status="done", verdict="FAIL", ...)`. **`@cli` wakes in its exact same session**, fixes the bug, re-runs tests, submits, and posts `@verifier re-check pulse/cli.py`.
+3. **Pass & Close:** `@verifier` re-checks, calls `hive_submit(status="done", verdict="PASS", ...)`, and posts `@coordinator [done] PASS: all CLI checks green`. `@coordinator` retires the team and calls `hive_scope(action="close", summary="...")`.
+
+---
+
+## 3. The 8 Tools (3 Toolsets)
+
+- **`swarm-leaf`** (every teammate):
+  - `hive_submit(status, summary, step_id?, scope_id?, verdict?, files_changed?, evidence_refs?)` — record deliverable (`done`/`fail`/`blocked`) or verifier verdict (`PASS`/`FAIL`) and park cleanly in `waiting`.
+  - `hive_escalate(action, question?, tried?, answer?, to?, step_id?, scope_id?)` — `open | resolve | up | list`. Worker blockers route to `@coordinator`; coordinator blockers route to `@primary`. **Only `@primary` can pass `to="human"`.**
+  - `hive_inbox(scope_id?, channel?, limit?, since_seq?, advance?)` — catch up on board messages.
+- **`swarm-collab`** (all persistent teammates, `coordinator`, `lead`):
+  - `hive_post(body, kind?, to?, channel?, scope_id?)` — `@name` **automatically wakes** a parked teammate (or steers an active one). Tag **only** the peer(s) who act next — never CC `@coordinator` on routine peer handoffs. `@all` queues unread in DB **without** mass-waking.
+  - `hive_claim(action, item?, ttl?, scope_id?)` — `claim | release | list` exclusive file/dir leases (claims auto-release when parking in `waiting`).
+- **`swarm-manage`** (`Primary`, `coordinator`, `lead`):
+  - `hive_scope(action, scope_id?, tier?, goal?, constraints?, acceptance?, parent_scope_id?, steps?, summary?, force?)` — `open | plan | status | close` (`plan` is optional, only for explicit step DAGs).
+  - `hive_spawn(role_profile, objective, name?, scope_id?, step_id?, allowed_paths?, acceptance_cmd?, depends_on?, model_tier?, requires_verdict?, durable?)` — **Find-or-Spawn** a persistent teammate by `name` (defaults: `ephemeral=False`, `requires_verdict=False`).
+  - `hive_wake(target, action, message?, timeout_s?, scope_id?)` — `wait | wake | steer | cancel | retire` (`wait` blocks cleanly on board/step wakeups without `sleep`; `retire` dismisses finished teammates).
+
+---
+
+## 4. Role Profiles & Capabilities
 
 | Profile | Write / Mutating Shell | Toolsets | Domain Aliases |
 |---|---|---|---|
 | `coordinator`, `lead` | No (orchestration only) | `swarm-leaf`, `swarm-collab`, `swarm-manage`, `file`, `terminal` | `orchestrator`, `sub-coordinator`, `supervisor` |
-| `briefer` | No (read-only) | `swarm-leaf`, `file`, `terminal` | `researcher`, `architect`, `strategist`, `analyst`, `planner`, `scout` |
-| `coder`, `documenter`, `refinery` | Yes (scoped by `allowed_paths`) | `swarm-leaf`, `file`, `terminal` | `engineer`, `developer`, `builder`, `writer`, `integrator` |
-| `verifier` | No (read-only / tests) | `swarm-leaf`, `file`, `terminal` | `reviewer`, `auditor`, `tester`, `qa`, `judge` |
+| `briefer` | No (read-only) | `swarm-leaf`, `swarm-collab`, `file`, `terminal` | `researcher`, `architect`, `strategist`, `analyst`, `planner`, `scout` |
+| `coder`, `documenter`, `refinery` | Yes (scoped by `allowed_paths`) | `swarm-leaf`, `swarm-collab`, `file`, `terminal` | `engineer`, `developer`, `builder`, `writer`, `integrator` |
+| `verifier` | No (read-only / tests) | `swarm-leaf`, `swarm-collab`, `file`, `terminal` | `reviewer`, `auditor`, `tester`, `qa`, `judge` |
 
-## 4. Briefer-First Workflow & Outer Loop
+---
 
-1. **Open root scope**: `hive_scope(action="open", tier="C"|"B", goal="...", constraints="...", acceptance="...")` -> `scope_id`.
-2. **Delegate**:
-   - **Tier C**: `hive_spawn(role_profile="coordinator", name="coordinator", objective="...", scope_id=...)` — coordinator opens child scopes (`parent_scope_id`) or spawns `lead`s.
-   - **Briefer-first**: Launch a `briefer` first (`hive_spawn(role_profile="briefer", name="env-briefer", ...)`) so the coordinator never bloats its own context. Briefer `hive_submit` automatically stores a `context_pack` artifact, which is auto-injected into downstream workers (including child scopes!).
-   - **Build**: Spawn parallel `coder`/`engineer`/`documenter` lanes with disjoint `allowed_paths` (`dir/**` pre-binds directory claims) and quoteless `acceptance_cmd`.
-3. **Wait & verify**: `hive_wake(target="*", action="wait", timeout_s=60)` blocks until a step transitions (repeat if `timed_out=true`). On `subagent_stop`, Python auto-spawns fresh `verifier`s, retries failures (`attempt < 2`), triggers **2-Fail Freeze**, and runs `refinery` for multi-mutator scopes.
-4. **Close**: `hive_scope(action="close", scope_id=..., summary="...")` verifies all gates and emits a `ScopeDigest`.
+## 5. Strict 3-Tier Escalation & Rules to Live By
 
-## 5. Pitfalls to Avoid
-
-- **Quoteless `acceptance_cmd`**: write `python -m unittest discover -s tests -p test_*.py`; leaves must run `acceptance_cmd` **after** their final file edit.
-- **Lane-local `acceptance_cmd` only**: never put the full project test suite on early storage/CLI lanes before tests exist — give each build lane a check verifiable from its own files, reserving full-suite runs for the test lane and final verifier.
-- **No manual `sleep`**: always use `hive_wake(target="*", action="wait", timeout_s=60)`.
-- **Cancel obsolete pending steps**: skip superseded or unlaunched pending steps with `hive_wake(target="<step_id>", action="cancel")` so they do not linger in `pending`.
-- **Fresh lane vs `continue`**: prefer fresh lanes for new/retry work; use `hive_wake(action="continue")` only to resume an idle member.
-- **Never self-verify**: `verdict_record` rejects the coder or scope owner; leaves never call `hive_scope`/`hive_spawn`.
+- **3-Tier Escalation Ladder:**
+  1. Teammate blocked/crashed → `@coordinator` fixes via waking the teammate, clarifying constraints, or re-scoping.
+  2. `@coordinator` blocked → `@primary` adjusts plan or acceptance criteria.
+  3. **Human (`to="human"` from `@primary` ONLY)** → product/vision decisions or irreversible external actions. Never bother the human with test failures, 2-fail freezes, or tool errors.
+- **Keep `acceptance_cmd` quoteless & lane-local:** e.g. `python -m unittest discover -s tests -p test_*.py`, run **after** the final file edit on every mutating turn (required by `pre_verify`).
+- **Never self-verify:** `verdict_record` rejects coders, documenters, `delta` producers, and scope owners — always route verification to `@verifier`.
+- **No `sleep`:** always wait via `hive_wake(target="*", action="wait", timeout_s=60)`.
+- **No v7.0 throwaway habits:** Do **not** spawn fresh replacement lanes for retries, do **not** spawn per-edit micro-verifiers, do **not** run a `briefer` on simple/greenfield tasks, and do **not** pre-create speculative `hive_scope(plan)` steps unless you genuinely need a multi-stage dependency DAG.
