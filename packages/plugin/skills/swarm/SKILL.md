@@ -1,6 +1,6 @@
 ---
 name: swarm
-version: "7.2.1"
+version: "7.2.2"
 description: "OPT-IN ONLY: Activate ONLY when the user explicitly invokes /swarm or explicitly asks to run a swarm. NEVER use unprompted for normal questions, research, or plain delegate_task requests."
 license: MIT
 ---

@@ -104,7 +104,7 @@ def _wake_coordinator_on_leaf_submit(
             notice,
             ctx=ctx,
             audience="coordinator",
-            step_id=step_id,
+            step_id=0,
             by_session=canon_caller,
         )
     except Exception:
@@ -540,38 +540,41 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             except Exception:
                 cwd = ""
         tree_sha = _git_tree_sha(cwd)
+        submit_tree_sha = tree_sha
         if (
             status_norm == "done"
             and step_role in ("coder", "documenter", "refinery")
             and caller_role not in ("coordinator", "lead")
-            and (files_changed or str(step.get("evidence_cmd") or "").strip())
         ):
             ev_rows = conn.execute(
                 "SELECT git_tree_sha, meta_json FROM artifacts "
                 "WHERE scope_id = ? AND step_id = ? AND attempt = ? AND type = 'evidence' ORDER BY id DESC",
                 (scope_id, step_id, attempt_cur),
             ).fetchall()
-            has_valid_ev = False
-            need_cmd = str(step.get("evidence_cmd") or "").strip()
-            for er in ev_rows:
-                meta = _driver._json_loads(er["meta_json"], {})
-                if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
-                    continue
-                ev_sha = str(er["git_tree_sha"] or "").strip()
-                if tree_sha:
-                    # Require exact SHA match when session cwd is live (or when no explicit evidence SHA was recorded)
-                    if (cwd or not ev_sha) and ev_sha != tree_sha:
+            if files_changed or str(step.get("evidence_cmd") or "").strip() or ev_rows:
+                has_valid_ev = False
+                need_cmd = str(step.get("evidence_cmd") or "").strip()
+                for er in ev_rows:
+                    meta = _driver._json_loads(er["meta_json"], {})
+                    if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
                         continue
-                if need_cmd and not _cmd_satisfies_compat(need_cmd, str(meta.get("command") or "")):
-                    continue
-                has_valid_ev = True
-                break
-            if not has_valid_ev:
-                return _fail(
-                    f"Run verification command ({step.get('evidence_cmd') or 'tests/checks'}) after your final edit "
-                    f"before hive_submit(status='done') — missing valid exit=0 evidence"
-                    + (f" for tree {tree_sha[:8]}" if tree_sha else "")
-                )
+                    ev_sha = str(er["git_tree_sha"] or "").strip()
+                    if tree_sha:
+                        # Require exact SHA match when session cwd is live (or when no explicit evidence SHA was recorded)
+                        if (cwd or not ev_sha) and ev_sha != tree_sha:
+                            continue
+                    if need_cmd and not _cmd_satisfies_compat(need_cmd, str(meta.get("command") or "")):
+                        continue
+                    if not cwd and ev_sha:
+                        submit_tree_sha = ev_sha
+                    has_valid_ev = True
+                    break
+                if not has_valid_ev:
+                    return _fail(
+                        f"Run verification command ({step.get('evidence_cmd') or 'tests/checks'}) after your final edit "
+                        f"before hive_submit(status='done') — missing valid exit=0 evidence"
+                        + (f" for tree {tree_sha[:8]}" if tree_sha else "")
+                    )
 
         submit_kwargs: dict[str, Any] = {}
         try:
@@ -588,11 +591,25 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             summary,
             files_changed,
             evidence_refs,
-            tree_sha,
+            submit_tree_sha,
             **submit_kwargs,
         )
         if isinstance(sres, dict) and sres.get("ok") is False:
             return json.dumps({**sres, "scope_id": scope_id, "step_id": step_id})
+        if status_norm == "done" and isinstance(sres, dict):
+            gate = sres.get("gate")
+            if (
+                isinstance(gate, dict)
+                and gate.get("evidence_ok") is False
+                and step_role in ("coder", "documenter", "refinery")
+                and caller_role not in ("coordinator", "lead")
+            ):
+                return _fail(
+                    str(gate.get("reason") or "missing valid exit=0 evidence"),
+                    scope_id=scope_id,
+                    step_id=step_id,
+                    submit=sres,
+                )
 
         _driver.signal_board_event()
         _wake_coordinator_on_leaf_submit(
@@ -690,16 +707,20 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 holder = str((res or {}).get("holder") or scope.get("owner_session") or "")
                 aud = str((res or {}).get("audience") or "coordinator")
                 msg_id = int((res or {}).get("message_id") or 0)
-                if aud != "human" and holder and holder != "owner":
+                bseq = int((res or {}).get("board_seq") or 0)
+                notify_target = root_owner if holder in ("owner", "primary", "") else holder
+                if aud != "human" and notify_target:
                     _driver.notify_owner_or_wake(
                         conn,
                         root_id,
                         scope_id,
-                        holder,
-                        f"[Escalation step={step_id} #{msg_id}] {question}" + (f" | tried: {tried}" if tried else ""),
+                        notify_target,
+                        f"[Escalation step={step_id} #{bseq or msg_id}] {question}" + (f" | tried: {tried}" if tried else ""),
                         ctx=ctx,
                         audience=aud,
                         ticket=msg_id,
+                        board_seq=bseq,
+                        step_id=step_id,
                         by_session=canon_caller,
                     )
                 _driver.signal_board_event()
@@ -835,9 +856,38 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 _driver.signal_board_event()
                 return _ok(scope_id=scope_id, step_id=step_id, resolved=True, result=res)
             if msg_seq and hasattr(_bus, "escalation_resolve_msg"):
-                res = _bus.escalation_resolve_msg(conn, scope_id, msg_seq, session_id or "owner", answer)
+                try:
+                    mrow = conn.execute(
+                        "SELECT id, sender_session FROM messages "
+                        "WHERE scope_id = ? AND kind = 'need_decision' AND (id = ? OR board_seq = ?) "
+                        "ORDER BY id DESC LIMIT 1",
+                        (scope_id, msg_seq, msg_seq),
+                    ).fetchone()
+                except Exception:
+                    mrow = conn.execute(
+                        "SELECT id, sender_session FROM messages "
+                        "WHERE scope_id = ? AND kind = 'need_decision' AND id = ? LIMIT 1",
+                        (scope_id, msg_seq),
+                    ).fetchone()
+                raw_msg_id = int(mrow["id"]) if mrow is not None else msg_seq
+                asked_sid = str(mrow["sender_session"] or "") if mrow is not None else ""
+                res = _bus.escalation_resolve_msg(conn, scope_id, raw_msg_id, session_id or "owner", answer)
+                if isinstance(res, dict) and res.get("ok") is False:
+                    return json.dumps({**res, "scope_id": scope_id, "message_id": raw_msg_id})
+                if asked_sid and asked_sid != session_id:
+                    _driver.wake_teammate(
+                        root_id,
+                        scope_id,
+                        asked_sid,
+                        f"[Escalation Resolved #{msg_seq}] {answer}",
+                        ctx=ctx,
+                        conn=conn,
+                        by_session=session_id or "coordinator",
+                        reason="escalation_resolved",
+                        bypass_breaker=True,
+                    )
                 _driver.signal_board_event()
-                return _ok(scope_id=scope_id, message_id=msg_seq, resolved=True, result=res)
+                return _ok(scope_id=scope_id, message_id=raw_msg_id, resolved=True, result=res)
             return _fail("step_id (or message_id) and answer are required for action='resolve'")
 
         return _fail("action must be one of: open, resolve, up, list")
