@@ -83,7 +83,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         "hive_spawn",
         "hive_wake",
     }
-    assert len(ctx.hooks) == 10
+    assert len(ctx.hooks) == 12
     assert "swarm-status" in ctx.commands
     assert "swarm" not in ctx.commands
     assert "swarm-cooperation" in ctx.skills

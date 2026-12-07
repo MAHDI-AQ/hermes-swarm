@@ -12,6 +12,7 @@ requires of a plugin API file.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -24,6 +25,8 @@ import fastapi as _fastapi
 
 APIRouter = _fastapi.APIRouter
 Request = getattr(_fastapi, "Request", Any)
+WebSocket = getattr(_fastapi, "WebSocket", Any)
+WebSocketDisconnect = getattr(_fastapi, "WebSocketDisconnect", Exception)
 
 router = APIRouter()
 
@@ -31,6 +34,8 @@ DATA_DIRNAME = "swarm-bus"
 AUDIT_FILENAME = "audit.log"
 SSE_RETRY_MS = 3000
 SSE_TICK_S = 1.0
+WS_ACTIVE_TICK_S = 0.4
+WS_IDLE_TICK_S = 1.0
 SSE_PING_S = 15.0
 SAY_KINDS = ("steer", "info", "need_decision")
 _SAY_LEGACY_KIND_MAP = {
@@ -568,7 +573,7 @@ def state(
 
 @router.get("/events")
 def events(viewer: str = "", swarm: str = "", request: Request = None):
-    """SSE change signal triggered by ``board_state.head_seq_for_root`` across all 6 live tables."""
+    """SSE change signal triggered by ``head_seq_for_root`` + ``live_rev``."""
     eff_viewer, err, _ = _resolve_viewer(request, viewer)
     if err:
         return {"ok": False, "error": err}
@@ -589,12 +594,14 @@ def events(viewer: str = "", swarm: str = "", request: Request = None):
             payload = None
             conn = None
             try:
+                live_rev = board.get_live_rev() if hasattr(board, "get_live_rev") else 0
                 conn = _open_bus()
                 room = board.resolve_room(conn, ref, eff_viewer)
                 if room:
                     watermark = board.head_seq_for_root(conn, room)
-                    if watermark != last:
-                        last = watermark
+                    composite = f"{watermark}:{live_rev}"
+                    if composite != last:
+                        last = composite
                         payload = board.stream_payload(conn, room, watermark)
             except Exception:
                 payload = None
@@ -617,6 +624,90 @@ def events(viewer: str = "", swarm: str = "", request: Request = None):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+@router.websocket("/ws")
+async def ws_events(websocket: WebSocket, viewer: str = "", swarm: str = ""):
+    """WebSocket push stream for Electron Desktop ``ctx.socket('/ws', ...)``."""
+    eff_viewer, err, _ = _resolve_viewer(websocket, viewer)
+    await websocket.accept()
+    if err:
+        try:
+            await websocket.send_json({"type": "error", "error": err})
+            await websocket.close(code=1008)
+        except Exception:
+            pass
+        return
+
+    board = _board_state()
+    ref = (swarm or "").strip()
+    last_composite: str | None = None
+    last_ping = time.monotonic()
+
+    try:
+        while True:
+            push_frame: dict[str, Any] | None = None
+            tick_s = WS_IDLE_TICK_S
+            conn = None
+            try:
+                live_rev = board.get_live_rev() if hasattr(board, "get_live_rev") else 0
+                if _bus_db().exists():
+                    conn = _open_bus()
+                    room = board.resolve_room(conn, ref, eff_viewer)
+                    if room:
+                        watermark = board.head_seq_for_root(conn, room)
+                        bseq_head = (
+                            board.board_head_seq_for_root(conn, room)
+                            if hasattr(board, "board_head_seq_for_root")
+                            else 0
+                        )
+                        composite = f"{watermark}:{live_rev}"
+                        if composite != last_composite:
+                            last_composite = composite
+                            sp = board.stream_payload(conn, room, watermark)
+                            if int(sp.get("active") or 0) > 0:
+                                tick_s = WS_ACTIVE_TICK_S
+                            push_frame = {
+                                "type": "state",
+                                "rev": sp.get("rev") or f"{bseq_head}:{live_rev}:{watermark}",
+                                "head_seq": sp.get("head_seq", bseq_head),
+                                "live_rev": live_rev,
+                                "watermark": watermark,
+                                "active": sp.get("active", 0),
+                                "counts": sp.get("counts", {}),
+                            }
+                        else:
+                            act_row = conn.execute(
+                                "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                                "WHERE s.root_swarm_id=? AND r.state IN ('active','spawning') LIMIT 1",
+                                (room,),
+                            ).fetchone()
+                            if act_row is not None:
+                                tick_s = WS_ACTIVE_TICK_S
+            except Exception:
+                push_frame = None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            now = time.monotonic()
+            if push_frame is not None:
+                await websocket.send_json(push_frame)
+                last_ping = now
+            elif now - last_ping >= SSE_PING_S:
+                await websocket.send_json({"type": "ping", "ts": time.time()})
+                last_ping = now
+            await asyncio.sleep(tick_s)
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        return
+    except Exception:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 # ── the human's door: say something (strictly root owner only) ───────────────
@@ -804,15 +895,25 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         if reply_to_seq is not None and str(reply_to_seq).strip() != "":
             try:
                 seq_int = int(reply_to_seq)
-                msg_sc_row = conn.execute(
-                    "SELECT m.scope_id FROM messages m JOIN scopes s ON m.scope_id=s.scope_id "
-                    "WHERE s.root_swarm_id=? AND m.id=? LIMIT 1",
-                    (root_id, seq_int),
-                ).fetchone()
+                has_bseq = any(str(r[1]) == "board_seq" for r in conn.execute("PRAGMA table_info(messages)").fetchall())
+                if has_bseq:
+                    msg_sc_row = conn.execute(
+                        "SELECT m.id, m.scope_id FROM messages m JOIN scopes s ON m.scope_id=s.scope_id "
+                        "WHERE s.root_swarm_id=? AND (m.board_seq=? OR m.id=?) "
+                        "ORDER BY (m.board_seq=?) DESC LIMIT 1",
+                        (root_id, seq_int, seq_int, seq_int),
+                    ).fetchone()
+                else:
+                    msg_sc_row = conn.execute(
+                        "SELECT m.id, m.scope_id FROM messages m JOIN scopes s ON m.scope_id=s.scope_id "
+                        "WHERE s.root_swarm_id=? AND m.id=? LIMIT 1",
+                        (root_id, seq_int),
+                    ).fetchone()
+                real_msg_id = int(msg_sc_row["id"]) if msg_sc_row is not None else seq_int
                 esc_scope = str(msg_sc_row["scope_id"]) if msg_sc_row is not None else post_scope
                 resolve_msg_fn = getattr(bus_mod, "escalation_resolve_msg", None)
                 if callable(resolve_msg_fn):
-                    resolve_msg_fn(conn, esc_scope, seq_int, eff_viewer)
+                    resolve_msg_fn(conn, esc_scope, real_msg_id, eff_viewer)
                     resolved = True
             except Exception:
                 pass
@@ -850,6 +951,16 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                 except Exception:
                     pass
 
+        raw_msg_id = int(message_id)
+        msg_bseq = int(getattr(message_id, "board_seq", 0) or 0)
+        if msg_bseq <= 0 and hasattr(board, "board_head_seq_for_root"):
+            try:
+                msg_bseq = int(board.board_head_seq_for_root(conn, root_id) or raw_msg_id)
+            except Exception:
+                msg_bseq = raw_msg_id
+        if msg_bseq <= 0:
+            msg_bseq = raw_msg_id
+
         _audit(
             {
                 "action": action,
@@ -865,8 +976,9 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         )
         return {
             "ok": True,
-            "message_id": message_id,
-            "seq": message_id,
+            "message_id": raw_msg_id,
+            "db_id": raw_msg_id,
+            "seq": msg_bseq,
             "swarm": root_id,
             "room": root_id,
             "scope_id": post_scope,

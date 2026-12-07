@@ -90,18 +90,183 @@ def _state_db_path() -> Path:
     return _hermes_home() / "state.db"
 
 
-def _live_telemetry_fn():
-    """Return ``__init__.get_live_telemetry`` if the plugin module is loaded."""
-    for mod in list(sys.modules.values()):
-        if mod is None:
+def _plugin_modules() -> list[Any]:
+    out: list[Any] = []
+    seen: set[int] = set()
+    candidates: list[Any] = []
+    if __package__:
+        candidates.append(sys.modules.get(__package__))
+    candidates.extend(list(sys.modules.values()))
+    for mod in candidates:
+        if mod is None or id(mod) in seen:
             continue
-        fn = getattr(mod, "get_live_telemetry", None)
-        if callable(fn) and (
+        if (
             getattr(mod, "PLUGIN_NAME", None) in ("hermes-swarm", "swarm-bus")
             or getattr(mod, "VERSION", None) is not None
+        ) and (
+            callable(getattr(mod, "get_live_telemetry", None))
+            or callable(getattr(mod, "get_live_activity_snapshot", None))
+            or callable(getattr(mod, "get_live_rev", None))
         ):
+            seen.add(id(mod))
+            out.append(mod)
+    return out
+
+
+def _live_telemetry_fn():
+    """Return ``__init__.get_live_telemetry`` if the plugin module is loaded."""
+    for mod in _plugin_modules():
+        fn = getattr(mod, "get_live_telemetry", None)
+        if callable(fn):
             return fn
     return None
+
+
+def get_live_rev() -> int:
+    """Return the monotonic live activity/telemetry revision from the plugin if loaded."""
+    best = 0
+    for mod in _plugin_modules():
+        fn = getattr(mod, "get_live_rev", None)
+        if callable(fn):
+            try:
+                best = max(best, int(fn() or 0))
+            except Exception:
+                pass
+    return best
+
+
+def _live_activity_snapshot() -> tuple[int, dict[str, dict[str, Any]]]:
+    """Return ``(live_rev, {session_id: activity_dict})`` from loaded plugin hooks."""
+    rev = get_live_rev()
+    merged: dict[str, dict[str, Any]] = {}
+    for mod in _plugin_modules():
+        fn = getattr(mod, "get_live_activity_snapshot", None)
+        if callable(fn):
+            try:
+                res = fn()
+                if isinstance(res, tuple) and len(res) == 2:
+                    r_rev, r_map = res
+                    rev = max(rev, int(r_rev or 0))
+                    if isinstance(r_map, dict):
+                        for k, v in r_map.items():
+                            if isinstance(v, dict):
+                                merged[str(k)] = dict(v)
+            except Exception:
+                pass
+    return rev, merged
+
+
+def _session_telemetry_map(
+    sessions: set[str],
+    tip_to_canonical: dict[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Merge ``state.db`` usage with in-memory ``LIVE_TELEMETRY`` per canonical session."""
+    tip_map = tip_to_canonical or {}
+    out: dict[str, dict[str, Any]] = {}
+
+    def _bucket(canon: str) -> dict[str, Any]:
+        return out.setdefault(canon, {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0})
+
+    state_path = _state_db_path()
+    s_list = sorted(s for s in sessions if s)
+    if s_list and state_path.exists():
+        try:
+            sconn = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+            sconn.execute("PRAGMA busy_timeout=5000")
+            try:
+                marks = ",".join("?" * len(s_list))
+                try:
+                    for sid, calls, inp, cr, cw, out_t, cost_v in sconn.execute(
+                        f"SELECT session_id, COALESCE(SUM(api_call_count),0), "
+                        f"COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), "
+                        f"COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(output_tokens),0), "
+                        f"COALESCE(SUM(estimated_cost_usd),0.0) "
+                        f"FROM session_model_usage WHERE session_id IN ({marks}) GROUP BY session_id",
+                        s_list,
+                    ):
+                        canon = tip_map.get(str(sid), str(sid))
+                        b = _bucket(canon)
+                        b["calls"] += int(calls or 0)
+                        b["tokens"] += int(inp or 0) + int(cr or 0) + int(cw or 0) + int(out_t or 0)
+                        b["cost_usd"] = round(b["cost_usd"] + float(cost_v or 0.0), 4)
+                except Exception:
+                    pass
+                if "tool_call_count" in _table_columns(sconn, "sessions"):
+                    try:
+                        for sid, tc in sconn.execute(
+                            f"SELECT id, COALESCE(tool_call_count, 0) FROM sessions WHERE id IN ({marks})",
+                            s_list,
+                        ):
+                            canon = tip_map.get(str(sid), str(sid))
+                            b = _bucket(canon)
+                            b["tool_calls"] += int(tc or 0)
+                    except Exception:
+                        pass
+            finally:
+                sconn.close()
+        except Exception:
+            pass
+
+    for mod in _plugin_modules():
+        live_fn = getattr(mod, "get_live_telemetry", None)
+        if not callable(live_fn):
+            continue
+        try:
+            live = live_fn()
+            if isinstance(live, dict):
+                sess_live = live.get("sessions") or live.get("by_session")
+                if isinstance(sess_live, dict):
+                    for sid, entry in sess_live.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        canon = tip_map.get(str(sid), str(sid))
+                        if canon not in sessions and str(sid) not in sessions:
+                            continue
+                        b = _bucket(canon)
+                        live_calls = int(entry.get("calls") or entry.get("api_call_count") or 0)
+                        live_tools = int(entry.get("tool_calls") or 0)
+                        live_tok = int(
+                            entry.get("tokens")
+                            or entry.get("proc")
+                            or (
+                                int(entry.get("input_tokens") or 0)
+                                + int(entry.get("cache_read_tokens") or 0)
+                                + int(entry.get("cache_write_tokens") or 0)
+                                + int(entry.get("output_tokens") or 0)
+                            )
+                        )
+                        live_cost = float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
+                        b["calls"] = max(b["calls"], live_calls)
+                        b["tool_calls"] = max(b["tool_calls"], live_tools)
+                        b["tokens"] = max(b["tokens"], live_tok)
+                        b["cost_usd"] = round(max(b["cost_usd"], live_cost), 4)
+        except Exception:
+            pass
+    return out
+
+
+def _board_seq_map_for_root(conn: Any, all_scope_ids: list[str], msg_cols: set[str]) -> tuple[dict[int, int], int]:
+    """Return ``(id -> per_root_board_seq, max_board_seq)`` ordered ``id ASC`` across ``all_scope_ids``."""
+    if not all_scope_ids:
+        return {}, 0
+    marks = ",".join("?" * len(all_scope_ids))
+    bcol = "COALESCE(board_seq, 0)" if "board_seq" in msg_cols else "0"
+    bseq_by_id: dict[int, int] = {}
+    cur_seq = 0
+    for row in conn.execute(
+        f"SELECT id, {bcol} FROM messages WHERE scope_id IN ({marks}) ORDER BY id ASC",
+        all_scope_ids,
+    ):
+        mid = int(row[0])
+        raw_b = int(row[1] or 0)
+        cur_seq = raw_b if raw_b > cur_seq else (cur_seq + 1)
+        bseq_by_id[mid] = cur_seq
+    return bseq_by_id, cur_seq
+
+
+def _slice_hash(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
 
 
 def _ends_with_question(text: str) -> bool:
@@ -512,8 +677,10 @@ def _scope_cost_map(conn: Any, scope_rows: list[dict[str, Any]]) -> dict[str, fl
     if not scope_rows:
         return costs
 
-    live_fn = _live_telemetry_fn()
-    if live_fn is not None:
+    for mod in _plugin_modules():
+        live_fn = getattr(mod, "get_live_telemetry", None)
+        if not callable(live_fn):
+            continue
         try:
             live = live_fn()
             if isinstance(live, dict):
@@ -521,7 +688,8 @@ def _scope_cost_map(conn: Any, scope_rows: list[dict[str, Any]]) -> dict[str, fl
                 for sid in list(costs):
                     entry = scopes_live.get(sid)
                     if isinstance(entry, dict):
-                        costs[sid] += float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
+                        val = float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
+                        costs[sid] = max(costs[sid], val)
         except Exception:
             pass
 
@@ -958,6 +1126,10 @@ def state_payload(
         str(rr["tip_session_id"]) for rr in roster_rows if rr["tip_session_id"]
     }
     session_models = _session_models_from_state_db(model_query_sessions)
+    msg_cols = _table_columns(conn, "messages")
+    bseq_by_id, board_head_seq = _board_seq_map_for_root(conn, all_scope_ids, msg_cols)
+    live_rev, raw_live_activity = _live_activity_snapshot()
+    session_tele = _session_telemetry_map(model_query_sessions | ({root_owner} if root_owner else set()), tip_to_canonical)
 
     # Pre-fetch latest message per sender across target_scope_ids for member previews & last_seq
     last_msg_by_sender: dict[str, tuple[int, str]] = {}
@@ -967,7 +1139,8 @@ def state_payload(
     ):
         canon_sid, _ = _resolve_identity(str(lm_row["sender_session"] or ""), str(lm_row["sender_name"] or ""))
         if canon_sid and canon_sid not in last_msg_by_sender:
-            last_msg_by_sender[canon_sid] = (int(lm_row["id"]), _clean_preview(str(lm_row["body"] or ""), 140))
+            lm_bseq = bseq_by_id.get(int(lm_row["id"]), int(lm_row["id"]))
+            last_msg_by_sender[canon_sid] = (lm_bseq, _clean_preview(str(lm_row["body"] or ""), 140))
 
     # Active claims per holder across target_scope_ids (for members[].active_claims)
     claims_by_holder: dict[str, list[str]] = {}
@@ -1104,6 +1277,18 @@ def state_payload(
 
         raw_goal = step_goal_by_child.get(sid, "")
         lm_seq, lm_preview = last_msg_by_sender.get(sid, (None, ""))
+        mem_live_act: dict[str, Any] | None = None
+        if eff_state in ("active", "spawning"):
+            act_raw = raw_live_activity.get(sid) or (raw_live_activity.get(tip_sid) if tip_sid else None)
+            if isinstance(act_raw, dict) and (now - float(act_raw.get("since_ts") or now)) <= 45.0:
+                mem_live_act = {
+                    "kind": str(act_raw.get("kind") or "working"),
+                    "label": str(act_raw.get("label") or "Working"),
+                    "detail": str(act_raw.get("detail") or ""),
+                    "tool": str(act_raw.get("tool") or ""),
+                    "since_ts": float(act_raw.get("since_ts") or now),
+                }
+        mem_tele = session_tele.get(sid) or {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0}
         members.append(
             {
                 "scope_id": row_scope_id,
@@ -1124,6 +1309,8 @@ def state_payload(
                 "state": eff_state,
                 "display_state": disp_state,
                 "waiting_on": "",
+                "live_activity": mem_live_act,
+                "telemetry": dict(mem_tele),
                 "parent_session": d.get("parent_session") or "",
                 "model": str(d.get("model") or (session_models.get(tip_sid) if tip_sid else "") or session_models.get(sid) or ""),
                 "provider": d.get("provider") or "",
@@ -1323,9 +1510,14 @@ def state_payload(
         f"FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT ?",
         (*target_scope_ids, int(feed_limit or FEED_LIMIT)),
     ).fetchall()
+    scope_bseq_max = 0
     messages: list[dict[str, Any]] = []
     for mr in reversed(msg_rows):
         md = dict(mr)
+        raw_mid = int(md["id"])
+        bseq = bseq_by_id.get(raw_mid, raw_mid)
+        if bseq > scope_bseq_max:
+            scope_bseq_max = bseq
         m_scope_id = str(md["scope_id"])
         m_scope = scope_map.get(m_scope_id) or root_scope
         ss = str(md.get("sender_session") or "")
@@ -1335,7 +1527,8 @@ def state_payload(
         canon_to_id, to_label = _resolve_identity(str(to_s)) if to_s else ("", None)
         messages.append(
             {
-                "seq": int(md["id"]),
+                "seq": bseq,
+                "db_id": raw_mid,
                 "scope_id": m_scope_id,
                 "scope_label": m_scope["label"],
                 "scope_depth": int(m_scope.get("depth") or 0),
@@ -1648,6 +1841,55 @@ def state_payload(
 
     coord_member = next((m for m in members if m["avatar_role"] == "coordinator"), None)
     center_assignee = coord_member["session"] if coord_member else ""
+    member_by_session = {m["session"]: m for m in members}
+    member_by_lower_name_ws = {m["name"].lower(): m["session"] for m in members if m.get("name")}
+
+    def _enrich_workstream(ws_steps: list[dict[str, Any]], raw_member_sids: list[str]) -> tuple[list[str], list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
+        resolved_sids = list(raw_member_sids)
+        for st_x in ws_steps:
+            if not (st_x.get("assignee") or st_x.get("child_session")):
+                nm_k = str(st_x.get("name") or "").strip().lower()
+                if nm_k and nm_k in member_by_lower_name_ws:
+                    resolved_sids.append(member_by_lower_name_ws[nm_k])
+        dedup_sids = list(dict.fromkeys(s for s in resolved_sids if s))
+        ws_members: list[dict[str, Any]] = []
+        tot_calls = 0
+        tot_tools = 0
+        tot_tok = 0
+        tot_cost = 0.0
+        best_act: dict[str, Any] | None = None
+        for ms in dedup_sids:
+            mm = member_by_session.get(ms)
+            if not mm:
+                continue
+            w_lbl = f"@{mm['waiting_on']}" if mm.get("waiting_on") else ""
+            m_act = mm.get("live_activity")
+            ws_members.append(
+                {
+                    "session": ms,
+                    "name": mm["name"],
+                    "avatar_role": mm["avatar_role"],
+                    "state": mm["state"],
+                    "display_state": mm["display_state"],
+                    "waiting_on_label": w_lbl,
+                    "live_activity": m_act,
+                }
+            )
+            mt = mm.get("telemetry") or {}
+            tot_calls += int(mt.get("calls") or 0)
+            tot_tools += int(mt.get("tool_calls") or 0)
+            tot_tok += int(mt.get("tokens") or 0)
+            tot_cost += float(mt.get("cost_usd") or 0.0)
+            if m_act is not None:
+                if best_act is None or (best_act.get("kind") == "thinking" and m_act.get("kind") != "thinking"):
+                    best_act = m_act
+        ws_tele = {
+            "calls": tot_calls,
+            "tool_calls": tot_tools,
+            "tokens": tot_tok,
+            "cost_usd": round(tot_cost, 4),
+        }
+        return dedup_sids, ws_members, ws_tele, best_act
 
     child_scopes = [sc for sc in raw_scopes if int(sc.get("depth") or 0) >= 1]
     workstreams: list[dict[str, Any]] = []
@@ -1668,7 +1910,10 @@ def state_payload(
             done_n = sum(1 for x in cs_steps if x["status"] in ("done", "skipped"))
             tot_n = len(cs_steps)
             s_ids = [int(x["id"]) for x in cs_steps]
-            m_sids = list(dict.fromkeys(str(x.get("assignee") or "") for x in cs_steps if x.get("assignee")))
+            m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
+                cs_steps,
+                list(dict.fromkeys(str(x.get("assignee") or "") for x in cs_steps if x.get("assignee"))),
+            )
             ws_state = "done" if cs.get("state") == "closed" else _aggregate_ws_state(cs_steps)
             workstreams.append(
                 {
@@ -1682,6 +1927,9 @@ def state_payload(
                     "scope_id": cs_id,
                     "is_child_scope": True,
                     "member_sessions": m_sids,
+                    "members": ws_members,
+                    "telemetry": ws_tele,
+                    "active_activity": ws_act,
                     "step_ids": s_ids,
                     "deliverables_count": sum(deliverable_cnt_by_step.get(i, 0) for i in s_ids),
                     "raw_evidence_count": sum(raw_ev_cnt_by_step.get(i, 0) for i in s_ids),
@@ -1696,7 +1944,10 @@ def state_payload(
         tot_n = int(sub.get("total") or 0)
         cs_steps = steps_by_scope.get(cs_id, [])
         s_ids = [int(x["step_id"]) for x in cs_steps]
-        m_sids = list(dict.fromkeys(str(x.get("child_session") or "") for x in cs_steps if x.get("child_session")))
+        m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
+            cs_steps,
+            list(dict.fromkeys(str(x.get("child_session") or "") for x in cs_steps if x.get("child_session"))),
+        )
         workstreams.append(
             {
                 "id": cs_id,
@@ -1709,6 +1960,9 @@ def state_payload(
                 "scope_id": cs_id,
                 "is_child_scope": True,
                 "member_sessions": m_sids,
+                "members": ws_members,
+                "telemetry": ws_tele,
+                "active_activity": ws_act,
                 "step_ids": s_ids,
                 "deliverables_count": sum(deliverable_cnt_by_step.get(i, 0) for i in s_ids),
                 "raw_evidence_count": sum(raw_ev_cnt_by_step.get(i, 0) for i in s_ids),
@@ -1753,7 +2007,10 @@ def state_payload(
             done_n = sum(1 for x in b_steps if x["status"] in ("done", "skipped"))
             tot_n = len(b_steps)
             s_ids = [int(x["id"]) for x in b_steps]
-            m_sids = list(dict.fromkeys(str(x.get("assignee") or "") for x in b_steps if x.get("assignee")))
+            m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
+                b_steps,
+                list(dict.fromkeys(str(x.get("assignee") or "") for x in b_steps if x.get("assignee"))),
+            )
             names_preview = ", ".join(x["name"] for x in b_steps[:4] if x.get("name"))
             ws_scope_id = b_steps[0]["scope_id"] if b_steps else active_scope_id
             workstreams.append(
@@ -1768,6 +2025,9 @@ def state_payload(
                     "scope_id": ws_scope_id,
                     "is_child_scope": False,
                     "member_sessions": m_sids,
+                    "members": ws_members,
+                    "telemetry": ws_tele,
+                    "active_activity": ws_act,
                     "step_ids": s_ids,
                     "deliverables_count": sum(deliverable_cnt_by_step.get(i, 0) for i in s_ids),
                     "raw_evidence_count": sum(raw_ev_cnt_by_step.get(i, 0) for i in s_ids),
@@ -1796,6 +2056,9 @@ def state_payload(
                 "role_profile": m["role_profile"],
                 "avatar_role": m["avatar_role"],
                 "state": m["state"],
+                "display_state": m["display_state"],
+                "live_activity": m["live_activity"],
+                "telemetry": m["telemetry"],
                 "last_message_preview": m["last_message_preview"] or m["objective"],
                 "last_seq": m["last_seq"],
             }
@@ -2072,10 +2335,23 @@ def state_payload(
         "parent_short": _short(root_owner),
     }
 
+    watermark = head_seq_for_root(conn, str(root_scope["root_swarm_id"]))
+    slice_revs = {
+        "overview": _slice_hash((overview, needs_you, human_escalations, internal_escalations)),
+        "board": f"{board_head_seq}:{len(messages)}:{total_messages}",
+        "members": _slice_hash([(m["session"], m["state"], m["display_state"], m["wake_count"], m["last_seq"], m["tasks_done"], m["live_activity"], m["telemetry"]) for m in members]),
+        "graph": f"{len(graph_payload['clusters'])}:{len(graph_payload['nodes'])}:{len(graph_payload['timeline']['events'])}:{_slice_hash(graph_payload['center'])}",
+        "activity": f"{live_rev}:{_slice_hash(raw_live_activity)}",
+    }
+    rev = f"{board_head_seq}:{live_rev}:{watermark}"
+
     return {
         "ok": True,
         "v": API_VERSION,
         "generated_at": now_iso(),
+        "rev": rev,
+        "live_rev": live_rev,
+        "slice_revs": slice_revs,
         "root_swarm": root_swarm_info,
         "swarm": root_swarm_info,
         "active_scope": active_scope,
@@ -2094,7 +2370,9 @@ def state_payload(
             "members_active": members_active,
             "members_total": len(members),
             "members_pending": members_pending,
-            "head_seq": scope_msg_max,
+            "head_seq": scope_bseq_max,
+            "raw_head_seq": scope_msg_max,
+            "board_head_seq": board_head_seq,
             "message_count": total_messages,
             "run_status": run_status,
             "closed": closed,
@@ -2130,14 +2408,39 @@ def state_payload(
         },
         "graph": graph_payload,
         "metrics": metrics,
-        "head_seq": scope_msg_max,
-        "watermark": head_seq_for_root(conn, str(root_scope["root_swarm_id"])),
+        "head_seq": scope_bseq_max,
+        "board_head_seq": board_head_seq,
+        "raw_head_seq": scope_msg_max,
+        "watermark": watermark,
     }
 
 
+def board_head_seq_for_root(conn: Any, room: str) -> int:
+    """Fast read-only per-root sequential ``board_seq`` head (falls back to count for unmigrated DBs)."""
+    if not room:
+        return 0
+    scope_rows = conn.execute("SELECT scope_id FROM scopes WHERE root_swarm_id=?", (room,)).fetchall()
+    scope_ids = [str(r[0]) for r in scope_rows]
+    if not scope_ids:
+        return 0
+    marks = ",".join("?" * len(scope_ids))
+    msg_cols = _table_columns(conn, "messages")
+    if "board_seq" in msg_cols:
+        row = conn.execute(
+            f"SELECT COALESCE(MAX(board_seq), 0), COUNT(*) FROM messages WHERE scope_id IN ({marks})",
+            scope_ids,
+        ).fetchone()
+        bmax = int(row[0] or 0) if row else 0
+        cnt = int(row[1] or 0) if row else 0
+        return bmax if bmax > 0 else cnt
+    row = conn.execute(f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({marks})", scope_ids).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
 def stream_payload(conn: Any, room: str, head: int | str) -> dict:
-    """Counts for one SSE frame — strictly read-only across the root swarm tree."""
+    """Counts for one SSE/WS frame — strictly read-only across the root swarm tree."""
     now = time.time()
+    live_rev = get_live_rev()
     scope_rows = conn.execute(
         "SELECT scope_id FROM scopes WHERE root_swarm_id=?",
         (room,),
@@ -2151,6 +2454,9 @@ def stream_payload(conn: Any, room: str, head: int | str) -> dict:
             "generated_at": now_iso(),
             "swarm": {"id": room, "short": _short(room)},
             "head": head,
+            "head_seq": 0,
+            "live_rev": live_rev,
+            "rev": f"0:{live_rev}:{head}",
             "active": 0,
             "members": 0,
             "counts": counts,
@@ -2166,6 +2472,7 @@ def stream_payload(conn: Any, room: str, head: int | str) -> dict:
     )
     steps_cnt = int(conn.execute(f"SELECT COUNT(*) FROM steps WHERE scope_id IN ({marks})", scope_ids).fetchone()[0])
     artifacts_cnt = int(conn.execute(f"SELECT COUNT(*) FROM artifacts WHERE scope_id IN ({marks})", scope_ids).fetchone()[0])
+    bseq_head = board_head_seq_for_root(conn, room)
     counts = {
         "messages": msg_cnt,
         "members": total_members,
@@ -2180,6 +2487,9 @@ def stream_payload(conn: Any, room: str, head: int | str) -> dict:
         "generated_at": now_iso(),
         "swarm": {"id": room, "short": _short(room)},
         "head": head,
+        "head_seq": bseq_head,
+        "live_rev": live_rev,
+        "rev": f"{bseq_head}:{live_rev}:{head}",
         "active": active_members,
         "members": total_members,
         "counts": counts,
