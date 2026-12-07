@@ -1020,14 +1020,17 @@ check('v8 ctx.onEvent subscribes to plugin.hermes-swarm.* and handles stream.cle
   source.includes("type === 'ready'")
 )
 
-check('v8 Named @container responsive queries (hsw-root, hsw-panel, hsw-drawer) and @starting-style present',
+check('v8 Named @container responsive queries (hsw-root, hsw-panel, hsw-drawer, hsw-card) and @starting-style present',
   css.includes('container:hsw-root / inline-size') &&
   css.includes('container:hsw-panel / inline-size') &&
   css.includes('container:hsw-drawer / inline-size') &&
+  css.includes('container:hsw-card / inline-size') &&
+  css.includes('overflow-x:clip') &&
   css.includes('@container hsw-root (max-width: 420px)') &&
   css.includes('@container hsw-panel (max-width: 540px)') &&
   css.includes('@container hsw-panel (max-width: 380px)') &&
-  css.includes('@container hsw-drawer (max-width: 560px)') &&
+  css.includes('@container hsw-drawer (max-width: 680px)') &&
+  css.includes('@container hsw-card (max-width: 420px)') &&
   css.includes('@container hsw-panel (min-width: 820px)') &&
   css.includes('.hsw-members-split') &&
   css.includes('@starting-style')

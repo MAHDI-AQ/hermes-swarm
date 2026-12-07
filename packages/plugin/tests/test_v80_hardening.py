@@ -125,12 +125,12 @@ def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
     coord = policies.resolve_role_profile("coordinator", strict=True)
     assert policies.resolve_effective_write_policy(coord).can_write is True
 
-    # Marketplace toolset inheritance keeps vision/obsidian/mcp while stripping delegate_task & leaf swarm-manage
+    # Marketplace toolset inheritance keeps vision/notes/mcp while stripping delegate_task & leaf swarm-manage
     leaf_ts = policies.resolve_child_toolsets(
         "librarian",
-        parent_toolsets=["file", "terminal", "vision", "obsidian", "mcp__vault", "delegate_task", "swarm-manage"],
+        parent_toolsets=["file", "terminal", "vision", "notes", "mcp__kb", "delegate_task", "swarm-manage"],
     )
-    assert {"vision", "obsidian", "mcp__vault", "swarm-leaf", "swarm-collab"} <= set(leaf_ts)
+    assert {"vision", "notes", "mcp__kb", "swarm-leaf", "swarm-collab"} <= set(leaf_ts)
     assert "delegate_task" not in leaf_ts and "swarm-manage" not in leaf_ts
 
 

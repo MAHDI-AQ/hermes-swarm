@@ -67,7 +67,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "8.0.0"
+VERSION = "8.1.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -320,6 +320,11 @@ _TOOL_CALL_INNER: OrderedDict[tuple[str, str], str] = OrderedDict()
 _REPLAY_LOCK = threading.Lock()
 _REPLAY_COOLDOWN: dict[str, float] = {}
 _REPLAY_COOLDOWN_SECONDS = 2.0
+
+_SETTLE_LOCK = threading.Lock()
+_SETTLED_TIMERS: dict[str, tuple[int, threading.Timer]] = {}
+_SETTLE_SEQ: int = 0
+_SETTLE_GRACE_SECONDS = 2.5
 
 
 def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
@@ -642,6 +647,224 @@ def _clear_live_activity(*session_ids: str, reason: str = "") -> None:
                     pass
 
 
+def _current_stream_gen(session_id: str) -> int:
+    hub = getattr(_event_hub, "EVENT_HUB", None)
+    if hub is None or not session_id:
+        return 0
+    fn = getattr(hub, "get_stream_gen", None)
+    if callable(fn):
+        try:
+            return int(fn(session_id) or 0)
+        except Exception:
+            pass
+    lock = getattr(hub, "_lock", None)
+    smap = getattr(hub, "_stream_gen", None)
+    if isinstance(smap, dict):
+        if lock is not None:
+            with lock:
+                return int(smap.get(session_id, 0) or 0)
+        return int(smap.get(session_id, 0) or 0)
+    return 0
+
+
+def _cancel_settle_timer(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _SETTLE_LOCK:
+        prev = _SETTLED_TIMERS.pop(sid, None)
+    if prev is not None:
+        try:
+            prev[1].cancel()
+        except Exception:
+            pass
+
+
+def _cancel_all_settle_timers() -> None:
+    with _SETTLE_LOCK:
+        timers = list(_SETTLED_TIMERS.values())
+        _SETTLED_TIMERS.clear()
+    for _, tm in timers:
+        try:
+            tm.cancel()
+        except Exception:
+            pass
+
+
+def _clear_member_stream_immediate(
+    *session_ids: str,
+    root_swarm_id: str = "",
+    scope_id: str = "",
+    reason: str = "",
+) -> None:
+    seen: set[str] = set()
+    for raw_sid in session_ids:
+        sid = str(raw_sid or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        _cancel_settle_timer(sid)
+        _event_hub.stream_clear(
+            sid,
+            root_swarm_id=root_swarm_id,
+            scope_id=scope_id,
+            reason=reason,
+        )
+
+
+def _clear_if_settled_stream(
+    *session_ids: str,
+    root_swarm_id: str = "",
+    scope_id: str = "",
+    reason: str = "next_turn",
+) -> None:
+    store = getattr(_event_hub, "LIVE_MEMBER_STREAM", None)
+    if store is None:
+        return
+    seen: set[str] = set()
+    for raw_sid in session_ids:
+        sid = str(raw_sid or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        try:
+            snap = store.snapshot(sid)
+        except Exception:
+            snap = None
+        if isinstance(snap, dict) and str(snap.get("phase") or "").strip().lower() == "settled":
+            _clear_member_stream_immediate(
+                sid,
+                root_swarm_id=root_swarm_id,
+                scope_id=scope_id,
+                reason=reason,
+            )
+
+
+def _settle_member_stream(
+    session_id: str,
+    *,
+    root_swarm_id: str = "",
+    scope_id: str = "",
+    reason: str = "session_end",
+    grace_seconds: float = _SETTLE_GRACE_SECONDS,
+) -> bool:
+    """Keep final stream text visible briefly in ``phase='settled'`` to prevent turn-end UI blink."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    _cancel_settle_timer(sid)
+    now = time.time()
+    r_id = str(root_swarm_id or "")
+    sc_id = str(scope_id or "")
+    snap: dict[str, Any] | None = None
+
+    settle_fn = getattr(_event_hub, "stream_settle", None)
+    if callable(settle_fn):
+        try:
+            res = settle_fn(
+                sid,
+                root_swarm_id=r_id,
+                scope_id=sc_id,
+                reason=str(reason or "session_end"),
+                settled_ts=now,
+            )
+            if isinstance(res, dict):
+                snap = res
+        except TypeError:
+            try:
+                res = settle_fn(sid, root_swarm_id=r_id, scope_id=sc_id, reason=str(reason or "session_end"))
+                if isinstance(res, dict):
+                    snap = res
+            except Exception:
+                snap = None
+        except Exception:
+            snap = None
+
+    if snap is None:
+        store = getattr(_event_hub, "LIVE_MEMBER_STREAM", None)
+        if store is None:
+            return False
+        lock = getattr(store, "_lock", None)
+        entries = getattr(store, "_entries", None)
+        copy_fn = getattr(store, "_copy_entry", None)
+        if lock is None or not isinstance(entries, dict):
+            return False
+        with lock:
+            entry = entries.get(sid)
+            if entry is None:
+                return False
+            entry["phase"] = "settled"
+            entry["settled_ts"] = float(now)
+            entry["active_tools"] = {}
+            entry["updated_ts"] = float(now)
+            if r_id:
+                entry["root_swarm_id"] = r_id
+            if sc_id:
+                entry["scope_id"] = sc_id
+            snap = copy_fn(entry) if callable(copy_fn) else dict(entry)
+            snap.setdefault("settled_ts", float(now))
+        gen_now = _current_stream_gen(sid)
+        try:
+            _event_hub.EVENT_HUB.publish(
+                "stream.settled",
+                root_swarm_id=str(snap.get("root_swarm_id") or r_id),
+                scope_id=str(snap.get("scope_id") or sc_id),
+                session_id=sid,
+                payload={
+                    "phase": "settled",
+                    "settled_ts": float(snap.get("settled_ts") or now),
+                    "active_tools": {},
+                    "stream_gen": gen_now,
+                    "turn_started_ts": float(snap.get("turn_started_ts") or 0.0),
+                    "reason": str(reason or "session_end"),
+                },
+            )
+        except Exception:
+            pass
+
+    gen_at_settle = _current_stream_gen(sid)
+    settled_ts_val = float(snap.get("settled_ts") or now)
+    eff_root = str(snap.get("root_swarm_id") or r_id)
+    eff_scope = str(snap.get("scope_id") or sc_id)
+
+    global _SETTLE_SEQ
+    with _SETTLE_LOCK:
+        _SETTLE_SEQ += 1
+        token = _SETTLE_SEQ
+
+        def _expire() -> None:
+            try:
+                with _SETTLE_LOCK:
+                    cur = _SETTLED_TIMERS.get(sid)
+                    if cur is None or cur[0] != token:
+                        return
+                    _SETTLED_TIMERS.pop(sid, None)
+                cur_snap = _event_hub.stream_snapshot(sid)
+                if not isinstance(cur_snap, dict):
+                    return
+                if str(cur_snap.get("phase") or "").strip().lower() != "settled":
+                    return
+                if _current_stream_gen(sid) != gen_at_settle:
+                    return
+                cur_settled = float(cur_snap.get("settled_ts") or cur_snap.get("updated_ts") or 0.0)
+                if cur_settled > settled_ts_val + 1e-4:
+                    return
+                _event_hub.stream_clear(
+                    sid,
+                    root_swarm_id=eff_root,
+                    scope_id=eff_scope,
+                    reason="settled_timeout",
+                )
+            except Exception as exc:
+                logger.debug("settled stream expiry skipped: %s", exc)
+
+        tm = threading.Timer(max(0.05, float(grace_seconds or _SETTLE_GRACE_SECONDS)), _expire)
+        tm.daemon = True
+        _SETTLED_TIMERS[sid] = (token, tm)
+        tm.start()
+    return True
+
+
 def _publish_telemetry_delta(root_id: str, scope_id: str, step_id: int, session_id: str, rev: int) -> None:
     if not (root_id or scope_id):
         return
@@ -931,6 +1154,7 @@ def _reconcile_on_boot() -> None:
 
 
 def _shutdown_runtime() -> None:
+    _cancel_all_settle_timers()
     try:
         ld = _loop_driver()
         fn = getattr(ld, "shutdown_runtime", None) if ld is not None else None
@@ -2397,24 +2621,36 @@ def _on_subagent_stop(
             if child_sid != canon_sid:
                 _session_coords_set(child_sid, root_swarm_id, scope_id)
         _clear_live_activity(canon_sid, child_sid, reason="subagent_stop")
+        stop_low = str(child_status or "done").strip().lower()
+        is_abort_stop = stop_low in {"failed", "error", "interrupted", "aborted", "cancelled", "canceled", "retired"}
         if (
             scope_id
             or canon_sid in _event_hub.LIVE_MEMBER_STREAM
             or child_sid in _event_hub.LIVE_MEMBER_STREAM
         ):
-            _event_hub.stream_clear(
-                canon_sid,
-                root_swarm_id=root_swarm_id,
-                scope_id=scope_id or "",
-                reason="subagent_stop",
-            )
-            if child_sid != canon_sid and child_sid in _event_hub.LIVE_MEMBER_STREAM:
-                _event_hub.stream_clear(
-                    child_sid,
+            if is_abort_stop:
+                clear_targets = [canon_sid]
+                if child_sid != canon_sid and child_sid in _event_hub.LIVE_MEMBER_STREAM:
+                    clear_targets.append(child_sid)
+                _clear_member_stream_immediate(
+                    *clear_targets,
                     root_swarm_id=root_swarm_id,
                     scope_id=scope_id or "",
-                    reason="subagent_stop",
+                    reason=stop_low or "subagent_stop",
                 )
+            else:
+                settle_targets = [canon_sid]
+                if child_sid != canon_sid and child_sid in _event_hub.LIVE_MEMBER_STREAM:
+                    settle_targets.append(child_sid)
+                for t_sid in settle_targets:
+                    snap = _event_hub.stream_snapshot(t_sid)
+                    if isinstance(snap, dict) and str(snap.get("phase") or "").strip().lower() != "settled":
+                        _settle_member_stream(
+                            t_sid,
+                            root_swarm_id=root_swarm_id,
+                            scope_id=scope_id or "",
+                            reason="subagent_stop",
+                        )
         if not scope_id:
             return
 
@@ -4228,6 +4464,14 @@ def _on_pre_api_request(*, session_id: str = "", **_: Any) -> None:
         coords = _resolve_swarm_coords(sid)
         if coords is None:
             return
+        canon = _tip_alias_get(sid) or sid
+        _clear_if_settled_stream(
+            canon,
+            sid if sid != canon else "",
+            root_swarm_id=coords[0],
+            scope_id=coords[1],
+            reason="next_turn",
+        )
         _set_live_activity(sid, kind="thinking", label="Thinking…", tool="", root_swarm_id=coords[0], scope_id=coords[1])
     except Exception as exc:
         logger.debug("pre_api_request live activity skipped: %s", exc)
@@ -4251,22 +4495,47 @@ def _on_session_end(
     completed: Any = None,
     failed: Any = None,
     interrupted: Any = None,
+    turn_exit_reason: Any = "",
     **_: Any,
 ) -> None:
-    """Clear live activity & member stream unconditionally when a turn ends (covers interrupts/errors)."""
+    """Clear live activity; clear failed/interrupted streams or settle clean turns briefly for transcript handoff."""
     try:
         sid = str(session_id or "").strip()
         if not sid:
             return
         canon = _tip_alias_get(sid) or sid
         coords = _session_coords_get(canon) or _session_coords_get(sid)
-        _clear_live_activity(canon, sid, reason="session_end")
-        if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
+        exit_low = str(turn_exit_reason or "").strip().lower()
+        is_abort_or_fail = (
+            bool(interrupted)
+            or bool(failed)
+            or (completed is False)
+            or exit_low in {"interrupted", "aborted", "cancelled", "canceled", "failed", "error"}
+        )
+        reason = exit_low or ("interrupted" if interrupted else ("failed" if failed else "session_end"))
+        _clear_live_activity(canon, sid, reason=reason)
+        has_stream = (
+            canon in _event_hub.LIVE_MEMBER_STREAM
+            or sid in _event_hub.LIVE_MEMBER_STREAM
+        )
+        if coords or has_stream:
             r_id = coords[0] if coords else ""
             sc_id = coords[1] if coords else ""
-            _event_hub.stream_clear(canon, root_swarm_id=r_id, scope_id=sc_id, reason="session_end")
-            if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
-                _event_hub.stream_clear(sid, root_swarm_id=r_id, scope_id=sc_id, reason="session_end")
+            if is_abort_or_fail:
+                clear_targets = [canon]
+                if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
+                    clear_targets.append(sid)
+                _clear_member_stream_immediate(
+                    *clear_targets,
+                    root_swarm_id=r_id,
+                    scope_id=sc_id,
+                    reason=reason,
+                )
+            else:
+                if canon in _event_hub.LIVE_MEMBER_STREAM:
+                    _settle_member_stream(canon, root_swarm_id=r_id, scope_id=sc_id, reason=reason)
+                if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
+                    _settle_member_stream(sid, root_swarm_id=r_id, scope_id=sc_id, reason=reason)
     except Exception as exc:
         logger.debug("on_session_end live activity clear skipped: %s", exc)
 
@@ -4288,9 +4557,15 @@ def _on_agent_loop_stopped(
             if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
                 r_id = coords[0] if coords else ""
                 sc_id = coords[1] if coords else ""
-                _event_hub.stream_clear(canon, root_swarm_id=r_id, scope_id=sc_id, reason=str(reason or "loop_stopped"))
+                clear_targets = [canon]
                 if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
-                    _event_hub.stream_clear(sid, root_swarm_id=r_id, scope_id=sc_id, reason=str(reason or "loop_stopped"))
+                    clear_targets.append(sid)
+                _clear_member_stream_immediate(
+                    *clear_targets,
+                    root_swarm_id=r_id,
+                    scope_id=sc_id,
+                    reason=str(reason or "loop_stopped"),
+                )
     except Exception as exc:
         logger.debug("agent_loop_stopped live activity clear skipped: %s", exc)
 
@@ -4358,9 +4633,10 @@ def _on_session_reset(
             if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
                 r_id = coords[0] if coords else ""
                 sc_id = coords[1] if coords else ""
-                _event_hub.stream_clear(canon, root_swarm_id=r_id, scope_id=sc_id, reason="session_reset")
+                clear_targets = [canon]
                 if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
-                    _event_hub.stream_clear(sid, root_swarm_id=r_id, scope_id=sc_id, reason="session_reset")
+                    clear_targets.append(sid)
+                _clear_member_stream_immediate(*clear_targets, root_swarm_id=r_id, scope_id=sc_id, reason="session_reset")
     except Exception as exc:
         logger.debug("on_session_reset cleanup skipped: %s", exc)
 
@@ -4578,18 +4854,19 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
 # ── System prompt section & DelegationProvider ───────────────────────────────
 
 _ROOT_PROMPT_PREFIX = (
-    "hermes-swarm v7.2 — OPT-IN ONLY Persistent Domain Teammates via 8 `hive_*` tools "
+    "hermes-swarm v8.1 — OPT-IN ONLY Persistent Teammates via 8 `hive_*` tools "
     "(`hive_scope`, `hive_spawn`, `hive_wake`, `hive_submit`, `hive_escalate`, "
     "`hive_inbox`, `hive_post`, `hive_claim`; see `hermes-swarm:swarm-cooperation`).\n"
-    "Primary Iron Wall (you represent the user's vision ONLY — NEVER run mkdir, write contracts/code/docs/tests, "
+    "Primary Iron Wall (hold user vision ONLY — NEVER mkdir, solo-scan repos, write contracts/code/docs/tests, "
     "run servers/browsers/QA, or bypass @coordinator):\n"
-    "1) Load `hermes-swarm:swarm-cooperation`, call `hive_scope(action='open', tier='B'|'C', goal=...)`, "
-    "and immediately spawn `@coordinator` (`hive_spawn(name='coordinator', role_profile='coordinator', ...)`) "
-    "with the user's full vision.\n"
-    "2) `@coordinator` owns architecture, contracts, scaffolding, staffing (`@briefer` + 3-6 persistent "
-    "`coder`/`documenter`/`verifier` teammates), and QA; teammates park in `waiting` ($0 tokens) and wake on `@mention`.\n"
-    "3) End your turn cleanly at $0 tokens (never poll `hive_wake(wait)` or shell `sleep`); you auto-wake on "
-    "`@coordinator` `[done]` or escalations. Close with `hive_scope(action='close')`."
+    "1) 4-Path Vision Triage: clear goal -> `hive_scope(open)` + `hive_spawn(@coordinator)`; "
+    "vague greenfield -> 1-3 crisp Qs BEFORE opening scope; "
+    "open-ended project (`let's sprint`/`recommend next phases`) -> `tier='B'` Discovery Scope "
+    "(zero edits) + `@coordinator` on Archetype 0, present `@primary [discovery_ready]` options keeping scope OPEN.\n"
+    "2) Warm Steering: `@coordinator` staffs `@architect`/`@briefer`/`@researcher`/`@librarian`/"
+    "`@coder`/`@designer`/`@verifier` once ($0 `waiting`); on approval steer the SAME `@coordinator` "
+    "via `hive_post(@coordinator [approved] ...)` (never cold-restart).\n"
+    "3) End your turn cleanly at $0 tokens (never poll `hive_wake(wait)` or `sleep`); close via `hive_scope(action='close')` on final sign-off."
 )
 
 
@@ -4685,22 +4962,26 @@ def _register_delegation_provider(ctx: Any) -> None:
 # ── /swarm command UX ────────────────────────────────────────────────────────
 
 _SWARM_USAGE = (
-    "hermes-swarm v7.2 usage:\n"
-    "  /swarm <goal>           — start a swarm cleanly in chat (native /swarm skill)\n"
+    "hermes-swarm v8.1 usage:\n"
+    "  /swarm <goal>           — start adaptive v8.1 swarm in chat (clear goal, 1-3 Qs, or brownfield discovery)\n"
     "  /swarm-status           — show THIS session's scope (steps, roster, claims, messages)\n"
     "  /swarm-status <scope>   — show another scope by id\n"
     "  /swarm-status stop      — cancel/close THIS session's active scope"
 )
 
 _SWARM_LAUNCH_TEXT = (
-    "[swarm] Start an autonomous v7.2 persistent-teammates swarm immediately for {target}. "
-    "Primary Iron Wall: you represent the user's vision ONLY — BEFORE any mkdir/file write/test/server, "
-    "load `hermes-swarm:swarm-cooperation`, call `hive_scope(action='open', ...)`, and IMMEDIATELY spawn "
-    "`@coordinator` (`hive_spawn(name='coordinator', role_profile='coordinator', ...)`) with the full vision. "
-    "`@coordinator` owns contracts, scaffolding, optional `Briefer` + 3-6 persistent domain owners, and QA; "
-    "teammates park in `waiting` and wake on `@mention` via `hive_post` (never spawn `*-patcher` clones; "
-    "keep worker bugs internal — human is for vision/approvals only). End your turn cleanly at $0 tokens "
-    "instead of polling `hive_wake(wait)`, then close with `hive_scope(action='close')`."
+    "[swarm] Start an autonomous v8.1 adaptive persistent-teammates swarm for {target}. "
+    "Primary Iron Wall: hold the user's vision ONLY — NEVER mkdir, solo-scan repos, write contracts/code/docs/tests, "
+    "run servers/browsers/QA, or bypass `@coordinator`. Load `hermes-swarm:swarm` + `hermes-swarm:swarm-cooperation` "
+    "and follow 4-Path Vision Triage: "
+    "(1) Clear goal -> `hive_scope(action='open', ...)` + immediately spawn `@coordinator` (`role_profile='coordinator'`) with the full vision; "
+    "(2) Vague greenfield idea -> ask 1-3 crisp vision Qs BEFORE opening a scope; "
+    "(3) Open-ended existing project (`let's sprint` / `recommend next phases`) -> open a Discovery Scope "
+    "(`constraints='DISCOVERY PHASE ONLY — ZERO code/config edits until owner approves plan'`) + spawn `@coordinator` on Archetype 0, "
+    "then present `@primary [discovery_ready]` options while keeping scope OPEN at $0; "
+    "(4) Warm approval -> steer the SAME `@coordinator` via `hive_post(body='@coordinator [approved] ...')` (never cold-restart). "
+    "`@coordinator` staffs persistent `@architect`/`@briefer`/`@researcher`/`@librarian`/`@coder`/`@designer`/`@verifier` teammates "
+    "and keeps bugs internal. End your turn cleanly at $0 tokens instead of polling `hive_wake(wait)`, then close with `hive_scope(action='close')` after final execution."
 )
 
 
@@ -4960,6 +5241,7 @@ def register(ctx: Any) -> None:
             reset_fn()
         except Exception as exc:
             logger.debug("hermes-swarm reset_runtime_for_start skipped: %s", exc)
+    _cancel_all_settle_timers()
     with _BOOT_LOCK:
         _BOOT_RECONCILED_DBS.clear()
     with _REPLAY_LOCK:

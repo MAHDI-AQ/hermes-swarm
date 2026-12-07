@@ -14,12 +14,20 @@ from typing import Any
 _SHARED_MOD_KEY = "_hermes_swarm_shared_event_hub_v8"
 _EVENT_SEG_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
 _COALESCE_EVENTS = frozenset({"stream.delta", "reasoning.delta", "thinking.delta"})
-_LOW_PRIO_EVENTS = _COALESCE_EVENTS | frozenset({"telemetry.delta"})
-_COALESCE_INTERVAL_S = 0.08
+_SLOW_COALESCE_EVENTS = frozenset({"telemetry.delta", "activity.update"})
+_STREAM_OR_TOOL_EVENTS = _COALESCE_EVENTS | frozenset(
+    {"tool.start", "tool.complete", "stream.settled", "stream.clear"}
+)
+_CRITICAL_EVENT_PREFIXES = ("scope.", "board.", "lifecycle.", "step.", "escalation.")
+_LOW_PRIO_EVENTS = _COALESCE_EVENTS | frozenset({"telemetry.delta", "activity.update"})
+_COALESCE_INTERVAL_S = 0.10
+_SLOW_COALESCE_INTERVAL_S = 0.40
+_BRIDGE_QUEUE_MAX = 256
 _MAX_STREAM_SESSIONS = 64
 _MAX_TEXT_CHARS = 12 * 1024
 _MAX_RECENT_TOOLS = 8
 _MAX_COALESCED_CHUNK = 4 * 1024
+_SETTLED_TTL_S = 6.0
 
 
 def _safe_event_type(raw: str) -> str:
@@ -34,6 +42,29 @@ def _tail_cap(text: str, limit: int = _MAX_TEXT_CHARS) -> str:
     if len(text) <= limit:
         return text
     return text[-limit:]
+
+
+def _bridge_priority(event_type: str) -> int:
+    if event_type == "stream.clear" or event_type.startswith(_CRITICAL_EVENT_PREFIXES):
+        return 0
+    if event_type in _COALESCE_EVENTS:
+        return 2
+    if event_type in _SLOW_COALESCE_EVENTS:
+        return 3
+    return 1
+
+
+def _bridge_coalesce_key(event_type: str, session_id: str, root_swarm_id: str) -> tuple[str, ...] | None:
+    if event_type in _COALESCE_EVENTS and session_id:
+        return ("stream", session_id, event_type)
+    if event_type == "telemetry.delta":
+        target = root_swarm_id or session_id
+        if target:
+            return ("slow", "telemetry", target)
+    elif event_type == "activity.update":
+        if session_id or root_swarm_id:
+            return ("slow", "activity", session_id, root_swarm_id)
+    return None
 
 
 def _enqueue_coalesced(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -> None:
@@ -93,20 +124,73 @@ class EventHub:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._bridge_emit_lock = threading.Lock()
+        self._bridge_cond = threading.Condition(self._lock)
         self._rev: int = 0
         self._root_revs: dict[str, int] = {}
-        self._stream_gen: dict[str, int] = {}
+        self._stream_gen: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._stream_seq: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._stream_cleared: set[str] = set()
         self._subs: dict[str, tuple[str | None, asyncio.Queue[dict[str, Any]], asyncio.AbstractEventLoop | None]] = {}
         self._sync_subs: dict[str, tuple[str | None, threading.Event]] = {}
-        self._pending_bridge: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
-        self._bridge_timers: dict[tuple[str, str], threading.Timer] = {}
+        self._bridge_queue: list[dict[str, Any]] = []
+        self._bridge_by_ckey: dict[tuple[str, ...], dict[str, Any]] = {}
+        self._bridge_order_seq: int = 0
+        self._bridge_stopping: bool = False
+        self._bridge_thread: threading.Thread | None = None
 
     def get_rev(self, root_swarm_id: str = "") -> int:
         with self._lock:
             if root_swarm_id:
                 return int(self._root_revs.get(str(root_swarm_id), 0))
             return int(self._rev)
+
+    def get_stream_gen(self, session_id: str) -> int:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return 0
+        with self._lock:
+            return int(self._stream_gen.get(sid, 0))
+
+    def get_stream_cursor(self, session_id: str) -> tuple[int, int]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return 0, 0
+        with self._lock:
+            return int(self._stream_gen.get(sid, 0)), int(self._stream_seq.get(sid, 0))
+
+    def _trim_stream_cursors_locked(self) -> None:
+        cap = _MAX_STREAM_SESSIONS * 4
+        while len(self._stream_gen) > cap:
+            old_sid, _ = self._stream_gen.popitem(last=False)
+            self._stream_seq.pop(old_sid, None)
+            self._stream_cleared.discard(old_sid)
+
+    def _next_stream_cursor_locked(self, session_id: str, *, start_new: bool = False) -> tuple[int, int]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return 0, 0
+        cur_gen = int(self._stream_gen.get(sid, 0))
+        if start_new or cur_gen == 0 or sid in self._stream_cleared:
+            cur_gen += 1
+            self._stream_gen[sid] = cur_gen
+            self._stream_gen.move_to_end(sid)
+            self._stream_cleared.discard(sid)
+        else:
+            self._stream_gen.move_to_end(sid)
+        cur_seq = int(self._stream_seq.get(sid, 0)) + 1
+        self._stream_seq[sid] = cur_seq
+        self._stream_seq.move_to_end(sid)
+        self._trim_stream_cursors_locked()
+        return cur_gen, cur_seq
+
+    def advance_stream_cursor(self, session_id: str, *, start_new: bool = False) -> tuple[int, int]:
+        """Atomically allocate the next monotonic (stream_gen, seq) for session_id."""
+        with self._lock:
+            return self._next_stream_cursor_locked(session_id, start_new=start_new)
+
+    def bridge_queue_size(self) -> int:
+        with self._lock:
+            return len(self._bridge_queue)
 
     def subscribe(
         self,
@@ -150,64 +234,182 @@ class EventHub:
         with self._lock:
             self._sync_subs.pop(sub_id, None)
 
-    def _schedule_desktop_bridge(self, event_type: str, session_id: str, wire_payload: dict[str, Any], *, gen: int = 0) -> None:
-        key = (session_id or "", event_type)
-        if event_type in _COALESCE_EVENTS and session_id:
-            with self._lock:
-                cur_gen = self._stream_gen.get(session_id, 0)
-                if gen < cur_gen:
-                    return
-                prev_pair = self._pending_bridge.get(key)
-                delta = str(wire_payload.get("delta") or "")
-                if prev_pair is not None and prev_pair[0] == cur_gen:
-                    prev = prev_pair[1]
-                    merged_delta = _tail_cap(str(prev.get("delta") or "") + delta, _MAX_COALESCED_CHUNK)
-                    self._pending_bridge[key] = (cur_gen, {**prev, **wire_payload, "delta": merged_delta})
+    def _ensure_bridge_worker_locked(self) -> None:
+        self._bridge_stopping = False
+        th = self._bridge_thread
+        if th is not None and th.is_alive():
+            return
+        th = threading.Thread(target=self._bridge_worker_loop, name="hermes-swarm-bridge", daemon=True)
+        self._bridge_thread = th
+        th.start()
+
+    def _remove_bridge_entry_locked(self, entry: dict[str, Any]) -> None:
+        ckey = entry.get("ckey")
+        if ckey is not None and self._bridge_by_ckey.get(ckey) is entry:
+            self._bridge_by_ckey.pop(ckey, None)
+        try:
+            self._bridge_queue.remove(entry)
+        except ValueError:
+            pass
+
+    def _enqueue_bridge_locked(
+        self,
+        event_type: str,
+        session_id: str,
+        root_swarm_id: str,
+        wire_payload: dict[str, Any],
+        *,
+        gen: int = 0,
+        now_mono: float | None = None,
+    ) -> None:
+        now_m = time.monotonic() if now_mono is None else now_mono
+        prio = _bridge_priority(event_type)
+        delay = (
+            _COALESCE_INTERVAL_S
+            if event_type in _COALESCE_EVENTS
+            else (_SLOW_COALESCE_INTERVAL_S if event_type in _SLOW_COALESCE_EVENTS else 0.0)
+        )
+        ckey = _bridge_coalesce_key(event_type, session_id, root_swarm_id)
+        notify_needed = False
+
+        if event_type == "stream.clear" and session_id:
+            # Drop all queued/coalesced stream or tool events from earlier generations immediately.
+            to_drop = [
+                e
+                for e in self._bridge_queue
+                if e["session_id"] == session_id
+                and e["type"] in _STREAM_OR_TOOL_EVENTS
+                and e["type"] != "stream.clear"
+                and int(e["gen"]) < int(gen)
+            ]
+            for e in to_drop:
+                self._remove_bridge_entry_locked(e)
+            if to_drop:
+                notify_needed = True
+        elif event_type in ("tool.start", "tool.complete", "stream.settled") and session_id:
+            # Flush earlier same-gen coalesced deltas immediately ahead of tool/settled transitions.
+            for e in self._bridge_queue:
+                if (
+                    e["session_id"] == session_id
+                    and e["type"] in _COALESCE_EVENTS
+                    and int(e["gen"]) == int(gen)
+                ):
+                    e["due"] = min(float(e["due"]), now_m)
+                    e["prio"] = min(int(e["prio"]), 1)
+                    notify_needed = True
+        elif event_type == "activity.clear" and session_id:
+            to_drop = [
+                e
+                for e in self._bridge_queue
+                if e["session_id"] == session_id and e["type"] == "activity.update"
+            ]
+            for e in to_drop:
+                self._remove_bridge_entry_locked(e)
+
+        if ckey is not None and ckey in self._bridge_by_ckey:
+            prev_entry = self._bridge_by_ckey[ckey]
+            prev_payload = prev_entry["payload"]
+            if event_type in _COALESCE_EVENTS:
+                if int(prev_entry["gen"]) != int(gen):
+                    self._bridge_order_seq += 1
+                    prev_entry["id"] = self._bridge_order_seq
+                    prev_entry["due"] = now_m + delay
+                    prev_entry["prio"] = prio
+                    prev_entry["gen"] = int(gen)
+                    prev_entry["payload"] = dict(wire_payload)
+                    notify_needed = True
                 else:
-                    self._pending_bridge[key] = (cur_gen, dict(wire_payload))
-                if key not in self._bridge_timers:
-                    t = threading.Timer(_COALESCE_INTERVAL_S, self._flush_bridge_key, args=(key,))
-                    t.daemon = True
-                    self._bridge_timers[key] = t
-                    t.start()
+                    delta = str(wire_payload.get("delta") or "")
+                    if wire_payload.get("append", True) is False:
+                        merged_delta = delta[:_MAX_COALESCED_CHUNK]
+                        merged_append = False
+                    else:
+                        merged_delta = _tail_cap(str(prev_payload.get("delta") or "") + delta, _MAX_COALESCED_CHUNK)
+                        merged_append = bool(prev_payload.get("append", True))
+                    prev_entry["payload"] = {
+                        **prev_payload,
+                        **wire_payload,
+                        "delta": merged_delta,
+                        "append": merged_append,
+                        "coalesced": int(prev_payload.get("coalesced", 0)) + 1,
+                    }
+            else:
+                prev_entry["payload"] = {
+                    **wire_payload,
+                    "coalesced": int(prev_payload.get("coalesced", 0)) + 1,
+                }
+            if notify_needed:
+                self._ensure_bridge_worker_locked()
+                self._bridge_cond.notify()
             return
 
-        # Serialized immediate delivery gated by per-session stream_gen so stale deltas never overtake stream.clear.
-        with self._bridge_emit_lock:
-            to_flush: list[tuple[tuple[str, str], dict[str, Any]]] = []
-            if session_id:
-                with self._lock:
-                    if event_type in ("tool.start", "tool.complete") and gen < self._stream_gen.get(session_id, 0):
-                        return
-                    for k in list(self._bridge_timers):
-                        if k[0] == session_id:
-                            tm = self._bridge_timers.pop(k, None)
-                            if tm is not None:
-                                tm.cancel()
-                            pair = self._pending_bridge.pop(k, None)
-                            if pair is not None and event_type != "stream.clear" and pair[0] == self._stream_gen.get(session_id, 0):
-                                to_flush.append((k, pair[1]))
-                    for k in list(self._pending_bridge):
-                        if k[0] == session_id:
-                            pair = self._pending_bridge.pop(k, None)
-                            if pair is not None and event_type != "stream.clear" and pair[0] == self._stream_gen.get(session_id, 0):
-                                to_flush.append((k, pair[1]))
-            for k, pending in to_flush:
-                _broadcast_desktop(k[1], pending)
-            _broadcast_desktop(event_type, wire_payload)
+        if len(self._bridge_queue) >= _BRIDGE_QUEUE_MAX:
+            victim = max(self._bridge_queue, key=lambda e: (int(e["prio"]), -int(e["id"])))
+            if prio > int(victim["prio"]):
+                # Queue saturated with higher-priority control events; shed incoming lower-priority update.
+                return
+            self._remove_bridge_entry_locked(victim)
 
-    def _flush_bridge_key(self, key: tuple[str, str]) -> None:
-        with self._bridge_emit_lock:
-            sess_id = key[0]
+        self._bridge_order_seq += 1
+        entry = {
+            "id": self._bridge_order_seq,
+            "due": now_m + delay,
+            "prio": prio,
+            "type": event_type,
+            "session_id": session_id,
+            "root_swarm_id": root_swarm_id,
+            "gen": int(gen),
+            "ckey": ckey,
+            "payload": dict(wire_payload),
+        }
+        self._bridge_queue.append(entry)
+        if ckey is not None:
+            self._bridge_by_ckey[ckey] = entry
+        self._ensure_bridge_worker_locked()
+        self._bridge_cond.notify()
+
+    def _bridge_worker_loop(self) -> None:
+        while True:
+            dispatch_type = ""
+            dispatch_payload: dict[str, Any] | None = None
             with self._lock:
-                self._bridge_timers.pop(key, None)
-                pair = self._pending_bridge.pop(key, None)
-                if pair is None:
-                    return
-                gen, payload = pair
-                if sess_id and gen != self._stream_gen.get(sess_id, 0):
-                    return
-            _broadcast_desktop(key[1], payload)
+                while True:
+                    now_m = time.monotonic()
+                    stopping = self._bridge_stopping
+                    ready = [e for e in self._bridge_queue if float(e["due"]) <= now_m]
+                    if not ready and stopping:
+                        ready = [e for e in self._bridge_queue if int(e["prio"]) <= 1]
+                    if ready:
+                        item = min(ready, key=lambda e: (int(e["prio"]), int(e["id"])))
+                        self._remove_bridge_entry_locked(item)
+                        sess_id = item["session_id"]
+                        ev_type = item["type"]
+                        if (
+                            sess_id
+                            and ev_type in _STREAM_OR_TOOL_EVENTS
+                            and ev_type != "stream.clear"
+                            and int(item["gen"]) < int(self._stream_gen.get(sess_id, 0))
+                        ):
+                            continue
+                        dispatch_type = ev_type
+                        dispatch_payload = item["payload"]
+                        break
+                    if stopping:
+                        self._bridge_queue.clear()
+                        self._bridge_by_ckey.clear()
+                        if self._bridge_thread is threading.current_thread():
+                            self._bridge_thread = None
+                        return
+                    if not self._bridge_queue:
+                        self._bridge_cond.wait(timeout=1.0)
+                        continue
+                    next_due = min(float(e["due"]) for e in self._bridge_queue)
+                    wait_s = max(0.001, next_due - now_m)
+                    self._bridge_cond.wait(timeout=wait_s)
+
+            # Execute blocking Gateway WS broadcast with ZERO locks held.
+            if dispatch_payload is not None and dispatch_type:
+                _broadcast_desktop(dispatch_type, dispatch_payload)
 
     def publish(
         self,
@@ -218,12 +420,15 @@ class EventHub:
         session_id: str = "",
         payload: dict[str, Any] | None = None,
     ) -> int:
-        """Increment monotonic revs, notify WS/SSE subscribers, and bridge to Hermes Desktop."""
+        """Increment monotonic revs, notify WS/SSE subscribers, and enqueue non-blocking Desktop bridge."""
         safe_type = _safe_event_type(event_type)
         root_key = str(root_swarm_id or "").strip()
         scope_key = str(scope_id or "").strip()
         sess_key = str(session_id or "").strip()
         now = time.time()
+        now_mono = time.monotonic()
+        raw_payload = dict(payload or {})
+        is_stream_ev = safe_type in _STREAM_OR_TOOL_EVENTS
 
         with self._lock:
             self._rev += 1
@@ -233,11 +438,40 @@ class EventHub:
                 self._root_revs[root_key] = root_rev
             else:
                 root_rev = 0
+
+            sess_gen = int(self._stream_gen.get(sess_key, 0)) if sess_key else 0
+            stream_seq = int(self._stream_seq.get(sess_key, 0)) if sess_key else 0
+            stale_stream_ev = False
+
             if sess_key and safe_type == "stream.clear":
-                self._stream_gen[sess_key] = self._stream_gen.get(sess_key, 0) + 1
-                if len(self._stream_gen) > _MAX_STREAM_SESSIONS * 2:
-                    self._stream_gen.pop(next(iter(self._stream_gen)), None)
-            sess_gen = self._stream_gen.get(sess_key, 0) if sess_key else 0
+                sess_gen = int(self._stream_gen.get(sess_key, 0)) + 1
+                self._stream_gen[sess_key] = sess_gen
+                self._stream_gen.move_to_end(sess_key)
+                self._stream_cleared.add(sess_key)
+                stream_seq = int(self._stream_seq.get(sess_key, 0)) + 1
+                self._stream_seq[sess_key] = stream_seq
+                self._stream_seq.move_to_end(sess_key)
+                self._trim_stream_cursors_locked()
+            elif sess_key and is_stream_ev:
+                has_pre_gen = "stream_gen" in raw_payload and raw_payload.get("stream_gen") is not None
+                has_pre_seq = "seq" in raw_payload and raw_payload.get("seq") is not None
+                if has_pre_gen and int(raw_payload["stream_gen"]) < sess_gen:
+                    stale_stream_ev = True
+                elif has_pre_gen and has_pre_seq:
+                    sess_gen = int(raw_payload["stream_gen"])
+                    stream_seq = int(raw_payload["seq"])
+                    if sess_gen > int(self._stream_gen.get(sess_key, 0)):
+                        self._stream_gen[sess_key] = sess_gen
+                        self._stream_gen.move_to_end(sess_key)
+                    if stream_seq > int(self._stream_seq.get(sess_key, 0)):
+                        self._stream_seq[sess_key] = stream_seq
+                        self._stream_seq.move_to_end(sess_key)
+                    if safe_type != "stream.settled":
+                        self._stream_cleared.discard(sess_key)
+                    self._trim_stream_cursors_locked()
+                else:
+                    sess_gen, stream_seq = self._next_stream_cursor_locked(sess_key, start_new=False)
+
             matching_async = [
                 (q, lp)
                 for rf, q, lp in self._subs.values()
@@ -249,18 +483,35 @@ class EventHub:
                 if rf is None or (root_key and rf == root_key) or (scope_key and rf == scope_key)
             ]
 
-        event_obj: dict[str, Any] = dict(payload or {})
-        event_obj.update(
-            {
-                "type": safe_type,
-                "rev": rev,
-                "root_rev": root_rev,
-                "root_swarm_id": root_key,
-                "scope_id": scope_key,
-                "session_id": sess_key,
-                "ts": now,
-            }
-        )
+            if stale_stream_ev:
+                return rev
+
+            event_obj: dict[str, Any] = dict(raw_payload)
+            event_obj.update(
+                {
+                    "type": safe_type,
+                    "rev": rev,
+                    "root_rev": root_rev,
+                    "root_swarm_id": root_key,
+                    "scope_id": scope_key,
+                    "session_id": sess_key,
+                    "ts": now,
+                }
+            )
+            if is_stream_ev:
+                event_obj["stream_gen"] = int(sess_gen)
+                event_obj["seq"] = int(stream_seq if sess_key else rev)
+            elif "seq" not in event_obj:
+                event_obj["seq"] = rev
+
+            self._enqueue_bridge_locked(
+                safe_type,
+                sess_key,
+                root_key,
+                event_obj,
+                gen=sess_gen,
+                now_mono=now_mono,
+            )
 
         for q, lp in matching_async:
             if lp is not None and not lp.is_closed():
@@ -280,27 +531,66 @@ class EventHub:
         for ev in matching_sync:
             ev.set()
 
-        self._schedule_desktop_bridge(safe_type, sess_key, event_obj, gen=sess_gen)
         return rev
 
     def shutdown(self) -> None:
+        th: threading.Thread | None = None
         with self._lock:
-            for tm in self._bridge_timers.values():
-                try:
-                    tm.cancel()
-                except Exception:
-                    pass
-            self._bridge_timers.clear()
-            self._pending_bridge.clear()
+            now_m = time.monotonic()
+            # Discard future low-priority coalesced deltas while letting immediate/due critical items drain cleanly.
+            keep = [e for e in self._bridge_queue if int(e["prio"]) <= 1 or float(e["due"]) <= now_m]
+            self._bridge_queue = keep
+            self._bridge_by_ckey = {e["ckey"]: e for e in keep if e.get("ckey") is not None}
+            self._bridge_stopping = True
+            th = self._bridge_thread
+            self._bridge_cond.notify_all()
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=0.35)
+        with self._lock:
+            if self._bridge_thread is th and (th is None or not th.is_alive()):
+                self._bridge_thread = None
+                self._bridge_queue.clear()
+                self._bridge_by_ckey.clear()
 
 
 class LiveMemberStreamStore:
     """Thread-safe bounded LRU ring holding ephemeral live turn thinking/text/tool streams."""
 
-    def __init__(self, max_sessions: int = _MAX_STREAM_SESSIONS) -> None:
+    def __init__(self, max_sessions: int = _MAX_STREAM_SESSIONS, *, hub: EventHub | None = None) -> None:
         self._lock = threading.RLock()
+        self._hub = hub
         self._max = max(8, int(max_sessions or _MAX_STREAM_SESSIONS))
         self._entries: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+        self._local_gens: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._local_seqs: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._local_cleared: set[str] = set()
+
+    def _alloc_cursor(self, session_id: str, *, start_new: bool = False) -> tuple[int, int]:
+        if self._hub is not None:
+            return self._hub.advance_stream_cursor(session_id, start_new=start_new)
+        sid = str(session_id or "").strip()
+        if not sid:
+            return 0, 0
+        gen = int(self._local_gens.get(sid, 0))
+        if start_new or gen == 0 or sid in self._local_cleared:
+            gen += 1
+            self._local_gens[sid] = gen
+            self._local_gens.move_to_end(sid)
+            self._local_cleared.discard(sid)
+        seq = int(self._local_seqs.get(sid, 0)) + 1
+        self._local_seqs[sid] = seq
+        self._local_seqs.move_to_end(sid)
+        while len(self._local_gens) > _MAX_STREAM_SESSIONS * 4:
+            old_sid, _ = self._local_gens.popitem(last=False)
+            self._local_seqs.pop(old_sid, None)
+            self._local_cleared.discard(old_sid)
+        return gen, seq
+
+    def _is_expired_settled(self, entry: dict[str, Any], now: float) -> bool:
+        if entry.get("phase") != "settled":
+            return False
+        settled_ts = float(entry.get("settled_ts") or 0.0)
+        return settled_ts > 0.0 and (now - settled_ts) > _SETTLED_TTL_S
 
     def _ensure_entry_locked(
         self,
@@ -309,15 +599,20 @@ class LiveMemberStreamStore:
         root_swarm_id: str = "",
         scope_id: str = "",
         now: float,
+        for_new_content: bool = True,
     ) -> dict[str, Any]:
         entry = self._entries.get(session_id)
-        if entry is None:
-            if len(self._entries) >= self._max:
+        was_settled = bool(entry is not None and entry.get("phase") == "settled")
+        if entry is None or (for_new_content and was_settled):
+            gen, seq = self._alloc_cursor(session_id, start_new=True)
+            if entry is None and len(self._entries) >= self._max:
                 self._entries.popitem(last=False)
+            prev_root = str(entry.get("root_swarm_id") or "") if entry else ""
+            prev_scope = str(entry.get("scope_id") or "") if entry else ""
             entry = {
                 "session_id": session_id,
-                "root_swarm_id": str(root_swarm_id or ""),
-                "scope_id": str(scope_id or ""),
+                "root_swarm_id": str(root_swarm_id or prev_root or ""),
+                "scope_id": str(scope_id or prev_scope or ""),
                 "phase": "thinking",
                 "thinking_text": "",
                 "thinking_started_ts": 0.0,
@@ -325,10 +620,15 @@ class LiveMemberStreamStore:
                 "active_tools": {},
                 "recent_tools": [],
                 "turn_started_ts": now,
+                "settled_ts": 0.0,
                 "updated_ts": now,
+                "stream_gen": gen,
+                "seq": seq,
             }
             self._entries[session_id] = entry
+            self._entries.move_to_end(session_id)
         else:
+            gen, seq = self._alloc_cursor(session_id, start_new=False)
             self._entries.move_to_end(session_id)
             if root_swarm_id:
                 entry["root_swarm_id"] = str(root_swarm_id)
@@ -337,6 +637,8 @@ class LiveMemberStreamStore:
             if not entry.get("turn_started_ts"):
                 entry["turn_started_ts"] = now
             entry["updated_ts"] = now
+            entry["stream_gen"] = gen
+            entry["seq"] = seq
         return entry
 
     @staticmethod
@@ -352,7 +654,10 @@ class LiveMemberStreamStore:
             "active_tools": {k: dict(v) for k, v in entry["active_tools"].items()},
             "recent_tools": [dict(t) for t in entry["recent_tools"]],
             "turn_started_ts": float(entry.get("turn_started_ts") or 0.0),
+            "settled_ts": float(entry.get("settled_ts") or 0.0),
             "updated_ts": float(entry.get("updated_ts") or 0.0),
+            "stream_gen": int(entry.get("stream_gen") or 0),
+            "seq": int(entry.get("seq") or 0),
         }
 
     def set_thinking(
@@ -369,7 +674,9 @@ class LiveMemberStreamStore:
             return None
         now = time.time()
         with self._lock:
-            e = self._ensure_entry_locked(sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now)
+            e = self._ensure_entry_locked(
+                sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=True
+            )
             txt = str(chunk or "")
             e["thinking_text"] = _tail_cap((e["thinking_text"] + txt) if append else txt)
             if not e["thinking_started_ts"]:
@@ -392,7 +699,9 @@ class LiveMemberStreamStore:
             return None
         now = time.time()
         with self._lock:
-            e = self._ensure_entry_locked(sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now)
+            e = self._ensure_entry_locked(
+                sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=True
+            )
             txt = str(chunk or "")
             e["assistant_draft"] = _tail_cap((e["assistant_draft"] + txt) if append else txt)
             if not e["active_tools"]:
@@ -417,7 +726,9 @@ class LiveMemberStreamStore:
         tid = str(tool_call_id or "").strip() or uuid.uuid4().hex[:10]
         now = time.time()
         with self._lock:
-            e = self._ensure_entry_locked(sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now)
+            e = self._ensure_entry_locked(
+                sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=True
+            )
             e["active_tools"][tid] = {
                 "tool_call_id": tid,
                 "tool_name": str(tool_name or ""),
@@ -445,7 +756,13 @@ class LiveMemberStreamStore:
         tid = str(tool_call_id or "").strip()
         now = time.time()
         with self._lock:
-            e = self._ensure_entry_locked(sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now)
+            existing = self._entries.get(sid)
+            if existing is not None and existing.get("phase") == "settled":
+                # Do not reopen a settled turn if a late tool_end lands after on_session_end.
+                return None
+            e = self._ensure_entry_locked(
+                sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=False
+            )
             removed = e["active_tools"].pop(tid, None) if tid else None
             if removed is None and not tid and e["active_tools"]:
                 last_k = next(reversed(e["active_tools"]))
@@ -466,31 +783,71 @@ class LiveMemberStreamStore:
             e["phase"] = "tool_running" if e["active_tools"] else "awaiting_tool"
             return self._copy_entry(e)
 
-    def clear_session(self, session_id: str) -> dict[str, Any] | None:
+    def settle_session(
+        self,
+        session_id: str,
+        *,
+        settled_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        now = float(settled_ts) if settled_ts is not None else time.time()
+        with self._lock:
+            e = self._entries.get(sid)
+            if e is None:
+                return None
+            self._entries.move_to_end(sid)
+            e["active_tools"] = {}
+            e["phase"] = "settled"
+            e["settled_ts"] = now
+            e["updated_ts"] = now
+            gen, seq = self._alloc_cursor(sid, start_new=False)
+            e["stream_gen"] = gen
+            e["seq"] = seq
+            return self._copy_entry(e)
+
+    def clear_session(self, session_id: str, *, expected_gen: int | None = None) -> dict[str, Any] | None:
         sid = str(session_id or "").strip()
         if not sid:
             return None
         with self._lock:
+            if expected_gen is not None:
+                cur = self._entries.get(sid)
+                if cur is None or int(cur.get("stream_gen") or 0) != int(expected_gen):
+                    return None
             old = self._entries.pop(sid, None)
+            if self._hub is None:
+                self._local_cleared.add(sid)
             return self._copy_entry(old) if old is not None else None
 
     def snapshot(self, session_id: str) -> dict[str, Any] | None:
         sid = str(session_id or "").strip()
         if not sid:
             return None
+        now = time.time()
         with self._lock:
             e = self._entries.get(sid)
-            return self._copy_entry(e) if e is not None else None
+            if e is None:
+                return None
+            if self._is_expired_settled(e, now):
+                self._entries.pop(sid, None)
+                return None
+            return self._copy_entry(e)
 
     def snapshots_for_sessions(self, sids: Any) -> dict[str, dict[str, Any]]:
         wanted = [str(s).strip() for s in (sids or ()) if str(s or "").strip()]
         if not wanted:
             return {}
+        now = time.time()
         with self._lock:
             out: dict[str, dict[str, Any]] = {}
             for sid in wanted:
                 e = self._entries.get(sid)
                 if e is not None:
+                    if self._is_expired_settled(e, now):
+                        self._entries.pop(sid, None)
+                        continue
                     out[sid] = self._copy_entry(e)
             return out
 
@@ -511,8 +868,7 @@ class LiveMemberStreamStore:
     def __contains__(self, session_id: object) -> bool:
         if not isinstance(session_id, str):
             return False
-        with self._lock:
-            return session_id in self._entries
+        return self.snapshot(session_id) is not None
 
     def __len__(self) -> int:
         with self._lock:
@@ -528,8 +884,9 @@ def _shared_state() -> types.ModuleType:
     if existing is not None:
         return existing
     box = types.ModuleType(_SHARED_MOD_KEY)
-    box.EVENT_HUB = EventHub()
-    box.LIVE_MEMBER_STREAM = LiveMemberStreamStore()
+    hub = EventHub()
+    box.EVENT_HUB = hub
+    box.LIVE_MEMBER_STREAM = LiveMemberStreamStore(hub=hub)
     return sys.modules.setdefault(_SHARED_MOD_KEY, box)
 
 
@@ -565,6 +922,8 @@ def stream_set_thinking(
                 "phase": snap["phase"],
                 "thinking_started_ts": snap["thinking_started_ts"],
                 "turn_started_ts": snap["turn_started_ts"],
+                "stream_gen": snap["stream_gen"],
+                "seq": snap["seq"],
             },
         )
     return snap
@@ -596,6 +955,8 @@ def stream_set_text(
                 "append": bool(append),
                 "phase": snap["phase"],
                 "turn_started_ts": snap["turn_started_ts"],
+                "stream_gen": snap["stream_gen"],
+                "seq": snap["seq"],
             },
         )
     return snap
@@ -630,7 +991,12 @@ def stream_tool_start(
             root_swarm_id=snap["root_swarm_id"],
             scope_id=snap["scope_id"],
             session_id=session_id,
-            payload={"phase": snap["phase"], **tool_entry},
+            payload={
+                "phase": snap["phase"],
+                "stream_gen": snap["stream_gen"],
+                "seq": snap["seq"],
+                **tool_entry,
+            },
         )
     return snap
 
@@ -659,7 +1025,40 @@ def stream_tool_end(
             root_swarm_id=snap["root_swarm_id"],
             scope_id=snap["scope_id"],
             session_id=session_id,
-            payload={"phase": snap["phase"], **last_tool, "ok": bool(ok)},
+            payload={
+                "phase": snap["phase"],
+                "stream_gen": snap["stream_gen"],
+                "seq": snap["seq"],
+                **last_tool,
+                "ok": bool(ok),
+            },
+        )
+    return snap
+
+
+def stream_settle(
+    session_id: str,
+    *,
+    root_swarm_id: str = "",
+    scope_id: str = "",
+    reason: str = "",
+    settled_ts: float | None = None,
+) -> dict[str, Any] | None:
+    snap = LIVE_MEMBER_STREAM.settle_session(session_id, settled_ts=settled_ts)
+    if snap is not None:
+        EVENT_HUB.publish(
+            "stream.settled",
+            root_swarm_id=str(root_swarm_id or snap.get("root_swarm_id") or ""),
+            scope_id=str(scope_id or snap.get("scope_id") or ""),
+            session_id=session_id,
+            payload={
+                "phase": "settled",
+                "settled_ts": snap["settled_ts"],
+                "turn_started_ts": snap["turn_started_ts"],
+                "reason": str(reason or ""),
+                "stream_gen": snap["stream_gen"],
+                "seq": snap["seq"],
+            },
         )
     return snap
 
@@ -670,8 +1069,17 @@ def stream_clear(
     root_swarm_id: str = "",
     scope_id: str = "",
     reason: str = "",
+    expected_gen: int | None = None,
 ) -> None:
-    old = LIVE_MEMBER_STREAM.clear_session(session_id)
+    if expected_gen is not None and session_id:
+        cur_gen = EVENT_HUB.get_stream_gen(session_id)
+        if cur_gen != int(expected_gen):
+            return
+    old = LIVE_MEMBER_STREAM.clear_session(session_id, expected_gen=expected_gen)
+    if expected_gen is not None and old is None:
+        # Either already cleared/expired OR superseded by a newer turn's stream_gen.
+        if session_id and EVENT_HUB.get_stream_gen(session_id) != int(expected_gen):
+            return
     r_id = str(root_swarm_id or (old.get("root_swarm_id") if old else "") or "")
     s_id = str(scope_id or (old.get("scope_id") if old else "") or "")
     if session_id:

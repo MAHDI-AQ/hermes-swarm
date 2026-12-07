@@ -41,9 +41,9 @@ SSE_TICK_S = 1.0
 WS_ACTIVE_TICK_S = 0.4
 WS_IDLE_TICK_S = 1.0
 SSE_PING_S = 15.0
-WS_COALESCE_S = 0.08
+WS_COALESCE_S = 0.25
 WS_HEARTBEAT_S = 15.0
-WS_CATCHUP_S = 3.0
+WS_CATCHUP_S = 8.0
 SAY_KINDS = ("steer", "info", "need_decision")
 _SAY_LEGACY_KIND_MAP = {
     "directive": "steer",
@@ -76,29 +76,34 @@ def _state_db() -> Path:
     return _data_dir().parent.parent / "state.db"
 
 
+_PLUGIN_PARENT_DIR = Path(__file__).resolve().parent.parent
+_BOARD_STATE_TARGET = (_PLUGIN_PARENT_DIR / "board_state.py").resolve()
+_LOOP_DRIVER_TARGET = (_PLUGIN_PARENT_DIR / "loop_driver.py").resolve()
+
+
 def _board_state():
-    """``board_state.py`` beside this file: the board's payload, no transport."""
+    """``board_state.py`` beside this file: the board's payload, no transport (O(1) hot path)."""
     import importlib.util
 
     key = "hermes_swarm_board_state"
-    target_path = (Path(__file__).resolve().parent.parent / "board_state.py").resolve()
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached
     for mod in list(sys.modules.values()):
-        if mod is None or mod.__name__ == key:
+        if mod is None or getattr(mod, "__name__", None) == key:
             continue
         mod_file = getattr(mod, "__file__", None)
-        if not mod_file:
+        if not mod_file or os.path.basename(str(mod_file)) != "board_state.py":
             continue
         try:
-            if Path(mod_file).resolve() == target_path:
+            if Path(mod_file).resolve() == _BOARD_STATE_TARGET:
                 sys.modules[key] = mod
                 return mod
         except Exception:
             continue
-    if key in sys.modules:
-        return sys.modules[key]
-    spec = importlib.util.spec_from_file_location(key, target_path)
+    spec = importlib.util.spec_from_file_location(key, _BOARD_STATE_TARGET)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {target_path}")
+        raise RuntimeError(f"cannot load {_BOARD_STATE_TARGET}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[key] = module
     spec.loader.exec_module(module)
@@ -111,27 +116,28 @@ def _bus_module():
 
 
 def _loop_driver():
-    """Return the live ``loop_driver.py`` module if loaded (or load it beside ``board_state.py``)."""
+    """Return the live ``loop_driver.py`` module if loaded (O(1) hot path)."""
     import importlib.util
 
-    target_path = (Path(__file__).resolve().parent.parent / "loop_driver.py").resolve()
+    key = "hermes_swarm_loop_driver_for_api"
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached
     for mod in list(sys.modules.values()):
         if mod is None:
             continue
         mod_file = getattr(mod, "__file__", None)
-        if not mod_file:
+        if not mod_file or os.path.basename(str(mod_file)) != "loop_driver.py":
             continue
         try:
-            if Path(mod_file).resolve() == target_path:
+            if Path(mod_file).resolve() == _LOOP_DRIVER_TARGET:
+                sys.modules[key] = mod
                 return mod
         except Exception:
             continue
-    key = "hermes_swarm_loop_driver_for_api"
-    if key in sys.modules:
-        return sys.modules[key]
-    if not target_path.exists():
+    if not _LOOP_DRIVER_TARGET.exists():
         return None
-    spec = importlib.util.spec_from_file_location(key, target_path)
+    spec = importlib.util.spec_from_file_location(key, _LOOP_DRIVER_TARGET)
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
@@ -711,7 +717,8 @@ def state(
             pass
 
 
-_LANE_STREAM_EVENTS = frozenset({"reasoning.delta", "stream.delta", "tool.start", "tool.complete", "stream.clear"})
+_LANE_STREAM_EVENTS = frozenset({"reasoning.delta", "thinking.delta", "stream.delta", "tool.start", "tool.complete", "stream.settled", "stream.clear"})
+_WS_IGNORED_HUB_EVENTS = frozenset({"stream.delta", "reasoning.delta", "thinking.delta"})
 
 
 def _parse_json_field(raw: Any, default: Any) -> Any:
@@ -1069,7 +1076,7 @@ async def ws_events(
     cur_root = (swarm or "").strip()
     cur_scope = (scope_id or "").strip()
     cur_watched = (watched_session or "").strip()
-    cur_include_tools = False
+    cur_include_tools = True
 
     last_sent_ok = False
     last_slices: dict[str, str] = {}
@@ -1230,12 +1237,15 @@ async def ws_events(
 
                 relevant_any = False
                 for ev in batch:
+                    ev_type = str(ev.get("type") or "")
+                    if ev_type in _WS_IGNORED_HUB_EVENTS:
+                        continue
                     ev_root = str(ev.get("root_swarm_id") or "")
                     if not (last_room and ev_root and ev_root != last_room):
                         relevant_any = True
                     if (
                         cur_watched
-                        and ev.get("type") in _LANE_STREAM_EVENTS
+                        and ev_type in _LANE_STREAM_EVENTS
                         and (not ev.get("session_id") or ev.get("session_id") in watched_aliases)
                     ):
                         saw_lane_hub_ev = True
