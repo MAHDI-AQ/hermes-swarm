@@ -478,12 +478,12 @@ def test_defect_5_concurrent_on_step_completed_single_refinery_and_single_digest
     st_b1 = bus.step_create(conn, sid_b, name="lane-1", role_profile="coder", requires_verdict=1)
     bus.step_claim_cas(conn, sid_b, "w1", role_name="w1")
     bus.evidence_record(conn, sid_b, st_b1, 1, "w1", "pytest", 0, git_tree_sha="tb1")
-    bus.step_submit(conn, sid_b, st_b1, "w1", "done", summary="done 1", files_changed=["b1.py"], git_tree_sha="tb1")
+    bus.step_submit(conn, sid_b, st_b1, "w1", "done", summary="done 1", files_changed=["shared.py"], git_tree_sha="tb1")
 
     st_b2 = bus.step_create(conn, sid_b, name="lane-2", role_profile="coder", requires_verdict=1)
     bus.step_claim_cas(conn, sid_b, "w2", role_name="w2")
     bus.evidence_record(conn, sid_b, st_b2, 1, "w2", "pytest", 0, git_tree_sha="tb2")
-    bus.step_submit(conn, sid_b, st_b2, "w2", "done", summary="done 2", files_changed=["b2.py"], git_tree_sha="tb2")
+    bus.step_submit(conn, sid_b, st_b2, "w2", "done", summary="done 2", files_changed=["shared.py"], git_tree_sha="tb2")
 
     v1_b = bus.step_create(
         conn, sid_b, name=f"verify-{st_b1}-a1", role_profile="verifier", lane_key=f"verify-{st_b1}-a1",
@@ -648,23 +648,23 @@ def test_p1_1_p1_2_tier_b_requires_verdict_default_and_glob_prefix_claims(env, t
     sc = bus.scope_open(conn, root_swarm_id="sw_p1_12", owner_session="coord", tier="B", vision_anchor="Defaults", scope_id="sc_def")
     sid = sc["scope_id"]
 
-    # P1-1: hive_scope(plan) defaults requires_verdict=1 in Tier B unless explicitly False
+    # P1-1 (v7.1): hive_scope(plan) defaults requires_verdict=0 unless explicitly opted in
     tools.hive_scope(
         {
             "action": "plan",
             "scope_id": sid,
             "steps": [
                 {"name": "default-coder", "role_profile": "coder"},
-                {"name": "explicit-skip", "role_profile": "coder", "requires_verdict": False},
+                {"name": "explicit-verdict", "role_profile": "coder", "requires_verdict": True},
             ],
         },
         session_id="coord",
     )
     rows = {r["name"]: r["requires_verdict"] for r in conn.execute("SELECT name, requires_verdict FROM steps WHERE scope_id=?", (sid,)).fetchall()}
-    assert rows["default-coder"] == 1
-    assert rows["explicit-skip"] == 0
+    assert rows["default-coder"] == 0
+    assert rows["explicit-verdict"] == 1
 
-    # P1-1 + P1-2: hive_spawn defaults requires_verdict=1 and pre-binds concrete prefix before '**' glob
+    # P1-1 + P1-2 (v7.1): hive_spawn defaults requires_verdict=0, ephemeral=0 and pre-binds concrete prefix before '**' glob
     glob_path = str(tmp_path / "wave-1" / "**")
     sp = json.loads(
         tools.hive_spawn(
@@ -680,7 +680,7 @@ def test_p1_1_p1_2_tier_b_requires_verdict_default_and_glob_prefix_claims(env, t
     )
     assert sp["ok"] is True
     st_glob = conn.execute("SELECT requires_verdict FROM steps WHERE step_id=?", (sp["step_id"],)).fetchone()
-    assert st_glob["requires_verdict"] == 1
+    assert st_glob["requires_verdict"] == 0
     claims = bus.open_claims(conn, sid)
     expected_prefix = bus.normalize_claim_item(str(tmp_path / "wave-1"))
     assert any(c["item"] == expected_prefix for c in claims)
@@ -707,7 +707,7 @@ def test_p1_3_refinery_skip_single_coder_clean_cmd_and_crash_recovery(env):
     res_single = loop_driver.on_step_completed(None, conn, "sc_single", vs1)
     assert res_single["action"] == "scope_digest_ready"
 
-    # 2. Multi-mutator scope triggers refinery with shell cmd (NOT prose vision_anchor.acceptance), and recovers if refinery crashes
+    # 2. Multi-mutator overlapping-file scope triggers refinery with shell cmd (NOT prose vision_anchor.acceptance), and recovers if refinery crashes
     bus.scope_open(conn, root_swarm_id="sw_p1_3b", owner_session="coord", tier="B", vision_anchor=anchor, scope_id="sc_multi")
     last_vs = 0
     for idx in (1, 2):
@@ -716,7 +716,7 @@ def test_p1_3_refinery_skip_single_coder_clean_cmd_and_crash_recovery(env):
         st = bus.step_create(conn, "sc_multi", name=f"c{idx}", role_profile="coder", requires_verdict=1, evidence_cmd="pytest -q")
         bus.step_claim_cas(conn, "sc_multi", f"w{idx}", role_name=f"w{idx}")
         bus.evidence_record(conn, "sc_multi", st, 1, f"w{idx}", "pytest -q", 0, git_tree_sha=f"t{idx}")
-        bus.step_submit(conn, "sc_multi", st, f"w{idx}", "done", summary="ok", files_changed=[f"{idx}.py"], git_tree_sha=f"t{idx}")
+        bus.step_submit(conn, "sc_multi", st, f"w{idx}", "done", summary="ok", files_changed=["shared.py"], git_tree_sha=f"t{idx}")
         vs = bus.step_create(
             conn, "sc_multi", name=f"v-c{idx}", role_profile="verifier", lane_key=f"v-c{idx}",
             work_packet={"verify_of_step": st, "target_step_id": st, "verify_of_attempt": 1},

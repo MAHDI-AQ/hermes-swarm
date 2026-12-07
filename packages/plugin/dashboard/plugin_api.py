@@ -86,6 +86,40 @@ def _bus_module():
     return _board_state().load_bus()
 
 
+def _loop_driver():
+    """Return the live ``loop_driver.py`` module if loaded (or load it beside ``board_state.py``)."""
+    import importlib.util
+
+    target_path = (Path(__file__).resolve().parent.parent / "loop_driver.py").resolve()
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target_path:
+                return mod
+        except Exception:
+            continue
+    key = "hermes_swarm_loop_driver_for_api"
+    if key in sys.modules:
+        return sys.modules[key]
+    if not target_path.exists():
+        return None
+    spec = importlib.util.spec_from_file_location(key, target_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(key, None)
+        return None
+    return module
+
+
 def _open_ro(path: Path) -> sqlite3.Connection:
     """Open an existing SQLite DB read-only with ``PRAGMA busy_timeout=5000``."""
     conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
@@ -666,26 +700,45 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         elif root_row and (root_row["state"] == "closed" or root_row["closed_ts"] is not None):
             return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
 
+        action = str(payload.get("action") or "say").strip().lower()
+        if action not in ("say", "wake", "retire", "reply"):
+            return {"ok": False, "error": "action must be one of: say, wake, retire, reply"}
+
         to = str(payload.get("to") or "").strip()
         raw_kind = str(payload.get("kind") or "steer").strip().lower()
         canonical_kind = _SAY_LEGACY_KIND_MAP.get(raw_kind, raw_kind)
         body = str(payload.get("body") or "").strip()
-        if canonical_kind not in SAY_KINDS:
-            return {"ok": False, "error": f"kind must be one of: {', '.join(SAY_KINDS)}"}
+        wake_flag = True if action == "wake" else bool(payload.get("wake", True))
+        reply_to_seq = payload.get("reply_to_seq")
+
         if not to:
             return {"ok": False, "error": "to is required (a role name or session id)"}
-        if not body:
-            return {"ok": False, "error": "body is required"}
-        if len(body) > SAY_MAX_CHARS:
-            return {"ok": False, "error": f"body exceeds {SAY_MAX_CHARS} chars"}
+        if action != "retire":
+            if canonical_kind not in SAY_KINDS:
+                return {"ok": False, "error": f"kind must be one of: {', '.join(SAY_KINDS)}"}
+            if not body:
+                if action == "wake":
+                    body = "Wake up and check unread board messages or your current assignment."
+                else:
+                    return {"ok": False, "error": "body is required"}
+            if len(body) > SAY_MAX_CHARS:
+                return {"ok": False, "error": f"body exceeds {SAY_MAX_CHARS} chars"}
 
+        has_tip = any(str(r[1]) == "tip_session_id" for r in conn.execute("PRAGMA table_info(roster)").fetchall())
+        tip_match = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
+        tip_select = "r.tip_session_id" if has_tip else "'' AS tip_session_id"
+        params: tuple[Any, ...] = (
+            (root_id, target_scope, req_scope, to, to, to, target_scope)
+            if has_tip
+            else (root_id, target_scope, req_scope, to, to, target_scope)
+        )
         row = conn.execute(
-            "SELECT r.child_session, r.role_name, r.scope_id FROM roster r "
-            "JOIN scopes s ON r.scope_id=s.scope_id "
-            "WHERE s.root_swarm_id=? AND (r.scope_id=? OR ?='') "
-            "AND (lower(r.role_name)=lower(?) OR r.child_session=?) AND r.state!='retired' "
-            "ORDER BY (r.scope_id=?) DESC, r.started_ts DESC LIMIT 1",
-            (root_id, target_scope, req_scope, to, to, target_scope),
+            f"SELECT r.child_session, r.role_name, r.scope_id, r.state, {tip_select} FROM roster r "
+            f"JOIN scopes s ON r.scope_id=s.scope_id "
+            f"WHERE s.root_swarm_id=? AND (r.scope_id=? OR ?='') "
+            f"AND (lower(r.role_name)=lower(?) OR r.child_session=?{tip_match}) AND r.state!='retired' "
+            f"ORDER BY (r.scope_id=?) DESC, r.started_ts DESC LIMIT 1",
+            params,
         ).fetchone()
         if row is None:
             return {"ok": False, "error": f"no live lane matching {to!r} in this room"}
@@ -695,6 +748,46 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
 
         target_session = str(row["child_session"])
         post_scope = str(row["scope_id"])
+        target_label = str(row["role_name"] or "")
+        prev_state = str(row["state"] or "active").lower()
+
+        if action == "retire":
+            if target_session == root_owner:
+                return {"ok": False, "error": "cannot retire the primary root owner"}
+            ld = _loop_driver()
+            cancel_fn = getattr(ld, "cancel_active_runner", None) if ld is not None else None
+            if callable(cancel_fn):
+                try:
+                    cancel_fn(post_scope, target_session, reason="retired_from_ui")
+                except Exception:
+                    pass
+            retired_ok = bool(bus_mod.roster_retire(conn, post_scope, target_session, summary="retired by user", fail_waiting=False))
+            claim_rel = getattr(bus_mod, "claim_release_all", None)
+            if callable(claim_rel):
+                try:
+                    claim_rel(conn, post_scope, target_session)
+                except Exception:
+                    pass
+            _audit(
+                {
+                    "action": "retire",
+                    "room": root_id,
+                    "scope_id": post_scope,
+                    "viewer": eff_viewer,
+                    "to": target_session,
+                }
+            )
+            return {
+                "ok": True,
+                "swarm": root_id,
+                "room": root_id,
+                "scope_id": post_scope,
+                "to": target_session,
+                "to_label": target_label,
+                "retired": retired_ok,
+                "member_state": "retired",
+            }
+
         message_id = bus_mod.post_msg(
             conn,
             post_scope,
@@ -704,25 +797,83 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             body,
             to_session=target_session,
         )
+
+        resolved = False
+        if reply_to_seq is not None and str(reply_to_seq).strip() != "":
+            try:
+                seq_int = int(reply_to_seq)
+                msg_sc_row = conn.execute(
+                    "SELECT m.scope_id FROM messages m JOIN scopes s ON m.scope_id=s.scope_id "
+                    "WHERE s.root_swarm_id=? AND m.id=? LIMIT 1",
+                    (root_id, seq_int),
+                ).fetchone()
+                esc_scope = str(msg_sc_row["scope_id"]) if msg_sc_row is not None else post_scope
+                resolve_msg_fn = getattr(bus_mod, "escalation_resolve_msg", None)
+                if callable(resolve_msg_fn):
+                    resolve_msg_fn(conn, esc_scope, seq_int, eff_viewer)
+                    resolved = True
+            except Exception:
+                pass
+        resolve_sess_fn = getattr(bus_mod, "escalation_resolve_for_session", None)
+        if callable(resolve_sess_fn):
+            try:
+                if resolve_sess_fn(conn, post_scope, target_session, eff_viewer):
+                    resolved = True
+            except Exception:
+                pass
+
+        woke = False
+        member_state = prev_state
+        if wake_flag:
+            ld = _loop_driver()
+            wake_fn = getattr(ld, "wake_teammate", None) if ld is not None else None
+            if callable(wake_fn):
+                try:
+                    wres = wake_fn(
+                        root_id,
+                        post_scope,
+                        target_session,
+                        f"[UI message #{message_id} from primary]: {body}",
+                        by_session=eff_viewer,
+                        reason="ui_say",
+                        ticket=int(message_id),
+                        allow_stand_in=True,
+                    )
+                    if isinstance(wres, dict):
+                        woke = bool(wres.get("woke"))
+                        if wres.get("state"):
+                            member_state = str(wres["state"])
+                        elif woke:
+                            member_state = "active"
+                except Exception:
+                    pass
+
         _audit(
             {
-                "action": "say",
+                "action": action,
                 "room": root_id,
                 "scope_id": post_scope,
                 "viewer": eff_viewer,
                 "to": target_session,
                 "kind": canonical_kind,
                 "chars": len(body),
+                "woke": woke,
+                "resolved": resolved,
             }
         )
         return {
             "ok": True,
             "message_id": message_id,
+            "seq": message_id,
+            "swarm": root_id,
             "room": root_id,
             "scope_id": post_scope,
             "to": target_session,
-            "to_label": str(row["role_name"] or ""),
+            "to_label": target_label,
             "kind": canonical_kind,
+            "woke": woke,
+            "member_state": member_state,
+            "resolved": resolved,
         }
     except Exception as exc:
         return {"ok": False, "error": f"say failed: {exc}"}
@@ -797,18 +948,27 @@ def transcript(
             }
 
         req_scope = (scope_id or "").strip()
+        has_tip = any(str(r[1]) == "tip_session_id" for r in bus.execute("PRAGMA table_info(roster)").fetchall())
+        tip_col = "r.tip_session_id" if has_tip else "'' AS tip_session_id"
+        tip_where = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
+        tr_params: tuple[Any, ...] = (
+            (root_id, member_id, member_id, req_scope, req_scope)
+            if has_tip
+            else (root_id, member_id, req_scope, req_scope)
+        )
         row = bus.execute(
-            "SELECT r.child_session, r.role_name, r.role_profile, r.state, r.scope_id, "
-            "st.work_packet_json "
-            "FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-            "LEFT JOIN steps st ON st.scope_id=r.scope_id AND st.child_session=r.child_session "
-            "WHERE s.root_swarm_id=? AND r.child_session=? AND (?='' OR r.scope_id=?) "
-            "ORDER BY r.started_ts DESC LIMIT 1",
-            (root_id, member_id, req_scope, req_scope),
+            f"SELECT r.child_session, r.role_name, r.role_profile, r.state, r.scope_id, {tip_col}, "
+            f"st.work_packet_json "
+            f"FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+            f"LEFT JOIN steps st ON st.scope_id=r.scope_id AND st.child_session=r.child_session "
+            f"WHERE s.root_swarm_id=? AND (r.child_session=?{tip_where}) AND (?='' OR r.scope_id=?) "
+            f"ORDER BY r.started_ts DESC LIMIT 1",
+            tr_params,
         ).fetchone()
         if row is None:
             return {"ok": False, "error": "that member is not in this room"}
 
+        state_session_id = str(row["tip_session_id"] or "") or str(row["child_session"])
         name = str(row["role_name"] or "")
         kind = str(row["role_profile"] or "")
         life = str(row["state"] or "")
@@ -823,8 +983,10 @@ def transcript(
                 goal = ""
 
         model_row = state.execute(
-            "SELECT model FROM sessions WHERE id=?", (member_id,)
+            "SELECT model FROM sessions WHERE id=?", (state_session_id,)
         ).fetchone()
+        if model_row is None and state_session_id != member_id:
+            model_row = state.execute("SELECT model FROM sessions WHERE id=?", (member_id,)).fetchone()
         model = str(model_row[0] or "") if model_row else ""
 
         lim = max(1, min(int(limit or 40), 120))
@@ -833,7 +995,7 @@ def transcript(
             state.execute(
                 "SELECT id, role, tool_name, content, tool_calls, timestamp FROM messages "
                 "WHERE session_id=? AND id>? ORDER BY id DESC LIMIT ?",
-                (member_id, int(after or 0), lim),
+                (state_session_id, int(after or 0), lim),
             )
         )
         items = []
@@ -880,7 +1042,7 @@ def transcript(
 
         head = int(
             state.execute(
-                "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (member_id,)
+                "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (state_session_id,)
             ).fetchone()[0]
         )
         return {

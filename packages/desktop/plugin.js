@@ -135,32 +135,68 @@ const TONE = {
   active: 'good',
   working: 'good',
   done: 'good',
-  pending: 'warn',
+  review: 'review',
+  waiting: 'parked',
+  idle: 'parked',
+  sleeping: 'parked',
+  waiting_escalation: 'warn',
+  pending: 'muted',
   queued: 'muted',
-  waiting: 'warn',
-  review: 'warn',
   blocked: 'bad',
-  failed: 'bad'
+  failed: 'bad',
+  error: 'bad'
 }
 
+const isParkedState = state => ['waiting', 'idle', 'sleeping'].includes(String(state || '').toLowerCase())
+
+const isWorkingState = state => ['active', 'working'].includes(String(state || '').toLowerCase())
+
 const toneOf = m => {
+  const ds = String((m && m.display_state) || '').toLowerCase()
+  if (ds && TONE[ds]) return TONE[ds]
   const s = String((m && (m.state || m.status)) || '').toLowerCase()
   return TONE[s] || 'muted'
 }
 
+function StateDot({ m, state, className = '', title = '' }) {
+  const effective = state || (m && (m.display_state || m.state || m.status)) || ''
+  const tone = TONE[String(effective).toLowerCase()] || 'muted'
+  if (tone === 'parked') {
+    return jsx('span', {
+      className: cn('hsw-dot-parked', className),
+      title: title || undefined,
+      'aria-hidden': 'true'
+    })
+  }
+  if (tone === 'review') {
+    return jsx('span', {
+      className: cn('hsw-dot-review', className),
+      title: title || undefined,
+      'aria-hidden': 'true'
+    })
+  }
+  return jsx(StatusDot, {
+    tone,
+    className: cn(isWorkingState(effective) && 'hsw-dot-pulse', className),
+    title: title || undefined,
+    'aria-hidden': 'true'
+  })
+}
+
 const stateWord = (t, m) => {
+  const ds = String((m && m.display_state) || '').toLowerCase()
   const state = String((m && m.state) || '').toLowerCase()
   const status = String((m && m.status) || '').toLowerCase()
-  if (state === 'active') return t('state.active')
+  if (ds === 'retired' || status === 'departed' || state === 'retired') return t('state.departed')
+  if (ds === 'error' || state === 'error') return t('state.error')
+  if (ds === 'working' || state === 'active' || state === 'working') return t('state.active')
+  if (ds === 'waiting_escalation') return t('state.waiting')
+  if (ds === 'waiting' || isParkedState(state)) return t('state.waiting')
   if (status === 'done' || state === 'done') return t('state.done')
-  if (state === 'idle') return t('state.idle')
-  if (state === 'sleeping') return t('state.sleeping')
-  if (state === 'waiting') return t('state.waiting')
   if (state === 'blocked') return t('state.blocked')
   if (state === 'failed') return t('state.failed')
   if (state === 'review') return t('state.review')
   if (state === 'queued' || state === 'pending') return t('state.queued')
-  if (status === 'departed' || state === 'retired') return t('state.departed')
   return status || state || t('state.unknown')
 }
 
@@ -478,8 +514,8 @@ function Band({ t, data, expanded, onToggle, offline }) {
   const swarmInfo = data.root_swarm || data.swarm || {}
   const short = swarmInfo.short || ''
   const closed = Boolean((data.status || {}).closed)
-  const needsYou = Boolean((data.overview || {}).needs_you)
-  const awaiting = Number((data.awaiting || {}).total) || 0
+  const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
+  const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
 
   return jsxs('button', {
     type: 'button',
@@ -533,6 +569,7 @@ function Head({ t, data, tab, onTab, onClose }) {
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
   const overview = data.overview || {}
+  const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? overview.needs_you)
   const swarmInfo = data.root_swarm || data.swarm || {}
   const activeScope = data.active_scope || {}
   const goalTitle = overview.goal_title || splitGoalFallback(overview.goal).title
@@ -585,11 +622,11 @@ function Head({ t, data, tab, onTab, onClose }) {
               type: 'button',
               role: 'tab',
               'aria-selected': tab === name,
-              className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && overview.needs_you && 'has-alert'),
+              className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
               onClick: () => onTab(name),
               children: K(
                 jsx('span', { children: t(`tab.${name}`) }),
-                name === 'overview' && overview.needs_you
+                name === 'overview' && needsYou
                   ? jsx('span', { className: 'hsw-tab-alert', children: '!' })
                   : cnt > 0
                     ? jsx('span', { className: 'hsw-tab-n', children: num(cnt) })
@@ -719,8 +756,8 @@ function deriveWorkstreamsFallback(data) {
   const steps = data.steps || []
   if (!steps.length) return []
   const done = steps.filter(s => ['done', 'skipped'].includes(String(s.status || s.state || '').toLowerCase())).length
-  const blocked = steps.some(s => ['waiting', 'failed', 'blocked'].includes(String(s.status || s.state || '').toLowerCase()))
-  const active = steps.some(s => String(s.status || s.state || '').toLowerCase() === 'active')
+  const blocked = steps.some(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase()))
+  const active = steps.some(s => isWorkingState(s.status || s.state))
   return [
     {
       id: 'all-work',
@@ -738,9 +775,11 @@ function deriveWorkstreamsFallback(data) {
 
 function progressTone(state, done, total) {
   const s = String(state || '').toLowerCase()
-  if (s === 'blocked' || s === 'failed') return 'bad'
+  if (s === 'blocked' || s === 'failed' || s === 'error') return 'bad'
   if (s === 'done' || (total > 0 && done >= total)) return 'good'
-  if (s === 'active' || s === 'review' || s === 'waiting') return 'warn'
+  if (s === 'active' || s === 'working') return 'active'
+  if (s === 'review') return 'review'
+  if (s === 'waiting_escalation') return 'warn'
   return 'muted'
 }
 
@@ -797,7 +836,7 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
           jsxs('div', {
             className: 'hsw-ws-top',
             children: K(
-              jsx(StatusDot, { tone: toneOf({ state: workstream.state }), 'aria-hidden': 'true' }),
+              jsx(StateDot, { state: workstream.state }),
               jsx('span', { className: 'hsw-ws-title', children: workstream.title }),
               jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: workstream.state }) }),
               jsx('span', { className: 'hsw-spacer' }),
@@ -829,7 +868,7 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                     className: 'hsw-task-row',
                     title: s.goal || '',
                     children: K(
-                      jsx(StatusDot, { tone: toneOf(s), 'aria-hidden': 'true' }),
+                      jsx(StateDot, { m: s }),
                       jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }),
                       s.role_profile ? jsx('span', { className: 'hsw-chip', children: s.role_profile }) : null,
                       s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }) : null,
@@ -922,9 +961,21 @@ function Overview({
 
   const overview = data.overview || {}
   const isClosed = Boolean((data.status || {}).closed)
-  const needsYou = Boolean(overview.needs_you)
-  const escalations = (data.awaiting || {}).escalations_resolved || []
-  const recentEscalations = useMemo(() => escalations.slice(-2).reverse(), [escalations])
+  const awaiting = data.awaiting || {}
+  const needsYou = !isClosed && Boolean(awaiting.needs_you ?? overview.needs_you)
+  const humanEscalations = useMemo(() => {
+    if (isClosed) return []
+    const explicit = Array.isArray(awaiting.human_escalations) ? awaiting.human_escalations : []
+    if (explicit.length) return explicit.slice(-2).reverse()
+    return (awaiting.escalations_resolved || [])
+      .filter(e => e.audience === 'human' && !e.resolved)
+      .slice(-2)
+      .reverse()
+  }, [isClosed, awaiting.human_escalations, awaiting.escalations_resolved])
+  const internalEscalations = useMemo(() => {
+    if (isClosed) return []
+    return Array.isArray(awaiting.internal_escalations) ? awaiting.internal_escalations.slice(-3).reverse() : []
+  }, [isClosed, awaiting.internal_escalations])
   const workstreams = useMemo(() => deriveWorkstreamsFallback(data), [data])
   const steps = data.steps || []
   const claims = (overview.claims_summary && overview.claims_summary.active) || data.claims || []
@@ -978,7 +1029,7 @@ function Overview({
   return jsxs('div', {
     className: 'hsw-rows hsw-overview',
     children: K(
-      needsYou || (!isClosed && recentEscalations.length > 0)
+      needsYou
         ? jsxs('div', {
             className: 'hsw-needs-you',
             role: 'status',
@@ -988,10 +1039,10 @@ function Overview({
                 className: 'hsw-needs-you-body',
                 children: K(
                   jsx('strong', { children: t('overview.needsYou') }),
-                  recentEscalations.length
+                  humanEscalations.length
                     ? jsx('div', {
                         className: 'hsw-needs-you-list',
-                        children: recentEscalations.map(esc =>
+                        children: humanEscalations.map(esc =>
                           jsxs(
                             'button',
                             {
@@ -1000,7 +1051,7 @@ function Overview({
                               onClick: () => onOpenBoardSeq(esc.seq),
                               children: K(
                                 jsx('span', { className: 'hsw-mono', children: `#${esc.seq}` }),
-                                jsx('span', { children: `@${esc.sender_label || 'agent'}` }),
+                                jsx('span', { children: `@${esc.sender_label || 'primary'}` }),
                                 esc.summary ? jsx('span', { className: 'hsw-muted', children: `· ${esc.summary}` }) : null
                               )
                             },
@@ -1014,7 +1065,7 @@ function Overview({
               jsx('button', {
                 type: 'button',
                 className: 'hsw-link-btn',
-                onClick: () => onOpenBoardSeq(recentEscalations[0] ? recentEscalations[0].seq : null),
+                onClick: () => onOpenBoardSeq(humanEscalations[0] ? humanEscalations[0].seq : null),
                 children: t('overview.viewBoard')
               })
             )
@@ -1051,6 +1102,31 @@ function Overview({
                     )
                   })
                 : null
+            )
+          })
+        : null,
+
+      internalEscalations.length > 0
+        ? jsxs('div', {
+            className: 'hsw-handoff-strip',
+            children: K(
+              jsx('span', { className: 'hsw-section-label-inline', children: t('overview.internalHandoffs') }),
+              internalEscalations.map(esc =>
+                jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-handoff-chip',
+                    title: esc.summary || '',
+                    onClick: () => onOpenBoardSeq(esc.seq),
+                    children: K(
+                      jsx('span', { children: t('overview.waitingOn', esc.waiting_on_label || 'coordinator') }),
+                      jsx('span', { className: 'hsw-mono hsw-muted', children: `· #${esc.seq}` })
+                    )
+                  },
+                  String(esc.seq)
+                )
+              )
             )
           })
         : null,
@@ -1093,7 +1169,7 @@ function Overview({
                             className: 'hsw-task-row',
                             title: s.goal || '',
                             children: K(
-                              jsx(StatusDot, { tone: toneOf(s), 'aria-hidden': 'true' }),
+                              jsx(StateDot, { m: s }),
                               jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }),
                               s.role_profile ? jsx('span', { className: 'hsw-chip', children: s.role_profile }) : null,
                               s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }) : null,
@@ -1154,7 +1230,7 @@ function Overview({
                       jsxs('div', {
                         className: 'hsw-ws-top',
                         children: K(
-                          jsx(StatusDot, { tone: toneOf({ state: ws.state }), 'aria-hidden': 'true' }),
+                              jsx(StateDot, { state: ws.state }),
                           jsx('span', { className: 'hsw-ws-title', children: ws.title }),
                           jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: ws.state }) }),
                           jsx('span', { className: 'hsw-spacer' }),
@@ -1457,6 +1533,9 @@ function Board({ t, data, onAsk, onSelectScope, highlightSeq, onClearHighlight }
                               kind && kind !== 'info'
                                 ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: kind })
                                 : null,
+                              m.woke_recipient
+                                ? jsx('span', { className: 'hsw-chip is-kind-woke', children: t('feed.woke') })
+                                : null,
                               m.channel && m.channel !== 'main'
                                 ? jsx('span', { className: 'hsw-chip', children: `#${m.channel}` })
                                 : null,
@@ -1512,28 +1591,60 @@ function Board({ t, data, onAsk, onSelectScope, highlightSeq, onClearHighlight }
 
 // ── members & slide-over conversation drawer ──────────────────────────────
 
-function LaneSay({ t, ctx, viewer, scopeId, member }) {
+function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate }) {
   const [text, setText] = useState('')
   const [state, setState] = useState('')
+  const name = label(member)
+  const retired = isRetiredMember(member)
+  const parked = !retired && !closed && (isParkedState(member.state) || String(member.state || '').toLowerCase() === 'error')
+
   const send = useCallback(async () => {
     const body = text.trim()
-    if (!body || !viewer) return
-    setState('sending')
+    if (!body || !viewer || closed || retired) return
+    setState(parked ? 'waking' : 'sending')
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
-        body: { viewer, scope_id: scopeId || '', to: member.session || label(member), kind: 'steer', body }
+        body: {
+          viewer,
+          scope_id: scopeId || '',
+          to: member.session || name,
+          action: parked ? 'wake' : 'say',
+          wake: true,
+          kind: 'steer',
+          body
+        }
       })
       if (out && out.ok) {
         setText('')
-        setState('sent')
+        setState(out.woke ? 'woke' : 'sent')
+        if (onMutate) onMutate()
       } else {
         setState(String((out && out.error) || t('say.failed')))
       }
     } catch (err) {
       setState(String(err && err.message ? err.message : t('say.failed')))
     }
-  }, [ctx, viewer, scopeId, member, text, t])
+  }, [ctx, viewer, scopeId, member, name, text, parked, closed, retired, onMutate, t])
+
+  if (closed || retired) {
+    return jsx('div', {
+      className: 'hsw-say is-archived',
+      children: jsx('span', {
+        className: 'hsw-say-archived',
+        children: retired ? t('say.retiredNote', name) : t('say.closedNote')
+      })
+    })
+  }
+
+  const statusText =
+    state === 'waking'
+      ? t('say.waking', name)
+      : state === 'woke'
+        ? t('say.woke')
+        : state === 'sent'
+          ? t('say.sent')
+          : state
 
   return jsxs('div', {
     className: 'hsw-say',
@@ -1541,11 +1652,11 @@ function LaneSay({ t, ctx, viewer, scopeId, member }) {
       jsx('input', {
         className: 'hsw-say-input',
         value: text,
-        placeholder: t('say.placeholder'),
-        'aria-label': t('say.placeholder'),
+        placeholder: parked ? t('say.wakePlaceholder', name) : t('say.steerPlaceholder', name),
+        'aria-label': parked ? t('say.wakePlaceholder', name) : t('say.steerPlaceholder', name),
         onChange: event => {
           setText(event.target.value)
-          if (state && state !== 'sending') setState('')
+          if (state && state !== 'sending' && state !== 'waking') setState('')
         },
         onKeyDown: event => {
           if (event.key === 'Enter' && !event.shiftKey) {
@@ -1556,12 +1667,12 @@ function LaneSay({ t, ctx, viewer, scopeId, member }) {
       }),
       jsx('button', {
         type: 'button',
-        className: 'hsw-say-send',
+        className: cn('hsw-say-send', parked && 'is-wake'),
         onClick: send,
-        disabled: state === 'sending' || !text.trim(),
-        children: t('say.send')
+        disabled: state === 'sending' || state === 'waking' || !text.trim(),
+        children: parked ? t('say.wakeSend') : t('say.steer')
       }),
-      state ? jsx('span', { className: 'hsw-say-state', children: state === 'sent' ? t('say.sent') : state }) : null
+      statusText ? jsx('span', { className: 'hsw-say-state', children: statusText }) : null
     )
   })
 }
@@ -1604,7 +1715,9 @@ function LaneItem({ t, item }) {
   })
 }
 
-function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk, onOpenSession }) {
+export function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, closed, isRootOwner, onBack, onAsk, onOpenSession, onMutate }) {
+  const [retiring, setRetiring] = useState(false)
+  const [tasksExpanded, setTasksExpanded] = useState(false)
   const q = useLane(ctx, viewer, member.session, scopeId, true)
   const items = ((q.data || {}).items || []).slice().reverse()
   const name = (q.data || {}).name || label(member)
@@ -1613,6 +1726,23 @@ function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk,
   const retired = isRetiredMember(member)
   const claims = member.active_claims || []
   const modelName = shortModel(member.model)
+  const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
+  const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
+  const tasksDone = Number(member.tasks_done ?? taskHistory.filter(x => x.status === 'done' || x.status === 'skipped').length) || 0
+
+  const handleRetire = useCallback(async () => {
+    if (retiring || retired || closed || isRootOwner || !viewer) return
+    setRetiring(true)
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: { viewer, scope_id: scopeId || '', to: member.session || name, action: 'retire' }
+      })
+      if (out && out.ok && onMutate) onMutate()
+    } finally {
+      setRetiring(false)
+    }
+  }, [retiring, retired, closed, isRootOwner, viewer, ctx, scopeId, member, name, onMutate])
 
   return jsxs('section', {
     className: 'hsw-drawer',
@@ -1637,8 +1767,11 @@ function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk,
                 className: 'hsw-drawer-title-row',
                 children: K(
                   jsx('span', { className: 'hsw-lane-name', children: `@${name}` }),
-                  jsx(StatusDot, { tone: toneOf(member), 'aria-hidden': 'true' }),
-                  jsx('span', { className: 'hsw-muted', children: stateWord(t, member) })
+                  jsx(StateDot, { m: member }),
+                  jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }),
+                  member.waiting_on_label
+                    ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', member.waiting_on_label) })
+                    : null
                 )
               }),
               member.objective || (q.data || {}).goal
@@ -1650,6 +1783,16 @@ function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk,
           modelName ? jsx('span', { className: 'hsw-mono hsw-dim', children: modelName }) : null,
           tel.calls ? jsx('span', { className: 'hsw-mono hsw-muted', children: `${num(tel.calls)}c` }) : null,
           tel.proc ? jsx('span', { className: 'hsw-mono hsw-muted', children: `${num(tel.proc)} tok` }) : null,
+          !closed && !retired && !isRootOwner
+            ? jsx('button', {
+                type: 'button',
+                className: 'hsw-retire-btn',
+                disabled: retiring,
+                onClick: handleRetire,
+                title: t('lane.retireHint'),
+                children: retiring ? '…' : t('lane.retire')
+              })
+            : null,
           jsx('button', {
             type: 'button',
             className: 'hsw-icon-btn',
@@ -1668,6 +1811,42 @@ function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk,
           })
         )
       }),
+      taskHistory.length > 1
+        ? jsxs('div', {
+            className: 'hsw-drawer-tasks',
+            children: K(
+              jsxs('button', {
+                type: 'button',
+                className: 'hsw-drawer-tasks-toggle',
+                'aria-expanded': tasksExpanded,
+                onClick: () => setTasksExpanded(v => !v),
+                children: K(
+                  jsx('span', { className: 'hsw-section-label-inline', children: t('members.tasksLabel', tasksDone, tasksTotal) }),
+                  jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: tasksExpanded ? '⌄' : '›' })
+                )
+              }),
+              tasksExpanded
+                ? jsx('div', {
+                    className: 'hsw-drawer-tasks-list',
+                    children: taskHistory.map(th =>
+                      jsxs(
+                        'span',
+                        {
+                          className: 'hsw-task-pill',
+                          children: K(
+                            jsx(StateDot, { state: th.status }),
+                            jsx('span', { children: th.name || `#${th.step_id}` }),
+                            th.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-dim', children: `×${th.attempt}` }) : null
+                          )
+                        },
+                        String(th.step_id)
+                      )
+                    )
+                  })
+                : null
+            )
+          })
+        : null,
       claims.length
         ? jsx('div', {
             className: 'hsw-drawer-claims',
@@ -1683,7 +1862,7 @@ function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk,
             )
           })
         : null,
-      jsx(LaneSay, { t, ctx, viewer, scopeId, member }),
+      jsx(LaneSay, { t, ctx, viewer, scopeId, member, closed, onMutate }),
       jsx('div', {
         className: 'hsw-lane-body',
         children: q.isError
@@ -1696,7 +1875,7 @@ function LaneDetail({ t, ctx, viewer, scopeId, member, telemetry, onBack, onAsk,
   })
 }
 
-function MemberCard({ m, tel, isAllView, active, onSelect, onSelectScope }) {
+function MemberCard({ t, m, tel, isAllView, active, onSelect, onSelectScope }) {
   const name = label(m)
   const retired = isRetiredMember(m)
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
@@ -1705,8 +1884,15 @@ function MemberCard({ m, tel, isAllView, active, onSelect, onSelectScope }) {
   const lastSeq = m.last_seq
   const preview = String(m.last_message_preview || m.goal || '').trim()
   const activeClaims = m.active_claims || []
+  const stateTone = toneOf(m)
+  const parked = !retired && isParkedState(m.display_state || m.state)
+  const wakeCount = Number(m.wake_count) || 0
+  const tasksTotal = Number(m.tasks_total) || 0
+  const tasksDone = Number(m.tasks_done) || 0
 
   const metaParts = []
+  if (tasksTotal > 1) metaParts.push(`${tasksDone}/${tasksTotal} ${t('members.tasksShort')}`)
+  if (wakeCount > 1) metaParts.push(`×${wakeCount}`)
   if (modelStr) metaParts.push(modelStr)
   if (lastSeq) metaParts.push(`#${lastSeq}`)
   else if (m.last_seen_s != null) metaParts.push(ago(m.last_seen_s))
@@ -1725,6 +1911,16 @@ function MemberCard({ m, tel, isAllView, active, onSelect, onSelectScope }) {
             className: 'hsw-member-top',
             children: K(
               jsx('span', { className: 'hsw-member-name', children: `@${name}` }),
+              jsxs('span', {
+                className: cn('hsw-member-state', `is-${stateTone}`),
+                title: parked ? t('members.parkedHint') : undefined,
+                children: K(
+                  jsx(StateDot, { m }),
+                  jsx('span', {
+                    children: m.waiting_on_label ? t('overview.waitingOn', m.waiting_on_label) : stateWord(t, m)
+                  })
+                )
+              }),
               objective ? jsx('span', { className: 'hsw-member-obj', title: objective, children: objective }) : null,
               isAllView && m.scope_label && m.scope_id
                 ? jsx('span', {
@@ -1766,7 +1962,7 @@ function MemberCard({ m, tel, isAllView, active, onSelect, onSelectScope }) {
   })
 }
 
-function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect, onSelectScope, onAsk, onOpenSession }) {
+function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect, onSelectScope, onAsk, onOpenSession, onMutate }) {
   const [query, setQuery] = useState('')
   const [cursorSession, setCursorSession] = useState(null)
   const [retiredOpen, setRetiredOpen] = useState(null)
@@ -1837,6 +2033,8 @@ function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect,
         : null) ||
       null
     : null
+  const closed = Boolean((data.status || {}).closed)
+  const rootOwner = (data.root_swarm || data.swarm || {}).owner || (data.viewer || {}).session || ''
   if (selectedMember) {
     return jsx(LaneDetail, {
       t,
@@ -1845,9 +2043,12 @@ function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect,
       scopeId,
       member: selectedMember,
       telemetry: telFor[selectedMember.session],
+      closed,
+      isRootOwner: Boolean(rootOwner && selectedMember.session === rootOwner),
       onBack: () => onSelect(null),
       onAsk,
-      onOpenSession
+      onOpenSession,
+      onMutate
     })
   }
 
@@ -1891,6 +2092,7 @@ function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect,
                         jsx(
                           MemberCard,
                           {
+                            t,
                             m,
                             tel: telFor[m.session],
                             isAllView,
@@ -1925,6 +2127,7 @@ function Members({ t, ctx, viewer, scopeId, data, telemetry, selected, onSelect,
                             jsx(
                               MemberCard,
                               {
+                                t,
                                 m,
                                 tel: telFor[m.session],
                                 isAllView,
@@ -2112,12 +2315,27 @@ function clusterTone(state) {
   return 'muted'
 }
 
-function nodeDotTone(state, retired) {
+function nodeDotKind(state, retired, waitingOn) {
   const s = String(state || '').toLowerCase()
-  if (s === 'waiting' || s === 'failed' || s === 'blocked') return 'wait'
-  if (s === 'active' || s === 'done') return 'good'
-  if (retired) return 'muted'
-  return 'muted'
+  if (retired || s === 'retired' || s === 'departed') return 'retired'
+  if (waitingOn || s === 'waiting_escalation' || s === 'failed' || s === 'blocked' || s === 'error') return 'wait'
+  if (s === 'active' || s === 'working') return 'working'
+  if (s === 'waiting' || s === 'idle' || s === 'sleeping' || s === 'done') return 'parked'
+  return 'retired'
+}
+
+function eventTargets(ev) {
+  if (!ev) return []
+  if (Array.isArray(ev.to_ids) && ev.to_ids.length) return ev.to_ids.filter(Boolean)
+  return ev.to_id ? [ev.to_id] : []
+}
+
+function formatEventTargetsLabel(ev) {
+  if (!ev) return ''
+  if (Array.isArray(ev.to_labels) && ev.to_labels.length > 1) {
+    return ev.to_labels.filter(Boolean).map(l => `@${l}`).join(', ')
+  }
+  return `@${ev.to_label || 'coordinator'}`
 }
 
 function edgeTone(kind) {
@@ -2177,8 +2395,9 @@ function HiveCanvas({
   }, [replay.nodes])
 
   const activeEvent = replay.activeEvent
+  const activeTargets = useMemo(() => new Set(eventTargets(activeEvent)), [activeEvent])
   const pulseCenter =
-    activeEvent && (activeEvent.from_id === graph.center.id || activeEvent.to_id === graph.center.id)
+    activeEvent && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id))
   const centerTone = clusterTone(replay.centerState)
 
   return jsxs('div', {
@@ -2196,8 +2415,13 @@ function HiveCanvas({
             if (!pos) return null
             const cNodeIds = new Set(c.member_ids || [])
             const isSentPulse =
-              activeEvent && (cNodeIds.has(activeEvent.from_id) || cNodeIds.has(activeEvent.to_id))
-            const isWaiting = replay.clusterMap.get(c.id)?.state === 'waiting'
+              activeEvent &&
+              (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
+            const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
+            const cState = replay.clusterMap.get(c.id)?.state
+            const isWaitingEsc =
+              cState === 'blocked' ||
+              cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'wait')
             return jsx(
               'line',
               {
@@ -2208,7 +2432,7 @@ function HiveCanvas({
                 className: cn(
                   'hsw-hex-link',
                   isSentPulse && 'is-pulse',
-                  isWaiting && 'is-wait'
+                  isWaitingEsc && 'is-wait'
                 )
               },
               `link-${c.id}`
@@ -2220,11 +2444,15 @@ function HiveCanvas({
             if (!pos) return null
             const [hx, hy] = pos
             const cInfo = replay.clusterMap.get(c.id) || c
-            const tone = clusterTone(cInfo.state)
             const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
+            const hasEsc = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'wait')
+            const hasWorking = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'working')
+            const rawTone = clusterTone(cInfo.state)
+            const tone = rawTone === 'done' ? 'done' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
             const cNodeIds = new Set(c.member_ids || [])
             const isSentPulse =
-              activeEvent && (cNodeIds.has(activeEvent.from_id) || cNodeIds.has(activeEvent.to_id))
+              activeEvent &&
+              (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
             const isSelected = selectedClusterId === c.id
             const visibleNodes = cNodes.slice(0, 6)
             const overflow = Math.max(0, cNodes.length - 6)
@@ -2265,9 +2493,12 @@ function HiveCanvas({
                           children: K(
                             ...visibleNodes.map(n => {
                               const isHot =
-                                activeEvent && (activeEvent.from_id === n.id || activeEvent.to_id === n.id)
-                              const dot = nodeDotTone(n.replayState, n.replayRetired)
+                                activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+                              const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
+                              const wakeCount = Number(n.wake_count) || 0
                               const clickable = Boolean(n.session)
+                              const waitLabel = n.waiting_on ? ` · waiting on @${n.waiting_on}` : ''
+                              const wakeLabel = wakeCount > 1 ? ` · ×${wakeCount} wakes` : ''
                               return jsxs(
                                 'button',
                                 {
@@ -2276,10 +2507,11 @@ function HiveCanvas({
                                     'hsw-hex-member',
                                     n.replayRetired && 'is-retired',
                                     n.replayQueued && 'is-queued',
+                                    dotKind === 'working' && 'is-working',
                                     isHot && 'is-hot'
                                   ),
                                   disabled: !clickable,
-                                  title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${n.replayState}`,
+                                  title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${n.replayState}${waitLabel}${wakeLabel}`,
                                   'aria-label': t('graph.openMember', n.label),
                                   onClick: e => {
                                     e.stopPropagation()
@@ -2294,7 +2526,10 @@ function HiveCanvas({
                                           size: 24,
                                           retired: n.replayRetired
                                         }),
-                                        jsx('span', { className: cn('hsw-hex-dot', `is-${dot}`) })
+                                        jsx('span', { className: cn('hsw-hex-dot', `is-${dotKind}`) }),
+                                        wakeCount > 1
+                                          ? jsx('span', { className: 'hsw-hex-wake', children: `×${wakeCount}` })
+                                          : null
                                       )
                                     }),
                                     jsx('span', { className: 'hsw-hex-mname', children: n.label })
@@ -2359,15 +2594,30 @@ function MentionsCanvas({ graph, replay, onSelectMember, onOpenBoardSeq, t }) {
   const viewW = 620
   const viewH = 384
   const cx = viewW / 2
-  const cy = viewH / 2 - 4
 
-  const { nodePos, placedNodes } = useMemo(() => {
+  const { nodePos, placedNodes, authorityNodes, ringCy, ringRx, ringRy } = useMemo(() => {
     const pos = new Map()
-    pos.set(graph.center.id, { x: cx, y: cy, isCenter: true, data: graph.center })
+    const auth = replay.nodes.filter(
+      n => n.id !== graph.center.id && (n.is_authority || n.cluster_id === '__authority__')
+    )
+    const hasAuth = auth.length > 0
+    const rCy = hasAuth ? 218 : viewH / 2 - 4
+    const rRx = 228
+    const rRy = hasAuth ? 118 : 140
+
+    pos.set(graph.center.id, { x: cx, y: rCy, isCenter: true, isAuthority: false, data: graph.center })
+
+    if (hasAuth) {
+      const span = Math.min(180, (auth.length - 1) * 110)
+      auth.forEach((an, idx) => {
+        const ax = auth.length === 1 ? cx : cx - span / 2 + (idx * span) / (auth.length - 1)
+        pos.set(an.id, { x: ax, y: 44, isCenter: false, isAuthority: true, data: an })
+      })
+    }
 
     const clusterOrder = new Map(graph.clusters.map((c, idx) => [c.id, idx]))
     const ringNodes = replay.nodes
-      .filter(n => n.id !== graph.center.id)
+      .filter(n => n.id !== graph.center.id && !n.is_authority && n.cluster_id !== '__authority__')
       .slice()
       .sort((a, b) => {
         const ca = clusterOrder.get(a.cluster_id) ?? 99
@@ -2377,22 +2627,22 @@ function MentionsCanvas({ graph, replay, onSelectMember, onOpenBoardSeq, t }) {
       })
       .slice(0, 20)
 
-    const rx = 228
-    const ry = 140
     const count = Math.max(1, ringNodes.length)
     ringNodes.forEach((n, idx) => {
-      const theta = -Math.PI / 2 + (idx * 2 * Math.PI) / count
+      const theta = (hasAuth ? -Math.PI * 0.36 : -Math.PI / 2) + (idx * 2 * Math.PI) / count
       pos.set(n.id, {
-        x: cx + rx * Math.cos(theta),
-        y: cy + ry * Math.sin(theta),
+        x: cx + rRx * Math.cos(theta),
+        y: rCy + rRy * Math.sin(theta),
         isCenter: false,
+        isAuthority: false,
         data: n
       })
     })
-    return { nodePos: pos, placedNodes: ringNodes }
-  }, [graph.center, graph.clusters, replay.nodes, cx, cy])
+    return { nodePos: pos, placedNodes: ringNodes, authorityNodes: auth, ringCy: rCy, ringRx: rRx, ringRy: rRy }
+  }, [graph.center, graph.clusters, replay.nodes, cx, viewH])
 
   const activeEvent = replay.activeEvent
+  const activeTargets = useMemo(() => new Set(eventTargets(activeEvent)), [activeEvent])
 
   const edgePaths = useMemo(() => {
     const out = []
@@ -2414,23 +2664,29 @@ function MentionsCanvas({ graph, replay, onSelectMember, onOpenBoardSeq, t }) {
       const curve = Math.min(34, len * 0.16)
       const qx = mx - (dy / len) * curve
       const qy = my + (dx / len) * curve
+      const midX = 0.25 * sx + 0.5 * qx + 0.25 * ex
+      const midY = 0.25 * sy + 0.5 * qy + 0.25 * ey
       const isHot =
         activeEvent &&
         activeEvent.from_id === e.from_id &&
-        activeEvent.to_id === e.to_id &&
+        activeTargets.has(e.to_id) &&
         activeEvent.kind === e.kind
       const isHoverRelated = !hoverId || e.from_id === hoverId || e.to_id === hoverId
       out.push({
         key: `${e.from_id}->${e.to_id}:${e.kind}`,
         d: `M${sx.toFixed(1)},${sy.toFixed(1)} Q${qx.toFixed(1)},${qy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`,
+        midX,
+        midY,
         tone: edgeTone(e.kind),
         isHot,
         dimmed: Boolean(hoverId && !isHoverRelated && !isHot),
-        count: e.count
+        count: Number(e.count) || 1
       })
     }
     return out
-  }, [replay.edges, nodePos, activeEvent, hoverId])
+  }, [replay.edges, nodePos, activeEvent, activeTargets, hoverId])
+
+  const allRenderNodes = useMemo(() => [...authorityNodes, ...placedNodes], [authorityNodes, placedNodes])
 
   return jsxs('div', {
     className: 'hsw-graph-stage hsw-mentions-stage',
@@ -2487,7 +2743,7 @@ function MentionsCanvas({ graph, replay, onSelectMember, onOpenBoardSeq, t }) {
             )
           }),
 
-          jsx('ellipse', { cx, cy, rx: 228, ry: 140, className: 'hsw-mentions-ring' }),
+          jsx('ellipse', { cx, cy: ringCy, rx: ringRx, ry: ringRy, className: 'hsw-mentions-ring' }),
 
           ...edgePaths.map(ep =>
             jsx(
@@ -2506,52 +2762,84 @@ function MentionsCanvas({ graph, replay, onSelectMember, onOpenBoardSeq, t }) {
             )
           ),
 
+          ...edgePaths.map(ep => {
+            if (ep.count <= 1 || ep.dimmed) return null
+            return jsxs(
+              'g',
+              {
+                className: cn('hsw-edge-badge', ep.isHot && 'is-hot'),
+                transform: `translate(${ep.midX.toFixed(1)}, ${ep.midY.toFixed(1)})`,
+                children: K(
+                  jsx('rect', {
+                    x: -11,
+                    y: -7,
+                    width: 22,
+                    height: 14,
+                    rx: 7,
+                    className: 'hsw-edge-badge-bg'
+                  }),
+                  jsx('text', {
+                    x: 0,
+                    y: 3,
+                    textAnchor: 'middle',
+                    className: 'hsw-edge-badge-txt',
+                    children: `×${ep.count}`
+                  })
+                )
+              },
+              `cnt-${ep.key}`
+            )
+          }),
+
           jsx('foreignObject', {
-            x: cx - 52,
-            y: cy - 30,
-            width: 104,
-            height: 60,
+            x: cx - 54,
+            y: ringCy - 26,
+            width: 108,
+            height: 52,
             className: 'hsw-hex-fo',
             children: jsxs('button', {
               type: 'button',
               className: cn(
                 'hsw-mnode is-center',
-                activeEvent && (activeEvent.from_id === graph.center.id || activeEvent.to_id === graph.center.id) && 'is-hot'
+                activeEvent && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id)) && 'is-hot'
               ),
               disabled: !graph.center.session,
               onMouseEnter: () => setHoverId(graph.center.id),
               onMouseLeave: () => setHoverId(null),
               onClick: () => graph.center.session && onSelectMember && onSelectMember(graph.center.session),
               children: K(
-                jsx(RoleAvatar, { role: graph.center.avatar_role || 'coordinator', size: 24, retired: false }),
+                jsx(RoleAvatar, { role: graph.center.avatar_role || 'coordinator', size: 22, retired: false }),
                 jsx('span', { className: 'hsw-mnode-label', children: graph.center.label || t('graph.coordinator') })
               )
             })
           }),
 
-          ...placedNodes.map(n => {
+          ...allRenderNodes.map(n => {
             const p = nodePos.get(n.id)
             if (!p) return null
-            const isHot = activeEvent && (activeEvent.from_id === n.id || activeEvent.to_id === n.id)
-            const dot = nodeDotTone(n.replayState, n.replayRetired)
+            const isHot = activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+            const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
+            const wakeCount = Number(n.wake_count) || 0
             return jsx(
               'foreignObject',
               {
-                x: p.x - 46,
-                y: p.y - 22,
-                width: 92,
-                height: 44,
+                x: p.x - 48,
+                y: p.y - 20,
+                width: 96,
+                height: 40,
                 className: 'hsw-hex-fo',
                 children: jsxs('button', {
                   type: 'button',
                   className: cn(
                     'hsw-mnode',
+                    p.isAuthority && 'is-authority',
                     n.replayRetired && 'is-retired',
                     n.replayQueued && 'is-queued',
+                    dotKind === 'working' && 'is-working',
                     isHot && 'is-hot'
                   ),
                   disabled: !n.session,
-                  title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${n.replayState}`,
+                  title: `@${n.label} · ${n.role_profile || n.avatar_role} · ${n.replayState}${wakeCount > 1 ? ` · ×${wakeCount}` : ''}`,
                   onMouseEnter: () => setHoverId(n.id),
                   onMouseLeave: () => setHoverId(null),
                   onClick: () => n.session && onSelectMember && onSelectMember(n.session),
@@ -2560,7 +2848,7 @@ function MentionsCanvas({ graph, replay, onSelectMember, onOpenBoardSeq, t }) {
                       className: 'hsw-hex-av-wrap',
                       children: K(
                         jsx(RoleAvatar, { role: n.avatar_role, size: 18, retired: n.replayRetired }),
-                        jsx('span', { className: cn('hsw-hex-dot', `is-${dot}`) })
+                        jsx('span', { className: cn('hsw-hex-dot', `is-${dotKind}`) })
                       )
                     }),
                     jsx('span', { className: 'hsw-mnode-label', children: n.label })
@@ -2582,7 +2870,7 @@ function MentionsCanvas({ graph, replay, onSelectMember, onOpenBoardSeq, t }) {
               jsx('span', { className: 'hsw-mono hsw-callout-seq', children: `#${activeEvent.seq}` }),
               jsx('span', {
                 className: 'hsw-callout-route',
-                children: `@${activeEvent.from_label} → @${activeEvent.to_label}`
+                children: `@${activeEvent.from_label} → ${formatEventTargetsLabel(activeEvent)}`
               }),
               jsx('span', {
                 className: cn('hsw-callout-kind', `is-${edgeTone(activeEvent.kind)}`),
@@ -2670,11 +2958,11 @@ function ScrubberTrack({ events, cursor, onScrub }) {
   })
 }
 
-export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkstream, t }) {
+export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkstream, t, initialMode = 'hive' }) {
   const graph = useMemo(() => normalizeGraphData(state), [state])
   const events = (graph && graph.timeline && graph.timeline.events) || []
 
-  const [mode, setMode] = useState('hive')
+  const [mode, setMode] = useState(initialMode)
   const [isLive, setIsLive] = useState(true)
   const [cursor, setCursor] = useState(0)
   const [playing, setPlaying] = useState(false)
@@ -2749,48 +3037,53 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
     const edgeAgg = new Map()
 
     for (const ev of slice) {
+      const targets = eventTargets(ev)
       if (ev.from_id) lastByNode.set(ev.from_id, { role: 'from', ev })
-      if (ev.to_id) lastByNode.set(ev.to_id, { role: 'to', ev })
-      if (ev.from_id && ev.to_id && ev.from_id !== ev.to_id) {
-        const key = `${ev.from_id}->${ev.to_id}:${ev.kind}`
-        const prev = edgeAgg.get(key)
-        if (prev) {
-          prev.count += 1
-          prev.last_seq = ev.seq
-        } else {
-          edgeAgg.set(key, {
-            from_id: ev.from_id,
-            to_id: ev.to_id,
-            kind: ev.kind,
-            count: 1,
-            last_seq: ev.seq
-          })
+      for (const tid of targets) {
+        lastByNode.set(tid, { role: 'to', ev })
+        if (ev.from_id && ev.from_id !== tid) {
+          const key = `${ev.from_id}->${tid}:${ev.kind}`
+          const prev = edgeAgg.get(key)
+          if (prev) {
+            prev.count += 1
+            prev.last_seq = ev.seq
+          } else {
+            edgeAgg.set(key, {
+              from_id: ev.from_id,
+              to_id: tid,
+              kind: ev.kind,
+              count: 1,
+              last_seq: ev.seq
+            })
+          }
         }
       }
     }
 
     const nodes = graph.nodes.map(n => {
       const started = Number(n.started_ts) || 0
-      const ended = Number(n.ended_ts) || 0
+      const retiredAt = n.retired_ts ? Number(n.retired_ts) : (n.retired ? Number(n.ended_ts) || 0 : 0)
       if (started && cutTs && started > cutTs) {
         return { ...n, replayState: 'queued', replayRetired: false, replayQueued: true }
       }
-      if (ended && cutTs && ended <= cutTs) {
+      if (retiredAt && cutTs && retiredAt <= cutTs) {
         return {
           ...n,
-          replayState: n.final_step_state === 'failed' ? 'failed' : 'done',
+          replayState: n.final_step_state === 'failed' ? 'failed' : 'retired',
           replayRetired: Boolean(n.retired),
           replayQueued: false
         }
       }
       const touch = lastByNode.get(n.id)
-      let st = 'active'
+      let st = 'working'
       if (touch) {
         const k = touch.ev.kind
         if ((touch.role === 'from' && k === 'need_decision') || (touch.role === 'to' && k === 'verdict_fail')) {
+          st = 'waiting_escalation'
+        } else if (touch.role === 'to') {
+          st = k === 'verdict_pass' ? 'waiting' : 'working'
+        } else if (touch.role === 'from') {
           st = 'waiting'
-        } else if (touch.role === 'to' && k === 'verdict_pass') {
-          st = 'done'
         }
       }
       return { ...n, replayState: st, replayRetired: false, replayQueued: false }
@@ -2804,19 +3097,19 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
     for (const c of graph.clusters) {
       const cNodes = (c.member_ids || []).map(id => nodeLookup.get(id)).filter(Boolean)
       const cTotal = Number(c.total) || cNodes.length
-      const doneMembers = cNodes.filter(n => n.replayState === 'done' || n.replayRetired).length
+      const doneMembers = cNodes.filter(n => n.replayState === 'done' || n.replayState === 'waiting' || n.replayRetired).length
       const ratioDone = cNodes.length ? Math.round((doneMembers / cNodes.length) * cTotal) : 0
       const cDone = Math.min(cTotal, ratioDone)
-      const hasWait = cNodes.some(n => n.replayState === 'waiting' || n.replayState === 'failed')
-      const hasActive = cNodes.some(n => n.replayState === 'active')
+      const hasWait = cNodes.some(n => n.replayState === 'waiting_escalation' || n.replayState === 'failed')
+      const hasActive = cNodes.some(n => n.replayState === 'working' || n.replayState === 'active')
       const cState =
-        cTotal > 0 && cDone >= cTotal
+        cTotal > 0 && cDone >= cTotal && !hasActive && !hasWait
           ? 'done'
           : hasWait
-            ? 'waiting'
+            ? 'blocked'
             : hasActive
               ? 'active'
-              : 'queued'
+              : 'waiting'
       clusterMap.set(c.id, { ...c, done: cDone, total: cTotal, state: cState })
       totalDone += cDone
       totalSteps += cTotal
@@ -3031,7 +3324,7 @@ export function GraphTab({ state, onSelectMember, onOpenBoardSeq, onSelectWorkst
 
 // ── the panel ─────────────────────────────────────────────────────────────
 
-function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, onSelectScope, onClose, onAsk, onOpenSession, telemetry }) {
+function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, onSelectScope, onClose, onAsk, onOpenSession, onMutate, telemetry }) {
   const [selectedMember, setSelectedMember] = useState(null)
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [highlightSeq, setHighlightSeq] = useState(null)
@@ -3142,7 +3435,8 @@ function Panel({ t, ctx, viewer, scopeId, data, ui, uiKey, tab, height, onTab, o
               onSelect: m => setSelectedMember(m ? m.session : null),
               onSelectScope,
               onAsk,
-              onOpenSession
+              onOpenSession,
+              onMutate
             })
           : jsx(GraphTab, {
               state: data,
@@ -3192,8 +3486,10 @@ function SwarmSurface({ ctx }) {
   const rawScopeId = uiKey ? uiAt(ui, uiKey, 'scopeId') : undefined
   const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : 'all'
   const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
+  const [manualTick, setManualTick] = useState(0)
   const events = useSwarmEvents(ctx, viewer, Boolean(viewer))
-  const query = useSwarm(ctx, viewer, scopeId, expanded, events.tick, events.live)
+  const query = useSwarm(ctx, viewer, scopeId, expanded, events.tick + manualTick, events.live)
+  const onMutate = useCallback(() => setManualTick(v => v + 1), [])
   const data = query.data && query.data.ok === true ? query.data : null
   const telemetry = useTelemetry(ctx, viewer, scopeId, expanded && Boolean(data))
   const tele = telemetry.data && telemetry.data.ok === true ? telemetry.data : null
@@ -3255,6 +3551,7 @@ function SwarmSurface({ ctx }) {
             onClose,
             onAsk,
             onOpenSession,
+            onMutate,
             telemetry: tele
           })
         : null,
@@ -3366,15 +3663,27 @@ const CSS = `
 .hsw-ws-title{font-size:.78rem;font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-ws-state{font-size:.7rem;color:var(--ui-text-tertiary);flex:none}
 .hsw-ws-state.is-good{color:var(--ui-text-tertiary)}
+.hsw-ws-state.is-active{color:var(--ui-green,rgb(31,138,101))}
+.hsw-ws-state.is-review{color:var(--ui-cyan,rgb(76,127,140))}
 .hsw-ws-state.is-warn{color:var(--ui-yellow,#d9a441)}
 .hsw-ws-state.is-bad{color:var(--ui-red,rgb(207,45,86))}
 .hsw-ws-desc{font-size:.72rem;line-height:1.4;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:15px}
 .hsw-prog-wrap{display:inline-flex;align-items:center;gap:8px;flex:none}
 .hsw-prog-track{width:46px;height:4px;border-radius:999px;background:var(--ui-bg-quaternary);overflow:hidden}
 .hsw-prog-fill{height:100%;border-radius:999px;background:var(--ui-text-tertiary)}
-.hsw-prog-fill.is-good{background:var(--ui-green,rgb(31,138,101))}
+.hsw-prog-fill.is-good,.hsw-prog-fill.is-active{background:var(--ui-green,rgb(31,138,101))}
+.hsw-prog-fill.is-review{background:var(--ui-cyan,rgb(76,127,140))}
 .hsw-prog-fill.is-warn{background:var(--ui-yellow,#d9a441)}
 .hsw-prog-fill.is-bad{background:var(--ui-red,rgb(207,45,86))}
+
+.hsw-dot-parked{display:inline-block;width:7px;height:7px;border-radius:50%;border:1.5px solid color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 55%,var(--ui-text-quaternary));background:transparent;box-sizing:border-box;flex:none}
+.hsw-dot-review{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ui-cyan,rgb(76,127,140));flex:none}
+.hsw-dot-pulse{animation:hsw-pulse 2s ease-in-out infinite}
+@keyframes hsw-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 45%,transparent)}50%{box-shadow:0 0 0 3px transparent}}
+
+.hsw-handoff-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.35)}
+.hsw-handoff-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent);border-radius:999px;background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);color:var(--ui-yellow,#d9a441);font-size:.66rem;cursor:pointer}
+.hsw-handoff-chip:hover{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 18%,transparent)}
 
 .hsw-drill-head{display:flex;align-items:center;gap:8px}
 .hsw-back-btn{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.7rem;font-weight:550;cursor:pointer}
@@ -3427,6 +3736,7 @@ const CSS = `
 .hsw-chip.is-kind-need_decision{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
 .hsw-chip.is-kind-steer{color:var(--ui-accent)}
 .hsw-chip.is-kind-verdict{color:var(--ui-green,rgb(31,138,101))}
+.hsw-chip.is-kind-woke{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 32%,transparent)}
 .hsw-feed-time{font-size:.68rem;color:var(--ui-text-quaternary)}
 .hsw-feed-body-text{font-size:.75rem;line-height:1.48;color:var(--ui-text-secondary);word-break:break-word}
 .hsw-board-actions{display:flex;align-items:center;gap:12px;margin-top:4px}
@@ -3452,6 +3762,11 @@ const CSS = `
 .hsw-member-body{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
 .hsw-member-top{display:flex;align-items:baseline;gap:8px;min-width:0;flex-wrap:wrap}
 .hsw-member-name{font-size:.78rem;font-weight:650;color:var(--ui-text-primary);white-space:nowrap;flex:none}
+.hsw-member-state{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:.64rem;font-weight:550;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
+.hsw-member-state.is-good{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 32%,transparent)}
+.hsw-member-state.is-parked{color:var(--ui-text-secondary)}
+.hsw-member-state.is-warn{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
+.hsw-member-state.is-bad{color:var(--ui-red,rgb(207,45,86));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,transparent)}
 .hsw-member-obj{font-size:.73rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 140px}
 .hsw-member-meta{flex:none;font-size:.68rem;color:var(--ui-text-quaternary)}
 .hsw-member-preview{font-size:.72rem;line-height:1.35;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -3459,14 +3774,24 @@ const CSS = `
 .hsw-drawer{display:flex;min-width:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c)}
 .hsw-drawer-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35)}
 .hsw-drawer-ident{display:flex;flex-direction:column;min-width:0;flex:1}
-.hsw-drawer-title-row{display:flex;align-items:center;gap:7px;min-width:0}
+.hsw-drawer-title-row{display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap}
 .hsw-lane-name{font-size:.8rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-drawer-obj{font-size:.7rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-retire-btn{flex:none;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer}
+.hsw-retire-btn:hover:not(:disabled){border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 45%,transparent);color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 10%,transparent)}
+.hsw-retire-btn:disabled{opacity:.45;cursor:default}
+.hsw-drawer-tasks{display:flex;flex-direction:column;gap:5px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.2)}
+.hsw-drawer-tasks-toggle{display:flex;align-items:center;gap:6px;border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
+.hsw-drawer-tasks-list{display:flex;flex-wrap:wrap;gap:5px}
+.hsw-task-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.66rem;color:var(--ui-text-secondary)}
 .hsw-drawer-claims{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 12px;border-bottom:1px solid var(--ui-stroke-tertiary)}
 .hsw-say{display:flex;align-items:center;gap:6px;padding:7px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.3)}
+.hsw-say.is-archived{justify-content:center;padding:6px 12px}
+.hsw-say-archived{font-size:.69rem;color:var(--ui-text-quaternary)}
 .hsw-say-input{flex:1;min-width:0;height:26px;padding:0 9px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:rgba(11,11,12,.6);color:var(--ui-text-primary);font-size:.72rem}
 .hsw-say-input:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-say-send{flex:none;height:26px;padding:0 11px;border:0;border-radius:6px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.7rem;font-weight:650;cursor:pointer}
+.hsw-say-send.is-wake{background:var(--ui-green,rgb(31,138,101));color:var(--ui-text-primary)}
 .hsw-say-send:disabled{opacity:.45;cursor:default}
 .hsw-say-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:4px;overflow-y:auto;overscroll-behavior:contain;padding:8px 12px}
@@ -3544,11 +3869,15 @@ const CSS = `
 .hsw-hex-member:disabled{cursor:default}
 .hsw-hex-member.is-retired{opacity:.42}
 .hsw-hex-member.is-queued{opacity:.28}
+.hsw-hex-member.is-working .hsw-hex-mname{color:var(--ui-text-primary);font-weight:600}
 .hsw-hex-member.is-hot{background:color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 18%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 60%,transparent)}
 .hsw-hex-av-wrap{position:relative;display:inline-flex}
-.hsw-hex-dot{position:absolute;top:-2px;right:-3px;width:6px;height:6px;border-radius:50%;border:1px solid var(--ui-bg-elevated);background:var(--ui-text-quaternary)}
-.hsw-hex-dot.is-good{background:var(--ui-green)}
+.hsw-hex-dot{position:absolute;top:-2px;right:-3px;width:6px;height:6px;border-radius:50%;border:1px solid var(--ui-bg-elevated);background:var(--ui-text-quaternary);box-sizing:border-box}
+.hsw-hex-dot.is-working{background:var(--ui-green);animation:hsw-pulse 2s ease-in-out infinite}
+.hsw-hex-dot.is-parked{border-width:1.5px;border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,var(--ui-text-quaternary));background:var(--ui-bg-elevated)}
 .hsw-hex-dot.is-wait{background:var(--ui-yellow,#d9a441)}
+.hsw-hex-dot.is-retired{background:var(--ui-text-quaternary)}
+.hsw-hex-wake{position:absolute;bottom:-3px;right:-5px;padding:0 3px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:7px;line-height:1.25;font-family:var(--dt-font-mono,monospace);color:var(--ui-text-secondary)}
 .hsw-hex-mname{font-size:8.2px;line-height:1.1;max-width:41px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary)}
 .hsw-hex-more{padding:1px 5px;border-radius:999px;background:var(--ui-bg-tertiary);font-size:8.5px;color:var(--ui-text-tertiary)}
 
@@ -3571,10 +3900,16 @@ const CSS = `
 .hsw-mnode{display:flex;align-items:center;justify-content:center;gap:5px;width:100%;height:100%;padding:0 7px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:var(--ui-bg-secondary);color:var(--ui-text-primary);font-size:9.5px;font-weight:550;cursor:pointer;box-sizing:border-box}
 .hsw-mnode:hover:not(:disabled){background:var(--ui-row-hover-background);border-color:var(--ui-stroke-primary)}
 .hsw-mnode.is-center{border-color:color-mix(in srgb,var(--ui-green) 50%,var(--ui-stroke-secondary));background:var(--ui-bg-elevated);font-weight:650}
-.hsw-mnode.is-retired{opacity:.5}
-.hsw-mnode.is-queued{opacity:.3}
+.hsw-mnode.is-authority{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 52%,var(--ui-stroke-secondary));background:var(--ui-bg-elevated);font-weight:650}
+.hsw-mnode.is-working{border-color:color-mix(in srgb,var(--ui-green) 42%,var(--ui-stroke-secondary))}
+.hsw-mnode.is-retired{opacity:.42}
+.hsw-mnode.is-queued{opacity:.28}
 .hsw-mnode.is-hot{border-color:var(--ui-blue,var(--ui-accent));box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 45%,transparent)}
 .hsw-mnode-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-edge-badge{pointer-events:none}
+.hsw-edge-badge-bg{fill:var(--ui-bg-elevated);stroke:var(--ui-stroke-secondary);stroke-width:1}
+.hsw-edge-badge.is-hot .hsw-edge-badge-bg{stroke:var(--ui-blue,var(--ui-accent))}
+.hsw-edge-badge-txt{fill:var(--ui-text-secondary);font-size:8px;font-family:var(--dt-font-mono,monospace);font-weight:600}
 
 .hsw-event-callout{display:flex;align-items:center;gap:7px;width:100%;height:26px;padding:0 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.66rem;text-align:left;cursor:pointer;flex:none;margin-top:4px}
 .hsw-event-callout:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
@@ -3601,7 +3936,7 @@ const CSS = `
   .hsw-tab-n{display:none}
   .hsw-member-obj{display:none}
 }
-@media (prefers-reduced-motion: reduce){ .hsw-band,.hsw-ws-card,.hsw-team-card,.hsw-member-card,.hsw-tab{transition:none} }
+@media (prefers-reduced-motion: reduce){ .hsw-band,.hsw-ws-card,.hsw-team-card,.hsw-member-card,.hsw-tab{transition:none} .hsw-dot-pulse,.hsw-hex-dot.is-working{animation:none} }
 `
 
 const STYLE_ID = 'hermes-swarm-surface'
@@ -3657,7 +3992,9 @@ const EN = {
     rawEvidence: n => `${n} raw evidence checks`,
     needsYou: 'Needs your decision',
     needsYouBadge: 'Needs you',
-    needsYouHint: 'Coordinator ended its last message with a question.',
+    needsYouHint: 'Primary ended its last message with a question.',
+    internalHandoffs: 'Internal',
+    waitingOn: name => `Waiting on @${name}`,
     viewBoard: 'View in Board →'
   },
   await: n => `${n} waiting on you`,
@@ -3672,9 +4009,10 @@ const EN = {
     review: 'Review',
     blocked: 'Blocked',
     failed: 'Failed',
+    error: 'Error',
     skipped: 'Skipped',
-    idle: 'Idle',
-    sleeping: 'Asleep',
+    idle: 'Waiting',
+    sleeping: 'Waiting',
     done: 'Done',
     departed: 'Retired',
     unknown: 'Unknown'
@@ -3687,7 +4025,10 @@ const EN = {
   members: {
     team: 'TEAM',
     retired: 'RETIRED',
-    back: 'Back to Members'
+    back: 'Back to Members',
+    parkedHint: 'Parked at $0 tokens — wakes on @mention or message',
+    tasksShort: 'tasks',
+    tasksLabel: (done, total) => `Tasks (${done}/${total})`
   },
   lane: {
     back: 'Back to Members',
@@ -3697,13 +4038,23 @@ const EN = {
     errorHint: 'The transcript is read from the session store; try again in a moment.',
     ask: 'Ask this member (puts @name in the composer)',
     open: 'Open this member as its own session',
+    retire: 'Retire',
+    retireHint: 'Retire this teammate (stops future wakes)',
     expand: 'Show the full text',
     collapse: 'Collapse'
   },
   say: {
     placeholder: 'Message this member — lands in its next turn',
+    wakePlaceholder: name => `Wake @${name} with a task or follow-up…`,
+    steerPlaceholder: name => `Message @${name} — delivers mid-turn`,
     send: 'Send',
+    steer: 'Steer',
+    wakeSend: 'Wake & Send',
+    waking: name => `Waking @${name}…`,
+    woke: 'Woke & sent',
     sent: 'sent',
+    retiredNote: name => `@${name} is retired — archived transcript`,
+    closedNote: 'Swarm closed — read-only transcript',
     failed: 'could not send'
   },
   feed: {
@@ -3720,6 +4071,7 @@ const EN = {
     emptyHint: 'Agents report here as the swarm runs.',
     live: n => `${n} messages in view`,
     reply: 'Reply',
+    woke: 'woke',
     showMore: 'Show full message',
     collapse: 'Collapse'
   },
@@ -3799,7 +4151,9 @@ const AR = {
     rawEvidence: n => `${n} فحوصات أدلة أولية`,
     needsYou: 'بانتظار قرارك',
     needsYouBadge: 'بانتظارك',
-    needsYouHint: 'اختتم المنسق رسالته الأخيرة بسؤال.',
+    needsYouHint: 'اختتم الرئيسي رسالته الأخيرة بسؤال.',
+    internalHandoffs: 'داخلي',
+    waitingOn: name => `بانتظار @${name}`,
     viewBoard: 'عرض في اللوحة ←'
   },
   await: n => `${n} بانتظارك`,
@@ -3814,9 +4168,10 @@ const AR = {
     review: 'مراجعة',
     blocked: 'معلّق',
     failed: 'فشل',
+    error: 'خطأ',
     skipped: 'تخطّى',
-    idle: 'خامل',
-    sleeping: 'نائم',
+    idle: 'بانتظار',
+    sleeping: 'بانتظار',
     done: 'انتهى',
     departed: 'متقاعد',
     unknown: 'غير معروف'
@@ -3829,7 +4184,10 @@ const AR = {
   members: {
     team: 'الفريق',
     retired: 'المتقاعدون',
-    back: 'رجوع إلى الأعضاء'
+    back: 'رجوع إلى الأعضاء',
+    parkedHint: 'متوقف عند 0$ — يستيقظ عند الإشارة أو الإرسال',
+    tasksShort: 'مهام',
+    tasksLabel: (done, total) => `المهام (${done}/${total})`
   },
   lane: {
     back: 'رجوع إلى الأعضاء',
@@ -3839,13 +4197,23 @@ const AR = {
     errorHint: 'يُقرأ النص من مخزن الجلسات؛ حاول بعد لحظة.',
     ask: 'سؤال هذا العضو (يضع @الاسم في المحرر)',
     open: 'فتح هذا العضو كجلسة مستقلة',
+    retire: 'تقاعد',
+    retireHint: 'تقاعد هذا العضو (إيقاف الإيقاظات القادمة)',
     expand: 'اعرض النص كاملاً',
     collapse: 'اطوِ'
   },
   say: {
     placeholder: 'أرسل رسالة إلى هذا العضو — تصل في خطوته التالية',
+    wakePlaceholder: name => `أيقظ @${name} بمهمة أو متابعة…`,
+    steerPlaceholder: name => `أرسل توجيهاً إلى @${name} أثناء العمل`,
     send: 'إرسال',
+    steer: 'توجيه',
+    wakeSend: 'إيقاظ وإرسال',
+    waking: name => `جارٍ إيقاظ @${name}…`,
+    woke: 'تم الإيقاظ والإرسال',
     sent: 'أُرسلت',
+    retiredNote: name => `@${name} متقاعد — سجل محادثة للقراءة فقط`,
+    closedNote: 'السرب مغلق — سجل محادثة للقراءة فقط',
     failed: 'تعذّر الإرسال'
   },
   feed: {
@@ -3862,6 +4230,7 @@ const AR = {
     emptyHint: 'يبلّغ الوكلاء هنا أثناء عمل السرب.',
     live: n => `${n} رسالة في العرض`,
     reply: 'رد',
+    woke: 'أيقظ',
     showMore: 'عرض الرسالة كاملة',
     collapse: 'طيّ'
   },

@@ -1,20 +1,25 @@
-// Contract harness for the hermes-swarm v7.0 Antigravity-parity desktop plugin.
+// Contract harness for the hermes-swarm v7.1 Antigravity-parity desktop plugin.
 //
 // Renders the real plugin file in Node with the SDK stubbed, proving:
 //   1. registration declares a composer.top surface (+ palette and keybind) and
 //      nothing window-level;
 //   2. no room -> renders nothing at all;
-//   3. collapsed band shows room id, counts, unread, and needs_you indicator;
+//   3. collapsed band shows room id, counts, unread, and human-only needs_you indicator;
 //   4. expanded panel renders ALL 4 Antigravity tabs (Overview, Board, Members, Graph)
 //      and drops legacy Agents/Steps/Inbox/Claims tabs;
-//   5. Overview renders NeedsYou (resolved @name, zero hex), Goal card, collapsible
-//      "X of Y tasks done" bar, grouped workstreams with progress bars + is_child_scope
-//      gated "Open scope ↗", and "The team" preview;
-//   6. Board renders resolved @sender -> @to, #seq, safe markdown (code/bold),
+//   5. Overview enforces Human = Vision ONLY (NeedsYouBanner strictly on
+//      awaiting.needs_you, calm .hsw-handoff-strip for internal_escalations,
+//      suppression on closed swarms), plus Goal card, collapsible tasks bar,
+//      grouped workstreams with progress bars + is_child_scope gated Open scope,
+//      and The team preview;
+//   6. Board renders resolved @sender -> @to, #seq, safe markdown (code/bold/list),
 //      dark custom filters (zero <select>, zero --ui-bg-input), and Reply;
-//   7. Members renders full-width TEAM + RETIRED cards (auto-expanding RETIRED
-//      when TEAM is empty) with full readable @name, objective, model, and preview;
-//   8. Graph renders Hive SVG hexagons, Mentions toggle, Timeline Scrubber, and legend.
+//   7. Members & LaneDetail render 6 calm states (.hsw-dot-pulse, .hsw-dot-parked),
+//      full-width TEAM + RETIRED cards, multi-wave tasks/wake pills, Wake & Send,
+//      Steer, Retire button, and read-only archived bar when retired/closed;
+//   8. Graph renders Hive SVG hexagons (is-working, is-parked, is-wait, is-retired),
+//      Mentions view (primary authority node, xN edge badges, multi-mention fan-out),
+//      Timeline Scrubber, and legend.
 //
 // Run: node packages/desktop/tests/surface.test.mjs
 
@@ -94,7 +99,7 @@ const sdk = {
   },
   PALETTE_AREA: 'palette',
   KEYBINDS_AREA: 'keybinds',
-  StatusDot: ({ tone, ...rest }) => h('span', { className: 'dot-' + tone, ...rest }),
+  StatusDot: ({ tone, className, ...rest }) => h('span', { className: ['dot-' + tone, className].filter(Boolean).join(' '), ...rest }),
   PanelList: ({ children }) => h('div', { className: 'panel-list' }, children),
   PanelListRow: ({ title, meta, onSelect, active }) => h('div', { className: 'row', 'data-active': active, onClick: onSelect }, title, meta),
   PanelEmpty: ({ title, description }) => h('div', { className: 'empty' }, title, description),
@@ -126,6 +131,7 @@ writeFileSync(join(HERE, '.plugin-under-test.mjs'), source)
 
 const mod = await import(pathToFileURL(join(HERE, '.plugin-under-test.mjs')).href + '?t=' + Date.now())
 const plugin = mod.default
+const { LaneDetail, GraphTab } = mod
 
 // ── assertions ──────────────────────────────────────────────────────────────
 let failures = 0
@@ -181,253 +187,326 @@ queryHandler = () => ({ data: { ok: false, error: 'no swarm room in this session
 const empty = renderToStaticMarkup(h(surface, { ctx }))
 check('a chat with no room renders nothing', empty === '', JSON.stringify(empty).slice(0, 120))
 
-// 2. rich Antigravity-parity state fixtures (root + auth-team sub-scope)
-const makeState = (scopeId, { allRetired = false } = {}) => ({
-  ok: true,
-  v: 3,
-  root_swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
-  swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
-  active_scope: {
-    scope_id: scopeId || 'local-abc',
-    label: scopeId === 'scope-auth' ? 'auth-team' : 'Primary',
-    depth: scopeId === 'scope-auth' ? 2 : 0,
-    tier: 'B',
-    state: 'open',
-    cost_usd: scopeId === 'scope-auth' ? 0.45 : 1.25,
-    vision_anchor: { title: 'Zero-trust auth v7' },
-    breadcrumbs: [
-      { scope_id: 'local-abc', label: 'Primary', depth: 0, attempt: 1, max_attempts: 1 },
-      { scope_id: 'scope-coord', label: 'Coordinator', depth: 1, attempt: 1, max_attempts: 1 },
-      { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2 }
-    ]
-  },
-  scopes_tree: [
-    { scope_id: 'local-abc', label: 'Primary', depth: 0, attempt: 1, max_attempts: 1, member_count: 1, active_count: 0 },
-    { scope_id: 'scope-coord', label: 'Coordinator', depth: 1, attempt: 1, max_attempts: 1, member_count: 3, active_count: 1 },
-    { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2, member_count: 2, active_count: 1 }
-  ],
-  overview: {
-    goal:
-      scopeId === 'scope-auth'
-        ? 'Ship OAuth token verification across API and middleware.'
-        : 'Deliver hermes-swarm v7.0 cockpit. Build Antigravity-parity 4-tab UI and verify cleanly.',
-    goal_title: scopeId === 'scope-auth' ? 'Ship OAuth token verification' : 'Deliver hermes-swarm v7.0 cockpit',
-    goal_subtitle:
-      scopeId === 'scope-auth'
-        ? 'Across API and middleware.'
-        : 'Build Antigravity-parity 4-tab UI and verify cleanly.',
-    vision_anchor: { title: 'Zero-trust auth v7' },
-    needs_you: true,
-    summary_progress: { done: 1, total: 2, active: 0, blocked: 1, review: 0, queued: 0 },
-    workstreams: [
+// 2. rich v7.1 Persistent-Teammates state fixture
+const makeState = (scopeId, { allRetired = false, needsYou = true, closed = false, internalOnly = false } = {}) => {
+  const effectiveNeedsYou = !closed && !internalOnly && needsYou
+  return {
+    ok: true,
+    v: 3,
+    root_swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
+    swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
+    active_scope: {
+      scope_id: scopeId || 'local-abc',
+      label: scopeId === 'scope-auth' ? 'auth-team' : 'Primary',
+      depth: scopeId === 'scope-auth' ? 2 : 0,
+      tier: 'B',
+      state: closed ? 'closed' : 'open',
+      cost_usd: scopeId === 'scope-auth' ? 0.45 : 1.25,
+      vision_anchor: { title: 'Zero-trust auth v7' },
+      breadcrumbs: [
+        { scope_id: 'local-abc', label: 'Primary', depth: 0, attempt: 1, max_attempts: 1 },
+        { scope_id: 'scope-coord', label: 'Coordinator', depth: 1, attempt: 1, max_attempts: 1 },
+        { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2 }
+      ]
+    },
+    scopes_tree: [
+      { scope_id: 'local-abc', label: 'Primary', depth: 0, attempt: 1, max_attempts: 1, member_count: 1, active_count: 0 },
+      { scope_id: 'scope-coord', label: 'Coordinator', depth: 1, attempt: 1, max_attempts: 1, member_count: 3, active_count: 1 },
+      { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2, member_count: 2, active_count: 1 }
+    ],
+    overview: {
+      goal:
+        scopeId === 'scope-auth'
+          ? 'Ship OAuth token verification across API and middleware.'
+          : 'Deliver hermes-swarm v7.1 cockpit. Build Antigravity-parity persistent teammates and verify cleanly.',
+      goal_title: scopeId === 'scope-auth' ? 'Ship OAuth token verification' : 'Deliver hermes-swarm v7.1 cockpit',
+      goal_subtitle:
+        scopeId === 'scope-auth'
+          ? 'Across API and middleware.'
+          : 'Build Antigravity-parity persistent teammates and verify cleanly.',
+      vision_anchor: { title: 'Zero-trust auth v7' },
+      needs_you: effectiveNeedsYou,
+      summary_progress: { done: 1, total: 3, active: 1, review: 0, waiting: 1, blocked: 0, queued: 0 },
+      workstreams: [
+        {
+          id: 'ws-auth',
+          title: 'Auth subsystem',
+          description: 'backend, cli',
+          state: 'active',
+          done: 1,
+          total: 2,
+          progress: 0.5,
+          scope_id: 'scope-auth',
+          is_child_scope: true,
+          member_sessions: ['rt-a', 'rt-cli'],
+          step_ids: [10],
+          deliverables_count: 1,
+          raw_evidence_count: 4
+        },
+        {
+          id: 'ws-docs',
+          title: 'Documentation & Polish',
+          description: 'docs-pass',
+          state: 'done',
+          done: 1,
+          total: 1,
+          progress: 1.0,
+          scope_id: 'local-abc',
+          is_child_scope: false,
+          member_sessions: ['rt-b'],
+          step_ids: [11],
+          deliverables_count: 0,
+          raw_evidence_count: 2
+        }
+      ],
+      team_preview: [
+        {
+          session: 'rt-coord',
+          name: 'coordinator',
+          role_profile: 'coordinator',
+          avatar_role: 'coordinator',
+          state: 'active',
+          last_message_preview: 'Coordinating Auth subsystem wave 2.',
+          last_seq: 42
+        }
+      ],
+      claims_summary: {
+        active: [{ item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }],
+        deliverables: [{ id: 7, name: 'auth-delta', type: 'delta', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10 }],
+        raw_evidence_count: 6
+      }
+    },
+    viewer: { session: 'rt-this-chat', unread: 2, is_primary: true },
+    status: { run_status: closed ? 'closed' : 'running', closed },
+    counts: { active: allRetired || closed ? 0 : 1, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 7 },
+    tree_counts: { scopes: 3, active: allRetired || closed ? 0 : 1, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 7 },
+    members: [
       {
-        id: 'ws-auth',
-        title: 'Auth subsystem',
-        description: 'backend, tester',
-        state: 'blocked',
-        done: 1,
-        total: 2,
-        progress: 0.5,
+        session: 'rt-a',
+        child: 'a',
         scope_id: 'scope-auth',
-        is_child_scope: true,
-        member_sessions: ['rt-a', 'rt-b'],
-        step_ids: [10],
-        deliverables_count: 1,
-        raw_evidence_count: 4
+        scope_label: 'auth-team',
+        name: 'backend',
+        role: 'backend',
+        kind: 'coder',
+        role_profile: 'coder',
+        avatar_role: 'coder',
+        group: allRetired ? 'retired' : 'team',
+        state: allRetired ? 'retired' : 'active',
+        display_state: allRetired ? 'retired' : 'working',
+        status: allRetired ? 'departed' : 'active',
+        objective: 'Implement OAuth verifier and token store',
+        model: 'gemini-4-hydrogen',
+        wake_count: 2,
+        tasks_done: 1,
+        tasks_total: 2,
+        task_history: [
+          { step_id: 10, name: 'auth-schema', status: 'done', attempt: 1 },
+          { step_id: 12, name: 'oauth-token', status: 'active', attempt: 1 }
+        ],
+        last_seq: 42,
+        last_message_preview: 'Implemented token check in src/auth.py.',
+        active_claims: ['src/auth.py'],
+        unread: 1,
+        last_seen_s: 4
       },
       {
-        id: 'ws-docs',
-        title: 'Documentation & Polish',
-        description: 'docs-pass',
-        state: 'done',
-        done: 1,
-        total: 1,
-        progress: 1.0,
-        scope_id: 'local-abc',
-        is_child_scope: false,
-        member_sessions: ['rt-c'],
-        step_ids: [11],
-        deliverables_count: 0,
-        raw_evidence_count: 2
-      }
-    ],
-    team_preview: [
+        session: 'rt-cli',
+        child: 'cli',
+        scope_id: 'scope-coord',
+        scope_label: 'Coordinator',
+        name: 'cli',
+        role: 'cli',
+        kind: 'coder',
+        role_profile: 'coder',
+        avatar_role: 'coder',
+        group: allRetired ? 'retired' : 'team',
+        state: allRetired ? 'retired' : 'waiting',
+        display_state: allRetired ? 'retired' : 'waiting_escalation',
+        waiting_on: allRetired ? '' : 'coordinator',
+        waiting_on_label: allRetired ? '' : 'coordinator',
+        status: allRetired ? 'departed' : 'waiting',
+        objective: 'Build pulse CLI commands and flags',
+        model: 'gemini-4-hydrogen',
+        wake_count: 3,
+        tasks_done: 2,
+        tasks_total: 3,
+        task_history: [
+          { step_id: 20, name: 'cli-core', status: 'done', attempt: 1 },
+          { step_id: 21, name: 'cli-filter', status: 'done', attempt: 2 },
+          { step_id: 22, name: 'cli-json', status: 'waiting', attempt: 1 }
+        ],
+        last_seq: 40,
+        last_message_preview: 'Waiting for schema confirmation from @coordinator.',
+        active_claims: [],
+        unread: 0,
+        last_seen_s: 25
+      },
       {
-        session: 'rt-coord',
-        name: 'coordinator',
-        role_profile: 'coordinator',
-        avatar_role: 'coordinator',
-        state: 'active',
-        last_message_preview: 'Approve token TTL in auth-team?',
-        last_seq: 41
+        session: 'rt-b',
+        child: 'b',
+        scope_id: 'scope-coord',
+        scope_label: 'Coordinator',
+        name: 'storage-conformance-engineer',
+        role: 'storage-conformance-engineer',
+        kind: 'verifier',
+        role_profile: 'verifier',
+        avatar_role: 'verifier',
+        group: 'retired',
+        state: 'retired',
+        display_state: 'retired',
+        status: 'departed',
+        objective: 'Verify storage schema and lease cleanup',
+        model: 'gemini-4-hydrogen',
+        wake_count: 1,
+        tasks_done: 1,
+        tasks_total: 1,
+        last_seq: 39,
+        last_message_preview: 'PASS: all storage conformance tests green.',
+        active_claims: [],
+        unread: 0,
+        last_seen_s: 61
       }
     ],
-    claims_summary: {
-      active: [{ item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }],
-      deliverables: [{ id: 7, name: 'auth-delta', type: 'delta', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10 }],
-      raw_evidence_count: 6
-    }
-  },
-  viewer: { session: 'rt-this-chat', unread: 2, is_primary: true },
-  status: { run_status: 'running', closed: false },
-  counts: { active: allRetired ? 0 : 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 7 },
-  tree_counts: { scopes: 3, active: allRetired ? 0 : 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 7 },
-  members: [
-    {
-      session: 'rt-a',
-      child: 'a',
-      scope_id: 'scope-auth',
-      scope_label: 'auth-team',
-      name: 'backend',
-      role: 'backend',
-      kind: 'coder',
-      role_profile: 'coder',
-      avatar_role: 'coder',
-      group: allRetired ? 'retired' : 'team',
-      state: allRetired ? 'retired' : 'active',
-      status: allRetired ? 'departed' : 'active',
-      objective: 'Implement OAuth verifier and token store',
-      model: 'gemini-4-hydrogen',
-      last_seq: 42,
-      last_message_preview: 'Implemented token check in src/auth.py.',
-      active_claims: ['src/auth.py'],
-      unread: 1,
-      last_seen_s: 4
-    },
-    {
-      session: 'rt-b',
-      child: 'b',
-      scope_id: 'scope-coord',
-      scope_label: 'Coordinator',
-      name: 'storage-conformance-engineer',
-      role: 'storage-conformance-engineer',
-      kind: 'verifier',
-      role_profile: 'verifier',
-      avatar_role: 'verifier',
-      group: 'retired',
-      state: 'retired',
-      status: 'departed',
-      objective: 'Verify storage schema and lease cleanup',
-      model: 'gemini-4-hydrogen',
-      last_seq: 39,
-      last_message_preview: 'PASS: all storage conformance tests green.',
-      active_claims: [],
-      unread: 0,
-      last_seen_s: 61
-    }
-  ],
-  steps: [
-    {
-      id: 10,
-      step_id: 10,
-      scope_id: scopeId === 'all' ? 'scope-coord' : (scopeId || 'local-abc'),
-      scope_label: 'Coordinator',
-      name: 'auth-team',
-      role: 'auth-team',
-      role_profile: 'coordinator',
-      state: 'waiting',
-      status: 'waiting',
-      attempt: 2,
-      max_attempts: 2,
-      gate: 'verdict',
-      child_scope_id: 'scope-auth',
-      sub_progress: { done: 1, total: 2, attempt: 2, max_attempts: 2, frozen: true, cost_usd: 0.45 },
-      sub_steps: [
-        { id: 101, name: 'design-auth', role_profile: 'coder', status: 'done', attempt: 1, max_attempts: 2 },
-        { id: 102, name: 'verify-auth', role_profile: 'verifier', status: 'waiting', attempt: 2, max_attempts: 2 }
-      ]
-    },
-    {
-      id: 11,
-      step_id: 11,
-      scope_id: scopeId === 'all' ? 'scope-auth' : (scopeId || 'local-abc'),
-      scope_label: 'auth-team',
-      name: 'docs-pass',
-      role: 'docs-pass',
-      role_profile: 'documenter',
-      state: 'done',
-      status: 'done',
-      attempt: 1,
-      max_attempts: 2,
-      gate: ''
-    }
-  ],
-  messages: [
-    {
-      seq: 41,
-      scope_id: 'scope-coord',
-      scope_label: 'Coordinator',
-      sender: 'coordinator',
-      sender_session: 'rt-coord',
-      sender_name: 'coordinator',
-      sender_label: 'coordinator',
-      to_session: 'rt-this-chat',
-      to_label: 'primary',
-      kind: 'need_decision',
-      channel: 'auth',
-      ts: 1796594543,
-      body: 'Approve **token TTL** in `src/auth.py`?\n- Keep 15m default\n- Refresh on `verify`'
-    },
-    {
-      seq: 42,
-      scope_id: 'scope-auth',
-      scope_label: 'auth-team',
-      sender: 'backend',
-      sender_session: 'rt-a',
-      sender_name: 'backend',
-      sender_label: 'backend',
-      to_session: 'rt-coord',
-      to_label: 'coordinator',
-      kind: 'info',
-      channel: 'main',
-      ts: 1796595543,
-      body: 'Long report '.repeat(60)
-    }
-  ],
-  claims: [
-    { item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }
-  ],
-  artifacts: [
-    { id: 7, name: 'auth-delta', type: 'delta', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10, git_tree_sha: 'deadbeef1234' },
-    { id: 8, name: 'evidence:deadbeef', type: 'evidence', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10 }
-  ],
-  awaiting: {
-    steps: 1,
-    escalations: 1,
-    needs_you: true,
-    total: 2,
-    escalations_resolved: [
-      { seq: 41, sender_label: 'coordinator', to_label: 'primary', summary: 'Approve token TTL in src/auth.py?' }
-    ]
-  },
-  graph: {
-    center: { id: 'rt-coord', session: 'rt-coord', label: 'Coordinator', avatar_role: 'coordinator', done: 1, total: 2, state: 'waiting' },
-    clusters: [
-      { id: 'ws-auth', title: 'Auth subsystem', state: 'blocked', done: 1, total: 2, scope_id: 'scope-auth', member_ids: ['rt-a', 'rt-b'], step_ids: [10] },
-      { id: 'ws-docs', title: 'Documentation & Polish', state: 'done', done: 1, total: 1, scope_id: 'local-abc', member_ids: [], step_ids: [11] }
+    steps: [
+      {
+        id: 10,
+        step_id: 10,
+        scope_id: scopeId === 'all' ? 'scope-coord' : (scopeId || 'local-abc'),
+        scope_label: 'Coordinator',
+        name: 'auth-team',
+        role: 'auth-team',
+        role_profile: 'coordinator',
+        state: 'waiting',
+        status: 'waiting',
+        attempt: 2,
+        max_attempts: 2,
+        gate: 'verdict',
+        child_scope_id: 'scope-auth',
+        sub_progress: { done: 1, total: 2, attempt: 2, max_attempts: 2, frozen: true, cost_usd: 0.45 },
+        sub_steps: [
+          { id: 101, name: 'design-auth', role_profile: 'coder', status: 'done', attempt: 1, max_attempts: 2 },
+          { id: 102, name: 'verify-auth', role_profile: 'verifier', status: 'waiting', attempt: 2, max_attempts: 2 }
+        ]
+      },
+      {
+        id: 11,
+        step_id: 11,
+        scope_id: scopeId === 'all' ? 'scope-auth' : (scopeId || 'local-abc'),
+        scope_label: 'auth-team',
+        name: 'docs-pass',
+        role: 'docs-pass',
+        role_profile: 'documenter',
+        state: 'done',
+        status: 'done',
+        attempt: 1,
+        max_attempts: 2,
+        gate: ''
+      }
     ],
-    nodes: [
-      { id: 'rt-a', session: 'rt-a', label: 'backend', role_profile: 'coder', avatar_role: 'coder', cluster_id: 'ws-auth', state: 'active', final_step_state: 'active', retired: false, started_ts: 1796594000, ended_ts: 0, last_seq: 42 },
-      { id: 'rt-b', session: 'rt-b', label: 'storage-conformance-engineer', role_profile: 'verifier', avatar_role: 'verifier', cluster_id: 'ws-auth', state: 'retired', final_step_state: 'done', retired: true, started_ts: 1796593800, ended_ts: 1796594300, last_seq: 39 }
+    messages: [
+      {
+        seq: 40,
+        scope_id: 'scope-coord',
+        scope_label: 'Coordinator',
+        sender: 'cli',
+        sender_session: 'rt-cli',
+        sender_name: 'cli',
+        sender_label: 'cli',
+        to_session: 'rt-coord',
+        to_label: 'coordinator',
+        kind: 'need_decision',
+        audience: 'coordinator',
+        channel: 'main',
+        ts: 1796594400,
+        body: 'Confirm `--json` schema field name?'
+      },
+      {
+        seq: 41,
+        scope_id: 'scope-coord',
+        scope_label: 'Coordinator',
+        sender: 'primary',
+        sender_session: 'rt-this-chat',
+        sender_name: 'primary',
+        sender_label: 'primary',
+        to_session: 'human',
+        to_label: 'human',
+        kind: 'need_decision',
+        audience: 'human',
+        channel: 'auth',
+        ts: 1796594543,
+        body: 'Approve **token TTL** in `src/auth.py`?\n- Keep 15m default\n- Refresh on `verify`'
+      },
+      {
+        seq: 42,
+        scope_id: 'scope-auth',
+        scope_label: 'auth-team',
+        sender: 'backend',
+        sender_session: 'rt-a',
+        sender_name: 'backend',
+        sender_label: 'backend',
+        to_session: 'rt-coord',
+        to_label: 'coordinator',
+        kind: 'steer',
+        woke_recipient: true,
+        channel: 'main',
+        ts: 1796595543,
+        body: 'Long report '.repeat(60)
+      }
     ],
-    edges: [
-      { from_id: 'rt-coord', to_id: 'rt-this-chat', kind: 'need_decision', count: 1, last_seq: 41 },
-      { from_id: 'rt-a', to_id: 'rt-coord', kind: 'info', count: 1, last_seq: 42 }
+    claims: [
+      { item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }
     ],
-    timeline: {
-      total_posts: 2,
-      start_ts: 1796594543,
-      end_ts: 1796595543,
-      span_seconds: 1000,
-      events: [
-        { seq: 41, ts: 1796594543, from_id: 'rt-coord', from_label: 'coordinator', to_id: 'rt-this-chat', to_label: 'primary', kind: 'need_decision', step_id: 10, summary: 'Approve token TTL?' },
-        { seq: 42, ts: 1796595543, from_id: 'rt-a', from_label: 'backend', to_id: 'rt-coord', to_label: 'coordinator', kind: 'info', step_id: 10, summary: 'Implemented token check.' }
-      ]
-    }
-  },
-  metrics: { steps: { done: 1, total: 2 }, unverified_completion_rate: 0, redundant_work_rate: 0.5 },
-  head_seq: 42
-})
+    artifacts: [
+      { id: 7, name: 'auth-delta', type: 'delta', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10, git_tree_sha: 'deadbeef1234' },
+      { id: 8, name: 'evidence:deadbeef', type: 'evidence', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10 }
+    ],
+    awaiting: {
+      steps: 1,
+      escalations: effectiveNeedsYou ? 1 : 0,
+      needs_you: effectiveNeedsYou,
+      total: effectiveNeedsYou ? 1 : 0,
+      human_escalations: effectiveNeedsYou
+        ? [{ seq: 41, sender_label: 'primary', to_label: 'human', summary: 'Approve token TTL in src/auth.py?', audience: 'human' }]
+        : [],
+      internal_escalations: closed
+        ? []
+        : [{ seq: 40, scope_id: 'scope-coord', sender_label: 'cli', waiting_on: 'coordinator', waiting_on_label: 'coordinator', summary: 'Confirm --json schema field name?', audience: 'coordinator' }],
+      escalations_resolved: []
+    },
+    graph: {
+      center: { id: 'rt-coord', session: 'rt-coord', label: 'Coordinator', avatar_role: 'coordinator', done: 1, total: 2, state: 'active' },
+      clusters: [
+        { id: 'ws-auth', title: 'Auth subsystem', state: 'active', done: 1, total: 2, scope_id: 'scope-auth', member_ids: ['rt-a', 'rt-cli', 'rt-b'], step_ids: [10] },
+        { id: 'ws-docs', title: 'Documentation & Polish', state: 'done', done: 1, total: 1, scope_id: 'local-abc', member_ids: [], step_ids: [11] }
+      ],
+      nodes: [
+        { id: 'rt-this-chat', session: 'rt-this-chat', label: 'primary', role_profile: 'primary', avatar_role: 'lead', cluster_id: '__authority__', is_authority: true, state: 'active', retired: false, started_ts: 1796593700, last_seq: 41 },
+        { id: 'rt-a', session: 'rt-a', label: 'backend', role_profile: 'coder', avatar_role: 'coder', cluster_id: 'ws-auth', state: 'active', final_step_state: 'active', retired: false, wake_count: 2, started_ts: 1796594000, ended_ts: null, retired_ts: null, last_seq: 42 },
+        { id: 'rt-cli', session: 'rt-cli', label: 'cli', role_profile: 'coder', avatar_role: 'coder', cluster_id: 'ws-auth', state: 'waiting', waiting_on: 'coordinator', final_step_state: 'waiting', retired: false, wake_count: 3, started_ts: 1796593900, ended_ts: null, retired_ts: null, last_seq: 40 },
+        { id: 'rt-b', session: 'rt-b', label: 'storage-conformance-engineer', role_profile: 'verifier', avatar_role: 'verifier', cluster_id: 'ws-auth', state: 'retired', final_step_state: 'done', retired: true, wake_count: 1, started_ts: 1796593800, ended_ts: 1796594300, retired_ts: 1796594300, last_seq: 39 }
+      ],
+      edges: [
+        { from_id: 'rt-this-chat', to_id: 'rt-coord', kind: 'steer', count: 2, last_seq: 41 },
+        { from_id: 'rt-cli', to_id: 'rt-coord', kind: 'need_decision', count: 1, last_seq: 40 },
+        { from_id: 'rt-a', to_id: 'rt-cli', kind: 'info', count: 1, last_seq: 42 }
+      ],
+      timeline: {
+        total_posts: 3,
+        start_ts: 1796594400,
+        end_ts: 1796595543,
+        span_seconds: 1143,
+        events: [
+          { seq: 40, ts: 1796594400, from_id: 'rt-cli', from_label: 'cli', to_id: 'rt-coord', to_label: 'coordinator', to_ids: ['rt-coord'], to_labels: ['coordinator'], kind: 'need_decision', audience: 'coordinator', step_id: 10, summary: 'Confirm --json schema?' },
+          { seq: 41, ts: 1796594543, from_id: 'rt-this-chat', from_label: 'primary', to_id: 'rt-coord', to_label: 'coordinator', to_ids: ['rt-coord'], to_labels: ['coordinator'], kind: 'steer', audience: '', step_id: 10, summary: 'Proceed with OAuth' },
+          { seq: 42, ts: 1796595543, from_id: 'rt-a', from_label: 'backend', to_id: 'rt-cli', to_label: 'cli', to_ids: ['rt-cli', 'rt-b'], to_labels: ['cli', 'docs'], kind: 'info', audience: '', step_id: 10, summary: 'Token check ready.' }
+        ]
+      }
+    },
+    metrics: { steps: { done: 1, total: 2 }, unverified_completion_rate: 0, redundant_work_rate: 0.5 },
+    head_seq: 42
+  }
+}
 
 const telemetryFixture = {
   ok: true,
@@ -444,19 +523,29 @@ const telemetryFixture = {
 let stateOpts = {}
 queryHandler = ({ queryKey }) => {
   if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  if (queryKey[1] === 'lane') return { data: { ok: true, items: [{ id: 1, role: 'assistant', text: 'Ready to implement.' }] }, isError: false }
   const requestedScope = queryKey[3] || ''
   return { data: makeState(requestedScope, stateOpts), isError: false }
 }
 
-// 3. Collapsed band
-const collapsed = renderToStaticMarkup(h(surface, { ctx }))
-check('a room draws the band', collapsed.includes('hsw-band'), collapsed.slice(0, 80))
-check('the band names the room', collapsed.includes('466b3c0d'))
-check('the band counts active/total', collapsed.includes('2/6 active'), collapsed.slice(0, 300))
-check('the band shows unread and needs_you badge', collapsed.includes('hsw-pill') && collapsed.includes('Needs you'))
-check('collapsed by default (no panel)', !collapsed.includes('class="hsw-panel"'))
+// 3. Collapsed band — human-only Needs you vs internal-only suppression vs closed
+const collapsedHuman = renderToStaticMarkup(h(surface, { ctx }))
+check('a room draws the band', collapsedHuman.includes('hsw-band'), collapsedHuman.slice(0, 80))
+check('the band names the room', collapsedHuman.includes('466b3c0d'))
+check('the band counts active/total', collapsedHuman.includes('1/6 active'), collapsedHuman.slice(0, 300))
+check('the band shows unread and human Needs you badge', collapsedHuman.includes('hsw-pill') && collapsedHuman.includes('Needs you'))
+check('collapsed by default (no panel)', !collapsedHuman.includes('class="hsw-panel"'))
 
-// 4. Expanded -> Overview tab (default) + Auto All-Scopes + Full Scope Tree Bar
+stateOpts = { internalOnly: true }
+const collapsedInternal = renderToStaticMarkup(h(surface, { ctx }))
+check('Band suppresses Needs you and hourglass when only internal escalations exist', !collapsedInternal.includes('Needs you') && !collapsedInternal.includes('⏳'))
+
+stateOpts = { closed: true }
+const collapsedClosed = renderToStaticMarkup(h(surface, { ctx }))
+check('Band suppresses Needs you and shows closed on closed swarm', collapsedClosed.includes('closed') && !collapsedClosed.includes('Needs you') && !collapsedClosed.includes('⏳'))
+stateOpts = {}
+
+// 4. Expanded -> Overview tab (Human-only NeedsYouBanner + calm internal handoff strip + closed suppression)
 recordedRestCalls.length = 0
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
 const expandedOverview = renderToStaticMarkup(h(surface, { ctx }))
@@ -470,10 +559,11 @@ check(
     !expandedOverview.includes('>Inbox<') &&
     !expandedOverview.includes('>Claims<')
 )
-check('Footer renders tree-wide agent counts, cost, cache & head seq', expandedOverview.includes('2/6 agents') && expandedOverview.includes('$1.25') && expandedOverview.includes('60% cached') && expandedOverview.includes('seq 42'))
-check('Overview renders needs_you banner with resolved @coordinator #41', expandedOverview.includes('hsw-needs-you') && expandedOverview.includes('Needs your decision') && expandedOverview.includes('@coordinator') && expandedOverview.includes('#41'))
-check('Overview renders GOAL card + vision anchor chip', expandedOverview.includes('GOAL') && expandedOverview.includes('Deliver hermes-swarm v7.0 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
-check('Overview renders collapsible X of Y tasks done bar + file locks badge', expandedOverview.includes('hsw-tasks-bar') && expandedOverview.includes('1 of 2 tasks done') && expandedOverview.includes('1 file lock'))
+check('Footer renders tree-wide agent counts, cost, cache & head seq', expandedOverview.includes('1/6 agents') && expandedOverview.includes('$1.25') && expandedOverview.includes('60% cached') && expandedOverview.includes('seq 42'))
+check('Overview renders human-only needs_you banner with @primary #41', expandedOverview.includes('hsw-needs-you') && expandedOverview.includes('Needs your decision') && expandedOverview.includes('@primary') && expandedOverview.includes('#41'))
+check('Overview renders calm internal handoff strip (Waiting on @coordinator · #40)', expandedOverview.includes('hsw-handoff-strip') && expandedOverview.includes('Waiting on @coordinator') && expandedOverview.includes('#40'))
+check('Overview renders GOAL card + vision anchor chip', expandedOverview.includes('GOAL') && expandedOverview.includes('Deliver hermes-swarm v7.1 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
+check('Overview renders collapsible X of Y tasks done bar + file locks badge', expandedOverview.includes('hsw-tasks-bar') && expandedOverview.includes('1 of 3 tasks done') && expandedOverview.includes('1 file lock'))
 check('Overview renders grouped workstreams with progress bars', expandedOverview.includes('Auth subsystem') && expandedOverview.includes('Documentation &amp; Polish') && expandedOverview.includes('hsw-prog-fill') && expandedOverview.includes('1/2'))
 check('Overview omits bogus Open scope on top-level cards', !expandedOverview.includes('Open scope'))
 check('Overview hides raw evidence:deadbeef hash list by default', !expandedOverview.includes('evidence:deadbeef'))
@@ -488,6 +578,15 @@ check('Scope Tree Bar renders All Scopes + Primary -> Coordinator -> auth-team [
   expandedOverview.includes('(1/3)')
 )
 
+stateOpts = { internalOnly: true }
+const overviewInternalOnly = renderToStaticMarkup(h(surface, { ctx }))
+check('Overview suppresses NeedsYouBanner when only internal escalations exist, keeping calm strip', !overviewInternalOnly.includes('hsw-needs-you') && overviewInternalOnly.includes('hsw-handoff-strip') && overviewInternalOnly.includes('Waiting on @coordinator'))
+
+stateOpts = { closed: true }
+const overviewClosed = renderToStaticMarkup(h(surface, { ctx }))
+check('Overview suppresses both NeedsYouBanner and handoff strip when swarm is closed', !overviewClosed.includes('hsw-needs-you') && !overviewClosed.includes('hsw-handoff-strip'))
+stateOpts = {}
+
 // 5. Scope breadcrumb switching triggers scope_id query param on /state and updates view
 recordedRestCalls.length = 0
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: { 'stored-this-chat': 'scope-auth' }, openSteps: {} }
@@ -498,18 +597,22 @@ check('scoped view renders child scope goal', scopedOverview.includes('Ship OAut
 // 6. Board tab
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'board' }, scopeId: {}, openSteps: {} }
 const boardHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Board tab renders resolved @coordinator -> @primary and #41', boardHtml.includes('@coordinator') && boardHtml.includes('→ @primary') && boardHtml.includes('#41'))
+check('Board tab renders resolved @primary -> @human, #41 and woke badge', boardHtml.includes('@primary') && boardHtml.includes('→ @human') && boardHtml.includes('#41') && boardHtml.includes('is-kind-woke'))
 check('Board tab renders safe markdown (bold, code, bullet list)', boardHtml.includes('hsw-md-bold') && boardHtml.includes('hsw-md-code') && boardHtml.includes('hsw-md-list'))
 check('Board tab renders dark custom filter button & zero <select>', boardHtml.includes('hsw-filter-btn') && !/<select[\s>]/i.test(boardHtml))
 check('Board tab renders explicit Show full message & Reply controls', boardHtml.includes('Show full message') && boardHtml.includes('>Reply<'))
 
-// 7. Members tab (TEAM + RETIRED, plus auto-expand RETIRED when TEAM empty)
+// 7. Members tab (TEAM + RETIRED, 6 calm states, multi-wave pills, auto-expand RETIRED when TEAM empty)
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
 const membersHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Members tab renders TEAM and RETIRED sections with full @backend name, model, #seq & claim pill',
+check('Members tab renders TEAM + RETIRED with Working pulse, multi-wave tasks/wake pills, Waiting on @coordinator & claim pill',
   membersHtml.includes('TEAM') &&
   membersHtml.includes('RETIRED') &&
   membersHtml.includes('@backend') &&
+  membersHtml.includes('hsw-dot-pulse') &&
+  membersHtml.includes('1/2 tasks') &&
+  membersHtml.includes('×2') &&
+  membersHtml.includes('Waiting on @coordinator') &&
   membersHtml.includes('gemini-4-hydrogen') &&
   membersHtml.includes('#42') &&
   membersHtml.includes('src/auth.py') &&
@@ -520,20 +623,82 @@ const retiredOnlyHtml = renderToStaticMarkup(h(surface, { ctx }))
 check('Members tab auto-expands RETIRED when TEAM is empty', retiredOnlyHtml.includes('@storage-conformance-engineer') && retiredOnlyHtml.includes('PASS: all storage conformance tests green.'))
 stateOpts = {}
 
-// 8. Graph tab
+// 7b. LaneDetail Drawer: Wake & Send (parked), Steer (working), Retire button, multi-task strip, and read-only archived bar
+const tFn = (key, ...args) => {
+  const walk = src => key.split('.').reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), globalThis.__HSW_BUNDLES.en)
+  const val = walk()
+  return typeof val === 'function' ? String(val(...args)) : typeof val === 'string' ? val : key
+}
+const sampleState = makeState('all')
+const parkedMember = { ...sampleState.members[1], display_state: 'waiting', waiting_on: '', waiting_on_label: '' }
+const activeMember = sampleState.members[0]
+const retiredMember = sampleState.members[2]
+
+const drawerParked = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: parkedMember, telemetry: { calls: 4, proc: 1200 }, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('LaneDetail for parked teammate renders Wake & Send, Retire button & multi-task strip',
+  drawerParked.includes('Wake &amp; Send') &&
+  drawerParked.includes('Wake @cli with a task or follow-up') &&
+  drawerParked.includes('>Retire<') &&
+  drawerParked.includes('Tasks (2/3)') &&
+  drawerParked.includes('hsw-dot-parked')
+)
+
+const drawerActive = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: activeMember, telemetry: { calls: 4, proc: 1200 }, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('LaneDetail for working teammate renders Steer, live pulse dot & Retire button',
+  drawerActive.includes('>Steer<') &&
+  drawerActive.includes('delivers mid-turn') &&
+  drawerActive.includes('>Retire<') &&
+  drawerActive.includes('hsw-dot-pulse')
+)
+
+const drawerRetired = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: retiredMember, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('LaneDetail for retired teammate renders calm archived bar and hides Retire button',
+  drawerRetired.includes('is retired — archived transcript') && !drawerRetired.includes('>Retire<')
+)
+
+const drawerClosed = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: parkedMember, telemetry: {}, closed: true, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('LaneDetail on closed swarm renders read-only closed bar and hides Retire button',
+  drawerClosed.includes('Swarm closed — read-only') && !drawerClosed.includes('>Retire<')
+)
+
+// 8. Graph tab (Hive mode + Mentions mode)
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'graph' }, scopeId: {}, openSteps: {} }
 const graphHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Graph tab renders Hive SVG, hexagons, avatars, scrubber & legend',
+check('Graph tab renders Hive SVG, working/wait/retired dots, wake count, scrubber & legend',
   graphHtml.includes('<svg') &&
   graphHtml.includes('hsw-hive-svg') &&
   graphHtml.includes('hsw-hex') &&
   graphHtml.includes('Auth subsystem') &&
+  graphHtml.includes('hsw-hex-dot is-working') &&
+  graphHtml.includes('hsw-hex-dot is-wait') &&
+  graphHtml.includes('hsw-hex-dot is-retired') &&
+  graphHtml.includes('hsw-hex-wake') &&
   graphHtml.includes('hsw-scrubber-track') &&
-  graphHtml.includes('2 posts over') &&
+  graphHtml.includes('3 posts over') &&
   graphHtml.includes('Hive') &&
   graphHtml.includes('Mentions') &&
   graphHtml.includes('Tasks done') &&
   graphHtml.includes('Waiting on')
+)
+
+const mentionsHtml = renderToStaticMarkup(h(GraphTab, {
+  state: sampleState, initialMode: 'mentions', onSelectMember: () => {}, onOpenBoardSeq: () => {}, onSelectWorkstream: () => {}, t: tFn
+}))
+check('Graph Mentions mode renders primary authority node, x2 edge badge & multi-mention fan-out callout',
+  mentionsHtml.includes('hsw-mentions-svg') &&
+  mentionsHtml.includes('is-authority') &&
+  mentionsHtml.includes('primary') &&
+  mentionsHtml.includes('hsw-edge-badge') &&
+  mentionsHtml.includes('×2') &&
+  mentionsHtml.includes('@backend → @cli, @docs')
 )
 
 // 9. CSS stylesheet & token checks

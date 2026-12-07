@@ -127,6 +127,14 @@ def _gate_label(requires_verdict: Any, evidence_cmd: Any) -> str:
     return " + ".join(parts)
 
 
+def _table_columns(conn: Any, table: str) -> set[str]:
+    """Return column names for ``table`` safely on read-only connections."""
+    try:
+        return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except Exception:
+        return set()
+
+
 def _viewer_belongs_to_root(conn: Any, root_swarm_id: str, viewer: str) -> bool:
     if not root_swarm_id or not viewer:
         return False
@@ -136,10 +144,13 @@ def _viewer_belongs_to_root(conn: Any, root_swarm_id: str, viewer: str) -> bool:
     ).fetchone()
     if row is not None:
         return True
+    has_tip = "tip_session_id" in _table_columns(conn, "roster")
+    tip_clause = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
+    params: tuple[Any, ...] = (root_swarm_id, viewer, viewer) if has_tip else (root_swarm_id, viewer)
     row = conn.execute(
-        "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-        "WHERE s.root_swarm_id=? AND r.child_session=? LIMIT 1",
-        (root_swarm_id, viewer),
+        f"SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+        f"WHERE s.root_swarm_id=? AND (r.child_session=?{tip_clause}) LIMIT 1",
+        params,
     ).fetchone()
     return row is not None
 
@@ -231,13 +242,27 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     for r in scope_rows:
         h.update(f"sc:{r[0]}:{r[1]}:{r[2]}:{len(str(r[3]))}:{len(str(r[4]))}:{len(str(r[5]))}|".encode("utf-8"))
 
-    msg_row = conn.execute(
-        f"SELECT COUNT(*), COALESCE(MAX(id),0) FROM messages WHERE scope_id IN ({marks})",
-        scope_ids,
-    ).fetchone()
-    msg_cnt = int(msg_row[0]) if msg_row else 0
-    msg_max = int(msg_row[1]) if msg_row else 0
-    h.update(f"msg:{msg_cnt}:{msg_max}|".encode("utf-8"))
+    msg_cols = _table_columns(conn, "messages")
+    if "resolved_ts" in msg_cols:
+        msg_row = conn.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(id),0), "
+            f"COALESCE(SUM(CASE WHEN resolved_ts IS NOT NULL THEN 1 ELSE 0 END),0), "
+            f"COALESCE(MAX(resolved_ts),0) FROM messages WHERE scope_id IN ({marks})",
+            scope_ids,
+        ).fetchone()
+        msg_cnt = int(msg_row[0]) if msg_row else 0
+        msg_max = int(msg_row[1]) if msg_row else 0
+        msg_res_cnt = int(msg_row[2]) if msg_row else 0
+        msg_res_max = msg_row[3] if msg_row else 0
+        h.update(f"msg:{msg_cnt}:{msg_max}:{msg_res_cnt}:{msg_res_max}|".encode("utf-8"))
+    else:
+        msg_row = conn.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(id),0) FROM messages WHERE scope_id IN ({marks})",
+            scope_ids,
+        ).fetchone()
+        msg_cnt = int(msg_row[0]) if msg_row else 0
+        msg_max = int(msg_row[1]) if msg_row else 0
+        h.update(f"msg:{msg_cnt}:{msg_max}|".encode("utf-8"))
 
     for r in conn.execute(
         f"SELECT step_id, status, attempt, max_attempts, COALESCE(child_session,''), "
@@ -247,12 +272,17 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     ):
         h.update(f"st:{r[0]}:{r[1]}:{r[2]}:{r[3]}:{r[4]}:{r[5]}:{r[6]}:{len(str(r[7]))}|".encode("utf-8"))
 
+    roster_cols = _table_columns(conn, "roster")
+    wake_expr = "COALESCE(wake_count,0)" if "wake_count" in roster_cols else "0"
+    tip_expr = "COALESCE(tip_session_id,'')" if "tip_session_id" in roster_cols else "''"
+    turn_end_expr = "COALESCE(last_turn_end_ts,0)" if "last_turn_end_ts" in roster_cols else "0"
     for r in conn.execute(
-        f"SELECT scope_id, child_session, state, COALESCE(last_seen_ts,0), COALESCE(stopped_ts,0) "
+        f"SELECT scope_id, child_session, state, COALESCE(last_seen_ts,0), COALESCE(stopped_ts,0), "
+        f"{wake_expr}, {tip_expr}, {turn_end_expr} "
         f"FROM roster WHERE scope_id IN ({marks}) ORDER BY scope_id ASC, child_session ASC",
         scope_ids,
     ):
-        h.update(f"ro:{r[0]}:{r[1]}:{r[2]}:{r[3]}:{r[4]}|".encode("utf-8"))
+        h.update(f"ro:{r[0]}:{r[1]}:{r[2]}:{r[3]}:{r[4]}:{r[5]}:{r[6]}:{r[7]}|".encode("utf-8"))
 
     for r in conn.execute(
         f"SELECT scope_id, item, holder_session, lease_gen, expires_ts, COALESCE(heartbeat_ts,0), ts "
@@ -398,16 +428,31 @@ def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
     return "other", "Other"
 
 
+def _step_is_frozen(step: dict[str, Any]) -> bool:
+    esc = step.get("escalation")
+    if esc is None and step.get("escalation_json"):
+        esc = _json_load(step.get("escalation_json"), None)
+    if isinstance(esc, dict) and esc.get("frozen") and str(step.get("status") or "").lower() not in ("done", "skipped"):
+        return True
+    sub = step.get("sub_progress")
+    if isinstance(sub, dict) and sub.get("frozen"):
+        return True
+    return False
+
+
 def _aggregate_ws_state(ws_steps: list[dict[str, Any]]) -> str:
     if not ws_steps:
         return "queued"
-    if any(str(s.get("status") or "") in ("waiting", "failed") for s in ws_steps):
+    mapped = [_step_to_overview_state(s) for s in ws_steps]
+    if "blocked" in mapped:
         return "blocked"
-    if any(str(s.get("status") or "") == "active" and str(s.get("role_profile") or "").lower() == "verifier" for s in ws_steps):
+    if "review" in mapped:
         return "review"
-    if any(str(s.get("status") or "") == "active" for s in ws_steps):
+    if "active" in mapped:
         return "active"
-    if all(str(s.get("status") or "") in ("done", "skipped") for s in ws_steps):
+    if "waiting" in mapped:
+        return "waiting"
+    if all(st == "done" for st in mapped):
         return "done"
     return "queued"
 
@@ -480,8 +525,16 @@ def _step_to_overview_state(step: dict[str, Any], has_evidence: bool = False) ->
     raw = str(step.get("status") or "pending").lower()
     if raw in ("done", "skipped"):
         return "done"
-    if raw in ("waiting", "failed"):
+    if raw == "failed" or _step_is_frozen(step):
         return "blocked"
+    if raw == "waiting":
+        esc = step.get("escalation")
+        if esc is None and step.get("escalation_json"):
+            esc = _json_load(step.get("escalation_json"), None)
+        has_open_esc = isinstance(esc, dict) and str(esc.get("state") or "").lower() == "open"
+        if step.get("requires_verdict") and not has_open_esc:
+            return "review"
+        return "waiting"
     if raw == "active":
         profile = str(step.get("role_profile") or "").lower()
         if profile == "verifier" or (step.get("requires_verdict") and has_evidence):
@@ -494,8 +547,10 @@ def _normalize_thread_state(raw: str) -> str:
     s = str(raw or "").strip().lower()
     if s in ("done", "closed", "completed", "skipped"):
         return "done"
-    if s in ("blocked", "waiting", "failed"):
+    if s in ("blocked", "failed", "frozen", "error"):
         return "blocked"
+    if s in ("waiting", "idle", "sleeping", "waiting_escalation"):
+        return "waiting"
     if s in ("review", "verifying"):
         return "review"
     if s in ("active", "running", "in_progress"):
@@ -742,9 +797,15 @@ def state_payload(
 
     role_label_by_session: dict[str, str] = {}
     role_profile_by_session: dict[str, str] = {}
+    tip_to_canonical: dict[str, str] = {}
+    roster_cols = _table_columns(conn, "roster")
+    tip_col = "tip_session_id" if "tip_session_id" in roster_cols else "'' AS tip_session_id"
+    wake_col = "wake_count" if "wake_count" in roster_cols else "0 AS wake_count"
+    turn_end_col = "last_turn_end_ts" if "last_turn_end_ts" in roster_cols else "NULL AS last_turn_end_ts"
     all_roster_rows = conn.execute(
         f"SELECT scope_id, child_session, subagent_id, role_name, role_profile, parent_session, "
-        f"model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts, stopped_ts "
+        f"model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts, stopped_ts, "
+        f"{tip_col}, {wake_col}, {turn_end_col} "
         f"FROM roster WHERE scope_id IN ({marks}) ORDER BY started_ts ASC",
         all_scope_ids,
     ).fetchall()
@@ -760,6 +821,7 @@ def state_payload(
 
     for rr in all_roster_rows:
         cs = str(rr["child_session"] or "").strip()
+        tip = str(rr["tip_session_id"] or "").strip()
         rn = str(rr["role_name"] or "").strip()
         prof = str(rr["role_profile"] or "").strip()
         if cs and rn:
@@ -768,6 +830,12 @@ def state_payload(
             role_label_by_session[cs] = _short(cs)
         if cs and prof:
             role_profile_by_session[cs] = prof
+        if tip and cs and tip != cs:
+            tip_to_canonical[tip] = cs
+            if cs in role_label_by_session:
+                role_label_by_session[tip] = role_label_by_session[cs]
+            if cs in role_profile_by_session:
+                role_profile_by_session[tip] = role_profile_by_session[cs]
 
     coord_child_session = ""
     for rr in all_roster_rows:
@@ -799,6 +867,8 @@ def state_payload(
 
     def _resolve_identity(session_id: str, fallback_name: str = "") -> tuple[str, str]:
         sid = str(session_id or "").strip()
+        if sid in tip_to_canonical:
+            sid = tip_to_canonical[sid]
         fb = str(fallback_name or "").strip()
         # Normalize 'lead' / 'coordinator' sender alias posted by root owner
         if sid == "coordinator" and fb.lower() == "lead" and has_distinct_coord and root_owner:
@@ -835,7 +905,10 @@ def state_payload(
 
     target_scope_set = set(target_scope_ids)
     roster_rows = [rr for rr in all_roster_rows if str(rr["scope_id"]) in target_scope_set]
-    session_models = _session_models_from_state_db({str(rr["child_session"]) for rr in roster_rows if rr["child_session"]})
+    model_query_sessions = {str(rr["child_session"]) for rr in roster_rows if rr["child_session"]} | {
+        str(rr["tip_session_id"]) for rr in roster_rows if rr["tip_session_id"]
+    }
+    session_models = _session_models_from_state_db(model_query_sessions)
 
     # Pre-fetch latest message per sender across target_scope_ids for member previews & last_seq
     last_msg_by_sender: dict[str, tuple[int, str]] = {}
@@ -875,28 +948,69 @@ def state_payload(
     step_goal_by_child: dict[str, str] = {}
     step_state_by_child: dict[str, str] = {}
     step_ended_by_child: dict[str, float | None] = {}
+    member_steps_map: dict[str, list[dict[str, Any]]] = {}
     for st in active_steps_raw:
-        cs = str(st.get("child_session") or "")
+        raw_cs = str(st.get("child_session") or "")
+        cs = tip_to_canonical.get(raw_cs, raw_cs)
         if cs:
-            wp = _json_load(st.get("work_packet_json"), {})
-            if isinstance(wp, dict):
-                step_goal_by_child[cs] = str(wp.get("objective") or wp.get("brief") or "")
-            step_state_by_child[cs] = str(st.get("status") or "")
-            step_ended_by_child[cs] = st.get("ended_ts")
+            member_steps_map.setdefault(cs, []).append(st)
+
+    for cs, m_steps in member_steps_map.items():
+        # Prioritize active > waiting > failed > newest step for multi-wave objective/state
+        ranked = sorted(
+            m_steps,
+            key=lambda s: (
+                0 if str(s.get("status") or "") == "active" else (
+                    1 if str(s.get("status") or "") == "waiting" else (
+                        2 if str(s.get("status") or "") == "failed" else 3
+                    )
+                ),
+                -int(s.get("step_id") or 0),
+            ),
+        )
+        top_st = ranked[0]
+        wp = _json_load(top_st.get("work_packet_json"), {})
+        if isinstance(wp, dict):
+            step_goal_by_child[cs] = str(wp.get("objective") or wp.get("brief") or "")
+        step_state_by_child[cs] = str(top_st.get("status") or "")
+        step_ended_by_child[cs] = top_st.get("ended_ts")
 
     members: list[dict[str, Any]] = []
     for r in roster_rows:
         d = dict(r)
         row_scope_id = str(d["scope_id"])
         row_scope = scope_map.get(row_scope_id) or root_scope
+        row_scope_closed = bool(row_scope.get("state") == "closed" or row_scope.get("closed_ts") is not None)
         sid = str(d["child_session"])
+        tip_sid = str(d.get("tip_session_id") or "")
         role_name = str(d.get("role_name") or _short(sid))
         profile = str(d.get("role_profile") or "")
-        m_state = str(d.get("state") or "active").lower()
-        coarse_status = "active" if m_state == "active" else ("departed" if m_state == "retired" else "done")
+        raw_state = str(d.get("state") or "active").lower()
+        if raw_state == "retired" or (row_scope_closed and raw_state in ("idle", "sleeping", "waiting", "spawning")):
+            eff_state = "retired"
+            coarse_status = "departed"
+            m_group = "retired"
+            disp_state = "retired"
+        elif raw_state in ("active", "spawning"):
+            eff_state = "active"
+            coarse_status = "active"
+            m_group = "team"
+            disp_state = "working"
+        elif raw_state == "error":
+            eff_state = "error"
+            coarse_status = "error"
+            m_group = "team"
+            disp_state = "error"
+        else:
+            # Persistent parked teammate ('waiting', legacy 'idle'/'sleeping')
+            eff_state = "waiting"
+            coarse_status = "waiting"
+            m_group = "team"
+            disp_state = "waiting"
+
         last_seen_ts = d.get("last_seen_ts")
         quiet_s = max(0, int(now - float(last_seen_ts))) if last_seen_ts else None
-        stalled = bool(m_state == "active" and quiet_s is not None and quiet_s >= STALL_AFTER_SECONDS)
+        stalled = bool(eff_state == "active" and quiet_s is not None and quiet_s >= STALL_AFTER_SECONDS)
         last_read = cursor_max_by_session.get(sid, 0)
         unread_cnt = int(
             conn.execute(
@@ -905,6 +1019,40 @@ def state_payload(
                 (*target_scope_ids, last_read, sid, sid),
             ).fetchone()[0]
         )
+        m_steps = member_steps_map.get(sid, [])
+        tasks_total = len(m_steps)
+        tasks_done = sum(1 for x in m_steps if str(x.get("status") or "") in ("done", "skipped"))
+        wake_count = int(d.get("wake_count") or 0)
+        turns_count = max(wake_count + (1 if d.get("started_ts") else 0), tasks_done)
+        task_history = [
+            {
+                "step_id": int(x["step_id"]),
+                "name": str(x.get("name") or ""),
+                "status": str(x.get("status") or "pending"),
+                "attempt": int(x.get("attempt") or 1),
+            }
+            for x in sorted(m_steps, key=lambda s: int(s.get("step_id") or 0), reverse=True)[:8]
+        ]
+        active_task: dict[str, Any] | None = None
+        for x in sorted(
+            m_steps,
+            key=lambda s: (
+                0 if str(s.get("status") or "") == "active" else (1 if str(s.get("status") or "") == "waiting" else 2),
+                -int(s.get("step_id") or 0),
+            ),
+        ):
+            if str(x.get("status") or "") in ("active", "waiting", "failed"):
+                x_wp = _json_load(x.get("work_packet_json"), {})
+                x_obj = str(x_wp.get("objective") or x_wp.get("brief") or "") if isinstance(x_wp, dict) else ""
+                active_task = {
+                    "step_id": int(x["step_id"]),
+                    "name": str(x.get("name") or ""),
+                    "status": str(x.get("status") or "pending"),
+                    "attempt": int(x.get("attempt") or 1),
+                    "objective": _clean_objective(x_obj, fallback=str(x.get("name") or profile or role_name)),
+                }
+                break
+
         raw_goal = step_goal_by_child.get(sid, "")
         lm_seq, lm_preview = last_msg_by_sender.get(sid, (None, ""))
         members.append(
@@ -914,21 +1062,30 @@ def state_payload(
                 "scope_depth": int(row_scope.get("depth") or 0),
                 "session": sid,
                 "child": _short(sid),
+                "tip_session_id": tip_sid,
                 "subagent_id": d.get("subagent_id") or "",
                 "role": role_name,
                 "name": role_name,
                 "kind": profile,
                 "role_profile": profile,
                 "avatar_role": _normalize_avatar_role(profile, role_name),
-                "group": "retired" if m_state == "retired" else "team",
+                "group": m_group,
                 "status": coarse_status,
-                "status_raw": m_state,
-                "state": m_state,
+                "status_raw": raw_state,
+                "state": eff_state,
+                "display_state": disp_state,
+                "waiting_on": "",
                 "parent_session": d.get("parent_session") or "",
-                "model": str(d.get("model") or session_models.get(sid) or ""),
+                "model": str(d.get("model") or (session_models.get(tip_sid) if tip_sid else "") or session_models.get(sid) or ""),
                 "provider": d.get("provider") or "",
                 "worktree_path": d.get("worktree_path") or "",
                 "ephemeral": bool(d.get("ephemeral")),
+                "wake_count": wake_count,
+                "turns_count": turns_count,
+                "tasks_done": tasks_done,
+                "tasks_total": tasks_total,
+                "active_task": active_task,
+                "task_history": task_history,
                 "goal": raw_goal,
                 "objective": _clean_objective(raw_goal, fallback=profile or role_name),
                 "last_seq": lm_seq,
@@ -938,6 +1095,7 @@ def state_payload(
                 "last_read": last_read,
                 "last_seen_s": quiet_s,
                 "last_seen_ts": last_seen_ts,
+                "last_turn_end_ts": d.get("last_turn_end_ts"),
                 "started_ts": d.get("started_ts"),
                 "stopped_ts": d.get("stopped_ts"),
                 "quiet_s": quiet_s,
@@ -948,7 +1106,7 @@ def state_payload(
     if is_all_scopes:
         members.sort(
             key=lambda m: (
-                0 if m["state"] == "active" else (1 if m["state"] in ("idle", "sleeping") else 2),
+                0 if m["state"] == "active" else (1 if m["state"] == "error" else (2 if m["state"] == "waiting" else 3)),
                 int(m.get("scope_depth") or 0),
                 float(m.get("started_ts") or 0),
             )
@@ -1106,9 +1264,13 @@ def state_payload(
     scope_msg_max = int(
         conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM messages WHERE scope_id IN ({target_marks})", target_scope_ids).fetchone()[0]
     )
+    msg_cols = _table_columns(conn, "messages")
+    aud_col = "audience" if "audience" in msg_cols else "'' AS audience"
+    res_ts_col = "resolved_ts" if "resolved_ts" in msg_cols else "NULL AS resolved_ts"
+    res_by_col = "resolved_by" if "resolved_by" in msg_cols else "'' AS resolved_by"
     msg_rows = conn.execute(
         f"SELECT id, scope_id, sender_session, sender_name, kind, body, to_session, channel, "
-        f"verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts "
+        f"verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts, {aud_col}, {res_ts_col}, {res_by_col} "
         f"FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT ?",
         (*target_scope_ids, int(feed_limit or FEED_LIMIT)),
     ).fetchall()
@@ -1145,6 +1307,9 @@ def state_payload(
                 "verdict_of_attempt": int(md.get("verdict_of_attempt") or 0),
                 "steer_delivered_ts": md.get("steer_delivered_ts"),
                 "ts": md.get("ts"),
+                "audience": str(md.get("audience") or "").strip().lower(),
+                "resolved_ts": md.get("resolved_ts"),
+                "resolved_by": str(md.get("resolved_by") or ""),
             }
         )
 
@@ -1257,18 +1422,7 @@ def state_payload(
             if not cs:
                 continue
             cs_steps = steps_by_scope.get(cs_id, [])
-            if cs["state"] == "closed":
-                t_state = "done"
-            elif any(x["status"] in ("waiting", "failed") for x in cs_steps):
-                t_state = "blocked"
-            elif any(x["status"] == "active" and x["role_profile"] == "verifier" for x in cs_steps):
-                t_state = "review"
-            elif any(x["status"] == "active" for x in cs_steps):
-                t_state = "active"
-            elif cs_steps and all(x["status"] in ("done", "skipped") for x in cs_steps):
-                t_state = "done"
-            else:
-                t_state = "queued"
+            t_state = "done" if cs["state"] == "closed" else _aggregate_ws_state(cs_steps)
             overview_threads.append(
                 {
                     "id": cs_id,
@@ -1295,36 +1449,133 @@ def state_payload(
                     }
                 )
 
-    # needs_you: True iff Primary/Coordinator's last message/reply ends with '?' outside code blocks/quotes
-    owner_sessions = {
-        str(sc.get("owner_session") or "")
-        for sc in (raw_scopes if is_all_scopes else [root_scope, active_row])
-    } - {""}
+    # Strict 3-tier escalation & human-only needs_you (closed scopes never alert human)
+    closed = bool(active_row.get("state") == "closed" or active_row.get("closed_ts") is not None)
+    root_closed = bool(root_scope.get("state") == "closed" or root_scope.get("closed_ts") is not None)
     coord_sessions = {
         sid for sid, prof in role_profile_by_session.items()
         if prof.lower() in ("coordinator", "lead", "cto", "manager")
     }
-    authority_sessions = owner_sessions | coord_sessions
-    authority_names = {"primary", "coordinator", "lead", "owner", "manager", "cto"}
-    last_authority_msg = None
-    for m_row in conn.execute(
-        f"SELECT id, sender_session, sender_name, body FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 50",
-        target_scope_ids,
-    ):
-        ss = str(m_row["sender_session"] or "")
-        sn = str(m_row["sender_name"] or "").strip().lower()
-        if ss in authority_sessions or sn in authority_names:
-            last_authority_msg = str(m_row["body"] or "")
-            break
-    needs_you = _ends_with_question(last_authority_msg) if last_authority_msg is not None else False
+
+    def _classify_escalation_audience(msg: dict[str, Any]) -> str:
+        raw_aud = str(msg.get("audience") or "").strip().lower()
+        if raw_aud in ("human", "primary", "coordinator", "lead"):
+            return raw_aud
+        ss_c = str(msg.get("sender_canonical") or msg.get("sender_session") or "")
+        to_r = str(msg.get("to_session") or "").strip()
+        if ss_c == root_owner and (not to_r or to_r.lower() == "human"):
+            return "human"
+        if to_r == root_owner and ss_c != root_owner:
+            if has_distinct_coord and ss_c in coord_sessions:
+                return "primary"
+            return "coordinator"
+        return "coordinator"
+
+    human_escalations: list[dict[str, Any]] = []
+    internal_escalations: list[dict[str, Any]] = []
+    escalations_resolved: list[dict[str, Any]] = []
+    member_waiting_on: dict[str, str] = {}
+    for m in messages:
+        if m["kind"] != "need_decision":
+            continue
+        aud = _classify_escalation_audience(m)
+        m_sc = scope_map.get(m["scope_id"]) or root_scope
+        sc_closed = bool(root_closed or closed or m_sc.get("state") == "closed" or m_sc.get("closed_ts") is not None)
+        is_resolved = sc_closed or (m.get("resolved_ts") is not None)
+        w_label = m["to_label"] or ("human" if aud == "human" else f"@{aud}")
+        summary_txt = _clean_preview(m["body"], 120)
+        escalations_resolved.append(
+            {
+                "seq": m["seq"],
+                "scope_id": m["scope_id"],
+                "sender_label": m["sender_label"],
+                "to_label": m["to_label"] or root_label,
+                "summary": summary_txt,
+                "audience": aud,
+                "resolved": is_resolved,
+                "waiting_on": aud,
+                "waiting_on_label": w_label,
+            }
+        )
+        if not is_resolved:
+            if aud == "human":
+                human_escalations.append(
+                    {
+                        "seq": m["seq"],
+                        "scope_id": m["scope_id"],
+                        "sender_label": m["sender_label"],
+                        "to_label": "human",
+                        "summary": summary_txt,
+                        "audience": "human",
+                    }
+                )
+            else:
+                internal_escalations.append(
+                    {
+                        "seq": m["seq"],
+                        "scope_id": m["scope_id"],
+                        "sender_label": m["sender_label"],
+                        "waiting_on": aud,
+                        "waiting_on_label": w_label,
+                        "summary": summary_txt,
+                        "audience": aud,
+                    }
+                )
+                sender_k = str(m.get("sender_canonical") or m.get("sender_session") or "")
+                if sender_k:
+                    member_waiting_on[sender_k] = aud
+
+    for st in steps:
+        esc = st.get("escalation")
+        if not isinstance(esc, dict) or str(esc.get("state") or "").lower() != "open":
+            continue
+        st_sc = scope_map.get(st["scope_id"]) or root_scope
+        if root_closed or closed or st_sc.get("state") == "closed" or st_sc.get("closed_ts") is not None:
+            continue
+        assignee_k = tip_to_canonical.get(str(st.get("assignee") or ""), str(st.get("assignee") or ""))
+        if assignee_k and assignee_k not in member_waiting_on:
+            member_waiting_on[assignee_k] = str(
+                esc.get("audience") or ("primary" if assignee_k in coord_sessions else "coordinator")
+            ).lower()
+
+    for mem in members:
+        if mem["group"] != "retired" and mem["session"] in member_waiting_on:
+            mem["waiting_on"] = member_waiting_on[mem["session"]]
+            if mem["state"] == "waiting":
+                mem["display_state"] = "waiting_escalation"
+
+    # needs_you: strictly human-only (audience=='human' OR @primary's open human-targeted '?' message)
+    if closed or root_closed:
+        needs_you = False
+    elif human_escalations:
+        needs_you = True
+    else:
+        last_primary_human_msg: str | None = None
+        for m in reversed(messages):
+            if m.get("resolved_ts") is not None:
+                continue
+            m_sc = scope_map.get(m["scope_id"]) or root_scope
+            if m_sc.get("state") == "closed" or m_sc.get("closed_ts") is not None:
+                continue
+            ss_c = str(m.get("sender_canonical") or m.get("sender_session") or "")
+            is_prim_sender = (ss_c == root_owner) if root_owner else (str(m.get("sender_label") or "").lower() == "primary")
+            if not is_prim_sender:
+                continue
+            aud_m = str(m.get("audience") or "").lower()
+            to_m = str(m.get("to_session") or "").strip().lower()
+            if aud_m in ("", "human") and to_m in ("", "human"):
+                last_primary_human_msg = str(m.get("body") or "")
+                break
+        needs_you = _ends_with_question(last_primary_human_msg) if last_primary_human_msg is not None else False
 
     goal_title, goal_subtitle = _split_goal_headline(goal)
     summary_progress = {
         "done": sum(1 for t in overview_tasks if t["state"] == "done"),
         "total": len(overview_tasks),
         "active": sum(1 for t in overview_tasks if t["state"] == "active"),
-        "blocked": sum(1 for t in overview_tasks if t["state"] == "blocked"),
         "review": sum(1 for t in overview_tasks if t["state"] == "review"),
+        "waiting": sum(1 for t in overview_tasks if t["state"] == "waiting"),
+        "blocked": sum(1 for t in overview_tasks if t["state"] == "blocked"),
         "queued": sum(1 for t in overview_tasks if t["state"] == "queued"),
     }
 
@@ -1533,7 +1784,6 @@ def state_payload(
 
     members_active = sum(1 for m in members if m["state"] == "active")
     members_pending = sum(1 for s in steps if s["status"] == "pending")
-    closed = bool(active_row.get("state") == "closed" or active_row.get("closed_ts") is not None)
     if closed:
         run_status = "closed"
     elif not members and not steps:
@@ -1546,7 +1796,7 @@ def state_payload(
         run_status = "idle"
 
     waiting_steps = sum(1 for s in steps if s["status"] == "waiting")
-    need_decisions = sum(1 for m in messages if m["kind"] == "need_decision")
+    need_decisions = len(human_escalations) + len(internal_escalations)
     verdict_req_done = [s for s in steps if s["status"] == "done" and s["requires_verdict"]]
     unverified_cnt = sum(1 for s in verdict_req_done if s["id"] not in verdict_steps)
     repeated_cnt = sum(1 for s in steps if s["attempt"] > 1)
@@ -1564,17 +1814,6 @@ def state_payload(
         ),
         "redundant_work_rate": round(repeated_cnt / len(steps), 3) if steps else None,
     }
-
-    escalations_resolved = [
-        {
-            "seq": m["seq"],
-            "sender_label": m["sender_label"],
-            "to_label": m["to_label"] or root_label,
-            "summary": _clean_preview(m["body"], 120),
-        }
-        for m in messages
-        if m["kind"] == "need_decision"
-    ]
 
     # Graph payload (Hive clusters + Mentions arcs + Timeline scrubber)
     coord_member = next((m for m in members if m["avatar_role"] == "coordinator"), None)
@@ -1613,13 +1852,39 @@ def state_payload(
 
     graph_nodes: list[dict[str, Any]] = []
     known_node_ids: set[str] = {center_id}
-    if root_owner:
+    if root_owner and root_owner != center_id:
         known_node_ids.add(root_owner)
+        graph_nodes.append(
+            {
+                "id": root_owner,
+                "session": root_owner,
+                "label": root_label,
+                "role_profile": "primary",
+                "avatar_role": "coordinator",
+                "cluster_id": "__authority__",
+                "state": "retired" if root_closed else "active",
+                "display_state": "retired" if root_closed else "working",
+                "final_step_state": "done" if root_closed else "active",
+                "retired": root_closed,
+                "retired_ts": root_scope.get("closed_ts"),
+                "wake_count": 0,
+                "waiting_on": "",
+                "is_authority": True,
+                "started_ts": root_scope.get("created_ts"),
+                "ended_ts": root_scope.get("closed_ts") if root_closed else None,
+                "last_seq": last_msg_by_sender.get(root_owner, (None, ""))[0],
+            }
+        )
+    elif root_owner:
+        known_node_ids.add(root_owner)
+
     member_by_lower_name = {m["name"].lower(): m["session"] for m in members if m.get("name")}
     for m in members:
         if m["session"] == center_id:
             continue
         known_node_ids.add(m["session"])
+        is_ret = m["group"] == "retired"
+        ret_ts = m["stopped_ts"] if is_ret else None
         graph_nodes.append(
             {
                 "id": m["session"],
@@ -1629,15 +1894,24 @@ def state_payload(
                 "avatar_role": m["avatar_role"],
                 "cluster_id": cluster_for_member.get(m["session"], default_cluster_id),
                 "state": m["state"],
+                "display_state": m["display_state"],
                 "final_step_state": step_state_by_child.get(m["session"], m["state"]),
-                "retired": m["group"] == "retired",
+                "retired": is_ret,
+                "retired_ts": ret_ts,
+                "wake_count": m["wake_count"],
+                "waiting_on": m["waiting_on"],
+                "is_authority": False,
                 "started_ts": m["started_ts"],
-                "ended_ts": m["stopped_ts"] or step_ended_by_child.get(m["session"]),
+                "ended_ts": ret_ts,
                 "last_seq": m["last_seq"],
             }
         )
 
-    step_assignee_by_id = {s["id"]: s["assignee"] for s in steps if s.get("assignee")}
+    step_assignee_by_id = {
+        s["id"]: tip_to_canonical.get(str(s["assignee"]), str(s["assignee"]))
+        for s in steps
+        if s.get("assignee")
+    }
     timeline_events: list[dict[str, Any]] = []
     edge_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     for m in messages:
@@ -1652,28 +1926,29 @@ def state_payload(
             ev_kind = raw_kind
 
         step_target = int(m.get("verdict_of_step") or 0)
-        to_id = ""
+        to_ids: list[str] = []
         if step_target > 0 and step_target in step_assignee_by_id:
-            to_id = step_assignee_by_id[step_target]
-        elif m.get("to_canonical"):
-            to_id = str(m["to_canonical"])
-        elif raw_kind == "need_decision":
-            to_id = root_owner if (from_id == center_id and root_owner) else center_id
+            to_ids.append(step_assignee_by_id[step_target])
         else:
-            for mention in _MENTION_RE.findall(str(m.get("body") or "")):
-                ml = mention.lower()
-                if ml in member_by_lower_name:
-                    to_id = member_by_lower_name[ml]
-                    break
-                if ml in ("primary", "owner") and root_owner:
-                    to_id = root_owner
-                    break
-                if ml == "coordinator":
-                    to_id = center_id
-                    break
-        if not to_id:
-            to_id = center_id
-        to_label = _resolve_label(to_id)
+            if m.get("to_canonical"):
+                to_ids.append(str(m["to_canonical"]))
+            if raw_kind == "need_decision" and not to_ids:
+                to_ids.append(root_owner if (from_id == center_id and root_owner) else center_id)
+            else:
+                for mention in _MENTION_RE.findall(str(m.get("body") or "")):
+                    ml = mention.lower()
+                    if ml in member_by_lower_name:
+                        to_ids.append(member_by_lower_name[ml])
+                    elif ml in ("primary", "owner") and root_owner:
+                        to_ids.append(root_owner)
+                    elif ml == "coordinator":
+                        to_ids.append(center_id)
+        to_ids = list(dict.fromkeys(tid for tid in to_ids if tid))
+        if not to_ids:
+            to_ids = [center_id]
+        to_labels = [_resolve_label(tid) for tid in to_ids]
+        to_id = to_ids[0]
+        to_label = to_labels[0]
 
         timeline_events.append(
             {
@@ -1683,16 +1958,20 @@ def state_payload(
                 "from_label": from_label,
                 "to_id": to_id,
                 "to_label": to_label,
+                "to_ids": to_ids,
+                "to_labels": to_labels,
                 "kind": ev_kind,
+                "audience": m.get("audience") or "",
                 "step_id": step_target,
                 "summary": _clean_preview(m["body"], 120),
             }
         )
-        ek = (from_id, to_id, ev_kind)
-        if ek not in edge_agg:
-            edge_agg[ek] = {"from_id": from_id, "to_id": to_id, "kind": ev_kind, "count": 0, "last_seq": m["seq"]}
-        edge_agg[ek]["count"] += 1
-        edge_agg[ek]["last_seq"] = max(edge_agg[ek]["last_seq"], m["seq"])
+        for tid in to_ids:
+            ek = (from_id, tid, ev_kind)
+            if ek not in edge_agg:
+                edge_agg[ek] = {"from_id": from_id, "to_id": tid, "kind": ev_kind, "count": 0, "last_seq": m["seq"]}
+            edge_agg[ek]["count"] += 1
+            edge_agg[ek]["last_seq"] = max(edge_agg[ek]["last_seq"], m["seq"])
 
     ev_timestamps = [float(ev["ts"]) for ev in timeline_events if ev.get("ts")]
     start_ts = min(ev_timestamps) if ev_timestamps else (root_scope.get("created_ts") or 0.0)
@@ -1778,9 +2057,11 @@ def state_payload(
         "awaiting": {
             "steps": waiting_steps,
             "escalations": need_decisions,
+            "human_escalations": human_escalations,
+            "internal_escalations": internal_escalations,
             "escalations_resolved": escalations_resolved,
             "needs_you": needs_you,
-            "total": waiting_steps + (1 if needs_you else 0),
+            "total": 0 if (closed or root_closed) else (len(human_escalations) + (1 if needs_you and not human_escalations else 0)),
         },
         "graph": graph_payload,
         "metrics": metrics,

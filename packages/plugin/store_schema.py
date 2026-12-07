@@ -35,7 +35,14 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         provider TEXT NOT NULL DEFAULT '', worktree_path TEXT NOT NULL DEFAULT '',
         ephemeral INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'active',
         channels TEXT NOT NULL DEFAULT '*', started_ts REAL NOT NULL,
-        last_seen_ts REAL, stopped_ts REAL, PRIMARY KEY (scope_id, child_session)
+        last_seen_ts REAL, stopped_ts REAL,
+        goal TEXT NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '',
+        toolsets_json TEXT NOT NULL DEFAULT '[]', endpoint TEXT NOT NULL DEFAULT '',
+        tip_session_id TEXT NOT NULL DEFAULT '', allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+        wake_count INTEGER NOT NULL DEFAULT 0, last_turn_end_ts REAL,
+        last_wake_seq INTEGER NOT NULL DEFAULT 0, root_parent_session_id TEXT NOT NULL DEFAULT '',
+        pending_wake INTEGER NOT NULL DEFAULT 0, compaction_count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope_id, child_session)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_roster_child ON roster(child_session)",
     """CREATE TABLE IF NOT EXISTS messages (
@@ -43,7 +50,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         sender_session TEXT NOT NULL DEFAULT '', sender_name TEXT NOT NULL DEFAULT '',
         kind TEXT NOT NULL DEFAULT 'info', body TEXT NOT NULL, to_session TEXT,
         channel TEXT NOT NULL DEFAULT 'main', verdict_of_step INTEGER NOT NULL DEFAULT 0,
-        verdict_of_attempt INTEGER NOT NULL DEFAULT 0, steer_delivered_ts REAL, ts REAL NOT NULL
+        verdict_of_attempt INTEGER NOT NULL DEFAULT 0, steer_delivered_ts REAL, ts REAL NOT NULL,
+        audience TEXT NOT NULL DEFAULT '', resolved_ts REAL, resolved_by TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(scope_id, id)",
     "CREATE TABLE IF NOT EXISTS cursors (scope_id TEXT NOT NULL, child_session TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '*', last_read INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope_id, child_session, channel))",
@@ -63,7 +71,28 @@ V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "arti
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "events", "threads", "notes", "escalations", "slots", "swarms", "members")
 _STEP_STATUSES = frozenset({"pending", "active", "waiting", "done", "failed", "skipped"})
-_ROSTER_STATES = frozenset({"active", "idle", "sleeping", "retired"})
+_ROSTER_STATES = frozenset({"spawning", "active", "waiting", "idle", "sleeping", "error", "retired"})
+_V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "roster": (
+        ("goal", "TEXT NOT NULL DEFAULT ''"),
+        ("context", "TEXT NOT NULL DEFAULT ''"),
+        ("toolsets_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("endpoint", "TEXT NOT NULL DEFAULT ''"),
+        ("tip_session_id", "TEXT NOT NULL DEFAULT ''"),
+        ("allowed_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("wake_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_turn_end_ts", "REAL"),
+        ("last_wake_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("root_parent_session_id", "TEXT NOT NULL DEFAULT ''"),
+        ("pending_wake", "INTEGER NOT NULL DEFAULT 0"),
+        ("compaction_count", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "messages": (
+        ("audience", "TEXT NOT NULL DEFAULT ''"),
+        ("resolved_ts", "REAL"),
+        ("resolved_by", "TEXT NOT NULL DEFAULT ''"),
+    ),
+}
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
 _KEEP_KINDS = frozenset({"need_decision", "verdict", "steer"})
 _ART_MAP = {"context_pack": "context_pack", "plan": "context_pack", "hypothesis": "hypothesis",
@@ -285,6 +314,21 @@ def _migrate_rest(conn: sqlite3.Connection, tables: set[str]) -> None:
                 }, ensure_ascii=False)
                 conn.execute("UPDATE steps SET escalation_json=? WHERE scope_id=? AND step_id=?", (esc_json, sid, step_id))
 
+def ensure_v7_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add v7.1 additive columns and tip index to existing v7 tables."""
+    for table, specs in _V71_COLUMNS.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_roster_tip ON roster(tip_session_id)")
+
+
+_ensure_v7_columns = ensure_v7_columns
+
+
 def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
     """Idempotently initialize v7 schema or migrate a v6/hybrid DB in place under BEGIN IMMEDIATE."""
     _begin_immediate(conn)
@@ -295,6 +339,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
         if not legacy_present and ("scopes" in tables or not tables):
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            ensure_v7_columns(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
             return False
@@ -308,6 +353,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
                 conn.execute(f'ALTER TABLE "{tbl}" RENAME TO "_v6_{tbl}"')
         for stmt in SCHEMA_STATEMENTS:
             conn.execute(stmt)
+        ensure_v7_columns(conn)
         tables_now = _objects(conn)["table"]
         if "swarms" in tables_now or "slots" in tables_now or "_v6_steps" in tables_now:
             _migrate_swarms_and_slots(conn, tables_now)
