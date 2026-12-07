@@ -2,5 +2,5 @@
   "package": "hermes-swarm",
   "name": "Hermes Swarm",
   "version": "7.0.0",
-  "description": "In-session fractal swarm cockpit above this session’s composer: overview, agents with live telemetry, nested steps, inbox and claims."
+  "description": "In-session swarm cockpit above this session’s composer: Overview, Board, Members, and interactive Graph."
 }

@@ -1,14 +1,20 @@
-// Contract harness for the hermes-swarm v7.0 desktop plugin.
+// Contract harness for the hermes-swarm v7.0 Antigravity-parity desktop plugin.
 //
 // Renders the real plugin file in Node with the SDK stubbed, proving:
 //   1. registration declares a composer.top surface (+ palette and keybind) and
 //      nothing window-level;
 //   2. no room -> renders nothing at all;
 //   3. collapsed band shows room id, counts, unread, and needs_you indicator;
-//   4. expanded panel renders ALL 5 v7.0 tabs (Overview, Agents, Steps, Inbox, Claims),
-//      Scope Breadcrumb Bar (Primary -> Coordinator -> auth-team [iter 1/2]) with scope_id
-//      switching on /state, Overview goal/vision/threads/needs_you/cost strip,
-//      and nested sub-swarm accordions + 2-Fail Freeze badge on Steps.
+//   4. expanded panel renders ALL 4 Antigravity tabs (Overview, Board, Members, Graph)
+//      and drops legacy Agents/Steps/Inbox/Claims tabs;
+//   5. Overview renders NeedsYou (resolved @name, zero hex), Goal card, collapsible
+//      "X of Y tasks done" bar, grouped workstreams with progress bars + is_child_scope
+//      gated "Open scope ↗", and "The team" preview;
+//   6. Board renders resolved @sender -> @to, #seq, safe markdown (code/bold),
+//      dark custom filters (zero <select>, zero --ui-bg-input), and Reply;
+//   7. Members renders full-width TEAM + RETIRED cards (auto-expanding RETIRED
+//      when TEAM is empty) with full readable @name, objective, model, and preview;
+//   8. Graph renders Hive SVG hexagons, Mentions toggle, Timeline Scrubber, and legend.
 //
 // Run: node packages/desktop/tests/surface.test.mjs
 
@@ -92,7 +98,7 @@ const sdk = {
   PanelList: ({ children }) => h('div', { className: 'panel-list' }, children),
   PanelListRow: ({ title, meta, onSelect, active }) => h('div', { className: 'row', 'data-active': active, onClick: onSelect }, title, meta),
   PanelEmpty: ({ title, description }) => h('div', { className: 'empty' }, title, description),
-  SearchField: () => h('input', { className: 'search' })
+  SearchField: ({ placeholder, value }) => h('input', { className: 'search', placeholder: placeholder || '', defaultValue: value || '' })
 }
 
 writeFileSync(join(HERE, '.sdk-stub.mjs'), `export const atom = globalThis.__HSW.sdk.atom
@@ -132,6 +138,7 @@ const check = (name, ok, detail = '') => {
 
 check('default export carries id + register', plugin && plugin.id === 'hermes-swarm' && typeof plugin.register === 'function')
 check('no legacy /canvas references in plugin.js', !source.includes("'/canvas'"))
+check('zero native <select> elements in plugin.js', !/jsx[s]?\(\s*['"]select['"]/.test(source) && !source.includes("createElement('select'"))
 
 // registration
 const registered = []
@@ -174,8 +181,8 @@ queryHandler = () => ({ data: { ok: false, error: 'no swarm room in this session
 const empty = renderToStaticMarkup(h(surface, { ctx }))
 check('a chat with no room renders nothing', empty === '', JSON.stringify(empty).slice(0, 120))
 
-// 2. rich v7.0 state fixtures (root + auth-team sub-scope)
-const makeState = scopeId => ({
+// 2. rich Antigravity-parity state fixtures (root + auth-team sub-scope)
+const makeState = (scopeId, { allRetired = false } = {}) => ({
   ok: true,
   v: 3,
   root_swarm: { id: 'local-abc', short: '466b3c0d', owner: 'rt-this-chat', owner_short: 'his-chat' },
@@ -200,25 +207,114 @@ const makeState = scopeId => ({
     { scope_id: 'scope-auth', label: 'auth-team', depth: 2, attempt: 1, max_attempts: 2, member_count: 2, active_count: 1 }
   ],
   overview: {
-    goal: scopeId === 'scope-auth' ? 'Ship OAuth token verification' : 'Deliver hermes-swarm v7.0 cockpit',
+    goal:
+      scopeId === 'scope-auth'
+        ? 'Ship OAuth token verification across API and middleware.'
+        : 'Deliver hermes-swarm v7.0 cockpit. Build Antigravity-parity 4-tab UI and verify cleanly.',
+    goal_title: scopeId === 'scope-auth' ? 'Ship OAuth token verification' : 'Deliver hermes-swarm v7.0 cockpit',
+    goal_subtitle:
+      scopeId === 'scope-auth'
+        ? 'Across API and middleware.'
+        : 'Build Antigravity-parity 4-tab UI and verify cleanly.',
     vision_anchor: { title: 'Zero-trust auth v7' },
     needs_you: true,
-    threads: [
-      { id: 'th-1', title: 'Auth subsystem', state: 'review', scope_id: 'scope-auth', done: 1, total: 2 },
-      { id: 'th-2', title: 'Store migration', state: 'done', scope_id: 'local-abc', done: 2, total: 2 }
+    summary_progress: { done: 1, total: 2, active: 0, blocked: 1, review: 0, queued: 0 },
+    workstreams: [
+      {
+        id: 'ws-auth',
+        title: 'Auth subsystem',
+        description: 'backend, tester',
+        state: 'blocked',
+        done: 1,
+        total: 2,
+        progress: 0.5,
+        scope_id: 'scope-auth',
+        is_child_scope: true,
+        member_sessions: ['rt-a', 'rt-b'],
+        step_ids: [10],
+        deliverables_count: 1,
+        raw_evidence_count: 4
+      },
+      {
+        id: 'ws-docs',
+        title: 'Documentation & Polish',
+        description: 'docs-pass',
+        state: 'done',
+        done: 1,
+        total: 1,
+        progress: 1.0,
+        scope_id: 'local-abc',
+        is_child_scope: false,
+        member_sessions: ['rt-c'],
+        step_ids: [11],
+        deliverables_count: 0,
+        raw_evidence_count: 2
+      }
     ],
-    tasks: [
-      { id: 1, title: 'auth-team', goal: 'Implement auth', state: 'blocked', role_profile: 'coordinator', attempt: 2, max_attempts: 2, child_scope_id: 'scope-auth' },
-      { id: 2, title: 'docs-pass', goal: 'Update docs', state: 'queued', role_profile: 'documenter', attempt: 1, max_attempts: 2 }
-    ]
+    team_preview: [
+      {
+        session: 'rt-coord',
+        name: 'coordinator',
+        role_profile: 'coordinator',
+        avatar_role: 'coordinator',
+        state: 'active',
+        last_message_preview: 'Approve token TTL in auth-team?',
+        last_seq: 41
+      }
+    ],
+    claims_summary: {
+      active: [{ item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }],
+      deliverables: [{ id: 7, name: 'auth-delta', type: 'delta', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10 }],
+      raw_evidence_count: 6
+    }
   },
   viewer: { session: 'rt-this-chat', unread: 2, is_primary: true },
   status: { run_status: 'running', closed: false },
-  counts: { active: 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 1 },
-  tree_counts: { scopes: 3, active: 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 1 },
+  counts: { active: allRetired ? 0 : 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 7 },
+  tree_counts: { scopes: 3, active: allRetired ? 0 : 2, members: 6, steps: 2, messages: 14, claims: 1, artifacts: 7 },
   members: [
-    { session: 'rt-a', child: 'a', scope_id: 'scope-auth', scope_label: 'auth-team', name: 'backend', role: 'backend', kind: 'coder', state: 'active', status: 'active', unread: 1, last_seen_s: 4 },
-    { session: 'rt-b', child: 'b', scope_id: 'scope-coord', scope_label: 'Coordinator', name: 'tester', role: 'tester', kind: 'verifier', state: 'idle', status: 'done', unread: 0, last_seen_s: 61 }
+    {
+      session: 'rt-a',
+      child: 'a',
+      scope_id: 'scope-auth',
+      scope_label: 'auth-team',
+      name: 'backend',
+      role: 'backend',
+      kind: 'coder',
+      role_profile: 'coder',
+      avatar_role: 'coder',
+      group: allRetired ? 'retired' : 'team',
+      state: allRetired ? 'retired' : 'active',
+      status: allRetired ? 'departed' : 'active',
+      objective: 'Implement OAuth verifier and token store',
+      model: 'gemini-4-hydrogen',
+      last_seq: 42,
+      last_message_preview: 'Implemented token check in src/auth.py.',
+      active_claims: ['src/auth.py'],
+      unread: 1,
+      last_seen_s: 4
+    },
+    {
+      session: 'rt-b',
+      child: 'b',
+      scope_id: 'scope-coord',
+      scope_label: 'Coordinator',
+      name: 'storage-conformance-engineer',
+      role: 'storage-conformance-engineer',
+      kind: 'verifier',
+      role_profile: 'verifier',
+      avatar_role: 'verifier',
+      group: 'retired',
+      state: 'retired',
+      status: 'departed',
+      objective: 'Verify storage schema and lease cleanup',
+      model: 'gemini-4-hydrogen',
+      last_seq: 39,
+      last_message_preview: 'PASS: all storage conformance tests green.',
+      active_claims: [],
+      unread: 0,
+      last_seen_s: 61
+    }
   ],
   steps: [
     {
@@ -249,23 +345,86 @@ const makeState = scopeId => ({
       name: 'docs-pass',
       role: 'docs-pass',
       role_profile: 'documenter',
-      state: 'pending',
-      status: 'pending',
+      state: 'done',
+      status: 'done',
       attempt: 1,
       max_attempts: 2,
       gate: ''
     }
   ],
   messages: [
-    { seq: 41, scope_id: 'scope-coord', scope_label: 'Coordinator', sender: 'coordinator', sender_session: 'rt-coord', sender_name: 'coordinator', sender_role: 'coordinator', kind: 'need_decision', channel: 'auth', body: 'Approve token TTL?' }
+    {
+      seq: 41,
+      scope_id: 'scope-coord',
+      scope_label: 'Coordinator',
+      sender: 'coordinator',
+      sender_session: 'rt-coord',
+      sender_name: 'coordinator',
+      sender_label: 'coordinator',
+      to_session: 'rt-this-chat',
+      to_label: 'primary',
+      kind: 'need_decision',
+      channel: 'auth',
+      ts: 1796594543,
+      body: 'Approve **token TTL** in `src/auth.py`?\n- Keep 15m default\n- Refresh on `verify`'
+    },
+    {
+      seq: 42,
+      scope_id: 'scope-auth',
+      scope_label: 'auth-team',
+      sender: 'backend',
+      sender_session: 'rt-a',
+      sender_name: 'backend',
+      sender_label: 'backend',
+      to_session: 'rt-coord',
+      to_label: 'coordinator',
+      kind: 'info',
+      channel: 'main',
+      ts: 1796595543,
+      body: 'Long report '.repeat(60)
+    }
   ],
   claims: [
     { item: 'src/auth.py', holder: 'rt-a', holder_label: 'backend', lease_gen: 2, expires_in: 420 }
   ],
   artifacts: [
-    { id: 7, name: 'auth-delta', type: 'delta', producer_label: 'backend', git_tree_sha: 'deadbeef1234' }
+    { id: 7, name: 'auth-delta', type: 'delta', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10, git_tree_sha: 'deadbeef1234' },
+    { id: 8, name: 'evidence:deadbeef', type: 'evidence', producer_label: 'backend', scope_id: 'scope-auth', step_id: 10 }
   ],
-  awaiting: { steps: 1, escalations: 1, needs_you: true, total: 2 },
+  awaiting: {
+    steps: 1,
+    escalations: 1,
+    needs_you: true,
+    total: 2,
+    escalations_resolved: [
+      { seq: 41, sender_label: 'coordinator', to_label: 'primary', summary: 'Approve token TTL in src/auth.py?' }
+    ]
+  },
+  graph: {
+    center: { id: 'rt-coord', session: 'rt-coord', label: 'Coordinator', avatar_role: 'coordinator', done: 1, total: 2, state: 'waiting' },
+    clusters: [
+      { id: 'ws-auth', title: 'Auth subsystem', state: 'blocked', done: 1, total: 2, scope_id: 'scope-auth', member_ids: ['rt-a', 'rt-b'], step_ids: [10] },
+      { id: 'ws-docs', title: 'Documentation & Polish', state: 'done', done: 1, total: 1, scope_id: 'local-abc', member_ids: [], step_ids: [11] }
+    ],
+    nodes: [
+      { id: 'rt-a', session: 'rt-a', label: 'backend', role_profile: 'coder', avatar_role: 'coder', cluster_id: 'ws-auth', state: 'active', final_step_state: 'active', retired: false, started_ts: 1796594000, ended_ts: 0, last_seq: 42 },
+      { id: 'rt-b', session: 'rt-b', label: 'storage-conformance-engineer', role_profile: 'verifier', avatar_role: 'verifier', cluster_id: 'ws-auth', state: 'retired', final_step_state: 'done', retired: true, started_ts: 1796593800, ended_ts: 1796594300, last_seq: 39 }
+    ],
+    edges: [
+      { from_id: 'rt-coord', to_id: 'rt-this-chat', kind: 'need_decision', count: 1, last_seq: 41 },
+      { from_id: 'rt-a', to_id: 'rt-coord', kind: 'info', count: 1, last_seq: 42 }
+    ],
+    timeline: {
+      total_posts: 2,
+      start_ts: 1796594543,
+      end_ts: 1796595543,
+      span_seconds: 1000,
+      events: [
+        { seq: 41, ts: 1796594543, from_id: 'rt-coord', from_label: 'coordinator', to_id: 'rt-this-chat', to_label: 'primary', kind: 'need_decision', step_id: 10, summary: 'Approve token TTL?' },
+        { seq: 42, ts: 1796595543, from_id: 'rt-a', from_label: 'backend', to_id: 'rt-coord', to_label: 'coordinator', kind: 'info', step_id: 10, summary: 'Implemented token check.' }
+      ]
+    }
+  },
   metrics: { steps: { done: 1, total: 2 }, unverified_completion_rate: 0, redundant_work_rate: 0.5 },
   head_seq: 42
 })
@@ -282,10 +441,11 @@ const telemetryFixture = {
   members: []
 }
 
+let stateOpts = {}
 queryHandler = ({ queryKey }) => {
   if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
   const requestedScope = queryKey[3] || ''
-  return { data: makeState(requestedScope), isError: false }
+  return { data: makeState(requestedScope, stateOpts), isError: false }
 }
 
 // 3. Collapsed band
@@ -302,13 +462,22 @@ globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: {
 const expandedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check('auto-selects scope_id=all when no single scope chosen', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=all')), recordedRestCalls.join(', '))
 check('expanded draws the panel', expandedOverview.includes('hsw-panel'))
-check('panel has ALL 5 v7.0 tabs', ['Overview', 'Agents', 'Steps', 'Inbox', 'Claims'].every(x => expandedOverview.includes(x)))
-check('panel drops legacy Tasks/Notes tabs', !expandedOverview.includes('>Tasks<') && !expandedOverview.includes('>Notes<'))
-check('Head renders tree-wide agent counts', expandedOverview.includes('2/6 agents'))
-check('Overview renders needs_you banner', expandedOverview.includes('hsw-needs-you') && expandedOverview.includes('Needs your decision'))
-check('Overview renders goal + vision anchor chip', expandedOverview.includes('Deliver hermes-swarm v7.0 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
-check('Overview renders threads with derived status pills', expandedOverview.includes('Auth subsystem') && expandedOverview.includes('review') && expandedOverview.includes('blocked'))
-check('Overview renders per-scope cost & cache strip', expandedOverview.includes('$1.25') && expandedOverview.includes('60% cached'))
+check('panel has ALL 4 Antigravity tabs', ['Overview', 'Board', 'Members', 'Graph'].every(x => expandedOverview.includes(x)))
+check(
+  'panel drops legacy Agents/Steps/Inbox/Claims tabs',
+  !expandedOverview.includes('>Agents<') &&
+    !expandedOverview.includes('>Steps<') &&
+    !expandedOverview.includes('>Inbox<') &&
+    !expandedOverview.includes('>Claims<')
+)
+check('Footer renders tree-wide agent counts, cost, cache & head seq', expandedOverview.includes('2/6 agents') && expandedOverview.includes('$1.25') && expandedOverview.includes('60% cached') && expandedOverview.includes('seq 42'))
+check('Overview renders needs_you banner with resolved @coordinator #41', expandedOverview.includes('hsw-needs-you') && expandedOverview.includes('Needs your decision') && expandedOverview.includes('@coordinator') && expandedOverview.includes('#41'))
+check('Overview renders GOAL card + vision anchor chip', expandedOverview.includes('GOAL') && expandedOverview.includes('Deliver hermes-swarm v7.0 cockpit') && expandedOverview.includes('Zero-trust auth v7'))
+check('Overview renders collapsible X of Y tasks done bar + file locks badge', expandedOverview.includes('hsw-tasks-bar') && expandedOverview.includes('1 of 2 tasks done') && expandedOverview.includes('1 file lock'))
+check('Overview renders grouped workstreams with progress bars', expandedOverview.includes('Auth subsystem') && expandedOverview.includes('Documentation &amp; Polish') && expandedOverview.includes('hsw-prog-fill') && expandedOverview.includes('1/2'))
+check('Overview omits bogus Open scope on top-level cards', !expandedOverview.includes('Open scope'))
+check('Overview hides raw evidence:deadbeef hash list by default', !expandedOverview.includes('evidence:deadbeef'))
+check('Overview renders The team preview card with RoleAvatar', expandedOverview.includes('The team') && expandedOverview.includes('hsw-team-card') && expandedOverview.includes('hsw-avatar'))
 check('Scope Tree Bar renders All Scopes + Primary -> Coordinator -> auth-team [iter 1/2]',
   expandedOverview.includes('hsw-breadcrumbs') &&
   expandedOverview.includes('All Scopes') &&
@@ -318,42 +487,60 @@ check('Scope Tree Bar renders All Scopes + Primary -> Coordinator -> auth-team [
   expandedOverview.includes('[iter 1/2]') &&
   expandedOverview.includes('(1/3)')
 )
-check('panel footer carries the head seq', expandedOverview.includes('seq 42'))
 
 // 5. Scope breadcrumb switching triggers scope_id query param on /state and updates view
 recordedRestCalls.length = 0
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: { 'stored-this-chat': 'scope-auth' }, openSteps: {} }
 const scopedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check('switching scope_id queries /state with scope_id=scope-auth', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=scope-auth')), recordedRestCalls.join(', '))
-check('scoped view renders child scope goal and cost', scopedOverview.includes('Ship OAuth token verification') && scopedOverview.includes('$0.45'))
+check('scoped view renders child scope goal', scopedOverview.includes('Ship OAuth token verification'))
 
-// 6. Steps tab -> nested sub-swarm accordions + 2-Fail Freeze badge + scope chips
-globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'steps' }, scopeId: {}, openSteps: {} }
-const stepsHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Steps tab renders parent step + sub-progress + cost', stepsHtml.includes('auth-team') && stepsHtml.includes('1/2') && stepsHtml.includes('iter 2/2') && stepsHtml.includes('$0.45'))
-check('Steps tab renders 2-Fail Freeze badge', stepsHtml.includes('2-Fail Freeze') && stepsHtml.includes('hsw-freeze-badge'))
-check('Steps tab renders expandable nested sub-swarm accordion stages', stepsHtml.includes('hsw-substeps') && stepsHtml.includes('design-auth') && stepsHtml.includes('verify-auth'))
-check('Steps tab renders clickable scope chips', stepsHtml.includes('hsw-scope-chip') && stepsHtml.includes('Coordinator'))
+// 6. Board tab
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'board' }, scopeId: {}, openSteps: {} }
+const boardHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('Board tab renders resolved @coordinator -> @primary and #41', boardHtml.includes('@coordinator') && boardHtml.includes('→ @primary') && boardHtml.includes('#41'))
+check('Board tab renders safe markdown (bold, code, bullet list)', boardHtml.includes('hsw-md-bold') && boardHtml.includes('hsw-md-code') && boardHtml.includes('hsw-md-list'))
+check('Board tab renders dark custom filter button & zero <select>', boardHtml.includes('hsw-filter-btn') && !/<select[\s>]/i.test(boardHtml))
+check('Board tab renders explicit Show full message & Reply controls', boardHtml.includes('Show full message') && boardHtml.includes('>Reply<'))
 
-// 7. Agents tab
-globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'agents' }, scopeId: {}, openSteps: {} }
-const agentsHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Agents tab lists the lanes and scope chips', agentsHtml.includes('backend') && agentsHtml.includes('tester') && agentsHtml.includes('hsw-scope-chip'))
+// 7. Members tab (TEAM + RETIRED, plus auto-expand RETIRED when TEAM empty)
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
+const membersHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('Members tab renders TEAM and RETIRED sections with full @backend name, model, #seq & claim pill',
+  membersHtml.includes('TEAM') &&
+  membersHtml.includes('RETIRED') &&
+  membersHtml.includes('@backend') &&
+  membersHtml.includes('gemini-4-hydrogen') &&
+  membersHtml.includes('#42') &&
+  membersHtml.includes('src/auth.py') &&
+  membersHtml.includes('Implemented token check in src/auth.py.')
+)
+stateOpts = { allRetired: true }
+const retiredOnlyHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('Members tab auto-expands RETIRED when TEAM is empty', retiredOnlyHtml.includes('@storage-conformance-engineer') && retiredOnlyHtml.includes('PASS: all storage conformance tests green.'))
+stateOpts = {}
 
-// 8. Inbox tab
-globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'inbox' }, scopeId: {}, openSteps: {} }
-const inboxHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Inbox tab shows messages + channel + kind + scope chip', inboxHtml.includes('Approve token TTL?') && inboxHtml.includes('#auth') && inboxHtml.includes('need_decision') && inboxHtml.includes('hsw-scope-chip'))
+// 8. Graph tab
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'graph' }, scopeId: {}, openSteps: {} }
+const graphHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('Graph tab renders Hive SVG, hexagons, avatars, scrubber & legend',
+  graphHtml.includes('<svg') &&
+  graphHtml.includes('hsw-hive-svg') &&
+  graphHtml.includes('hsw-hex') &&
+  graphHtml.includes('Auth subsystem') &&
+  graphHtml.includes('hsw-scrubber-track') &&
+  graphHtml.includes('2 posts over') &&
+  graphHtml.includes('Hive') &&
+  graphHtml.includes('Mentions') &&
+  graphHtml.includes('Tasks done') &&
+  graphHtml.includes('Waiting on')
+)
 
-// 9. Claims tab
-globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'claims' }, scopeId: {}, openSteps: {} }
-const claimsHtml = renderToStaticMarkup(h(surface, { ctx }))
-check('Claims tab shows leases + lease_gen + artifacts', claimsHtml.includes('src/auth.py') && claimsHtml.includes('gen 2') && claimsHtml.includes('auth-delta'))
-
-// 10. CSS stylesheet & token checks
+// 9. CSS stylesheet & token checks
 const css = source.slice(source.indexOf('const CSS = `'), source.indexOf('const STYLE_ID'))
 check('ships its own stylesheet', css.includes('.hsw-panel'))
 check('styles use app tokens', css.includes('var(--ui-text-primary)') && css.includes('var(--ui-stroke-tertiary)'))
+check('CSS never references --ui-bg-input', !css.includes('--ui-bg-input'))
 const hex = [...css.matchAll(/#[0-9a-fA-F]{3,8}/g)].map(m => m[0])
 check('no raw colours beyond documented fallbacks', hex.every(x => ['#0b0b0c', '#d9a441'].includes(x)), hex.join(','))
 

@@ -272,6 +272,146 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     return f"{msg_max}:{h.hexdigest()[:12]}"
 
 
+_RAW_ID_RE = re.compile(r"^(?:[0-9a-f]{6,16}|\d+_[0-9a-f]{6})$", re.IGNORECASE)
+_MENTION_RE = re.compile(r"@([a-zA-Z0-9][a-zA-Z0-9_.-]{1,48})")
+_AVATAR_ROLES = frozenset({"coordinator", "lead", "briefer", "coder", "documenter", "verifier", "refinery"})
+
+
+def _normalize_avatar_role(profile: str, role_name: str = "") -> str:
+    p = str(profile or "").strip().lower()
+    if p in _AVATAR_ROLES:
+        return p
+    if p in ("cto", "orchestrator", "primary"):
+        return "coordinator"
+    if p in ("manager", "supervisor"):
+        return "lead"
+    if p in ("librarian", "researcher", "architect", "strategist", "analyst", "planner", "scout", "explorer"):
+        return "briefer"
+    rn = str(role_name or "").strip().lower()
+    if "brief" in rn or "architect" in rn:
+        return "briefer"
+    if "verif" in rn or "review" in rn or "audit" in rn:
+        return "verifier"
+    if "doc" in rn or "readme" in rn:
+        return "documenter"
+    if "refin" in rn or "merg" in rn:
+        return "refinery"
+    if "coord" in rn:
+        return "coordinator"
+    return "coder"
+
+
+def _clean_preview(text: str, limit: int = 120) -> str:
+    if not text:
+        return ""
+    s = _FENCED_CODE_RE.sub(" ", str(text))
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    joined = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    if len(joined) <= limit:
+        return joined
+    cut = joined[: max(1, limit - 1)].rsplit(" ", 1)[0]
+    if len(cut) < limit // 2:
+        cut = joined[: max(1, limit - 1)]
+    return cut.rstrip(" ,;:") + "…"
+
+
+def _split_goal_headline(goal: str) -> tuple[str, str]:
+    cleaned = re.sub(r"\s+", " ", str(goal or "")).strip()
+    if not cleaned:
+        return "", ""
+    # Split first sentence cleanly
+    m = re.match(r"^(.{12,140}?[.!?])(?:\s+|$)(.*)$", cleaned)
+    if m:
+        head = m.group(1).strip()
+        tail = m.group(2).strip()
+    else:
+        head = cleaned
+        tail = ""
+    if len(head) > 96:
+        short = head[:95].rsplit(" ", 1)[0]
+        if len(short) < 40:
+            short = head[:95]
+        rest = head[len(short):].strip()
+        head = short.rstrip(" ,;:") + "…"
+        tail = f"{rest} {tail}".strip() if tail else rest
+    if len(tail) > 240:
+        tail = _clean_preview(tail, 240)
+    return head, tail
+
+
+def _clean_objective(raw: str, fallback: str = "") -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return fallback
+    first_line = txt.splitlines()[0].strip()
+    first_line = re.sub(r"^\[?WORK PACKET\]?:?\s*", "", first_line, flags=re.IGNORECASE)
+    return _clean_preview(first_line, 90)
+
+
+def _session_models_from_state_db(sessions: set[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not sessions:
+        return out
+    state_path = _state_db_path()
+    if not state_path.exists():
+        return out
+    try:
+        sconn = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        sconn.execute("PRAGMA busy_timeout=5000")
+        try:
+            s_list = sorted(s for s in sessions if s)
+            if not s_list:
+                return out
+            marks = ",".join("?" * len(s_list))
+            for sid, model in sconn.execute(
+                f"SELECT id, model FROM sessions WHERE id IN ({marks})",
+                s_list,
+            ):
+                if model:
+                    out[str(sid)] = str(model)
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            sconn.close()
+    except Exception:
+        pass
+    return out
+
+
+def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
+    prof = str(step.get("role_profile") or "").strip().lower()
+    name = str(step.get("name") or "").strip().lower()
+    goal = str(step.get("goal") or "").strip().lower()
+    blob = f"{name} {goal}"
+    if prof in ("briefer", "librarian") or any(k in blob for k in ("brief", "architect", "design", "scout", "research")):
+        return "briefing", "Briefing & Architecture"
+    if prof in ("verifier", "refinery") or name.startswith("verify") or "verifier" in name or "release" in name:
+        return "verification", "Verification"
+    if prof == "documenter" or any(k in name for k in ("readme", "doc", "docs")):
+        return "docs", "Documentation & Polish"
+    if any(k in name for k in ("test", "qa", "spec", "conformance")) and prof != "verifier":
+        return "testing", "Testing & QA"
+    if any(k in blob for k in ("cli", "interface", "api", "ui", "frontend", "desktop", "endpoint", "hook")):
+        return "interface", "CLI & Interface"
+    if any(k in blob for k in ("storage", "store", "db", "sqlite", "schema", "core", "engine", "support", "backend")):
+        return "core", "Storage & Core"
+    return "other", "Other"
+
+
+def _aggregate_ws_state(ws_steps: list[dict[str, Any]]) -> str:
+    if not ws_steps:
+        return "queued"
+    if any(str(s.get("status") or "") in ("waiting", "failed") for s in ws_steps):
+        return "blocked"
+    if any(str(s.get("status") or "") == "active" and str(s.get("role_profile") or "").lower() == "verifier" for s in ws_steps):
+        return "review"
+    if any(str(s.get("status") or "") == "active" for s in ws_steps):
+        return "active"
+    if all(str(s.get("status") or "") in ("done", "skipped") for s in ws_steps):
+        return "done"
+    return "queued"
+
+
 def _scope_cost_map(conn: Any, scope_rows: list[dict[str, Any]]) -> dict[str, float]:
     """Best-effort read-only cost lookup per scope_id from live telemetry and state.db."""
     costs: dict[str, float] = {s["scope_id"]: 0.0 for s in scope_rows}
@@ -589,7 +729,17 @@ def state_payload(
         "breadcrumbs": breadcrumbs,
     }
 
-    # Build tree-wide session label/profile lookup for accurate cross-scope attribution
+    # Build universal human name resolution across scopes, roster, and steps
+    has_distinct_coord = any(int(sc.get("depth") or 0) > 0 for sc in raw_scopes) or any(
+        str(rr["role_profile"] or "").strip().lower() in ("coordinator", "cto")
+        for rr in conn.execute(
+            f"SELECT role_profile FROM roster WHERE scope_id IN ({marks})",
+            all_scope_ids,
+        )
+    )
+    root_owner = str(root_scope.get("owner_session") or "")
+    root_label = "primary" if has_distinct_coord else "coordinator"
+
     role_label_by_session: dict[str, str] = {}
     role_profile_by_session: dict[str, str] = {}
     all_roster_rows = conn.execute(
@@ -598,13 +748,116 @@ def state_payload(
         f"FROM roster WHERE scope_id IN ({marks}) ORDER BY started_ts ASC",
         all_scope_ids,
     ).fetchall()
+
+    for st_row in all_steps_rows:
+        cs = str(st_row["child_session"] or "").strip()
+        nm = str(st_row["name"] or "").strip()
+        prof = str(st_row["role_profile"] or "").strip()
+        if cs and nm:
+            role_label_by_session[cs] = nm
+        if cs and prof:
+            role_profile_by_session[cs] = prof
+
     for rr in all_roster_rows:
-        cs = str(rr["child_session"])
-        role_label_by_session[cs] = str(rr["role_name"] or _short(cs))
-        role_profile_by_session[cs] = str(rr["role_profile"] or "")
+        cs = str(rr["child_session"] or "").strip()
+        rn = str(rr["role_name"] or "").strip()
+        prof = str(rr["role_profile"] or "").strip()
+        if cs and rn:
+            role_label_by_session[cs] = rn
+        elif cs and cs not in role_label_by_session:
+            role_label_by_session[cs] = _short(cs)
+        if cs and prof:
+            role_profile_by_session[cs] = prof
+
+    coord_child_session = ""
+    for rr in all_roster_rows:
+        if str(rr["role_profile"] or "").strip().lower() in ("coordinator", "cto"):
+            coord_child_session = str(rr["child_session"] or "").strip()
+            break
+
+    for sc in raw_scopes:
+        ow = str(sc.get("owner_session") or "").strip()
+        if not ow:
+            continue
+        if int(sc.get("depth") or 0) == 0:
+            role_label_by_session[ow] = root_label
+            role_profile_by_session.setdefault(ow, "coordinator")
+        else:
+            if ow not in role_label_by_session or _RAW_ID_RE.match(role_label_by_session[ow]):
+                role_label_by_session[ow] = sc["label"] if sc["label"] and not _RAW_ID_RE.match(sc["label"]) else "coordinator"
+            role_profile_by_session.setdefault(ow, "coordinator")
+
+    suffix_to_session: dict[str, str] = {}
+    for sid in role_label_by_session:
+        if len(sid) >= 6:
+            suffix_to_session[sid[-8:]] = sid
+            suffix_to_session[sid[-6:]] = sid
+            if "_" in sid:
+                tail = sid.split("_")[-1]
+                if len(tail) >= 6:
+                    suffix_to_session[tail] = sid
+
+    def _resolve_identity(session_id: str, fallback_name: str = "") -> tuple[str, str]:
+        sid = str(session_id or "").strip()
+        fb = str(fallback_name or "").strip()
+        # Normalize 'lead' / 'coordinator' sender alias posted by root owner
+        if sid == "coordinator" and fb.lower() == "lead" and has_distinct_coord and root_owner:
+            return root_owner, root_label
+        if sid in role_label_by_session:
+            return sid, role_label_by_session[sid]
+        if sid and len(sid) >= 6:
+            for key in (sid[-8:], sid[-6:], sid.split("_")[-1]):
+                if key in suffix_to_session:
+                    msid = suffix_to_session[key]
+                    return msid, role_label_by_session[msid]
+        if fb:
+            if fb in role_label_by_session:
+                return fb, role_label_by_session[fb]
+            for key in (fb[-8:], fb[-6:], fb.split("_")[-1]):
+                if len(key) >= 6 and key in suffix_to_session:
+                    msid = suffix_to_session[key]
+                    return msid, role_label_by_session[msid]
+            if fb.lower() == "lead" and has_distinct_coord:
+                return root_owner or sid or "primary", root_label
+            if fb.lower() in ("primary", "owner"):
+                return root_owner or sid or "primary", root_label
+            if fb.lower() == "coordinator" and coord_child_session:
+                return coord_child_session, role_label_by_session.get(coord_child_session, "coordinator")
+            if not _RAW_ID_RE.match(fb):
+                return sid or fb, fb
+        if sid:
+            return sid, _short(sid)
+        return "", fb
+
+    def _resolve_label(session_id: str, fallback_name: str = "") -> str:
+        _, lbl = _resolve_identity(session_id, fallback_name)
+        return lbl
 
     target_scope_set = set(target_scope_ids)
     roster_rows = [rr for rr in all_roster_rows if str(rr["scope_id"]) in target_scope_set]
+    session_models = _session_models_from_state_db({str(rr["child_session"]) for rr in roster_rows if rr["child_session"]})
+
+    # Pre-fetch latest message per sender across target_scope_ids for member previews & last_seq
+    last_msg_by_sender: dict[str, tuple[int, str]] = {}
+    for lm_row in conn.execute(
+        f"SELECT id, sender_session, sender_name, body FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC",
+        target_scope_ids,
+    ):
+        canon_sid, _ = _resolve_identity(str(lm_row["sender_session"] or ""), str(lm_row["sender_name"] or ""))
+        if canon_sid and canon_sid not in last_msg_by_sender:
+            last_msg_by_sender[canon_sid] = (int(lm_row["id"]), _clean_preview(str(lm_row["body"] or ""), 140))
+
+    # Active claims per holder across target_scope_ids (for members[].active_claims)
+    claims_by_holder: dict[str, list[str]] = {}
+    raw_active_claims = conn.execute(
+        f"SELECT scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts "
+        f"FROM claims WHERE scope_id IN ({target_marks}) AND expires_ts>? ORDER BY ts ASC",
+        (*target_scope_ids, now),
+    ).fetchall()
+    for cl_r in raw_active_claims:
+        chs, _ = _resolve_identity(str(cl_r["holder_session"] or ""))
+        if chs:
+            claims_by_holder.setdefault(chs, []).append(str(cl_r["item"]))
 
     cursor_max_by_session: dict[str, int] = {}
     for crow in conn.execute(
@@ -620,12 +873,16 @@ def state_payload(
         else steps_by_scope.get(active_scope_id, [])
     )
     step_goal_by_child: dict[str, str] = {}
+    step_state_by_child: dict[str, str] = {}
+    step_ended_by_child: dict[str, float | None] = {}
     for st in active_steps_raw:
         cs = str(st.get("child_session") or "")
         if cs:
             wp = _json_load(st.get("work_packet_json"), {})
             if isinstance(wp, dict):
                 step_goal_by_child[cs] = str(wp.get("objective") or wp.get("brief") or "")
+            step_state_by_child[cs] = str(st.get("status") or "")
+            step_ended_by_child[cs] = st.get("ended_ts")
 
     members: list[dict[str, Any]] = []
     for r in roster_rows:
@@ -648,6 +905,8 @@ def state_payload(
                 (*target_scope_ids, last_read, sid, sid),
             ).fetchone()[0]
         )
+        raw_goal = step_goal_by_child.get(sid, "")
+        lm_seq, lm_preview = last_msg_by_sender.get(sid, (None, ""))
         members.append(
             {
                 "scope_id": row_scope_id,
@@ -660,15 +919,21 @@ def state_payload(
                 "name": role_name,
                 "kind": profile,
                 "role_profile": profile,
+                "avatar_role": _normalize_avatar_role(profile, role_name),
+                "group": "retired" if m_state == "retired" else "team",
                 "status": coarse_status,
                 "status_raw": m_state,
                 "state": m_state,
                 "parent_session": d.get("parent_session") or "",
-                "model": d.get("model") or "",
+                "model": str(d.get("model") or session_models.get(sid) or ""),
                 "provider": d.get("provider") or "",
                 "worktree_path": d.get("worktree_path") or "",
                 "ephemeral": bool(d.get("ephemeral")),
-                "goal": step_goal_by_child.get(sid, ""),
+                "goal": raw_goal,
+                "objective": _clean_objective(raw_goal, fallback=profile or role_name),
+                "last_seq": lm_seq,
+                "last_message_preview": lm_preview,
+                "active_claims": claims_by_holder.get(sid, []),
                 "unread": unread_cnt,
                 "last_read": last_read,
                 "last_seen_s": quiet_s,
@@ -853,23 +1118,28 @@ def state_payload(
         m_scope_id = str(md["scope_id"])
         m_scope = scope_map.get(m_scope_id) or root_scope
         ss = str(md.get("sender_session") or "")
-        sn = str(md.get("sender_name") or _short(ss))
+        sn = str(md.get("sender_name") or "")
+        canon_sender_id, sender_label = _resolve_identity(ss, sn)
         to_s = md.get("to_session")
+        canon_to_id, to_label = _resolve_identity(str(to_s)) if to_s else ("", None)
         messages.append(
             {
                 "seq": int(md["id"]),
                 "scope_id": m_scope_id,
                 "scope_label": m_scope["label"],
                 "scope_depth": int(m_scope.get("depth") or 0),
-                "sender": f"{sn} {_short(ss)}".strip() if ss else sn,
+                "sender": sender_label,
                 "sender_session": ss,
-                "sender_name": sn,
-                "sender_role": sn,
+                "sender_canonical": canon_sender_id,
+                "sender_name": sender_label,
+                "sender_role": sender_label,
+                "sender_label": sender_label,
                 "kind": str(md.get("kind") or "info"),
                 "body": str(md.get("body") or ""),
                 "to": to_s,
                 "to_session": to_s,
-                "to_label": role_label_by_session.get(str(to_s), _short(str(to_s))) if to_s else None,
+                "to_canonical": canon_to_id or None,
+                "to_label": to_label,
                 "channel": str(md.get("channel") or "main"),
                 "verdict_of_step": int(md.get("verdict_of_step") or 0),
                 "verdict_of_attempt": int(md.get("verdict_of_attempt") or 0),
@@ -879,13 +1149,8 @@ def state_payload(
         )
 
     # Claims for target_scope_ids
-    claim_rows = conn.execute(
-        f"SELECT scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts "
-        f"FROM claims WHERE scope_id IN ({target_marks}) AND expires_ts>? ORDER BY ts ASC",
-        (*target_scope_ids, now),
-    ).fetchall()
     claims: list[dict[str, Any]] = []
-    for cr in claim_rows:
+    for cr in raw_active_claims:
         cd = dict(cr)
         c_scope_id = str(cd["scope_id"])
         c_scope = scope_map.get(c_scope_id) or root_scope
@@ -897,7 +1162,7 @@ def state_payload(
                 "item": str(cd["item"]),
                 "holder": hs,
                 "holder_session": hs,
-                "holder_label": role_label_by_session.get(hs, _short(hs)),
+                "holder_label": _resolve_label(hs),
                 "lease_gen": int(cd.get("lease_gen") or 1),
                 "expires_ts": cd.get("expires_ts"),
                 "expires_in": max(0, int(float(cd.get("expires_ts") or now) - now)),
@@ -1053,9 +1318,194 @@ def state_payload(
             break
     needs_you = _ends_with_question(last_authority_msg) if last_authority_msg is not None else False
 
+    goal_title, goal_subtitle = _split_goal_headline(goal)
+    summary_progress = {
+        "done": sum(1 for t in overview_tasks if t["state"] == "done"),
+        "total": len(overview_tasks),
+        "active": sum(1 for t in overview_tasks if t["state"] == "active"),
+        "blocked": sum(1 for t in overview_tasks if t["state"] == "blocked"),
+        "review": sum(1 for t in overview_tasks if t["state"] == "review"),
+        "queued": sum(1 for t in overview_tasks if t["state"] == "queued"),
+    }
+
+    # Build grouped workstreams (2-6 clusters)
+    # Count artifacts per step_id across target_scope_ids (unbounded count for raw evidence)
+    deliverable_cnt_by_step: dict[int, int] = {}
+    raw_ev_cnt_by_step: dict[int, int] = {}
+    total_raw_evidence = 0
+    for ar_cnt_row in conn.execute(
+        f"SELECT step_id, type, COUNT(*) FROM artifacts WHERE scope_id IN ({target_marks}) GROUP BY step_id, type",
+        target_scope_ids,
+    ):
+        st_id_k = int(ar_cnt_row[0] or 0)
+        a_type_k = str(ar_cnt_row[1] or "")
+        cnt_k = int(ar_cnt_row[2] or 0)
+        if a_type_k == "evidence":
+            total_raw_evidence += cnt_k
+            raw_ev_cnt_by_step[st_id_k] = raw_ev_cnt_by_step.get(st_id_k, 0) + cnt_k
+        elif a_type_k in ("verdict", "delta", "scope_digest", "context_pack"):
+            deliverable_cnt_by_step[st_id_k] = deliverable_cnt_by_step.get(st_id_k, 0) + cnt_k
+
+    child_scopes = [sc for sc in raw_scopes if int(sc.get("depth") or 0) >= 1]
+    workstreams: list[dict[str, Any]] = []
+    if len(child_scopes) >= 2 and (is_all_scopes or active_scope_id == str(root_scope["scope_id"])):
+        for cs in child_scopes:
+            cs_id = str(cs["scope_id"])
+            cs_steps = [s for s in steps if s["scope_id"] == cs_id] or [
+                {
+                    "id": int(x["step_id"]),
+                    "name": str(x.get("name") or ""),
+                    "role_profile": str(x.get("role_profile") or ""),
+                    "status": str(x.get("status") or "pending"),
+                    "assignee": str(x.get("child_session") or ""),
+                    "goal": "",
+                }
+                for x in steps_by_scope.get(cs_id, [])
+            ]
+            done_n = sum(1 for x in cs_steps if x["status"] in ("done", "skipped"))
+            tot_n = len(cs_steps)
+            s_ids = [int(x["id"]) for x in cs_steps]
+            m_sids = list(dict.fromkeys(str(x.get("assignee") or "") for x in cs_steps if x.get("assignee")))
+            ws_state = "done" if cs.get("state") == "closed" else _aggregate_ws_state(cs_steps)
+            workstreams.append(
+                {
+                    "id": cs_id,
+                    "title": cs["label"],
+                    "description": _clean_preview(cs.get("summary") or ", ".join(x["name"] for x in cs_steps[:4]), 120),
+                    "state": ws_state,
+                    "done": done_n,
+                    "total": tot_n,
+                    "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
+                    "scope_id": cs_id,
+                    "is_child_scope": True,
+                    "member_sessions": m_sids,
+                    "step_ids": s_ids,
+                    "deliverables_count": sum(deliverable_cnt_by_step.get(i, 0) for i in s_ids),
+                    "raw_evidence_count": sum(raw_ev_cnt_by_step.get(i, 0) for i in s_ids),
+                }
+            )
+    elif len(child_scopes) == 1 and not is_all_scopes and len(steps) == 1 and steps[0].get("child_scope_id"):
+        st0 = steps[0]
+        cs_id = str(st0["child_scope_id"])
+        cs = scope_map.get(cs_id) or root_scope
+        sub = st0.get("sub_progress") or {}
+        done_n = int(sub.get("done") or 0)
+        tot_n = int(sub.get("total") or 0)
+        cs_steps = steps_by_scope.get(cs_id, [])
+        s_ids = [int(x["step_id"]) for x in cs_steps]
+        m_sids = list(dict.fromkeys(str(x.get("child_session") or "") for x in cs_steps if x.get("child_session")))
+        workstreams.append(
+            {
+                "id": cs_id,
+                "title": cs["label"],
+                "description": _clean_preview(st0.get("goal") or cs.get("summary") or "", 120),
+                "state": "done" if st0["status"] in ("done", "skipped") else _aggregate_ws_state(steps),
+                "done": done_n,
+                "total": tot_n,
+                "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
+                "scope_id": cs_id,
+                "is_child_scope": True,
+                "member_sessions": m_sids,
+                "step_ids": s_ids,
+                "deliverables_count": sum(deliverable_cnt_by_step.get(i, 0) for i in s_ids),
+                "raw_evidence_count": sum(raw_ev_cnt_by_step.get(i, 0) for i in s_ids),
+            }
+        )
+    else:
+        # Flat swarm or single-coordinator wrapper: group steps into semantic domain buckets
+        bucket_steps = [s for s in steps if not (len(child_scopes) == 1 and s.get("child_scope_id"))]
+        if not bucket_steps:
+            bucket_steps = list(steps)
+        buckets: dict[str, dict[str, Any]] = {}
+        bucket_order = ["briefing", "core", "interface", "testing", "docs", "verification", "other"]
+        for s in bucket_steps:
+            bid, btitle = _classify_workstream(s)
+            b = buckets.setdefault(bid, {"id": bid, "title": btitle, "steps": []})
+            b["steps"].append(s)
+
+        ordered_ids = [b for b in bucket_order if b in buckets]
+        if len(ordered_ids) > 6:
+            keep = ordered_ids[:5]
+            overflow = ordered_ids[5:]
+            other_bucket = buckets.setdefault("other", {"id": "other", "title": "Other", "steps": []})
+            for ob in overflow:
+                if ob != "other":
+                    other_bucket["steps"].extend(buckets[ob]["steps"])
+                    del buckets[ob]
+            ordered_ids = [b for b in keep if b in buckets] + (["other"] if "other" in buckets else [])
+
+        for bid in ordered_ids:
+            b = buckets[bid]
+            b_steps = b["steps"]
+            done_n = sum(1 for x in b_steps if x["status"] in ("done", "skipped"))
+            tot_n = len(b_steps)
+            s_ids = [int(x["id"]) for x in b_steps]
+            m_sids = list(dict.fromkeys(str(x.get("assignee") or "") for x in b_steps if x.get("assignee")))
+            names_preview = ", ".join(x["name"] for x in b_steps[:4] if x.get("name"))
+            ws_scope_id = b_steps[0]["scope_id"] if b_steps else active_scope_id
+            workstreams.append(
+                {
+                    "id": bid,
+                    "title": b["title"],
+                    "description": _clean_preview(names_preview, 120),
+                    "state": _aggregate_ws_state(b_steps),
+                    "done": done_n,
+                    "total": tot_n,
+                    "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
+                    "scope_id": ws_scope_id,
+                    "is_child_scope": False,
+                    "member_sessions": m_sids,
+                    "step_ids": s_ids,
+                    "deliverables_count": sum(deliverable_cnt_by_step.get(i, 0) for i in s_ids),
+                    "raw_evidence_count": sum(raw_ev_cnt_by_step.get(i, 0) for i in s_ids),
+                }
+            )
+
+    # Team preview (coordinator + leads + up to 3 active/recent members)
+    team_preview: list[dict[str, Any]] = []
+    seen_preview: set[str] = set()
+    prioritized_members = sorted(
+        members,
+        key=lambda m: (
+            0 if m["avatar_role"] in ("coordinator", "lead") else 1,
+            0 if m["state"] == "active" else 1,
+            -(m["last_seq"] or 0),
+        ),
+    )
+    for m in prioritized_members[:5]:
+        if m["session"] in seen_preview:
+            continue
+        seen_preview.add(m["session"])
+        team_preview.append(
+            {
+                "session": m["session"],
+                "name": m["name"],
+                "role_profile": m["role_profile"],
+                "avatar_role": m["avatar_role"],
+                "state": m["state"],
+                "last_message_preview": m["last_message_preview"],
+                "last_seq": m["last_seq"],
+            }
+        )
+
+    deliverables = [
+        a for a in artifacts if a.get("type") in ("verdict", "delta", "scope_digest", "context_pack")
+    ]
+    claims_summary = {
+        "active": claims,
+        "deliverables": deliverables,
+        "raw_evidence_count": total_raw_evidence,
+    }
+
     overview = {
         "goal": goal,
+        "goal_title": goal_title,
+        "goal_subtitle": goal_subtitle,
         "vision_anchor": va or root_va,
+        "summary_progress": summary_progress,
+        "workstreams": workstreams,
+        "team_preview": team_preview,
+        "claims_summary": claims_summary,
         "tasks": overview_tasks,
         "threads": overview_threads,
         "needs_you": needs_you,
@@ -1113,6 +1563,160 @@ def state_payload(
             round(unverified_cnt / len(verdict_req_done), 3) if verdict_req_done else None
         ),
         "redundant_work_rate": round(repeated_cnt / len(steps), 3) if steps else None,
+    }
+
+    escalations_resolved = [
+        {
+            "seq": m["seq"],
+            "sender_label": m["sender_label"],
+            "to_label": m["to_label"] or root_label,
+            "summary": _clean_preview(m["body"], 120),
+        }
+        for m in messages
+        if m["kind"] == "need_decision"
+    ]
+
+    # Graph payload (Hive clusters + Mentions arcs + Timeline scrubber)
+    coord_member = next((m for m in members if m["avatar_role"] == "coordinator"), None)
+    if coord_member:
+        center_id = coord_member["session"]
+        center_session = coord_member["session"]
+        center_label = coord_member["name"]
+        center_avatar = "coordinator"
+        center_state = coord_member["state"]
+    else:
+        center_id = root_owner or "primary"
+        center_session = root_owner
+        center_label = root_label
+        center_avatar = "coordinator"
+        center_state = "done" if closed else "active"
+
+    graph_clusters = [
+        {
+            "id": w["id"],
+            "title": w["title"],
+            "state": w["state"],
+            "done": w["done"],
+            "total": w["total"],
+            "scope_id": w["scope_id"],
+            "member_ids": list(w["member_sessions"]),
+            "step_ids": list(w["step_ids"]),
+        }
+        for w in workstreams
+    ]
+
+    cluster_for_member: dict[str, str] = {}
+    for w in workstreams:
+        for ms in w["member_sessions"]:
+            cluster_for_member.setdefault(ms, w["id"])
+    default_cluster_id = graph_clusters[0]["id"] if graph_clusters else "other"
+
+    graph_nodes: list[dict[str, Any]] = []
+    known_node_ids: set[str] = {center_id}
+    if root_owner:
+        known_node_ids.add(root_owner)
+    member_by_lower_name = {m["name"].lower(): m["session"] for m in members if m.get("name")}
+    for m in members:
+        if m["session"] == center_id:
+            continue
+        known_node_ids.add(m["session"])
+        graph_nodes.append(
+            {
+                "id": m["session"],
+                "session": m["session"],
+                "label": m["name"],
+                "role_profile": m["role_profile"],
+                "avatar_role": m["avatar_role"],
+                "cluster_id": cluster_for_member.get(m["session"], default_cluster_id),
+                "state": m["state"],
+                "final_step_state": step_state_by_child.get(m["session"], m["state"]),
+                "retired": m["group"] == "retired",
+                "started_ts": m["started_ts"],
+                "ended_ts": m["stopped_ts"] or step_ended_by_child.get(m["session"]),
+                "last_seq": m["last_seq"],
+            }
+        )
+
+    step_assignee_by_id = {s["id"]: s["assignee"] for s in steps if s.get("assignee")}
+    timeline_events: list[dict[str, Any]] = []
+    edge_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for m in messages:
+        from_id = m.get("sender_canonical") or m.get("sender_session") or center_id
+        if from_id == "primary" and root_owner:
+            from_id = root_owner
+        from_label = m["sender_label"]
+        raw_kind = str(m.get("kind") or "info")
+        if raw_kind == "verdict":
+            ev_kind = "verdict_pass" if str(m.get("body") or "").lstrip().upper().startswith("PASS") else "verdict_fail"
+        else:
+            ev_kind = raw_kind
+
+        step_target = int(m.get("verdict_of_step") or 0)
+        to_id = ""
+        if step_target > 0 and step_target in step_assignee_by_id:
+            to_id = step_assignee_by_id[step_target]
+        elif m.get("to_canonical"):
+            to_id = str(m["to_canonical"])
+        elif raw_kind == "need_decision":
+            to_id = root_owner if (from_id == center_id and root_owner) else center_id
+        else:
+            for mention in _MENTION_RE.findall(str(m.get("body") or "")):
+                ml = mention.lower()
+                if ml in member_by_lower_name:
+                    to_id = member_by_lower_name[ml]
+                    break
+                if ml in ("primary", "owner") and root_owner:
+                    to_id = root_owner
+                    break
+                if ml == "coordinator":
+                    to_id = center_id
+                    break
+        if not to_id:
+            to_id = center_id
+        to_label = _resolve_label(to_id)
+
+        timeline_events.append(
+            {
+                "seq": m["seq"],
+                "ts": m["ts"],
+                "from_id": from_id,
+                "from_label": from_label,
+                "to_id": to_id,
+                "to_label": to_label,
+                "kind": ev_kind,
+                "step_id": step_target,
+                "summary": _clean_preview(m["body"], 120),
+            }
+        )
+        ek = (from_id, to_id, ev_kind)
+        if ek not in edge_agg:
+            edge_agg[ek] = {"from_id": from_id, "to_id": to_id, "kind": ev_kind, "count": 0, "last_seq": m["seq"]}
+        edge_agg[ek]["count"] += 1
+        edge_agg[ek]["last_seq"] = max(edge_agg[ek]["last_seq"], m["seq"])
+
+    ev_timestamps = [float(ev["ts"]) for ev in timeline_events if ev.get("ts")]
+    start_ts = min(ev_timestamps) if ev_timestamps else (root_scope.get("created_ts") or 0.0)
+    end_ts = max(ev_timestamps) if ev_timestamps else (root_scope.get("closed_ts") or start_ts)
+    graph_payload = {
+        "center": {
+            "id": center_id,
+            "session": center_session,
+            "label": center_label,
+            "avatar_role": center_avatar,
+            "done": summary_progress["done"],
+            "total": summary_progress["total"],
+            "state": center_state,
+        },
+        "clusters": graph_clusters,
+        "nodes": graph_nodes,
+        "edges": list(edge_agg.values()),
+        "timeline": {
+            "total_posts": len(timeline_events),
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "span_seconds": max(0, int(float(end_ts or 0) - float(start_ts or 0))),
+            "events": timeline_events,
+        },
     }
 
     root_swarm_info = {
@@ -1174,9 +1778,11 @@ def state_payload(
         "awaiting": {
             "steps": waiting_steps,
             "escalations": need_decisions,
+            "escalations_resolved": escalations_resolved,
             "needs_you": needs_you,
             "total": waiting_steps + (1 if needs_you else 0),
         },
+        "graph": graph_payload,
         "metrics": metrics,
         "head_seq": scope_msg_max,
         "watermark": head_seq_for_root(conn, str(root_scope["root_swarm_id"])),
