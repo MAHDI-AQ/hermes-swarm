@@ -204,3 +204,161 @@ def test_all_scopes_mode_tree_counts_and_closed_sub_progress_frozen_false(board_
     p_after = board_state.state_payload(conn, root, viewer="owner_1", scope_id="")
     parent_row = next(s for s in p_after["steps"] if s["step_id"] == st_parent)
     assert parent_row["sub_progress"]["frozen"] is False
+
+
+def test_antigravity_human_name_resolution_no_hex_leaks(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = bus.db_path()
+    conn = bus.connect(db)
+    try:
+        root = "sw_hex_fix"
+        owner_sess = "local-owner-1111"
+        coord_sess = "20261207_004422_a1f09254"
+        eng_sess = "20261207_004455_7_539ce9"
+        cli_sess = "20261207_005500_6_508617"
+
+        bus.scope_open(conn, root_swarm_id=root, owner_session=owner_sess, tier="C", vision_anchor={"goal": "Fix names"}, scope_id=root)
+        bus.scope_open(conn, root_swarm_id=root, parent_scope_id=root, owner_session=coord_sess, tier="C", vision_anchor="Coord", scope_id=f"{root}:c1")
+        bus.roster_upsert(conn, root, coord_sess, role_name="coordinator", role_profile="coordinator", parent_session=owner_sess)
+        bus.roster_upsert(conn, f"{root}:c1", eng_sess, role_name="storage-engineer", role_profile="coder", parent_session=coord_sess)
+        bus.roster_upsert(conn, f"{root}:c1", cli_sess, role_name="cli-developer", role_profile="coder", parent_session=coord_sess)
+
+        # Post messages with raw hex sender_name and legacy 'lead' sender_name
+        bus.post_msg(conn, f"{root}:c1", eng_sess, "7_539ce9", "need_decision", "Need schema call", to_session=coord_sess)
+        bus.post_msg(conn, f"{root}:c1", cli_sess, "6_508617", "info", "CLI wired", to_session=eng_sess)
+        bus.post_msg(conn, f"{root}:c1", coord_sess, "lead", "steer", "Proceed", to_session=eng_sess)
+
+        p = board_state.state_payload(conn, root, viewer=owner_sess, scope_id="all")
+        bad_hexes = ("7_539ce9", "a1f09254", "6_508617")
+
+        for msg in p["messages"]:
+            assert msg["sender_label"] not in bad_hexes
+            assert msg["to_label"] not in bad_hexes
+            assert msg["sender_label"] != "lead"
+        assert any(m["sender_label"] == "storage-engineer" and m["to_label"] == "coordinator" for m in p["messages"])
+        assert any(m["sender_label"] == "cli-developer" and m["to_label"] == "storage-engineer" for m in p["messages"])
+        assert any(m["sender_label"] == "coordinator" and m["to_label"] == "storage-engineer" for m in p["messages"])
+
+        esc_res = p["awaiting"]["escalations_resolved"]
+        assert esc_res
+        assert esc_res[0]["sender_label"] == "storage-engineer"
+        assert esc_res[0]["to_label"] == "coordinator"
+
+        for ev in p["graph"]["timeline"]["events"]:
+            assert ev["from_label"] not in bad_hexes
+            assert ev["to_label"] not in bad_hexes
+    finally:
+        bus.close_pooled(db)
+
+
+def test_antigravity_overview_workstreams_team_preview_and_claims_summary(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = bus.db_path()
+    conn = bus.connect(db)
+    try:
+        # Case A: Single-wrapper coordinator scope -> domain workstream clusters (is_child_scope=False)
+        root_a = "sw_ws_flat"
+        anchor = {"goal": "Build a clean local tracker CLI. Split into storage and CLI.", "constraints": "stdlib only"}
+        bus.scope_open(conn, root_swarm_id=root_a, owner_session="primary_a", tier="C", vision_anchor=anchor, scope_id=root_a)
+        child_a = f"{root_a}:main"
+        bus.scope_open(conn, root_swarm_id=root_a, parent_scope_id=root_a, owner_session="coord_a", tier="C", vision_anchor="Main", scope_id=child_a)
+        bus.roster_upsert(conn, root_a, "coord_a", role_name="coordinator", role_profile="coordinator", parent_session="primary_a")
+
+        for sess, name, prof in (
+            ("br_a", "project-briefer", "briefer"),
+            ("st_a", "storage-engineer", "coder"),
+            ("cl_a", "cli-developer", "coder"),
+            ("dc_a", "readme-documenter", "documenter"),
+            ("vr_a", "final-verifier", "verifier"),
+        ):
+            bus.roster_upsert(conn, child_a, sess, role_name=name, role_profile=prof, parent_session="coord_a")
+            sid_step = bus.step_create(conn, child_a, name=name, role_profile=prof, work_packet={"objective": f"Own {name}"})
+            bus.step_claim_cas(conn, child_a, sess, role_name=name, step_id=sid_step)
+            bus.step_submit(conn, child_a, sid_step, sess, "done", summary=f"{name} complete")
+
+        # Add raw evidence hashes vs high-signal deliverable + active claim
+        bus.evidence_record(conn, child_a, 2, 1, "st_a", "pytest -q", 0, git_tree_sha="deadbeef")
+        bus.evidence_record(conn, child_a, 3, 1, "cl_a", "pytest -q", 0, git_tree_sha="cafebabe")
+        bus.claim_upsert(conn, child_a, "src/storage.py", "st_a", ttl=600)
+        bus.post_msg(conn, root_a, "coord_a", "coordinator", "info", "Coordinating pulse build")
+
+        p_a = board_state.state_payload(conn, root_a, viewer="primary_a", scope_id="all")
+        ov_a = p_a["overview"]
+        assert ov_a["goal_title"]
+        assert ov_a["summary_progress"]["done"] >= 5
+        assert len(ov_a["workstreams"]) >= 3
+        assert all(ws["is_child_scope"] is False for ws in ov_a["workstreams"])
+        assert ov_a["team_preview"] and ov_a["team_preview"][0]["name"] == "coordinator"
+        assert ov_a["team_preview"][0]["last_message_preview"]
+        assert ov_a["claims_summary"]["raw_evidence_count"] == 2
+        assert len(ov_a["claims_summary"]["active"]) == 1
+        assert all(d["type"] != "evidence" for d in ov_a["claims_summary"]["deliverables"])
+
+        # Case B: >= 2 sibling child scopes -> workstreams grouped by sibling child scopes (is_child_scope=True)
+        root_b = "sw_ws_multi"
+        bus.scope_open(conn, root_swarm_id=root_b, owner_session="primary_b", tier="C", vision_anchor="Multi", scope_id=root_b)
+        for sub_id, lead_sess, sub_name in ((f"{root_b}:s1", "lead_1", "backend-team"), (f"{root_b}:s2", "lead_2", "frontend-team")):
+            bus.scope_open(conn, root_swarm_id=root_b, parent_scope_id=root_b, owner_session=lead_sess, tier="B", vision_anchor=sub_name, scope_id=sub_id)
+            bus.step_create(conn, sub_id, name=f"{sub_name}-step", role_profile="coder")
+
+        p_b = board_state.state_payload(conn, root_b, viewer="primary_b", scope_id="all")
+        ws_b = p_b["overview"]["workstreams"]
+        assert len(ws_b) == 2
+        assert all(ws["is_child_scope"] is True for ws in ws_b)
+    finally:
+        bus.close_pooled(db)
+
+
+def test_antigravity_members_and_graph_payload(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = bus.db_path()
+    conn = bus.connect(db)
+    try:
+        root = "sw_graph_v1"
+        bus.scope_open(conn, root_swarm_id=root, owner_session="primary_g", tier="B", vision_anchor="Graph", scope_id=root)
+        bus.roster_upsert(conn, root, "c1", role_name="storage-engineer", role_profile="coder", parent_session="primary_g")
+        bus.roster_upsert(conn, root, "v1", role_name="final-verifier", role_profile="verifier", parent_session="primary_g", ephemeral=1)
+        st1 = bus.step_create(conn, root, name="storage-engineer", role_profile="coder", work_packet={"objective": "Build SQLite storage layer"})
+        bus.step_claim_cas(conn, root, "c1", role_name="storage-engineer", step_id=st1)
+        bus.claim_upsert(conn, root, "pulse/storage.py", "c1", ttl=600)
+
+        st2 = bus.step_create(conn, root, name="final-verifier", role_profile="verifier", work_packet={"verify_of_step": st1, "verify_of_attempt": 1})
+        bus.step_claim_cas(conn, root, "v1", role_name="final-verifier", step_id=st2)
+        bus.roster_retire(conn, root, "v1", summary="done", fail_waiting=False)
+
+        # Cover all 5 graph edge kinds: info, steer, need_decision, verdict_fail, verdict_pass
+        bus.post_msg(conn, root, "c1", "storage-engineer", "info", "Schema landed", to_session="primary_g")
+        bus.post_msg(conn, root, "primary_g", "primary", "steer", "Add index", to_session="c1")
+        bus.post_msg(conn, root, "c1", "storage-engineer", "need_decision", "Index unique?", to_session="primary_g")
+        bus.post_msg(conn, root, "v1", "final-verifier", "verdict", "FAIL: missing index", to_session="primary_g", verdict_of_step=st1, verdict_of_attempt=1)
+        bus.post_msg(conn, root, "v1", "final-verifier", "verdict", "PASS: verified", to_session="primary_g", verdict_of_step=st1, verdict_of_attempt=1)
+
+        p = board_state.state_payload(conn, root, viewer="primary_g", scope_id="all")
+
+        # Members enrichments
+        by_name = {m["name"]: m for m in p["members"]}
+        c1_m = by_name["storage-engineer"]
+        v1_m = by_name["final-verifier"]
+        assert c1_m["group"] == "team"
+        assert v1_m["group"] == "retired"
+        assert c1_m["avatar_role"] == "coder"
+        assert v1_m["avatar_role"] == "verifier"
+        assert "SQLite storage" in c1_m["objective"]
+        assert c1_m["last_seq"] is not None
+        assert c1_m["last_message_preview"]
+        assert any("pulse/storage.py" in cl.replace("\\", "/") for cl in c1_m["active_claims"])
+
+        # Graph payload
+        g = p["graph"]
+        assert g["center"]["label"]
+        assert len(g["clusters"]) == len(p["overview"]["workstreams"])
+        assert len(g["nodes"]) >= 2
+        edge_kinds = {e["kind"] for e in g["edges"]}
+        assert {"info", "steer", "need_decision", "verdict_fail", "verdict_pass"} <= edge_kinds
+        tl = g["timeline"]
+        assert tl["total_posts"] == len(tl["events"]) == 5
+        assert tl["span_seconds"] >= 0
+        seqs = [ev["seq"] for ev in tl["events"]]
+        assert seqs == sorted(seqs)
+    finally:
+        bus.close_pooled(db)
