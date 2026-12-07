@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "8.2.0"
+version: "8.2.1"
 description: "OPT-IN ONLY orchestration playbook for hermes-swarm — activate ONLY when the user explicitly invokes /swarm or explicitly asks to run a swarm. NEVER use unprompted for normal questions, research, or plain delegate_task requests."
 license: MIT
 ---

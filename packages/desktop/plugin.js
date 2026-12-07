@@ -86,6 +86,34 @@ const createMiniStore = initial => {
 const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {} })
 const $liveStreams = createMiniStore({})
 const $swarmStatus = createMiniStore({})
+const FX_MODE_KEY = 'hsw:fxMode'
+const readStoredFxMode = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'full'
+    return window.localStorage.getItem(FX_MODE_KEY) === 'lite' ? 'lite' : 'full'
+  } catch {
+    return 'full'
+  }
+}
+const $fxMode = createMiniStore(readStoredFxMode())
+const setFxMode = next => {
+  const mode = next === 'lite' ? 'lite' : 'full'
+  $fxMode.set(mode)
+  if (mode === 'lite') {
+    _activeChips.clear()
+    if (fxLayerEl) {
+      while (fxLayerEl.firstChild) fxLayerEl.removeChild(fxLayerEl.firstChild)
+    }
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(FX_MODE_KEY, mode)
+    }
+  } catch {
+    /* ignore storage sandbox */
+  }
+}
+const useFxMode = () => useSyncExternalStore($fxMode.subscribe, $fxMode.get, () => 'full')
 const startedAtByKey = new Map()
 const txCacheByKey = new Map()
 const laneSyncListeners = new Map()
@@ -630,13 +658,25 @@ const ago = seconds => {
 
 const num = n => {
   const v = Number(n) || 0
-  if (v < 1000) return String(v)
-  const digits = v >= 1000000 ? 2 : 1
+  const av = Math.abs(v)
+  if (av < 1000) return String(Math.round(v))
+  if (av < 10000) {
+    try {
+      return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(Math.round(v))
+    } catch {
+      return String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+    }
+  }
+  const digits = av >= 1000000 ? 3 : 2
   try {
-    return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: digits }).format(v)
+    return new Intl.NumberFormat(undefined, {
+      notation: 'compact',
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits
+    }).format(v)
   } catch {
-    if (v >= 1000000) return `${(Math.round(v / 10000) / 100).toFixed(2).replace(/\.?0+$/, '')}M`
-    return `${Math.round(v / 100) / 10}k`
+    if (av >= 1000000) return `${(v / 1000000).toFixed(3)}M`
+    return `${(v / 1000).toFixed(2)}K`
   }
 }
 
@@ -1152,11 +1192,10 @@ const LiveElapsedTimer = memo(function LiveElapsedTimer({ startedTs, active = tr
   useEffect(() => {
     setElapsed(computeNow())
     if (!active || fixedDur > 0 || startSec <= 0 || typeof window === 'undefined') return undefined
-    const stepMs = prefersReducedMotion() ? 1000 : 250
     const id = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return
       setElapsed(Math.max(0, Date.now() / 1000 - startSec))
-    }, stepMs)
+    }, 250)
     return () => clearInterval(id)
   }, [active, fixedDur, startSec])
 
@@ -1197,12 +1236,353 @@ const LiveActivityPill = memo(function LiveActivityPill({ activity, working }) {
 })
 
 const MAX_ABSORB_CHIPS = 4
-const ABSORB_IMPACT_MS = 500
+const MAX_GLOBAL_FX_NODES = 64
+const ABSORB_IMPACT_MS = 660
 const ABSORB_CHIP_LIFE_MS = 700
-const ABSORB_COUNT_MS = 340
+const ABSORB_COUNT_MS = 360
+const ABSORB_POP_MS = 400
 const ABSORB_FLASH_MS = 440
-const ABSORB_FLASH_COOLDOWN_MS = 340
-const ABSORB_STAGGER_X = [0, -10, 10, -5]
+const ABSORB_CLASS_MS = 260
+const ABSORB_RING_MS = 360
+const ABSORB_FLASH_COOLDOWN_MS = 220
+const ABSORB_STAGGER_X = [0, -14, 14, -7]
+const FX_LAYER_ID = 'hermes-swarm-fx-layer'
+const _activeChips = new Set()
+const TONE_PALETTE = {
+  good: {
+    fg: 'rgb(52, 211, 153)',
+    glow: 'rgba(52, 211, 153, 0.58)',
+    bg: 'rgba(16, 185, 129, 0.22)',
+    pillBg: 'rgb(14, 34, 30)',
+    border: 'rgba(52, 211, 153, 0.68)'
+  },
+  cyan: {
+    fg: 'rgb(56, 189, 248)',
+    glow: 'rgba(56, 189, 248, 0.62)',
+    bg: 'rgba(56, 189, 248, 0.22)',
+    pillBg: 'rgb(14, 31, 42)',
+    border: 'rgba(56, 189, 248, 0.7)'
+  },
+  info: {
+    fg: 'rgb(96, 165, 250)',
+    glow: 'rgba(96, 165, 250, 0.58)',
+    bg: 'rgba(96, 165, 250, 0.22)',
+    pillBg: 'rgb(17, 28, 46)',
+    border: 'rgba(96, 165, 250, 0.68)'
+  },
+  warn: {
+    fg: 'rgb(251, 191, 36)',
+    glow: 'rgba(251, 191, 36, 0.58)',
+    bg: 'rgba(217, 164, 65, 0.24)',
+    pillBg: 'rgb(36, 28, 14)',
+    border: 'rgba(251, 191, 36, 0.68)'
+  },
+  bad: {
+    fg: 'rgb(251, 113, 133)',
+    glow: 'rgba(251, 113, 133, 0.58)',
+    bg: 'rgba(207, 45, 86, 0.22)',
+    pillBg: 'rgb(40, 16, 24)',
+    border: 'rgba(251, 113, 133, 0.68)'
+  },
+  neutral: {
+    fg: 'rgb(96, 165, 250)',
+    glow: 'rgba(96, 165, 250, 0.5)',
+    bg: 'rgba(96, 165, 250, 0.18)',
+    pillBg: 'rgb(18, 26, 40)',
+    border: 'rgba(96, 165, 250, 0.6)'
+  }
+}
+
+let fxLayerEl = null
+let fxMountRefs = 0
+
+const getFxLayer = () => {
+  if (typeof document === 'undefined' || !document.body) return null
+  if (fxLayerEl && fxLayerEl.isConnected) {
+    if (typeof fxLayerEl.showPopover === 'function') {
+      try {
+        if (!fxLayerEl.matches || !fxLayerEl.matches(':popover-open')) fxLayerEl.showPopover()
+      } catch {
+        /* fallback to fixed top overlay */
+      }
+    }
+    return fxLayerEl
+  }
+  const existing = document.getElementById(FX_LAYER_ID)
+  const el = existing || document.createElement('div')
+  el.id = FX_LAYER_ID
+  el.className = 'hsw-fx-layer'
+  el.setAttribute('aria-hidden', 'true')
+  if (!existing) {
+    try {
+      el.setAttribute('popover', 'manual')
+    } catch {
+      /* ignore */
+    }
+    document.body.appendChild(el)
+  }
+  if (typeof el.showPopover === 'function') {
+    try {
+      el.showPopover()
+    } catch {
+      /* fixed fallback stays at z-index 2147483000 */
+    }
+  }
+  fxLayerEl = el
+  return el
+}
+
+const disposeFxLayer = () => {
+  fxMountRefs = 0
+  _activeChips.clear()
+  if (!fxLayerEl) return
+  try {
+    if (typeof fxLayerEl.hidePopover === 'function') fxLayerEl.hidePopover()
+  } catch {
+    /* ignore */
+  }
+  try {
+    fxLayerEl.remove()
+  } catch {
+    /* ignore */
+  }
+  fxLayerEl = null
+}
+
+const retainFxLayer = () => {
+  fxMountRefs += 1
+  return () => {
+    fxMountRefs = Math.max(0, fxMountRefs - 1)
+    if (fxMountRefs === 0) disposeFxLayer()
+  }
+}
+
+const trimFxLayer = layer => {
+  if (!layer) return
+  while (layer.childNodes.length >= MAX_GLOBAL_FX_NODES && layer.firstChild) {
+    layer.removeChild(layer.firstChild)
+  }
+}
+
+const measureAnchor = el => {
+  if (!el || typeof el.getBoundingClientRect !== 'function' || typeof window === 'undefined') return null
+  const rect = el.getBoundingClientRect()
+  if (!rect || (rect.width <= 0 && rect.height <= 0)) return null
+  const vw = window.innerWidth || 1280
+  const vh = window.innerHeight || 720
+  if (rect.bottom < -40 || rect.top > vh + 40 || rect.right < -40 || rect.left > vw + 40) return null
+  if (typeof el.closest === 'function') {
+    const scroller = el.closest('.hsw-rows, .hsw-feed-body')
+    if (scroller && typeof scroller.getBoundingClientRect === 'function') {
+      const sr = scroller.getBoundingClientRect()
+      if (rect.bottom <= sr.top + 4 || rect.top >= sr.bottom - 4) return null
+    }
+  }
+  const cx = Math.max(24, Math.min(vw - 24, rect.left + rect.width / 2))
+  const cy = Math.max(12, Math.min(vh - 12, rect.top + rect.height / 2))
+  const nearTop = rect.top < 40
+  return { cx, cy, nearTop, width: rect.width, height: rect.height }
+}
+
+const spawnAbsorbFlight = ({ targetEl, text, tone, dx = 0, metricKey = '', ownedNodes, ownedTimers }) => {
+  const layer = getFxLayer()
+  const pt = measureAnchor(targetEl)
+  if (!layer || !pt || typeof document === 'undefined') return
+  trimFxLayer(layer)
+
+  const pal = TONE_PALETTE[tone] || TONE_PALETTE.good
+  const estW = Math.max(28, Math.round(String(text || '').length * 7.2 + 16))
+  const chipX = pt.cx + dx
+  let chosenTier = 0
+  let apexY = pt.nearTop ? 22 : -36
+  for (let tier = 0; tier <= 3; tier++) {
+    const rawApex = pt.nearTop ? 22 + tier * 24 : -36 - tier * 24
+    const candAbsY = pt.nearTop ? Math.min((window.innerHeight || 720) - 18, pt.cy + rawApex) : Math.max(14, pt.cy + rawApex)
+    let overlaps = false
+    for (const a of _activeChips) {
+      if (Math.abs(chipX - a.x) < (estW + a.estW) / 2 + 8 && Math.abs(candAbsY - a.y) < 22) {
+        overlaps = true
+        break
+      }
+    }
+    chosenTier = tier
+    apexY = candAbsY - pt.cy
+    if (!overlaps) break
+  }
+
+  const chipEntry = { x: chipX, y: pt.cy + apexY, estW, tier: chosenTier }
+  _activeChips.add(chipEntry)
+
+  const chipEl = document.createElement('span')
+  chipEl.className = `hsw-stat-delta hsw-absorb-chip is-fx-overlay is-tone-${tone}`
+  chipEl.setAttribute('data-hsw-fx-chip', '1')
+  chipEl.setAttribute('data-tone', tone)
+  if (metricKey) chipEl.setAttribute('data-fx-key', metricKey)
+  chipEl.setAttribute('aria-hidden', 'true')
+  chipEl.textContent = text
+  chipEl.style.left = `${pt.cx.toFixed(1)}px`
+  chipEl.style.top = `${pt.cy.toFixed(1)}px`
+  chipEl.style.color = pal.fg
+  chipEl.style.backgroundColor = pal.pillBg
+  chipEl.style.borderColor = pal.border
+  chipEl.style.boxShadow = `0 4px 14px rgba(0, 0, 0, 0.72), 0 0 10px ${pal.glow}`
+  layer.appendChild(chipEl)
+  if (ownedNodes) ownedNodes.add(chipEl)
+
+  const spawnY = pt.nearTop ? 8 : -8
+  const hangY = pt.nearTop ? apexY + 3 : apexY - 3
+  let cleaned = false
+  const removeChip = () => {
+    if (cleaned) return
+    cleaned = true
+    _activeChips.delete(chipEntry)
+    if (ownedNodes) ownedNodes.delete(chipEl)
+    try {
+      chipEl.remove()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (typeof chipEl.animate === 'function') {
+    const anim = chipEl.animate(
+      [
+        {
+          transform: `translate3d(calc(-50% + ${(dx * 0.4).toFixed(1)}px), calc(-50% + ${spawnY}px), 0) scale(0.55)`,
+          opacity: 0,
+          offset: 0,
+          easing: 'cubic-bezier(0.22, 1.35, 0.36, 1)'
+        },
+        {
+          transform: `translate3d(calc(-50% + ${dx}px), calc(-50% + ${Math.round(apexY * 0.92)}px), 0) scale(1.24)`,
+          opacity: 1,
+          offset: 0.15,
+          easing: 'ease-out'
+        },
+        {
+          transform: `translate3d(calc(-50% + ${dx}px), calc(-50% + ${apexY}px), 0) scale(1.12)`,
+          opacity: 1,
+          offset: 0.25,
+          easing: 'ease-in-out'
+        },
+        {
+          transform: `translate3d(calc(-50% + ${dx}px), calc(-50% + ${hangY}px), 0) scale(1.12)`,
+          opacity: 1,
+          offset: 0.667,
+          easing: 'cubic-bezier(0.55, 0.04, 0.85, 0.35)'
+        },
+        {
+          transform: 'translate3d(-50%, -50%, 0) scale(0.42)',
+          opacity: 0.15,
+          offset: 1
+        }
+      ],
+      { duration: ABSORB_IMPACT_MS, fill: 'forwards' }
+    )
+    anim.onfinish = removeChip
+    anim.oncancel = removeChip
+  }
+
+  const safetyId = setTimeout(() => {
+    if (ownedTimers) ownedTimers.delete(safetyId)
+    removeChip()
+  }, ABSORB_CHIP_LIFE_MS)
+  if (ownedTimers) ownedTimers.add(safetyId)
+}
+
+const triggerImpactFx = ({ valEl, tone, lite = false, ownedNodes, ownedTimers }) => {
+  if (!valEl || typeof valEl.animate !== 'function') return
+  const pal = TONE_PALETTE[tone] || TONE_PALETTE.good
+  let restCol = 'inherit'
+  let restBg = 'transparent'
+  try {
+    if (typeof getComputedStyle === 'function') {
+      const cs = getComputedStyle(valEl)
+      if (cs && cs.color) restCol = cs.color
+      if (cs && cs.backgroundColor) restBg = cs.backgroundColor
+    }
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    valEl.animate(
+      [
+        { color: restCol, textShadow: '0 0 0 transparent', backgroundColor: restBg, boxShadow: '0 0 0 0 transparent', offset: 0 },
+        { color: pal.fg, textShadow: `0 0 12px ${pal.glow}`, backgroundColor: pal.bg, boxShadow: `0 0 10px 1px ${pal.bg}`, offset: 0.16 },
+        { color: pal.fg, textShadow: `0 0 8px ${pal.glow}`, backgroundColor: pal.bg, boxShadow: '0 0 6px 0 transparent', offset: 0.48 },
+        { color: restCol, textShadow: '0 0 0 transparent', backgroundColor: restBg, boxShadow: '0 0 0 0 transparent', offset: 1 }
+      ],
+      { duration: ABSORB_FLASH_MS, easing: 'ease-out', fill: 'none' }
+    )
+  } catch {
+    /* ignore unsupported WAAPI */
+  }
+
+  if (lite) return
+
+  try {
+    valEl.animate(
+      [
+        { transform: 'scale(1)', offset: 0 },
+        { transform: 'scale(1.24)', offset: 0.24, easing: 'cubic-bezier(0.22, 1.35, 0.36, 1)' },
+        { transform: 'scale(0.94)', offset: 0.56, easing: 'ease-in-out' },
+        { transform: 'scale(1.05)', offset: 0.8, easing: 'ease-out' },
+        { transform: 'scale(1)', offset: 1 }
+      ],
+      { duration: ABSORB_POP_MS, fill: 'none' }
+    )
+  } catch {
+    /* ignore */
+  }
+
+  const layer = getFxLayer()
+  const pt = measureAnchor(valEl)
+  if (!layer || !pt || typeof document === 'undefined') return
+  trimFxLayer(layer)
+
+  const ringEl = document.createElement('span')
+  ringEl.className = `hsw-fx-ring is-tone-${tone}`
+  ringEl.setAttribute('data-hsw-fx-ring', '1')
+  ringEl.setAttribute('aria-hidden', 'true')
+  const ringW = Math.min(Math.max(Math.round(pt.width + 8), 28), 88)
+  const ringH = Math.max(Math.round(pt.height + 6), 20)
+  ringEl.style.left = `${pt.cx.toFixed(1)}px`
+  ringEl.style.top = `${pt.cy.toFixed(1)}px`
+  ringEl.style.width = `${ringW}px`
+  ringEl.style.height = `${ringH}px`
+  ringEl.style.borderColor = pal.border
+  ringEl.style.boxShadow = `0 0 10px ${pal.glow}`
+  layer.appendChild(ringEl)
+  if (ownedNodes) ownedNodes.add(ringEl)
+
+  let ringDone = false
+  const removeRing = () => {
+    if (ringDone) return
+    ringDone = true
+    if (ownedNodes) ownedNodes.delete(ringEl)
+    try {
+      ringEl.remove()
+    } catch {
+      /* ignore */
+    }
+  }
+  const rAnim = ringEl.animate(
+    [
+      { transform: 'translate3d(-50%, -50%, 0) scale(0.9)', opacity: 0.78 },
+      { transform: 'translate3d(-50%, -50%, 0) scale(1.38)', opacity: 0 }
+    ],
+    { duration: ABSORB_RING_MS, easing: 'cubic-bezier(0.16, 1, 0.3, 1)', fill: 'forwards' }
+  )
+  rAnim.onfinish = removeRing
+  rAnim.oncancel = removeRing
+  const rSafety = setTimeout(() => {
+    if (ownedTimers) ownedTimers.delete(rSafety)
+    removeRing()
+  }, ABSORB_RING_MS + 100)
+  if (ownedTimers) ownedTimers.add(rSafety)
+}
+
 const MAX_ABSORB_KEYS = 400
 const lastAbsorbByKey = new Map()
 const readAbsorbKey = key => (key && lastAbsorbByKey.has(key) ? lastAbsorbByKey.get(key) : undefined)
@@ -1238,6 +1618,24 @@ function useZeroOrigin(val) {
   return originRef.current
 }
 
+const clearTimerSet = set => {
+  if (!set) return
+  for (const id of set) clearTimeout(id)
+  set.clear()
+}
+
+const clearOwnedNodes = set => {
+  if (!set) return
+  for (const node of set) {
+    try {
+      node.remove()
+    } catch {
+      /* ignore */
+    }
+  }
+  set.clear()
+}
+
 const AbsorbMetric = memo(function AbsorbMetric({
   rawValue,
   format,
@@ -1263,24 +1661,49 @@ const AbsorbMetric = memo(function AbsorbMetric({
       : animateFrom != null
         ? quantize(Number(animateFrom) || 0)
         : qTarget
+  const fxMode = useFxMode()
   const [display, setDisplay] = useState(initial)
-  const [chips, setChips] = useState([])
   const [impact, setImpact] = useState({ seq: 0, tone, flash: false })
 
+  const wrapRef = useRef(null)
+  const valRef = useRef(null)
   const displayRef = useRef(initial)
   const dispatchedRef = useRef(initial)
   const committedRef = useRef(initial)
   const prevKeyRef = useRef(metricKey)
   const rafRef = useRef(0)
   const timersRef = useRef(new Set())
+  const impactTimersRef = useRef(new Set())
+  const ownedNodesRef = useRef(new Set())
+  const activeCountRef = useRef(0)
   const flashTimerRef = useRef(0)
   const nextIdRef = useRef(1)
   const lastFlashTsRef = useRef(0)
+  const flightGenRef = useRef(0)
+  const committedWaveRef = useRef(0)
+  const nextWaveRef = useRef(1)
+  const prevFxModeRef = useRef(fxMode)
+  const latestTargetRef = useRef(qTarget)
+  latestTargetRef.current = qTarget
+
+  const cancelPendingFx = useCallback(() => {
+    if (rafRef.current && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+    }
+    for (const id of impactTimersRef.current) {
+      clearTimeout(id)
+      timersRef.current.delete(id)
+    }
+    impactTimersRef.current.clear()
+    clearOwnedNodes(ownedNodesRef.current)
+    activeCountRef.current = 0
+  }, [])
 
   const runCountUp = useCallback((toVal, ms) => {
     if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
     const fromVal = displayRef.current
-    if (fromVal === toVal || typeof requestAnimationFrame !== 'function' || prefersReducedMotion()) {
+    if (fromVal === toVal || typeof requestAnimationFrame !== 'function') {
       displayRef.current = toVal
       setDisplay(toVal)
       return
@@ -1303,19 +1726,20 @@ const AbsorbMetric = memo(function AbsorbMetric({
 
   useEffect(
     () => () => {
-      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
-      for (const id of timersRef.current) clearTimeout(id)
-      timersRef.current.clear()
+      flightGenRef.current += 1
+      cancelPendingFx()
+      clearTimerSet(timersRef.current)
       flashTimerRef.current = 0
       dispatchedRef.current = committedRef.current
     },
-    []
+    [cancelPendingFx]
   )
 
   useEffect(() => {
     if (prevKeyRef.current !== metricKey) {
       prevKeyRef.current = metricKey
-      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+      flightGenRef.current += 1
+      cancelPendingFx()
       if (flashTimerRef.current) {
         clearTimeout(flashTimerRef.current)
         timersRef.current.delete(flashTimerRef.current)
@@ -1327,7 +1751,6 @@ const AbsorbMetric = memo(function AbsorbMetric({
       dispatchedRef.current = resetVal
       committedRef.current = resetVal
       setDisplay(resetVal)
-      setChips([])
       setImpact(s => (s.flash ? { ...s, flash: false } : s))
       if (nextStored === undefined) writeAbsorbKey(metricKey, qTarget)
     } else if (metricKey && !lastAbsorbByKey.has(metricKey)) {
@@ -1339,7 +1762,9 @@ const AbsorbMetric = memo(function AbsorbMetric({
     dispatchedRef.current = qTarget
     const diff = qTarget - prev
 
-    if (!animate || typeof window === 'undefined' || prefersReducedMotion() || (diff < 0 && !bidirectional)) {
+    if (!animate || typeof window === 'undefined' || (diff < 0 && !bidirectional)) {
+      flightGenRef.current += 1
+      cancelPendingFx()
       committedRef.current = qTarget
       writeAbsorbKey(metricKey, qTarget)
       displayRef.current = qTarget
@@ -1352,6 +1777,8 @@ const AbsorbMetric = memo(function AbsorbMetric({
     const df = deltaFormatRef.current
     const fmt = df ? df(absD, diff) : num(absD)
     if (fmt === '' || fmt === null || fmt === undefined) {
+      flightGenRef.current += 1
+      cancelPendingFx()
       committedRef.current = qTarget
       writeAbsorbKey(metricKey, qTarget)
       displayRef.current = qTarget
@@ -1359,17 +1786,77 @@ const AbsorbMetric = memo(function AbsorbMetric({
       return
     }
 
+    const lite = $fxMode.get() === 'lite'
+    if (lite) {
+      flightGenRef.current += 1
+      cancelPendingFx()
+      committedWaveRef.current = nextWaveRef.current++
+      committedRef.current = qTarget
+      writeAbsorbKey(metricKey, qTarget)
+      displayRef.current = qTarget
+      setDisplay(qTarget)
+      if (flashTimerRef.current) {
+        clearTimeout(flashTimerRef.current)
+        timersRef.current.delete(flashTimerRef.current)
+      }
+      setImpact(s => ({ seq: s.seq + 1, tone: chipTone, flash: true }))
+      triggerImpactFx({
+        valEl: valRef.current || wrapRef.current,
+        tone: chipTone,
+        lite: true,
+        ownedNodes: ownedNodesRef.current,
+        ownedTimers: timersRef.current
+      })
+      const tFlash = setTimeout(() => {
+        timersRef.current.delete(tFlash)
+        if (flashTimerRef.current === tFlash) flashTimerRef.current = 0
+        setImpact(s => (s.flash ? { ...s, flash: false } : s))
+      }, ABSORB_CLASS_MS)
+      flashTimerRef.current = tFlash
+      timersRef.current.add(tFlash)
+      return
+    }
+
     const id = nextIdRef.current++
-    const chip = {
-      id,
+    const targetGen = flightGenRef.current
+    const waveSeq = nextWaveRef.current++
+    if (activeCountRef.current >= MAX_ABSORB_CHIPS) {
+      for (const existing of ownedNodesRef.current) {
+        if (existing.getAttribute && existing.getAttribute('data-hsw-fx-chip') === '1') {
+          try {
+            existing.remove()
+          } catch {
+            /* ignore */
+          }
+          ownedNodesRef.current.delete(existing)
+          activeCountRef.current = Math.max(0, activeCountRef.current - 1)
+          break
+        }
+      }
+    }
+    activeCountRef.current += 1
+    spawnAbsorbFlight({
+      targetEl: valRef.current || wrapRef.current,
       text: `${diff > 0 ? '+' : '-'}${fmt}`,
       tone: chipTone,
-      dx: ABSORB_STAGGER_X[id % ABSORB_STAGGER_X.length]
-    }
-    setChips(cur => [...cur.slice(-(MAX_ABSORB_CHIPS - 1)), chip])
+      dx: ABSORB_STAGGER_X[id % ABSORB_STAGGER_X.length],
+      metricKey,
+      ownedNodes: ownedNodesRef.current,
+      ownedTimers: timersRef.current
+    })
+
+    const tDec = setTimeout(() => {
+      timersRef.current.delete(tDec)
+      activeCountRef.current = Math.max(0, activeCountRef.current - 1)
+    }, ABSORB_CHIP_LIFE_MS)
+    timersRef.current.add(tDec)
 
     const tImpact = setTimeout(() => {
       timersRef.current.delete(tImpact)
+      impactTimersRef.current.delete(tImpact)
+      if (flightGenRef.current !== targetGen || $fxMode.get() === 'lite') return
+      if (waveSeq < committedWaveRef.current) return
+      committedWaveRef.current = waveSeq
       committedRef.current = qTarget
       writeAbsorbKey(metricKey, qTarget)
       runCountUpRef.current(qTarget, ABSORB_COUNT_MS)
@@ -1381,50 +1868,59 @@ const AbsorbMetric = memo(function AbsorbMetric({
           timersRef.current.delete(flashTimerRef.current)
         }
         setImpact(s => ({ seq: s.seq + 1, tone: chipTone, flash: true }))
+        triggerImpactFx({
+          valEl: valRef.current || wrapRef.current,
+          tone: chipTone,
+          lite: false,
+          ownedNodes: ownedNodesRef.current,
+          ownedTimers: timersRef.current
+        })
         const tFlash = setTimeout(() => {
           timersRef.current.delete(tFlash)
           if (flashTimerRef.current === tFlash) flashTimerRef.current = 0
           setImpact(s => (s.flash ? { ...s, flash: false } : s))
-        }, ABSORB_FLASH_MS)
+        }, ABSORB_CLASS_MS)
         flashTimerRef.current = tFlash
         timersRef.current.add(tFlash)
       }
     }, ABSORB_IMPACT_MS)
 
-    const tClear = setTimeout(() => {
-      timersRef.current.delete(tClear)
-      setChips(cur => cur.filter(c => c.id !== id))
-    }, ABSORB_CHIP_LIFE_MS)
-
+    impactTimersRef.current.add(tImpact)
     timersRef.current.add(tImpact)
-    timersRef.current.add(tClear)
-  }, [qTarget, animate, bidirectional, gainTone, dropTone, metricKey])
+  }, [qTarget, animate, bidirectional, gainTone, dropTone, metricKey, cancelPendingFx])
+
+  useEffect(() => {
+    const wasLite = prevFxModeRef.current === 'lite'
+    prevFxModeRef.current = fxMode
+    if (wasLite || fxMode !== 'lite') return
+    flightGenRef.current += 1
+    cancelPendingFx()
+    const latest = latestTargetRef.current
+    if (committedRef.current !== latest || displayRef.current !== latest) {
+      committedWaveRef.current = nextWaveRef.current++
+      committedRef.current = latest
+      dispatchedRef.current = latest
+      writeAbsorbKey(metricKey, latest)
+      displayRef.current = latest
+      setDisplay(latest)
+    }
+  }, [fxMode, metricKey, cancelPendingFx])
 
   const impClass = impact.seq ? (impact.seq % 2 === 1 ? 'is-impact-a' : 'is-impact-b') : ''
   return jsxs('span', {
+    ref: wrapRef,
     className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impact.flash && `is-imp-${impact.tone}`, impClass, className),
     title: title || undefined,
     children: [
       jsx(
         'span',
         {
+          ref: valRef,
           className: 'hsw-stat-val hsw-absorb-val',
           style: minCh ? { minWidth: `${minCh}ch`, textAlign: 'right' } : undefined,
           children: format(display)
         },
         'val'
-      ),
-      ...chips.map(c =>
-        jsx(
-          'span',
-          {
-            className: cn('hsw-stat-delta hsw-absorb-chip', `is-tone-${c.tone}`),
-            style: { '--hsw-dx': `${c.dx}px` },
-            'aria-hidden': 'true',
-            children: c.text
-          },
-          `c-${c.id}`
-        )
       )
     ]
   })
@@ -1452,24 +1948,47 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
   const storedOnMount = animate ? readAbsorbKey(metricKey) : undefined
   const initial =
     storedOnMount && typeof storedOnMount === 'object' ? { a: storedOnMount.a, b: storedOnMount.b } : { a: qA, b: qB }
+  const fxMode = useFxMode()
   const [display, setDisplay] = useState(initial)
-  const [chips, setChips] = useState([])
   const [impact, setImpact] = useState({ seq: 0, tone, flash: false })
 
+  const wrapRef = useRef(null)
+  const valRef = useRef(null)
   const displayRef = useRef(initial)
   const dispatchedRef = useRef(initial)
   const committedRef = useRef(initial)
   const prevKeyRef = useRef(metricKey)
   const rafRef = useRef(0)
   const timersRef = useRef(new Set())
+  const impactTimersRef = useRef(new Set())
+  const ownedNodesRef = useRef(new Set())
   const flashTimerRef = useRef(0)
   const nextIdRef = useRef(1)
   const lastFlashTsRef = useRef(0)
+  const flightGenRef = useRef(0)
+  const committedWaveRef = useRef(0)
+  const nextWaveRef = useRef(1)
+  const prevFxModeRef = useRef(fxMode)
+  const latestPairRef = useRef({ a: qA, b: qB })
+  latestPairRef.current = { a: qA, b: qB }
+
+  const cancelPendingFx = useCallback(() => {
+    if (rafRef.current && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+    }
+    for (const id of impactTimersRef.current) {
+      clearTimeout(id)
+      timersRef.current.delete(id)
+    }
+    impactTimersRef.current.clear()
+    clearOwnedNodes(ownedNodesRef.current)
+  }, [])
 
   const runDualCount = useCallback((toA, toB, ms) => {
     if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
     const from = displayRef.current
-    if ((from.a === toA && from.b === toB) || typeof requestAnimationFrame !== 'function' || prefersReducedMotion()) {
+    if ((from.a === toA && from.b === toB) || typeof requestAnimationFrame !== 'function') {
       displayRef.current = { a: toA, b: toB }
       setDisplay({ a: toA, b: toB })
       return
@@ -1495,19 +2014,20 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
 
   useEffect(
     () => () => {
-      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
-      for (const id of timersRef.current) clearTimeout(id)
-      timersRef.current.clear()
+      flightGenRef.current += 1
+      cancelPendingFx()
+      clearTimerSet(timersRef.current)
       flashTimerRef.current = 0
       dispatchedRef.current = committedRef.current
     },
-    []
+    [cancelPendingFx]
   )
 
   useEffect(() => {
     if (prevKeyRef.current !== metricKey) {
       prevKeyRef.current = metricKey
-      if (rafRef.current && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+      flightGenRef.current += 1
+      cancelPendingFx()
       if (flashTimerRef.current) {
         clearTimeout(flashTimerRef.current)
         timersRef.current.delete(flashTimerRef.current)
@@ -1519,7 +2039,6 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
       dispatchedRef.current = resetVal
       committedRef.current = resetVal
       setDisplay(resetVal)
-      setChips([])
       setImpact(s => (s.flash ? { ...s, flash: false } : s))
       if (nextStored === undefined) writeAbsorbKey(metricKey, { a: qA, b: qB })
     } else if (metricKey && !lastAbsorbByKey.has(metricKey)) {
@@ -1534,7 +2053,9 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
 
     const canAnimA = diffA > 0 || (bidirectional && diffA < 0)
     const canAnimB = diffB > 0 || (bidirectional && diffB < 0)
-    if (!animate || typeof window === 'undefined' || prefersReducedMotion() || (!canAnimA && !canAnimB)) {
+    if (!animate || typeof window === 'undefined' || (!canAnimA && !canAnimB)) {
+      flightGenRef.current += 1
+      cancelPendingFx()
       committedRef.current = { a: qA, b: qB }
       writeAbsorbKey(metricKey, { a: qA, b: qB })
       displayRef.current = { a: qA, b: qB }
@@ -1553,7 +2074,7 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
       const fmtA = pdf ? pdf(absA, diffA) : num(absA)
       if (fmtA !== '' && fmtA !== null && fmtA !== undefined) {
         const idA = nextIdRef.current++
-        newChips.push({ id: idA, text: `${diffA > 0 ? '+' : '-'}${fmtA}`, tone: cTone, dx: ABSORB_STAGGER_X[idA % ABSORB_STAGGER_X.length] })
+        newChips.push({ text: `${diffA > 0 ? '+' : '-'}${fmtA}`, tone: cTone, dx: ABSORB_STAGGER_X[idA % ABSORB_STAGGER_X.length] })
       }
     }
     if (canAnimB && diffB !== 0) {
@@ -1563,11 +2084,13 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
       const fmtB = sdf ? sdf(absB, diffB) : num(absB)
       if (fmtB !== '' && fmtB !== null && fmtB !== undefined) {
         const idB = nextIdRef.current++
-        newChips.push({ id: idB, text: `${diffB > 0 ? '+' : '-'}${fmtB}`, tone: cTone, dx: ABSORB_STAGGER_X[idB % ABSORB_STAGGER_X.length] })
+        newChips.push({ text: `${diffB > 0 ? '+' : '-'}${fmtB}`, tone: cTone, dx: ABSORB_STAGGER_X[idB % ABSORB_STAGGER_X.length] })
       }
     }
 
     if (!newChips.length) {
+      flightGenRef.current += 1
+      cancelPendingFx()
       committedRef.current = { a: qA, b: qB }
       writeAbsorbKey(metricKey, { a: qA, b: qB })
       displayRef.current = { a: qA, b: qB }
@@ -1575,11 +2098,58 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
       return
     }
 
-    const batchIds = new Set(newChips.map(c => c.id))
-    setChips(cur => [...cur, ...newChips].slice(-MAX_ABSORB_CHIPS))
+    const lite = $fxMode.get() === 'lite'
+    if (lite) {
+      flightGenRef.current += 1
+      cancelPendingFx()
+      committedWaveRef.current = nextWaveRef.current++
+      committedRef.current = { a: qA, b: qB }
+      writeAbsorbKey(metricKey, { a: qA, b: qB })
+      displayRef.current = { a: qA, b: qB }
+      setDisplay({ a: qA, b: qB })
+      if (flashTimerRef.current) {
+        clearTimeout(flashTimerRef.current)
+        timersRef.current.delete(flashTimerRef.current)
+      }
+      setImpact(s => ({ seq: s.seq + 1, tone: impTone, flash: true }))
+      triggerImpactFx({
+        valEl: valRef.current || wrapRef.current,
+        tone: impTone,
+        lite: true,
+        ownedNodes: ownedNodesRef.current,
+        ownedTimers: timersRef.current
+      })
+      const tFlash = setTimeout(() => {
+        timersRef.current.delete(tFlash)
+        if (flashTimerRef.current === tFlash) flashTimerRef.current = 0
+        setImpact(s => (s.flash ? { ...s, flash: false } : s))
+      }, ABSORB_CLASS_MS)
+      flashTimerRef.current = tFlash
+      timersRef.current.add(tFlash)
+      return
+    }
+
+    const targetGen = flightGenRef.current
+    const waveSeq = nextWaveRef.current++
+    const anchorEl = valRef.current || wrapRef.current
+    for (const c of newChips.slice(-MAX_ABSORB_CHIPS)) {
+      spawnAbsorbFlight({
+        targetEl: anchorEl,
+        text: c.text,
+        tone: c.tone,
+        dx: c.dx,
+        metricKey,
+        ownedNodes: ownedNodesRef.current,
+        ownedTimers: timersRef.current
+      })
+    }
 
     const tImpact = setTimeout(() => {
       timersRef.current.delete(tImpact)
+      impactTimersRef.current.delete(tImpact)
+      if (flightGenRef.current !== targetGen || $fxMode.get() === 'lite') return
+      if (waveSeq < committedWaveRef.current) return
+      committedWaveRef.current = waveSeq
       committedRef.current = { a: qA, b: qB }
       writeAbsorbKey(metricKey, { a: qA, b: qB })
       runDualCountRef.current(qA, qB, ABSORB_COUNT_MS)
@@ -1591,43 +2161,135 @@ const DualAbsorbMetric = memo(function DualAbsorbMetric({
           timersRef.current.delete(flashTimerRef.current)
         }
         setImpact(s => ({ seq: s.seq + 1, tone: impTone, flash: true }))
+        triggerImpactFx({
+          valEl: valRef.current || wrapRef.current,
+          tone: impTone,
+          lite: false,
+          ownedNodes: ownedNodesRef.current,
+          ownedTimers: timersRef.current
+        })
         const tFlash = setTimeout(() => {
           timersRef.current.delete(tFlash)
           if (flashTimerRef.current === tFlash) flashTimerRef.current = 0
           setImpact(s => (s.flash ? { ...s, flash: false } : s))
-        }, ABSORB_FLASH_MS)
+        }, ABSORB_CLASS_MS)
         flashTimerRef.current = tFlash
         timersRef.current.add(tFlash)
       }
     }, ABSORB_IMPACT_MS)
 
-    const tClear = setTimeout(() => {
-      timersRef.current.delete(tClear)
-      setChips(cur => cur.filter(c => !batchIds.has(c.id)))
-    }, ABSORB_CHIP_LIFE_MS)
-
+    impactTimersRef.current.add(tImpact)
     timersRef.current.add(tImpact)
-    timersRef.current.add(tClear)
-  }, [qA, qB, animate, bidirectional, tone, primaryGainTone, primaryDropTone, secondaryGainTone, metricKey])
+  }, [qA, qB, animate, bidirectional, tone, primaryGainTone, primaryDropTone, secondaryGainTone, metricKey, cancelPendingFx])
+
+  useEffect(() => {
+    const wasLite = prevFxModeRef.current === 'lite'
+    prevFxModeRef.current = fxMode
+    if (wasLite || fxMode !== 'lite') return
+    flightGenRef.current += 1
+    cancelPendingFx()
+    const latest = latestPairRef.current
+    if (
+      committedRef.current.a !== latest.a ||
+      committedRef.current.b !== latest.b ||
+      displayRef.current.a !== latest.a ||
+      displayRef.current.b !== latest.b
+    ) {
+      committedWaveRef.current = nextWaveRef.current++
+      committedRef.current = latest
+      dispatchedRef.current = latest
+      writeAbsorbKey(metricKey, latest)
+      displayRef.current = latest
+      setDisplay(latest)
+    }
+  }, [fxMode, metricKey, cancelPendingFx])
 
   const impClass = impact.seq ? (impact.seq % 2 === 1 ? 'is-impact-a' : 'is-impact-b') : ''
   return jsxs('span', {
+    ref: wrapRef,
     className: cn('hsw-stat-wrap hsw-absorb', `is-${tone}`, `is-place-${placement}`, impact.flash && `is-imp-${impact.tone}`, impClass, className),
     title: title || undefined,
     children: [
-      jsx('span', { className: 'hsw-stat-val hsw-absorb-val', children: format(display.a, display.b) }, 'val'),
-      ...chips.map(c =>
-        jsx(
-          'span',
-          {
-            className: cn('hsw-stat-delta hsw-absorb-chip', `is-tone-${c.tone}`),
-            style: { '--hsw-dx': `${c.dx}px` },
-            'aria-hidden': 'true',
-            children: c.text
-          },
-          `c-${c.id}`
-        )
-      )
+      jsx('span', { ref: valRef, className: 'hsw-stat-val hsw-absorb-val', children: format(display.a, display.b) }, 'val')
+    ]
+  })
+})
+
+const StatusPulse = memo(function StatusPulse({ runSt, label, title }) {
+  const valRef = useRef(null)
+  const prevRef = useRef(runSt)
+  const nodesRef = useRef(new Set())
+  const timersRef = useRef(new Set())
+
+  useEffect(
+    () => () => {
+      for (const id of timersRef.current) clearTimeout(id)
+      timersRef.current.clear()
+      for (const node of nodesRef.current) {
+        try {
+          node.remove()
+        } catch {
+          /* ignore */
+        }
+      }
+      nodesRef.current.clear()
+    },
+    []
+  )
+
+  useEffect(() => {
+    if (prevRef.current === runSt) return
+    prevRef.current = runSt
+    if (typeof window === 'undefined' || !valRef.current) return
+    const tone =
+      runSt === 'running'
+        ? 'good'
+        : runSt === 'done' || runSt === 'closed'
+          ? 'cyan'
+          : runSt === 'error' || runSt === 'failed'
+            ? 'bad'
+            : runSt === 'waiting' || runSt === 'idle'
+              ? 'warn'
+              : 'info'
+    triggerImpactFx({
+      valEl: valRef.current,
+      tone,
+      lite: $fxMode.get() === 'lite',
+      ownedNodes: nodesRef.current,
+      ownedTimers: timersRef.current
+    })
+  }, [runSt])
+
+  return jsx('span', {
+    ref: valRef,
+    className: cn('hsw-stat-val hsw-absorb-val hsw-foot-status', runSt === 'running' && 'is-running'),
+    title,
+    children: label
+  })
+})
+
+const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 }) {
+  const [ago, setAgo] = useState(initialNow)
+  useEffect(() => {
+    if (!lastSyncMs || typeof window === 'undefined') {
+      setAgo(initialNow)
+      return undefined
+    }
+    const update = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      setAgo(Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000)))
+    }
+    update()
+    const id = setInterval(update, 1000)
+    return () => clearInterval(id)
+  }, [lastSyncMs, initialNow])
+
+  if (ago <= 0) return null
+  return jsxs('span', {
+    className: 'hsw-foot-now-wrap',
+    children: [
+      jsx('span', { className: 'hsw-sep hsw-foot-sep-now', 'aria-hidden': 'true', children: ' · ' }, 'sep'),
+      jsx('span', { className: 'hsw-foot-updated', children: t('foot.updated', ago) }, 'txt')
     ]
   })
 })
@@ -1899,7 +2561,7 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
 
 // ── the band (collapsed composer strip) ────────────────────────────────────
 
-function Band({ t, data, expanded, onToggle, offline }) {
+function Band({ t, data, telemetry, expanded, onToggle, offline }) {
   const counts = data.tree_counts || data.counts || {}
   const active = Number(counts.active) || 0
   const total = Number(counts.members) || 0
@@ -1909,10 +2571,15 @@ function Band({ t, data, expanded, onToggle, offline }) {
   const closed = Boolean((data.status || {}).closed)
   const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
   const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
+  const totals = (telemetry || {}).totals || {}
+  const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
+  const callsVal = Number(totals.tool_calls || totals.calls) || 0
+  const tokVal = Number(totals.proc) || 0
+  const cachePct = Math.round((Number(totals.cacheHitRate) || 0) * 100)
   const unreadOrigin = useZeroOrigin(unread)
   const awaitOrigin = useZeroOrigin(awaiting)
   const bandKey = swarmInfo.scope_id || short || 'room'
-  const bandPlace = expanded ? 'compact' : 'below'
+  const showTele = !closed && (headSeq > 0 || callsVal > 0 || tokVal > 0 || cachePct > 0)
 
   return jsxs('button', {
     type: 'button',
@@ -1951,12 +2618,98 @@ function Band({ t, data, expanded, onToggle, offline }) {
               primaryDropTone: 'warn',
               secondaryGainTone: 'good',
               bidirectional: true,
-              placement: bandPlace,
+              animate: !expanded,
+              placement: 'above',
               metricKey: `band:${bandKey}:counts`,
               className: 'hsw-band-count'
             },
             'count'
           ),
+      showTele
+        ? jsxs(
+            'span',
+            {
+              className: 'hsw-band-tele',
+              children: [
+                tokVal > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: tokVal,
+                        format: v => t('panel.tokensCompact', num(Math.round(v))),
+                        deltaFormat: d => num(Math.round(d)),
+                        tone: 'neutral',
+                        gainTone: 'good',
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:tok`,
+                        title: t('foot.tokensTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-tok'
+                      },
+                      'btok'
+                    )
+                  : null,
+                callsVal > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: callsVal,
+                        format: v => t('panel.callsCompact', num(Math.round(v))),
+                        deltaFormat: d => num(Math.round(d)),
+                        tone: 'neutral',
+                        gainTone: 'good',
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:calls`,
+                        title: t('panel.callsTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-calls'
+                      },
+                      'bcalls'
+                    )
+                  : null,
+                headSeq > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: headSeq,
+                        format: v => `#${Math.round(v)}`,
+                        deltaFormat: d => String(Math.round(d)),
+                        tone: 'neutral',
+                        gainTone: 'info',
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:seq`,
+                        title: t('foot.postsTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-posts'
+                      },
+                      'bseq'
+                    )
+                  : null,
+                cachePct > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: cachePct,
+                        format: v => `${Math.round(v)}%`,
+                        deltaFormat: d => `${Math.round(d)}%`,
+                        tone: 'neutral',
+                        gainTone: 'good',
+                        dropTone: 'warn',
+                        bidirectional: true,
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:cache`,
+                        title: t('foot.cacheTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-cache'
+                      },
+                      'bcache'
+                    )
+                  : null
+              ]
+            },
+            'tele'
+          )
+        : null,
       needsYou
         ? jsx(
             'span',
@@ -1977,7 +2730,8 @@ function Band({ t, data, expanded, onToggle, offline }) {
               deltaFormat: d => String(Math.round(d)),
               tone: 'info',
               gainTone: 'info',
-              placement: bandPlace,
+              animate: !expanded,
+              placement: 'above',
               animateFrom: unreadOrigin,
               metricKey: `band:${bandKey}:unread`,
               title: t('band.unread', unread),
@@ -1995,7 +2749,8 @@ function Band({ t, data, expanded, onToggle, offline }) {
               deltaFormat: d => String(Math.round(d)),
               tone: 'warn',
               gainTone: 'warn',
-              placement: bandPlace,
+              animate: !expanded,
+              placement: 'above',
               animateFrom: awaitOrigin,
               metricKey: `band:${bandKey}:await`,
               title: t('await', awaiting),
@@ -2023,6 +2778,8 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
   const goalTitle = overview.goal_title || splitGoalFallback(overview.goal).title
   const panelHeading = goalTitle || `${t('panel.title')} ${swarmInfo.short || ''}`.trim()
   const activeMembers = Number(headerCounts.active) || 0
+  const fxMode = useFxMode()
+  const isLite = fxMode === 'lite'
 
   const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
   const membersCnt = Number(counts.members) || (data.members || []).length || 0
@@ -2058,6 +2815,19 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
                 ]
               },
               'live'
+            ),
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-fx-btn', !isLite && 'is-on'),
+                onClick: () => setFxMode(isLite ? 'full' : 'lite'),
+                'aria-pressed': !isLite,
+                title: t('panel.fxTitle'),
+                'aria-label': t('panel.fxTitle'),
+                children: t(isLite ? 'panel.fxLite' : 'panel.fxFull')
+              },
+              'fx'
             ),
             jsx(
               'button',
@@ -2226,7 +2996,7 @@ function Breadcrumbs({ t, data, onSelectScope }) {
   })
 }
 
-const Foot = memo(function Foot({ t, data, telemetry, now }) {
+const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 }) {
   const status = data.status || {}
   const totals = (telemetry || {}).totals || {}
   const counts = data.tree_counts || data.counts || {}
@@ -2346,16 +3116,27 @@ const Foot = memo(function Foot({ t, data, telemetry, now }) {
         'cache'
       ),
       jsx(
-        'span',
+        StatusPulse,
         {
-          className: cn('hsw-foot-status', runSt === 'running' && 'is-running'),
-          title: t('foot.statusTitle'),
-          children: statusLabel(t, runSt)
+          runSt,
+          label: statusLabel(t, runSt),
+          title: t('foot.statusTitle')
         },
         'status'
       ),
-      now > 0 ? jsx('span', { className: 'hsw-sep hsw-foot-sep-now', 'aria-hidden': 'true', children: '·' }, 'sep-now') : null,
-      now > 0 ? jsx('span', { className: 'hsw-foot-updated', children: t('foot.updated', now) }, 'updated') : null
+      now > 0
+        ? jsxs(
+            'span',
+            {
+              className: 'hsw-foot-now-wrap',
+              children: [
+                jsx('span', { className: 'hsw-sep hsw-foot-sep-now', 'aria-hidden': 'true', children: ' · ' }, 'sep-now'),
+                jsx('span', { className: 'hsw-foot-updated', children: t('foot.updated', now) }, 'updated')
+              ]
+            },
+            'now'
+          )
+        : jsx(FootUpdated, { t, lastSyncMs }, 'now')
     ]
   })
 })
@@ -2714,16 +3495,26 @@ function wsChipTone(mm) {
   return 'muted'
 }
 
-const WorkstreamCard = memo(function WorkstreamCard({ t, ws, onSelectWorkstream, onSelectMember }) {
+const WorkstreamCard = memo(function WorkstreamCard({ t, ws, telFor, onSelectWorkstream, onSelectMember }) {
   const done = Number(ws.done_only ?? ws.done) || 0
   const total = Number(ws.active_total ?? ws.total) || 0
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
   const pTone = progressTone(ws.state, done, total)
   const wsMembers = Array.isArray(ws.members) ? ws.members : []
   const isLive = ws.state === 'active' || wsMembers.some(mm => isWorkingState(mm.display_state || mm.state))
+  let memCalls = 0
+  let memTok = 0
+  if (telFor) {
+    for (const mm of wsMembers) {
+      const mt = (mm.session && telFor[mm.session]) || null
+      if (!mt) continue
+      memCalls += Number(mt.tool_calls || mt.calls) || 0
+      memTok += Number(mt.tokens || mt.proc) || 0
+    }
+  }
   const tele = ws.telemetry || {}
-  const calls = Number(tele.tool_calls || tele.calls) || 0
-  const tok = Number(tele.tokens || tele.proc) || 0
+  const calls = Math.max(Number(tele.tool_calls || tele.calls) || 0, memCalls)
+  const tok = Math.max(Number(tele.tokens || tele.proc) || 0, memTok)
   const callsOrigin = useZeroOrigin(calls)
   const tokOrigin = useZeroOrigin(tok)
   const activeAct = ws.active_activity && ws.active_activity.label ? ws.active_activity : null
@@ -3094,6 +3885,7 @@ const Overview = memo(function Overview({
         steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
     ) || 0
   const totalTasks = Number(summaryProg.active_total ?? Math.max(0, rawTotalTasks - skippedTasks)) || rawTotalTasks
+  const skippedOrigin = useZeroOrigin(skippedTasks)
   const locksOrigin = useZeroOrigin(claims.length)
 
   if (!goalTitle && !workstreams.length && !steps.length && !teamPreview.length && !needsYou) {
@@ -3292,7 +4084,21 @@ const Overview = memo(function Overview({
                         'sum'
                       ),
                       skippedTasks > 0
-                        ? jsx('span', { className: 'hsw-mono hsw-muted', children: t('overview.tasksSkipped', skippedTasks) }, 'skip')
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: skippedTasks,
+                              format: v => t('overview.tasksSkipped', Math.round(v)),
+                              deltaFormat: d => String(Math.round(d)),
+                              tone: 'muted',
+                              gainTone: 'warn',
+                              placement: 'compact',
+                              animateFrom: skippedOrigin,
+                              metricKey: scopeMetricKey(data, 'ov-skipped'),
+                              className: 'hsw-mono hsw-muted'
+                            },
+                            'skip'
+                          )
                         : null,
                       claims.length > 0
                         ? jsx(
@@ -3396,7 +4202,7 @@ const Overview = memo(function Overview({
                     children: workstreams.map(ws =>
                       jsx(
                         WorkstreamCard,
-                        { t, ws, onSelectWorkstream, onSelectMember },
+                        { t, ws, telFor, onSelectWorkstream, onSelectMember },
                         String(ws.id)
                       )
                     )
@@ -6278,10 +7084,36 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
             jsx('span', { className: 'hsw-inspector-name', children: `@${node.label}` }, 'nm'),
             jsx('span', { className: cn('hsw-inspector-state', `is-${dotKind}`), children: statusTxt }, 'st'),
             tools > 0
-              ? jsx('span', { className: 'hsw-mono hsw-inspector-meta', children: t('panel.callsCompact', num(tools)) }, 'tl')
+              ? jsx(
+                  AbsorbMetric,
+                  {
+                    rawValue: tools,
+                    format: v => t('panel.callsCompact', num(Math.round(v))),
+                    deltaFormat: d => num(Math.round(d)),
+                    tone: 'muted',
+                    gainTone: 'good',
+                    placement: 'compact',
+                    metricKey: `inspector:${node.session || node.id || node.label}:tools`,
+                    className: 'hsw-mono hsw-inspector-meta'
+                  },
+                  'tl'
+                )
               : null,
             node.last_seq
-              ? jsx('span', { className: 'hsw-mono hsw-inspector-meta', children: `#${node.last_seq}` }, 'ps')
+              ? jsx(
+                  AbsorbMetric,
+                  {
+                    rawValue: Number(node.last_seq) || 0,
+                    format: v => `#${Math.round(v)}`,
+                    deltaFormat: d => String(Math.round(d)),
+                    tone: 'muted',
+                    gainTone: 'info',
+                    placement: 'compact',
+                    metricKey: `inspector:${node.session || node.id || node.label}:seq`,
+                    className: 'hsw-mono hsw-inspector-meta'
+                  },
+                  'ps'
+                )
               : null
           ]
         },
@@ -8228,8 +9060,13 @@ const Panel = memo(function Panel({
 }) {
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [highlightSeq, setHighlightSeq] = useState(null)
+  const [lastSyncMs, setLastSyncMs] = useState(0)
   const ref = useRef(null)
   const dragRef = useRef(null)
+
+  useEffect(() => {
+    setLastSyncMs(Date.now())
+  }, [data, telemetry])
 
   useEffect(() => {
     if (tab !== 'members') onSelectMember(null)
@@ -8373,7 +9210,7 @@ const Panel = memo(function Panel({
       jsx(Head, { t, data, tab, onTab, onClose }, 'head'),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
       jsx('div', { className: 'hsw-body', children: body }, 'body'),
-      jsx(Foot, { t, data, telemetry, now: 0 }, 'foot')
+      jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot')
     ]
   })
 })
@@ -8386,6 +9223,7 @@ function SwarmSurface({ ctx }) {
   const viewer = sessionId || ''
   const uiKey = storedSessionId || viewer
   const ui = useValue($ui)
+  const fxMode = useFxMode()
   const expanded = Boolean(uiKey && uiAt(ui, uiKey, 'expanded'))
   const rawTab = uiAt(ui, uiKey, 'tab')
   const tab = TABS.includes(rawTab) ? rawTab : 'overview'
@@ -8536,7 +9374,7 @@ function SwarmSurface({ ctx }) {
     }
   }, [viewer, data])
 
-  const telemetry = useTelemetry(ctx, viewer, scopeId, expanded && Boolean(data), events.live)
+  const telemetry = useTelemetry(ctx, viewer, scopeId, Boolean(data), events.live)
   const tele =
     pushedTele && pushedTele.key === scopeKey && pushedTele.data && pushedTele.data.ok === true
       ? pushedTele.data
@@ -8546,7 +9384,7 @@ function SwarmSurface({ ctx }) {
 
   refetchRef.current = () => {
     if (typeof query.refetch === 'function') query.refetch()
-    if (expanded && typeof telemetry.refetch === 'function') telemetry.refetch()
+    if (typeof telemetry.refetch === 'function') telemetry.refetch()
   }
 
   const onMutate = useCallback(() => {
@@ -8596,11 +9434,14 @@ function SwarmSurface({ ctx }) {
     host.openSession(sid, { intent: 'tab' })
   }, [])
 
+  useEffect(() => retainFxLayer(), [])
+
   if (!viewer || !data) return null
 
   return jsxs('div', {
     className: 'hsw-root',
     'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
+    'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
     children: [
       expanded
         ? jsx(
@@ -8629,7 +9470,7 @@ function SwarmSurface({ ctx }) {
             'panel'
           )
         : null,
-      jsx(Band, { t, data, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
+      jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
     ]
   })
 }
@@ -8721,8 +9562,17 @@ const CSS = `
 .hsw-band-title{font-weight:600;letter-spacing:.01em;color:var(--ui-text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-band[data-state="open"] .hsw-band-title{color:var(--ui-text-primary)}
 .hsw-band-count{flex:0 1 auto;min-width:0}
+.hsw-band-tele{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:visible;flex:0 1 auto}
+.hsw-band-m{font-size:.64rem;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
 .hsw-band-caret{margin-left:auto;color:var(--ui-text-quaternary);font-size:.8rem}
+.hsw-fx-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;height:18px;padding:0 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;font-weight:650;letter-spacing:.02em;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
+.hsw-fx-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-fx-btn.is-on{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 42%,transparent);background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 12%,transparent)}
+.hsw-fx-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-fx-layer{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;pointer-events:none;overflow:visible;z-index:2147483000}
+.hsw-fx-layer:popover-open{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;overflow:visible}
+.hsw-fx-ring{position:fixed;left:0;top:0;border-radius:999px;border:1.5px solid transparent;background:transparent;pointer-events:none;z-index:2147483000;will-change:transform,opacity}
 .hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .35rem;border-radius:999px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.62rem;font-weight:700;line-height:1}
 .hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-weight:700}
 
@@ -9258,7 +10108,7 @@ const CSS = `
 .hsw-hex-wake.hsw-absorb{position:absolute;bottom:-3px;right:-5px;padding:0 3px;border-radius:999px}
 .hsw-stat-wrap.is-zero{opacity:.65}
 .hsw-absorb.is-impact-a,.hsw-absorb.is-impact-b{z-index:12}
-.hsw-stat-val,.hsw-absorb-val{display:inline-block;transform-origin:center center;transition:color .18s ease,text-shadow .18s ease}
+.hsw-stat-val,.hsw-absorb-val{display:inline-block;transform-origin:center center;border-radius:4px;padding:0 3px;margin:0 -3px;transition:color .18s ease,text-shadow .18s ease}
 .hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val{will-change:transform}
 .hsw-absorb.is-impact-a .hsw-absorb-val{animation:hsw-impact-pop-a .42s ease-out both;animation-timing-function:linear(0,0.28 16%,0.72 36%,0.96 58%,1.08 76%,1)}
 .hsw-absorb.is-impact-b .hsw-absorb-val{animation:hsw-impact-pop-b .42s ease-out both;animation-timing-function:linear(0,0.28 16%,0.72 36%,0.96 58%,1.08 76%,1)}
@@ -9268,6 +10118,8 @@ const CSS = `
 .hsw-absorb.is-imp-warn .hsw-absorb-val{color:var(--ui-yellow,#d9a441);text-shadow:0 0 10px color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent)}
 .hsw-absorb.is-imp-bad .hsw-absorb-val{color:var(--ui-red,rgb(207,45,86));text-shadow:0 0 10px color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 55%,transparent)}
 .hsw-stat-delta,.hsw-absorb-chip{position:absolute;left:50%;top:0;pointer-events:none;z-index:30;padding:1px 6px;border-radius:999px;font-size:.63rem;font-weight:750;line-height:1.35;white-space:nowrap;border:1px solid transparent;box-shadow:0 3px 10px rgba(0,0,0,.45);will-change:transform,opacity;--hsw-spawn-y:-26px;animation:hsw-absorb-dive .68s ease-out both}
+.hsw-absorb-chip.is-fx-overlay{position:fixed;left:0;top:0;z-index:2147483001;font-size:11px;font-weight:750;line-height:1.25;letter-spacing:.01em;font-variant-numeric:tabular-nums;padding:2px 7px;background:color-mix(in srgb,var(--hsw-surface,rgb(16,18,24)) 88%,currentColor 12%);box-shadow:0 4px 14px rgba(0,0,0,.72);animation:none!important}
+.hsw-foot-now-wrap{display:inline-flex;align-items:center;gap:4px}
 .hsw-absorb.is-place-compact .hsw-absorb-chip{--hsw-spawn-y:-20px;font-size:.59rem}
 .hsw-absorb.is-place-below .hsw-absorb-chip{--hsw-spawn-y:20px}
 .hsw-absorb-chip.is-tone-good{color:var(--ui-green,rgb(31,138,101));background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 18%,#0b0b0c);border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 48%,transparent)}
@@ -9284,15 +10136,25 @@ const CSS = `
   .hsw-board-card,.hsw-handoff-chip,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user{opacity:0;transform:translate3d(0,4px,0)}
 }
 
+@container hsw-root (max-width: 560px){
+  .hsw-band-m-cache{display:none}
+}
+
+@container hsw-root (max-width: 480px){
+  .hsw-band-m-posts{display:none}
+}
+
 @container hsw-root (max-width: 420px){
   .hsw-band{padding:0 6px;gap:6px}
   .hsw-band-title{white-space:nowrap;flex:none}
   .hsw-band-room{min-width:0;max-width:86px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
   .hsw-band-count{font-size:.66rem}
+  .hsw-band-m-calls{display:none}
 }
 
 @container hsw-root (max-width: 340px){
   .hsw-band-room{max-width:56px}
+  .hsw-band-tele{display:none}
 }
 
 @container hsw-card (max-width: 420px){
@@ -9343,7 +10205,7 @@ const CSS = `
   .hsw-tab-n{display:none}
   .hsw-prog-track{width:36px}
   .hsw-board-card .hsw-avatar,.hsw-member-card .hsw-avatar,.hsw-team-card .hsw-avatar{width:26px!important;height:26px!important;min-width:26px!important}
-  .hsw-foot-sep-now,.hsw-foot-updated{display:none}
+  .hsw-foot-now-wrap,.hsw-foot-sep-now,.hsw-foot-updated{display:none}
 }
 
 @container hsw-panel (max-width: 460px){
@@ -9427,6 +10289,9 @@ const EN = {
     callsTitle: 'Total tool actions run by teammates',
     callsCompact: n => `${n} tools`,
     tokensCompact: n => `${n} tok`,
+    fxFull: 'FX',
+    fxLite: 'FX Lite',
+    fxTitle: 'Toggle full arcade telemetry effects vs reduced non-spatial flash',
     close: 'Close the swarm panel',
     resize: 'Resize the swarm panel'
   },
@@ -9646,6 +10511,9 @@ const AR = {
     callsTitle: 'إجمالي تنفيذات الأدوات بواسطة الفريق',
     callsCompact: n => `${n} أداة`,
     tokensCompact: n => `${n} رمز`,
+    fxFull: 'مؤثرات',
+    fxLite: 'مؤثرات خفيفة',
+    fxTitle: 'تبديل التأثيرات الحركية الكاملة مقابل الوميض الهادئ',
     close: 'إغلاق لوحة السرب',
     resize: 'تغيير ارتفاع لوحة السرب'
   },
@@ -9855,6 +10723,7 @@ export default {
 
   register(ctx) {
     ensureStyle(fn => ctx.onDispose(fn))
+    ctx.onDispose(disposeFxLayer)
     ctx.i18n.register({ en: EN, ar: AR })
 
     const saved = ctx.storage.get(UI_KEY, null)
