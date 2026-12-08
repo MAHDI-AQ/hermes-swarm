@@ -182,7 +182,7 @@ def test_v90_five_tool_24_param_contract_and_calm_schemas(v9_env):
     assert {t["name"] for t in ctx.tools} == expected_tools
 
     total_params = sum(len(s["parameters"]["properties"]) for s in schemas.ALL_SCHEMAS)
-    assert total_params == 96, f"Expected exact 96 schema properties in v15, got {total_params}"
+    assert total_params == 97, f"Expected exact 97 schema properties in v16, got {total_params}"
     assert {"force", "domain"} <= set(schemas.HIVE_SCOPE["parameters"]["properties"].keys())
     assert "step_id" in schemas.HIVE_SPAWN["parameters"]["properties"]
     assert "channel" in schemas.HIVE_POST["parameters"]["properties"]
@@ -717,7 +717,7 @@ def test_v901_composer_paste_opt_in_and_file_attachment_isolation(v9_env):
 
     win_paste = (
         "--- Attached Context ---\n\n"
-        "📄 @file:C:\\Users\\mahdi\\AppData\\Local\\hermes\\composer-pastes\\pasted_content_win.txt (1,204 tokens)\n"
+        "📄 @file:C:\\Users\\example\\AppData\\Local\\hermes\\composer-pastes\\pasted_content_win.txt (1,204 tokens)\n"
         "```\n   /swarm Build SchemaCraft with SQLite\n```\n"
     )
     assert init._is_explicit_swarm_opt_in_message(win_paste) is True

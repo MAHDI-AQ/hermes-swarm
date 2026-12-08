@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "15.0.0"
+VERSION = "16.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -1245,6 +1245,16 @@ def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id
     if not sess or not sc_id or conn is None:
         return False
     canon = _tip_alias_get(sess) or sess
+    bus_auth = getattr(_bus, "is_session_authorized_for_scope", None)
+    if callable(bus_auth):
+        try:
+            if bus_auth(conn, sc_id, sess):
+                return True
+            if canon != sess and bus_auth(conn, sc_id, canon):
+                return True
+            return False
+        except Exception:
+            pass
     aliases = {sess, canon}
     seen: set[str] = set()
     cur_id = sc_id
@@ -3089,7 +3099,7 @@ _SHELL_ASSIGN_RE = re.compile(
 )
 _SHELL_VAR_REF_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _SHELL_CD_RE = re.compile(r"(?:^|[;\n|&({]\s*)cd\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s;|&)\r\n]+))(?=\s*(?:&&|;|\n|$))")
-_SCRATCH_VAR_NAMES = frozenset({"S", "SCR", "SCRATCH", "SCRATCH_DIR", "TMPDIR", "TMP", "TEMP"})
+_SCRATCH_VAR_NAMES = frozenset({"S", "SCR", "SCRATCH", "SCRATCH_DIR", "SWARM_SCRATCH", "TMPDIR", "TMP", "TEMP"})
 
 
 def _extract_shell_vars(cmd: str) -> dict[str, str]:
@@ -3114,21 +3124,23 @@ def _extract_shell_vars(cmd: str) -> dict[str, str]:
 
 
 def _expand_shell_target(tok: str, var_map: Mapping[str, str], *, scratch_dir: str = "") -> str:
-    """Resolve inline variable assignments and scratch aliases (`$S`, `$SCR`, `$TMPDIR`) in target tokens."""
+    """Resolve inline variable assignments and scratch aliases (`$S`, `$SCR`, `$TMPDIR`, `$SWARM_SCRATCH`) in target tokens."""
     val = str(tok or "").strip()
-    if not val or "$" not in val:
+    if not val:
         return val
-    sc = str(scratch_dir or "").strip().rstrip("/\\")
+    if "$" in val:
+        sc = _from_msys_drive_path(str(scratch_dir or "").strip()).rstrip("/\\")
 
-    def _sub(m: re.Match[str]) -> str:
-        vname = m.group(1) or m.group(2) or ""
-        if vname in var_map:
-            return var_map[vname]
-        if sc and vname in _SCRATCH_VAR_NAMES:
-            return sc
-        return m.group(0)
+        def _sub(m: re.Match[str]) -> str:
+            vname = m.group(1) or m.group(2) or ""
+            if vname in var_map:
+                return var_map[vname]
+            if sc and vname in _SCRATCH_VAR_NAMES:
+                return sc
+            return m.group(0)
 
-    return _SHELL_VAR_REF_RE.sub(_sub, val)
+        val = _SHELL_VAR_REF_RE.sub(_sub, val)
+    return _from_msys_drive_path(val)
 
 
 def _extract_shell_cd(cmd: str, *, base_cwd: str = "", project_root: str = "", scratch_dir: str = "") -> str:
@@ -3138,7 +3150,7 @@ def _extract_shell_cd(cmd: str, *, base_cwd: str = "", project_root: str = "", s
     if not matches:
         return ""
     var_map = _extract_shell_vars(raw_cmd)
-    anchor = str(base_cwd or project_root or "").strip()
+    anchor = _from_msys_drive_path(str(base_cwd or project_root or "").strip())
     cur: Path | None = Path(anchor).resolve(strict=False) if anchor else None
     saw_cd = False
     for m in matches:
@@ -3351,26 +3363,30 @@ def _ast_mode_writes(mode_node: ast.AST | None, default_mode: str, bindings: dic
     return any(c in _PY_OPEN_WRITE_CHARS for c in m_str.lower())
 
 
-def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str]]:
-    """Inspect Python ``execute_code`` AST for file/db/subprocess mutations and resolved target paths."""
+def _inspect_execute_code_detail(code: str, *, _depth: int = 0) -> tuple[bool, list[str], bool]:
+    """Inspect Python ``execute_code`` AST for mutations, resolved targets, and unresolved targets."""
     src = str(code or "").strip()
     if not src:
-        return False, []
+        return False, [], False
     try:
         tree = ast.parse(src)
     except SyntaxError:
         low = src.lower()
         mut = bool(_PY_WRITE_OPEN_RE.search(src) or any(ind in low for ind in _PYTHON_MUTATION_INDICATORS))
-        return mut, []
+        return mut, [], mut
 
     mod_aliases, sym_aliases, bindings = _ast_collect_env(tree)
     mutating = False
+    unresolved = False
     targets: list[str] = []
 
     def _add_target(node: ast.AST | None) -> None:
+        nonlocal unresolved
         p = _ast_path_str(node, mod_aliases, sym_aliases, bindings)
         if p:
             targets.append(p)
+        else:
+            unresolved = True
 
     # Pre-scan SQLite execution calls for write SQL statements.
     sql_writes = False
@@ -3393,17 +3409,21 @@ def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str
         # Dynamic dispatch escapes (subscripts like __builtins__['open'] or unresolved dynamic getattr calls)
         if isinstance(node.func, ast.Subscript):
             mutating = True
+            unresolved = True
             continue
         if isinstance(node.func, ast.Call) and not qual:
             mutating = True
+            unresolved = True
             continue
         if qual in ("getattr", "setattr", "delattr", "importlib.import_module", "__import__"):
             if qual in ("setattr", "delattr", "importlib.import_module", "__import__"):
                 mutating = True
+                unresolved = True
             elif len(node.args) >= 2:
                 attr_val = _ast_str_value(node.args[1], bindings)
                 if attr_val is None or attr_val in _PY_DYNAMIC_MUT_ATTRS:
                     mutating = True
+                    unresolved = True
             continue
 
         # 1. Standard / archive / db opens
@@ -3459,6 +3479,7 @@ def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str
                 continue
             if short in _PY_OS_SHELL_MUT or short.startswith(("exec", "spawn")):
                 mutating = True
+                unresolved = True
                 if short == "system":
                     cmd_s = _ast_str_value(_ast_kw_or_arg(node, 0, "command"), bindings)
                     if cmd_s:
@@ -3491,6 +3512,7 @@ def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str
             is_ro = bool(is_uri and db_str and "mode=ro" in db_str.lower() and not sql_writes and not sql_dynamic)
             if not is_ro:
                 mutating = True
+                unresolved = True
                 if db_str and ":memory:" not in db_str:
                     clean_db = re.sub(r"^file:", "", db_str, flags=re.IGNORECASE).split("?", 1)[0].strip()
                     if clean_db:
@@ -3524,26 +3546,33 @@ def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str
                         inline_py = raw_elts[c_idx + 1]
                         if inline_py is None:
                             mutating = True
+                            unresolved = True
                             handled_inline_py = True
                         elif _depth < 2:
-                            sub_mut, sub_targets = _inspect_execute_code(inline_py, _depth=_depth + 1)
+                            sub_mut, sub_targets, sub_unres = _inspect_execute_code_detail(inline_py, _depth=_depth + 1)
                             if sub_mut:
                                 mutating = True
                                 targets.extend(sub_targets)
+                                if sub_unres:
+                                    unresolved = True
                             handled_inline_py = True
                 if not handled_inline_py:
                     if all_const and elem_strs:
                         cmd_str = " ".join(shlex.quote(tok) for tok in elem_strs)
                     if cmd_str is None:
                         mutating = True
+                        unresolved = True
                     elif _is_mutating_terminal({"command": cmd_str}):
                         mutating = True
+                        unresolved = True
                         targets.extend(_terminal_target_paths({"command": cmd_str}))
             else:
                 if cmd_str is None:
                     mutating = True
+                    unresolved = True
                 elif _is_mutating_terminal({"command": cmd_str}):
                     mutating = True
+                    unresolved = True
                     targets.extend(_terminal_target_paths({"command": cmd_str}))
             continue
 
@@ -3552,14 +3581,23 @@ def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str
             arg_str = _ast_str_value(_ast_kw_or_arg(node, 0), bindings)
             if arg_str is None:
                 mutating = True
+                unresolved = True
             else:
-                sub_mut, sub_targets = _inspect_execute_code(arg_str, _depth=_depth + 1)
+                sub_mut, sub_targets, sub_unres = _inspect_execute_code_detail(arg_str, _depth=_depth + 1)
                 if sub_mut:
                     mutating = True
                     targets.extend(sub_targets)
+                    if sub_unres:
+                        unresolved = True
             continue
 
-    return mutating, list(dict.fromkeys(targets))
+    return mutating, list(dict.fromkeys(targets)), unresolved
+
+
+def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str]]:
+    """Inspect Python ``execute_code`` AST for file/db/process mutations and resolved target paths."""
+    mut, targets, _ = _inspect_execute_code_detail(code, _depth=_depth)
+    return mut, targets
 
 
 def _is_mutating_execute_code(args: Any) -> bool:
@@ -3588,6 +3626,29 @@ def _mut_target_paths(
     return _terminal_target_paths(args, scratch_dir=scratch_dir)
 
 
+_MSYS_DRIVE_PATH_RE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
+
+
+def _from_msys_drive_path(raw: str) -> str:
+    """Normalize MSYS/Git-Bash `/c/...` paths to `C:/...` on Windows (no-op on POSIX)."""
+    s = str(raw or "")
+    if os.name != "nt" or not s.startswith("/") or s.startswith("//"):
+        return s
+    m = _MSYS_DRIVE_PATH_RE.match(s)
+    if not m:
+        return s
+    return f"{m.group(1).upper()}:/{m.group(2) or ''}"
+
+
+def _to_msys_drive_path(raw: str) -> str:
+    """Return lowercase MSYS `/c/...` form for a Windows `C:/...` path (empty if non-drive)."""
+    s = str(raw or "").replace("\\", "/").strip()
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+        rest = s[2:].lstrip("/")
+        return f"/{s[0].lower()}/{rest}".rstrip("/") or f"/{s[0].lower()}"
+    return ""
+
+
 def _strip_win32_verbatim_prefix(raw: str) -> str:
     """Strip Windows verbatim/device path prefixes (\\\\?\\, \\\\.\\, \\\\?\\UNC\\, //?/, //./) before normalization."""
     s = str(raw or "").strip()
@@ -3604,15 +3665,18 @@ def _normalize_uri_or_path_str(raw: str) -> str:
     if low.startswith("file://"):
         body = urllib.parse.unquote(s[7:]).split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
         if os.name == "nt":
-            body_l = body.lstrip("/")
-            if body_l.startswith(("?/", "./")):
-                body = body_l[2:]
-            elif len(body_l) >= 2 and body_l[1] == ":":
-                body = body_l
+            if _MSYS_DRIVE_PATH_RE.match(body):
+                body = _from_msys_drive_path(body)
+            else:
+                body_l = body.lstrip("/")
+                if body_l.startswith(("?/", "./")):
+                    body = body_l[2:]
+                elif len(body_l) >= 2 and body_l[1] == ":":
+                    body = body_l
         s = _strip_win32_verbatim_prefix(body)
     elif low.startswith("file:"):
         s = _strip_win32_verbatim_prefix(s[5:].split("?", 1)[0].split("#", 1)[0])
-    return s
+    return _from_msys_drive_path(s)
 
 
 def _realpath_variants(path_obj: Path) -> tuple[Path, ...]:
@@ -4358,24 +4422,29 @@ def _session_scratch_dirs_for_coords(
     root_owner = _resolve_root_owner_for_coords(session_id, coords)
     scr_fn = getattr(_bus, "scratch_root_for_owner", None)
     dirs: list[Path] = []
+
+    def _add_dir(raw_dir: str | os.PathLike[str]) -> None:
+        norm = _from_msys_drive_path(_strip_win32_verbatim_prefix(str(raw_dir or "")))
+        if not norm:
+            return
+        for rv in _realpath_variants(Path(norm)):
+            if rv not in dirs:
+                dirs.append(rv)
+
     for raw_id in dict.fromkeys((coords[1], coords[0])):
         sc = str(raw_id or "").strip()
         if not sc:
             continue
         if callable(scr_fn):
             try:
-                d = Path(scr_fn(root_owner, sc, base_db_path=db_file or None)).resolve(strict=False)
-                if d not in dirs:
-                    dirs.append(d)
+                _add_dir(scr_fn(root_owner, sc, base_db_path=db_file or None))
             except Exception:
                 pass
         if not root_owner:
             try:
                 hh = _hermes_home_dir().resolve(strict=False)
                 safe = re.sub(r"[^A-Za-z0-9._-]+", "_", sc)
-                d_hh = (hh / "cache" / "scratch" / safe).resolve(strict=False)
-                if d_hh not in dirs:
-                    dirs.append(d_hh)
+                _add_dir(hh / "cache" / "scratch" / safe)
             except Exception:
                 pass
     return dirs
@@ -4685,7 +4754,7 @@ def _expand_home_and_env(raw: str, hermes_home: Path) -> str:
     )
     if val == "~" or val.startswith(("~/", "~\\")):
         val = str(Path.home() / val[2:].lstrip("\\/"))
-    return _strip_win32_verbatim_prefix(val)
+    return _strip_win32_verbatim_prefix(_from_msys_drive_path(val))
 
 
 def _decode_ps_encoded_commands(cmd: str) -> list[str]:
@@ -4776,9 +4845,16 @@ def _extract_shell_raw_candidates(
                 expanded_texts.append(q_sub)
 
     for text in expanded_texts:
-        cands.extend(_strip_win32_verbatim_prefix(d) for d in _extract_shell_cd(text))
+        cd_dir = _extract_shell_cd(text)
+        if cd_dir:
+            cands.append(_strip_win32_verbatim_prefix(cd_dir))
+        var_map_t = _extract_shell_vars(text)
         for m in _SHELL_TOKEN_SPLIT_RE.finditer(text):
-            tok = m.group(1) or m.group(2) or m.group(3) or ""
+            raw_tok = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            m_assign = re.match(r"^[A-Za-z_][A-Za-z0-9_]*=(.+)$", raw_tok)
+            tok = m_assign.group(1).strip().strip("'\"").rstrip(";|&)") if m_assign else raw_tok
+            if tok and "$" in tok and var_map_t:
+                tok = _expand_shell_target(tok, var_map_t)
             low_t = tok.lower()
             if tok and (
                 "/" in tok
@@ -4848,10 +4924,121 @@ def _guarded_storage_roots() -> tuple[tuple[Path, ...], tuple[Path, ...], bool, 
     )
 
 
+_PROTECTED_HH_SUBDIRS: tuple[str, ...] = ("tools",)
+_SCRATCH_SAFE_VERBS = frozenset({"mkdir", "rmdir", "touch", "rm", "del", "erase", "mv", "cp", "tee"})
+_DISALLOWED_SCRATCH_SHELL_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:sed\s+(?:-\S+\s+)*-i|(?:perl|ruby|awk)\s+-i|"
+    r"git\s+(?:apply|checkout|reset|clean|restore|merge|rebase|cherry-pick|commit|rm|mv)|"
+    r"dd|chmod|chown|truncate|Set-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Add-Content|Clear-Content)\b",
+    re.IGNORECASE,
+)
+
+
+def _hermes_tools_roots(hh_vars: tuple[Path, ...]) -> tuple[Path, ...]:
+    out: list[Path] = []
+    for hv in hh_vars:
+        for tv in _realpath_variants(hv / "tools"):
+            if tv not in out:
+                out.append(tv)
+    return tuple(out)
+
+
+def _strip_hermes_tools_subpaths(text: str, hh_vars: tuple[Path, ...]) -> str:
+    """Neutralize safe `<HERMES_HOME>/tools/...` subpaths without masking `..` traversal or sibling dirs."""
+    norm = str(text or "").replace("\\", "/")
+    if not norm:
+        return ""
+    prefixes: list[str] = [
+        "$hermes_home",
+        "${hermes_home}",
+        "$env:hermes_home",
+        "%hermes_home%",
+        "~/.hermes",
+        "$home/.hermes",
+        "${home}/.hermes",
+        "%userprofile%/.hermes",
+        "appdata/local/hermes",
+        "$localappdata/hermes",
+        "${localappdata}/hermes",
+        "%localappdata%/hermes",
+        "$env:localappdata/hermes",
+    ]
+    for hv in hh_vars:
+        win_p = str(hv).replace("\\", "/").lower().rstrip("/")
+        if win_p:
+            prefixes.append(win_p)
+            msys_p = _to_msys_drive_path(win_p)
+            if msys_p:
+                prefixes.append(msys_p)
+    uniq_prefs = sorted({p for p in prefixes if p}, key=len, reverse=True)
+    if not uniq_prefs:
+        return norm
+    pat = re.compile(
+        r"(?:" + "|".join(re.escape(p) for p in uniq_prefs) + r")/tools(?:/[^\s'\"`;&|)>]*)?",
+        re.IGNORECASE,
+    )
+
+    def _rep(m: re.Match[str]) -> str:
+        frag = m.group(0)
+        if "/.." in frag or "\\.." in frag:
+            return frag
+        return " <hermes_tools> "
+
+    return pat.sub(_rep, norm)
+
+
+def _cmd_mentions_own_scratch(combined_norm: str, scratch_dirs: list[Path]) -> bool:
+    if not combined_norm or not scratch_dirs:
+        return False
+    low_blob = combined_norm.replace("\\", "/").lower()
+    for d in scratch_dirs:
+        if d.name and d.name.lower() in low_blob:
+            return True
+        win_d = str(d).replace("\\", "/").lower().rstrip("/")
+        if win_d and win_d in low_blob:
+            return True
+        msys_d = _to_msys_drive_path(win_d)
+        if msys_d and msys_d in low_blob:
+            return True
+    return False
+
+
 def _is_obfuscated_store_probe(src_text: str, raw_cands: list[str], hh_vars: tuple[Path, ...]) -> bool:
     """Detect obfuscated or dynamic enumeration/SQLite probes targeting HERMES_HOME/plugin-data/cache."""
-    low_src = str(src_text or "").replace("\\", "/").lower()
-    low_all = low_src + "\n" + "\n".join(str(rc).replace("\\", "/").lower() for rc in raw_cands)
+    raw_low_src = str(src_text or "").replace("\\", "/").lower()
+    raw_low_cands = [str(rc).replace("\\", "/").lower() for rc in raw_cands]
+    low_src = _strip_hermes_tools_subpaths(raw_low_src, hh_vars)
+    stripped_cands = [_strip_hermes_tools_subpaths(rc, hh_vars) for rc in raw_low_cands]
+    low_all = low_src + "\n" + "\n".join(stripped_cands)
+
+    # Allow read-only inspection strictly scoped to <HERMES_HOME>/tools/ (when no sibling HERMES_HOME stores/DBs appear)
+    saw_tools_only_cands = any("<hermes_tools>" in sc for sc in (low_src, *stripped_cands))
+    has_non_tools_store_kw = any(
+        tok in low_all
+        for tok in (
+            "plugin-data",
+            "swarm-bus",
+            "swarm_bus",
+            "session_lineage",
+            "cache/scratch",
+            "memories",
+            "skills",
+            "plugins",
+            "desktop-plugins",
+            "audit.log",
+            ".db",
+            "sqlite",
+            "chr(",
+            "fromhex",
+            "b64decode",
+            "codecs.decode",
+            "/..",
+            "../",
+        )
+    ) or any("<hermes_tools>" not in sc and any(str(hv).replace("\\", "/").lower() in sc for hv in hh_vars) for sc in stripped_cands)
+    if saw_tools_only_cands and not has_non_tools_store_kw:
+        return False
+
     touches_localappdata_hermes = "localappdata" in low_all and any(
         sub in low_all for sub in ("hermes", "plugin-data", "swarm-bus", "swarm_bus", "session_lineage", "cache/scratch", ".db")
     )
@@ -4977,15 +5164,20 @@ def _swarm_storage_access_block_reason(
             or ("swarm.db" in combined_norm and ("sessions/" in combined_norm or "sqlite" in combined_norm))
         )
 
-    cwd_str = _strip_win32_verbatim_prefix(_session_or_process_cwd(eff_args) or os.getcwd())
-    cd_dirs = _extract_shell_cd(_terminal_command(shell_args)) if is_shell else []
+    cwd_str = _from_msys_drive_path(_strip_win32_verbatim_prefix(_session_or_process_cwd(eff_args) or os.getcwd()))
+    cd_dir = _extract_shell_cd(_terminal_command(shell_args)) if is_shell else ""
+    cd_dirs = [cd_dir] if cd_dir else []
     rel_bases_no_hh = [Path(cwd_str)] + [
-        Path(_strip_win32_verbatim_prefix(d)) if os.path.isabs(_strip_win32_verbatim_prefix(d)) else (Path(cwd_str) / _strip_win32_verbatim_prefix(d))
+        Path(_from_msys_drive_path(_strip_win32_verbatim_prefix(d)))
+        if os.path.isabs(_from_msys_drive_path(_strip_win32_verbatim_prefix(d)))
+        else (Path(cwd_str) / _from_msys_drive_path(_strip_win32_verbatim_prefix(d)))
         for d in cd_dirs
     ]
     rel_bases_with_hh = rel_bases_no_hh + [Path.home(), hh, hh / "plugin-data", hh / "cache"]
 
+    real_bases_with_home = rel_bases_no_hh + [Path.home()]
     resolved_targets: list[tuple[str, Path]] = []
+    real_resolved_targets: list[tuple[str, Path]] = []
     for raw in raw_cands:
         low_r = raw.lower()
         if low_r.startswith(("http://", "https://", "data:")):
@@ -5000,11 +5192,14 @@ def _swarm_storage_access_block_reason(
         if p.is_absolute():
             for rv in _realpath_variants(p):
                 resolved_targets.append((raw, rv))
+                real_resolved_targets.append((raw, rv))
         else:
             bases = rel_bases_no_hh if clean.strip().replace("\\", "/") in (".", "./", "..", "../") else rel_bases_with_hh
             for base in bases:
                 for rv in _realpath_variants(base / p):
                     resolved_targets.append((raw, rv))
+                    if base in real_bases_with_home:
+                        real_resolved_targets.append((raw, rv))
 
     def _is_inside_guarded(res_p: Path) -> bool:
         if full_bus_dir and any(res_p == bv or res_p.is_relative_to(bv) for bv in bus_vars):
@@ -5017,16 +5212,50 @@ def _swarm_storage_access_block_reason(
             return True
         return False
 
+    tools_roots = _hermes_tools_roots(hh_vars)
+    protected_hh_roots = tuple(
+        dict.fromkeys(pv for hv in hh_vars for sub in _PROTECTED_HH_SUBDIRS for pv in _realpath_variants(hv / sub))
+    )
     touched_guarded = [(raw, rp) for raw, rp in resolved_targets if raw.lower().startswith("swarm-blob://") or _is_inside_guarded(rp)]
     obfuscated_probe = (is_shell or is_exec_code) and _is_obfuscated_store_probe(norm_cmd, raw_cands, hh_vars)
-    if not touched_guarded and not has_store_hint and not obfuscated_probe:
+    is_actual_mut = (
+        is_write_tool
+        or (is_shell and _is_mutating_terminal(shell_args))
+        or (is_exec_code and _is_mutating_execute_code(eff_args))
+    )
+    touched_protected_hh_mut = bool(
+        is_actual_mut
+        and any(
+            (rp == pr or rp.is_relative_to(pr))
+            for _, rp in real_resolved_targets
+            for pr in protected_hh_roots
+        )
+    )
+    # Also block direct mutating/tool shell references targeting <HERMES_HOME>/tools or protected subdirs
+    if not touched_protected_hh_mut and is_actual_mut and tools_roots:
+        for _, rp in real_resolved_targets:
+            if any(rp == tr or rp.is_relative_to(tr) for tr in tools_roots):
+                touched_protected_hh_mut = True
+                break
+    if not touched_guarded and not has_store_hint and not obfuscated_probe and not touched_protected_hh_mut:
         return None
 
     # Resolve caller coords ONLY when a store/scratch path or probe was actually detected ($0 on normal calls)
     coords = _resolve_swarm_coords(session_id) if session_id else None
     is_mut = is_write_tool or is_exec_code or (is_shell and _is_mutating_terminal(shell_args))
+    own_scratch_dirs = _session_scratch_dirs_for_coords(coords, session_id=session_id) if coords else []
 
-    if obfuscated_probe and not (coords and any(d.name.lower() in (norm_cmd + folded_blob) for d in _session_scratch_dirs_for_coords(coords, session_id=session_id))):
+    if touched_protected_hh_mut:
+        non_scratch_hh_mut = False
+        for _, rp in real_resolved_targets:
+            if any(rp == pr or rp.is_relative_to(pr) for pr in protected_hh_roots):
+                if not any(rp == sd or rp.is_relative_to(sd) for sd in own_scratch_dirs):
+                    non_scratch_hh_mut = True
+                    break
+        if non_scratch_hh_mut:
+            return "[swarm] Modifying protected HERMES_HOME storage, skills, plugins, or tool directories is blocked for all sessions."
+
+    if obfuscated_probe and not _cmd_mentions_own_scratch(norm_cmd + "\n" + folded_blob, own_scratch_dirs):
         return (
             "[swarm] Direct enumeration or inspection of HERMES_HOME internal storage is "
             "blocked for all sessions. Use `hive_*` tools instead."
@@ -5063,9 +5292,8 @@ def _swarm_storage_access_block_reason(
         if not coords:
             return "[swarm] Access to internal swarm-bus or session scratch storage is blocked outside an active owned swarm."
         allowed_blobs = _vault_dirs_for_coords(coords, session_id=session_id)
-        allowed_scratch = _session_scratch_dirs_for_coords(coords, session_id=session_id)
-        in_own_blob = any(rp.is_relative_to(d) for d in allowed_blobs)
-        in_own_scratch = any(rp.is_relative_to(d) for d in allowed_scratch)
+        in_own_blob = any(rp == d or rp.is_relative_to(d) for d in allowed_blobs)
+        in_own_scratch = any(rp == d or rp.is_relative_to(d) for d in own_scratch_dirs)
         if is_mut:
             if not in_own_scratch:
                 return "[swarm] Modifying internal swarm-bus, blob, or other sessions' scratch paths is blocked."
@@ -5085,10 +5313,154 @@ def _swarm_storage_access_block_reason(
         ):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
         if "cache/scratch" in combined_check or ("cache" in raw_lows and "scratch" in raw_lows and any(ind in combined_check for ind in ("join", "listdir", "glob", "walk", "open("))):
-            allowed_scratch = _session_scratch_dirs_for_coords(coords, session_id=session_id) if coords else []
-            if not allowed_scratch or not any(d.name.lower() in combined_check for d in allowed_scratch):
+            if not own_scratch_dirs or not _cmd_mentions_own_scratch(combined_check, own_scratch_dirs):
                 return "[swarm] Access to other sessions' scratch storage is blocked."
     return None
+
+
+def _caller_own_scratch_dirs(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    step: Mapping[str, Any] | None,
+    member: Mapping[str, Any] | None,
+    *,
+    write_paths: tuple[str, ...] | list[str] = (),
+) -> list[Path]:
+    """Return resolved directory roots strictly representing the caller's own scratch space."""
+    dirs: list[Path] = []
+    wp = list(write_paths) if write_paths else list(_step_allowed_paths(step) or _roster_allowed_paths(member))
+    raw_sc = _step_scratch_dir(step, wp)
+    if raw_sc:
+        clean = _from_msys_drive_path(_expand_home_and_env(_normalize_uri_or_path_str(raw_sc), _hermes_home_dir()))
+        if clean:
+            for rv in _realpath_variants(Path(clean)):
+                if rv not in dirs:
+                    dirs.append(rv)
+    if not dirs and coords:
+        dirs.extend(_session_scratch_dirs_for_coords(coords, session_id=session_id))
+    return dirs
+
+
+def _is_target_in_dirs(
+    target: str,
+    dirs: list[Path] | tuple[Path, ...],
+    *,
+    base_cwd: str = "",
+    project_root: str = "",
+    target_cwd: str = "",
+) -> bool:
+    if not dirs:
+        return False
+    clean = _from_msys_drive_path(_expand_home_and_env(_normalize_uri_or_path_str(target), _hermes_home_dir()))
+    if not clean or any(ch in clean for ch in "*?[") or _is_bus_db_write_targets([clean]):
+        return False
+    p = Path(clean)
+    variants: list[Path] = []
+    if p.is_absolute():
+        variants.extend(_realpath_variants(p))
+    else:
+        for anchor in dict.fromkeys(a for a in (target_cwd, base_cwd, project_root) if str(a or "").strip()):
+            anc = _from_msys_drive_path(str(anchor).strip())
+            try:
+                variants.extend(_realpath_variants(Path(anc) / p))
+            except Exception:
+                continue
+    return any(rv == d or rv.is_relative_to(d) for rv in variants for d in dirs)
+
+
+def _entry_is_scratch_confined(
+    tool_name: str,
+    args_obj: Any,
+    own_dirs: list[Path],
+    *,
+    is_write: bool,
+    is_shell: bool,
+    is_exec: bool,
+    scratch_dir: str = "",
+    base_cwd: str = "",
+    target_cwd: str = "",
+    project_root: str = "",
+    target_list: list[str] | None = None,
+) -> bool:
+    """True iff EVERY write/mutation in this call resolves strictly inside caller's own scratch_dir."""
+    if not own_dirs:
+        return False
+    if is_write:
+        targets = list(target_list) if target_list is not None else _write_targets(tool_name, args_obj)
+        return bool(targets) and all(
+            _is_target_in_dirs(t, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd)
+            for t in targets
+        )
+    if is_exec:
+        mut, targets, unres = _inspect_execute_code_detail(_terminal_command(args_obj))
+        return bool(
+            mut
+            and not unres
+            and targets
+            and all(
+                _is_target_in_dirs(t, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd)
+                for t in targets
+            )
+        )
+    if not is_shell:
+        return False
+    cmd = _terminal_command(args_obj)
+    if not cmd:
+        return False
+    saw_target = False
+    for cand in _shell_candidate_texts(cmd):
+        var_map = _extract_shell_vars(cand)
+        analyzed = _analyze_shell(cand)
+        skel = analyzed["skeleton"]
+        if _NODE_INLINE_RE.search(skel) or _DISALLOWED_SCRATCH_SHELL_RE.search(skel):
+            return False
+        redir_targets = [_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in analyzed["targets"]]
+        for rt in redir_targets:
+            if not _is_target_in_dirs(rt, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd):
+                return False
+            saw_target = True
+        if _PYTHON_INLINE_RE.search(skel):
+            for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                sub_mut, sub_targets, sub_unres = _inspect_execute_code_detail(chunk)
+                if sub_mut:
+                    if sub_unres or not sub_targets:
+                        return False
+                    for st in sub_targets:
+                        exp_st = _expand_shell_target(st, var_map, scratch_dir=scratch_dir)
+                        if not _is_target_in_dirs(exp_st, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd):
+                            return False
+                        saw_target = True
+        for seg in re.split(r"(?:&&|\|\||[;|\r\n]+)", cand):
+            seg_clean = seg.strip()
+            if not seg_clean:
+                continue
+            seg_skel = _analyze_shell(seg_clean)["skeleton"]
+            if not any(pat.search(seg_skel) for pat in _MUTATING_SHELL_PATTERNS):
+                continue
+            # Scrub redirect tail inside segment before inspecting verb/path args
+            seg_no_redir = re.sub(r">>?.*", "", seg_clean).strip()
+            toks = [m.group(1) or m.group(2) or m.group(3) or "" for m in _SHELL_TOKEN_SPLIT_RE.finditer(seg_no_redir)]
+            toks = [t for t in toks if t]
+            idx = 0
+            while idx < len(toks) and ("=" in toks[idx] or toks[idx].lower() in ("env", "command", "builtin", "nohup")):
+                idx += 1
+            if idx >= len(toks):
+                return False
+            verb = toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if verb not in _SCRATCH_SAFE_VERBS:
+                return False
+            path_args = [
+                _expand_shell_target(t, var_map, scratch_dir=scratch_dir)
+                for t in toks[idx + 1 :]
+                if not t.startswith("-")
+            ]
+            if not path_args:
+                return False
+            for pa in path_args:
+                if not _is_target_in_dirs(pa, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd):
+                    return False
+                saw_target = True
+    return saw_target
 
 
 def _is_spoof_command(command: str) -> bool:
@@ -5103,13 +5475,13 @@ def _is_spoof_command(command: str) -> bool:
 
 
 def _norm_posix(path: str, cwd: str = "") -> str:
-    raw = (path or "").strip()
+    raw = _from_msys_drive_path((path or "").strip())
     if not raw:
         return ""
     p = Path(raw)
     if cwd and p.is_absolute():
         try:
-            p = p.relative_to(Path(cwd))
+            p = p.relative_to(Path(_from_msys_drive_path(cwd)))
         except Exception:
             pass
     norm = os.path.normpath(str(p)).replace("\\", "/")
@@ -5178,8 +5550,8 @@ def _matches_allowed_target(
     *,
     target_cwd: str = "",
 ) -> bool:
-    raw_t = str(target or "").strip()
-    raw_p = str(pattern or "").strip()
+    raw_t = _from_msys_drive_path(str(target or "").strip())
+    raw_p = _from_msys_drive_path(str(pattern or "").strip())
     if not raw_t or not raw_p:
         return False
     try:
@@ -7319,14 +7691,14 @@ def _step_scratch_dir(step: Mapping[str, Any] | None, write_paths: tuple[str, ..
         except Exception:
             pkt = {}
         if isinstance(pkt, Mapping):
-            sc = str(pkt.get("scratch_dir") or "").strip()
+            sc = _from_msys_drive_path(str(pkt.get("scratch_dir") or "").strip())
             if sc:
                 return sc
     for pat in write_paths or ():
-        norm = str(pat or "").strip().replace("\\", "/").rstrip("/")
+        norm = _from_msys_drive_path(str(pat or "").strip()).replace("\\", "/").rstrip("/")
         low = norm.lower()
         if "/scratch/" in low or low.endswith("/scratch"):
-            return str(pat).strip()
+            return norm
     return ""
 
 
@@ -7849,15 +8221,18 @@ def _on_pre_tool_call(
                         ),
                     )
                 if member is not None:
-                    return _block_pre_tool_call(
-                        session_id,
-                        coords,
-                        "delegate_task",
-                        (
-                            f"[swarm] Role '{role_profile or 'worker'}' should spawn teammates with `hive_spawn` "
+                    m_canon_role = _policies.resolve_role_profile(role_profile).name if role_profile else ""
+                    if _policies.is_coordinator_role(m_canon_role):
+                        deleg_msg = (
+                            f"[swarm] Role '{role_profile or 'coordinator'}' should spawn teammates with `hive_spawn` "
                             "rather than calling `delegate_task` inside an active swarm."
-                        ),
-                    )
+                        )
+                    else:
+                        deleg_msg = (
+                            "[swarm] Swarm teammates cannot call `delegate_task`; coordinate with peers or "
+                            "request extra lanes from `@coordinator` via `hive_post(to='@coordinator', message=...)`."
+                        )
+                    return _block_pre_tool_call(session_id, coords, "delegate_task", deleg_msg)
                 if is_owner and _is_explicit_swarm_scope(conn, scope):
                     return _block_pre_tool_call(session_id, coords, "delegate_task", _PRIMARY_SPAWN_COORD_BLOCK_MSG)
                 if not (any_write or any_mut_shell or any_exec or any_browser or any_primary_qa_shell):
@@ -7896,6 +8271,12 @@ def _on_pre_tool_call(
                 )
                 project_root = _project_root_for_step(scope, step)
                 scratch_dir = _step_scratch_dir(step, eff.write_paths)
+                own_scratch_dirs = _caller_own_scratch_dirs(canon_sid, coords, step, member, write_paths=eff.write_paths)
+                allow_scratch_only = (
+                    not _policies.is_coordinator_role(canon_role)
+                    and bool(getattr(profile, "allow_scratch_write", False) or profile.allow_write_by_default or canon_role in ("verifier", "critic", "auditor", "breaker"))
+                    and (not allowed_paths or eff.can_write)
+                )
                 restricted_paths = tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",))
                 is_clamped = bool(
                     getattr(eff, "clamped", False)
@@ -7914,6 +8295,30 @@ def _on_pre_tool_call(
                             ),
                         )
                     if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                        continue
+                    base_cwd = _session_or_process_cwd(e["args_dict"]) or _session_or_process_cwd(eff_args)
+                    eff_cwd = _extract_shell_cd(e["cmd"], base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
+                    cd_target = eff_cwd if eff_cwd != base_cwd else ""
+                    targets = _mut_target_paths(
+                        wn,
+                        e["shell_args"] if e["is_shell"] else e["args_dict"],
+                        is_write_tool=e["is_write"],
+                        is_exec_code=e["is_exec"],
+                        scratch_dir=scratch_dir,
+                    )
+                    if allow_scratch_only and _entry_is_scratch_confined(
+                        wn,
+                        e["shell_args"] if e["is_shell"] else e["args_dict"],
+                        own_scratch_dirs,
+                        is_write=e["is_write"],
+                        is_shell=e["is_shell"],
+                        is_exec=e["is_exec"],
+                        scratch_dir=scratch_dir,
+                        base_cwd=base_cwd,
+                        target_cwd=cd_target,
+                        project_root=project_root,
+                        target_list=targets,
+                    ):
                         continue
                     if e["is_write"] and not eff.can_write:
                         return _block_pre_tool_call(
@@ -7939,16 +8344,6 @@ def _on_pre_tool_call(
                             )
                         return _block_pre_tool_call(session_id, coords, wn, mut_msg)
 
-                    base_cwd = _session_or_process_cwd(e["args_dict"]) or _session_or_process_cwd(eff_args)
-                    eff_cwd = _extract_shell_cd(e["cmd"], base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
-                    targets = _mut_target_paths(
-                        wn,
-                        e["shell_args"] if e["is_shell"] else e["args_dict"],
-                        is_write_tool=e["is_write"],
-                        is_exec_code=e["is_exec"],
-                        scratch_dir=scratch_dir,
-                    )
-
                     if restricted_paths and (e["is_write"] or ((is_clamped or e["is_exec"]) and e["is_mut_shell"])) and not targets:
                         return _block_pre_tool_call(
                             session_id,
@@ -7962,7 +8357,6 @@ def _on_pre_tool_call(
                         )
 
                     if targets and restricted_paths:
-                        cd_target = eff_cwd if eff_cwd != base_cwd else ""
                         for target in targets:
                             if not any(
                                 _matches_allowed_target(target, pat, base_cwd, project_root, target_cwd=cd_target)
@@ -8372,6 +8766,10 @@ def _on_post_tool_call(
 
             step_id = int(step["step_id"]) if step is not None else 0
             attempt = _effective_turn_epoch(member, step)
+            post_project_root = _project_root_for_step(sc_obj, step)
+            post_allowed = _step_allowed_paths(step) or _roster_allowed_paths(member)
+            post_scratch = _step_scratch_dir(step, post_allowed)
+            post_scratch_dirs = _caller_own_scratch_dirs(canon_sid, coords, step, member, write_paths=post_allowed)
             for em in mut_or_term_entries:
                 em_cwd = _cwd_for_args(em["args"])
                 if em["is_mut_term"]:
@@ -8382,13 +8780,30 @@ def _on_post_tool_call(
                         em["args"],
                         is_write_tool=em["is_write"],
                         is_exec_code=em["is_exec"],
+                        scratch_dir=post_scratch,
                     )
                     is_pure_doc_edit = (
                         (em["is_write"] or (em["is_shell"] and not em["is_exec"] and not _shell_has_compound_mutation(em["args"])))
                         and bool(mut_targets)
                         and all(_is_pure_doc_path(p) for p in mut_targets)
                     )
-                    if not is_pure_doc_edit:
+                    em_cmd = _terminal_command(em["args"]) if em["is_shell"] else ""
+                    em_eff_cwd = _extract_shell_cd(em_cmd, base_cwd=em_cwd, project_root=post_project_root, scratch_dir=post_scratch) or em_cwd
+                    em_cd_t = em_eff_cwd if em_eff_cwd != em_cwd else ""
+                    is_own_scratch_edit = _entry_is_scratch_confined(
+                        em["name"],
+                        em["args"],
+                        post_scratch_dirs,
+                        is_write=em["is_write"],
+                        is_shell=em["is_shell"],
+                        is_exec=em["is_exec"],
+                        scratch_dir=post_scratch,
+                        base_cwd=em_cwd,
+                        target_cwd=em_cd_t,
+                        project_root=post_project_root,
+                        target_list=mut_targets,
+                    )
+                    if not (is_pure_doc_edit or is_own_scratch_edit):
                         inv_fn = getattr(_bus, "evidence_invalidate", None)
                         if callable(inv_fn):
                             inv_name = os.path.basename(str(mut_targets[0]).replace("\\", "/").rstrip("/"))[:120] if mut_targets else ""

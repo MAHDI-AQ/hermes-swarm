@@ -282,6 +282,16 @@ _QUEUED_WAKES: dict[tuple[str, str], int] = {}
 _QUEUED_WAKE_TEXTS: dict[tuple[str, str], list[str]] = {}
 _INTENTIONAL_CANCELS: dict[tuple[str, str], str] = {}
 _WAKE_TOKEN_SEQ = itertools.count(1)
+WAKE_COALESCE_WINDOW_S = 3.0
+_RECENT_WAKE_DISPATCH: dict[tuple[str, str], dict[str, Any]] = {}
+_GENERIC_RESUME_TEXTS = {
+    "",
+    "continue",
+    "continue your work.",
+    "continue your step.",
+    "resume",
+    "resuming pending task after gateway restart.",
+}
 _GLOBAL_CONCURRENCY_SEM = threading.Semaphore(MAX_TREE_ACTIVE_WORKERS)
 _SCOPE_SEMAPHORES_LOCK = threading.Lock()
 _SCOPE_SEMAPHORES: dict[str, threading.Semaphore] = {}
@@ -1198,6 +1208,8 @@ def cancel_scope_runners(
     _cancel_scope_retire_timers(scope_id)
     excluded: set[str] = {str(x).strip() for x in (exclude_session, *exclude_sessions) if str(x or "").strip()}
     with _RUNNERS_LOCK:
+        for rk in [k for k in _RECENT_WAKE_DISPATCH if k[0] == scope_id]:
+            _RECENT_WAKE_DISPATCH.pop(rk, None)
         raw_keys = {k for k in _ACTIVE_RUNNERS if k[0] == scope_id} | {k for k in _QUEUED_WAKES if k[0] == scope_id}
         keys: set[tuple[str, str]] = set()
         for sc, cs in raw_keys:
@@ -1799,6 +1811,153 @@ def _lane_scratch_dir(
     return os.path.join(_hermes_home_root(), "cache", "scratch", sc_slug, ln_slug).replace("\\", "/")
 
 
+def _compact_packet_facts(conn: Any, scope_id: str, *, limit: int = 12) -> list[str]:
+    """Return up to `limit` newest distinct active hive_memory facts as compact strings."""
+    if conn is None or not scope_id:
+        return []
+    out: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    try:
+        rows = conn.execute(
+            "SELECT namespace, key, value_json FROM facts "
+            "WHERE scope_id = ? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT ?",
+            (scope_id, max(limit * 3, 24)),
+        ).fetchall()
+    except Exception:
+        return []
+    for r in rows:
+        ns = str(r["namespace"] or "workspace").strip() or "workspace"
+        k = str(r["key"] or "").strip()
+        if not k:
+            continue
+        dedup_k = (ns.lower(), k.lower())
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        raw_vj = r["value_json"]
+        parsed: Any = None
+        if isinstance(raw_vj, str):
+            with contextlib.suppress(Exception):
+                parsed = json.loads(raw_vj)
+        else:
+            parsed = raw_vj
+        if isinstance(parsed, str):
+            val_txt = parsed
+        elif parsed is not None:
+            val_txt = json.dumps(parsed, ensure_ascii=False)
+        else:
+            val_txt = str(raw_vj or "")
+        val_txt = " ".join(val_txt.split())
+        if len(val_txt) > 140:
+            val_txt = val_txt[:137] + "..."
+        out.append(f"- [{ns}] {k}: {val_txt}" if val_txt else f"- [{ns}] {k}")
+        if len(out) >= limit:
+            break
+    return out
+
+
+_SKIP_TREE_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+})
+
+
+def _infer_packet_workspace_root(
+    scope: dict[str, Any],
+    packet: dict[str, Any],
+    allowed_paths: list[Any],
+    review_paths: list[Any],
+) -> str:
+    """Best-effort safe workspace root directory for a compact boot file index."""
+    lp = _json_loads(scope.get("loop_spec_json"), {})
+    if not isinstance(lp, dict):
+        lp = {}
+    candidates: list[str] = []
+    for src in (packet, lp):
+        if isinstance(src, dict):
+            for key in ("worktree_path", "project_root", "cwd", "workspace_root", "repo_root"):
+                val = str(src.get(key) or "").strip()
+                if val:
+                    candidates.append(val)
+    for raw_p in (*(allowed_paths or ()), *(review_paths or ())):
+        p_str = str(raw_p or "").strip()
+        if not p_str or any(ch in p_str for ch in "*?[]"):
+            continue
+        if p_str.startswith("(workspace"):
+            continue
+        candidates.append(p_str if os.path.isdir(p_str) else os.path.dirname(p_str))
+
+    blocked_roots = {
+        os.path.normcase(os.path.realpath(os.path.expanduser("~"))),
+        os.path.normcase(os.path.realpath(_hermes_home_root())),
+        os.path.normcase(os.path.realpath(os.path.sep)),
+    }
+    hermes_norm = os.path.normcase(os.path.realpath(_hermes_home_root()))
+    for raw_dir in candidates:
+        if not raw_dir:
+            continue
+        try:
+            res = os.path.realpath(os.path.abspath(os.path.expanduser(raw_dir)))
+        except Exception:
+            continue
+        if not os.path.isdir(res):
+            continue
+        res_norm = os.path.normcase(res)
+        if res_norm in blocked_roots or res_norm.startswith(hermes_norm + os.sep):
+            continue
+        if len(res.strip("\\/").split(os.sep)) < 2:
+            continue
+        return res
+    return ""
+
+
+def _compact_workspace_tree(
+    scope: dict[str, Any],
+    packet: dict[str, Any],
+    allowed_paths: list[Any],
+    review_paths: list[Any],
+    *,
+    is_blinded: bool = False,
+    limit: int = 35,
+) -> list[str]:
+    """Return up to `limit` compact workspace-relative files (skipped when is_blinded=True)."""
+    if is_blinded or limit <= 0:
+        return []
+    ws_root = _infer_packet_workspace_root(scope, packet, allowed_paths, review_paths)
+    if not ws_root:
+        return []
+    entries: list[str] = []
+    try:
+        base_depth = ws_root.rstrip("\\/").count(os.sep)
+        for root, dirs, files in os.walk(ws_root):
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in _SKIP_TREE_DIRS and not d.startswith(".git") and not d.endswith(".egg-info")
+            )
+            cur_depth = root.rstrip("\\/").count(os.sep) - base_depth
+            if cur_depth >= 3:
+                dirs[:] = []
+            rel_dir = os.path.relpath(root, ws_root)
+            for fname in sorted(files):
+                if fname.endswith((".pyc", ".pyo")):
+                    continue
+                rel = fname if rel_dir == "." else os.path.join(rel_dir, fname)
+                entries.append(rel.replace("\\", "/"))
+                if len(entries) >= limit:
+                    return entries
+    except Exception:
+        return entries
+    return entries
+
+
 def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     """Compile a self-contained, calm opening context for a coordinator or specialist."""
     step_dict = _step_fetch(conn, scope_id, step) if isinstance(step, int) else dict(step)
@@ -2011,13 +2170,13 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(f"Acceptance:\n{acceptance}")
     if eff.can_write:
         lines.append(f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}")
-        if scratch_dir:
-            lines.append(f"Scratch directory: {scratch_dir}")
     else:
         if review_paths:
             lines.append(f"Review scope (read-only): {', '.join(str(p) for p in review_paths[:16])}")
         else:
             lines.append("Write permissions: read-only (do not modify files)")
+    if scratch_dir:
+        lines.append(f"Scratch directory: {scratch_dir}")
     if out_of_scope:
         lines.append(f"Out of scope: {out_of_scope}")
     if acceptance_cmd:
@@ -2026,7 +2185,38 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(f"Prior feedback:\n{failure_delta}")
     if context_ptrs:
         lines.append("Shared notes:\n" + "\n".join(f"- {ptr}" for ptr in context_ptrs))
+    fact_lines = _compact_packet_facts(conn, scope_id, limit=12)
+    if fact_lines:
+        lines.append("Active hive_memory facts:\n" + "\n".join(fact_lines))
+    tree_entries = _compact_workspace_tree(
+        scope, packet, allowed_paths, review_paths, is_blinded=is_blinded, limit=35
+    )
+    if tree_entries:
+        lines.append("Workspace files (sample <= 35):\n" + ", ".join(tree_entries))
+    lines.append(
+        "hive_* JSON cheat-sheet (Do NOT call tool_search or tool_describe for hive_* unless a call fails; "
+        "never batch multiple local calls in one tool_call):\n"
+        "- hive_memory(action='query'|'put', key=..., value=..., namespace='workspace'|'contract')\n"
+        "- hive_post(to='@name'|'@all', message=..., attachments=[...])\n"
+        "- hive_submit(outcome='done'|'pass'|'fail'|'blocked'|'needs_info', summary=..., files=[...], evidence=[...], attachments=[...])\n"
+        "- hive_artifact(action='publish'|'list'|'fetch'|'slice', kind='report'|'screenshot'|'diff'|'file', name=..., path=...|content=..., artifact_id=...)"
+    )
     lines.append(guidance)
+    if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
+        lines.append(
+            "Coordinator scaling & lifecycle rules:\n"
+            "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
+            "(@planner / @lead via parent_scope_id / @secretary) rather than serializing all rounds alone.\n"
+            "- Reuse warm teammates on follow-up rounds with hive_spawn(name='existing', role=..., brief=...) "
+            "instead of spawning throwaway clones.\n"
+            "- Retire finished teammates in one batch via hive_scope(action='retire', target='all_settled') (or targets=[...])."
+        )
+    elif profile.can_judge or profile.name in ("verifier", "critic", "breaker", "auditor"):
+        lines.append(
+            "Verification & inspection discipline:\n"
+            "- Cross-implementation & non-preset checks: test fresh user-constructed edge cases and cross-module parity directly instead of trusting preset fixtures alone.\n"
+            "- Whenever screenshot or image artifacts exist (type='screenshot' or image/*), inspect them with vision_analyze before judging; never submit a blind PASS without visual inspection."
+        )
 
     text = "\n\n".join(lines)
     return text if len(text) <= WORK_PACKET_MAX_CHARS else _clip(text, WORK_PACKET_MAX_CHARS)
@@ -2098,12 +2288,7 @@ def _resolve_reasoning_effort(
 def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any], root_swarm_id: str = "") -> Any:
     if "parent_enabled_toolsets" in overrides:
         return overrides["parent_enabled_toolsets"]
-    if callable(_get_active_subagent_parent):
-        cur = _get_active_subagent_parent()
-        if cur is not None:
-            ts = getattr(cur, "enabled_toolsets", None)
-            if ts is not None:
-                return ts
+    # Root/host owner capabilities come BEFORE active subagent parent (@coordinator strips vision/browser/web).
     if root_swarm_id:
         with _ROOT_OWNERS_LOCK:
             ref = _ROOT_OWNERS.get(str(root_swarm_id))
@@ -2112,20 +2297,31 @@ def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any], root_swarm_id:
             ts = getattr(root, "enabled_toolsets", None)
             if ts is not None:
                 return ts
-    if ctx is None:
-        return None
-    cli_ref = getattr(getattr(ctx, "_manager", None), "_cli_ref", None)
-    agent = getattr(cli_ref, "agent", None) if cli_ref is not None else None
-    if agent is not None:
-        ts = getattr(agent, "enabled_toolsets", None)
+    active_sub = _get_active_subagent_parent() if callable(_get_active_subagent_parent) else None
+    if active_sub is not None and int(getattr(active_sub, "_delegate_depth", 0) or 0) == 0:
+        ts = getattr(active_sub, "enabled_toolsets", None)
         if ts is not None:
             return ts
-    direct_ag = getattr(ctx, "agent", None)
-    if direct_ag is not None:
-        ts = getattr(direct_ag, "enabled_toolsets", None)
+    if ctx is not None:
+        cli_ref = getattr(getattr(ctx, "_manager", None), "_cli_ref", None)
+        agent = getattr(cli_ref, "agent", None) if cli_ref is not None else None
+        if agent is not None:
+            ts = getattr(agent, "enabled_toolsets", None)
+            if ts is not None:
+                return ts
+        direct_ag = getattr(ctx, "agent", None)
+        if direct_ag is not None:
+            ts = getattr(direct_ag, "enabled_toolsets", None)
+            if ts is not None:
+                return ts
+        ctx_ts = getattr(ctx, "parent_enabled_toolsets", None)
+        if ctx_ts is not None:
+            return ctx_ts
+    if active_sub is not None:
+        ts = getattr(active_sub, "enabled_toolsets", None)
         if ts is not None:
             return ts
-    return getattr(ctx, "parent_enabled_toolsets", None)
+    return None
 
 
 def _claim_prefix_for(pattern: str) -> str:
@@ -2253,6 +2449,58 @@ def _build_stand_in_parent(member: dict, scope: dict) -> tuple[Any, Any]:
             with contextlib.suppress(Exception):
                 store.close()
         return None, None
+
+
+class _ActivityIsolatedParentProxy:
+    """Isolate child _Heartbeat activity updates from mutating Primary's _last_activity_* / ROOT_SID."""
+
+    __slots__ = (
+        "_parent",
+        "_child_activity_lock",
+        "_last_activity_ts",
+        "_last_activity_desc",
+        "_last_activity_provenance",
+        "_turn_liveness_activity_generation",
+        "__weakref__",
+    )
+
+    def __init__(self, parent: Any) -> None:
+        object.__setattr__(self, "_parent", parent)
+        object.__setattr__(self, "_child_activity_lock", threading.Lock())
+        object.__setattr__(self, "_last_activity_ts", 0.0)
+        object.__setattr__(self, "_last_activity_desc", "")
+        object.__setattr__(self, "_last_activity_provenance", None)
+        object.__setattr__(self, "_turn_liveness_activity_generation", 0)
+
+    def _touch_activity(self, desc: str, *, provenance: Any = None, force_persist: bool = False) -> None:
+        lock = object.__getattribute__(self, "_child_activity_lock")
+        with lock:
+            gen = int(object.__getattribute__(self, "_turn_liveness_activity_generation")) + 1
+            object.__setattr__(self, "_turn_liveness_activity_generation", gen)
+            object.__setattr__(self, "_last_activity_ts", time.time())
+            object.__setattr__(self, "_last_activity_desc", str(desc or "")[:240])
+            object.__setattr__(self, "_last_activity_provenance", provenance)
+
+    def _persist_session_activity_if_due(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        parent = object.__getattribute__(self, "_parent")
+        return getattr(parent, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in (
+            "_last_activity_ts",
+            "_last_activity_desc",
+            "_last_activity_provenance",
+            "_turn_liveness_activity_generation",
+        ):
+            object.__setattr__(self, name, value)
+            return
+        if name == "_turn_liveness_abort_claim":
+            return
+        parent = object.__getattribute__(self, "_parent")
+        setattr(parent, name, value)
 
 
 def _can_persistent_resume(parent_agent: Any, member: dict | None, allow_stand_in: bool) -> bool:
@@ -2713,8 +2961,13 @@ def _submit_persistent_child_turn(
             run_fn = _lazy_hermes_attr("agent.subagents.results", "_run_child_lifecycle")
             if callable(run_fn):
                 lifecycle_started = True
+                iso_parent = (
+                    p_agent
+                    if (p_agent is None or isinstance(p_agent, _ActivityIsolatedParentProxy))
+                    else _ActivityIsolatedParentProxy(p_agent)
+                )
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
-                    run_fn(0, effective_wake_text, active_child, p_agent)
+                    run_fn(0, effective_wake_text, active_child, iso_parent)
             else:
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if callable(rollback_fn):
@@ -2767,6 +3020,85 @@ def _submit_persistent_child_turn(
 
     executor.submit(contextvars.copy_context().run, _run_worker)
     return {"ok": True, "queued": True, "wake_token": wake_token}
+
+
+def _norm_wake_dedup(text: str) -> str:
+    return " ".join(str(text or "").split()).strip().lower()
+
+
+def _record_recent_wake(
+    scope_id: str,
+    child_session: str,
+    *,
+    ticket: int = 0,
+    wakeup_text: str = "",
+    reason: str = "",
+) -> None:
+    key = (str(scope_id), str(child_session))
+    now = time.monotonic()
+    with _RUNNERS_LOCK:
+        if len(_RECENT_WAKE_DISPATCH) > 512:
+            cutoff = now - max(WAKE_COALESCE_WINDOW_S * 4.0, 30.0)
+            for k in [kk for kk, rec in _RECENT_WAKE_DISPATCH.items() if float(rec.get("ts") or 0.0) < cutoff]:
+                _RECENT_WAKE_DISPATCH.pop(k, None)
+        _RECENT_WAKE_DISPATCH[key] = {
+            "ts": now,
+            "ticket": int(ticket or 0),
+            "norm": _norm_wake_dedup(wakeup_text),
+            "reason": str(reason or "").strip().lower(),
+        }
+
+
+def _should_coalesce_recent_wake(
+    conn: Any,
+    scope_id: str,
+    child_session: str,
+    *,
+    ticket: int = 0,
+    wakeup_text: str = "",
+    reason: str = "",
+    state: str = "",
+    is_live: bool = False,
+) -> bool:
+    key = (str(scope_id), str(child_session))
+    now = time.monotonic()
+    with _RUNNERS_LOCK:
+        prev = _RECENT_WAKE_DISPATCH.get(key)
+        is_queued = key in _QUEUED_WAKES
+    if not prev or (now - float(prev.get("ts") or 0.0)) >= WAKE_COALESCE_WINDOW_S:
+        return False
+    tkt = int(ticket or 0)
+    prev_tkt = int(prev.get("ticket") or 0)
+    norm_msg = _norm_wake_dedup(wakeup_text)
+    rsn = str(reason or "").strip().lower()
+    if tkt > 0 and tkt == prev_tkt:
+        return True
+    reactivation_reasons = {
+        "reactivated",
+        "exit_race_retry",
+        "missed_steer_redelivery",
+        "gateway_restart_replay",
+        "escalation_resolved",
+        "mention",
+        "wake",
+        "continue",
+        "notify",
+    }
+    has_newer_unread = False
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            unread = _bus.unread_mentions_for(conn, scope_id, child_session, include_broadcast=False) or []
+            max_u = max([int(m.get("id") or 0) for m in unread], default=0)
+            has_newer_unread = max_u > max(tkt, prev_tkt, 0)
+    if not has_newer_unread and rsn in reactivation_reasons and (
+        not norm_msg or norm_msg in _GENERIC_RESUME_TEXTS or norm_msg == prev.get("norm")
+    ):
+        return True
+    if (state in ("active", "spawning") or is_live or is_queued) and (
+        norm_msg == prev.get("norm") or norm_msg in _GENERIC_RESUME_TEXTS
+    ):
+        return True
+    return False
 
 
 def wake_teammate(
@@ -2827,7 +3159,28 @@ def wake_teammate(
     sub_id_ref = str(member.get("subagent_id") or "")
     runner_exiting = _is_runner_exiting(m_scope_id, canon_sid)
     is_live, _live_ag = (False, None) if runner_exiting else _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
-    if not runner_exiting and (state in ("active", "spawning") or is_live):
+    if not _cooldown_retry and _should_coalesce_recent_wake(
+        c,
+        m_scope_id,
+        canon_sid,
+        ticket=int(ticket or 0),
+        wakeup_text=wakeup_text,
+        reason=reason,
+        state=state,
+        is_live=is_live,
+    ):
+        return {
+            "ok": True,
+            "woke": False,
+            "coalesced": True,
+            "reason": "coalesced_duplicate_wake",
+            "scope_id": m_scope_id,
+            "child_session": canon_sid,
+        }
+    is_warm_parked_reassignment = (
+        reason == "reassigned" and state == "active" and not is_live and not runner_exiting
+    )
+    if not runner_exiting and not is_warm_parked_reassignment and (state in ("active", "spawning") or is_live):
         with _RUNNERS_LOCK:
             _STEER_REDELIVERY_CTX[(m_scope_id, canon_sid)] = (root_id, ctx)
         steered = steer_or_wake_active_runner(
@@ -2925,6 +3278,10 @@ def wake_teammate(
                         prev_rt.cancel()
                 rt.start()
                 retry_scheduled = True
+        if steered or queued_stashed:
+            _record_recent_wake(
+                m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+            )
         if (steered or queued_stashed) and is_live and not _is_runner_exiting(m_scope_id, canon_sid) and state not in ("active", "spawning", "retired"):
             try:
                 _db_write(
@@ -3000,17 +3357,27 @@ def wake_teammate(
         if (not bypass_breaker and reason not in ("tail_drain", "reassigned", "retry") and int(member.get("wake_count") or 0) >= 2)
         else 0.0
     )
+    expected_wake_states: tuple[str, ...] = (
+        ("waiting", "idle", "sleeping", "dormant", "error", "active")
+        if is_warm_parked_reassignment
+        else ("waiting", "idle", "sleeping", "dormant", "error")
+    )
+    if state == "dormant":
+        react_dorm_fn = getattr(_bus, "roster_reactivate_dormant", None)
+        if callable(react_dorm_fn):
+            with contextlib.suppress(Exception):
+                react_dorm_fn(c, m_scope_id, canon_sid)
     claimed = _bus.roster_try_wake(
         c,
         m_scope_id,
         canon_sid,
-        expected_states=("waiting", "idle", "sleeping", "error"),
+        expected_states=expected_wake_states,
         target_state="active",
         min_cooldown_s=use_cooldown,
     )
     if claimed is None:
         refreshed = _bus.member_row(c, m_scope_id, canon_sid)
-        if refreshed and str(refreshed.get("state") or "") in ("waiting", "idle", "sleeping", "error") and use_cooldown > 0:
+        if refreshed and str(refreshed.get("state") or "") in ("waiting", "idle", "sleeping", "dormant", "error") and use_cooldown > 0:
             timer_key = (m_scope_id, canon_sid)
 
             def _delayed_wake() -> None:
@@ -3129,7 +3496,11 @@ def wake_teammate(
         lines.append(wakeup_text)
     if unread:
         extra: list[str] = []
+        tkt_int = int(ticket or 0)
+        has_wake_body = bool((wakeup_text or "").strip())
         for m in unread[-20:]:
+            if tkt_int > 0 and has_wake_body and int(m.get("id") or 0) == tkt_int:
+                continue
             sender = m.get("sender_name") or m.get("sender_session")
             snippet = _clip(str(m.get("body") or ""), 2000)
             att_notes: list[str] = []
@@ -3164,6 +3535,9 @@ def wake_teammate(
             root_owner_session=ev_owner,
         )
         if dispatch.get("ok"):
+            _record_recent_wake(
+                m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+            )
             _publish_lifecycle_event(
                 "lifecycle.wake",
                 root_id,
@@ -3201,6 +3575,9 @@ def wake_teammate(
         try:
             with _suppress_post_tool_call_hook(False):
                 ctx.dispatch_tool("delegate_task", {"action": "continue", "subagent_id": subagent_id, "message": full_wake_msg})
+            _record_recent_wake(
+                m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+            )
             _publish_lifecycle_event(
                 "lifecycle.wake",
                 root_id,
@@ -3220,6 +3597,9 @@ def wake_teammate(
         except Exception as exc:
             logger.debug("delegate_task.continue wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
 
+    _record_recent_wake(
+        m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+    )
     signal_board_event()
     return {
         "ok": True,
@@ -4696,7 +5076,7 @@ def wake_member(
         # If parked/waiting and not actively running, wake via PersistentRunner when live parent exists
         if not steered and child_session:
             m_row = _bus.member_row(conn, scope_id, child_session)
-            if m_row and str(m_row.get("state") or "") in ("waiting", "idle", "sleeping", "error"):
+            if m_row and str(m_row.get("state") or "") in ("waiting", "idle", "sleeping", "dormant", "error"):
                 p_ag = _resolve_live_parent_agent(ctx, root_swarm_id)
                 if _can_persistent_resume(p_ag, m_row, allow_stand_in=True):
                     wres = wake_teammate(

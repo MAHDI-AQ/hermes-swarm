@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "15.0.0"
+version = VERSION = "16.0.0"
 ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
     _schema.ensure_v12_schema, _schema.ensure_lineage_schema,
@@ -57,10 +57,10 @@ _ROLE_MAP = {
     "engineer": ROLE_ENGINEER,
 }
 ROLE_ALIASES = _ROLE_MAP
-STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR, STATE_RETIRED = (
-    "spawning", "active", "waiting", "idle", "sleeping", "error", "retired"
+STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_DORMANT, STATE_ERROR, STATE_RETIRED = (
+    "spawning", "active", "waiting", "idle", "sleeping", "dormant", "error", "retired"
 )
-STATES = (STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR, STATE_RETIRED)
+STATES = (STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_DORMANT, STATE_ERROR, STATE_RETIRED)
 LIVE_STATES = frozenset({STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR})
 AUDIENCES = frozenset({"", "coordinator", "lead", "primary", "human"})
 STEP_OPEN, STEP_STATES = ("pending", "active", "waiting"), ("pending", "active", "waiting", "done", "failed", "blocked", "skipped")
@@ -1225,6 +1225,125 @@ def scope_of_session(conn: sqlite3.Connection, session_id: str, include_idle: bo
         return str(r["scope_id"]) if r else None
     return (_owned() or _member()) if prefer_owned else (_member() or _owned())
 
+
+def is_session_authorized_for_scope(conn: sqlite3.Connection, scope_id: str, session_id: str) -> bool:
+    """Canonical auth check: owner, active/dormant/historical member, or ancestor/root supervisor for scope_id."""
+    sess = str(session_id or "").strip()
+    sc_id = str(scope_id or "").strip()
+    if not sess or not sc_id or conn is None:
+        return False
+    sc = scope_get(conn, sc_id)
+    if sc is None:
+        return False
+    aliases: set[str] = {sess}
+
+    def _collect_aliases(scope_ids: tuple[str, ...]) -> None:
+        clean_sids = tuple(x for x in scope_ids if x)
+        if not clean_sids:
+            return
+        ph = ",".join("?" * len(clean_sids))
+        for r in conn.execute(
+            f"SELECT child_session, tip_session_id, subagent_id FROM roster"
+            f" WHERE scope_id IN ({ph}) AND (child_session=? OR tip_session_id=? OR COALESCE(subagent_id, '')=?)",
+            (*clean_sids, sess, sess, sess),
+        ).fetchall():
+            for col in ("child_session", "tip_session_id", "subagent_id"):
+                val = str(r[col] or "").strip()
+                if val:
+                    aliases.add(val)
+
+    root_id = str(sc.get("root_swarm_id") or "").strip()
+    _collect_aliases((sc_id, root_id) if root_id and root_id != sc_id else (sc_id,))
+
+    # Include compacted tip->root alias from partition/central lineage when DB is file-backed.
+    try:
+        db_row = conn.execute("PRAGMA database_list").fetchone()
+        db_file = str(db_row[2] if db_row is not None and len(db_row) > 2 else "").strip()
+        if db_file:
+            route = lineage_resolve(session_id=sess, scope_id=sc_id)
+            if isinstance(route, dict):
+                for key in ("child_session", "tip_session_id", "session_id"):
+                    val = str(route.get(key) or "").strip()
+                    if val:
+                        aliases.add(val)
+                if root_id and str(route.get("root_swarm_id") or "").strip() == root_id:
+                    r_own = str(route.get("root_owner_session") or "").strip()
+                    if r_own and r_own in aliases:
+                        return True
+                    if str(route.get("scope_id") or "").strip() == sc_id:
+                        return True
+    except Exception:
+        pass
+
+    def _scope_meta_matches(check_sc: dict[str, Any]) -> bool:
+        own = str(check_sc.get("owner_session") or "").strip()
+        if own and own in aliases:
+            return True
+        lp = _parse_meta(check_sc.get("loop_spec_json"))
+        for key in ("parent_session", "root_parent_session_id"):
+            val = str(lp.get(key) or "").strip()
+            if val and val in aliases:
+                return True
+        return False
+
+    def _roster_matches(check_sc: dict[str, Any], *, ancestor_only_supervisor: bool) -> bool:
+        cid = str(check_sc.get("scope_id") or "").strip()
+        if not cid:
+            return False
+        own = str(check_sc.get("owner_session") or "").strip()
+        al_tuple = tuple(aliases)
+        ph = ",".join("?" * len(al_tuple))
+        if not ancestor_only_supervisor:
+            return (
+                conn.execute(
+                    f"SELECT 1 FROM roster WHERE scope_id=? AND ("
+                    f"child_session IN ({ph}) OR tip_session_id IN ({ph}) OR COALESCE(subagent_id, '') IN ({ph})"
+                    f" OR parent_session IN ({ph}) OR root_parent_session_id IN ({ph})) LIMIT 1",
+                    (cid, *al_tuple, *al_tuple, *al_tuple, *al_tuple, *al_tuple),
+                ).fetchone()
+                is not None
+            )
+        if (
+            conn.execute(
+                f"SELECT 1 FROM roster WHERE scope_id=? AND (parent_session IN ({ph}) OR root_parent_session_id IN ({ph})) LIMIT 1",
+                (cid, *al_tuple, *al_tuple),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        rows = conn.execute(
+            f"SELECT child_session, role_profile, state FROM roster WHERE scope_id=? AND state!=?"
+            f" AND (child_session IN ({ph}) OR tip_session_id IN ({ph}) OR COALESCE(subagent_id, '') IN ({ph}))",
+            (cid, STATE_RETIRED, *al_tuple, *al_tuple, *al_tuple),
+        ).fetchall()
+        for r in rows:
+            if own and str(r["child_session"] or "").strip() == own:
+                return True
+            rp = str(r["role_profile"] or "").strip().lower()
+            if rp and _policies.resolve_role_profile(rp).can_manage:
+                return True
+        return False
+
+    if _scope_meta_matches(sc) or _roster_matches(sc, ancestor_only_supervisor=False):
+        return True
+
+    seen = {sc_id}
+    p_id = str(sc.get("parent_scope_id") or "").strip()
+    while p_id and p_id not in seen and len(seen) <= 32:
+        seen.add(p_id)
+        anc = scope_get(conn, p_id)
+        if anc is None:
+            break
+        if _scope_meta_matches(anc) or _roster_matches(anc, ancestor_only_supervisor=True):
+            return True
+        p_id = str(anc.get("parent_scope_id") or "").strip()
+
+    if root_id and root_id not in seen:
+        root_sc = scope_get(conn, root_id)
+        if root_sc is not None and (_scope_meta_matches(root_sc) or _roster_matches(root_sc, ancestor_only_supervisor=True)):
+            return True
+    return False
+
 def _compile_scope_digest(scope: dict[str, Any], steps: list[dict[str, Any]], summary: str, verified: bool) -> str:
     work_steps = [
         s for s in steps
@@ -1493,7 +1612,11 @@ def scope_close(
             conn.execute("UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'scope_closed' ELSE resolved_by END"
                          " WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL AND (COALESCE(lower(audience), '')!='human' OR body LIKE '[Watchdog Pause]%')", (now, scope_id))
         local_sess = _scope_member_sessions(conn, [scope_id])
-        conn.execute("UPDATE roster SET state='retired', pending_wake=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? WHERE scope_id=? AND state!='retired'", (now, now, scope_id))
+        close_roster_state = STATE_RETIRED if eff_closed_by.strip().lower() == "cancelled" else STATE_DORMANT
+        conn.execute(
+            "UPDATE roster SET state=?, pending_wake=0, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND state!='retired'",
+            (close_roster_state, now, now, scope_id),
+        )
         conn.execute("DELETE FROM claims WHERE scope_id=?", (scope_id,))
         conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=?, watchdog_muted=1 WHERE scope_id=?", (now, eff_closed_by, final_summary, scope_id))
         parent_scope_id, digest_id = scope.get("parent_scope_id"), 0
@@ -1822,7 +1945,7 @@ def scope_reopen(
 
     def _latest_coord_row() -> dict[str, Any] | None:
         rows = conn.execute(
-            "SELECT * FROM roster WHERE scope_id=? ORDER BY started_ts DESC, rowid DESC",
+            "SELECT * FROM roster WHERE scope_id=? ORDER BY (state!='retired') DESC, started_ts DESC, rowid DESC",
             (scope_id,),
         ).fetchall()
         coord_best: dict[str, Any] | None = None
@@ -1896,6 +2019,9 @@ def scope_reopen(
         updated_sc = scope_get(conn, scope_id)
         if updated_sc is not None:
             _partition_sync_scope(conn, updated_sc, state="open")
+        coord_sess = str(res.get("coordinator_session") or "").strip()
+        if coord_sess:
+            _partition_sync_member(conn, scope_id, member_row(conn, scope_id, coord_sess))
         pctx = _partition_context_for_conn(conn)
         base_db = pctx[1] if pctx is not None else None
         root_own = _scope_root_owner(conn, scope_id)
@@ -1914,6 +2040,66 @@ def scope_reopen(
             },
         )
     return res
+
+
+def scope_active_unsubmitted_with_work(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
+    """Return non-coordinator active steps whose member produced non-evidence deliverables/artifacts not yet submitted."""
+    if not scope_id or conn is None:
+        return []
+    active_steps = conn.execute(
+        "SELECT * FROM steps WHERE scope_id=? AND status='active' ORDER BY step_id ASC",
+        (scope_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in active_steps:
+        st = dict(r)
+        rp = str(st.get("role_profile") or "coder").strip().lower()
+        if _policies.resolve_role_profile(rp).can_manage:
+            continue
+        step_id = int(st["step_id"])
+        cs = str(st.get("child_session") or "").strip()
+        m = member_row(conn, scope_id, cs) if cs else None
+        sess_ids = tuple(dict.fromkeys(
+            x for x in (
+                cs,
+                str(m.get("child_session") or "") if m else "",
+                str(m.get("tip_session_id") or "") if m else "",
+                str(m.get("subagent_id") or "") if m else "",
+            ) if x
+        ))
+        started_floor = max(0.0, float(st.get("started_ts") or 0.0) - 0.001) if st.get("started_ts") else 0.0
+        if sess_ids:
+            ph = ",".join("?" * len(sess_ids))
+            art_rows = conn.execute(
+                f"SELECT id, name, type, step_id, created_ts FROM artifacts"
+                f" WHERE scope_id=? AND type NOT IN ('evidence', 'scope_digest')"
+                f" AND (step_id=? OR (producer_session IN ({ph}) AND created_ts>=?))"
+                f" ORDER BY id DESC LIMIT 20",
+                (scope_id, step_id, *sess_ids, started_floor),
+            ).fetchall()
+        else:
+            art_rows = conn.execute(
+                "SELECT id, name, type, step_id, created_ts FROM artifacts"
+                " WHERE scope_id=? AND type NOT IN ('evidence', 'scope_digest') AND step_id=?"
+                " ORDER BY id DESC LIMIT 20",
+                (scope_id, step_id),
+            ).fetchall()
+        if not art_rows:
+            continue
+        out.append({
+            "step_id": step_id,
+            "name": str(st.get("name") or ""),
+            "lane_key": str(st.get("lane_key") or ""),
+            "role_profile": rp,
+            "child_session": cs,
+            "member_name": str((m or {}).get("role_name") or st.get("lane_key") or st.get("name") or ""),
+            "artifact_count": len(art_rows),
+            "artifacts": [
+                {"id": int(a["id"]), "name": str(a["name"] or ""), "type": str(a["type"] or ""), "step_id": int(a["step_id"] or 0)}
+                for a in art_rows[:10]
+            ],
+        })
+    return out
 
 
 def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
@@ -2342,6 +2528,123 @@ def step_claim_cas(conn: sqlite3.Connection, scope_id: str, child_session: str, 
                            (child_session, subagent_id, _now(), scope_id, int(chosen["step_id"])))
         return step_get(conn, scope_id, int(chosen["step_id"])) if cur.rowcount == 1 else None
     return _run_immediate(conn, _op)
+
+
+def step_reassign_warm(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    member_name: str,
+    brief: str = "",
+    *,
+    paths: list[str] | None = None,
+    workstream: str = "",
+    depends_on: list[int] | dict[str, Any] | None = None,
+    created_by: str = "",
+    role_profile: str = "",
+    requires_verdict: bool | int | None = None,
+    git_base_sha: str = "",
+) -> dict[str, Any]:
+    """Create a fresh active follow-up step for an existing finished/dormant teammate reusing its warm child_session."""
+    raw_ref = str(member_name or "").strip()
+    clean_ref = raw_ref.lstrip("@").strip()
+    if not (scope_id and clean_ref):
+        return {"ok": False, "error": "scope_id and member_name are required"}
+    clean_paths = [str(p).strip() for p in (paths or []) if str(p).strip()]
+
+    def _op() -> dict[str, Any]:
+        scope = scope_get(conn, scope_id)
+        if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
+            return {"ok": False, "error": f"scope {scope_id!r} is missing or closed"}
+        m = resolve_member(conn, scope_id, clean_ref) or member_row(conn, scope_id, raw_ref)
+        if m is None:
+            return {"ok": False, "error": f"member {raw_ref!r} not found in scope {scope_id!r}"}
+        if str(m.get("state") or "") == STATE_RETIRED:
+            return {"ok": False, "error": f"member {m.get('role_name') or raw_ref!r} is retired", "retired": True}
+        cs = str(m.get("child_session") or "").strip()
+        if not cs or cs.startswith("spawning:"):
+            return {"ok": False, "error": f"member {m.get('role_name') or raw_ref!r} has no warm session"}
+        lane_name = str(m.get("role_name") or clean_ref).strip()[:128]
+        open_st = conn.execute(
+            "SELECT step_id, status FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting')"
+            " AND (child_session=? OR lower(trim(COALESCE(lane_key, '')))=lower(?) OR lower(trim(COALESCE(name, '')))=lower(?))"
+            " ORDER BY step_id DESC LIMIT 1",
+            (scope_id, cs, lane_name, lane_name),
+        ).fetchone()
+        if open_st is not None:
+            return {
+                "ok": False,
+                "error": f"member @{lane_name} already has open step #{int(open_st['step_id'])} ({open_st['status']})",
+                "step_id": int(open_st["step_id"]),
+                "status": str(open_st["status"]),
+            }
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(attempt), 0) AS mx FROM steps WHERE scope_id=?"
+            " AND (child_session=? OR lower(trim(COALESCE(lane_key, '')))=lower(?) OR lower(trim(COALESCE(name, '')))=lower(?))",
+            (scope_id, cs, lane_name, lane_name),
+        ).fetchone()
+        prev_attempt = int(max_row["mx"] or 0) if max_row is not None else 0
+        next_attempt = max(1, prev_attempt + 1)
+        eff_role = (role_profile or str(m.get("role_profile") or "coder")).strip().lower()
+        prof = _policies.resolve_role_profile(eff_role)
+        base_max_att = max(1, int(prof.max_attempts))
+        max_att = max(base_max_att, next_attempt + max(1, base_max_att - 1))
+        try:
+            cur_paths = json.loads(m.get("allowed_paths_json") or "[]")
+            if not isinstance(cur_paths, list):
+                cur_paths = []
+        except Exception:
+            cur_paths = []
+        merged_paths = _merge_allowed_path_list(cur_paths, clean_paths) if clean_paths else [str(p) for p in cur_paths if str(p).strip()]
+        pkt: dict[str, Any] = {
+            "objective": (brief or "").strip(),
+            "reassigned_from_attempt": prev_attempt,
+        }
+        if workstream:
+            pkt["workstream"] = str(workstream).strip()[:128]
+        if created_by:
+            pkt["created_by"] = str(created_by).strip()[:128]
+        if merged_paths:
+            pkt["allowed_paths"] = merged_paths
+        deps_json = json.dumps(_normalize_depends_on(depends_on), ensure_ascii=False)
+        req_v = 1 if (requires_verdict if requires_verdict is not None else 0) else 0
+        now = _now()
+        cur = conn.execute(
+            "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"
+            " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, child_session, subagent_id, lane_key, race_group, started_ts)"
+            " VALUES(?, ?, ?, 'lane', 'active', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?)",
+            (
+                scope_id, lane_name, eff_role, next_attempt, max_att, deps_json,
+                json.dumps(pkt, ensure_ascii=False), req_v, (git_base_sha or "").strip(),
+                cs, m.get("subagent_id"), lane_name, now,
+            ),
+        )
+        new_step_id = int(cur.lastrowid or 0)
+        conn.execute(
+            "UPDATE roster SET state=?, stopped_ts=NULL, pending_wake=0, last_seen_ts=?, owner_pid=?, allowed_paths_json=?"
+            " WHERE scope_id=? AND child_session=? AND state!='retired'",
+            (STATE_ACTIVE, now, os.getpid(), json.dumps(merged_paths, ensure_ascii=False), scope_id, cs),
+        )
+        updated_m = member_row(conn, scope_id, cs)
+        return {
+            "ok": True,
+            "reassigned": True,
+            "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "step_id": new_step_id,
+            "attempt": next_attempt,
+            "child_session": cs,
+            "tip_session_id": str((updated_m or {}).get("tip_session_id") or cs),
+            "member_name": lane_name,
+            "role_name": lane_name,
+            "role_profile": eff_role,
+            "allowed_paths": merged_paths,
+            "roster": updated_m,
+        }
+
+    res = _run_immediate(conn, _op)
+    if res.get("ok") and res.get("roster") is not None:
+        _partition_sync_member(conn, scope_id, res.get("roster"))
+    return res
 
 def step_mark_done(conn: sqlite3.Connection, scope_id: str, step_id: int, status: str = "done") -> dict[str, Any] | None:
     """Mark a non-coder step (e.g., verifier) terminal without creating a delta artifact."""
@@ -3821,6 +4124,35 @@ def claim_release_all(conn: sqlite3.Connection, scope_id: str, holder_session: s
 
 claim_release_all_for_session = claim_release_all
 
+
+def claim_release_for_member(conn: sqlite3.Connection, scope_id: str, member_name: str, *, session_id: str = "") -> int:
+    """Atomically release all active write claims held by member_name / session_id in scope_id."""
+    clean_name = str(member_name or "").strip().lstrip("@").strip()
+    sess = str(session_id or "").strip()
+    if not scope_id or not (clean_name or sess):
+        return 0
+
+    def _op() -> int:
+        cand: list[str] = []
+        if sess:
+            cand.append(sess)
+            ms = member_row(conn, scope_id, sess)
+            if ms is not None:
+                cand.extend([str(ms.get("child_session") or ""), str(ms.get("tip_session_id") or ""), str(ms.get("subagent_id") or "")])
+        if clean_name:
+            mm = member_row(conn, scope_id, clean_name) or resolve_member(conn, scope_id, clean_name)
+            if mm is not None:
+                cand.extend([str(mm.get("child_session") or ""), str(mm.get("tip_session_id") or ""), str(mm.get("subagent_id") or "")])
+            cand.append(clean_name)
+        rel_ids = tuple(dict.fromkeys(x for x in cand if x))
+        if not rel_ids:
+            return 0
+        ph = ",".join("?" * len(rel_ids))
+        return int(conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph})", (scope_id, *rel_ids)).rowcount or 0)
+
+    return int(_run_immediate(conn, _op))
+
+
 def claim_transfer(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -3936,8 +4268,8 @@ def open_claims(conn: sqlite3.Connection, scope_id: str, *, sweep: bool = False)
 # ── Budget & Escalations ─────────────────────────────────────────────────────
 def _budget_snapshot(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str, max_members_override: int | None = None) -> dict[str, Any]:
     root, scope = scope_get(conn, root_swarm_id), scope_get(conn, scope_id)
-    tree_live = int(conn.execute("SELECT COUNT(*) AS n FROM roster r JOIN scopes s ON r.scope_id=s.scope_id WHERE s.root_swarm_id=? AND r.state!='retired'", (root_swarm_id,)).fetchone()["n"])
-    scope_live = int(conn.execute("SELECT COUNT(*) AS n FROM roster WHERE scope_id=? AND state!='retired'", (scope_id,)).fetchone()["n"])
+    tree_live = int(conn.execute("SELECT COUNT(*) AS n FROM roster r JOIN scopes s ON r.scope_id=s.scope_id WHERE s.root_swarm_id=? AND r.state NOT IN ('retired', 'dormant')", (root_swarm_id,)).fetchone()["n"])
+    scope_live = int(conn.execute("SELECT COUNT(*) AS n FROM roster WHERE scope_id=? AND state NOT IN ('retired', 'dormant')", (scope_id,)).fetchone()["n"])
     pending = int(conn.execute("SELECT COUNT(*) AS n FROM steps WHERE scope_id=? AND status='pending'", (scope_id,)).fetchone()["n"])
     is_tier_c = bool(root and (str(root.get("tier") or "").upper() == "C"
                                or conn.execute("SELECT 1 FROM scopes WHERE root_swarm_id=? AND parent_scope_id IS NOT NULL LIMIT 1", (root_swarm_id,)).fetchone()))
@@ -4458,7 +4790,7 @@ def roster_upsert(
 
 def roster_try_wake(
     conn: sqlite3.Connection, scope_id: str, child_session: str, *,
-    expected_states: tuple[str, ...] = (STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR),
+    expected_states: tuple[str, ...] = (STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_DORMANT, STATE_ERROR),
     target_state: str = STATE_ACTIVE, min_cooldown_s: float = 0.0,
 ) -> dict[str, Any] | None:
     """Atomically claim a parked/errored teammate for wakeup under BEGIN IMMEDIATE."""
@@ -4488,7 +4820,7 @@ def roster_rollback_wake(
     """Roll back wake_count increment when wake dispatch fails before _run_child_lifecycle."""
     if not (scope_id and child_session):
         return None
-    st = next_state if next_state in (STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR) else STATE_ERROR
+    st = next_state if next_state in (STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_DORMANT, STATE_ERROR) else STATE_ERROR
     def _op() -> dict[str, Any] | None:
         m = member_row(conn, scope_id, child_session)
         if m is None or m.get("state") == STATE_RETIRED:
@@ -4796,12 +5128,62 @@ def reconcile_stale_active_on_boot(conn: sqlite3.Connection, boot_ts: float, *, 
         return reconciled
     return int(_run_immediate(conn, _op))
 
+def roster_reactivate_dormant(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    member_name: str,
+    *,
+    state: str = STATE_WAITING,
+) -> dict[str, Any]:
+    """Reactivate a dormant teammate in an open scope while keeping its warm child_session intact."""
+    raw_ref = str(member_name or "").strip()
+    clean_ref = raw_ref.lstrip("@").strip()
+    if not (scope_id and clean_ref):
+        return {"ok": False, "reactivated": False, "error": "scope_id and member_name are required"}
+    target_st = state if state in (STATE_WAITING, STATE_ACTIVE, STATE_IDLE) else STATE_WAITING
+
+    def _op() -> dict[str, Any]:
+        scope = scope_get(conn, scope_id)
+        if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
+            return {"ok": False, "reactivated": False, "error": f"scope {scope_id!r} is not open"}
+        m = member_row(conn, scope_id, raw_ref) or resolve_member(conn, scope_id, clean_ref)
+        if m is None:
+            return {"ok": False, "reactivated": False, "error": f"member {raw_ref!r} not found in scope {scope_id!r}"}
+        cur_state = str(m.get("state") or "")
+        if cur_state == STATE_RETIRED:
+            return {"ok": False, "reactivated": False, "retired": True, "error": f"member {m.get('role_name') or raw_ref!r} is retired"}
+        cs = str(m["child_session"])
+        was_dormant = cur_state == STATE_DORMANT
+        if was_dormant or target_st != cur_state:
+            now = _now()
+            conn.execute(
+                "UPDATE roster SET state=?, stopped_ts=NULL, last_seen_ts=?, owner_pid=? WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (target_st, now, os.getpid(), scope_id, cs),
+            )
+        updated = member_row(conn, scope_id, cs)
+        return {
+            "ok": True,
+            "reactivated": was_dormant,
+            "already_live": not was_dormant,
+            "scope_id": scope_id,
+            "member_name": str((updated or m).get("role_name") or clean_ref),
+            "child_session": cs,
+            "state": str((updated or {}).get("state") or target_st),
+            "roster": updated,
+        }
+
+    res = _run_immediate(conn, _op)
+    if res.get("ok") and res.get("roster") is not None:
+        _partition_sync_member(conn, scope_id, res.get("roster"))
+    return res
+
+
 def roster_depart(conn: sqlite3.Connection, scope_id: str, child_session: str, status: str = "done", summary: str = "") -> bool:
     def _op() -> bool:
         m = member_row(conn, scope_id, child_session)
         cs = str(m["child_session"]) if m else child_session
         now = _now()
-        return bool(conn.execute("UPDATE roster SET state=CASE WHEN state='retired' THEN 'retired' ELSE 'idle' END, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=?",
+        return bool(conn.execute("UPDATE roster SET state=CASE WHEN state IN ('retired', 'dormant') THEN state ELSE 'idle' END, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=?",
                                  (now, now, scope_id, cs)).rowcount)
     return bool(_run_immediate(conn, _op))
 
@@ -5196,15 +5578,15 @@ def fact_put(
         m = member_row(conn, scope_id, author_session) if author_session else None
         canon = str(m["child_session"]) if m else str(author_session or "")
         aname = (author_name or (str(m.get("role_name") or "") if m else "")).strip()[:128]
-        prev = conn.execute(
-            "SELECT id FROM facts WHERE scope_id=? AND namespace=? AND key=? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT 1",
-            (scope_id, ns, clean_key),
-        ).fetchone()
-        sup_id = int(supersedes_id or 0) or (int(prev["id"]) if prev is not None else 0)
-        if prev is not None:
+        prev_rows = conn.execute(
+            "SELECT id FROM facts WHERE scope_id=? AND lower(trim(key))=lower(?) AND status IN ('active', 'verified') ORDER BY id DESC",
+            (scope_id, clean_key),
+        ).fetchall()
+        sup_id = int(supersedes_id or 0) or (int(prev_rows[0]["id"]) if prev_rows else 0)
+        if prev_rows:
             conn.execute(
-                "UPDATE facts SET status='superseded' WHERE scope_id=? AND namespace=? AND key=? AND status IN ('active', 'verified')",
-                (scope_id, ns, clean_key),
+                "UPDATE facts SET status='superseded' WHERE scope_id=? AND lower(trim(key))=lower(?) AND status IN ('active', 'verified')",
+                (scope_id, clean_key),
             )
         if int(supersedes_id or 0) > 0:
             conn.execute("UPDATE facts SET status='superseded' WHERE id=? AND scope_id=?", (int(supersedes_id), scope_id))

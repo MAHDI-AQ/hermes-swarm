@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from _kit import load
+from _kit import find_hermes_agent_dir, load
 
 bus = load("bus")
 tools = load("tools")
@@ -546,13 +546,15 @@ def test_defect_5_concurrent_on_step_completed_single_refinery_and_single_digest
 
 def test_p0_1_p0_2_suppress_post_tool_call_reset_and_bind_scope_owner_on_subagent_stop(env, monkeypatch):
     _, conn = env
-    hermes_dir = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
-    if hermes_dir.exists() and str(hermes_dir) not in sys.path:
+    hermes_dir = find_hermes_agent_dir()
+    if hermes_dir is not None and hermes_dir.exists() and str(hermes_dir) not in sys.path:
         sys.path.insert(0, str(hermes_dir))
-
-    from tools.calls import _post_tool_call_hook_suppressed, suppress_post_tool_call_hook
-    from agent.daemon_pool import DaemonThreadPoolExecutor
-    from agent.subagent_lifecycle import bind_subagent_parent, get_active_subagent_parent
+    try:
+        from tools.calls import _post_tool_call_hook_suppressed, suppress_post_tool_call_hook
+        from agent.daemon_pool import DaemonThreadPoolExecutor
+        from agent.subagent_lifecycle import bind_subagent_parent, get_active_subagent_parent
+    except ImportError:
+        pytest.skip("hermes-agent checkout not available")
 
     root = "sw_p0_12"
     sc = bus.scope_open(conn, root_swarm_id=root, owner_session="root_chat", tier="B", vision_anchor="Wave", scope_id="sc_p0")
@@ -834,10 +836,13 @@ def test_wave3_multi_wave_closing_to_open_reopen_and_closed_refusal(env):
 
 def test_wave3_tier_c_cross_scope_colon_id_binding_under_bound_root(env):
     _, conn = env
-    hermes_dir = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
-    if hermes_dir.exists() and str(hermes_dir) not in sys.path:
+    hermes_dir = find_hermes_agent_dir()
+    if hermes_dir is not None and hermes_dir.exists() and str(hermes_dir) not in sys.path:
         sys.path.insert(0, str(hermes_dir))
-    from agent.subagent_lifecycle import bind_subagent_parent
+    try:
+        from agent.subagent_lifecycle import bind_subagent_parent
+    except ImportError:
+        pytest.skip("hermes-agent checkout not available")
 
     root = "sw_tierc_root"
     bus.scope_open(conn, root_swarm_id=root, owner_session="root_session", tier="C", vision_anchor="Primary", scope_id=root)
@@ -895,10 +900,13 @@ def test_wave3_tier_c_cross_scope_colon_id_binding_under_bound_root(env):
 
 def test_wave3_wake_member_wait_transitions_and_bound_parent_actions(env):
     db, conn = env
-    hermes_dir = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
-    if hermes_dir.exists() and str(hermes_dir) not in sys.path:
+    hermes_dir = find_hermes_agent_dir()
+    if hermes_dir is not None and hermes_dir.exists() and str(hermes_dir) not in sys.path:
         sys.path.insert(0, str(hermes_dir))
-    from agent.subagent_lifecycle import bind_subagent_parent, get_active_subagent_parent
+    try:
+        from agent.subagent_lifecycle import bind_subagent_parent, get_active_subagent_parent
+    except ImportError:
+        pytest.skip("hermes-agent checkout not available")
 
     root = "sw_w3_wake"
     bus.scope_open(conn, root_swarm_id=root, owner_session="root_own", tier="B", vision_anchor="Wake", scope_id=root)

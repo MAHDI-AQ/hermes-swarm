@@ -554,7 +554,7 @@ def test_scenario_k_scope_close_cascade_guards_and_cleanup(v71_env):
     assert res["closed"] is True
     assert bus.scope_get(conn, "sw_k:sub")["state"] == "closed"
     assert bus.scope_get(conn, root)["state"] == "closed"
-    assert bus.member_row(conn, "sw_k:sub", "w1")["state"] == "retired"
+    assert bus.member_row(conn, "sw_k:sub", "w1")["state"] == "dormant"
     assert bus.open_claims(conn, "sw_k:sub") == []
     st_row = conn.execute("SELECT status FROM steps WHERE step_id=?", (st_p,)).fetchone()
     assert st_row["status"] == "skipped"
@@ -884,7 +884,7 @@ def test_orbital_drift_7_ui_api_all_scope_workstreams_hex_and_clean_objectives(v
 
     st_c = bus.step_create(conn, root, name="coordinator", role_profile="coordinator", work_packet={"objective": "Coordinate build"})
     bus.step_claim_cas(conn, root, "coord_od7", role_name="coordinator", step_id=st_c)
-    shared_prefix = "Project root: C:/Users/mahdi/AppData/Local/Temp/orbital-drift-game (vanilla ES modules, no build step). "
+    shared_prefix = f"Project root: {(tmp_path / 'orbital-drift-game').as_posix()} (vanilla ES modules, no build step). "
     for sess, name, lane_desc in (
         ("sim_od7", "sim", "LANE @sim — physics + state simulation"),
         ("render_od7", "render", "LANE @render — visuals + DOM shell"),

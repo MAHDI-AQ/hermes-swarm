@@ -283,17 +283,21 @@ def _live_telemetry_payloads(root_swarm_id: str = "") -> list[dict[str, Any]]:
     return payloads
 
 
-def _session_telemetry_map(
+def _collect_session_telemetry(
     sessions: set[str],
     tip_to_canonical: dict[str, str] | None = None,
     root_swarm_id: str = "",
-) -> dict[str, dict[str, Any]]:
-    """Merge ``state.db`` usage with in-memory ``LIVE_TELEMETRY`` per canonical session."""
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, int]]]:
+    """Merge ``state.db`` usage with ``LIVE_TELEMETRY`` and return ``(tele_by_session, token_parts_by_session)``."""
     tip_map = tip_to_canonical or {}
     out: dict[str, dict[str, Any]] = {}
+    tok_parts: dict[str, dict[str, int]] = {}
 
     def _bucket(canon: str) -> dict[str, Any]:
         return out.setdefault(canon, {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0})
+
+    def _tok_bucket(canon: str) -> dict[str, int]:
+        return tok_parts.setdefault(canon, {"pure": 0, "cached": 0, "cache_write": 0, "output": 0})
 
     state_path = _state_db_path()
     s_list = sorted(s for s in sessions if s)
@@ -314,20 +318,40 @@ def _session_telemetry_map(
                     ):
                         canon = tip_map.get(str(sid), str(sid))
                         b = _bucket(canon)
+                        tp = _tok_bucket(canon)
+                        inp_i = int(inp or 0)
+                        cr_i = int(cr or 0)
+                        cw_i = int(cw or 0)
+                        out_i = int(out_t or 0)
                         b["calls"] += int(calls or 0)
-                        b["tokens"] += int(inp or 0) + int(cr or 0) + int(cw or 0) + int(out_t or 0)
+                        b["tokens"] += inp_i + cr_i + cw_i + out_i
                         b["cost_usd"] = round(b["cost_usd"] + float(cost_v or 0.0), 4)
+                        tp["pure"] += inp_i
+                        tp["cached"] += cr_i
+                        tp["cache_write"] += cw_i
+                        tp["output"] += out_i
                 except Exception:
                     pass
-                if "tool_call_count" in _table_columns(sconn, "sessions"):
+                sess_cols_st = _table_columns(sconn, "sessions")
+                if "tool_call_count" in sess_cols_st:
                     try:
-                        for sid, tc in sconn.execute(
-                            f"SELECT id, COALESCE(tool_call_count, 0) FROM sessions WHERE id IN ({marks})",
+                        extra_tok_cols = [
+                            c for c in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+                            if c in sess_cols_st
+                        ]
+                        extra_sql = (", " + ", ".join(f"COALESCE({c}, 0)" for c in extra_tok_cols)) if extra_tok_cols else ""
+                        for row in sconn.execute(
+                            f"SELECT id, COALESCE(tool_call_count, 0){extra_sql} FROM sessions WHERE id IN ({marks})",
                             s_list,
                         ):
-                            canon = tip_map.get(str(sid), str(sid))
+                            canon = tip_map.get(str(row[0]), str(row[0]))
                             b = _bucket(canon)
-                            b["tool_calls"] += int(tc or 0)
+                            b["tool_calls"] += int(row[1] or 0)
+                            if extra_tok_cols:
+                                tp = _tok_bucket(canon)
+                                for idx_c, col_n in enumerate(extra_tok_cols, start=2):
+                                    dst_k = {"input_tokens": "pure", "cache_read_tokens": "cached", "cache_write_tokens": "cache_write", "output_tokens": "output"}[col_n]
+                                    tp[dst_k] = max(tp[dst_k], int(row[idx_c] or 0))
                     except Exception:
                         pass
             finally:
@@ -346,23 +370,129 @@ def _session_telemetry_map(
             if canon not in sessions and str(sid) not in sessions:
                 continue
             b = _bucket(canon)
+            tp = _tok_bucket(canon)
             live_calls = int(entry.get("calls") or entry.get("api_call_count") or 0)
             live_tools = int(entry.get("tool_calls") or 0)
-            live_tok = int(
-                entry.get("tokens")
-                or entry.get("proc")
-                or (
-                    int(entry.get("input_tokens") or 0)
-                    + int(entry.get("cache_read_tokens") or 0)
-                    + int(entry.get("cache_write_tokens") or 0)
-                    + int(entry.get("output_tokens") or 0)
-                )
-            )
+            l_inp = int(entry.get("input_tokens") or entry.get("pure") or 0)
+            l_cr = int(entry.get("cache_read_tokens") or entry.get("cached") or 0)
+            l_cw = int(entry.get("cache_write_tokens") or entry.get("cacheWrite") or 0)
+            l_out = int(entry.get("output_tokens") or entry.get("out") or 0)
+            live_tok = int(entry.get("tokens") or entry.get("proc") or (l_inp + l_cr + l_cw + l_out))
             live_cost = float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
             b["calls"] = max(b["calls"], live_calls)
             b["tool_calls"] = max(b["tool_calls"], live_tools)
             b["tokens"] = max(b["tokens"], live_tok)
             b["cost_usd"] = round(max(b["cost_usd"], live_cost), 4)
+            tp["pure"] = max(tp["pure"], l_inp)
+            tp["cached"] = max(tp["cached"], l_cr)
+            tp["cache_write"] = max(tp["cache_write"], l_cw)
+            tp["output"] = max(tp["output"], l_out)
+    return out, tok_parts
+
+
+def _session_telemetry_map(
+    sessions: set[str],
+    tip_to_canonical: dict[str, str] | None = None,
+    root_swarm_id: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Merge ``state.db`` usage with in-memory ``LIVE_TELEMETRY`` per canonical session."""
+    out, _ = _collect_session_telemetry(sessions, tip_to_canonical, root_swarm_id=root_swarm_id)
+    return out
+
+
+def _build_cache_efficiency_summary(
+    tokens_or_sessions: dict[str, dict[str, int]] | set[str],
+    tip_to_canonical: dict[str, str] | None = None,
+    root_swarm_id: str = "",
+    session_tele: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute aggregate token counts and real ``cache_hit_pct`` from ``state.db`` + live usage."""
+    if isinstance(tokens_or_sessions, set):
+        tele_map, tok_parts = _collect_session_telemetry(
+            tokens_or_sessions, tip_to_canonical, root_swarm_id=root_swarm_id
+        )
+    else:
+        tok_parts = tokens_or_sessions or {}
+        tele_map = session_tele or {}
+    pure_total = sum(int((v or {}).get("pure") or 0) for v in tok_parts.values())
+    cached_total = sum(int((v or {}).get("cached") or 0) for v in tok_parts.values())
+    cwrite_total = sum(int((v or {}).get("cache_write") or 0) for v in tok_parts.values())
+    output_total = sum(int((v or {}).get("output") or 0) for v in tok_parts.values())
+    denom = pure_total + cached_total
+    cache_hit_pct = round((cached_total / denom) * 100.0, 1) if (denom > 0 and cached_total > 0) else 0.0
+    calls_total = sum(int((v or {}).get("calls") or 0) for v in tele_map.values())
+    tool_calls_total = sum(int((v or {}).get("tool_calls") or 0) for v in tele_map.values())
+    cost_total = round(sum(float((v or {}).get("cost_usd") or 0.0) for v in tele_map.values()), 4)
+    return {
+        "input_tokens": pure_total,
+        "cache_read_tokens": cached_total,
+        "cache_write_tokens": cwrite_total,
+        "output_tokens": output_total,
+        "cache_hit_pct": cache_hit_pct,
+        "calls": calls_total,
+        "tool_calls": tool_calls_total,
+        "cost_usd": cost_total,
+    }
+
+
+def _build_overview_claims_summary(
+    claims: list[dict[str, Any]],
+    deliverables: list[dict[str, Any]],
+    total_raw_evidence: int,
+    *,
+    max_deliverables: int = 12,
+) -> dict[str, Any]:
+    """Build compact ``overview.claims_summary`` with crisp counts + up to 12 short previews."""
+    compact: list[dict[str, Any]] = []
+    for d in deliverables[:max_deliverables]:
+        raw_txt = str(d.get("body") or "")
+        if not raw_txt and isinstance(d.get("meta"), dict):
+            raw_txt = str((d["meta"]).get("summary") or "")
+        compact.append(
+            {
+                "id": d["id"],
+                "artifact_id": d["artifact_id"],
+                "scope_id": d["scope_id"],
+                "scope_label": d.get("scope_label") or "",
+                "step_id": int(d.get("step_id") or 0),
+                "name": d.get("name") or "",
+                "type": d.get("type") or "",
+                "kind": d.get("kind") or "file",
+                "category": d.get("category") or "diff",
+                "friendly_kind": d.get("friendly_kind") or "",
+                "producer_label": d.get("producer_label") or "",
+                "sha256": d.get("sha256") or "",
+                "bytes": int(d.get("bytes") or 0),
+                "path": d.get("path") or "",
+                "uri": d.get("uri") or "",
+                "summary": _clean_preview(raw_txt, 160),
+                "created_ts": d.get("created_ts"),
+            }
+        )
+    return {
+        "active": claims,
+        "active_count": len(claims),
+        "deliverables": compact,
+        "deliverables_count": len(deliverables),
+        "deliverables_truncated": len(deliverables) > max_deliverables,
+        "raw_evidence_count": int(total_raw_evidence),
+    }
+
+
+def _trim_artifacts_for_payload(
+    artifacts: list[dict[str, Any]],
+    *,
+    max_evidence: int = 30,
+) -> list[dict[str, Any]]:
+    """Cap raw ``evidence`` rows cleanly at ``max_evidence`` while keeping 100% of deliverables/images/verdicts."""
+    out: list[dict[str, Any]] = []
+    ev_kept = 0
+    for art in artifacts:
+        if str(art.get("type") or "").strip().lower() == "evidence":
+            if ev_kept >= max_evidence:
+                continue
+            ev_kept += 1
+        out.append(art)
     return out
 
 
@@ -2336,7 +2466,7 @@ def _summarize_ws_state(
     """Compute honest live-first ``(state, has_issues, issue_count)`` for one workstream."""
     live_mems = [
         m for m in (ws_members or ())
-        if isinstance(m, dict) and str(m.get("group") or "") != "retired"
+        if isinstance(m, dict) and str(m.get("group") or "") not in ("retired", "settled")
     ]
     has_active_member = any(str(m.get("state") or "").lower() in ("active", "spawning") for m in live_mems)
     has_waiting_member = any(str(m.get("state") or "").lower() in ("waiting", "idle", "sleeping") for m in live_mems)
@@ -3096,10 +3226,14 @@ def state_payload(
     live_rev, raw_live_activity = _live_activity_snapshot()
     live_streams = _live_stream_snapshots(model_query_sessions)
     tele_query_sessions = model_query_sessions | ({root_owner} if root_owner else set())
-    session_tele = _session_telemetry_map(
+    session_tele, session_tok_parts = _collect_session_telemetry(
         tele_query_sessions,
         tip_to_canonical,
         root_swarm_id=root_swarm_id,
+    )
+    cache_efficiency = _build_cache_efficiency_summary(
+        session_tok_parts,
+        session_tele=session_tele,
     )
     live_tool_stats = _live_tool_stats_map(
         tele_query_sessions,
@@ -3269,6 +3403,11 @@ def state_payload(
             coarse_status = "departed"
             m_group = "retired"
             disp_state = "retired"
+        elif raw_state == "dormant":
+            eff_state = "dormant"
+            coarse_status = "done"
+            m_group = "settled"
+            disp_state = "done"
         elif raw_state in ("active", "spawning"):
             eff_state = "active"
             coarse_status = "active"
@@ -3288,7 +3427,7 @@ def state_payload(
 
         last_seen_ts = d.get("last_seen_ts")
         mem_live_stream: dict[str, Any] | None = None
-        if eff_state != "retired":
+        if eff_state not in ("retired", "dormant"):
             raw_ls = live_streams.get(sid) or (live_streams.get(tip_sid) if tip_sid else None)
             if isinstance(raw_ls, dict):
                 active_tools = raw_ls.get("active_tools") if isinstance(raw_ls.get("active_tools"), dict) else {}
@@ -3386,7 +3525,7 @@ def state_payload(
                 or last_seen_ts
                 or d.get("started_ts")
             )
-        elif eff_state == "retired":
+        elif eff_state in ("retired", "dormant"):
             mem_since_ts = d.get("stopped_ts") or d.get("last_turn_end_ts") or last_seen_ts or d.get("started_ts")
         else:
             mem_since_ts = d.get("last_turn_end_ts") or last_seen_ts or d.get("started_ts")
@@ -3443,7 +3582,7 @@ def state_payload(
                 "tasks_total": tasks_total,
                 "active_task": active_task,
                 "task_history": task_history,
-                "goal": raw_goal,
+                "goal": _clean_preview(raw_goal, 400),
                 "objective": _clean_objective(raw_goal, fallback=profile or role_name),
                 "last_seq": lm_seq,
                 "last_message_preview": lm_preview,
@@ -3602,7 +3741,6 @@ def state_payload(
             "path": path_val,
             "caption": caption_val,
             "message_id": msg_id_val,
-            "attachment": desc,
             "body": body_display,
             "body_len": body_len,
             "truncated": (body_len > body_limit) if body_limit > 0 else (body_len > 0),
@@ -3801,7 +3939,7 @@ def state_payload(
                 "_dep_edge_refs": dep_edge_refs,
                 "race_group": str(st.get("race_group") or ""),
                 "workstream": str(st.get("workstream") or wp.get("workstream") or wp.get("domain") or st.get("group") or wp.get("group") or ""),
-                "goal": str(wp.get("objective") or wp.get("brief") or ""),
+                "goal": _clean_preview(str(wp.get("objective") or wp.get("brief") or ""), 400),
                 "requires_verdict": bool(st.get("requires_verdict")),
                 "evidence_cmd": str(st.get("evidence_cmd") or ""),
                 "gate": _gate_label(st.get("requires_verdict"), st.get("evidence_cmd")),
@@ -4031,7 +4169,7 @@ def state_payload(
                 "scope_id": st["scope_id"],
                 "scope_label": st["scope_label"],
                 "title": st["name"] or st["goal"] or st.get("friendly_role") or f"Task #{st['id']}",
-                "goal": st["goal"],
+                "goal": _clean_preview(st["goal"], 240),
                 "state": ov_state,
                 "raw_status": str(st.get("status") or "pending").lower(),
                 "superseded": bool(st.get("superseded")),
@@ -4155,7 +4293,7 @@ def state_payload(
     internal_escalations: list[dict[str, Any]] = []
     escalations_resolved: list[dict[str, Any]] = []
     member_waiting_on: dict[str, str] = {}
-    retired_sessions = {m["session"] for m in members if m.get("group") == "retired"}
+    retired_sessions = {m["session"] for m in members if m.get("group") in ("retired", "settled")}
     step_by_id_esc = {int(st["id"]): st for st in steps}
 
     def _has_later_resolution_reply(msg: dict[str, Any], sender_k: str) -> bool:
@@ -4334,11 +4472,13 @@ def state_payload(
                         member_ev_ts.setdefault(cs_b, []).append(float(mts))
 
     for mem in members:
-        if mem["group"] != "retired" and mem["session"] in member_waiting_on:
+        if mem["group"] not in ("retired", "settled") and mem["session"] in member_waiting_on:
             mem["waiting_on"] = member_waiting_on[mem["session"]]
             if mem["state"] == "waiting":
                 mem["display_state"] = "waiting_escalation"
-        if mem["group"] == "retired":
+        if mem["state"] == "dormant":
+            triage_tier = "settled"
+        elif mem["group"] == "retired":
             triage_tier = "standby"
         elif (
             mem["stalled"]
@@ -4433,7 +4573,7 @@ def state_payload(
     for wm in members:
         wm_prof = str(wm.get("role_profile") or "")
         wm_av = str(wm.get("avatar_role") or "")
-        if wm.get("group") == "retired" or wm_av in ("coordinator", "lead", "primary") or _is_coordinator_role(wm_prof):
+        if wm.get("group") in ("retired", "settled") or wm.get("state") in ("retired", "dormant") or wm_av in ("coordinator", "lead", "primary") or _is_coordinator_role(wm_prof):
             continue
         if wm.get("state") == "active" or wm["session"] in active_step_sessions:
             monitored_worker_refs.append({
@@ -4448,7 +4588,13 @@ def state_payload(
         m_prof = str(mem.get("role_profile") or "")
         m_av = str(mem.get("avatar_role") or "")
         m_is_coord = m_av in ("coordinator", "lead") or _is_coordinator_role(m_prof)
-        if mem["group"] == "retired" or m_state == "retired":
+        if m_state == "dormant":
+            mem["activity_kind"] = "done"
+            mem["activity_detail"] = "Cancelled" if mem.get("final_step_state") == "cancelled" else "Completed"
+            mem["tool_name"] = ""
+            mem["thinking_since_ts"] = None
+            mem["waiting_on_workers"] = []
+        elif mem["group"] == "retired" or m_state == "retired":
             if mem.get("final_step_state") in ("failed", "blocked") or mem.get("status_raw") == "error":
                 mem["activity_kind"] = "blocked"
                 mem["activity_detail"] = "Stopped with error"
@@ -4545,6 +4691,7 @@ def state_payload(
                     "avatar_role": mm["avatar_role"],
                     "state": mm["state"],
                     "display_state": mm["display_state"],
+                    "triage_tier": mm.get("triage_tier") or "standby",
                     "waiting_on_label": w_lbl,
                     "waiting_on_workers": list(mm.get("waiting_on_workers") or ()),
                     "activity_kind": mm.get("activity_kind") or "standby",
@@ -4773,7 +4920,7 @@ def state_payload(
         if m["session"] not in covered_ws_sessions
         and m["session"] != center_assignee
         and m["session"] != root_owner
-        and not (m["avatar_role"] == "coordinator" and m["group"] == "retired")
+        and not (m["avatar_role"] == "coordinator" and m["group"] in ("retired", "settled"))
         and not (len(child_scopes) >= 2 and _is_coordinator_role(str(m.get("role_profile") or "")))
     ]
     if unassigned_members:
@@ -4822,7 +4969,7 @@ def state_payload(
             )
             fb_issues = sum(
                 1 for m in bmems
-                if m["group"] != "retired" and (m["state"] == "error" or m.get("display_state") == "waiting_escalation")
+                if m["group"] not in ("retired", "settled") and (m["state"] == "error" or m.get("display_state") == "waiting_escalation")
             )
             if any(m["state"] == "active" for m in bmems):
                 fb_state = "active"
@@ -4830,13 +4977,13 @@ def state_payload(
                 fb_state = "blocked"
             elif any(m["state"] == "waiting" for m in bmems):
                 fb_state = "waiting"
-            elif bmems and all(m["group"] == "retired" for m in bmems):
+            elif bmems and all(m["group"] in ("retired", "settled") for m in bmems):
                 fb_state = "cancelled" if scope_cancelled else "done"
             else:
                 fb_state = "queued"
             tot_m = len(bmems)
-            done_m = 0 if scope_cancelled else sum(1 for m in bmems if m["group"] == "retired")
-            cancelled_m = sum(1 for m in bmems if m["group"] == "retired") if scope_cancelled else 0
+            done_m = 0 if scope_cancelled else sum(1 for m in bmems if m["group"] in ("retired", "settled"))
+            cancelled_m = sum(1 for m in bmems if m["group"] in ("retired", "settled")) if scope_cancelled else 0
             workstreams.append(
                 {
                     "id": bid,
@@ -4933,6 +5080,7 @@ def state_payload(
                 "avatar_role": m["avatar_role"],
                 "state": m["state"],
                 "display_state": m["display_state"],
+                "triage_tier": m.get("triage_tier") or "standby",
                 "activity_kind": m.get("activity_kind") or "standby",
                 "activity_detail": m.get("activity_detail") or "",
                 "tool_name": m.get("tool_name") or "",
@@ -4949,11 +5097,7 @@ def state_payload(
     deliverables = [
         a for a in artifacts if a.get("type") in _DELIVERABLE_ARTIFACT_TYPES
     ]
-    claims_summary = {
-        "active": claims,
-        "deliverables": deliverables,
-        "raw_evidence_count": total_raw_evidence,
-    }
+    claims_summary = _build_overview_claims_summary(claims, deliverables, total_raw_evidence)
 
     # Unified deduplicated ADE Files & Locks slice (per v12.0.0 contract; omit internal scratch claims & scope prefixes)
     file_locks = []
@@ -5331,6 +5475,8 @@ def state_payload(
         "workstreams": workstreams,
         "team_preview": team_preview,
         "claims_summary": claims_summary,
+        "cache_hit_pct": cache_efficiency["cache_hit_pct"],
+        "telemetry_summary": cache_efficiency,
         "tasks": overview_tasks,
         "threads": overview_threads,
         "needs_you": needs_you,
@@ -5520,6 +5666,7 @@ def state_payload(
             round(unverified_cnt / len(verdict_req_done), 3) if verdict_req_done else None
         ),
         "redundant_work_rate": round(repeated_cnt / len(steps), 3) if steps else None,
+        "cache_hit_pct": cache_efficiency["cache_hit_pct"],
     }
 
     # Graph payload (Hive clusters + Mentions arcs + Timeline scrubber)
@@ -5602,7 +5749,8 @@ def state_payload(
             continue
         known_node_ids.add(m["session"])
         is_ret = m["group"] == "retired"
-        ret_ts = m["stopped_ts"] if is_ret else None
+        is_settled = m["group"] in ("retired", "settled")
+        ret_ts = m["stopped_ts"] if is_settled else None
         top_mem_step_id = int(
             (m.get("active_task") or {}).get("step_id")
             or ((m.get("task_history") or [{}])[0].get("step_id") or 0)
@@ -5617,6 +5765,8 @@ def state_payload(
                 "cluster_id": cluster_for_member.get(m["session"], default_cluster_id),
                 "state": m["state"],
                 "display_state": m["display_state"],
+                "triage_tier": m.get("triage_tier") or "standby",
+                "dormant": m["state"] == "dormant",
                 "final_step_state": m.get("final_step_state") or m["state"],
                 "activity_kind": m.get("activity_kind") or "standby",
                 "activity_detail": m.get("activity_detail") or "",
@@ -6012,6 +6162,8 @@ def state_payload(
             n.get("cluster_id"),
             n.get("state"),
             n.get("display_state"),
+            n.get("triage_tier"),
+            bool(n.get("dormant")),
             n.get("activity_kind"),
             n.get("activity_detail"),
             n.get("tool_name"),
@@ -6107,6 +6259,8 @@ def state_payload(
     }
     rev = f"{board_head_seq}:{eff_live_rev}:{watermark}"
 
+    trimmed_artifacts = _trim_artifacts_for_payload(artifacts, max_evidence=30)
+
     return {
         "ok": True,
         "v": API_VERSION,
@@ -6151,7 +6305,8 @@ def state_payload(
             "pending": members_pending,
             "steps": len(steps),
             "claims": len(claims),
-            "artifacts": len(artifacts),
+            "artifacts": len(trimmed_artifacts),
+            "artifacts_total": len(artifacts),
             "threads": len(overview_threads),
         },
         "tree_counts": tree_counts,
@@ -6162,7 +6317,7 @@ def state_payload(
         "board_oldest_id": board_oldest_id,
         "board_total": total_messages,
         "claims": claims,
-        "artifacts": artifacts,
+        "artifacts": trimmed_artifacts,
         "files": files_payload,
         "blackboard": blackboard_payload,
         "awaiting": {

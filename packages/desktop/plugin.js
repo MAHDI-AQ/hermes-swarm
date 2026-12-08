@@ -517,7 +517,9 @@ const applyOptimisticReopenState = (prev, payload) => {
   }
   const nextMembers = Array.isArray(prev.members)
     ? prev.members.map(m =>
-        isCoordMatch(m) ? { ...m, state: 'active', display_state: 'working', status: 'active', stopped_ts: null } : m
+        isCoordMatch(m)
+          ? { ...m, state: 'active', display_state: 'working', status: 'active', triage_tier: 'active', activity_kind: 'coordinating', stopped_ts: null }
+          : m
       )
     : prev.members
   const prevCounts = prev.counts || {}
@@ -531,6 +533,13 @@ const applyOptimisticReopenState = (prev, payload) => {
     scope_cancelled: false,
     reopened: true,
     summary_progress: { ...prevProg, scope_cancelled: false },
+    team_preview: Array.isArray(prevOverview.team_preview)
+      ? prevOverview.team_preview.map(tm =>
+          isCoordMatch(tm)
+            ? { ...tm, state: 'active', display_state: 'working', status: 'active', triage_tier: 'active', activity_kind: 'coordinating', stopped_ts: null }
+            : tm
+        )
+      : prevOverview.team_preview,
     workstreams: Array.isArray(prevOverview.workstreams)
       ? prevOverview.workstreams.map(ws => {
           const ms = Array.isArray(ws && ws.members) ? ws.members : []
@@ -1170,6 +1179,8 @@ function useMemberLiveActivity(m, fallbackStream = null) {
   const liveStr = stA && stB ? ((Number(stB.updated_ts) || 0) > (Number(stA.updated_ts) || 0) ? stB : stA) : stA || stB || fallbackStream || (m && m.live_stream) || null
 
   const retired = isRetiredMember(m)
+  const dormant = isDormantMember(m)
+  const settled = isSettledMember(m)
   const rawState = String((m && (m.display_state || m.state)) || '').toLowerCase()
   const waitingOnWorkers = Array.isArray(m && m.waiting_on_workers) ? m.waiting_on_workers.filter(Boolean) : []
   const streamActiveTools = liveStr && liveStr.active_tools && typeof liveStr.active_tools === 'object' ? Object.values(liveStr.active_tools) : []
@@ -1178,7 +1189,8 @@ function useMemberLiveActivity(m, fallbackStream = null) {
       String(liveStr.phase || '').toLowerCase() !== 'settled' &&
       (streamActiveTools.length > 0 || String(liveStr.phase || '').toLowerCase() === 'thinking' || String(liveStr.phase || '').toLowerCase() === 'streaming')
   )
-  const working = !retired && (isWorkingState(rawState) || streamHasLiveActivity || Boolean(liveEv && liveEv.activity_kind && !['standby', 'done', 'blocked'].includes(liveEv.activity_kind)))
+  const liveActiveEv = Boolean(liveEv && liveEv.activity_kind && !['standby', 'done', 'blocked'].includes(liveEv.activity_kind))
+  const working = !retired && ((!settled && (isWorkingState(rawState) || streamHasLiveActivity)) || liveActiveEv)
 
   const evKind = liveEv ? normalizeActivityKind(liveEv.activity_kind) : ''
   const strTool = streamActiveTools[0] || null
@@ -1190,14 +1202,14 @@ function useMemberLiveActivity(m, fallbackStream = null) {
   const memKind = normalizeActivityKind((m && m.activity_kind) || (m && m.live_activity && m.live_activity.kind) || '')
 
   let activityKind = ''
-  if (retired) activityKind = 'done'
+  if (retired || (settled && !working)) activityKind = 'done'
   else if (evKind) activityKind = evKind
   else if (strKind && (working || streamHasLiveActivity)) activityKind = strKind
   else if (memKind && (working || memKind === 'waiting_tool' || memKind === 'blocked' || memKind === 'done')) activityKind = memKind
   else if (waitingOnWorkers.length > 0) activityKind = 'waiting_tool'
 
   const phase = String((liveEv && liveEv.phase) || (liveStr && liveStr.phase) || '')
-  const animState = retired
+  const animState = retired || (settled && !working)
     ? 'done'
     : waitingOnWorkers.length > 0 && !working && !evKind
       ? 'waiting_tool'
@@ -1205,6 +1217,7 @@ function useMemberLiveActivity(m, fallbackStream = null) {
 
   const isStandby =
     !retired &&
+    !settled &&
     !working &&
     animState === 'standby' &&
     waitingOnWorkers.length === 0 &&
@@ -1262,6 +1275,8 @@ function useMemberLiveActivity(m, fallbackStream = null) {
     animState,
     working,
     retired,
+    dormant,
+    settled,
     isStandby,
     waitingOnWorkers,
     liveAct,
@@ -1359,6 +1374,7 @@ const TONE = {
   active: 'good',
   working: 'good',
   done: 'good',
+  dormant: 'good',
   review: 'review',
   waiting: 'parked',
   idle: 'parked',
@@ -1419,6 +1435,8 @@ const isMonitoringMember = m =>
   Boolean(
     m &&
       !isRetiredMember(m) &&
+      !isDormantMember(m) &&
+      !isSettledMember(m) &&
       !isWorkingState(m.display_state || m.state) &&
       Array.isArray(m.waiting_on_workers) &&
       m.waiting_on_workers.length > 0
@@ -1428,6 +1446,7 @@ const toneOf = m => {
   if (isRetiredMember(m)) {
     return isCancelledState(memberFinalStepState(m)) ? 'warn' : 'muted'
   }
+  if (isDormantMember(m)) return 'good'
   if (isMonitoringMember(m)) return 'warn'
   const ds = String((m && m.display_state) || '').toLowerCase()
   if (ds && TONE[ds]) return TONE[ds]
@@ -1440,9 +1459,11 @@ function StateDot({ m, state, className = '', title = '' }) {
   const tone =
     !state && isRetiredMember(m) && isCancelledState(memberFinalStepState(m))
       ? 'warn'
-      : !state && isMonitoringMember(m)
-        ? 'warn'
-        : TONE[String(effective).toLowerCase()] || 'muted'
+      : !state && isDormantMember(m)
+        ? 'good'
+        : !state && isMonitoringMember(m)
+          ? 'warn'
+          : TONE[String(effective).toLowerCase()] || 'muted'
   if (tone === 'parked') {
     return jsx('span', {
       className: cn('hsw-dot-parked', className),
@@ -1593,7 +1614,7 @@ const stateWord = (t, m) => {
     if (isMonitoringMember(m)) return t('mascot.state.waiting_tool')
     return t('state.waiting')
   }
-  if (status === 'done' || state === 'done') return t('state.done')
+  if (ds === 'dormant' || state === 'dormant' || status === 'dormant' || ds === 'done' || status === 'done' || state === 'done') return t('state.done')
   if (state === 'blocked') return t('state.blocked')
   if (state === 'failed') return t('state.failed')
   if (state === 'review') return t('state.review')
@@ -1605,7 +1626,7 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v15.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ * hermes-swarm v16.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
  * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
  * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
@@ -1998,7 +2019,7 @@ export function resolveAvatarAnimState({ state = '', phase = '', activityKind = 
   const st = String(state || '').toLowerCase().trim()
   const ph = String(phase || '').toLowerCase().trim()
   const ak = String(activityKind || '').toLowerCase().trim()
-  if (['done', 'retired', 'departed', 'closed', 'shipped'].includes(st) || ak === 'done') return 'done'
+  if (['done', 'dormant', 'completed', 'retired', 'departed', 'closed', 'shipped'].includes(st) || ak === 'done') return 'done'
   if (['blocked', 'failed', 'error', 'waiting_escalation', 'attention'].includes(st) || ak === 'blocked') return 'blocked'
   if (MASCOT_STATES.includes(ak)) return ak
   if (ak === 'think' || ph === 'thinking' || ph === 'reasoning') return 'thinking'
@@ -3407,7 +3428,7 @@ const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
     buildCharacterLayers
   }
 /**
- * Hermes Swarm v15.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * Hermes Swarm v16.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
  * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
  *
  * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
@@ -5580,6 +5601,23 @@ const isRetiredMember = m => {
   const st = String(m.state || '').toLowerCase()
   const status = String(m.status || '').toLowerCase()
   return st === 'retired' || status === 'departed' || st === 'closed'
+}
+
+const isDormantMember = m => {
+  if (!m) return false
+  const st = String(m.state || '').toLowerCase()
+  const ds = String(m.display_state || '').toLowerCase()
+  const status = String(m.status || '').toLowerCase()
+  return st === 'dormant' || ds === 'dormant' || status === 'dormant'
+}
+
+const isSettledMember = m => {
+  if (!m) return false
+  if (isRetiredMember(m) || isDormantMember(m)) return true
+  if (String(m.triage_tier || '').toLowerCase() === 'settled') return true
+  const ds = String(m.display_state || '').toLowerCase()
+  const st = String(m.state || '').toLowerCase()
+  return ['done', 'completed', 'shipped'].includes(ds) || ['done', 'completed', 'shipped'].includes(st)
 }
 
 const splitGoalFallback = goalText => {
@@ -10497,9 +10535,11 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
   const name = String(tm.name || tm.role || 'Coordinator').trim()
   const actInfo = useMemberLiveActivity(tm)
   const retired = actInfo.retired
+  const dormant = actInfo.dormant
+  const settled = actInfo.settled
   const working = actInfo.working
   const isStandby = actInfo.isStandby
-  const parked = !retired && !working && isParkedState(tm.display_state || tm.state)
+  const parked = !retired && !settled && !working && isParkedState(tm.display_state || tm.state)
   const liveAct = actInfo.liveAct
   const preview = String(tm.last_message_preview || tm.objective || '').trim()
   const waitClean = cleanHandle(tm.waiting_on_label)
@@ -10517,6 +10557,8 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
     type: 'button',
     className: cn('hsw-card hsw-team-card', working && 'is-live', isStandby && 'is-standby'),
     'data-standby': isStandby ? '1' : '0',
+    'data-dormant': dormant ? '1' : '0',
+    'data-settled': settled ? '1' : '0',
     onClick: () => tm.session && onSelectMember(tm.session),
     children: [
       isStandby ? jsx('span', { className: 'hsw-standby-veil', 'aria-hidden': 'true' }, 'veil') : null,
@@ -10888,7 +10930,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '15.0.0',
+    version: '16.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -11308,6 +11350,7 @@ const Overview = memo(function Overview({
   const [escReplySeq, setEscReplySeq] = useState(null)
   const [escReplyDraft, setEscReplyDraft] = useState('')
   const [escSending, setEscSending] = useState(null)
+  const [ovCompletedOpen, setOvCompletedOpen] = useState(null)
 
   const overview = data.overview || {}
   const isClosed = Boolean((data.status || {}).closed)
@@ -11350,6 +11393,29 @@ const Overview = memo(function Overview({
     )
     return (preferred.length ? preferred : members).slice(0, 3)
   }, [overview.team_preview, data.members])
+
+  const totalSwarmMembers = Math.max(teamPreview.length, Array.isArray(data.members) ? data.members.length : 0)
+  const teamGrouped = useMemo(() => {
+    const active = []
+    const settled = []
+    for (const tm of teamPreview) {
+      if (isSettledMember(tm)) settled.push(tm)
+      else active.push(tm)
+    }
+    if (active.length > 8) {
+      active.sort((a, b) => {
+        const da = TRIAGE_ORDER[resolveMemberTriageTier(a)] ?? 9
+        const db = TRIAGE_ORDER[resolveMemberTriageTier(b)] ?? 9
+        if (da !== db) return da - db
+        return String(label(a)).localeCompare(String(label(b)))
+      })
+    }
+    return { active, settled }
+  }, [teamPreview])
+  const showOvCompleted =
+    ovCompletedOpen !== null
+      ? ovCompletedOpen
+      : teamGrouped.active.length === 0 || totalSwarmMembers <= 8
 
   const summaryProg = overview.summary_progress || {}
   const scopeCancelled = isSwarmCancelled(data)
@@ -11925,20 +11991,73 @@ const Overview = memo(function Overview({
               className: 'hsw-section',
               children: [
                 jsx('div', { className: 'hsw-section-label', children: t('overview.team') }, 'lbl'),
-                jsx(
-                  'div',
-                  {
-                    className: 'hsw-team-grid',
-                    children: teamPreview.map(tm =>
-                      jsx(
-                        TeamCard,
-                        { t, tm, tel: telFor[tm.session], onSelectMember },
-                        String(tm.session || tm.name || tm.role || 'Coordinator')
-                      )
+                totalSwarmMembers <= 8 || teamGrouped.settled.length === 0
+                  ? jsx(
+                      'div',
+                      {
+                        className: 'hsw-team-grid',
+                        children: teamPreview.map(tm =>
+                          jsx(
+                            TeamCard,
+                            { t, tm, tel: telFor[tm.session], onSelectMember },
+                            String(tm.session || tm.name || tm.role || 'Coordinator')
+                          )
+                        )
+                      },
+                      'grid'
                     )
-                  },
-                  'grid'
-                )
+                  : [
+                      teamGrouped.active.length
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-team-grid',
+                              children: teamGrouped.active.map(tm =>
+                                jsx(
+                                  TeamCard,
+                                  { t, tm, tel: telFor[tm.session], onSelectMember },
+                                  String(tm.session || tm.name || tm.role || 'Coordinator')
+                                )
+                              )
+                            },
+                            'grid-act'
+                          )
+                        : null,
+                      jsxs(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-group-toggle',
+                          'data-ov-completed-toggle': '1',
+                          'data-completed-count': String(teamGrouped.settled.length),
+                          'aria-expanded': showOvCompleted,
+                          onClick: () => setOvCompletedOpen(!showOvCompleted),
+                          children: [
+                            jsx('span', { className: 'hsw-section-label-inline', children: t('overview.completedTeam') }, 'lbl'),
+                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${teamGrouped.settled.length})` }, 'cnt'),
+                            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                            jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showOvCompleted ? '⌄' : '›' }, 'chv')
+                          ]
+                        },
+                        'ov-comp-tgl'
+                      ),
+                      showOvCompleted
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-team-grid',
+                              children: teamGrouped.settled.map(tm =>
+                                jsx(
+                                  TeamCard,
+                                  { t, tm, tel: telFor[tm.session], onSelectMember },
+                                  String(tm.session || tm.name || tm.role || 'Coordinator')
+                                )
+                              )
+                            },
+                            'grid-done'
+                          )
+                        : null
+                    ]
               ]
             },
             'team'
@@ -14809,7 +14928,8 @@ const resolveMemberTriageTier = m => {
   const monitoring = isMonitoringMember(m)
   const raw = String((m && m.triage_tier) || '').toLowerCase()
   if (raw === 'attention' || raw === 'active') return raw
-  if (raw === 'standby' && !monitoring) return 'standby'
+  if (raw === 'settled') return 'settled'
+  if (raw === 'standby' && !monitoring && !isSettledMember(m)) return 'standby'
   const st = String((m && (m.display_state || m.state)) || '').toLowerCase()
   if (
     Boolean(m && m.waiting_on_label) ||
@@ -14821,7 +14941,8 @@ const resolveMemberTriageTier = m => {
   ) {
     return 'attention'
   }
-  if (monitoring || (m && !isRetiredMember(m) && isWorkingState(m.display_state || m.state))) return 'active'
+  if (monitoring || (m && !isSettledMember(m) && isWorkingState(m.display_state || m.state))) return 'active'
+  if (isSettledMember(m)) return 'settled'
   return 'standby'
 }
 
@@ -14875,6 +14996,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const name = label(m)
   const actInfo = useMemberLiveActivity(m)
   const retired = actInfo.retired
+  const dormant = actInfo.dormant
+  const settled = actInfo.settled
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
   const objective = String(m.objective || m.role_profile || m.kind || '').trim()
   const modelStr = shortModel(m.model)
@@ -14890,7 +15013,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const stateTone = toneOf(m)
   const working = actInfo.working
   const isStandby = actInfo.isStandby
-  const parked = !retired && !working && isParkedState(m.display_state || m.state)
+  const parked = !retired && !settled && !working && isParkedState(m.display_state || m.state)
   const liveAct = actInfo.liveAct
   const wakeCount = Number(m.wake_count) || 0
   const tasksTotal = Number(m.tasks_total) || 0
@@ -15012,6 +15135,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
       active && 'is-selected'
     ),
     'data-standby': isStandby ? '1' : '0',
+    'data-dormant': dormant ? '1' : '0',
+    'data-settled': settled ? '1' : '0',
     onClick: () => onSelect(m),
     children: [
       isStandby ? jsx('span', { className: 'hsw-standby-veil', 'aria-hidden': 'true' }, 'veil') : null,
@@ -15070,7 +15195,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                     },
                     'state'
                   ),
-                  !isStandby && !retired && !(actInfo.waitingOnWorkers.length > 0 && !working)
+                  !isStandby && !retired && !settled && !(actInfo.waitingOnWorkers.length > 0 && !working)
                     ? jsx(
                         MascotActivityBubble,
                         {
@@ -15253,7 +15378,7 @@ const Members = memo(function Members({
   const triageCounts = useMemo(() => {
     const counts = { attention: 0, active: 0, standby: 0 }
     for (const m of searchMatched) {
-      if (isRetiredMember(m)) continue
+      if (isSettledMember(m)) continue
       const tier = resolveMemberTriageTier(m)
       if (counts[tier] != null) counts[tier]++
     }
@@ -15261,10 +15386,10 @@ const Members = memo(function Members({
   }, [searchMatched])
 
   const teamRows = useMemo(() => {
-    const activeList = searchMatched.filter(m => !isRetiredMember(m))
+    const activeList = searchMatched.filter(m => !isSettledMember(m))
     const byTier =
       triageFilter === 'all' ? activeList : activeList.filter(m => resolveMemberTriageTier(m) === triageFilter)
-    if (byTier.length <= 8) return byTier
+    if (byTier.length <= 8 && searchMatched.length <= 8) return byTier
     return byTier.slice().sort((a, b) => {
       const da = TRIAGE_ORDER[resolveMemberTriageTier(a)] ?? 9
       const db = TRIAGE_ORDER[resolveMemberTriageTier(b)] ?? 9
@@ -15275,11 +15400,12 @@ const Members = memo(function Members({
 
   const retiredRows = useMemo(() => {
     if (triageFilter !== 'all') return []
-    return searchMatched.filter(m => isRetiredMember(m))
+    return searchMatched.filter(m => isSettledMember(m))
   }, [searchMatched, triageFilter])
   const denseMode = teamRows.length > 8
   const filtered = useMemo(() => [...teamRows, ...retiredRows], [teamRows, retiredRows])
-  const showRetired = retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q)
+  const showRetired =
+    retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q) || searchMatched.length <= 8
   const navRows = useMemo(() => (showRetired ? [...teamRows, ...retiredRows] : teamRows), [teamRows, retiredRows, showRetired])
 
   useEffect(() => {
@@ -15532,6 +15658,8 @@ const Members = memo(function Members({
                             {
                               type: 'button',
                               className: 'hsw-group-toggle',
+                              'data-completed-toggle': '1',
+                              'data-completed-count': String(retiredRows.length),
                               'aria-expanded': showRetired,
                               onClick: () => setRetiredOpen(!showRetired),
                               children: [
@@ -21049,6 +21177,7 @@ const EN = {
     threads: 'Workstreams',
     tasks: 'Tasks',
     team: 'The team',
+    completedTeam: 'Completed',
     back: 'Back to Overview',
     deliverables: 'Deliverables',
     openFiles: 'Open in Files →',
@@ -21437,6 +21566,7 @@ const AR = {
     threads: 'مسارات العمل',
     tasks: 'المهام',
     team: 'الفريق',
+    completedTeam: 'مكتمل',
     back: 'رجوع إلى النظرة العامة',
     deliverables: 'المخرجات',
     openFiles: 'فتح في الملفات ←',

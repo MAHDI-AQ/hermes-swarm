@@ -39,7 +39,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from _kit import load
+from _kit import find_hermes_agent_dir, load
 
 init = load("__init__")
 bus = load("bus")
@@ -57,27 +57,7 @@ PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
 DESKTOP_DIR = REPO_ROOT / "packages" / "desktop"
 
 
-def _find_hermes_agent_dir() -> Path | None:
-    env_dir = (os.environ.get("HERMES_AGENT_DIR") or "").strip()
-    local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
-    hermes_home = (os.environ.get("HERMES_HOME") or "").strip()
-    candidates = [
-        Path(env_dir) if env_dir else None,
-        (Path(hermes_home).parent / "hermes-agent") if hermes_home else None,
-        (Path(local_app) / "hermes" / "hermes-agent") if local_app else None,
-        Path.home() / "AppData" / "Local" / "hermes" / "hermes-agent",
-        Path.home() / ".local" / "share" / "hermes" / "hermes-agent",
-        Path.home() / ".hermes" / "hermes-agent",
-        REPO_ROOT.parent / "hermes-agent",
-        REPO_ROOT.parent.parent / "hermes-agent",
-    ]
-    for cand in candidates:
-        if cand is not None and (cand / "tools" / "deferral.py").is_file():
-            return cand
-    return None
-
-
-HERMES_AGENT_DIR = _find_hermes_agent_dir()
+HERMES_AGENT_DIR = find_hermes_agent_dir()
 
 
 def _clear_runtime_state() -> None:
@@ -817,7 +797,7 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
     monkeypatch.delenv("HERMES_SWARM_DB_PATH", raising=False)
     monkeypatch.chdir(tmp_path)
 
-    assert init.VERSION == "15.0.0" and bus.VERSION == "15.0.0"
+    assert init.VERSION == "16.0.0" and bus.VERSION == "16.0.0"
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
@@ -825,16 +805,16 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
     changelog_txt = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert 'version: "15.0.0"' in manifest_txt
-    assert 'version: "15.0.0"' in swarm_txt
-    assert 'version: "15.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "15.0.0" and "version: '15.0.0'" in desktop_js
+    assert 'version: "16.0.0"' in manifest_txt
+    assert 'version: "16.0.0"' in swarm_txt
+    assert 'version: "16.0.0"' in coop_txt
+    assert desktop_pkg["version"] == "16.0.0" and "version: '16.0.0'" in desktop_js
     assert "## [15.0.0]" in changelog_txt
 
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "15.0.0" and len(s_desc) == 58
-    assert c_fm.get("version") == "15.0.0" and len(c_desc) == 57
+    assert s_fm.get("version") == "16.0.0" and len(s_desc) == 58
+    assert c_fm.get("version") == "16.0.0" and len(c_desc) == 57
 
     ha_str = str(HERMES_AGENT_DIR) if HERMES_AGENT_DIR is not None else ""
     added = bool(ha_str and ha_str not in sys.path)

@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 
 import pytest
-from _kit import load
+from _kit import find_hermes_agent_dir, load
 
 init = load("__init__")
 bus = load("bus")
@@ -48,7 +48,7 @@ event_hub = load("event_hub")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
 DESKTOP_DIR = REPO_ROOT / "packages" / "desktop"
-HERMES_AGENT_DIR = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
+HERMES_AGENT_DIR = find_hermes_agent_dir()
 
 
 def _clear_all_runtime_state() -> None:
@@ -854,10 +854,10 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
     # 1. Verify Turn-1 register_skill populates real Hermes PluginManager.list_plugin_skill_metadata() descriptions
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_desc and s_fm.get("version") == "15.0.0"
-    assert c_desc and c_fm.get("version") == "15.0.0"
+    assert s_desc and s_fm.get("version") == "16.0.0"
+    assert c_desc and c_fm.get("version") == "16.0.0"
 
-    if HERMES_AGENT_DIR.is_dir():
+    if HERMES_AGENT_DIR is not None and HERMES_AGENT_DIR.is_dir():
         ha_str = str(HERMES_AGENT_DIR)
         added_sys = ha_str not in sys.path
         if added_sys:
@@ -896,16 +896,16 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
                 sys.path.remove(ha_str)
 
     # 2. Version lockstep ("14.0.0") & zero duct-tape / leak / forbidden-string hygiene checks
-    assert init.VERSION == "15.0.0" and bus.VERSION == "15.0.0"
+    assert init.VERSION == "16.0.0" and bus.VERSION == "16.0.0"
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "15.0.0"' in manifest_txt
-    assert 'version: "15.0.0"' in swarm_txt and len(swarm_txt.splitlines()) <= 28
-    assert 'version: "15.0.0"' in coop_txt and len(coop_txt.splitlines()) <= 22
-    assert desktop_pkg["version"] == "15.0.0" and "version: '15.0.0'" in desktop_js
+    assert 'version: "16.0.0"' in manifest_txt
+    assert 'version: "16.0.0"' in swarm_txt and len(swarm_txt.splitlines()) <= 28
+    assert 'version: "16.0.0"' in coop_txt and len(coop_txt.splitlines()) <= 22
+    assert desktop_pkg["version"] == "16.0.0" and "version: '16.0.0'" in desktop_js
 
     leak_re = re.compile(r"beatforge|relaylab|pulselab|starhop|swarm-demos|\bhive_wake\b", re.IGNORECASE)
     for label, txt in (

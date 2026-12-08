@@ -40,7 +40,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from _kit import load
+from _kit import find_hermes_agent_dir, load
 
 init = load("__init__")
 bus = load("bus")
@@ -291,8 +291,8 @@ def test_v10_bug2_system_note_wakes_hermes_titler_and_composer_pastes_naming(v10
     wake_text = ctx.injected[-1][1]
     assert wake_text.startswith(f"[System note: swarm scope={sid} msg_id=42]")
 
-    ha_dir = Path("C:/Users/mahdi/AppData/Local/hermes/hermes-agent")
-    if ha_dir.is_dir():
+    ha_dir = find_hermes_agent_dir()
+    if ha_dir is not None and ha_dir.is_dir():
         monkeypatch.syspath_prepend(str(ha_dir))
         _, _, _, tg_real = init._load_hermes_title_helpers()
         assert tg_real.is_titleable_user_message(wake_text) is False
@@ -467,7 +467,7 @@ def test_v10_bug3_gate_eval_coordinator_close_final1_and_guards(v10_env):
     )
     assert close_out["ok"] is True and close_out["closed"] is True
     assert bus.scope_get(conn, sid)["state"] == "closed"
-    assert bus.member_row(conn, sid, "coord_b3")["state"] == "retired"
+    assert bus.member_row(conn, sid, "coord_b3")["state"] == "dormant"
 
     final_wakes = [msg for to_s, msg in ctx.injected if to_s == "prim_b3" and "final=1" in msg]
     assert len(final_wakes) == 1
