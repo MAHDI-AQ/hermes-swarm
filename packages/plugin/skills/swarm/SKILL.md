@@ -1,6 +1,6 @@
 ---
 name: swarm
-description: Run multi-agent teams with a Vision-Only Primary and @coordinator for multi-file builds, greenfield apps, and parallel exploration or verification.
+description: Vision-Only Primary + @coordinator multi-agent build teams
 version: "14.0.0"
 ---
 # Multi-Agent Swarm Orchestration

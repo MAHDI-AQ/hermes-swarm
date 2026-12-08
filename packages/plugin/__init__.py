@@ -2786,8 +2786,7 @@ def _scrub_shell_for_redirects(cmd: str) -> str:
     return _analyze_shell(cmd)["skeleton"]
 
 
-def _is_mutating_terminal(args: Any) -> bool:
-    cmd = _terminal_command(args)
+def _is_mutating_terminal_text(cmd: str) -> bool:
     if not cmd:
         return False
     analyzed = _analyze_shell(cmd)
@@ -2813,6 +2812,22 @@ def _is_mutating_terminal(args: Any) -> bool:
         low = inline_blob.lower()
         return any(ind in low for ind in _JS_MUTATION_INDICATORS)
     return False
+
+
+def _is_mutating_terminal(args: Any) -> bool:
+    cmd = _terminal_command(args)
+    if not cmd:
+        return False
+    cands = [cmd]
+    exp = _expand_shell_inline_vars(cmd)
+    if exp != cmd:
+        cands.append(exp)
+    for ps_cmd in _decode_ps_encoded_commands(cmd):
+        cands.append(ps_cmd)
+        ps_exp = _expand_shell_inline_vars(ps_cmd)
+        if ps_exp != ps_cmd:
+            cands.append(ps_exp)
+    return any(_is_mutating_terminal_text(c) for c in cands if c)
 
 
 _SHELL_ASSIGN_RE = re.compile(
@@ -3482,6 +3497,67 @@ def _is_installed_plugin_targets(targets: list[str]) -> bool:
     return False
 
 
+def _collect_shell_or_exec_cands_and_texts(
+    cmd: str,
+    args: Any,
+    *,
+    is_exec_code: bool = False,
+) -> tuple[bool, list[str], list[str]]:
+    """Inspect shell/execute_code with AST string folding, PowerShell base64 decode, and inline var expansion."""
+    if not cmd:
+        return False, [], []
+    if is_exec_code:
+        is_mut = _is_mutating_execute_code(args)
+        if not is_mut:
+            return False, [], []
+        ast_strs = _ast_all_strings(cmd)
+        targets = list(dict.fromkeys([*_execute_code_target_paths(args), *ast_strs]))
+        texts = list(dict.fromkeys([cmd, *ast_strs]))
+        return True, targets, texts
+
+    is_mut = _is_mutating_terminal(args)
+    if not is_mut:
+        return False, [], []
+    decoded_ps = _decode_ps_encoded_commands(cmd)
+    exp_var_cmd = _expand_shell_inline_vars(cmd)
+    hh = _hermes_home_dir()
+    raw_cands = _extract_shell_raw_candidates(cmd, _args_dict(args), hh, decoded_ps=decoded_ps)
+    inline_ast_strs: list[str] = []
+    scan_shells = [cmd, exp_var_cmd]
+    for ps in decoded_ps:
+        scan_shells.append(ps)
+        ps_exp = _expand_shell_inline_vars(ps)
+        if ps_exp != ps:
+            scan_shells.append(ps_exp)
+    for txt in scan_shells:
+        analyzed = _analyze_shell(txt)
+        if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
+            for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                inline_ast_strs.extend(_ast_all_strings(chunk))
+    targets = list(dict.fromkeys([*_terminal_target_paths(args), *raw_cands, *inline_ast_strs]))
+    texts = list(dict.fromkeys([*scan_shells, *raw_cands, *inline_ast_strs]))
+    return True, targets, texts
+
+
+def _ast_has_unresolved_write_content(code: str) -> bool:
+    """True when Python source invokes write/write_text/writelines with dynamic/non-static content."""
+    src = str(code or "").strip()
+    if not src:
+        return False
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return True
+    env = _ast_collect_str_env(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in ("write", "writelines", "write_text", "write_bytes"):
+                content_node = _ast_kw_or_arg(node, 0, "data", "text")
+                if content_node is None or _eval_ast_str_expr(content_node, env) is None:
+                    return True
+    return False
+
+
 def _is_shell_path_group_tamper(
     cmd: str,
     args: Any,
@@ -3491,17 +3567,18 @@ def _is_shell_path_group_tamper(
     is_exec_code: bool = False,
 ) -> bool:
     """Detect mutating shell/execute_code edits targeting any guarded path group."""
-    if not cmd:
-        return False
-    is_mut = _is_mutating_execute_code(args) if is_exec_code else _is_mutating_terminal(args)
+    is_mut, targets, texts = _collect_shell_or_exec_cands_and_texts(cmd, args, is_exec_code=is_exec_code)
     if not is_mut:
         return False
-    targets = _execute_code_target_paths(args) if is_exec_code else _terminal_target_paths(args)
     if target_pred(targets):
         return True
-    expanded_cmd = _expand_home_and_env(str(cmd or ""), _hermes_home_dir()).replace("\\", "/").lower()
-    norm_cmd = str(cmd or "").replace("\\", "/").lower()
-    return any(sub in norm_cmd or sub in expanded_cmd for sub in substrs)
+    hh = _hermes_home_dir()
+    for t in texts:
+        norm_t = str(t or "").replace("\\", "/").lower()
+        exp_t = _expand_home_and_env(str(t or ""), hh).replace("\\", "/").lower()
+        if any(sub in norm_t or sub in exp_t for sub in substrs):
+            return True
+    return False
 
 
 def _is_installed_plugin_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
@@ -3517,6 +3594,11 @@ def _is_installed_plugin_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool
 
 def _is_installed_swarm_skill_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
     """Detect mutating shell/execute_code edits targeting installed $HERMES_HOME/skills/swarm*."""
+    is_mut, targets, texts = _collect_shell_or_exec_cands_and_texts(cmd, args, is_exec_code=is_exec_code)
+    if not is_mut:
+        return False
+    if _is_installed_swarm_skill_targets(targets):
+        return True
     roots = _installed_hermes_protected_roots(("skills/swarm", "skills/swarm-cooperation"))
     substrs = tuple(
         dict.fromkeys(
@@ -3529,13 +3611,25 @@ def _is_installed_swarm_skill_shell_tamper(cmd: str, args: Any, *, is_exec_code:
             )
         )
     )
-    return _is_shell_path_group_tamper(
-        cmd,
-        args,
-        _is_installed_swarm_skill_targets,
-        substrs,
-        is_exec_code=is_exec_code,
+    hh = _hermes_home_dir()
+    hh_norm = str(hh).replace("\\", "/").lower().rstrip("/")
+    joined_norms: list[str] = []
+    for t in texts:
+        nt = str(t or "").replace("\\", "/").lower()
+        et = _expand_home_and_env(str(t or ""), hh).replace("\\", "/").lower()
+        joined_norms.extend((nt, et))
+        if any(sub in nt or sub in et for sub in substrs):
+            return True
+    # Also catch split fragments where base var ($HERMES_HOME/.hermes) + relative 'skills/swarm' live in separate AST pieces.
+    blob = "\n".join(joined_norms)
+    touches_hh = (
+        "$hermes_home" in blob
+        or "hermes_home" in blob
+        or ".hermes" in blob
+        or (bool(hh_norm) and hh_norm in blob)
     )
+    touches_sw_skill = ("skills/swarm" in blob or "skills/swarm-cooperation" in blob) and "packages/plugin/skills/" not in blob
+    return bool(touches_hh and touches_sw_skill)
 
 
 def _is_swarm_skill_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
@@ -3561,28 +3655,61 @@ def _normalize_skill_manage_name(raw: Any) -> str:
     return txt
 
 
+def _skill_manage_text_declares_protected_name(text: Any) -> bool:
+    """True when SKILL.md content or patch text declares frontmatter `name: swarm` / `swarm-cooperation`."""
+    raw = str(text or "")
+    if not raw:
+        return False
+    for m in re.finditer(r"(?im)^\s*name\s*:\s*([^\r\n#]+?)\s*$", raw):
+        val = m.group(1).strip().strip("\"'")
+        if _normalize_skill_manage_name(val) in _PROTECTED_SWARM_SKILLS:
+            return True
+    return False
+
+
+def _skill_manage_category_or_path_protected(raw: Any) -> bool:
+    txt = str(raw or "").strip().replace("\\", "/").lower().strip("/")
+    if not txt:
+        return False
+    if _normalize_skill_manage_name(txt) in _PROTECTED_SWARM_SKILLS:
+        return True
+    return any(seg in _PROTECTED_SWARM_SKILLS for seg in txt.split("/") if seg)
+
+
 def _is_skill_manage_protected(tool_name: str, args: Any) -> bool:
-    """True when `skill_manage` tries to mutate bundled `swarm` or `swarm-cooperation` skills (ops[] or flat)."""
+    """True when `skill_manage` tries to mutate bundled `swarm` or `swarm-cooperation` skills (ops[], category, frontmatter, or flat)."""
     if tool_name != "skill_manage":
         return False
     payload = _args_dict(args)
     if not payload:
         return False
     fallback_name = payload.get("default_name") or payload.get("name") or payload.get("skill")
+    fallback_cat = payload.get("category")
     ops = payload.get("operations")
-    candidates: list[tuple[Any, Any]] = []
+    candidates: list[dict[str, Any]] = []
     if isinstance(ops, (list, tuple)):
         for op in ops:
             op_map = _args_dict(op)
             if op_map:
-                candidates.append((op_map.get("name") or op_map.get("skill") or fallback_name, op_map.get("action")))
-    if payload.get("action") or (not candidates and fallback_name):
-        candidates.append((fallback_name, payload.get("action")))
-    for raw_name, raw_action in candidates:
-        norm_name = _normalize_skill_manage_name(raw_name)
-        action = str(raw_action or "").strip().lower()
-        if norm_name in _PROTECTED_SWARM_SKILLS and action not in ("", "view", "list", "read", "inspect", "show"):
+                candidates.append(op_map)
+    if payload.get("action") or not candidates:
+        candidates.append(payload)
+    for item in candidates:
+        action = str(item.get("action") or payload.get("action") or "").strip().lower()
+        if action in ("", "view", "list", "read", "inspect", "show"):
+            continue
+        raw_name = item.get("name") or item.get("skill") or fallback_name
+        if _normalize_skill_manage_name(raw_name) in _PROTECTED_SWARM_SKILLS:
             return True
+        if _skill_manage_category_or_path_protected(item.get("category") or fallback_cat):
+            return True
+        for path_k in ("file_path", "path"):
+            fp = str(item.get(path_k) or payload.get(path_k) or "").strip().replace("\\", "/").lower()
+            if "/skills/swarm/" in fp or "/skills/swarm-cooperation/" in fp or fp.startswith(("swarm/", "swarm-cooperation/", "../swarm/", "../swarm-cooperation/")):
+                return True
+        for body_k in ("content", "new_string", "file_content"):
+            if _skill_manage_text_declares_protected_name(item.get(body_k)) or _skill_manage_text_declares_protected_name(payload.get(body_k)):
+                return True
     return False
 
 
@@ -3662,14 +3789,30 @@ def _is_memory_tool_swarm_pollution(
         return _is_global_memory_file_targets(targets) and _write_payload_has_swarm_pollution(args)
 
     if is_shell:
-        is_mut = _is_mutating_execute_code(args) if is_exec_code else _is_mutating_terminal(args)
-        if not is_mut or not _SWARM_MEMORY_POLLUTION_RE.search(str(shell_cmd or "")):
+        is_mut, targets, texts = _collect_shell_or_exec_cands_and_texts(shell_cmd, args, is_exec_code=is_exec_code)
+        if not is_mut:
             return False
-        targets = _execute_code_target_paths(args) if is_exec_code else _terminal_target_paths(args)
-        if _is_global_memory_file_targets(targets):
+        hh = _hermes_home_dir()
+        expanded_texts = [_expand_home_and_env(str(t or ""), hh).replace("\\", "/").lower() for t in texts]
+        hits_memory = _is_global_memory_file_targets(targets) or any(
+            seg in exp_t
+            for exp_t in expanded_texts
+            for seg in ("/memories/memory.md", "/memories/user.md", "memories/memory.md", "memories/user.md")
+        )
+        if not hits_memory:
+            return False
+        if any(_SWARM_MEMORY_POLLUTION_RE.search(str(t or "")) for t in texts):
             return True
-        expanded_cmd = _expand_home_and_env(str(shell_cmd or ""), _hermes_home_dir()).replace("\\", "/").lower()
-        return any(seg in expanded_cmd for seg in ("/memories/memory.md", "/memories/user.md", "memories/memory.md", "memories/user.md"))
+        if is_exec_code:
+            return _ast_has_unresolved_write_content(shell_cmd)
+        # Fail closed on terminal python -c / PowerShell dynamic writes targeting MEMORY.md or USER.md
+        for t in (str(shell_cmd or ""), _expand_shell_inline_vars(str(shell_cmd or "")), *_decode_ps_encoded_commands(str(shell_cmd or ""))):
+            analyzed = _analyze_shell(t)
+            if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
+                for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                    if _ast_has_unresolved_write_content(chunk):
+                        return True
+        return False
 
     return False
 
@@ -4182,6 +4325,12 @@ def _eval_ast_str_expr(node: ast.AST, env: Mapping[str, str], *, depth: int = 0)
                     return None
         if attr_name == "decode" and isinstance(fn, ast.Attribute):
             return _eval_ast_str_expr(fn.value, env, depth=depth + 1)
+        if fn_name == "home" and len(node.args) == 0:
+            return str(Path.home())
+        if attr_name == "expanduser" and len(node.args) == 1:
+            raw_exp = _eval_ast_str_expr(node.args[0], env, depth=depth + 1)
+            if raw_exp is not None:
+                return _expand_home_and_env(raw_exp, _hermes_home_dir())
         if fn_name in ("getenv", "get") and len(node.args) >= 1:
             key_val = _eval_ast_str_expr(node.args[0], env, depth=depth + 1)
             if key_val and key_val.upper() in ("HERMES_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"):
@@ -4203,6 +4352,16 @@ def _eval_ast_str_expr(node: ast.AST, env: Mapping[str, str], *, depth: int = 0)
     return None
 
 
+def _ast_collect_str_env(tree: ast.AST) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for stmt in ast.walk(tree):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            val = _eval_ast_str_expr(stmt.value, env)
+            if val is not None:
+                env[stmt.targets[0].id] = val
+    return env
+
+
 def _ast_all_strings(code: str) -> list[str]:
     out: list[str] = []
     if not code or len(code) > 65536:
@@ -4211,12 +4370,7 @@ def _ast_all_strings(code: str) -> list[str]:
         tree = ast.parse(code)
     except Exception:
         return out
-    env: dict[str, str] = {}
-    for stmt in ast.walk(tree):
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            val = _eval_ast_str_expr(stmt.value, env)
-            if val:
-                env[stmt.targets[0].id] = val
+    env = _ast_collect_str_env(tree)
     for node in ast.walk(tree):
         if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)):
             folded = _eval_ast_str_expr(node, env)
@@ -6353,7 +6507,15 @@ def _is_primary_disallowed_shell(cmd: str, args: Any) -> bool:
     payload = _args_dict(args)
     if payload.get("background"):
         return True
-    return bool(cmd and _PRIMARY_QA_SHELL_RE.search(cmd))
+    if not cmd:
+        return False
+    cands = [str(cmd), _expand_shell_inline_vars(str(cmd))]
+    for ps_cmd in _decode_ps_encoded_commands(str(cmd)):
+        cands.append(ps_cmd)
+        ps_exp = _expand_shell_inline_vars(ps_cmd)
+        if ps_exp != ps_cmd:
+            cands.append(ps_exp)
+    return any(_PRIMARY_QA_SHELL_RE.search(c) for c in cands if c)
 
 
 def _is_coordinator_sleep_poll(cmd: str) -> bool:
