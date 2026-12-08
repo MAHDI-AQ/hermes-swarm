@@ -3889,6 +3889,7 @@ def _record_spawn_dispatch_msg(
         sender_label = (_caller_name(conn, scope_id, sender_session) or "primary").lstrip("@") or "primary"
         concise_obj = _concise_dispatch_objective(objective, limit=160)
         dispatch_body = f"Assigned @{lane_name} ({role_profile}) — {concise_obj}"
+        wake_kw = {"wake_target": False} if "wake_target" in inspect.signature(_bus.post_msg).parameters else {}
         _bus.post_msg(
             conn,
             scope_id,
@@ -3898,6 +3899,7 @@ def _record_spawn_dispatch_msg(
             dispatch_body,
             to_session=target_sess,
             parse_mentions=False,
+            **wake_kw,
         )
         _driver.signal_board_event()
     except Exception:

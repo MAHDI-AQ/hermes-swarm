@@ -743,6 +743,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                     or "owner_pid" not in _schema._cols(conn, "roster")
                     or "board_seq" not in _schema._cols(conn, "messages")
                     or "attachments_json" not in _schema._cols(conn, "messages")
+                    or "wake_exempt" not in _schema._cols(conn, "messages")
                     or "version" not in _schema._cols(conn, "artifacts")
                     or "race_group" not in _schema._cols(conn, "steps")
                     or "watchdog_state_json" not in _schema._cols(conn, "scopes")
@@ -2831,7 +2832,7 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
              *, to_session: str | None = None, channel: str = DEFAULT_CHANNEL, verdict_of_step: int = 0,
              verdict_of_attempt: int = 0, audience: str = "", parse_mentions: bool = True,
              attachments: list[dict[str, Any]] | None = None, reply_to: int = 0, thread_id: str = "",
-             urgency: str = "normal", pin: bool = False) -> MsgRef:
+             urgency: str = "normal", pin: bool = False, wake_target: bool = True) -> MsgRef:
     if kind not in MESSAGE_KINDS:
         raise ValueError(f"kind must be one of {', '.join(MESSAGE_KINDS)}")
     att_list = _normalize_attachments(attachments)
@@ -2850,6 +2851,7 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
     reply_id = max(0, int(reply_to or 0))
     req_thread = (thread_id or "").strip()[:128]
     pinned_int = 1 if pin else 0
+    wake_exempt_int = 0 if wake_target else 1
     def _op() -> tuple[MsgRef, str, str | None, list[dict[str, Any]]]:
         scope = scope_get(conn, scope_id)
         if scope is None:
@@ -2912,11 +2914,11 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
         ).fetchone()
         bseq = int(bseq_row["n"] if bseq_row else 0) + 1
         msg_id = int(conn.execute(
-            "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session, channel, verdict_of_step, verdict_of_attempt, ts, audience, board_seq, attachments_json, reply_to, thread_id, urgency, pinned)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session, channel, verdict_of_step, verdict_of_attempt, ts, audience, board_seq, attachments_json, reply_to, thread_id, urgency, pinned, wake_exempt)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (scope_id, sender_session or "", (sender_name or "")[:128], kind, stored_body, target, chan,
              int(verdict_of_step or 0), int(verdict_of_attempt or 0), now, aud, bseq,
-             json.dumps(local_atts, ensure_ascii=False), reply_id, eff_thread, urg, pinned_int),
+             json.dumps(local_atts, ensure_ascii=False), reply_id, eff_thread, urg, pinned_int, wake_exempt_int),
         ).lastrowid or 0)
         art_producer = sender_session or str(scope.get("owner_session") or "") or "system"
         atts_changed = False
@@ -2975,6 +2977,7 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
             "audience": aud,
             "urgency": urg,
             "pinned": bool(pinned_int),
+            "wake_exempt": bool(wake_exempt_int),
             "reply_to": reply_id,
             "attachments": final_atts,
         },
@@ -3000,7 +3003,7 @@ def unread_mentions_for(conn: sqlite3.Connection, scope_id: str, session_id: str
     ph = ",".join("?" * len(ids))
     cur_row = conn.execute(f"SELECT COALESCE(MAX(last_read), 0) AS n FROM cursors WHERE scope_id=? AND child_session IN ({ph})", (scope_id, *ids)).fetchone()
     floor = max(int(after_seq or 0), int(cur_row["n"]) if cur_row else 0, int(m.get("last_wake_seq") or 0) if m else 0)
-    rows = conn.execute(f"SELECT * FROM messages WHERE scope_id=? AND id>? AND sender_session NOT IN ({ph}) ORDER BY id ASC",
+    rows = conn.execute(f"SELECT * FROM messages WHERE scope_id=? AND id>? AND COALESCE(wake_exempt, 0)=0 AND sender_session NOT IN ({ph}) ORDER BY id ASC",
                         (scope_id, floor, *ids)).fetchall()
     names = _roster_names(conn, scope_id)
     out: list[dict[str, Any]] = []
@@ -3751,6 +3754,7 @@ def roster_promote_spawn(
         if placeholder_session and placeholder_session != child_session:
             conn.execute("UPDATE steps SET child_session=? WHERE scope_id=? AND child_session=?", (child_session, scope_id, placeholder_session))
             conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (child_session, now, scope_id, placeholder_session))
+            conn.execute("UPDATE messages SET to_session=? WHERE scope_id=? AND to_session=?", (child_session, scope_id, placeholder_session))
             for cur_r in conn.execute("SELECT channel, last_read FROM cursors WHERE scope_id=? AND child_session=?", (scope_id, placeholder_session)).fetchall():
                 conn.execute("INSERT INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, ?, ?) ON CONFLICT(scope_id, child_session, channel) DO UPDATE SET last_read=MAX(cursors.last_read, excluded.last_read)",
                              (scope_id, child_session, cur_r["channel"], int(cur_r["last_read"] or 0)))
