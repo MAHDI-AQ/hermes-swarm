@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-version: "9.0.0"
+version: "9.0.1"
 description: "Shared collaboration norms for active multi-agent swarms: self-contained briefs, disjoint file paths, targeted mentions, and clean verification."
 license: MIT
 ---
