@@ -2493,7 +2493,7 @@ try {
     JSON.stringify({ hive36, mentions36 })
   )
 
-  // ── SUITE 8: v11.0.0 Pixel Hermes Girls + Multi-Color Tapering Delta Chips + Honest Workstream + Watchdog Controls ──
+  // ── SUITE 8: v11.0.0 Pixel Hermes Mascots + Multi-Color Tapering Delta Chips + Honest Workstream + Watchdog Controls ──
   const nowV11 = Math.floor(Date.now() / 1000)
   const v11Roles = ['coordinator', 'coder', 'designer', 'breaker', 'verifier', 'secretary', 'chore', 'planner', 'analyst']
   const v11Members = v11Roles.map((role, idx) => {
@@ -2505,7 +2505,7 @@ try {
       child: role,
       scope_id: 'sc-v11-root',
       scope_label: 'Primary',
-      name: `${role}-girl`,
+      name: role,
       role,
       kind: role,
       role_profile: role,
@@ -2553,25 +2553,25 @@ try {
       issue_count: 2,
       has_issues: true,
       members: [
-        { session: 's-v11-coder', name: 'coder-girl', role: 'coder', avatar_role: 'coder', state: 'active', display_state: 'working' },
-        { session: 's-v11-breaker', name: 'breaker-girl', role: 'breaker', avatar_role: 'breaker', state: 'blocked', display_state: 'blocked' },
-        { session: 's-v11-coordinator', name: 'coordinator-girl', role: 'coordinator', avatar_role: 'coordinator', state: 'waiting', display_state: 'waiting' },
-        { session: 's-v11-verifier', name: 'verifier-girl', role: 'verifier', avatar_role: 'verifier', state: 'active', display_state: 'working' }
+        { session: 's-v11-coder', name: 'coder', role: 'coder', avatar_role: 'coder', state: 'active', display_state: 'working' },
+        { session: 's-v11-breaker', name: 'breaker', role: 'breaker', avatar_role: 'breaker', state: 'blocked', display_state: 'blocked' },
+        { session: 's-v11-coordinator', name: 'coordinator', role: 'coordinator', avatar_role: 'coordinator', state: 'waiting', display_state: 'waiting' },
+        { session: 's-v11-verifier', name: 'verifier', role: 'verifier', avatar_role: 'verifier', state: 'active', display_state: 'working' }
       ],
       member_sessions: ['s-v11-coordinator', 's-v11-coder', 's-v11-breaker', 's-v11-verifier', 's-v11-chore', 's-v11-planner']
     },
     {
       id: 'ws-design',
       title: 'Pixel Mascot Studio',
-      description: '24x24 Hermes girl rigs & translucent pills',
+      description: '32x32 Hermes mascot rigs & translucent pills',
       state: 'active',
       done: 1,
       total: 3,
       done_only: 1,
       active_total: 3,
       members: [
-        { session: 's-v11-designer', name: 'designer-girl', role: 'designer', avatar_role: 'designer', state: 'active', display_state: 'working' },
-        { session: 's-v11-secretary', name: 'secretary-girl', role: 'secretary', avatar_role: 'secretary', state: 'active', display_state: 'working' }
+        { session: 's-v11-designer', name: 'designer', role: 'designer', avatar_role: 'designer', state: 'active', display_state: 'working' },
+        { session: 's-v11-secretary', name: 'secretary', role: 'secretary', avatar_role: 'secretary', state: 'active', display_state: 'working' }
       ],
       member_sessions: ['s-v11-designer', 's-v11-secretary']
     }
@@ -2581,7 +2581,7 @@ try {
     const seqNum = 301 + idx
     const isSec = seqNum % 2 === 1
     const sender = isSec ? 's-v11-coder' : 's-v11-designer'
-    const senderName = isSec ? 'coder-girl' : 'designer-girl'
+    const senderName = isSec ? 'coder' : 'designer'
     return {
       db_id: seqNum,
       seq: seqNum,
@@ -2590,7 +2590,7 @@ try {
       sender_session: sender,
       sender_label: senderName,
       to_session: isSec ? 's-v11-coordinator' : 's-v11-secretary',
-      to_label: isSec ? 'coordinator-girl' : 'secretary-girl',
+      to_label: isSec ? 'coordinator' : 'secretary',
       workstream_id: isSec ? 'ws-security' : 'ws-design',
       body: seqNum === 301
         ? 'BOARD_OLDER_SEQ_301 Initial bootstrap dispatch to team.'
@@ -2610,7 +2610,7 @@ try {
       role: i % 2 === 0 ? 'assistant' : 'user',
       ts: nowV11 - (220 - i),
       content: i === 1
-        ? 'OLDER_BATCH_START_ITEM_1 Bootstrap task assigned to coder-girl.'
+        ? 'OLDER_BATCH_START_ITEM_1 Bootstrap task assigned to coder.'
         : i === 45
           ? 'OLDER_BATCH_ITEM_45 First pass verification log saved.'
           : `Turn message #${i}: inspected invariant check ${i}.`
@@ -2710,7 +2710,7 @@ try {
   const v11Tx = {
     's-v11-coder': {
       ok: true,
-      name: 'coder-girl',
+      name: 'coder',
       allItems: v11CoderAllItems,
       head: 145
     }
@@ -2789,7 +2789,7 @@ try {
   const allMembersAfterReset = await page.evaluate(() => {
     const cards = [...document.querySelectorAll('.hsw-member-card')]
     const svgs = [...document.querySelectorAll('.hsw-member-card svg.hsw-avatar-svg')]
-    const crisp = svgs.filter(s => s.getAttribute('viewBox') === '0 0 24 24' && s.getAttribute('shape-rendering') === 'crispEdges').length
+    const crisp = svgs.filter(s => s.getAttribute('viewBox') === '0 0 32 32' && s.getAttribute('shape-rendering') === 'crispEdges').length
     const fgs = new Set(cards.map(c => getComputedStyle(c.querySelector('.hsw-avatar') || c).color).filter(Boolean))
     const liveAvs = [...document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]')]
     const animRunning = liveAvs.filter(av => {
@@ -2807,7 +2807,7 @@ try {
     }
   })
 
-  // Toggle FX Lite -> verify pixel girl animations calm down (data-av-live="0"), then restore Full FX
+  // Toggle FX Lite -> verify pixel mascot animations calm down (data-av-live="0"), then restore Full FX
   await page.locator('.hsw-fx-btn').click()
   await page.waitForTimeout(60)
   const liteAvCheck = await page.evaluate(() => ({
@@ -2818,7 +2818,7 @@ try {
   await page.waitForTimeout(80)
   const restoredAvLive = await page.evaluate(() => document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]').length)
   assertCheck(
-    'v11 Workstream Filter Members jump + 9-role 24x24 pixel mascot girls animate in Full FX and pause cleanly in FX Lite',
+    'v11 Workstream Filter Members jump + 9-role 32x32 pixel mascots animate in Full FX and pause cleanly in FX Lite',
     filteredJumpMembers.onFilter &&
       filteredJumpMembers.visibleMembers > 0 &&
       filteredJumpMembers.visibleMembers < v11Members.length &&
@@ -2884,7 +2884,7 @@ try {
     )
     if (screenshotsDir) {
       await page.waitForTimeout(210)
-      await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v11_pixel_girls_roster.png') })
+      await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v11_mascot_roster.png') })
     }
     return samplingPromise
   })()
@@ -2903,7 +2903,7 @@ try {
   await page.waitForTimeout(350)
 
   // ── SUITE 9: Chronological Sticky-Bottom Members -> Live Session + Inline Diffs + NormToolSig Dedup + Lazy-100 Scroll-Up ──
-  await page.locator('.hsw-member-card', { hasText: 'coder-girl' }).click()
+  await page.locator('.hsw-member-card').filter({ has: page.locator('.hsw-member-name', { hasText: /^@coder$/ }) }).click()
   await page.waitForSelector('.hsw-drawer')
   await page.waitForSelector('.hsw-drawer .hsw-thinking-block')
   await page.waitForSelector('.hsw-drawer .hsw-tool-card-head', { timeout: 5000 })

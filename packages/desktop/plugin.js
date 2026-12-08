@@ -877,7 +877,8 @@ const stateWord = (t, m) => {
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()
 
-// Pixel-Art Hermes Mascot Sprite System (24x24 crispEdges SVG, <5KB)
+// Pixel-Art Hermes Mascot Sprite System (32x32 crispEdges SVG, pure rgb()/rgba(), zero hex)
+const MASCOT_VIEWBOX = '0 0 32 32'
 const _u = s => {
   const n = parseInt(s, 36)
   return [((n >> 10) & 31) * 8.226, ((n >> 5) & 31) * 8.226, (n & 31) * 8.226]
@@ -885,10 +886,12 @@ const _u = s => {
 const _r = (v, a) =>
   a != null ? `rgba(${v[0] | 0},${v[1] | 0},${v[2] | 0},${a})` : `rgb(${v[0] | 0},${v[1] | 0},${v[2] | 0})`
 const _m = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t)
-const _t = (v, k) => _r(_m(v, k > 1 ? [255, 255, 255] : [0, 0, 0], k > 1 ? k - 1 : 1 - k))
+const _hi = (v, t) => _r(_m(v, [255, 252, 236], t))
+const _lo = (v, t) => _r(_m(v, [24, 16, 52], t))
 const _px = (s, y = -1) => {
   const o = []
   const p = y < 0
+  if (!s) return o
   for (const l of s.split('/')) {
     const n = !p && l[1] === '*' ? +l[0] : 1
     const x0 = p ? parseInt(l[1], 36) : 0
@@ -918,49 +921,50 @@ const _e = (s, f) =>
     })
   )
 const PX_L = {
-  desk: _px(
-    '.o4Zo/.oZMmMZ/.oZ2MmZ/.oZM2mZ/.oZMmMZ/.oZ2MmZ/.o4Zo13.3o/2.ozZo13.o3qo/2.z2Zz.o6zo4.oqQq/t6z17t/24T/2*24D',
-    11
-  ),
   body: _px(
-    '9.6o/7.2o2k2B2k2o/6.okh2k2kbBk2o/5.okshhshk2b2ko/5.o7kh2b2ko/5.o2k5Pkd2k2o/3*5.okl6p4ko/5.oklr4pr4ko/4.2o2k2pP3p4ko/3.2okh2k4P2kh2ko/4.3o.2o2wc2o.3o/7.o2U2wU2vo/6.o2U4uU2vo/6.oU6u2vo/7.2o4u2vo',
+    '11.n7on/9.no3kbBBbbkon/8.okkh3kbBBbkkon/7.okkhHhhkkbBBkkhon/6.okkhHHhHHhkbBbkkhon/6.o3khhkhh3kbBd3kon/6.o6kK5kbd3khon/6.oK5kK5kbd3khon/6.oK4kqK4kKkd3khon/6.oK3qPPq3PqqKK3khon/3*6.oK10pqKK4khon/5.noK10pqK5khon/4.nokKprpPq3prrqK5khon/..nohhkKqpP7pqK6khon/.nohhkKKoqppLr3pqKK6khon/..nhhk3Koq5pqKK6khhon/3.nnok3Koq3pqKK6khhon/4.nookKKo4QoKK6khko/6.4o.QppQo7khko/11.oWWpWWo4khko/10.ocWbbWWcoUUkko/10.oUUbdW3U3uo/10.o3UuuUU4uvon/11.oUU8uvvon/3*11.oU9u3von',
     3
   ),
   ..._e(
-    'pa:a9we.we/b92e.2e/i8lp/j8Zg.Zlp|pb:a9we.we/b9ie.ie/ic2p/j8lpZ.gZ|pk:a92p.2p/b92e.2e|glow:a23a/b62a/c3gM.2A/d32Mg2A/e3M2.2A/f3gM.2A/g3M.g2A/gk1a/h63Aa/i62a/k34A3a/l44a|face:97a/a7a/b7a/c82a/d82a/e8a/f82a/g82a|sparkle:1kB/2jACA/3iB3CB/4jACA/5kB|alert:1j3A/2i2AC2A/3i2AC2A/4i5A/5i2AC2A/6j3B|check:1i4A/2h4ACA/3hACAC2A/4h2AC3A/5h6A/6i4B',
+    'desk:m0zSSz/n0zZmmz/o0zZ3mz/p0zZ3mz/q1zZ3mz/r1zZ3mz/s1z4Zz/t1zZZSZSZSZz/u1z9Zz/v0z10Zz|pa:d9een..n3eo/e9weE..Eween/f9ieW..WieIW/g9II3.pIIip/s7qpq/t6pq|pb:d9een..n3eo/e9weE..Eween/f9ieW..WieIW/g9II3.pIIip/r6pq/s7qp/t8g|pk:d93p..5p/e93p..5p/f9eep..p3en/g93p..5p|glow:m4a/n2MgAa/o2gMMa/p2MMga/q3gMAa/r3MMaa/s6aa|face:b8f/c8f/e8f/f8f/g8F/h7Ff/i7Ff/j8Ff/k9Ff/laf/r6Ff/s6Ff|sparkle:1sB/2rACA/3qB3CB/4rACA/5sB/6pA|alert:1q3A/2pAACAA/3pAACAA/4p5A/5pAACAA/6q3B|check:1q4A/2p4ACA/3pACACAA/4pAAC3A/5p6A/6q4B',
     v => _px(v)
   )
 }
-const PX_BASE = Object.fromEntries(
-  'o1mrk2g5h4wapp6hPlw4ro7pe1npwohrcjlnt5ooT83vD39hz2h2Z6jwqms9Qg8g'
-    .match(/.{4}/g)
-    .map(e => [e[0], _r(_u(e.slice(1)))])
-)
-const PX_SP = _e('sparkle:p4ap59pa4|alert:mbufwmp9a|check:4j32rvohq', (v, k) => ({
+const PX_BASE = {
+  ...Object.fromEntries(
+    'o1msn4wbK2g6k42xh87mPp99pp7eqmokQhrlro7pLkvje1mtwpa7WogvEit8cjloz2g5Z5qjSbh0'
+      .match(/.{4}/g)
+      .map(e => [e[0], _r(_u(e.slice(1)))])
+  ),
+  G: _r([226, 244, 255], 0.34)
+}
+const PX_SP = _e('sparkle:p66p82pa3|alert:nyhgpyp98|check:5e83m3ohq', (v, k) => ({
   A: _r(_u(v.slice(0, 3))),
-  B: _r(_u(v.slice(3, 6)), k === 'sparkle' ? 0.68 : null),
+  B: _r(_u(v.slice(3, 6)), k === 'sparkle' ? 0.72 : null),
   C: _r(_u(v.slice(6, 9)))
 }))
 const PX_R = {}
 const PX_RE = []
 const _pc = new Map()
-const PX_SRC = `coordinator;jd0oawp49p47nxp;19X.X.X/29xjXjx/39y3xy;orchestrator
-primary;6mycfzav3jnjp74;1bw/2aXjX/39xX.Xx;owner|authority
-architect;4bc9b28jjewvpa7;1dX/2cxXw/3cyxX/4ej;lead|manager|cto
-coder;kugo4q9dpo4qa7y;6fxX/7fxjx/8fxjx/9fyx;
-designer;jzmo48o3e;19ox2xo/27ox4X2xo/37o5xyo/48o5yo;design|ui|ux|pixel|artist
-verifier;3m57sk710;1dX.X/2cxXj/3b2xX/4eX;verify|tester|qa|review
-auditor;4c08ih7rufp8;992x.2x/a8x2.x2.x/b8x2.x2.x/c92y.2y;audit|forensics|inspector|skeptic
-breaker;j49nylorx;17X7.X/27xX5.Xx/38xy3.yx;fuzzer|red-?team|adversarial
-researcher;56fa5aaynexr;1dj/2dX/3dx/992X.2X/abx;research|investigator
-librarian;cvojellunmmk;5gXx/6fxjx/7gxy/abX;curator|archivist
-briefer;4cy8kb8l8;7gxX/8gyx/bfy/cey/dcjX;brief
-documenter;cyghumhvjmtb;1gw/2fwX/3eXw/4dxj;docs?|readme|writer
-secretary;ihco6vo7s;1cX3.X/2cXx.xX/3c2xj2x/4dy.y;scribe|minutes
-chore;8cpewdexa;1bX3.X/2bxX.Xx/3cxjx;janitor|hygiene|cleanup|steward
-planner;k5ioa1p3e;1cX/2bXjX/3bxwx/4cy;plan|strategist|roadmap|pm
-analyst;8yhdvjbmna67;984x/a8x2A/b8x2A/c84y;analytics|data|metrics
-refinery;icpn9noy1lrdp56;18y3xy2x/28xjw2xjw/38x2j2x2j/487y;merge|integrat`
+const PX_SRC = `coordinator;jd1p4ap2fp48nxq;0eoXo/1boXoXoXo/2boxXjxXo/3coy3xyo/4d3y;orchestrator
+primary;bawmprikfp4aclb;0fj/1dX.X.X/2boXxjxXo/3coyxxyo;owner|authority
+lead;54oe4f9b3m2np64;3jX/4iXjX/5jy/qiXj;supervisor|sub-coordinator
+architect;5tjdzzasfgf2p59;ecxx5.x/g8x..x..x3.x/h9yy4.3y/qijX;manager|cto
+strategist;9p2jgfg73oayexr;2foXo/3eoXjXo/4dy.y.y;strategy
+coder;3lj8lb5en7paf0f;6kXj/cloXXo/dloXjo/eloxjo/floxyo/gloyyo/hkyy/ijj;
+designer;ks2p0aouwn6bp75;0eoy/1ao6Xo/28oXX5xXo/37oX8xo/48oy8xo/5ao7yo;design|ui|ux|pixel|artist
+verifier;4fia7q70z8lwohm;5koXXo/6koXjo/7koxjo/8koyyo/9loy/pejX;verify|tester|qa|review
+auditor;7dfgced3zjmmp3f;d8x8.x/ecxx5.x/g8x..x..x3.x/h9yy4.3y;audit|forensics|inspector|skeptic
+breaker;j3cotroq3n2hp3f;08oX9.Xo/18oxX7.Xxo/29oxX5.Xxo/3aoxy5.yxo/4aoy7.yo;fuzzer|red-?team|adversarial
+researcher;4epb0b7tnexnp74;5jXj/ecxx4.jx/g8x..x..x3.x/h9yy4.3y;research|investigator|scout|explorer
+librarian;ehdmmylrtmoep84;7loXxo/8loxjo/ecxx5.x/g8y..y..y3.y/h9xx4.3x;curator|archivist
+briefer;5xzewvawvghrp67;dloXxo/eloxjo/floyyo/gkj/qhXj;brief
+documenter;c52l3zhunofuha7;0pXXo/1oXXxo/2nXXxo/3mXxxo/4lxxyo/5kxyo/6kyo;docs?|readme|writer
+secretary;j81p15o54o39p87;6loX.Xo/7loxjxo/8loy.yo/pejj;scribe|minutes
+chore;6steydaz6e5wp8x;4jj/5iXjX/6jy/7kx;janitor|hygiene|cleanup|steward
+planner;loop2noyzox6p8y;47oX.Xo/57oxjxo/67oy.yo;plan|roadmap|pm
+analyst;4d2cin8jjdbzp64;df3Xj/ef3G.x/gex3.x/hf3y;analytics|data|metrics
+refinery;j9hp1noxznd4bsv;4bo3Xo.o3Xo/5aoxjGxooxjGxo/6bo3yo.o3yo;merge|integrat`
 PX_SRC.split('\n').forEach(l => {
   const [r, p, a, al] = l.split(';')
   PX_R[r] = p
@@ -977,31 +981,32 @@ const getAvatarPalette = role => {
   const jw = s.length > 12 ? _u(s.slice(12, 15)) : [255, 232, 148]
   const c = {
     ...PX_BASE,
-    s: _r(_m([158, 174, 224], m, 0.25)),
-    l: _r(_m([252, 224, 204], m, 0.28)),
-    i: _r(_m([36, 44, 82], m, 0.42)),
-    m: _r(_m([14, 18, 28], m, 0.22)),
+    H: _r(_m([154, 174, 232], m, 0.24)),
+    i: _lo(m, 0.42),
+    I: _hi(m, 0.14),
+    m: _r(_m([16, 22, 40], m, 0.28)),
     M: _r(m),
-    g: _t(m, 1.52),
-    a: _r(m, 0.17),
-    A: _r(m, 0.34),
+    g: _hi(m, 0.68),
+    a: _r(m, 0.14),
+    A: _r(m, 0.32),
+    f: _r(m, 0.19),
+    F: _r(_m(m, [255, 252, 240], 0.48), 0.36),
     j: _r(jw)
   }
   for (const [k, K, d, v, hi, lo] of [
-    ['b', 'B', 'd', h, 1.38, 0.62],
-    ['u', 'U', 'v', w, 1.28, 0.64],
-    ['x', 'X', 'y', ac, 1.38, 0.58]
+    ['b', 'B', 'd', h, 0.44, 0.4],
+    ['u', 'U', 'v', w, 0.34, 0.38],
+    ['x', 'X', 'y', ac, 0.42, 0.42]
   ]) {
     c[k] = _r(v)
-    c[K] = _t(v, hi)
-    c[d] = _t(v, lo)
+    c[K] = _hi(v, hi)
+    c[d] = _lo(v, lo)
   }
-  return _pc.set(role, { bg: _r(m, 0.14), bd: _r(m, 0.34), aura: _r(m, 0.28), fg: _r(h), c }).get(role)
+  return _pc.set(role, { bg: _r(m, 0.14), bd: _r(m, 0.36), aura: _r(m, 0.28), fg: _r(h), c }).get(role)
 }
 const normalizeAvatarRole = (explicit, roleProfile, name) => {
   const r = String(explicit || '').toLowerCase().trim()
   if (PX_R[r]) return r
-  if (r === 'lead') return 'architect'
   const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase()
   for (const [k, re] of PX_RE) if (re.test(combined)) return k
   return 'coder'
@@ -1034,14 +1039,15 @@ const splitGoalFallback = goalText => {
 
 // ── shared animated pixel-art Hermes mascot avatars ─────────────────────
 
-const _pxR = (rs, c) => rs.map((r, i) => jsx('rect', { x: r[0], y: r[1], width: r[2], height: r[3], fill: c[r[4]] }, i))
-const _pxG = (id, rs, c) => jsx('g', { 'data-px-layer': id, children: _pxR(rs, c) }, id)
+const _pxR = (rs, c, kp = 'r') =>
+  rs.map((r, i) => jsx('rect', { x: r[0], y: r[1], width: r[2], height: r[3], fill: c[r[4]] }, `${kp}${i}`))
+const _pxG = (id, rs, c) => jsx('g', { 'data-px-layer': id, children: _pxR(rs, c, id) }, id)
 const RoleAvatarGlyph = memo(({ role, svgRef, animState = 'idle', pal }) => {
   const p = pal || getAvatarPalette(role)
   const st = { thinking: 'sparkle', blocked: 'alert', done: 'check' }[animState]
   return jsxs('svg', {
     ref: svgRef,
-    viewBox: '0 0 24 24',
+    viewBox: MASCOT_VIEWBOX,
     width: '100%',
     height: '100%',
     shapeRendering: 'crispEdges',
@@ -1054,10 +1060,11 @@ const RoleAvatarGlyph = memo(({ role, svgRef, animState = 'idle', pal }) => {
         {
           'data-px-layer': 'body-rig',
           children: [
-            ..._pxR(PX_L[role] ? [...PX_L.body, ...PX_L[role]] : PX_L.body, p.c),
+            ..._pxR(PX_L.body, p.c, 'b'),
             _pxG('pose-a', PX_L.pa, p.c),
             _pxG('pose-b', PX_L.pb, p.c),
-            _pxG('pose-blink', PX_L.pk, p.c)
+            _pxG('pose-blink', PX_L.pk, p.c),
+            ...(PX_L[role] ? _pxR(PX_L[role], p.c, 'a') : [])
           ]
         },
         'body-rig'
@@ -12755,7 +12762,7 @@ const CSS = `
 .hsw-avatar-svg{position:relative;z-index:2;width:100%;height:100%;display:block;overflow:visible;image-rendering:pixelated}
 .hsw-av-aura{position:absolute;inset:-2px;z-index:1;pointer-events:none;border-radius:inherit;opacity:0;background:radial-gradient(circle at 58% 62%,color-mix(in srgb,currentColor 38%,transparent) 0%,transparent 72%)}
 .hsw-avatar[data-av-live="1"] .hsw-av-aura,.hsw-avatar[data-av-live="1"] [data-px-layer="body-rig"],.hsw-avatar[data-av-live="1"] [data-px-layer="screen-glow"]{will-change:transform,opacity}
-.hsw-avatar [data-px-layer="body-rig"]{transform-box:view-box;transform-origin:12px 20px}
+.hsw-avatar [data-px-layer="body-rig"]{transform-box:view-box;transform-origin:16px 26px}
 .hsw-avatar [data-px-layer="fx-sparkle"],.hsw-avatar [data-px-layer="fx-alert"],.hsw-avatar [data-px-layer="fx-check"]{transform-box:fill-box;transform-origin:center center;opacity:0}
 .hsw-avatar [data-px-layer="pose-b"],.hsw-avatar [data-px-layer="pose-blink"]{opacity:0}
 .hsw-avatar[data-av-state="working"] [data-px-layer="screen-glow"]{opacity:.88}
