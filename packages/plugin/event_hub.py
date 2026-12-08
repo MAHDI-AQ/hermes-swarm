@@ -101,20 +101,52 @@ def _enqueue_coalesced(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -
         pass
 
 
+def _resolve_lineage_owner(root_swarm_id: str = "", scope_id: str = "", session_id: str = "") -> str:
+    """Best-effort read-only owner lookup from session_lineage.db; never creates files."""
+    if not (root_swarm_id or scope_id or session_id):
+        return ""
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        fn = getattr(mod, "lineage_resolve", None)
+        if callable(fn) and getattr(mod, "__name__", "").endswith(("bus", "hermes_swarm_bus")):
+            try:
+                route = fn(session_id=session_id, scope_id=root_swarm_id or scope_id)
+                if isinstance(route, dict) and route.get("root_owner_session"):
+                    return str(route["root_owner_session"]).strip()
+            except Exception:
+                pass
+    return ""
+
+
 def _broadcast_desktop(event_type: str, payload: dict[str, Any]) -> None:
     try:
         pe = sys.modules.get("hermes_cli.plugin_events")
         if pe is None:
             import hermes_cli.plugin_events as pe
-        fn = getattr(pe, "broadcast_plugin_event", None)
-        if not callable(fn):
+        owner_sess = str(
+            payload.get("root_owner_session") or payload.get("owner_session") or ""
+        ).strip()
+        emit_fn = getattr(pe, "emit_plugin_session_event", None)
+        bcast_fn = getattr(pe, "broadcast_plugin_event", None)
+        in_gateway = "tui_gateway.server" in sys.modules
+        is_bcast_mock = callable(bcast_fn) and getattr(bcast_fn, "__module__", "") != "hermes_cli.plugin_events"
+
+        if owner_sess and callable(emit_fn):
+            is_emit_mock = getattr(emit_fn, "__module__", "") != "hermes_cli.plugin_events"
+            if is_emit_mock or in_gateway:
+                emit_fn("hermes-swarm", owner_sess, event_type, payload)
             return
-        # Avoid noisy tracebacks when running outside Gateway (e.g. standalone pytest without tui_gateway/pm)
-        # while still honoring any test monkeypatch of broadcast_plugin_event.
-        is_monkeypatched = getattr(fn, "__module__", "") != "hermes_cli.plugin_events"
-        if not is_monkeypatched and "tui_gateway.server" not in sys.modules:
+
+        # Never globally broadcast session/swarm events when session-scoped emit_plugin_session_event exists,
+        # unless a unit test explicitly monkeypatched broadcast_plugin_event without emit_plugin_session_event.
+        if callable(emit_fn) and (owner_sess or payload.get("root_swarm_id") or payload.get("scope_id")):
+            if is_bcast_mock:
+                bcast_fn("hermes-swarm", event_type, payload)
             return
-        fn("hermes-swarm", event_type, payload)
+
+        if callable(bcast_fn) and (is_bcast_mock or in_gateway):
+            bcast_fn("hermes-swarm", event_type, payload)
     except Exception:
         pass
 
@@ -130,6 +162,8 @@ class EventHub:
         self._stream_gen: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._stream_seq: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._stream_cleared: set[str] = set()
+        self._root_owners: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._sess_owners: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._subs: dict[str, tuple[str | None, asyncio.Queue[dict[str, Any]], asyncio.AbstractEventLoop | None]] = {}
         self._sync_subs: dict[str, tuple[str | None, threading.Event]] = {}
         self._bridge_queue: list[dict[str, Any]] = []
@@ -463,6 +497,7 @@ class EventHub:
         root_swarm_id: str = "",
         scope_id: str = "",
         session_id: str = "",
+        root_owner_session: str = "",
         payload: dict[str, Any] | None = None,
     ) -> int:
         """Increment monotonic revs, notify WS/SSE subscribers, and enqueue non-blocking Desktop bridge."""
@@ -473,9 +508,35 @@ class EventHub:
         now = time.time()
         now_mono = time.monotonic()
         raw_payload = dict(payload or {})
+        owner_key = str(
+            root_owner_session
+            or raw_payload.get("root_owner_session")
+            or raw_payload.get("owner_session")
+            or ""
+        ).strip()
+        if not owner_key:
+            with self._lock:
+                owner_key = (
+                    (self._root_owners.get(root_key) if root_key else "")
+                    or (self._sess_owners.get(sess_key) if sess_key else "")
+                    or ""
+                )
+        if not owner_key:
+            owner_key = _resolve_lineage_owner(root_key, scope_key, sess_key)
         is_stream_ev = safe_type in _STREAM_OR_TOOL_EVENTS
 
         with self._lock:
+            if owner_key:
+                if root_key:
+                    self._root_owners[root_key] = owner_key
+                    self._root_owners.move_to_end(root_key)
+                    while len(self._root_owners) > 512:
+                        self._root_owners.popitem(last=False)
+                if sess_key:
+                    self._sess_owners[sess_key] = owner_key
+                    self._sess_owners.move_to_end(sess_key)
+                    while len(self._sess_owners) > 1024:
+                        self._sess_owners.popitem(last=False)
             self._rev += 1
             rev = self._rev
             if root_key:
@@ -543,6 +604,10 @@ class EventHub:
                     "ts": now,
                 }
             )
+            if owner_key:
+                event_obj["root_owner_session"] = owner_key
+                if not str(event_obj.get("owner_session") or "").strip():
+                    event_obj["owner_session"] = owner_key
             if is_stream_ev:
                 event_obj["stream_gen"] = int(sess_gen)
                 event_obj["seq"] = int(stream_seq if sess_key else rev)

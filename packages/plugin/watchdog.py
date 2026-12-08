@@ -171,18 +171,29 @@ def get_status() -> dict[str, Any]:
         }
 
 
-def _emit_hub_event(scope_id: str, root_swarm_id: str, session_id: str, action: dict[str, Any]) -> None:
+def _emit_hub_event(
+    scope_id: str,
+    root_swarm_id: str,
+    session_id: str,
+    action: dict[str, Any],
+    *,
+    root_owner_session: str = "",
+) -> None:
     try:
         eh = _event_hub()
         hub = getattr(eh, "EVENT_HUB", None) if eh is not None else None
         if hub is not None and callable(getattr(hub, "publish", None)):
-            hub.publish(
-                "watchdog.action",
-                root_swarm_id=str(root_swarm_id or scope_id),
-                scope_id=str(scope_id),
-                session_id=str(session_id or ""),
-                payload=dict(action),
-            )
+            pub_kw: dict[str, Any] = {
+                "root_swarm_id": str(root_swarm_id or scope_id),
+                "scope_id": str(scope_id),
+                "session_id": str(session_id or ""),
+                "payload": dict(action),
+            }
+            if root_owner_session:
+                with contextlib.suppress(Exception):
+                    if "root_owner_session" in inspect.signature(hub.publish).parameters:
+                        pub_kw["root_owner_session"] = str(root_owner_session)
+            hub.publish("watchdog.action", **pub_kw)
     except Exception as exc:
         _log.debug("watchdog event publish skipped: %s", exc)
 
@@ -678,7 +689,7 @@ def _dispatch_with_ladder(
                     "tier": "human",
                     "message_id": esc_mid,
                 }
-                _emit_hub_event(scope_id, root_id, root_owner, act)
+                _emit_hub_event(scope_id, root_id, root_owner, act, root_owner_session=root_owner)
                 return act, False
             return None, True
 
@@ -707,7 +718,7 @@ def _dispatch_with_ladder(
                     "step_id": int(step_id or 0),
                     "result": res,
                 }
-                _emit_hub_event(scope_id, root_id, cur_target, act)
+                _emit_hub_event(scope_id, root_id, cur_target, act, root_owner_session=root_owner)
                 return act, False
 
             if count < MAX_NUDGES_PER_TARGET:
@@ -730,7 +741,7 @@ def _dispatch_with_ladder(
                     "step_id": int(step_id or 0),
                     "result": res,
                 }
-                _emit_hub_event(scope_id, root_id, cur_target, act)
+                _emit_hub_event(scope_id, root_id, cur_target, act, root_owner_session=root_owner)
                 return act, False
 
             if (now_ts - last_ts) < NUDGE_BACKOFF_2_TO_ESC_S:
@@ -885,7 +896,7 @@ def _run_scope(
                     "recovered_steps": recovered_steps,
                     "target_session": "",
                 }
-                _emit_hub_event(scope_id, root_id, cs, z_act)
+                _emit_hub_event(scope_id, root_id, cs, z_act, root_owner_session=root_owner)
                 actions.append(z_act)
         # Re-read steps/roster after S1 so subsequent rules see updated state cleanly.
         steps = b.step_list(conn, scope_id)
@@ -1260,31 +1271,71 @@ def run_once(
     return all_actions
 
 
-def _sweep_once_from_disk(local_stop: threading.Event | None = None) -> None:
+def _sweep_once_from_disk(
+    local_stop: threading.Event | None = None,
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]] | None:
     if _STOP_EVENT.is_set() or (local_stop is not None and local_stop.is_set()):
-        return
+        return None
     b = _bus()
     if b is None:
-        return
-    db_file = b.db_path()
-    if not db_file or not os.path.isfile(db_file) or not b.has_open_scopes(db_file):
-        return
-    if not _SWEEP_LOCK.acquire(blocking=False):
-        return
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = b.connect(db_file, pooled=False)
-        run_once(conn, ctx=_get_ctx())
-    except Exception as exc:
-        with _STATE_LOCK:
-            _STATS["last_error"] = str(exc)
-        _log.debug("watchdog sweep error: %s", exc)
-    finally:
-        if conn is not None:
+        return None
+    targets: list[str] = []
+    if db_path is not None and str(os.fspath(db_path)).strip():
+        cand = str(os.fspath(db_path)).strip()
+        if os.path.isfile(cand) and b.has_open_scopes(cand):
+            targets.append(cand)
+    else:
+        seen_targets: set[str] = set()
+        lineage_fn = getattr(b, "lineage_active_roots", None)
+        if callable(lineage_fn):
             try:
-                conn.close()
-            except Exception:
-                pass
+                for entry in lineage_fn(state="open"):
+                    p = str((entry or {}).get("db_path") or "").strip()
+                    if not p or not os.path.isfile(p):
+                        continue
+                    norm_p = os.path.normcase(os.path.abspath(p))
+                    if norm_p not in seen_targets and b.has_open_scopes(p):
+                        seen_targets.add(norm_p)
+                        targets.append(p)
+            except Exception as exc:
+                _log.debug("watchdog lineage_active_roots failed: %s", exc)
+        # Preserve explicit override / test-monkeypatched single-DB sweeps while ignoring stale legacy swarm_bus.db.
+        env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+        db_fn = getattr(b, "db_path", None)
+        is_patched = callable(db_fn) and getattr(db_fn, "__module__", "") != getattr(b, "__name__", "")
+        ov_cand = env_ov or (str(db_fn()) if is_patched else "")
+        if ov_cand and os.path.isfile(ov_cand) and b.has_open_scopes(ov_cand):
+            norm_ov = os.path.normcase(os.path.abspath(ov_cand))
+            if norm_ov not in seen_targets:
+                seen_targets.add(norm_ov)
+                targets.append(ov_cand)
+    if not targets:
+        return None
+    if not _SWEEP_LOCK.acquire(blocking=False):
+        return None
+    all_actions: list[dict[str, Any]] = []
+    try:
+        for target_db in targets:
+            if _STOP_EVENT.is_set() or (local_stop is not None and local_stop.is_set()):
+                break
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = b.connect(target_db, pooled=False)
+                all_actions.extend(run_once(conn, ctx=_get_ctx()) or [])
+            except Exception as exc:
+                with _STATE_LOCK:
+                    _STATS["last_error"] = str(exc)
+                _log.debug("watchdog sweep error (%s): %s", target_db, exc)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return all_actions
+    finally:
         _SWEEP_LOCK.release()
 
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sqlite3
 import subprocess
 import time
@@ -402,9 +403,18 @@ def test_wave2_leaf_bus_tamper_blocked_while_ro_select_allowed(env):
             assert blk is not None and blk.get("action") == "block"
             assert "Direct mutation of swarm_bus.db" in blk["message"]
 
-    # Read-only ?mode=ro SELECT inspection remains allowed
+    # v13: Raw ?mode=ro sqlite3 inspection of swarm_bus.db is blocked across ALL sessions, while normal workspace .db remains allowed
     ro_cmd = 'python -c "import sqlite3; c=sqlite3.connect(\'file:swarm_bus.db?mode=ro\', uri=True); print(c.execute(\'SELECT COUNT(*) FROM steps\').fetchone())"'
-    assert init._on_pre_tool_call(tool_name="terminal", args={"command": ro_cmd}, session_id="coder_1") is None
+    blk_ro = init._on_pre_tool_call(tool_name="terminal", args={"command": ro_cmd}, session_id="coder_1")
+    assert blk_ro is not None and blk_ro.get("action") == "block"
+    assert "swarm_bus.db" in blk_ro["message"]
+
+    ws_dir = Path(env[0]).parent.parent.parent / "workspace"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    app_db = ws_dir / "app.db"
+    sqlite3.connect(str(app_db)).close()
+    ws_ro_cmd = f'python -c "import sqlite3; c=sqlite3.connect(\'file:{app_db.as_posix()}?mode=ro\', uri=True); print(c.execute(\'SELECT 1\').fetchone())"'
+    assert init._on_pre_tool_call(tool_name="terminal", args={"command": ws_ro_cmd}, session_id="coder_1") is None
 
 
 def test_wave3_norm_cmd_quote_insensitive_gate_eval(env):

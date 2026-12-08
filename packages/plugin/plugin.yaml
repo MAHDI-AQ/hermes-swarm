@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "12.0.0"
-description: "Persistent-teammate multi-agent orchestration for Hermes (dormant unless /swarm or multi-agent teamwork is requested): self-contained lanes, mention-based wakes, shared blackboard, artifacts, reviews, and live telemetry across 9 flat hive_* tools."
+version: "13.0.0"
+description: "Dynamic, session-bound multi-agent orchestration for Hermes across software, research, planning, design, writing, and ops: stays dormant on simple single-step work and activates cleanly on demand (via natural complexity or /swarm) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone

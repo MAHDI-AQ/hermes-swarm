@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -22,6 +24,7 @@ import re
 import sqlite3
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +64,7 @@ _ARTIFACT_MAX_TEXT_BYTES = 2 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _BLOB_URI_RE = re.compile(r"^swarm-blob://([^/]+)/([0-9a-fA-F]{64})(?:[/?#].*)?$")
 _OWNER_SESSION_ALIASES = frozenset({"primary", "owner", "user", "human"})
+_GENERIC_VIEWER_ALIASES = _OWNER_SESSION_ALIASES | frozenset({"all"})
 
 
 def _data_dir() -> Path:
@@ -166,6 +170,51 @@ def _open_ro(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _configured_default_bus_db() -> Path:
+    return _data_dir() / "swarm_bus.db"
+
+
+def _is_explicit_db_override() -> bool:
+    if os.environ.get("HERMES_SWARM_DB_PATH", "").strip():
+        return True
+    try:
+        return _bus_db().resolve() != _configured_default_bus_db().resolve()
+    except Exception:
+        return True
+
+
+def _resolve_viewer_db(
+    viewer_aliases: tuple[str, ...] | list[str] | set[str],
+    *,
+    swarm_ref: str = "",
+) -> tuple[Path | None, str, bool]:
+    """Resolve ``(db_file, root_owner_session, is_legacy)`` safely without creating files."""
+    configured = _bus_db()
+    if _is_explicit_db_override():
+        return (configured if configured.is_file() else None), "", True
+    try:
+        bus_mod = _bus_module()
+    except Exception:
+        bus_mod = None
+    lin_fn = getattr(bus_mod, "lineage_resolve", None) if bus_mod is not None else None
+    ref = (swarm_ref or "").strip()
+    if callable(lin_fn):
+        for alias in viewer_aliases:
+            a = str(alias or "").strip()
+            if not a:
+                continue
+            route = lin_fn(a, scope_id=ref, base_db_path=configured) if ref else None
+            if route is None:
+                route = lin_fn(a, base_db_path=configured)
+            if isinstance(route, dict) and route.get("db_path"):
+                cand = Path(route["db_path"])
+                if cand.is_file():
+                    return cand, str(route.get("root_owner_session") or ""), False
+    if configured.is_file():
+        return configured, "", True
+    return None, "", True
+
+
 def _open_bus() -> sqlite3.Connection:
     return _open_ro(_bus_db())
 
@@ -174,9 +223,8 @@ def _open_state() -> sqlite3.Connection:
     return _open_ro(_state_db())
 
 
-def _open_bus_rw() -> sqlite3.Connection:
-    """Open swarm_bus.db read/write via ``bus.connect(..., pooled=False)`` for transient HTTP writes."""
-    path = _bus_db()
+def _open_bus_rw_path(path: Path) -> sqlite3.Connection:
+    """Open resolved bus DB read/write via ``bus.connect(..., pooled=False)``."""
     bus_mod = _bus_module()
     connect_fn = getattr(bus_mod, "connect", None)
     if callable(connect_fn):
@@ -190,6 +238,11 @@ def _open_bus_rw() -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def _open_bus_rw() -> sqlite3.Connection:
+    """Open swarm_bus.db read/write via ``bus.connect(..., pooled=False)`` for transient HTTP writes."""
+    return _open_bus_rw_path(_bus_db())
 
 
 def _header_value(headers: Any, name: str) -> str:
@@ -238,16 +291,93 @@ def _authenticated_session(request: Any) -> str:
     return ""
 
 
+def _query_param(request: Any, name: str) -> str:
+    if request is None:
+        return ""
+    qp = getattr(request, "query_params", None)
+    if qp is None:
+        return ""
+    try:
+        val = qp.get(name)
+        return str(val).strip() if val else ""
+    except Exception:
+        return ""
+
+
+def _verify_viewer_token(request: Any, effective_viewer: str) -> str:
+    """Validate optional ``X-Swarm-Viewer-Token`` / authenticated token against env or request state."""
+    headers = getattr(request, "headers", None) if request is not None else None
+    provided = _header_value(headers, "x-swarm-viewer-token") or _query_param(request, "viewer_token")
+    state = getattr(request, "state", None) if request is not None else None
+    expected_state = getattr(state, "swarm_viewer_token", None) if state is not None else None
+    expected_env = os.environ.get("HERMES_SWARM_VIEWER_TOKEN", "").strip()
+    secret = os.environ.get("HERMES_SWARM_VIEWER_SECRET", "").strip()
+
+    if isinstance(expected_state, str) and expected_state.strip():
+        if not provided or not hmac.compare_digest(provided, expected_state.strip()):
+            return "invalid viewer token"
+        return ""
+    if expected_env:
+        if not provided or not hmac.compare_digest(provided, expected_env):
+            return "invalid viewer token"
+        return ""
+    if secret:
+        if not provided:
+            return "viewer token is required"
+        expected_sig = hmac.new(
+            secret.encode("utf-8"),
+            effective_viewer.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        ok_sig = (
+            hmac.compare_digest(provided.lower(), expected_sig)
+            or hmac.compare_digest(provided, f"{effective_viewer}:{expected_sig}")
+        )
+        return "" if ok_sig else "invalid viewer token"
+    if provided:
+        if ":" in provided:
+            tok_sess = provided.split(":", 1)[0].strip()
+            if tok_sess and tok_sess != effective_viewer:
+                return "viewer token mismatch"
+        else:
+            return "invalid viewer token"
+    return ""
+
+
+def _same_lineage_owner(sess_a: str, sess_b: str) -> bool:
+    if not sess_a or not sess_b:
+        return False
+    if sess_a == sess_b:
+        return True
+    try:
+        bus_mod = _bus_module()
+    except Exception:
+        return False
+    lin_fn = getattr(bus_mod, "lineage_resolve", None)
+    if not callable(lin_fn):
+        return False
+    configured = _bus_db()
+    ra = lin_fn(sess_a, base_db_path=configured)
+    rb = lin_fn(sess_b, base_db_path=configured)
+    if not isinstance(ra, dict) or not isinstance(rb, dict):
+        return False
+    oa = str(ra.get("root_owner_session") or "").strip()
+    ob = str(rb.get("root_owner_session") or "").strip()
+    return bool(oa and oa == ob)
+
+
 def _resolve_viewer(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
     """Return ``(effective_viewer, error_reason, is_mismatch)``.
 
     Never trusts a spoofed ``?viewer=`` over an authenticated session from
-    Hermes request context/headers, and rejects empty/malformed viewers.
+    Hermes request context/headers, and rejects empty/generic/malformed viewers.
     """
     claimed = str(claimed_viewer or "").strip()
     auth_session = _authenticated_session(request)
 
     if auth_session:
+        if auth_session.lower() in _GENERIC_VIEWER_ALIASES or len(auth_session) > _VIEWER_MAX_CHARS or any(ord(ch) < 32 for ch in auth_session):
+            return "", "invalid authenticated session identifier", True
         if claimed and claimed != auth_session:
             return "", "viewer mismatch with authenticated session", True
         effective = auth_session
@@ -258,7 +388,33 @@ def _resolve_viewer(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
         return "", "viewer is required", False
     if len(effective) > _VIEWER_MAX_CHARS or any(ord(ch) < 32 for ch in effective):
         return "", "invalid viewer identifier", True
+    if effective.lower() in _GENERIC_VIEWER_ALIASES:
+        return "", "viewer must be a concrete session id", True
+    tok_err = _verify_viewer_token(request, effective)
+    if tok_err:
+        return "", tok_err, True
     return effective, "", False
+
+
+def _resolve_viewer_and_aliases(
+    request: Any,
+    claimed_viewer: str,
+    stored_session: str = "",
+) -> tuple[str, tuple[str, ...], str, bool]:
+    eff_viewer, err, mismatch = _resolve_viewer(request, claimed_viewer)
+    if err:
+        return "", (), err, mismatch
+    stored = str(stored_session or "").strip()
+    if stored:
+        if len(stored) > _VIEWER_MAX_CHARS or any(ord(ch) < 32 for ch in stored):
+            return "", (), "invalid stored_session identifier", True
+        if stored.lower() in _GENERIC_VIEWER_ALIASES:
+            return "", (), "stored_session must be a concrete session id", True
+        auth_session = _authenticated_session(request)
+        if auth_session and stored != auth_session and not _same_lineage_owner(auth_session, stored):
+            return "", (), "stored_session mismatch with authenticated session", True
+    aliases = tuple(dict.fromkeys(x for x in (eff_viewer, stored) if x))
+    return eff_viewer, aliases, "", False
 
 
 _TELEMETRY_SQL_USAGE = """
@@ -416,8 +572,8 @@ def _add_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
     dst["cacheHitRate"] = (int(dst["cached"]) / denom) if denom else 0.0
 
 
-def _read_live_telemetry() -> dict[str, Any]:
-    """Read ``__init__.get_live_telemetry()`` from all loaded plugin instances in-process."""
+def _read_live_telemetry(root_id: str = "") -> dict[str, Any]:
+    """Read ``__init__.get_live_telemetry(root_swarm_id=...)`` from all loaded plugin instances in-process."""
     merged_scopes: dict[str, dict[str, Any]] = {}
     merged_sessions: dict[str, dict[str, Any]] = {}
     seen_stores: set[int] = set()
@@ -436,7 +592,8 @@ def _read_live_telemetry() -> dict[str, Any]:
                 continue
             seen_stores.add(id(store))
         try:
-            res = fn()
+            sig = inspect.signature(fn).parameters
+            res = fn(root_swarm_id=root_id) if "root_swarm_id" in sig else fn()
         except Exception:
             continue
         if not isinstance(res, dict):
@@ -463,7 +620,7 @@ def _telemetry_for_conn(
     eff_viewer: str,
     scope_id: str = "",
 ) -> dict[str, Any]:
-    live_data = _read_live_telemetry()
+    live_data = _read_live_telemetry(root_id)
     scope_rows = list(
         bus.execute(
             "SELECT scope_id, parent_scope_id, scope_path, depth, owner_session, tier, state "
@@ -638,19 +795,20 @@ def _telemetry_for_conn(
 
 
 @router.get("/telemetry")
-def telemetry(viewer: str = "", scope_id: str = "", request: Request = None) -> dict[str, Any]:
+def telemetry(viewer: str = "", scope_id: str = "", stored_session: str = "", request: Request = None) -> dict[str, Any]:
     """Recursive per-``scope_id`` token & cost telemetry merging ``state.db`` and live hooks."""
-    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
         return {"ok": False, "error": err}
 
-    bus_path, state_path = _bus_db(), _state_db()
-    if not bus_path.exists():
-        return {"ok": False, "error": f"telemetry unavailable: {bus_path.name} not found"}
+    bus_path, _, _ = _resolve_viewer_db(aliases)
+    state_path = _state_db()
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "telemetry unavailable: swarm_bus.db not found"}
 
     state = None
     try:
-        bus = _open_bus()
+        bus = _open_ro(bus_path)
         if state_path.exists():
             state = _open_state()
     except sqlite3.Error as exc:
@@ -658,7 +816,7 @@ def telemetry(viewer: str = "", scope_id: str = "", request: Request = None) -> 
 
     try:
         board = _board_state()
-        root_id = board.resolve_room(bus, "", eff_viewer)
+        root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
         if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
         return _telemetry_for_conn(
@@ -689,14 +847,17 @@ def state(
     owner: str = "",
     board_before: int = 0,
     board_limit: int = 100,
+    stored_session: str = "",
     request: Request = None,
 ) -> dict[str, Any]:
     """Read-only v7.0 board payload for the authenticated viewer's swarm and scope."""
     board = _board_state()
-    eff_viewer, err, mismatch = _resolve_viewer(request, viewer)
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
         return board.refused(err) if mismatch else board.no_room("")
-    if not _bus_db().exists():
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
         return {
             "ok": False,
             "v": board.API_VERSION,
@@ -706,18 +867,20 @@ def state(
         }
 
     try:
-        conn = _open_bus()
+        conn = _open_ro(bus_path)
     except Exception as exc:
         return {"ok": False, "error": f"bus unavailable: {exc}"}
     try:
         payload, _ = board.payload_for(
             conn,
-            swarm_ref=(swarm or "").strip(),
+            swarm_ref=ref,
             viewer=eff_viewer,
             scope_id=(scope_id or "").strip(),
             owner=(owner or "").strip().lower() in ("1", "true", "yes"),
             board_before=max(0, int(board_before or 0)),
             board_limit=max(1, min(int(board_limit or 100), 500)),
+            stored_session=stored_session,
+            viewer_aliases=aliases,
         )
         return payload
     except Exception as exc:
@@ -775,22 +938,77 @@ def _live_stream_for_member(board: Any, session_ids: tuple[str, ...], life: str 
     return None
 
 
-def _sse_poll_snapshot(board: Any, ref: str, eff_viewer: str) -> tuple[str | None, dict[str, Any] | None]:
-    if not _bus_db().exists():
-        return None, None
+def _hub_event_matches_viewer(
+    ev: dict[str, Any],
+    *,
+    last_room: str,
+    viewer_aliases: set[str],
+    watched_aliases: set[str] | None = None,
+) -> bool:
+    """Strictly match an EventHub item to this socket/SSE viewer or bound room."""
+    ev_root = str(ev.get("root_swarm_id") or "").strip()
+    ev_owner = str(ev.get("root_owner_session") or ev.get("owner_session") or "").strip()
+    ev_sess = str(ev.get("session_id") or "").strip()
+    if last_room:
+        if ev_root:
+            return ev_root == last_room
+        if ev_owner:
+            return ev_owner in viewer_aliases
+        if watched_aliases and ev_sess in watched_aliases:
+            return True
+        return bool(ev_sess and ev_sess in viewer_aliases)
+    if ev_owner:
+        return ev_owner in viewer_aliases
+    return bool(ev_sess and ev_sess in viewer_aliases)
+
+
+def _ws_origin_allowed(websocket: Any) -> bool:
+    """Reject cross-site browser WebSocket handshakes; allow native, Desktop, and loopback origins."""
+    headers = getattr(websocket, "headers", None)
+    origin = _header_value(headers, "origin")
+    if not origin:
+        return True
+    low = origin.lower().strip()
+    if low == "null":
+        return True
+    parsed = urllib.parse.urlsplit(low)
+    scheme = parsed.scheme
+    host = (parsed.hostname or "").strip("[]").lower()
+    if scheme in ("app", "file", "tauri", "capacitor", "vscode-webview"):
+        return True
+    if scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    extra = os.environ.get("HERMES_SWARM_ALLOWED_ORIGINS", "").strip()
+    if extra:
+        allowed = {x.strip().lower().rstrip("/") for x in extra.split(",") if x.strip()}
+        if low.rstrip("/") in allowed:
+            return True
+    return False
+
+
+def _sse_poll_snapshot(
+    board: Any,
+    ref: str,
+    eff_viewer: str,
+    viewer_aliases: tuple[str, ...] = (),
+) -> tuple[str | None, dict[str, Any] | None, str]:
+    aliases = viewer_aliases or ((eff_viewer,) if eff_viewer else ())
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return None, None, ""
     conn = None
     try:
         live_rev = board.get_live_rev() if hasattr(board, "get_live_rev") else 0
-        conn = _open_bus()
-        room = board.resolve_room(conn, ref, eff_viewer)
+        conn = _open_ro(bus_path)
+        room = board.resolve_room(conn, ref, eff_viewer, viewer_aliases=aliases)
         if not room:
-            return None, None
+            return None, None, ""
         watermark = board.head_seq_for_root(conn, room)
         composite = f"{watermark}:{live_rev}"
-        return composite, board.stream_payload(conn, room, watermark)
+        return composite, board.stream_payload(conn, room, watermark), room
     except Exception as exc:
         logger.debug("sse poll snapshot failed: %s", exc)
-        return None, None
+        return None, None, ""
     finally:
         if conn is not None:
             try:
@@ -800,9 +1018,9 @@ def _sse_poll_snapshot(board: Any, ref: str, eff_viewer: str) -> tuple[str | Non
 
 
 @router.get("/events")
-async def events(viewer: str = "", swarm: str = "", request: Request = None):
+async def events(viewer: str = "", swarm: str = "", stored_session: str = "", request: Request = None):
     """Non-blocking event-driven SSE stream using ``EVENT_HUB`` + ``asyncio.to_thread``."""
-    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
         return {"ok": False, "error": err}
 
@@ -814,9 +1032,11 @@ async def events(viewer: str = "", swarm: str = "", request: Request = None):
     board = _board_state()
     ref = (swarm or "").strip()
     hub, _ = _event_hub(board)
+    alias_set = set(aliases)
 
     async def frames():
         last: Any = None
+        last_room = ""
         last_ping = time.monotonic()
         sub_id = ""
         hub_q: asyncio.Queue[dict[str, Any]] | None = None
@@ -825,7 +1045,9 @@ async def events(viewer: str = "", swarm: str = "", request: Request = None):
         yield f"retry: {SSE_RETRY_MS}\n\n"
         try:
             while True:
-                composite, payload = await asyncio.to_thread(_sse_poll_snapshot, board, ref, eff_viewer)
+                composite, payload, room_id = await asyncio.to_thread(_sse_poll_snapshot, board, ref, eff_viewer, aliases)
+                if room_id:
+                    last_room = room_id
                 now = time.monotonic()
                 if payload is not None and composite != last:
                     last = composite
@@ -836,15 +1058,33 @@ async def events(viewer: str = "", swarm: str = "", request: Request = None):
                     last_ping = now
 
                 if hub_q is not None:
-                    try:
-                        await asyncio.wait_for(hub_q.get(), timeout=SSE_TICK_S)
-                        while not hub_q.empty():
-                            try:
-                                hub_q.get_nowait()
-                            except asyncio.QueueEmpty:
+                    deadline = time.monotonic() + float(SSE_TICK_S)
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        try:
+                            ev = await asyncio.wait_for(hub_q.get(), timeout=rem)
+                            matched = _hub_event_matches_viewer(
+                                ev if isinstance(ev, dict) else {},
+                                last_room=last_room,
+                                viewer_aliases=alias_set,
+                            )
+                            while not hub_q.empty():
+                                try:
+                                    nxt = hub_q.get_nowait()
+                                    if _hub_event_matches_viewer(
+                                        nxt if isinstance(nxt, dict) else {},
+                                        last_room=last_room,
+                                        viewer_aliases=alias_set,
+                                    ):
+                                        matched = True
+                                except asyncio.QueueEmpty:
+                                    break
+                            if matched:
                                 break
-                    except asyncio.TimeoutError:
-                        pass
+                        except asyncio.TimeoutError:
+                            break
                 else:
                     await asyncio.sleep(SSE_TICK_S)
         except asyncio.CancelledError:
@@ -923,6 +1163,10 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
                 data[k] = st[k]
     if "graph" in changed and "graph" in st:
         data["graph"] = st["graph"]
+    if "files" in changed and "files" in st:
+        data["files"] = st["files"]
+    if "blackboard" in changed and "blackboard" in st:
+        data["blackboard"] = st["blackboard"]
     return data
 
 
@@ -935,8 +1179,11 @@ def _ws_compute_bundle(
     watched_session: str,
     last_tx_head: int,
     include_tools: bool,
+    viewer_aliases: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None, set[str]]:
-    if not _bus_db().exists():
+    aliases = viewer_aliases or ((eff_viewer,) if eff_viewer else ())
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=root_ref)
+    if bus_path is None or not bus_path.exists():
         st = {
             "ok": False,
             "v": board.API_VERSION,
@@ -949,7 +1196,7 @@ def _ws_compute_bundle(
     bus = None
     state = None
     try:
-        bus = _open_bus()
+        bus = _open_ro(bus_path)
         if _state_db().exists():
             try:
                 state = _open_state()
@@ -962,6 +1209,7 @@ def _ws_compute_bundle(
             viewer=eff_viewer,
             scope_id=req_scope_id,
             owner=False,
+            viewer_aliases=aliases,
         )
         root_id = str((st.get("root_swarm") or {}).get("id") or "")
         tele: dict[str, Any] | None = None
@@ -1073,9 +1321,16 @@ async def ws_events(
     swarm: str = "",
     scope_id: str = "",
     watched_session: str = "",
+    stored_session: str = "",
 ):
     """Event-driven WebSocket stream (``hello`` / ``patch`` / ``lane_delta`` / ``heartbeat``)."""
-    eff_viewer, err, _ = _resolve_viewer(websocket, viewer)
+    if not _ws_origin_allowed(websocket):
+        try:
+            await websocket.close(code=1008)
+        except Exception:
+            pass
+        return
+    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(websocket, viewer, stored_session)
     await websocket.accept()
     if err:
         try:
@@ -1095,6 +1350,9 @@ async def ws_events(
         hub_q = asyncio.Queue()
     cmd_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
+    bound_viewer = eff_viewer
+    bound_aliases = tuple(aliases)
+    bound_alias_set = set(bound_aliases)
     cur_viewer = eff_viewer
     cur_root = (swarm or "").strip()
     cur_scope = (scope_id or "").strip()
@@ -1116,7 +1374,7 @@ async def ws_events(
         if reset_lane:
             last_tx_head = 0
             last_lane_sig = None
-        st, tele, lane, aliases = await asyncio.to_thread(
+        st, tele, lane, lane_aliases = await asyncio.to_thread(
             _ws_compute_bundle,
             board,
             eff_viewer=cur_viewer,
@@ -1125,9 +1383,10 @@ async def ws_events(
             watched_session=cur_watched,
             last_tx_head=last_tx_head,
             include_tools=cur_include_tools,
+            viewer_aliases=bound_aliases,
         )
-        if aliases:
-            watched_aliases = aliases
+        if lane_aliases:
+            watched_aliases = lane_aliases
         if not st.get("ok"):
             await websocket.send_json(
                 {
@@ -1207,14 +1466,14 @@ async def ws_events(
                 if cmd is None:
                     return
                 if str(cmd.get("type") or "").lower() == "subscribe":
-                    if "viewer" in cmd and str(cmd.get("viewer") or "").strip():
-                        nv, nerr, _ = _resolve_viewer(websocket, str(cmd["viewer"]))
-                        if nerr:
-                            await websocket.send_json({"type": "error", "error": nerr})
-                            continue
-                        if nv != cur_viewer:
-                            cur_viewer = nv
-                            force_hello = True
+                    sub_v = str(cmd.get("viewer") or "").strip() if "viewer" in cmd else ""
+                    sub_stored = str(cmd.get("stored_session") or "").strip() if "stored_session" in cmd else ""
+                    if sub_v and sub_v not in bound_alias_set:
+                        await websocket.send_json({"type": "error", "error": "cannot switch viewer on bound websocket"})
+                        continue
+                    if sub_stored and sub_stored not in bound_alias_set:
+                        await websocket.send_json({"type": "error", "error": "cannot switch stored_session on bound websocket"})
+                        continue
                     raw_root = cmd.get("root") if "root" in cmd else (cmd.get("swarm") if "swarm" in cmd else cur_root)
                     raw_scope = cmd.get("scope_id") if "scope_id" in cmd else cur_scope
                     raw_watched = cmd.get("watched_session") if "watched_session" in cmd else cur_watched
@@ -1239,33 +1498,46 @@ async def ws_events(
                 batch = [hub_wait.result()]
                 hub_wait = None
                 saw_hub_event = True
-                # Coalesce rapid token/tool bursts cleanly (~80ms)
-                deadline = time.monotonic() + float(WS_COALESCE_S)
-                while True:
+                # Instant 0ms coalesce on first dynamic scope.opened; coalesce steady-state bursts
+                coalesce_s = 0.0 if not last_sent_ok else float(WS_COALESCE_S)
+                if coalesce_s > 0.0:
+                    deadline = time.monotonic() + coalesce_s
+                    while True:
+                        while not hub_q.empty():
+                            try:
+                                batch.append(hub_q.get_nowait())
+                            except asyncio.QueueEmpty:
+                                break
+                        rem = deadline - time.monotonic()
+                        if rem <= 0 or not cmd_q.empty():
+                            break
+                        try:
+                            nxt = await asyncio.wait_for(hub_q.get(), timeout=rem)
+                            batch.append(nxt)
+                        except asyncio.TimeoutError:
+                            break
+                else:
                     while not hub_q.empty():
                         try:
                             batch.append(hub_q.get_nowait())
                         except asyncio.QueueEmpty:
                             break
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    if not cmd_q.empty():
-                        break
-                    try:
-                        nxt = await asyncio.wait_for(hub_q.get(), timeout=rem)
-                        batch.append(nxt)
-                    except asyncio.TimeoutError:
-                        break
 
                 relevant_any = False
                 for ev in batch:
+                    if not isinstance(ev, dict):
+                        continue
                     ev_type = str(ev.get("type") or "")
                     if ev_type in _WS_IGNORED_HUB_EVENTS:
                         continue
-                    ev_root = str(ev.get("root_swarm_id") or "")
-                    if not (last_room and ev_root and ev_root != last_room):
-                        relevant_any = True
+                    if not _hub_event_matches_viewer(
+                        ev,
+                        last_room=last_room,
+                        viewer_aliases=bound_alias_set,
+                        watched_aliases=watched_aliases,
+                    ):
+                        continue
+                    relevant_any = True
                     if (
                         cur_watched
                         and ev_type in _LANE_STREAM_EVENTS
@@ -1284,7 +1556,7 @@ async def ws_events(
             need_catchup = (now - last_catchup) >= float(WS_CATCHUP_S)
             if saw_hub_event or force_lane or need_catchup:
                 last_catchup = now
-                st, tele, lane, aliases = await asyncio.to_thread(
+                st, tele, lane, lane_aliases = await asyncio.to_thread(
                     _ws_compute_bundle,
                     board,
                     eff_viewer=cur_viewer,
@@ -1293,9 +1565,10 @@ async def ws_events(
                     watched_session=cur_watched,
                     last_tx_head=last_tx_head,
                     include_tools=cur_include_tools,
+                    viewer_aliases=bound_aliases,
                 )
-                if aliases:
-                    watched_aliases = aliases
+                if lane_aliases:
+                    watched_aliases = lane_aliases
 
                 if st.get("ok"):
                     new_slices = dict(st.get("slice_revs") or {})
@@ -1458,12 +1731,30 @@ def _detect_image_mime(raw: bytes) -> str:
     return ""
 
 
-def _blob_vault_roots(bus_mod: Any, root_id: str, scope_ids: list[str]) -> list[Path]:
-    blobs_base = (_data_dir() / "blobs").resolve()
+def _blob_vault_roots(
+    bus_mod: Any,
+    root_id: str,
+    scope_ids: list[str],
+    *,
+    db_file: Path | None = None,
+    owner_session: str = "",
+    is_legacy: bool | None = None,
+) -> list[Path]:
+    target_db = (db_file or _bus_db()).resolve()
+    own = str(owner_session or "").strip()
+    if is_legacy is None:
+        is_legacy = not (target_db.name == "swarm.db" and target_db.parent.parent.name == "sessions")
+    if not is_legacy and own and bus_mod is not None and callable(getattr(bus_mod, "session_dir_for_owner", None)):
+        blobs_base = (Path(bus_mod.session_dir_for_owner(own, base_db_path=target_db)) / "blobs").resolve()
+    elif not is_legacy and target_db.name == "swarm.db" and target_db.parent.parent.name == "sessions":
+        blobs_base = (target_db.parent / "blobs").resolve()
+    else:
+        blobs_base = (_data_dir() / "blobs").resolve()
+
     roots: list[Path] = []
     seen: set[Path] = set()
+    owner_vault_fn = getattr(bus_mod, "blob_root_for_owner", None) if bus_mod is not None else None
     vault_fn = getattr(bus_mod, "blob_vault_dir", None) if bus_mod is not None else None
-    db_file = _bus_db()
 
     def _add(cand: Path | None) -> None:
         if cand is None:
@@ -1481,12 +1772,22 @@ def _blob_vault_roots(bus_mod: Any, root_id: str, scope_ids: list[str]) -> list[
     for sid in [root_id, *scope_ids]:
         if not sid:
             continue
-        if callable(vault_fn):
+        if not is_legacy and own and callable(owner_vault_fn):
             try:
-                _add(Path(vault_fn(sid, db_path=db_file)))
+                _add(Path(owner_vault_fn(own, sid, base_db_path=target_db)))
+            except Exception:
+                pass
+        elif callable(vault_fn):
+            try:
+                _add(Path(vault_fn(sid, db_path=target_db, owner_session=own if not is_legacy else "")))
             except TypeError:
                 try:
-                    _add(Path(vault_fn(sid)))
+                    _add(Path(vault_fn(sid, db_path=target_db)))
+                except TypeError:
+                    try:
+                        _add(Path(vault_fn(sid)))
+                    except Exception:
+                        pass
                 except Exception:
                     pass
             except Exception:
@@ -1506,16 +1807,34 @@ def _resolve_confined_blob(
     sha256: str = "",
     uri: str = "",
     meta_path: str = "",
+    db_file: Path | None = None,
+    owner_session: str = "",
+    is_legacy: bool | None = None,
 ) -> Path | None:
     sha = (sha256 or "").strip().lower()
     if not sha and uri:
         m = _BLOB_URI_RE.match(uri.strip())
         if m:
             sha = m.group(2).lower()
-    roots = _blob_vault_roots(bus_mod, root_id, allowed_scope_ids)
+    target_db = db_file or _bus_db()
+    own = str(owner_session or "").strip()
+    if is_legacy is None:
+        try:
+            rp_db = target_db.resolve()
+            is_legacy = not (rp_db.name == "swarm.db" and rp_db.parent.parent.name == "sessions")
+        except Exception:
+            is_legacy = True
+    eff_own = own if not is_legacy else ""
+    roots = _blob_vault_roots(
+        bus_mod,
+        root_id,
+        allowed_scope_ids,
+        db_file=target_db,
+        owner_session=own,
+        is_legacy=is_legacy,
+    )
     if not roots:
         return None
-    db_file = _bus_db()
 
     def _is_safe_file(p: Path) -> Path | None:
         try:
@@ -1532,6 +1851,18 @@ def _resolve_confined_blob(
                 continue
         return None
 
+    if uri and bus_mod is not None and callable(getattr(bus_mod, "blob_path_for_uri", None)):
+        try:
+            cand_u = bus_mod.blob_path_for_uri(uri, db_path=target_db, owner_session=eff_own)
+            if cand_u is not None:
+                safe_u = _is_safe_file(Path(cand_u))
+                if safe_u is not None:
+                    return safe_u
+        except TypeError:
+            pass
+        except Exception:
+            pass
+
     if sha and _SHA256_RE.match(sha):
         res_fn = getattr(bus_mod, "blob_resolve", None) if bus_mod is not None else None
         if callable(res_fn):
@@ -1539,10 +1870,15 @@ def _resolve_confined_blob(
                 if not sid:
                     continue
                 try:
-                    cand = res_fn(sid, sha, db_path=db_file)
+                    cand = res_fn(sid, sha, db_path=target_db, owner_session=eff_own)
                 except TypeError:
                     try:
-                        cand = res_fn(sid, sha)
+                        cand = res_fn(sid, sha, db_path=target_db)
+                    except TypeError:
+                        try:
+                            cand = res_fn(sid, sha)
+                        except Exception:
+                            cand = None
                     except Exception:
                         cand = None
                 except Exception:
@@ -1673,6 +2009,9 @@ def _artifact_by_id_for_conn(
     *,
     root_id: str,
     art_id: int,
+    db_file: Path | None = None,
+    owner_session: str = "",
+    is_legacy: bool | None = None,
 ) -> dict[str, Any]:
     if art_id <= 0:
         return {"ok": False, "error": "artifact id is required"}
@@ -1706,6 +2045,17 @@ def _artifact_by_id_for_conn(
     scope_ids = [
         str(r[0]) for r in bus.execute("SELECT scope_id FROM scopes WHERE root_swarm_id=?", (root_id,)).fetchall()
     ]
+    eff_owner = str(owner_session or "").strip()
+    if not eff_owner:
+        try:
+            r_own = bus.execute(
+                "SELECT owner_session FROM scopes WHERE root_swarm_id=? AND depth=0 LIMIT 1",
+                (root_id,),
+            ).fetchone()
+            if r_own is not None:
+                eff_owner = str(r_own[0] or "").strip()
+        except Exception:
+            pass
     blob_path = _resolve_confined_blob(
         bus_mod,
         root_id=root_id,
@@ -1713,6 +2063,9 @@ def _artifact_by_id_for_conn(
         sha256=sha_val,
         uri=uri_val,
         meta_path=meta_path,
+        db_file=db_file,
+        owner_session=eff_owner,
+        is_legacy=is_legacy,
     )
     if blob_path is not None:
         payload = _read_confined_blob_response(
@@ -1849,35 +2202,46 @@ def artifact(
     artifact_id: int = 0,
     viewer: str = "",
     swarm: str = "",
+    stored_session: str = "",
     request: Request = None,
     response: Response = None,
 ) -> dict[str, Any]:
     """Read a room-scoped artifact (full DB body or confined CAS blob) for the board UI."""
     if response is not None:
         response.headers["X-Content-Type-Options"] = "nosniff"
-    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
         return {"ok": False, "error": err}
-    if not _bus_db().exists():
+    ref = (swarm or "").strip()
+    bus_path, resolved_owner, is_legacy = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
         return {"ok": False, "error": "no_room"}
     art_id = int(artifact_id or id or 0)
     if art_id <= 0:
         return {"ok": False, "error": "id or artifact_id is required"}
 
     try:
-        bus = _open_bus()
+        bus = _open_ro(bus_path)
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"bus unavailable: {exc}"}
     try:
         board = _board_state()
-        root_id = board.resolve_room(bus, (swarm or "").strip(), eff_viewer)
+        root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
         try:
             bus_mod = _bus_module()
         except Exception:
             bus_mod = None
-        return _artifact_by_id_for_conn(bus, bus_mod, root_id=root_id, art_id=art_id)
+        return _artifact_by_id_for_conn(
+            bus,
+            bus_mod,
+            root_id=root_id,
+            art_id=art_id,
+            db_file=bus_path,
+            owner_session=resolved_owner,
+            is_legacy=is_legacy,
+        )
     finally:
         try:
             bus.close()
@@ -1893,25 +2257,28 @@ def attachment(
     scope_id: str = "",
     viewer: str = "",
     swarm: str = "",
+    stored_session: str = "",
     request: Request = None,
     response: Response = None,
 ) -> dict[str, Any]:
     """Read a room-authenticated attachment by ``artifact_id`` or CAS ``sha256``."""
     if response is not None:
         response.headers["X-Content-Type-Options"] = "nosniff"
-    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
         return {"ok": False, "error": err}
-    if not _bus_db().exists():
+    ref = (swarm or "").strip()
+    bus_path, resolved_owner, is_legacy = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
         return {"ok": False, "error": "no_room"}
 
     try:
-        bus = _open_bus()
+        bus = _open_ro(bus_path)
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"bus unavailable: {exc}"}
     try:
         board = _board_state()
-        root_id = board.resolve_room(bus, (swarm or "").strip(), eff_viewer)
+        root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
         if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
         try:
@@ -1921,7 +2288,15 @@ def attachment(
 
         art_id = int(artifact_id or id or 0)
         if art_id > 0:
-            return _artifact_by_id_for_conn(bus, bus_mod, root_id=root_id, art_id=art_id)
+            return _artifact_by_id_for_conn(
+                bus,
+                bus_mod,
+                root_id=root_id,
+                art_id=art_id,
+                db_file=bus_path,
+                owner_session=resolved_owner,
+                is_legacy=is_legacy,
+            )
 
         sha = (sha256 or "").strip().lower()
         if not sha or not _SHA256_RE.match(sha):
@@ -1942,11 +2317,15 @@ def attachment(
         if not found:
             return {"ok": False, "error": f"attachment {sha[:12]} not found in this room"}
 
+        _, eff_owner, _ = _effective_root_owner(bus, board, root_id)
         blob_path = _resolve_confined_blob(
             bus_mod,
             root_id=root_id,
             allowed_scope_ids=([req_scope] if req_scope else scope_ids),
             sha256=sha,
+            db_file=bus_path,
+            owner_session=resolved_owner or eff_owner,
+            is_legacy=is_legacy,
         )
         if blob_path is None:
             return {"ok": False, "error": f"attachment blob {sha[:12]} unavailable"}
@@ -1977,17 +2356,34 @@ def _resolve_say_attachments(
     root_id: str,
     scope_id: str,
     raw_attachments: Any,
+    db_file: Path | None = None,
+    owner_session: str = "",
+    is_legacy: bool | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_attachments, list) or not raw_attachments:
         return []
     out: list[dict[str, Any]] = []
     store_fn = getattr(bus_mod, "blob_store_file", None)
-    db_file = _bus_db()
+    target_db = db_file or _bus_db()
+    if is_legacy is None:
+        try:
+            rp_db = target_db.resolve()
+            is_legacy = not (rp_db.name == "swarm.db" and rp_db.parent.parent.name == "sessions")
+        except Exception:
+            is_legacy = True
+    eff_own = str(owner_session or "").strip() if not is_legacy else ""
     scope_rows = conn.execute(
         "SELECT scope_id, scope_path FROM scopes WHERE root_swarm_id=?",
         (root_id,),
     ).fetchall()
-    allowed_dirs: list[Path] = _blob_vault_roots(bus_mod, root_id, [str(r["scope_id"]) for r in scope_rows])
+    allowed_dirs: list[Path] = _blob_vault_roots(
+        bus_mod,
+        root_id,
+        [str(r["scope_id"]) for r in scope_rows],
+        db_file=target_db,
+        owner_session=owner_session,
+        is_legacy=is_legacy,
+    )
     for sr in scope_rows:
         sp = str(sr["scope_path"] or "").strip()
         if sp and sp != "/":
@@ -2061,20 +2457,37 @@ def _resolve_say_attachments(
                     kind=str(item_dict.get("kind") or ""),
                     name=str(item_dict.get("name") or rp.name),
                     caption=str(item_dict.get("caption") or ""),
-                    db_path=db_file,
+                    db_path=target_db,
+                    owner_session=eff_own,
                 )
                 if isinstance(stored, dict):
                     out.append(stored)
+            except TypeError:
+                try:
+                    stored = store_fn(
+                        rp,
+                        root_id,
+                        kind=str(item_dict.get("kind") or ""),
+                        name=str(item_dict.get("name") or rp.name),
+                        caption=str(item_dict.get("caption") or ""),
+                        db_path=target_db,
+                    )
+                    if isinstance(stored, dict):
+                        out.append(stored)
+                except Exception as exc:
+                    logger.debug("say blob_store_file skipped (%s): %s", rp, exc)
             except Exception as exc:
                 logger.debug("say blob_store_file skipped (%s): %s", rp, exc)
     return out
 
 
 def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
-    eff_viewer, err, _ = _resolve_viewer(request, str(payload.get("viewer") or ""))
+    stored_sess = str(payload.get("stored_session") or "").strip()
+    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, str(payload.get("viewer") or ""), stored_sess)
     if err:
         return {"ok": False, "error": err}
-    if not _bus_db().exists():
+    bus_path, resolved_owner, is_legacy = _resolve_viewer_db(aliases)
+    if bus_path is None or not bus_path.exists():
         return {"ok": False, "error": "no_room"}
 
     try:
@@ -2083,19 +2496,20 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         return {"ok": False, "error": f"bus unavailable: {exc}"}
 
     try:
-        conn = _open_bus_rw()
+        conn = _open_bus_rw_path(bus_path)
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"bus unavailable: {exc}"}
 
     try:
         board = _board_state()
-        root_id = board.resolve_room(conn, "", eff_viewer)
+        root_id = board.resolve_room(conn, "", eff_viewer, viewer_aliases=aliases)
         if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
 
         root_row, root_owner, root_owner_aliases = _effective_root_owner(conn, board, root_id)
-        if not eff_viewer or eff_viewer not in root_owner_aliases:
+        if not aliases or not (set(aliases) & root_owner_aliases):
             return {"ok": False, "error": "only the root room's primary owner_session may post via /say"}
+        say_actor = next((a for a in aliases if a in root_owner_aliases), eff_viewer)
 
         req_scope = str(payload.get("scope_id") or "").strip()
         if req_scope.lower() == "all":
@@ -2143,7 +2557,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                     conn.commit()
                 if callable(resolve_wd_fn):
                     for sid_m in scopes_to_mute:
-                        resolve_wd_fn(conn, sid_m, eff_viewer)
+                        resolve_wd_fn(conn, sid_m, say_actor)
             ld = _loop_driver()
             sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
             if callable(sig_ev):
@@ -2386,7 +2800,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                 bus_mod.post_msg(
                     conn,
                     post_scope,
-                    eff_viewer,
+                    say_actor,
                     "primary",
                     "steer",
                     body,
@@ -2449,6 +2863,9 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             root_id=root_id,
             scope_id=post_scope,
             raw_attachments=payload.get("attachments"),
+            db_file=bus_path,
+            owner_session=resolved_owner or root_owner,
+            is_legacy=is_legacy,
         )
         post_kwargs: dict[str, Any] = {"to_session": target_session}
         try:
@@ -2463,7 +2880,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         message_id = bus_mod.post_msg(
             conn,
             post_scope,
-            eff_viewer,
+            say_actor,
             "primary",
             canonical_kind,
             body,
@@ -2475,14 +2892,14 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             try:
                 resolve_msg_fn = getattr(bus_mod, "escalation_resolve_msg", None)
                 if callable(resolve_msg_fn):
-                    resolve_msg_fn(conn, esc_scope, real_reply_msg_id, eff_viewer)
+                    resolve_msg_fn(conn, esc_scope, real_reply_msg_id, say_actor)
                     resolved = True
             except Exception as exc:
                 logger.debug("escalation_resolve_msg failed (seq=%r): %s", reply_to_seq, exc)
         resolve_sess_fn = getattr(bus_mod, "escalation_resolve_for_session", None)
         if callable(resolve_sess_fn):
             try:
-                if resolve_sess_fn(conn, post_scope, target_session, eff_viewer):
+                if resolve_sess_fn(conn, post_scope, target_session, say_actor):
                     resolved = True
             except Exception as exc:
                 logger.debug("escalation_resolve_for_session failed (%s): %s", target_session, exc)
@@ -2499,7 +2916,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                         post_scope,
                         target_session,
                         f"[UI message #{message_id} from primary]: {body}",
-                        by_session=eff_viewer,
+                        by_session=say_actor,
                         reason=f"ui_{action}" if action in ("resume", "nudge") else "ui_say",
                         ticket=int(message_id),
                         allow_stand_in=True,
@@ -2603,9 +3020,11 @@ def _transcript_for_conn(
     before: int = 0,
     include_tools: bool = False,
     max_bytes: int = 512_000,
+    viewer_aliases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     _, _, root_owner_aliases = _effective_root_owner(bus, board, root_id)
-    if not eff_viewer or eff_viewer not in root_owner_aliases:
+    alias_set = set(viewer_aliases or ((eff_viewer,) if eff_viewer else ()))
+    if not alias_set or not (alias_set & root_owner_aliases):
         return {
             "ok": False,
             "error": (
@@ -2835,30 +3254,33 @@ def transcript(
     before: int = 0,
     include_tools: bool = False,
     max_bytes: int = 512_000,
+    stored_session: str = "",
     request: Request = None,
 ) -> dict[str, Any]:
     """One lane's conversation read-only from Hermes ``state.db`` — strictly root owner only."""
-    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
         return {"ok": False, "error": err}
 
-    bus_path, state_path = _bus_db(), _state_db()
-    for path in (bus_path, state_path):
-        if not path.exists():
-            return {"ok": False, "error": f"transcript unavailable: {path.name} not found"}
+    bus_path, _, _ = _resolve_viewer_db(aliases)
+    state_path = _state_db()
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "transcript unavailable: swarm_bus.db not found"}
+    if not state_path.exists():
+        return {"ok": False, "error": f"transcript unavailable: {state_path.name} not found"}
     member_id = (member or "").strip()
     if not member_id:
         return {"ok": False, "error": "member is required (a roster session id)"}
 
     try:
-        bus = _open_bus()
+        bus = _open_ro(bus_path)
         state = _open_state()
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"transcript unavailable: {exc}"}
 
     try:
         board = _board_state()
-        root_id = board.resolve_room(bus, "", eff_viewer)
+        root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
         if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
         return _transcript_for_conn(
@@ -2874,6 +3296,7 @@ def transcript(
             before=before,
             include_tools=include_tools,
             max_bytes=max_bytes,
+            viewer_aliases=aliases,
         )
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"transcript unavailable: {exc}"}

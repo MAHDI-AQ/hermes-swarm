@@ -95,6 +95,11 @@ def _reset_runtime_locks() -> None:
         ("_NON_SWARM_LOCK", "_NON_SWARM_SEEN"),
         ("_OPT_IN_LOCK", "_LIVE_LLM_SESSIONS"),
         ("_OPT_IN_LOCK", "_SWARM_OPT_IN_SESSIONS"),
+        ("_OPT_IN_LOCK", "_SLASH_OPT_IN_SESSIONS"),
+        ("_OPT_IN_LOCK", "_OPT_OUT_SESSIONS"),
+        ("_OPT_IN_LOCK", "_TURN_STATUS_ONLY_SESSIONS"),
+        ("_OPT_IN_LOCK", "_STICKY_PROMPT_MODE"),
+        ("_ROLE_HINT_LOCK", "_ROLE_HINT_QUEUE"),
         ("_REPLAY_LOCK", "_REPLAY_COOLDOWN"),
         ("_SEEN_STEER_LOCK", "_SEEN_STEERS"),
         ("_SEEN_STEER_LOCK", "_FINAL_NOTICES_DELIVERED"),
@@ -295,12 +300,19 @@ def test_v12_hive_memory_fact_lifecycle_and_cross_project_recall(v12_env):
     ret = json.loads(tools.hive_memory({"action": "retract", "scope_id": s1, "fact_id": p3["fact_id"], "reason": "port changed"}, session_id="prim_1"))
     assert ret["ok"] is True and ret["status"] == "retracted"
 
-    # Cross-session recall with project_key from new scope AND cold non-member query
+    # Cross-session isolation blocks foreign prim_2 & cold non-member from reading prim_1's project_key fact,
+    # while same-owner continuation scope (prim_1) DOES inherit project_key recall
     bus.scope_open(conn, root_swarm_id=s2, owner_session="prim_2", vision_anchor="Run 2", scope_id=s2)
     q_cross = json.loads(tools.hive_memory({"action": "query", "scope_id": s2, "project_key": "proj-alpha"}, session_id="prim_2"))
-    assert q_cross["ok"] is True and [f["key"] for f in q_cross["facts"]] == ["test_cmd"]
+    assert q_cross["ok"] is True and q_cross["facts"] == []
     q_no_scope = json.loads(tools.hive_memory({"action": "query", "project_key": "proj-alpha"}, session_id="stranger_sess"))
-    assert q_no_scope["ok"] is True and q_no_scope["count"] == 1 and q_no_scope["facts"][0]["value"] == "pytest -q tests/"
+    assert q_no_scope["ok"] is False and "no active scope" in q_no_scope["error"].lower()
+
+    s1_next = "sw-mem-1-next"
+    bus.scope_open(conn, root_swarm_id=s1_next, owner_session="prim_1", vision_anchor="Run 1 Followup", scope_id=s1_next)
+    q_same_owner = json.loads(tools.hive_memory({"action": "query", "scope_id": s1_next, "project_key": "proj-alpha"}, session_id="prim_1"))
+    assert q_same_owner["ok"] is True and [f["key"] for f in q_same_owner["facts"]] == ["test_cmd"]
+    assert q_same_owner["facts"][0]["value"] == "pytest -q tests/"
 
 
 def test_v12_hive_artifact_publish_slice_annotate_and_sha_stem_dedup(v12_env):
@@ -734,7 +746,7 @@ def test_v12_zero_slop_envelopes_board_state_api_and_hygiene(v12_env):
 
 
 def test_v12_wave35_cross_scope_idor_and_path_confinement(v12_env, monkeypatch):
-    tmp_path, _, conn, _, _ = v12_env
+    tmp_path, db_file, conn, _, _ = v12_env
     ws_a = tmp_path / "proj_a"
     ws_b = tmp_path / "proj_b"
     outside_dir = tmp_path / "outside"
@@ -810,9 +822,16 @@ def test_v12_wave35_cross_scope_idor_and_path_confinement(v12_env, monkeypatch):
         res_post = json.loads(tools.hive_post({"scope_id": "sw-idor-a", "message": "Leaking", "attachments": [bad_p]}, session_id="w_a"))
         assert res_post["ok"] is False and "outside" in res_post["error"].lower(), (bad_p, res_post)
 
-    # Scratch files and workspace relative files are allowed
-    scratch_ok = scratch_root / "note.txt"
-    scratch_ok.write_text("scratch artifact", encoding="utf-8")
+    # v13: Legacy unscoped HERMES_HOME/scratch is BLOCKED, while session-owned scratch & workspace-relative files are allowed
+    legacy_scratch = scratch_root / "note.txt"
+    legacy_scratch.write_text("legacy scratch artifact", encoding="utf-8")
+    res_legacy = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": str(legacy_scratch)}, session_id="w_a"))
+    assert res_legacy["ok"] is False and "outside" in res_legacy["error"].lower()
+
+    own_scratch_dir = bus.scratch_root_for_owner("", "sw-idor-a", base_db_path=db_file)
+    own_scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch_ok = own_scratch_dir / "note.txt"
+    scratch_ok.write_text("session-confined scratch artifact", encoding="utf-8")
     assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": str(scratch_ok)}, session_id="w_a"))["ok"] is True
     assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": "notes.md"}, session_id="w_a"))["ok"] is True
 

@@ -1,7 +1,7 @@
 """Swarm bus v7.0 storage: thread-local SQLite WAL pool, scopes, steps, gates, claims, and inbox."""
 from __future__ import annotations
 
-import ctypes, hashlib, importlib.util, json, logging, math, mimetypes, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time, uuid
+import collections, ctypes, hashlib, importlib.util, json, logging, math, mimetypes, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +37,10 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "12.0.0"
-ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema = (
-    _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns, _schema.ensure_v12_schema
+version = VERSION = "13.0.0"
+ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_lineage_schema = (
+    _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
+    _schema.ensure_v12_schema, _schema.ensure_lineage_schema,
 )
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
@@ -81,7 +82,8 @@ _BLOB_MAX_BYTES = 25 * 1024 * 1024
 DEPTH_LIMIT, CHILDREN_MAX, WORKERS_MAX, LIMITS_SOURCE = 6, 24, 24, "fallback"
 SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 16, 2, 32
 CLAIM_ENFORCEMENT, CLAIM_MODES, _RETENTION_DAYS = "warn", ("off", "warn", "refuse"), None
-_POOL, _INIT_LOCK, _INITIALIZED, _INIT_ATTEMPTS, _TX_ATTEMPTS = threading.local(), threading.Lock(), set(), 6, 16
+_POOL, _POOL_MAX_PER_THREAD, _INIT_LOCK, _INITIALIZED, _INIT_ATTEMPTS, _TX_ATTEMPTS = threading.local(), 2, threading.Lock(), set(), 6, 16
+_LINEAGE_LOCK = threading.Lock()
 _TX_LOCK, _TX_DEPTH, _TX_CONN_LOCKS = threading.Lock(), {}, {}
 _GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), {}
 
@@ -138,6 +140,400 @@ def _default_db_path() -> str:
 
 
 db_path = _default_db_path
+_PLACEHOLDER_OWNERS = frozenset({"owner", "user", "human"})
+
+
+def owner_partition_key(root_owner_session: str) -> str:
+    """Return Windows MAX_PATH-safe deterministic partition directory key '<slug>_<sha12>'."""
+    canon = str(root_owner_session or "").strip()
+    if not canon:
+        raise ValueError("root_owner_session is required")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", canon).strip("._-")[:20] or "sess"
+    digest = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{slug}_{digest}"
+
+
+def swarm_bus_root(base_db_path: str | os.PathLike[str] | None = None) -> Path:
+    """Return canonical plugin-data/swarm-bus directory given base DB path, partition DB path, dir path, or None."""
+    raw = base_db_path if base_db_path is not None else db_path()
+    p = Path(os.fspath(raw)).resolve()
+    if p.is_dir():
+        return p
+    if p.name == "swarm.db" and p.parent.parent.name == "sessions":
+        return p.parent.parent.parent
+    if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+        return p.parent
+    return p
+
+
+def lineage_db_path(base_db_path: str | os.PathLike[str] | None = None) -> Path:
+    """Return path to zero-payload session_lineage.db inside swarm-bus root."""
+    return swarm_bus_root(base_db_path) / "session_lineage.db"
+
+
+def session_dir_for_owner(root_owner_session: str, base_db_path: str | os.PathLike[str] | None = None) -> Path:
+    """Return confined per-root-owner directory '<swarm-bus>/sessions/<owner_key>'."""
+    bus_root = swarm_bus_root(base_db_path).resolve()
+    sessions_root = (bus_root / "sessions").resolve()
+    part = (sessions_root / owner_partition_key(root_owner_session)).resolve()
+    if not part.is_relative_to(sessions_root):
+        raise ValueError("invalid session partition path")
+    return part
+
+
+def db_path_for_owner(root_owner_session: str, base_db_path: str | os.PathLike[str] | None = None) -> Path:
+    """Return '<swarm-bus>/sessions/<owner_key>/swarm.db'."""
+    return session_dir_for_owner(root_owner_session, base_db_path) / "swarm.db"
+
+
+def blob_root_for_owner(
+    root_owner_session: str,
+    scope_or_root_id: str,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Return confined CAS blob directory for owner partition (or legacy root when owner is empty)."""
+    own = str(root_owner_session or "").strip()
+    if own:
+        blobs_root = (session_dir_for_owner(own, base_db_path) / "blobs").resolve()
+    else:
+        blobs_root = (swarm_bus_root(base_db_path) / "blobs").resolve()
+    vault = (blobs_root / _safe_blob_root(scope_or_root_id)).resolve()
+    if not vault.is_relative_to(blobs_root):
+        raise ValueError("invalid blob vault path")
+    return vault
+
+
+def scratch_root_for_owner(
+    root_owner_session: str,
+    scope_id: str,
+    lane_key: str = "",
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Return confined per-owner/per-scope (and optional lane) scratch directory."""
+    bus_root = swarm_bus_root(base_db_path).resolve()
+    own = str(root_owner_session or "").strip()
+    if own:
+        root_dir = session_dir_for_owner(own, base_db_path) / "scratch"
+    else:
+        root_dir = bus_root / "cache" / "scratch"
+    root_dir = root_dir.resolve()
+    cand = (root_dir / _safe_blob_root(scope_id)).resolve()
+    if str(lane_key or "").strip():
+        cand = (cand / _safe_blob_root(lane_key)).resolve()
+    if not cand.is_relative_to(root_dir):
+        raise ValueError("invalid scratch path")
+    return cand
+
+
+def _resolve_lineage_relpath(bus_root: Path, raw_rel: str) -> Path:
+    rel = str(raw_rel or "").strip()
+    p = Path(rel)
+    if p.is_absolute():
+        return p.resolve()
+    resolved = (bus_root / p).resolve()
+    if not resolved.is_relative_to(bus_root.resolve()):
+        raise ValueError("lineage path escapes swarm-bus root")
+    return resolved
+
+
+def _open_lineage_conn(lpath: Path, *, readonly: bool) -> sqlite3.Connection:
+    if readonly:
+        uri = lpath.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    lpath.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(lpath), timeout=10.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT}")
+    return conn
+
+
+def lineage_register(
+    session_id: str,
+    root_owner_session: str,
+    root_swarm_id: str,
+    scope_id: str,
+    *,
+    tip_session_id: str = "",
+    state: str = "open",
+    db_path: str | os.PathLike[str] | None = None,
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Atomically register/update session, scope, and root-owner routing in session_lineage.db (zero payload)."""
+    own = str(root_owner_session or "").strip()
+    root_id = str(root_swarm_id or scope_id or "").strip()
+    sc_id = str(scope_id or root_id).strip()
+    eff_sid = str(session_id or own).strip()
+    tip = str(tip_session_id or "").strip()
+    st = (state or "open").strip().lower() or "open"
+    if not (own and root_id and sc_id and eff_sid):
+        raise ValueError("session_id, root_owner_session, root_swarm_id, and scope_id are required")
+    bus_root = swarm_bus_root(base_db_path if base_db_path is not None else db_path).resolve()
+    target_db = Path(os.fspath(db_path)).resolve() if db_path is not None else db_path_for_owner(own, bus_root)
+    try:
+        db_rel = target_db.relative_to(bus_root).as_posix()
+    except ValueError:
+        db_rel = str(target_db)
+    lpath = lineage_db_path(bus_root)
+    now = _now()
+    with _LINEAGE_LOCK:
+        conn = _open_lineage_conn(lpath, readonly=False)
+        try:
+            _schema.ensure_lineage_schema(conn)
+            _schema._begin_immediate(conn)
+            try:
+                conn.execute(
+                    "INSERT INTO session_routes(session_id, tip_session_id, root_owner_session, root_swarm_id, scope_id, db_relpath, updated_ts)"
+                    " VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET"
+                    " tip_session_id=CASE WHEN excluded.tip_session_id!='' THEN excluded.tip_session_id ELSE session_routes.tip_session_id END,"
+                    " root_owner_session=excluded.root_owner_session, root_swarm_id=excluded.root_swarm_id,"
+                    " scope_id=excluded.scope_id, db_relpath=excluded.db_relpath, updated_ts=excluded.updated_ts",
+                    (eff_sid, tip, own, root_id, sc_id, db_rel, now),
+                )
+                if tip and tip != eff_sid:
+                    conn.execute(
+                        "INSERT INTO session_routes(session_id, tip_session_id, root_owner_session, root_swarm_id, scope_id, db_relpath, updated_ts)"
+                        " VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET"
+                        " tip_session_id=excluded.tip_session_id, root_owner_session=excluded.root_owner_session,"
+                        " root_swarm_id=excluded.root_swarm_id, scope_id=excluded.scope_id,"
+                        " db_relpath=excluded.db_relpath, updated_ts=excluded.updated_ts",
+                        (tip, tip, own, root_id, sc_id, db_rel, now),
+                    )
+                conn.execute(
+                    "INSERT INTO scope_routes(scope_id, root_owner_session, root_swarm_id, db_relpath, updated_ts)"
+                    " VALUES(?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO UPDATE SET"
+                    " root_owner_session=excluded.root_owner_session, root_swarm_id=excluded.root_swarm_id,"
+                    " db_relpath=excluded.db_relpath, updated_ts=excluded.updated_ts",
+                    (sc_id, own, root_id, db_rel, now),
+                )
+                if root_id != sc_id:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO scope_routes(scope_id, root_owner_session, root_swarm_id, db_relpath, updated_ts)"
+                        " VALUES(?, ?, ?, ?, ?)",
+                        (root_id, own, root_id, db_rel, now),
+                    )
+                conn.execute(
+                    "INSERT INTO active_roots(root_owner_session, root_swarm_id, db_relpath, state, updated_ts)"
+                    " VALUES(?, ?, ?, ?, ?) ON CONFLICT(root_owner_session) DO UPDATE SET"
+                    " root_swarm_id=excluded.root_swarm_id, db_relpath=excluded.db_relpath,"
+                    " state=excluded.state, updated_ts=excluded.updated_ts",
+                    (own, root_id, db_rel, st, now),
+                )
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        finally:
+            conn.close()
+    return target_db
+
+
+def lineage_resolve(
+    session_id: str = "",
+    *,
+    scope_id: str = "",
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Strictly read-only lookup in session_lineage.db; never creates files if lineage DB is absent."""
+    sid = str(session_id or "").strip()
+    sc_id = str(scope_id or "").strip()
+    if not sid and not sc_id:
+        return None
+    bus_root = swarm_bus_root(base_db_path).resolve()
+    lpath = lineage_db_path(bus_root)
+    if not lpath.is_file():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+        row_s = None
+        if sid:
+            row_s = conn.execute(
+                "SELECT root_owner_session, root_swarm_id, scope_id, db_relpath"
+                " FROM session_routes WHERE session_id=? OR (tip_session_id!='' AND tip_session_id=?)"
+                " ORDER BY updated_ts DESC LIMIT 1",
+                (sid, sid),
+            ).fetchone()
+            if row_s is None:
+                row_a = conn.execute(
+                    "SELECT root_owner_session, root_swarm_id, root_swarm_id AS scope_id, db_relpath"
+                    " FROM active_roots WHERE root_owner_session=? LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                row_s = row_a
+        row_sc = None
+        if sc_id:
+            row_sc = conn.execute(
+                "SELECT root_owner_session, root_swarm_id, scope_id, db_relpath FROM scope_routes WHERE scope_id=? LIMIT 1",
+                (sc_id,),
+            ).fetchone()
+            if row_sc is None:
+                row_sc = conn.execute(
+                    "SELECT root_owner_session, root_swarm_id, root_swarm_id AS scope_id, db_relpath"
+                    " FROM active_roots WHERE root_swarm_id=? ORDER BY updated_ts DESC LIMIT 1",
+                    (sc_id,),
+                ).fetchone()
+        if sid and sc_id:
+            if row_s is None or row_sc is None:
+                return None
+            if str(row_s["root_owner_session"]) != str(row_sc["root_owner_session"]):
+                return None
+            chosen = row_sc
+        else:
+            chosen = row_s if sid else row_sc
+        if chosen is None:
+            return None
+        rel = str(chosen["db_relpath"])
+        return {
+            "root_owner_session": str(chosen["root_owner_session"]),
+            "root_swarm_id": str(chosen["root_swarm_id"]),
+            "scope_id": str(chosen["scope_id"]),
+            "db_path": _resolve_lineage_relpath(bus_root, rel),
+            "db_relpath": rel,
+        }
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def lineage_mark_state(
+    root_owner_session: str,
+    state: str,
+    *,
+    root_swarm_id: str = "",
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> None:
+    """Update active_roots state cleanly if session_lineage.db exists; never creates files."""
+    own = str(root_owner_session or "").strip()
+    st = (state or "closed").strip().lower() or "closed"
+    root_id = str(root_swarm_id or "").strip()
+    if not own:
+        return
+    lpath = lineage_db_path(base_db_path)
+    if not lpath.is_file():
+        return
+    now = _now()
+    with _LINEAGE_LOCK:
+        conn = _open_lineage_conn(lpath, readonly=False)
+        try:
+            _schema.ensure_lineage_schema(conn)
+            _schema._begin_immediate(conn)
+            try:
+                if root_id:
+                    conn.execute(
+                        "UPDATE active_roots SET state=?, updated_ts=? WHERE root_owner_session=? AND root_swarm_id=?",
+                        (st, now, own, root_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE active_roots SET state=?, updated_ts=? WHERE root_owner_session=?",
+                        (st, now, own),
+                    )
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        finally:
+            conn.close()
+
+
+def lineage_active_roots(
+    *,
+    state: str = "open",
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only listing of root owner partitions matching state (default 'open'); never creates files."""
+    bus_root = swarm_bus_root(base_db_path).resolve()
+    lpath = lineage_db_path(bus_root)
+    if not lpath.is_file():
+        return []
+    st = str(state or "").strip().lower()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_lineage_conn(lpath, readonly=True)
+        rows = (
+            conn.execute(
+                "SELECT root_owner_session, root_swarm_id, db_relpath, state, updated_ts"
+                " FROM active_roots WHERE state=? ORDER BY updated_ts DESC",
+                (st,),
+            ).fetchall()
+            if st
+            else conn.execute(
+                "SELECT root_owner_session, root_swarm_id, db_relpath, state, updated_ts"
+                " FROM active_roots ORDER BY updated_ts DESC"
+            ).fetchall()
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rel = str(r["db_relpath"])
+            try:
+                resolved = _resolve_lineage_relpath(bus_root, rel)
+            except ValueError:
+                continue
+            out.append({
+                "root_owner_session": str(r["root_owner_session"]),
+                "root_swarm_id": str(r["root_swarm_id"]),
+                "db_relpath": rel,
+                "db_path": resolved,
+                "state": str(r["state"]),
+                "updated_ts": float(r["updated_ts"] or 0.0),
+            })
+        return out
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def db_path_for_session(
+    session_id: str,
+    *,
+    create_for_owner: bool = False,
+    base_db_path: str | os.PathLike[str] | None = None,
+    explicit_override: str | os.PathLike[str] | None = None,
+) -> Path | None:
+    """Resolve partitioned DB path for session_id (never creates files on cold read-only queries)."""
+    if explicit_override is not None and str(os.fspath(explicit_override)).strip():
+        return Path(os.fspath(explicit_override))
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    route = lineage_resolve(sid, base_db_path=base_db_path)
+    if route is not None:
+        return Path(route["db_path"])
+    if create_for_owner:
+        return db_path_for_owner(sid, base_db_path=base_db_path)
+    return None
+
+
+def _partition_context_for_conn(conn: sqlite3.Connection) -> tuple[Path, Path] | None:
+    raw = _conn_db_path(conn)
+    if not raw or raw in (":memory:", "file::memory:") or raw.startswith("file:"):
+        return None
+    try:
+        p = Path(raw).resolve()
+    except OSError:
+        return None
+    if p.name == "swarm.db" and p.parent.parent.name == "sessions":
+        return p, p.parent.parent.parent / "swarm_bus.db"
+    return None
 
 
 def is_explicit_swarm_scope_row(scope_id: str, loop_spec_json: Any = "", root_swarm_id: str = "") -> bool:
@@ -260,10 +656,10 @@ def compute_git_tree_sha(cwd: str = "") -> str:
     return digest
 
 
-def _pool_map() -> dict[str, sqlite3.Connection]:
+def _pool_map() -> collections.OrderedDict[str, sqlite3.Connection]:
     conns = getattr(_POOL, "conns", None)
-    if conns is None:
-        conns = {}
+    if conns is None or not isinstance(conns, collections.OrderedDict):
+        conns = collections.OrderedDict()
         _POOL.conns = conns
     return conns
 
@@ -318,6 +714,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
     if pooled and (cached := pool.get(key)) is not None:
         try:
             cached.execute("SELECT 1 FROM scopes LIMIT 1").fetchone()
+            pool.move_to_end(key)
             return cached
         except (sqlite3.ProgrammingError, sqlite3.OperationalError):
             pool.pop(key, None)
@@ -361,6 +758,13 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
         raise
     if pooled:
         pool[key] = conn
+        pool.move_to_end(key)
+        while len(pool) > _POOL_MAX_PER_THREAD:
+            _evk, evict_conn = pool.popitem(last=False)
+            try:
+                evict_conn.close()
+            except Exception:
+                pass
     return conn
 
 def close_pooled(path: str | os.PathLike[str] | None = None) -> None:
@@ -373,6 +777,35 @@ def close_pooled(path: str | os.PathLike[str] | None = None) -> None:
                 conn.close()
             except Exception:
                 pass
+
+def _checkpoint_wal_file(db_file: str | os.PathLike[str] | None) -> None:
+    if db_file is None:
+        return
+    raw = os.fspath(db_file)
+    if not raw or raw in (":memory:", "file::memory:") or raw.startswith("file:"):
+        return
+    if not os.path.isfile(raw):
+        return
+    c: sqlite3.Connection | None = None
+    try:
+        c = sqlite3.connect(raw, timeout=2.0, check_same_thread=False)
+        c.execute("PRAGMA busy_timeout=2000")
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except (sqlite3.Error, OSError):
+        pass
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+def close_and_checkpoint(path: str | os.PathLike[str] | None = None) -> None:
+    """Close pooled connection(s) for path (or all) and run best-effort PRAGMA wal_checkpoint(TRUNCATE)."""
+    targets = list(_pool_map().keys()) if path is None else [_pool_key(path)]
+    close_pooled(path)
+    for t in targets:
+        _checkpoint_wal_file(t)
 
 def _run_immediate(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMPTS) -> Any:
     cid = id(conn)
@@ -479,6 +912,102 @@ def _norm_domain_profile(raw: Any) -> str:
     txt = str(raw or "auto").strip().lower()
     return txt if txt in _DOMAIN_PROFILES else "auto"
 
+def _scope_root_owner(conn: sqlite3.Connection, scope_id: str, fallback: str = "") -> str:
+    sc = scope_get(conn, scope_id) if scope_id else None
+    if sc is None:
+        return str(fallback or "").strip()
+    root_id = str(sc.get("root_swarm_id") or scope_id).strip()
+    if root_id and root_id != scope_id:
+        root_sc = scope_get(conn, root_id)
+        if root_sc is not None and str(root_sc.get("owner_session") or "").strip():
+            return str(root_sc["owner_session"]).strip()
+    return str(sc.get("owner_session") or fallback or "").strip()
+
+def _publish_scope_event(
+    conn: sqlite3.Connection,
+    event_type: str,
+    *,
+    scope_id: str,
+    root_swarm_id: str = "",
+    session_id: str = "",
+    payload: dict[str, Any] | None = None,
+    root_owner_session: str = "",
+) -> None:
+    try:
+        r_id = str(root_swarm_id or scope_id or "")
+        own = str(root_owner_session or "").strip() or _scope_root_owner(conn, scope_id) or _scope_root_owner(conn, r_id)
+        data = dict(payload or {})
+        data.setdefault("root_owner_session", own)
+        EVENT_HUB.publish(
+            event_type,
+            root_swarm_id=r_id,
+            scope_id=scope_id,
+            session_id=session_id,
+            payload=data,
+        )
+    except Exception:
+        pass
+
+def _partition_sync_scope(conn: sqlite3.Connection, scope: dict[str, Any], *, state: str = "open") -> None:
+    pctx = _partition_context_for_conn(conn)
+    if pctx is None:
+        return
+    part_db, base_db = pctx
+    sc_id = str(scope.get("scope_id") or "").strip()
+    root_id = str(scope.get("root_swarm_id") or sc_id).strip()
+    own = str(scope.get("owner_session") or "").strip()
+    root_own = _scope_root_owner(conn, sc_id, own)
+    if not (root_own and root_id and sc_id):
+        return
+    try:
+        lineage_register(root_own, root_own, root_id, root_id, state=state, db_path=part_db, base_db_path=base_db)
+        if sc_id != root_id or (own and own != root_own):
+            lineage_register(own or root_own, root_own, root_id, sc_id, state=state, db_path=part_db, base_db_path=base_db)
+    except Exception:
+        pass
+
+def _partition_sync_member(conn: sqlite3.Connection, scope_id: str, member: dict[str, Any] | None) -> None:
+    if not member:
+        return
+    pctx = _partition_context_for_conn(conn)
+    if pctx is None:
+        return
+    part_db, base_db = pctx
+    sc = scope_get(conn, scope_id)
+    if sc is None:
+        return
+    root_id = str(sc.get("root_swarm_id") or scope_id).strip()
+    root_own = _scope_root_owner(conn, scope_id)
+    if not (root_own and root_id):
+        return
+    cs = str(member.get("child_session") or "").strip()
+    tip = str(member.get("tip_session_id") or "").strip()
+    sub_id = str(member.get("subagent_id") or "").strip()
+    try:
+        if cs:
+            lineage_register(cs, root_own, root_id, scope_id, tip_session_id=tip, state="open", db_path=part_db, base_db_path=base_db)
+        if sub_id and sub_id not in (cs, tip):
+            lineage_register(sub_id, root_own, root_id, scope_id, tip_session_id=tip, state="open", db_path=part_db, base_db_path=base_db)
+    except Exception:
+        pass
+
+def _partition_sync_close(conn: sqlite3.Connection, scope_id: str, root_swarm_id: str, root_owner: str) -> None:
+    pctx = _partition_context_for_conn(conn)
+    if pctx is None:
+        return
+    _, base_db = pctx
+    own = (root_owner or "").strip() or _scope_root_owner(conn, scope_id)
+    if not own:
+        return
+    has_open = conn.execute(
+        "SELECT 1 FROM scopes WHERE depth=0 AND parent_scope_id IS NULL AND state='open' AND closed_ts IS NULL LIMIT 1"
+    ).fetchone() is not None
+    if not has_open:
+        try:
+            lineage_mark_state(own, "closed", root_swarm_id=root_swarm_id, base_db_path=base_db)
+        except Exception:
+            pass
+
 def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id: str | None = None,
                parent_step_id: int | None = None, owner_session: str = "", tier: str = "B",
                vision_anchor: Any = None, plan_json: Any = None, loop_spec: Any = None,
@@ -487,6 +1016,9 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
     root_id = (root_swarm_id or scope_id or "").strip()
     if not root_id:
         raise ValueError("root_swarm_id is required")
+    clean_owner = (owner_session or "").strip()
+    if not clean_owner or clean_owner.lower() in _PLACEHOLDER_OWNERS:
+        raise ValueError("owner_session is required")
     parent_id = (parent_scope_id or "").strip() or None
     dom = _norm_domain_profile(domain_profile)
     def _op() -> dict[str, Any]:
@@ -505,26 +1037,31 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
             "INSERT OR IGNORE INTO scopes(scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, depth, owner_session,"
             " tier, vision_anchor_json, plan_json, loop_spec_json, max_members, state, created_ts, domain_profile) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
             (sid, root_id, parent_id, int(parent_step_id) if parent_step_id is not None else None, spath, depth,
-             (owner_session or "").strip(), (tier or "B").strip().upper()[:4], _to_json(vision_anchor, "{}"),
+             clean_owner, (tier or "B").strip().upper()[:4], _to_json(vision_anchor, "{}"),
              _to_json(plan_json, "{}"), _to_json(loop_spec, "{}"), max(0, int(max_members or 0)), _now(), dom),
         )
-        if owner_session:
-            conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', 0)", (sid, owner_session))
+        conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', 0)", (sid, clean_owner))
         out = scope_get(conn, sid)
         assert out is not None
         return out
     res = _run_immediate(conn, _op)
     if not res.get("ok", True):
         return res
-    try:
-        EVENT_HUB.publish(
-            "scope.opened",
-            root_swarm_id=str(res.get("root_swarm_id") or res["scope_id"]),
-            scope_id=str(res["scope_id"]),
-            payload={"scope_id": str(res["scope_id"]), "depth": int(res.get("depth") or 0)},
-        )
-    except Exception:
-        pass
+    _partition_sync_scope(conn, res, state="open")
+    root_own = _scope_root_owner(conn, str(res["scope_id"]), clean_owner)
+    _publish_scope_event(
+        conn,
+        "scope.opened",
+        root_swarm_id=str(res.get("root_swarm_id") or res["scope_id"]),
+        scope_id=str(res["scope_id"]),
+        root_owner_session=root_own,
+        payload={
+            "scope_id": str(res["scope_id"]),
+            "depth": int(res.get("depth") or 0),
+            "owner_session": str(res.get("owner_session") or clean_owner),
+            "root_owner_session": root_own,
+        },
+    )
     return res
 
 def scope_get_or_open_root(
@@ -541,7 +1078,7 @@ def scope_get_or_open_root(
 ) -> tuple[dict[str, Any], bool]:
     """Atomically reuse an open explicit depth=0 root scope for owner_session or open one under BEGIN IMMEDIATE."""
     own = (owner_session or "").strip()
-    if not own:
+    if not own or own.lower() in _PLACEHOLDER_OWNERS:
         raise ValueError("owner_session is required")
     dom = _norm_domain_profile(domain_profile)
 
@@ -567,16 +1104,21 @@ def scope_get_or_open_root(
         return out, True
 
     res, created = _run_immediate(conn, _op)
+    _partition_sync_scope(conn, res, state="open")
     if created:
-        try:
-            EVENT_HUB.publish(
-                "scope.opened",
-                root_swarm_id=str(res.get("root_swarm_id") or res["scope_id"]),
-                scope_id=str(res["scope_id"]),
-                payload={"scope_id": str(res["scope_id"]), "depth": 0},
-            )
-        except Exception:
-            pass
+        _publish_scope_event(
+            conn,
+            "scope.opened",
+            root_swarm_id=str(res.get("root_swarm_id") or res["scope_id"]),
+            scope_id=str(res["scope_id"]),
+            root_owner_session=own,
+            payload={
+                "scope_id": str(res["scope_id"]),
+                "depth": 0,
+                "owner_session": own,
+                "root_owner_session": own,
+            },
+        )
     return res, created
 
 def scope_watchdog_state_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
@@ -618,11 +1160,18 @@ def scope_of_session(conn: sqlite3.Connection, session_id: str, include_idle: bo
         return None
     states = tuple(LIVE_STATES) if include_idle else (STATE_ACTIVE,)
     def _owned() -> str | None:
-        r = conn.execute("SELECT scope_id FROM scopes WHERE owner_session=? ORDER BY (state='open') DESC, depth DESC, created_ts DESC LIMIT 1", (session_id,)).fetchone()
+        r = conn.execute(
+            "SELECT scope_id FROM scopes WHERE owner_session=? AND state='open' AND closed_ts IS NULL"
+            " ORDER BY depth DESC, created_ts DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
         return str(r["scope_id"]) if r else None
     def _member() -> str | None:
         r = conn.execute(
-            f"SELECT scope_id FROM roster WHERE (child_session=? OR (tip_session_id!='' AND tip_session_id=?)) AND state IN ({','.join('?' * len(states))}) ORDER BY started_ts DESC LIMIT 1",
+            f"SELECT r.scope_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id"
+            f" WHERE (r.child_session=? OR (r.tip_session_id!='' AND r.tip_session_id=?))"
+            f" AND r.state IN ({','.join('?' * len(states))})"
+            f" AND s.state='open' AND s.closed_ts IS NULL ORDER BY r.started_ts DESC LIMIT 1",
             (session_id, session_id, *states),
         ).fetchone()
         return str(r["scope_id"]) if r else None
@@ -766,15 +1315,13 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
             _set_closing_mark(conn, mid, False)
         raise
     if res.get("closing"):
-        try:
-            EVENT_HUB.publish(
-                "scope.closing",
-                root_swarm_id=str(res.get("root_swarm_id") or scope_id),
-                scope_id=scope_id,
-                payload={"scope_id": scope_id, "descendants": res.get("descendants") or []},
-            )
-        except Exception as exc:
-            _log.debug("scope_mark_closing publish error: %s", exc)
+        _publish_scope_event(
+            conn,
+            "scope.closing",
+            root_swarm_id=str(res.get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            payload={"scope_id": scope_id, "descendants": res.get("descendants") or []},
+        )
     return res
 
 
@@ -795,16 +1342,14 @@ def scope_reopen_from_closing(conn: sqlite3.Connection, scope_id: str, *, descen
     for tid in cleared_ids:
         _set_closing_mark(conn, tid, False)
     if ok:
-        try:
-            sc = scope_get(conn, scope_id)
-            EVENT_HUB.publish(
-                "scope.reopened",
-                root_swarm_id=str(sc.get("root_swarm_id") or scope_id) if sc else scope_id,
-                scope_id=scope_id,
-                payload={"scope_id": scope_id},
-            )
-        except Exception as exc:
-            _log.debug("scope_reopen_from_closing publish error: %s", exc)
+        sc = scope_get(conn, scope_id)
+        _publish_scope_event(
+            conn,
+            "scope.reopened",
+            root_swarm_id=str(sc.get("root_swarm_id") or scope_id) if sc else scope_id,
+            scope_id=scope_id,
+            payload={"scope_id": scope_id},
+        )
     return ok
 
 
@@ -910,15 +1455,22 @@ def scope_close(
         for sid in (res.get("scope_ids") or [scope_id]):
             _set_closing_mark(conn, sid, False)
     if res.get("closed") and not res.get("already"):
-        try:
-            EVENT_HUB.publish(
-                "scope.closed",
-                root_swarm_id=str(res.get("root_swarm_id") or scope_id),
-                scope_id=scope_id,
-                payload={"scope_id": scope_id, "closed_by": closed_by or "", "verified": bool(res.get("verified"))},
-            )
-        except Exception:
-            pass
+        r_id = str(res.get("root_swarm_id") or scope_id)
+        root_own = _scope_root_owner(conn, scope_id)
+        _partition_sync_close(conn, scope_id, r_id, root_own)
+        _publish_scope_event(
+            conn,
+            "scope.closed",
+            root_swarm_id=r_id,
+            scope_id=scope_id,
+            root_owner_session=root_own,
+            payload={"scope_id": scope_id, "closed_by": closed_by or "", "verified": bool(res.get("verified"))},
+        )
+        if not conn.in_transaction:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
     return res
 
 def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "cancelled") -> dict[str, Any]:
@@ -980,15 +1532,22 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
     res = _run_immediate(conn, _op)
     for sid in (res.get("scope_ids") or [scope_id]):
         _set_closing_mark(conn, sid, False)
-    try:
-        EVENT_HUB.publish(
-            "scope.closed",
-            root_swarm_id=str(res.get("root_swarm_id") or scope_id),
-            scope_id=scope_id,
-            payload={"scope_id": scope_id, "closed_by": "cancelled", "cancelled": True, "reason": clean_reason},
-        )
-    except Exception:
-        pass
+    r_id = str(res.get("root_swarm_id") or scope_id)
+    root_own = _scope_root_owner(conn, scope_id)
+    _partition_sync_close(conn, scope_id, r_id, root_own)
+    _publish_scope_event(
+        conn,
+        "scope.closed",
+        root_swarm_id=r_id,
+        scope_id=scope_id,
+        root_owner_session=root_own,
+        payload={"scope_id": scope_id, "closed_by": "cancelled", "cancelled": True, "reason": clean_reason},
+    )
+    if not conn.in_transaction:
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
     return res
 
 def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
@@ -1343,15 +1902,13 @@ def scope_rollup_to_parent(conn: sqlite3.Connection, child_scope_id: str, *, sum
         }
     res = _run_immediate(conn, _op)
     if res.get("rolled_up"):
-        try:
-            EVENT_HUB.publish(
-                "scope.rollup",
-                root_swarm_id=str(res.get("root_swarm_id") or res.get("parent_scope_id") or child_scope_id),
-                scope_id=str(res.get("parent_scope_id") or child_scope_id),
-                payload={"child_scope_id": child_scope_id, "parent_step_id": res["parent_step_id"], "newly_ready_count": len(res["newly_ready_steps"])},
-            )
-        except Exception:
-            pass
+        _publish_scope_event(
+            conn,
+            "scope.rollup",
+            root_swarm_id=str(res.get("root_swarm_id") or res.get("parent_scope_id") or child_scope_id),
+            scope_id=str(res.get("parent_scope_id") or child_scope_id),
+            payload={"child_scope_id": child_scope_id, "parent_step_id": res["parent_step_id"], "newly_ready_count": len(res["newly_ready_steps"])},
+        )
     res.pop("root_swarm_id", None)
     return res
 
@@ -1575,16 +2132,14 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
     res = _run_immediate(conn, _op)
     if not res.get("ok", True):
         return res
-    try:
-        EVENT_HUB.publish(
-            "step.submitted",
-            root_swarm_id=str(res.get("root_swarm_id") or scope_id),
-            scope_id=scope_id,
-            session_id=producer_session or "",
-            payload={"step_id": int(step_id), "status": res.get("status"), "attempt": res.get("attempt")},
-        )
-    except Exception:
-        pass
+    _publish_scope_event(
+        conn,
+        "step.submitted",
+        root_swarm_id=str(res.get("root_swarm_id") or scope_id),
+        scope_id=scope_id,
+        session_id=producer_session or "",
+        payload={"step_id": int(step_id), "status": res.get("status"), "attempt": res.get("attempt")},
+    )
     return res
 
 def _has_coordinator_ancestor(conn: sqlite3.Connection, scope_id: str, scope: dict[str, Any]) -> bool:
@@ -2043,8 +2598,11 @@ def _conn_db_path(conn: sqlite3.Connection) -> str | None:
         pass
     return None
 
-def blob_vault_dir(scope_or_root_id: str, db_path: str | os.PathLike[str] | None = None) -> Path:
-    """Return confined CAS blob vault directory <db_dir>/blobs/<safe_root>."""
+def blob_vault_dir(scope_or_root_id: str, db_path: str | os.PathLike[str] | None = None, *, owner_session: str = "") -> Path:
+    """Return confined CAS blob vault directory (per-owner partition when owner_session is supplied, else <db_dir>/blobs/<safe_root>)."""
+    own = str(owner_session or "").strip()
+    if own:
+        return blob_root_for_owner(own, scope_or_root_id, db_path)
     base_p = Path(os.fspath(db_path)).resolve() if db_path is not None else Path(_default_db_path()).resolve()
     db_dir = base_p if base_p.is_dir() else base_p.parent
     blobs_root = (db_dir / "blobs").resolve()
@@ -2110,12 +2668,12 @@ def _infer_blob_kind(explicit_kind: str, mime: str, safe_ext: str, name: str) ->
         return "report"
     return "file"
 
-def blob_resolve(scope_or_root_id: str, sha256: str, *, db_path: str | os.PathLike[str] | None = None) -> Path | None:
+def blob_resolve(scope_or_root_id: str, sha256: str, *, db_path: str | os.PathLike[str] | None = None, owner_session: str = "") -> Path | None:
     """Resolve a CAS sha256 inside the confined blob vault, returning None on traversal or missing blob."""
     clean_sha = str(sha256 or "").strip().lower()
     if not _HEX64_RE.match(clean_sha):
         return None
-    vault = blob_vault_dir(scope_or_root_id, db_path=db_path)
+    vault = blob_vault_dir(scope_or_root_id, db_path=db_path, owner_session=owner_session)
     if not vault.is_dir():
         return None
     vault_res = vault.resolve()
@@ -2132,13 +2690,32 @@ def blob_resolve(scope_or_root_id: str, sha256: str, *, db_path: str | os.PathLi
             return rp
     return None
 
-def _write_cas_blob(raw_bytes: bytes, scope_or_root_id: str, *, mime: str, safe_ext: str, kind: str, name: str, caption: str, db_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+def blob_path_for_uri(uri: str, *, db_path: str | os.PathLike[str] | None = None, owner_session: str = "") -> Path | None:
+    """Resolve a swarm-blob://<root_or_scope>/<sha256> URI cleanly inside the confined blob vault."""
+    raw = str(uri or "").strip()
+    if not raw.startswith("swarm-blob://"):
+        return None
+    rest = raw[len("swarm-blob://"):]
+    if not rest or "\\" in rest or "?" in rest or "#" in rest:
+        return None
+    parts = rest.split("/")
+    if len(parts) != 2:
+        return None
+    root_part, sha_tail = parts[0].strip(), parts[1].strip()
+    if not root_part or root_part in (".", "..") or not sha_tail:
+        return None
+    clean_sha = sha_tail.split(".", 1)[0].strip().lower()
+    if not _HEX64_RE.match(clean_sha):
+        return None
+    return blob_resolve(root_part, clean_sha, db_path=db_path, owner_session=owner_session)
+
+def _write_cas_blob(raw_bytes: bytes, scope_or_root_id: str, *, mime: str, safe_ext: str, kind: str, name: str, caption: str, db_path: str | os.PathLike[str] | None = None, owner_session: str = "") -> dict[str, Any]:
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     safe_root = _safe_blob_root(scope_or_root_id)
-    vault = blob_vault_dir(scope_or_root_id, db_path=db_path)
+    vault = blob_vault_dir(scope_or_root_id, db_path=db_path, owner_session=owner_session)
     vault.mkdir(parents=True, exist_ok=True)
     vault_res = vault.resolve()
-    existing = blob_resolve(scope_or_root_id, sha256, db_path=db_path)
+    existing = blob_resolve(scope_or_root_id, sha256, db_path=db_path, owner_session=owner_session)
     if existing is not None:
         dest = existing
     else:
@@ -2178,6 +2755,7 @@ def blob_store_bytes(
     mime: str = "text/plain",
     caption: str = "",
     db_path: str | os.PathLike[str] | None = None,
+    owner_session: str = "",
 ) -> dict[str, Any]:
     """Store raw bytes in CAS blob vault with magic-byte verification."""
     if not isinstance(data, (bytes, bytearray)):
@@ -2195,6 +2773,7 @@ def blob_store_bytes(
         name=name,
         caption=caption,
         db_path=db_path,
+        owner_session=owner_session,
     )
 
 def blob_store_file(
@@ -2205,6 +2784,7 @@ def blob_store_file(
     name: str = "",
     caption: str = "",
     db_path: str | os.PathLike[str] | None = None,
+    owner_session: str = "",
 ) -> dict[str, Any]:
     """Safely store a regular non-symlink file in the CAS blob vault with magic-byte image detection."""
     raw_p = Path(os.fspath(src_path))
@@ -2227,6 +2807,7 @@ def blob_store_file(
         name=name or resolved.name,
         caption=caption,
         db_path=db_path,
+        owner_session=owner_session,
     )
 
 
@@ -2378,28 +2959,26 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
                          (now, scope_id, sender_session, sender_session))
         return MsgRef(msg_id, bseq), root_id, target, local_atts
     ref, root_id, target, final_atts = _run_immediate(conn, _op)
-    try:
-        EVENT_HUB.publish(
-            "board.post",
-            root_swarm_id=root_id,
-            scope_id=scope_id,
-            session_id=sender_session or "",
-            payload={
-                "scope_id": scope_id,
-                "message_id": int(ref),
-                "board_seq": ref.board_seq,
-                "kind": kind,
-                "sender_name": (sender_name or "")[:128],
-                "to_session": target,
-                "audience": aud,
-                "urgency": urg,
-                "pinned": bool(pinned_int),
-                "reply_to": reply_id,
-                "attachments": final_atts,
-            },
-        )
-    except Exception:
-        pass
+    _publish_scope_event(
+        conn,
+        "board.post",
+        root_swarm_id=root_id,
+        scope_id=scope_id,
+        session_id=sender_session or "",
+        payload={
+            "scope_id": scope_id,
+            "message_id": int(ref),
+            "board_seq": ref.board_seq,
+            "kind": kind,
+            "sender_name": (sender_name or "")[:128],
+            "to_session": target,
+            "audience": aud,
+            "urgency": urg,
+            "pinned": bool(pinned_int),
+            "reply_to": reply_id,
+            "attachments": final_atts,
+        },
+    )
     return ref
 
 def mark_steer_delivered(conn: sqlite3.Connection, scope_id: str, msg_ids: list[int]) -> int:
@@ -3109,7 +3688,13 @@ def roster_update_tip(conn: sqlite3.Connection, session_id: str, new_tip: str, *
         return 0
     sql = ("UPDATE roster SET tip_session_id=?" + (", compaction_count=compaction_count+1" if bump_compaction else "")
            + ", last_seen_ts=? WHERE child_session=? OR (tip_session_id!='' AND tip_session_id=?)")
-    return int(_run_immediate(conn, lambda: int(conn.execute(sql, (new_tip, _now(), session_id, session_id)).rowcount or 0)))
+    n = int(_run_immediate(conn, lambda: int(conn.execute(sql, (new_tip, _now(), session_id, session_id)).rowcount or 0)))
+    if n > 0 and _partition_context_for_conn(conn) is not None:
+        r = conn.execute("SELECT scope_id, child_session FROM roster WHERE tip_session_id=? ORDER BY last_seen_ts DESC LIMIT 1", (new_tip,)).fetchone()
+        if r is not None:
+            m = member_row(conn, str(r["scope_id"]), str(r["child_session"]))
+            _partition_sync_member(conn, str(r["scope_id"]), m)
+    return n
 
 def roster_list(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
     return [dict(r) for r in conn.execute("SELECT * FROM roster WHERE scope_id=? ORDER BY started_ts ASC", (scope_id,)).fetchall()]
@@ -3206,7 +3791,9 @@ def roster_promote_spawn(
                                  goal=goal, context=context, toolsets=toolsets, endpoint=endpoint, tip_session_id=child_session,
                                  allowed_paths=allowed_paths, root_parent_session_id=root_parent_session_id, state=STATE_ACTIVE)
         return member_row(conn, scope_id, child_session)
-    return _run_immediate(conn, _op)
+    out = _run_immediate(conn, _op)
+    _partition_sync_member(conn, scope_id, out)
+    return out
 
 def roster_upsert(
     conn: sqlite3.Connection, scope_id: str, child_session: str, *, subagent_id: str | None = None,
@@ -3256,7 +3843,9 @@ def roster_upsert(
         out = member_row(conn, scope_id, canon)
         assert out is not None
         return out
-    return _run_immediate(conn, _op)
+    out = _run_immediate(conn, _op)
+    _partition_sync_member(conn, scope_id, out)
+    return out
 
 def roster_try_wake(
     conn: sqlite3.Connection, scope_id: str, child_session: str, *,
@@ -3630,17 +4219,15 @@ def roster_retire(conn: sqlite3.Connection, scope_id: str, child_session: str, s
         return True
     ok = bool(_run_immediate(conn, _op))
     if ok:
-        try:
-            sc = scope_get(conn, scope_id)
-            EVENT_HUB.publish(
-                "lifecycle.retired",
-                root_swarm_id=str(sc.get("root_swarm_id") or scope_id) if sc else scope_id,
-                scope_id=scope_id,
-                session_id=child_session,
-                payload={"scope_id": scope_id, "session_id": child_session},
-            )
-        except Exception:
-            pass
+        sc = scope_get(conn, scope_id)
+        _publish_scope_event(
+            conn,
+            "lifecycle.retired",
+            root_swarm_id=str(sc.get("root_swarm_id") or scope_id) if sc else scope_id,
+            scope_id=scope_id,
+            session_id=child_session,
+            payload={"scope_id": scope_id, "session_id": child_session},
+        )
     return ok
 
 def resolve_member(conn: sqlite3.Connection, scope_id: str, ref: str) -> dict[str, Any] | None:
@@ -3652,9 +4239,6 @@ def resolve_member(conn: sqlite3.Connection, scope_id: str, ref: str) -> dict[st
         for m in pool:
             if target in (m.get("child_session"), m.get("tip_session_id"), m.get("subagent_id")) or (m.get("role_name") or "").strip().lower() == target.lower():
                 return m
-        hits = [m for m in pool if str(m.get("child_session") or "").endswith(target)]
-        if len(hits) == 1:
-            return hits[0]
     return None
 
 _SHA_SUFFIX_RE = re.compile(r"#[0-9a-f]{6,16}$", re.IGNORECASE)
@@ -3963,15 +4547,13 @@ def fact_put(
     res = _run_immediate(conn, _op)
     if not res.get("ok", True):
         return res
-    try:
-        EVENT_HUB.publish(
-            "fact.put",
-            root_swarm_id=str((scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
-            scope_id=scope_id,
-            payload={"fact_id": res["id"], "namespace": ns, "key": clean_key, "kind": kd},
-        )
-    except Exception:
-        pass
+    _publish_scope_event(
+        conn,
+        "fact.put",
+        root_swarm_id=str((scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
+        scope_id=scope_id,
+        payload={"fact_id": res["id"], "namespace": ns, "key": clean_key, "kind": kd},
+    )
     return res
 
 def fact_query(
@@ -3985,32 +4567,46 @@ def fact_query(
     include_project_key: str = "",
     limit: int = 50,
 ) -> dict[str, Any]:
-    """Query active/verified facts monotonically (KV-cache append-friendly with optional project_key carryover)."""
+    """Query active/verified facts monotonically, strictly bounded to scope_id or same root/owner partition."""
+    sc_id = str(scope_id or "").strip()
+    floor = max(0, int(since_id or 0))
+    if not sc_id:
+        return {"ok": False, "error": "scope_id is required for fact_query", "facts": [], "count": 0, "has_more": False, "last_id": floor}
     lim = max(1, min(int(limit or 50), 200))
     pk = (include_project_key or "").strip()[:160]
-    floor = max(0, int(since_id or 0))
     min_c = max(0.0, float(min_confidence or 0.0))
-    if pk:
-        sql = "SELECT * FROM facts WHERE (scope_id=? OR project_key=?) AND status IN ('active', 'verified') AND confidence>=? AND id>?"
-        params: list[Any] = [scope_id, pk, min_c, floor]
+    scope_row = scope_get(conn, sc_id)
+    if pk and scope_row is not None:
+        root_id = str(scope_row.get("root_swarm_id") or sc_id).strip()
+        root_owner = _scope_root_owner(conn, sc_id)
+        sql = (
+            "SELECT f.* FROM facts f"
+            " LEFT JOIN scopes fs ON f.scope_id=fs.scope_id"
+            " LEFT JOIN scopes fr ON COALESCE(NULLIF(fs.root_swarm_id, ''), f.scope_id)=fr.scope_id"
+            " WHERE (f.scope_id=? OR (f.project_key=? AND f.project_key!=''"
+            " AND (COALESCE(NULLIF(fs.root_swarm_id, ''), f.scope_id)=?"
+            " OR (? != '' AND COALESCE(NULLIF(fr.owner_session, ''), fs.owner_session, '')=?))))"
+            " AND f.status IN ('active', 'verified') AND f.confidence>=? AND f.id>?"
+        )
+        params: list[Any] = [sc_id, pk, root_id, root_owner, root_owner, min_c, floor]
     else:
-        sql = "SELECT * FROM facts WHERE scope_id=? AND status IN ('active', 'verified') AND confidence>=? AND id>?"
-        params = [scope_id, min_c, floor]
+        sql = "SELECT f.* FROM facts f WHERE f.scope_id=? AND f.status IN ('active', 'verified') AND f.confidence>=? AND f.id>?"
+        params = [sc_id, min_c, floor]
     if namespace:
-        sql += " AND namespace=?"
+        sql += " AND f.namespace=?"
         params.append(str(namespace).strip().lower()[:64])
     if kind:
-        sql += " AND kind=?"
+        sql += " AND f.kind=?"
         params.append(str(kind).strip().lower()[:48])
-    rows = conn.execute(sql + " ORDER BY id ASC", tuple(params)).fetchall()
-    if pk and rows:
-        # Prefer scope-local rows or newest cross-run row per (namespace, key) while preserving ascending ID order.
+    rows = conn.execute(sql + " ORDER BY f.id ASC", tuple(params)).fetchall()
+    if pk and rows and scope_row is not None:
+        # Prefer scope-local rows or newest same-owner row per (namespace, key) while preserving ascending ID order.
         by_key: dict[tuple[str, str], dict[str, Any]] = {}
         for r in rows:
             d = dict(r)
             k_pair = (str(d["namespace"]), str(d["key"]))
             cur = by_key.get(k_pair)
-            if cur is None or (d["scope_id"] == scope_id and cur["scope_id"] != scope_id) or (d["scope_id"] == cur["scope_id"] and int(d["id"]) > int(cur["id"])):
+            if cur is None or (d["scope_id"] == sc_id and cur["scope_id"] != sc_id) or (d["scope_id"] == cur["scope_id"] and int(d["id"]) > int(cur["id"])):
                 by_key[k_pair] = d
         deduped = sorted(by_key.values(), key=lambda x: int(x["id"]))
     else:
@@ -4018,7 +4614,7 @@ def fact_query(
     has_more = len(deduped) > lim
     items = [_format_fact(r) for r in deduped[:lim]]
     last_id = int(items[-1]["id"]) if items else floor
-    return {"ok": True, "scope_id": scope_id, "facts": items, "count": len(items), "has_more": has_more, "last_id": last_id}
+    return {"ok": True, "scope_id": sc_id, "facts": items, "count": len(items), "has_more": has_more, "last_id": last_id}
 
 def fact_verify(
     conn: sqlite3.Connection,
@@ -4294,15 +4890,13 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
     res = _run_immediate(conn, _op)
     if not res.get("ok", True):
         return res
-    try:
-        EVENT_HUB.publish(
-            "step.split",
-            root_swarm_id=str((scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
-            scope_id=scope_id,
-            payload={"parent_step_id": pid, "created_step_ids": res["created_step_ids"], "rewired_steps": res["rewired_steps"]},
-        )
-    except Exception:
-        pass
+    _publish_scope_event(
+        conn,
+        "step.split",
+        root_swarm_id=str((scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
+        scope_id=scope_id,
+        payload={"parent_step_id": pid, "created_step_ids": res["created_step_ids"], "rewired_steps": res["rewired_steps"]},
+    )
     return res
 
 
