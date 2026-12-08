@@ -231,7 +231,8 @@ def test_v82_verifier_gate_retired_coord_fallback_m3_and_m9(v82_env, monkeypatch
     # M3: non-writer researcher crash triggers retry instead of silent failed strand
     sid_m3 = "sw-v82m3"
     bus.scope_open(conn, root_swarm_id=sid_m3, owner_session="prim_m3", tier="B", vision_anchor="M3", scope_id=sid_m3)
-    bus.roster_upsert(conn, sid_m3, "res_m3", role_name="scout", role_profile="researcher", parent_session="prim_m3")
+    bus.roster_upsert(conn, sid_m3, "coord_m3", role_name="coordinator", role_profile="coordinator", parent_session="prim_m3")
+    bus.roster_upsert(conn, sid_m3, "res_m3", role_name="scout", role_profile="researcher", parent_session="coord_m3")
     st_res = bus.step_create(conn, sid_m3, name="scout", role_profile="researcher", work_packet={"objective": "Investigate"})
     bus.step_claim_cas(conn, sid_m3, "res_m3", role_name="scout", step_id=st_res)
     bus.step_submit(conn, sid_m3, st_res, "res_m3", status="failed", summary="Timeout")
@@ -239,11 +240,11 @@ def test_v82_verifier_gate_retired_coord_fallback_m3_and_m9(v82_env, monkeypatch
     assert m3_res["ok"] is True and m3_res["action"] != "noop"
     assert bus.step_get(conn, sid_m3, st_res)["attempt"] >= 2
 
-    # Standalone judge spawn forces requires_verdict=0 even if caller passes True
+    # Standalone judge spawn forces requires_verdict=0 even if caller passes True (invoked by @coordinator)
     sp_judge = json.loads(
         tools.hive_spawn(
             {"scope_id": sid_m3, "name": "ver-auto", "role_profile": "verifier", "goal": "Verify standalone", "requires_verdict": True},
-            session_id="prim_m3",
+            session_id="coord_m3",
         )
     )
     assert sp_judge["ok"] is True
@@ -357,19 +358,27 @@ def test_v82_grant_paths_auth_validation_and_windows_primary_guard(v82_env):
     assert bus.grant_member_paths(conn, sid, "ver_gp", ["src/z.py"])["ok"] is False
     assert bus.grant_member_paths(conn, sid, "c_ro", ["src/z.py"])["ok"] is False
 
-    # 3. Primary guard catches mixed Windows backslash/case overlap while permitting disjoint specialist
-    bus.roster_upsert(conn, sid, "c_src", role_name="src-coder", role_profile="coder", parent_session="coord_gp", allowed_paths=[str(ws / "src")])
+    # 3. Coordinator spawn guard catches mixed Windows backslash/case overlap while permitting disjoint specialist (Primary stays blocked from direct specialist spawn)
+    bus.roster_upsert(conn, sid, "c_src", role_name="src-coder", role_profile="coder", parent_session="coord_gp", allowed_paths=[str(ws / "src" / "sub")])
+    assert bus.claim_upsert(conn, sid, str(ws / "src" / "sub"), "c_src")["ok"] is True
+    prim_bypass = json.loads(
+        tools.hive_spawn(
+            {"scope_id": sid, "name": "doc-prim", "role_profile": "documenter", "goal": "Docs", "allowed_paths": [str(ws / "docs/README.md")]},
+            session_id="prim_gp",
+        )
+    )
+    assert prim_bypass["ok"] is False and "hive_post" in prim_bypass["error"]
     bad_prim = json.loads(
         tools.hive_spawn(
-            {"scope_id": sid, "name": "doc1", "role_profile": "documenter", "goal": "Docs", "allowed_paths": [str(ws / "src") + "\\sub\\README.md"]},
-            session_id="prim_gp",
+            {"scope_id": sid, "name": "doc1", "role_profile": "documenter", "goal": "Docs", "allowed_paths": [str(ws / "src" / "sub") + "\\README.md"]},
+            session_id="coord_gp",
         )
     )
     assert bad_prim["ok"] is False
     ok_prim = json.loads(
         tools.hive_spawn(
             {"scope_id": sid, "name": "doc-top", "role_profile": "documenter", "goal": "Docs", "allowed_paths": [str(ws / "docs/README.md")]},
-            session_id="prim_gp",
+            session_id="coord_gp",
         )
     )
     assert ok_prim["ok"] is True
@@ -663,9 +672,18 @@ def test_v822_scope_claim_digest_race_wave2_close_and_stranded_closing(v82_env):
     assert bus.scope_claim_digest(conn, sid) is False
     assert bus.scope_get(conn, sid)["state"] == "open"
 
-    # 3. Primary's immediate hive_scope(action='close') succeeds cleanly (never stuck 'closing')
+    # 3. Independent QA close gate rejects unverified close, then Primary's hive_scope(action='close') succeeds cleanly after verifier PASS (never stuck 'closing')
     bus.roster_retire(conn, sid, "w_d1", fail_waiting=False)
     bus.roster_retire(conn, sid, "w_d2", fail_waiting=False)
+    unver_close = json.loads(tools.hive_scope({"action": "close", "scope_id": sid, "summary": "Premature"}, session_id="prim_d"))
+    assert unver_close["ok"] is False and "independent verification required" in unver_close["error"].lower()
+
+    st_v = bus.step_create(conn, sid, name="verifier-d", role_profile="verifier", work_packet={"objective": "Verify"})
+    bus.roster_upsert(conn, sid, "v_d1", role_name="verifier-d", role_profile="verifier", parent_session="coord_d")
+    bus.step_claim_cas(conn, sid, "v_d1", role_name="verifier-d", step_id=st_v)
+    bus.verdict_record(conn, sid, st1, 1, "v_d1", "PASS", "All waves verified")
+    bus.step_submit(conn, sid, st_v, "v_d1", status="done", summary="Verified")
+    bus.roster_retire(conn, sid, "v_d1", fail_waiting=False)
     bus.roster_retire(conn, sid, "coord_d", fail_waiting=False)
     close_res = json.loads(tools.hive_scope({"action": "close", "scope_id": sid, "summary": "Shipped"}, session_id="prim_d"))
     assert close_res["ok"] is True and close_res["closed"] is True and close_res["verified"] is True

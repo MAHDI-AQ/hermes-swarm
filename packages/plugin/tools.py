@@ -2713,28 +2713,60 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         return _fail(f"bus unavailable: {exc}")
     try:
         scope_id = _resolve_scope_id(conn, args, session_id)
+        explicit_to = _text(args.get("to"), "to").strip()
+        raw_body = args.get("message")
+        if raw_body is None:
+            raw_body = args.get("body")
+        if raw_body is None:
+            raw_body = args.get("text")
+        pre_body = _text(raw_body, "message", limit=4000).strip()
+        if not scope_id and session_id:
+            cand_sid = _resolve_reopenable_root_scope_id(conn, session_id)
+            if cand_sid and _targets_coordinator_or_all(conn, cand_sid, explicit_to, pre_body):
+                scope_id = cand_sid
         if not scope_id:
             return _fail("no active scope for this session", next="Start a swarm with hive_spawn or reply directly.")
         scope = _bus.scope_get(conn, scope_id) or {}
         if not scope:
             return _fail(f"scope {scope_id!r} not found")
+        ctx = kwargs.get("ctx") or get_ctx()
+        auto_reopened = False
+        reopened_coord_sess = ""
         if scope.get("state") == "closed" or scope.get("closed_ts"):
-            return _fail("swarm is already closed")
+            canon_pre = _canonical_session(conn, scope_id, session_id) if session_id else ""
+            scope_own = str(scope.get("owner_session") or "")
+            is_root_own = bool(
+                not scope.get("parent_scope_id")
+                and str(scope.get("closed_by") or "").strip().lower() != "cancelled"
+                and session_id
+                and scope_own
+                and canon_pre == scope_own
+            )
+            if is_root_own and _targets_coordinator_or_all(conn, scope_id, explicit_to, pre_body):
+                rres = _reopen_scope_runtime(
+                    conn,
+                    scope,
+                    scope_id,
+                    caller_session=canon_pre or session_id,
+                    reason=pre_body[:240],
+                    ctx=ctx,
+                )
+                if not (isinstance(rres, dict) and rres.get("ok")):
+                    return _fail("swarm is already closed")
+                scope = _bus.scope_get(conn, scope_id) or scope
+                auto_reopened = True
+                reopened_coord_sess = str(rres.get("coordinator_session") or "").strip()
+            else:
+                return _fail("swarm is already closed")
         root_id = str(scope.get("root_swarm_id") or scope_id)
         root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope
         root_owner = str((root_scope or scope).get("owner_session") or "")
         supports_spill = hasattr(_bus, "blob_store_bytes") and "attachments" in inspect.signature(_bus.post_msg).parameters
         max_body = int(getattr(_bus, "MAX_BODY", 64000) or 64000)
         msg_cap = 262144 if supports_spill else max_body
-        raw_body = args.get("message")
-        if raw_body is None:
-            raw_body = args.get("body")
-        if raw_body is None:
-            raw_body = args.get("text")
         body = _text(raw_body, "message", limit=msg_cap).strip()
         if not body:
             return _fail("message is required", next="Pass message text to post on the board.")
-        explicit_to = _text(args.get("to"), "to").strip()
         resolves_ref = _int(args.get("resolves"), 0, low=0)
         is_decision = (bool(_parse_bool(args.get("decision"), False)) or explicit_to.lower() == "human") and not bool(resolves_ref)
         grant_paths = _str_list(args.get("grant_paths"))
@@ -2940,6 +2972,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             att_wake_suffix = "\nAttachments: " + " ".join(att_notes)
 
         woke_names: list[str] = []
+        woke_sessions: set[str] = set()
         session_labels = _driver._scope_session_labels(conn, scope_id, scope)
         # Concrete non-None addressees wake automatically; @all (None) and self never wake
         for target_sess, (mid, bseq) in zip(targets, msg_refs):
@@ -2969,6 +3002,9 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                         react_cnt = int(react_fn(conn, scope_id, target_sess) or 0)
                         if react_cnt > 0:
                             _resolve_watchdog_pause_if_owner(conn, scope_id, scope, session_id)
+            wake_kw: dict[str, Any] = {}
+            if auto_reopened and target_sess == reopened_coord_sess and "bypass_breaker" in inspect.signature(_driver.notify_owner_or_wake).parameters:
+                wake_kw["bypass_breaker"] = True
             wres = _driver.notify_owner_or_wake(
                 conn,
                 root_id,
@@ -2979,12 +3015,36 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 ticket=mid,
                 board_seq=bseq,
                 by_session=canon_sender or sender_name,
+                **wake_kw,
             )
             if wres.get("woke") or wres.get("steered") or wres.get("queued"):
+                woke_sessions.add(target_sess)
                 lbl = (session_labels.get(target_sess) or target_sess[-8:]).lstrip("@")
                 handle = f"@{lbl}" if lbl else "@teammate"
                 if handle not in woke_names:
                     woke_names.append(handle)
+        if auto_reopened and reopened_coord_sess and reopened_coord_sess not in woke_sessions and reopened_coord_sess not in self_sids:
+            mid0, bseq0 = msg_refs[0]
+            wake_kw2: dict[str, Any] = {}
+            if "bypass_breaker" in inspect.signature(_driver.notify_owner_or_wake).parameters:
+                wake_kw2["bypass_breaker"] = True
+            wres2 = _driver.notify_owner_or_wake(
+                conn,
+                root_id,
+                scope_id,
+                reopened_coord_sess,
+                f"From @{sender_name} (#{bseq0}): {post_body}{att_wake_suffix}",
+                ctx=ctx,
+                ticket=mid0,
+                board_seq=bseq0,
+                by_session=canon_sender or sender_name,
+                **wake_kw2,
+            )
+            if wres2.get("woke") or wres2.get("steered") or wres2.get("queued"):
+                lbl2 = (session_labels.get(reopened_coord_sess) or reopened_coord_sess[-8:]).lstrip("@")
+                handle2 = f"@{lbl2}" if lbl2 else "@coordinator"
+                if handle2 not in woke_names:
+                    woke_names.append(handle2)
         _driver.signal_board_event()
         return _ok(
             scope_id=scope_id,
@@ -2992,6 +3052,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             board_seq=board_seqs[0],
             channel=channel,
             woke=woke_names,
+            **({"reopened": True} if auto_reopened else {}),
             **({"granted_paths": granted_paths} if granted_paths else {}),
             **({"attachments": stored_atts} if stored_atts else {}),
             **({"thread_id": thread_id} if thread_id else {}),
@@ -3084,11 +3145,91 @@ def _current_session_key() -> str:
 
 
 _DYNAMIC_ORCHESTRATION_GUIDANCE = (
-    "Dynamic swarm active: for multi-phase work, launch @coordinator via hive_spawn(name='coordinator', "
-    "role='coordinator', brief=...) so it runs waves end-to-end; roles are role= values (never tool names) "
-    "and each hive_spawn runs in its own tool call. Live hive_* schemas and active config take precedence "
-    "over older notes. End your turn cleanly to let teammates work."
+    "Vision-Only Primary active: launch @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "and stay strictly at user vision, steering @coordinator, and judging proof — leave coding, builds, tests, "
+    "and browsers to the swarm (including on completion; push gaps back via hive_post(to='coordinator', ...), which reopens automatically). "
+    "@coordinator may delegate Coordinator Helpers (lead nested sub-swarms via parent_scope_id, planner, secretary) on large builds. "
+    "Roles are role= parameter values (not tool names); run one hive_spawn per tool call. "
+    "Live hive_* schemas and runtime rules take precedence over older notes."
 )
+
+
+def _resolve_reopenable_root_scope_id(conn: Any, session_id: str) -> str | None:
+    """Return latest non-cancelled closed root scope owned by session_id, if any."""
+    sess = str(session_id or "").strip()
+    if conn is None or not sess:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT scope_id FROM scopes "
+            "WHERE owner_session = ? AND parent_scope_id IS NULL "
+            "AND state = 'closed' AND lower(COALESCE(closed_by, '')) != 'cancelled' "
+            "ORDER BY COALESCE(closed_ts, created_ts) DESC LIMIT 1",
+            (sess,),
+        ).fetchone()
+        return str(row["scope_id"]) if row and row["scope_id"] else None
+    except Exception:
+        return None
+
+
+def _targets_coordinator_or_all(conn: Any, scope_id: str | None, explicit_to: str, body: str) -> bool:
+    """Return True when post targets @coordinator, a scope coordinator/lead handle, or @all."""
+    coord_names: set[str] = {"coordinator", "all", "*"}
+    if conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            for r in conn.execute(
+                "SELECT role_name FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead')",
+                (scope_id,),
+            ).fetchall():
+                rn = str(r["role_name"] or "").strip().lstrip("@").lower()
+                if rn:
+                    coord_names.add(rn)
+    exp_clean = str(explicit_to or "").strip().lstrip("@").lower()
+    if exp_clean:
+        return exp_clean in coord_names
+    for tok in re.findall(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9_-]*)", str(body or "")):
+        if tok.lower() in coord_names:
+            return True
+    return False
+
+
+def _reopen_scope_runtime(
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    *,
+    caller_session: str,
+    reason: str = "",
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Reopen a closed root scope via bus.scope_reopen, clear runtime retire state, and emit desktop event."""
+    reopen_fn = getattr(_bus, "scope_reopen", None)
+    if not callable(reopen_fn):
+        return {"ok": False, "error": "scope_reopen unavailable"}
+    reopen_res = reopen_fn(conn, scope_id, reopened_by=caller_session, reason=reason)
+    if not (isinstance(reopen_res, dict) and reopen_res.get("ok")):
+        return reopen_res if isinstance(reopen_res, dict) else {"ok": False, "error": "unable to reopen scope"}
+    coord_sess = str(reopen_res.get("coordinator_session") or "").strip()
+    coord_name = str(reopen_res.get("coordinator_name") or "coordinator").strip() or "coordinator"
+    root_id = str(reopen_res.get("root_swarm_id") or scope.get("root_swarm_id") or scope_id)
+    if coord_sess and hasattr(_driver, "clear_intentional_cancel"):
+        with contextlib.suppress(Exception):
+            _driver.clear_intentional_cancel(coord_sess, scope_id=scope_id)
+    _driver.remember_scope_owner(root_id)
+    if ctx is not None:
+        _ensure_watchdog_started(ctx)
+    reopen_owner = _partition_owner_for_scope(conn, scope) or str(scope.get("owner_session") or "")
+    with contextlib.suppress(Exception):
+        _driver._publish_lifecycle_event(
+            "lifecycle.scope_reopened",
+            root_id,
+            scope_id,
+            caller_session or "owner",
+            {"state": "open", "event": "scope_reopened", "reason": str(reason or "")[:240], "coordinator": coord_name},
+            root_owner_session=reopen_owner,
+        )
+    _driver.signal_board_event()
+    return reopen_res
 
 
 def _open_scope_impl(
@@ -3323,6 +3464,12 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             va = _driver._json_loads(scope.get("vision_anchor_json"), {})
             lp = _driver._json_loads(scope.get("loop_spec_json"), {})
             goal_str = str((va.get("goal") if isinstance(va, dict) else "") or "")
+            is_child_open = bool(scope.get("parent_scope_id"))
+            open_next = (
+                "Spawn domain specialists with hive_spawn(name, role, brief, paths)."
+                if is_child_open
+                else "Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...)."
+            )
             return _ok(
                 scope_id=scope.get("scope_id"),
                 state=scope.get("state") or "open",
@@ -3330,10 +3477,12 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 goal=goal_str,
                 **({"parent_scope_id": scope["parent_scope_id"]} if scope.get("parent_scope_id") else {}),
                 **({"reused_existing": True} if scope.get("reused_existing") else {"orchestration_guidance": _DYNAMIC_ORCHESTRATION_GUIDANCE}),
-                next="Spawn teammates with hive_spawn(name, role, brief, paths).",
+                next=open_next,
             )
 
         scope_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
+        if not scope_id and action == "reopen" and session_id:
+            scope_id = _resolve_reopenable_root_scope_id(conn, session_id)
         if not scope_id:
             return _fail("no active scope for this session (call hive_scope(action='open') first)")
 
@@ -3584,6 +3733,20 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                         "Only the swarm owner or coordinator may close this swarm; call hive_submit(outcome='done') instead."
                     )
 
+            if not force and not scope.get("parent_scope_id"):
+                vsum_fn = getattr(_bus, "scope_verification_summary", None)
+                if callable(vsum_fn):
+                    vsum = vsum_fn(conn, scope_id)
+                    if (
+                        isinstance(vsum, dict)
+                        and vsum.get("has_writer_steps")
+                        and not (vsum.get("has_judge_pass") or vsum.get("has_converged_review"))
+                    ):
+                        return _fail(
+                            "Independent verification required before closing: spawn an independent verifier/breaker/critic lane "
+                            "(or converge a hive_review) and record a PASS verdict before calling hive_scope(action='close')."
+                        )
+
             stored_atts = _ingest_attachments(
                 conn,
                 scope,
@@ -3823,7 +3986,81 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 out_res["attachments"] = stored_atts
             return json.dumps(out_res)
 
-        return _fail("action must be one of: open, status, retire, cancel, close")
+        if action == "reopen":
+            scope = _bus.scope_get(conn, scope_id)
+            if not scope:
+                return _fail(f"scope {scope_id!r} not found")
+            if scope.get("parent_scope_id"):
+                return _fail("Only root swarms can be reopened directly.")
+            canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+            scope_owner = str(scope.get("owner_session") or "")
+            if session_id and (not scope_owner or (canon_caller != scope_owner and session_id != scope_owner)):
+                return _fail("Only the root swarm owner may reopen this swarm.")
+            if str(scope.get("closed_by") or "").strip().lower() == "cancelled":
+                return _fail("Cancelled swarms cannot be reopened; start a new swarm instead.")
+            reason = _text(args.get("reason") or args.get("summary") or args.get("message"), "reason", limit=4000).strip()
+            ctx = kwargs.get("ctx") or get_ctx()
+            reopen_res = _reopen_scope_runtime(
+                conn,
+                scope,
+                scope_id,
+                caller_session=canon_caller or session_id or scope_owner or "owner",
+                reason=reason,
+                ctx=ctx,
+            )
+            if not (isinstance(reopen_res, dict) and reopen_res.get("ok")):
+                return _fail(str((reopen_res or {}).get("error") or "unable to reopen scope"), scope_id=scope_id)
+            root_id = str(reopen_res.get("root_swarm_id") or scope.get("root_swarm_id") or scope_id)
+            coord_sess = str(reopen_res.get("coordinator_session") or "").strip()
+            coord_name = str(reopen_res.get("coordinator_name") or "coordinator").strip() or "coordinator"
+            woke_list: list[str] = []
+            if reason:
+                mid_r = 0
+                bseq_r = 0
+                try:
+                    mref_r = _bus.post_msg(
+                        conn,
+                        scope_id,
+                        sender_session=canon_caller or session_id or scope_owner or "owner",
+                        sender_name="primary",
+                        kind="steer",
+                        body=reason,
+                        to_session=coord_sess or None,
+                        audience="coordinator",
+                        parse_mentions=False,
+                    )
+                    mid_r, bseq_r = _driver._unpack_msg_ref(mref_r)
+                except Exception as exc:
+                    logger.debug("reopen pushback post skipped (%s): %s", scope_id, exc)
+                if coord_sess:
+                    wake_kw_r: dict[str, Any] = {"reason": "scope_reopen"}
+                    if "bypass_breaker" in inspect.signature(_driver.wake_teammate).parameters:
+                        wake_kw_r["bypass_breaker"] = True
+                    wres_r = _driver.wake_teammate(
+                        root_id,
+                        scope_id,
+                        coord_sess,
+                        f"From @primary (#{bseq_r}): {reason}",
+                        ctx=ctx,
+                        conn=conn,
+                        by_session=canon_caller or session_id or "owner",
+                        ticket=mid_r,
+                        **wake_kw_r,
+                    )
+                    if wres_r.get("woke") or wres_r.get("steered") or wres_r.get("queued"):
+                        woke_list.append(f"@{coord_name.lstrip('@')}")
+                _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                reopened=bool(reopen_res.get("reopened")),
+                **({"already_open": True} if reopen_res.get("already_open") else {}),
+                state="open",
+                coordinator=coord_name,
+                **({"woke": woke_list} if woke_list else {}),
+                next="Steer @coordinator or end your turn cleanly to wait for verification proof.",
+            )
+
+        return _fail("action must be one of: open, status, retire, cancel, close, reopen")
     except ValueError as exc:
         return _fail(str(exc))
     except Exception as exc:
@@ -3926,9 +4163,19 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         return _fail(f"bus unavailable: {exc}")
     try:
         ctx = kwargs.get("ctx") or get_ctx()
+        raw_role = args.get("role") if args.get("role") is not None else args.get("role_profile")
+        role_raw = _text(raw_role, "role").strip()
+        if not role_raw:
+            return _fail("role is required", next="Pass role='coordinator'|'coder'|'verifier'|'breaker'|'researcher'|...")
+        profile = _driver.get_role_profile(role_raw, strict=True)
         scope_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
         auto_opened_scope = False
         if not scope_id:
+            if not _text(args.get("parent_scope_id"), "parent_scope_id").strip() and not _driver.is_coordinator_role(profile.name):
+                return _fail(
+                    "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+                    "— Primary stays Vision-Only and never spawns specialists directly."
+                )
             goal_fallback = _text(args.get("goal") or args.get("brief") or args.get("objective"), "brief", limit=65536).strip()
             open_args: dict[str, Any] = {
                 "goal": goal_fallback or "Team coordination scope",
@@ -3956,11 +4203,6 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 return _fail("failed to auto-open coordination scope")
             auto_opened_scope = not bool(opened.get("reused_existing"))
 
-        raw_role = args.get("role") if args.get("role") is not None else args.get("role_profile")
-        role_raw = _text(raw_role, "role").strip()
-        if not role_raw:
-            return _fail("role is required", next="Pass role='coder'|'coordinator'|'verifier'|'breaker'|'researcher'|...")
-        profile = _driver.get_role_profile(role_raw, strict=True)
         raw_brief = (
             args.get("brief")
             if args.get("brief") is not None
@@ -4065,6 +4307,16 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if eff.can_write and spawn_allowed_paths and scratch_dir and scratch_dir not in spawn_allowed_paths:
             spawn_allowed_paths.append(scratch_dir)
 
+        sc_state = str(scope_row.get("state") or "").strip().lower()
+        if sc_state in ("closed", "cancelled"):
+            can_reopen = sc_state == "closed" and str(scope_row.get("closed_by") or "").strip().lower() != "cancelled"
+            hint = (
+                " Call hive_scope(action='reopen', reason=...) or hive_post(to='@coordinator', ...) first."
+                if can_reopen
+                else ""
+            )
+            return _fail(f"Scope {scope_id} is {sc_state}; cannot spawn new teammates.{hint}")
+
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
         root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
         root_owner = str((root_scope or scope_row).get("owner_session") or "")
@@ -4082,65 +4334,16 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 "ORDER BY started_ts ASC LIMIT 1",
                 (scope_id, root_owner),
             ).fetchone()
-            if coord_row is not None:
-                cname = str(coord_row["role_name"] or "coordinator")
-                coord_sid = str(coord_row["child_session"] or "")
-                coord_has_blocker = (
-                    conn.execute(
-                        "SELECT 1 FROM messages WHERE scope_id = ? AND kind = 'need_decision' "
-                        "AND resolved_ts IS NULL AND lower(audience) != 'human' "
-                        "AND sender_session = ? LIMIT 1",
-                        (scope_id, coord_sid),
-                    ).fetchone()
-                    is not None
+            if coord_row is None:
+                return _fail(
+                    "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+                    "— Primary stays Vision-Only and never spawns specialists directly."
                 )
-                allow_specialist = False
-                if profile.name in ("verifier", "auditor", "documenter"):
-                    if not eff.can_write:
-                        allow_specialist = True
-                    elif spawn_allowed_paths:
-                        concrete = [
-                            p
-                            for p in (_driver._claim_prefix_for(str(x)) for x in spawn_allowed_paths)
-                            if p and p != "."
-                        ]
-                        if len(concrete) == len(spawn_allowed_paths):
-                            conflicts = _bus.claim_conflicts_prefix(conn, scope_id, "__primary_guard__", concrete)
-                            roster_overlap = False
-                            if not conflicts:
-                                other_rows = conn.execute(
-                                    "SELECT allowed_paths_json FROM roster "
-                                    "WHERE scope_id = ? AND state != 'retired' AND child_session NOT IN (?, ?)",
-                                    (scope_id, root_owner, coord_sid),
-                                ).fetchall()
-                                for rr in other_rows:
-                                    op_raw = _driver._json_loads(rr["allowed_paths_json"], [])
-                                    other_prefixes = [
-                                        p for p in (_driver._claim_prefix_for(str(x)) for x in (op_raw or [])) if p
-                                    ]
-                                    for c_item in concrete:
-                                        for o_item in other_prefixes:
-                                            overlap_fn = getattr(_bus, "_paths_overlap", None)
-                                            if callable(overlap_fn):
-                                                is_ov = bool(overlap_fn(c_item, o_item))
-                                            else:
-                                                cn = c_item.replace("\\", "/").rstrip("/").lower()
-                                                on = o_item.replace("\\", "/").rstrip("/").lower()
-                                                is_ov = bool(cn == on or cn.startswith(on + "/") or on.startswith(cn + "/"))
-                                            if is_ov:
-                                                roster_overlap = True
-                                                break
-                                        if roster_overlap:
-                                            break
-                                    if roster_overlap:
-                                        break
-                            allow_specialist = not conflicts and not roster_overlap
-                if not (coord_has_blocker or allow_specialist):
-                    return _fail(
-                        f"@{cname} is already leading this swarm. "
-                        f"Route overlapping execution lanes to @{cname} via hive_post(to='@{cname}', message=...) "
-                        "instead of spawning duplicate workers directly."
-                    )
+            cname = str(coord_row["role_name"] or "coordinator")
+            return _fail(
+                f"@{cname} is leading this swarm. Primary stays Vision-Only — route tasks to @{cname} "
+                f"via hive_post(to='@{cname}', message=...) instead of spawning specialists directly."
+            )
         _driver.remember_scope_owner(root_id)
 
         created_here = step_id == 0

@@ -367,10 +367,21 @@ def test_v10_bug2_system_note_wakes_hermes_titler_and_composer_pastes_naming(v10
 
 def test_v10_bug3_gate_eval_coordinator_close_final1_and_guards(v10_env):
     tmp_path, _, conn, ctx = v10_env
-    # Cold non-swarm session remains completely untouched ($0 overhead, skill edits unrestricted)
-    assert ctx.hooks["pre_tool_call"](
+    # Cold non-swarm session blocks bundled swarm skill tampering unconditionally, while keeping view/unrelated skills untouched ($0 overhead)
+    cold_sk_blk = ctx.hooks["pre_tool_call"](
         tool_name="skill_manage",
         args={"action": "edit", "name": "swarm", "content": "ok when cold"},
+        session_id="cold-unrelated-sess",
+    )
+    assert isinstance(cold_sk_blk, dict) and cold_sk_blk.get("action") == "block"
+    assert ctx.hooks["pre_tool_call"](
+        tool_name="skill_manage",
+        args={"action": "view", "name": "swarm"},
+        session_id="cold-unrelated-sess",
+    ) is None
+    assert ctx.hooks["pre_tool_call"](
+        tool_name="skill_manage",
+        args={"action": "edit", "name": "unrelated-notes", "content": "ok when cold"},
         session_id="cold-unrelated-sess",
     ) is None
 
@@ -463,8 +474,10 @@ def test_v10_bug3_gate_eval_coordinator_close_final1_and_guards(v10_env):
     final_msg = final_wakes[0]
     assert f"[System note: swarm scope={sid} msg_id=" in final_msg and "kind=scope_closed" in final_msg
 
-    # First delivery to Primary on closed scope is ALLOWED; duplicate is BLOCKED; non-final is BLOCKED
-    assert ctx.hooks["pre_llm_call"](session_id="prim_b3", user_message=final_msg) is None
+    # First delivery to Primary on closed scope is ALLOWED (with post-completion Vision-Only Primary reminder); duplicate is BLOCKED; non-final is BLOCKED
+    first_delivery = ctx.hooks["pre_llm_call"](session_id="prim_b3", user_message=final_msg)
+    assert not (isinstance(first_delivery, dict) and first_delivery.get("action") == "block")
+    assert isinstance(first_delivery, dict) and init._DYNAMIC_POST_CLOSE_REMINDER in first_delivery.get("context", "")
     dup_block = ctx.hooks["pre_llm_call"](session_id="prim_b3", user_message=final_msg)
     assert isinstance(dup_block, dict) and dup_block.get("action") == "block"
     non_final_block = ctx.hooks["pre_llm_call"](

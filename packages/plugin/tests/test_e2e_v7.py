@@ -123,7 +123,37 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         sc = bus.scope_get(conn, sid)
         root = sc["root_swarm_id"]
 
-        # 2. Plan & durable spawn + roster attach
+        # 2. Mandatory @coordinator at root -> @coordinator spawns checkout-api coder & attaches child session
+        sp_coord = json.loads(
+            tools.hive_spawn(
+                {
+                    "scope_id": sid,
+                    "name": "coordinator",
+                    "role_profile": "coordinator",
+                    "brief": "Coordinate checkout endpoint implementation and verification.",
+                },
+                session_id=primary_sess,
+            )
+        )
+        assert sp_coord["ok"] is True
+        coord_row = conn.execute("SELECT subagent_id FROM roster WHERE scope_id=? AND role_name='coordinator'", (sid,)).fetchone()
+        coord_sess = "sess_coord_e2e"
+        ctx.hooks["subagent_start"](
+            parent_session_id=primary_sess,
+            child_session_id=coord_sess,
+            child_subagent_id=str(coord_row["subagent_id"] or ""),
+            child_role="coordinator",
+            child_goal="Coordinate checkout endpoint",
+        )
+        # Direct specialist spawn by Primary once @coordinator exists redirects cleanly
+        direct_blk = json.loads(
+            tools.hive_spawn(
+                {"scope_id": sid, "name": "rogue-coder", "role_profile": "coder", "goal": "Bypass"},
+                session_id=primary_sess,
+            )
+        )
+        assert direct_blk["ok"] is False and "hive_post" in direct_blk["error"]
+
         sp = json.loads(
             tools.hive_spawn(
                 {
@@ -134,7 +164,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
                     "allowed_paths": [str(tmp_path / "checkout.py")],
                     "durable": True,
                 },
-                session_id=primary_sess,
+                session_id=coord_sess,
             )
         )
         assert sp["ok"] is True
@@ -142,7 +172,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         # 3. Subagent start attaches child session & claims step + pre-bound allowed_paths
         child_sess = "sess_coder_e2e"
         ctx.hooks["subagent_start"](
-            parent_session_id=primary_sess,
+            parent_session_id=coord_sess,
             child_session_id=child_sess,
             child_subagent_id="sub_e2e_1",
             child_role="checkout-api",
@@ -200,7 +230,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
         assert sub["ok"] is True
         assert ctx.hooks["pre_verify"](session_id=child_sess, coding=True, final_response="Done", changed_paths=[str(target_py)]) is None
         ctx.hooks["subagent_stop"](
-            parent_session_id=primary_sess, child_session_id=child_sess, child_role="checkout-api", child_status="completed"
+            parent_session_id=coord_sess, child_session_id=child_sess, child_role="checkout-api", child_status="completed"
         )
 
         # 6. Board state & plugin_api reflect full run

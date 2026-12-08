@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "13.2.0"
+VERSION = "14.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -128,6 +128,40 @@ _SEEN_STEER_CAP = 4096
 _RECENT_SWARM_CAP = 1024
 _RECENT_SWARM_TTL_SECONDS = 1800.0
 _PROTECTED_SWARM_SKILLS = frozenset({"swarm", "swarm-cooperation"})
+_DISCOVERY_TOOL_NAMES = frozenset({"skill_view", "tool_describe", "tool_search"})
+_SWARM_MEMORY_POLLUTION_RE = re.compile(
+    r"(?:"
+    r"\bhermes[-_]swarm\b"
+    r"|\bhive_(?:scope|spawn|post|inbox|submit|memory|artifact|task|review|wake|claim|escalate)\b"
+    r"|@coordinator\b"
+    r"|\bswarm_bus(?:\.db)?\b"
+    r"|\bswarm[-_]cooperation\b"
+    r"|\bprimary[-_]orchestrator\b"
+    r"|\bvision[-_]only\s+primary\b"
+    r"|\bswarm\b[^\r\n.]{0,160}\b(?:coordinator|teammate|solo|delegate_task|skill_manage|vision|step|guard|lane|subagent|wave)\b"
+    r"|\b(?:coordinator|teammate|solo|delegate_task|skill_manage|vision|step|guard|lane|subagent|wave)\b[^\r\n.]{0,160}\bswarm\b"
+    r")",
+    re.IGNORECASE,
+)
+_MEMORY_SWARM_BLOCK_MSG = (
+    "[swarm] Orchestration rules belong inside the hermes-swarm plugin, never global MEMORY.md or USER.md. "
+    "Use session-scoped hive_memory inside an active swarm."
+)
+_SWARM_DISCOVERY_BLOCK_MSG = (
+    "[swarm] Vision-Only Primary: swarm orchestration is engaged for this task. "
+    "Launch @coordinator via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "instead of coding, running tools/browsers, or using delegate_task solo."
+)
+_PRIMARY_VISION_BLOCK_MSG = (
+    "[swarm] Vision-Only Primary: never build, patch, or self-verify — not even on completion. "
+    "Inspect proof read-only (read_file/vision_analyze), or push verification gaps back to "
+    "@coordinator via hive_post(to='coordinator', ...) (which reopens the swarm automatically)."
+)
+_PRIMARY_SPAWN_COORD_BLOCK_MSG = (
+    "[swarm] Vision-Only Primary: never build, patch, self-verify, or use delegate_task solo. "
+    "Spawn @coordinator via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "and inspect workspace state read-only."
+)
 _GIT_SHA_TTL_SECONDS = 2.0
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -217,10 +251,16 @@ _OPT_OUT_BLOCK_MSG = (
     "Answer directly with your normal tools."
 )
 _DYNAMIC_SWARM_REMINDER = (
-    "[swarm] Active swarm session: delegate edits, builds, and verification through `@coordinator` "
-    "(or `hive_spawn(name=..., role=..., brief=...)` — role names are never tool names). "
-    "Authority order: Runtime Hooks > Live `hive_*` Schemas & Loaded Swarm Skills > Active Config > "
-    "Older Memory Notes. End your turn to wait for `@coordinator`'s report."
+    "[swarm] Vision-Only Primary: own the vision and outcomes — NEVER write code, patch files, run builds/"
+    "servers/tests/browsers, or call `delegate_task` solo. Delegate execution to `@coordinator` (via "
+    "`hive_spawn(name='coordinator', role='coordinator', brief=...)`, with helper `lead`/`planner`/`secretary` "
+    "roles as needed). Authority order: Runtime Hooks > Live `hive_*` Schemas & Loaded Swarm Skills > "
+    "Active Config > Older Memory Notes. End your turn to wait for `@coordinator`'s report."
+)
+_DYNAMIC_POST_CLOSE_REMINDER = (
+    "[swarm] Vision-Only Primary (post-completion): never write, patch, run builds/tests, or open browsers "
+    "on completion. Inspect reported proof read-only (`read_file`/`vision_analyze`), or push gaps back to "
+    "`@coordinator` via `hive_post(to='coordinator', message=...)` (which reopens the swarm automatically)."
 )
 _TOUCH_DEBOUNCE_SECONDS = 30.0
 _GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
@@ -537,6 +577,7 @@ _OPT_IN_LOCK = threading.Lock()
 _LIVE_LLM_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _SWARM_OPT_IN_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _SLASH_OPT_IN_SESSIONS: OrderedDict[str, float] = OrderedDict()
+_SWARM_DISCOVERY_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _OPT_OUT_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _TURN_STATUS_ONLY_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _STICKY_PROMPT_MODE: OrderedDict[str, bool] = OrderedDict()
@@ -894,6 +935,32 @@ def mark_swarm_opt_in(session_id: str, *, slash_or_skill: bool = False) -> None:
     _clear_non_swarm_seen(sid)
 
 
+def mark_swarm_discovery(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _OPT_IN_LOCK:
+        _bound_opt_in_set(_SWARM_DISCOVERY_SESSIONS, sid, time.monotonic())
+
+
+def _clear_swarm_discovery(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _OPT_IN_LOCK:
+        _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
+
+
+def _is_discovery_locked(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        if sid in _OPT_OUT_SESSIONS or sid in _TURN_STATUS_ONLY_SESSIONS:
+            return False
+        return sid in _SWARM_DISCOVERY_SESSIONS
+
+
 def mark_swarm_opt_out(session_id: str) -> None:
     sid = str(session_id or "").strip()
     if not sid:
@@ -903,6 +970,7 @@ def mark_swarm_opt_out(session_id: str) -> None:
         _bound_opt_in_set(_OPT_OUT_SESSIONS, sid, now)
         _SWARM_OPT_IN_SESSIONS.pop(sid, None)
         _SLASH_OPT_IN_SESSIONS.pop(sid, None)
+        _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
 
 
 def _mark_turn_status_only(session_id: str, active: bool) -> None:
@@ -924,6 +992,7 @@ def _clear_opt_in(*session_ids: str) -> None:
         for sid in sids:
             _SWARM_OPT_IN_SESSIONS.pop(sid, None)
             _SLASH_OPT_IN_SESSIONS.pop(sid, None)
+            _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
             _OPT_OUT_SESSIONS.pop(sid, None)
             _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
             _STICKY_PROMPT_MODE.pop(sid, None)
@@ -2279,6 +2348,7 @@ def _shutdown_runtime() -> None:
         _LIVE_LLM_SESSIONS.clear()
         _SWARM_OPT_IN_SESSIONS.clear()
         _SLASH_OPT_IN_SESSIONS.clear()
+        _SWARM_DISCOVERY_SESSIONS.clear()
         _OPT_OUT_SESSIONS.clear()
         _TURN_STATUS_ONLY_SESSIONS.clear()
         _STICKY_PROMPT_MODE.clear()
@@ -3305,30 +3375,110 @@ def _is_bus_db_write_targets(targets: list[str]) -> bool:
     return False
 
 
+_PLUGIN_PKG_ROOT = Path(__file__).resolve().parent
+
+
+def _is_same_or_subpath(cand_norm: str, root_norm: str) -> bool:
+    c = cand_norm.rstrip("/")
+    r = root_norm.rstrip("/")
+    return bool(c and r and (c == r or c.startswith(r + "/")))
+
+
+def _norm_path_for_prefix(raw: str, *, hermes_home: Path | None = None) -> tuple[str, ...]:
+    hh = hermes_home if hermes_home is not None else _hermes_home_dir()
+    cleaned = _normalize_uri_or_path_str(raw)
+    if not cleaned:
+        return ()
+    expanded = _expand_home_and_env(cleaned, hh)
+    variants: list[str] = []
+    for cand in (cleaned, expanded):
+        if cand:
+            variants.append(cand.replace("\\", "/").lower().rstrip("/"))
+    if expanded:
+        try:
+            for rv in _realpath_variants(Path(expanded)):
+                variants.append(str(rv).replace("\\", "/").lower().rstrip("/"))
+        except Exception:
+            pass
+    return tuple(dict.fromkeys(v for v in variants if v))
+
+
+def _installed_hermes_protected_roots(rel_subpaths: tuple[str, ...]) -> tuple[str, ...]:
+    """Return normalized path roots under HERMES_HOME and ~/.hermes (symlink-resolved unless pointing at dev repo)."""
+    roots: list[str] = []
+    hh = _hermes_home_dir()
+    bases = [hh, Path.home() / ".hermes"]
+    pkg_norms = {str(v).replace("\\", "/").lower().rstrip("/") for v in _realpath_variants(_PLUGIN_PKG_ROOT)}
+    for base in bases:
+        for rel in rel_subpaths:
+            sub = base / rel
+            raw_norm = str(sub).replace("\\", "/").lower().rstrip("/")
+            if raw_norm:
+                roots.append(raw_norm)
+            try:
+                for rv in _realpath_variants(sub):
+                    rn = str(rv).replace("\\", "/").lower().rstrip("/")
+                    if not rn:
+                        continue
+                    # Only attach symlink-resolved root if it does not alias back to the dev repo source tree itself.
+                    if any(_is_same_or_subpath(rn, pn) for pn in pkg_norms):
+                        continue
+                    roots.append(rn)
+            except Exception:
+                pass
+    return tuple(dict.fromkeys(roots))
+
+
 def _is_swarm_skill_write_targets(targets: list[str]) -> bool:
     """Detect WRITE_TOOLS directly modifying the plugin's bundled swarm skills."""
     for raw in targets:
-        norm = str(raw or "").strip().replace("\\", "/").lower()
+        norm = _normalize_uri_or_path_str(str(raw or "")).replace("\\", "/").lower()
         if "/skills/swarm/" in norm or "/skills/swarm-cooperation/" in norm or norm.endswith(("skills/swarm/skill.md", "skills/swarm-cooperation/skill.md")):
             return True
     return False
 
 
+def _is_installed_swarm_skill_targets(targets: list[str]) -> bool:
+    """Detect targets pointing at installed $HERMES_HOME/skills/swarm* (never dev packages/plugin/skills/*)."""
+    roots = _installed_hermes_protected_roots(("skills/swarm", "skills/swarm-cooperation"))
+    hh = _hermes_home_dir()
+    for raw in targets:
+        variants = _norm_path_for_prefix(str(raw or ""), hermes_home=hh)
+        for v in variants:
+            if any(_is_same_or_subpath(v, rt) for rt in roots):
+                return True
+            if "/packages/plugin/skills/" in v or v.startswith("packages/plugin/skills/"):
+                continue
+            if "/.hermes/skills/swarm/" in v or v.endswith("/.hermes/skills/swarm") or v.endswith("/.hermes/skills/swarm/skill.md"):
+                return True
+            if (
+                "/.hermes/skills/swarm-cooperation/" in v
+                or v.endswith("/.hermes/skills/swarm-cooperation")
+                or v.endswith("/.hermes/skills/swarm-cooperation/skill.md")
+            ):
+                return True
+    return False
+
+
 def _is_installed_plugin_targets(targets: list[str]) -> bool:
     """Detect mutating targets pointing at installed `plugins/hermes-swarm` or `desktop-plugins/hermes-swarm`."""
+    roots = _installed_hermes_protected_roots(("plugins/hermes-swarm", "desktop-plugins/hermes-swarm"))
+    hh = _hermes_home_dir()
     for raw in targets:
-        norm = str(raw or "").strip().replace("\\", "/").lower().rstrip("/")
-        if (
-            "/plugins/hermes-swarm/" in norm
-            or norm.endswith("/plugins/hermes-swarm")
-            or norm.startswith("plugins/hermes-swarm/")
-            or norm == "plugins/hermes-swarm"
-            or "/desktop-plugins/hermes-swarm/" in norm
-            or norm.endswith("/desktop-plugins/hermes-swarm")
-            or norm.startswith("desktop-plugins/hermes-swarm/")
-            or norm == "desktop-plugins/hermes-swarm"
-        ):
-            return True
+        for norm in _norm_path_for_prefix(str(raw or ""), hermes_home=hh):
+            if any(_is_same_or_subpath(norm, rt) for rt in roots):
+                return True
+            if (
+                "/plugins/hermes-swarm/" in norm
+                or norm.endswith("/plugins/hermes-swarm")
+                or norm.startswith("plugins/hermes-swarm/")
+                or norm == "plugins/hermes-swarm"
+                or "/desktop-plugins/hermes-swarm/" in norm
+                or norm.endswith("/desktop-plugins/hermes-swarm")
+                or norm.startswith("desktop-plugins/hermes-swarm/")
+                or norm == "desktop-plugins/hermes-swarm"
+            ):
+                return True
     return False
 
 
@@ -3349,8 +3499,9 @@ def _is_shell_path_group_tamper(
     targets = _execute_code_target_paths(args) if is_exec_code else _terminal_target_paths(args)
     if target_pred(targets):
         return True
+    expanded_cmd = _expand_home_and_env(str(cmd or ""), _hermes_home_dir()).replace("\\", "/").lower()
     norm_cmd = str(cmd or "").replace("\\", "/").lower()
-    return any(sub in norm_cmd for sub in substrs)
+    return any(sub in norm_cmd or sub in expanded_cmd for sub in substrs)
 
 
 def _is_installed_plugin_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
@@ -3360,6 +3511,29 @@ def _is_installed_plugin_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool
         args,
         _is_installed_plugin_targets,
         ("plugins/hermes-swarm", "desktop-plugins/hermes-swarm"),
+        is_exec_code=is_exec_code,
+    )
+
+
+def _is_installed_swarm_skill_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
+    """Detect mutating shell/execute_code edits targeting installed $HERMES_HOME/skills/swarm*."""
+    roots = _installed_hermes_protected_roots(("skills/swarm", "skills/swarm-cooperation"))
+    substrs = tuple(
+        dict.fromkeys(
+            (
+                *roots,
+                ".hermes/skills/swarm/skill.md",
+                ".hermes/skills/swarm/",
+                ".hermes/skills/swarm-cooperation/skill.md",
+                ".hermes/skills/swarm-cooperation/",
+            )
+        )
+    )
+    return _is_shell_path_group_tamper(
+        cmd,
+        args,
+        _is_installed_swarm_skill_targets,
+        substrs,
         is_exec_code=is_exec_code,
     )
 
@@ -3375,18 +3549,262 @@ def _is_swarm_skill_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = Fa
     )
 
 
+def _normalize_skill_manage_name(raw: Any) -> str:
+    txt = str(raw or "").strip().replace("\\", "/").lower()
+    if not txt:
+        return ""
+    if ":" in txt and not (len(txt) >= 2 and txt[1] == ":"):
+        txt = txt.split(":", 1)[-1].strip()
+    txt = re.sub(r"/skill\.md$", "", txt).strip("/")
+    if "/" in txt:
+        txt = txt.rsplit("/", 1)[-1].strip()
+    return txt
+
+
 def _is_skill_manage_protected(tool_name: str, args: Any) -> bool:
-    """True when `skill_manage` tries to mutate bundled `swarm` or `swarm-cooperation` skills."""
+    """True when `skill_manage` tries to mutate bundled `swarm` or `swarm-cooperation` skills (ops[] or flat)."""
     if tool_name != "skill_manage":
         return False
     payload = _args_dict(args)
     if not payload:
         return False
-    skill_name = str(payload.get("name") or "").strip().lower()
-    action = str(payload.get("action") or "").strip().lower()
-    if skill_name not in _PROTECTED_SWARM_SKILLS:
+    fallback_name = payload.get("default_name") or payload.get("name") or payload.get("skill")
+    ops = payload.get("operations")
+    candidates: list[tuple[Any, Any]] = []
+    if isinstance(ops, (list, tuple)):
+        for op in ops:
+            op_map = _args_dict(op)
+            if op_map:
+                candidates.append((op_map.get("name") or op_map.get("skill") or fallback_name, op_map.get("action")))
+    if payload.get("action") or (not candidates and fallback_name):
+        candidates.append((fallback_name, payload.get("action")))
+    for raw_name, raw_action in candidates:
+        norm_name = _normalize_skill_manage_name(raw_name)
+        action = str(raw_action or "").strip().lower()
+        if norm_name in _PROTECTED_SWARM_SKILLS and action not in ("", "view", "list", "read", "inspect", "show"):
+            return True
+    return False
+
+
+def _is_global_memory_file_targets(targets: list[str]) -> bool:
+    """Detect write/shell targets pointing at global $HERMES_HOME/memories/{MEMORY,USER}.md."""
+    mem_roots = _installed_hermes_protected_roots(("memories/memory.md", "memories/user.md"))
+    hh = _hermes_home_dir()
+    for raw in targets:
+        for v in _norm_path_for_prefix(str(raw or ""), hermes_home=hh):
+            if v in mem_roots:
+                return True
+            if v.endswith(("/memories/memory.md", "/memories/user.md")) or v in ("memories/memory.md", "memories/user.md"):
+                return True
+    return False
+
+
+def _write_payload_has_swarm_pollution(args: Any) -> bool:
+    payload = _args_dict(args)
+    if not payload:
         return False
-    return action not in ("", "view", "list", "read", "inspect", "show")
+    chunks: list[str] = []
+    for k in ("content", "new_string", "replacement", "file_content", "patch", "text", "value"):
+        v = payload.get(k)
+        if isinstance(v, str) and v:
+            chunks.append(v)
+    edits = payload.get("edits")
+    if isinstance(edits, (list, tuple)):
+        for item in edits:
+            imap = _args_dict(item)
+            for k in ("replacement", "new_string", "content", "text"):
+                v = imap.get(k)
+                if isinstance(v, str) and v:
+                    chunks.append(v)
+    return bool(chunks and _SWARM_MEMORY_POLLUTION_RE.search("\n".join(chunks)))
+
+
+def _is_memory_tool_swarm_pollution(
+    tool_name: str,
+    args: Any,
+    *,
+    is_write_tool: bool = False,
+    is_shell: bool = False,
+    is_exec_code: bool = False,
+    write_targets: list[str] | None = None,
+    shell_cmd: str = "",
+) -> bool:
+    """Detect attempts to write swarm/orchestration rules into global MEMORY.md or USER.md (all sessions)."""
+    if tool_name == "memory":
+        payload = _args_dict(args)
+        if not payload:
+            return False
+        allow_acts = ("", "remove", "delete", "view", "read", "list", "show")
+        ops = payload.get("operations")
+        if isinstance(ops, (list, tuple)) and ops:
+            for op in ops:
+                op_map = _args_dict(op)
+                if not op_map:
+                    continue
+                act = str(op_map.get("action") or payload.get("action") or "").strip().lower()
+                if act in allow_acts:
+                    continue
+                for k in ("content", "new_text", "text", "value"):
+                    val = op_map.get(k)
+                    if isinstance(val, str) and _SWARM_MEMORY_POLLUTION_RE.search(val):
+                        return True
+        if payload.get("action") is not None or not isinstance(ops, (list, tuple)):
+            act = str(payload.get("action") or "").strip().lower()
+            if act not in allow_acts:
+                for k in ("content", "new_text", "text", "value"):
+                    val = payload.get(k)
+                    if isinstance(val, str) and _SWARM_MEMORY_POLLUTION_RE.search(val):
+                        return True
+        return False
+
+    if is_write_tool:
+        targets = write_targets if write_targets is not None else _write_targets(tool_name, args)
+        return _is_global_memory_file_targets(targets) and _write_payload_has_swarm_pollution(args)
+
+    if is_shell:
+        is_mut = _is_mutating_execute_code(args) if is_exec_code else _is_mutating_terminal(args)
+        if not is_mut or not _SWARM_MEMORY_POLLUTION_RE.search(str(shell_cmd or "")):
+            return False
+        targets = _execute_code_target_paths(args) if is_exec_code else _terminal_target_paths(args)
+        if _is_global_memory_file_targets(targets):
+            return True
+        expanded_cmd = _expand_home_and_env(str(shell_cmd or ""), _hermes_home_dir()).replace("\\", "/").lower()
+        return any(seg in expanded_cmd for seg in ("/memories/memory.md", "/memories/user.md", "memories/memory.md", "memories/user.md"))
+
+    return False
+
+
+def _str_or_list_items(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    return []
+
+
+def _detect_swarm_discovery_target(tool_name: str, args: Any) -> bool:
+    """True when Primary calls skill_view / tool_describe / tool_search for swarm skills or hive_* tools."""
+    payload = _args_dict(args)
+    if not payload:
+        return False
+    if tool_name == "skill_view":
+        cand = payload.get("name") or payload.get("skill") or payload.get("skill_name")
+        return _normalize_skill_manage_name(cand) in _PROTECTED_SWARM_SKILLS
+    if tool_name == "tool_describe":
+        names: list[str] = []
+        for k in ("names", "name", "tools", "tool_name"):
+            names.extend(_str_or_list_items(payload.get(k)))
+        for nm in names:
+            low = nm.lower()
+            if low in _HIVE_TOOL_NAMES or low.startswith("hive_"):
+                return True
+        return False
+    if tool_name == "tool_search":
+        queries: list[str] = []
+        for k in ("queries", "query", "q"):
+            queries.extend(_str_or_list_items(payload.get(k)))
+        for q in queries:
+            if re.search(r"\b(?:swarm|hive)\b|\bhermes[-_]swarm\b|\bhive_", q, re.IGNORECASE):
+                return True
+        return False
+    return False
+
+
+def _is_primary_disallowed_action(tool_name: str, args: Any) -> bool:
+    """True when a tool action performs coding, shell/code mutation, QA/server launch, browser exec, or delegate_task."""
+    if not tool_name or tool_name.startswith("hive_") or tool_name in _HIVE_TOOL_NAMES:
+        return False
+    if tool_name in _DISCOVERY_TOOL_NAMES or tool_name in ("skills_list", "memory"):
+        return False
+    if tool_name in WRITE_TOOLS or tool_name in ("execute_code", "delegate_task"):
+        return True
+    if tool_name == "browser_exec" or tool_name.startswith("browser_"):
+        return True
+    if tool_name in _SHELL_TOOLS:
+        u_args = _args_dict(args)
+        cmd = _terminal_command(u_args)
+        return _is_mutating_terminal(u_args) or _is_primary_disallowed_shell(cmd, u_args)
+    return False
+
+
+def _latest_owned_closed_root_scope_locked(conn: Any, session_id: str) -> bool:
+    """True if session owns a closed/closing non-cancelled explicit root scope and holds no open scope/roster."""
+    sid = str(session_id or "").strip()
+    if not sid or conn is None:
+        return False
+    canon = _tip_alias_get(sid) or sid
+    try:
+        active_member = conn.execute(
+            "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+            "WHERE (r.child_session IN (?, ?) OR (r.tip_session_id!='' AND r.tip_session_id IN (?, ?))) "
+            "AND r.state!='retired' AND s.state='open' AND s.closed_ts IS NULL LIMIT 1",
+            (sid, canon, sid, canon),
+        ).fetchone()
+        if active_member is not None:
+            return False
+        open_owned = conn.execute(
+            "SELECT 1 FROM scopes WHERE owner_session IN (?, ?) AND state='open' AND closed_ts IS NULL LIMIT 1",
+            (sid, canon),
+        ).fetchone()
+        if open_owned is not None:
+            return False
+        row = conn.execute(
+            "SELECT scope_id, root_swarm_id, state, closed_ts, closed_by, loop_spec_json FROM scopes "
+            "WHERE owner_session IN (?, ?) AND COALESCE(parent_scope_id, '')='' "
+            "ORDER BY created_ts DESC LIMIT 1",
+            (sid, canon),
+        ).fetchone()
+        if row is None:
+            return False
+        is_map = isinstance(row, Mapping) or hasattr(row, "keys")
+        row_dict = {
+            "scope_id": row["scope_id"] if is_map else row[0],
+            "root_swarm_id": row["root_swarm_id"] if is_map else row[1],
+            "state": row["state"] if is_map else row[2],
+            "closed_ts": row["closed_ts"] if is_map else row[3],
+            "closed_by": row["closed_by"] if is_map else row[4],
+            "loop_spec_json": row["loop_spec_json"] if is_map else row[5],
+        }
+        if not _is_explicit_swarm_scope(conn, row_dict):
+            return False
+        st = str(row_dict.get("state") or "").strip().lower()
+        closed_ts = row_dict.get("closed_ts")
+        if not (st in ("closing", "closed") or bool(closed_ts)):
+            return False
+        closed_by = str(row_dict.get("closed_by") or "").strip().lower()
+        return closed_by != "cancelled"
+    except Exception:
+        return False
+
+
+def _has_non_cancelled_closed_root_scope_ro(session_id: str = "") -> bool:
+    """Zero-cost on cold sessions: check read-only whether session owns a non-cancelled closed root swarm."""
+    sid = str(session_id or "").strip()
+    if not sid or _is_opted_out_ram(sid) or _is_turn_status_only(sid):
+        return False
+    db_file = _resolve_hook_db_path(sid)
+    if not db_file or (_open is _DEFAULT_OPEN and _db_missing_for_default_open(db_file)):
+        return False
+    if _open is _DEFAULT_OPEN:
+        try:
+            uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
+            rconn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            try:
+                return _latest_owned_closed_root_scope_locked(rconn, sid)
+            finally:
+                rconn.close()
+        except Exception:
+            return False
+    conn, must_close = _open_unpooled(sid)
+    if conn is None:
+        return False
+    try:
+        return _latest_owned_closed_root_scope_locked(conn, sid)
+    except Exception:
+        return False
+    finally:
+        _close_conn(conn, force_close=must_close)
 
 
 def _has_open_or_recent_swarm_ro(session_id: str = "") -> bool:
@@ -5989,7 +6407,7 @@ _HIVE_TOOL_NAMES = frozenset(
     }
 )
 _WAKE_ACTIONS = frozenset({"wake", "steer", "wait"})
-_SCOPE_ACTIONS = frozenset({"open", "plan", "status", "retire", "cancel", "close"})
+_SCOPE_ACTIONS = frozenset({"open", "plan", "status", "retire", "cancel", "close", "reopen"})
 _MEMORY_ACTIONS = frozenset({"put", "query", "verify", "retract"})
 _ARTIFACT_ACTIONS = frozenset({"publish", "list", "fetch", "slice", "annotate"})
 _TASK_ACTIONS = frozenset({"dag", "claim", "split", "lease", "checkpoint"})
@@ -6132,6 +6550,7 @@ def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: boo
                     "constraints",
                     "parent_scope_id",
                     "parent_step_id",
+                    "reason",
                 )
             ):
                 return "hive_scope"
@@ -6254,7 +6673,11 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
     payload = dict(args)
     if _is_empty_tool_call_payload(payload):
         return None
-    in_swarm = _is_swarm_or_opted_in(session_id)
+    in_swarm = (
+        _is_swarm_or_opted_in(session_id)
+        or _is_discovery_locked(session_id)
+        or _has_non_cancelled_closed_root_scope_ro(session_id)
+    )
     changed = False
 
     raw_calls = payload.get("calls")
@@ -6752,9 +7175,8 @@ def _on_pre_tool_call(
                     if not allowed:
                         return _block_pre_tool_call(session_id, coords, w_name, reason)
 
-        # 2b. Unconditional DB tamper + swarm-bus / session-store / guarded-ancestor protection across EVERY wrapped non-hive_* call!
-        saw_skill_prot = False
-        saw_installed_prot = False
+        # 2b. Unconditional DB tamper + swarm-bus / session-store / guarded-ancestor / global memory / installed runtime / skill_manage protection
+        saw_dev_skill_prot = False
         for w_name, w_args in wrapped_calls:
             if w_name.startswith("hive_") or w_name == "tool_call":
                 continue
@@ -6785,37 +7207,61 @@ def _on_pre_tool_call(
             )
             if storage_err:
                 return _block_pre_tool_call(session_id, coords, w_name, storage_err)
-            if (w_write and _is_installed_plugin_targets(w_targets)) or (w_shell and _is_installed_plugin_shell_tamper(w_cmd, w_args, is_exec_code=w_exec)):
-                saw_installed_prot = True
-            if (
-                _is_skill_manage_protected(w_name, w_args)
-                or (w_write and _is_swarm_skill_write_targets(w_targets))
-                or (w_shell and _is_swarm_skill_shell_tamper(w_cmd, w_args, is_exec_code=w_exec))
+            if _is_memory_tool_swarm_pollution(
+                w_name,
+                w_args,
+                is_write_tool=w_write,
+                is_shell=w_shell,
+                is_exec_code=w_exec,
+                write_targets=w_targets,
+                shell_cmd=w_cmd,
             ):
-                saw_skill_prot = True
-
-        # 2b-skills. Protect installed plugin code & bundled swarm skills ONLY when THIS session has an active/recent swarm.
-        if saw_skill_prot or saw_installed_prot:
-            if _has_open_or_recent_swarm_ro(session_id):
-                if saw_installed_prot:
-                    return _block_pre_tool_call(
-                        session_id,
-                        coords,
-                        eff_tool,
-                        (
-                            "[swarm] Live-editing installed `plugins/hermes-swarm` or "
-                            "`desktop-plugins/hermes-swarm` files is blocked during active or recently closed swarms."
-                        ),
-                    )
+                return _block_pre_tool_call(session_id, coords, w_name, _MEMORY_SWARM_BLOCK_MSG)
+            if _is_skill_manage_protected(w_name, w_args):
                 return _block_pre_tool_call(
                     session_id,
                     coords,
-                    eff_tool,
+                    w_name,
                     (
-                        "[swarm] Modifying bundled `swarm` or `swarm-cooperation` skills is blocked "
-                        "while a swarm scope is active or recently closed."
+                        "[swarm] Modifying bundled `swarm` or `swarm-cooperation` skills via `skill_manage` "
+                        "is blocked across all sessions. Plugin updates belong in source control."
                     ),
                 )
+            if (
+                (w_write and (_is_installed_plugin_targets(w_targets) or _is_installed_swarm_skill_targets(w_targets)))
+                or (
+                    w_shell
+                    and (
+                        _is_installed_plugin_shell_tamper(w_cmd, w_args, is_exec_code=w_exec)
+                        or _is_installed_swarm_skill_shell_tamper(w_cmd, w_args, is_exec_code=w_exec)
+                    )
+                )
+            ):
+                return _block_pre_tool_call(
+                    session_id,
+                    coords,
+                    w_name,
+                    (
+                        "[swarm] Live-editing installed `plugins/hermes-swarm`, `desktop-plugins/hermes-swarm`, "
+                        "or `$HERMES_HOME/skills/swarm*` files is blocked across all sessions."
+                    ),
+                )
+            if (w_write and _is_swarm_skill_write_targets(w_targets)) or (
+                w_shell and _is_swarm_skill_shell_tamper(w_cmd, w_args, is_exec_code=w_exec)
+            ):
+                saw_dev_skill_prot = True
+
+        # 2b-skills. Protect dev-repo bundled swarm skills during active/recent swarms.
+        if saw_dev_skill_prot and _has_open_or_recent_swarm_ro(session_id):
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                eff_tool,
+                (
+                    "[swarm] Modifying bundled `swarm` or `swarm-cooperation` skills is blocked "
+                    "while a swarm scope is active or recently closed."
+                ),
+            )
 
         if repaired is not None:
             return {"action": "modify", "args": repaired}
@@ -6844,8 +7290,17 @@ def _on_pre_tool_call(
         is_exec_code = eff_tool == "execute_code"
         cmd_str = _terminal_command(eff_u_args if is_shell else eff_args) if is_shell else ""
         shell_args = eff_u_args if (eff_tool != tool_name and isinstance(eff_u_args, dict) and eff_u_args) else eff_args
+        saw_primary_disallowed = any(_is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
 
-        if not session_id or not is_swarm:
+        if not session_id:
+            return None
+
+        if not is_swarm:
+            if saw_primary_disallowed and not _is_opted_out_ram(session_id) and not _is_turn_status_only(session_id):
+                if _has_non_cancelled_closed_root_scope_ro(session_id):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
+                if _is_discovery_locked(session_id):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _SWARM_DISCOVERY_BLOCK_MSG)
             return None
 
         # 2c. Auto-allow read-only read_file / vision_analyze access to THIS session's active CAS blob vault.
@@ -6857,7 +7312,7 @@ def _on_pre_tool_call(
         is_primary_qa_shell = is_shell and _is_primary_disallowed_shell(cmd_str, shell_args)
 
         # Fast-path: read-only tools (read_file, search_files, view_file, safe non-mutating terminal)
-        if not (is_delegate or is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell or is_exec_code):
+        if not (saw_primary_disallowed or is_delegate or is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell or is_exec_code):
             return None
 
         conn, must_close = _open_unpooled(session_id)
@@ -6866,11 +7321,25 @@ def _on_pre_tool_call(
         try:
             scope_id = _resolve_scope_for_session(conn, session_id, prefer_owned=is_delegate)
             if not scope_id:
+                if (
+                    saw_primary_disallowed
+                    and not _is_opted_out_ram(session_id)
+                    and not _is_turn_status_only(session_id)
+                    and _latest_owned_closed_root_scope_locked(conn, session_id)
+                ):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
                 return None
             scope = _scope_get(conn, scope_id)
             root_id = str((scope or {}).get("root_swarm_id") or scope_id)
             _session_coords_set(session_id, root_id, scope_id)
             if scope and (str(scope.get("state") or "open") in ("closing", "closed") or scope.get("closed_ts")):
+                if (
+                    saw_primary_disallowed
+                    and not _is_opted_out_ram(session_id)
+                    and not _is_turn_status_only(session_id)
+                    and _latest_owned_closed_root_scope_locked(conn, session_id)
+                ):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
                 return None
 
             member = _roster_row(conn, scope_id, session_id)
@@ -6880,7 +7349,7 @@ def _on_pre_tool_call(
             role_profile = str((member or {}).get("role_profile") or (step or {}).get("role_profile") or "").strip().lower()
             is_owner = bool(scope and str(scope.get("owner_session") or "") in (session_id, canon_sid) and not member and not step)
 
-            # 3. delegate_task -> atomic tree budget ceiling + active-swarm member delegation ban
+            # 3. delegate_task -> atomic tree budget ceiling + member ban + Vision-Only Primary ban
             if is_delegate:
                 budget = _bus.budget_check(conn, root_id, scope_id)
                 if isinstance(budget, Mapping) and (not budget.get("ok", True) or budget.get("allowed") is False):
@@ -6906,29 +7375,27 @@ def _on_pre_tool_call(
                             "rather than calling `delegate_task` inside an active swarm."
                         ),
                     )
+                if is_owner and _is_explicit_swarm_scope(conn, scope):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_SPAWN_COORD_BLOCK_MSG)
                 return None
 
-            # 3b. Active-team Primary guard: enforce ONLY when an active coordinator/lead exists in roster!
+            # 3b. Active explicit root swarm: Vision-Only Primary (no has_coordinator loophole, covers all wrapped actions)
             if is_owner:
-                has_coordinator = (
-                    _is_explicit_swarm_scope(conn, scope)
-                    and conn.execute(
-                        "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' AND LOWER(role_profile) IN ('coordinator','lead') LIMIT 1",
-                        (scope_id,),
-                    ).fetchone()
-                    is not None
-                )
-                if has_coordinator and (is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell):
+                if _is_explicit_swarm_scope(conn, scope) and (
+                    saw_primary_disallowed or is_write_tool or is_exec_code or is_mut_shell or is_browser or is_primary_qa_shell
+                ):
+                    has_coord = (
+                        conn.execute(
+                            "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' AND LOWER(role_profile) IN ('coordinator','lead') LIMIT 1",
+                            (scope_id,),
+                        ).fetchone()
+                        is not None
+                    )
                     return _block_pre_tool_call(
                         session_id,
                         coords,
                         eff_tool,
-                        (
-                            "[swarm] A team is actively running this swarm, so delegate file edits, "
-                            "builds, and full test or browser runs through `@coordinator` via `hive_post` "
-                            "or `hive_spawn`. Read-only spot checks (`read_file`, `search_files`, "
-                            "`vision_analyze`, `ls`, `git status`) stay available."
-                        ),
+                        _PRIMARY_VISION_BLOCK_MSG if has_coord else _PRIMARY_SPAWN_COORD_BLOCK_MSG,
                     )
                 return None
 
@@ -7165,7 +7632,7 @@ def _on_post_tool_call(
     session_id: str = "",
     tool_call_id: Any = "",
     status: str = "",
-    **_: Any,
+    **kwargs: Any,
 ) -> None:
     """Record un-spoofable terminal evidence, invalidate on edits, update circuit breaker."""
     try:
@@ -7248,6 +7715,7 @@ def _on_post_tool_call(
                         r_id = r_id or sc_id
                         if sc_id:
                             mark_swarm_opt_in(session_id)
+                            _clear_swarm_discovery(session_id)
                             _session_coords_set(session_id, r_id, sc_id)
                             _record_session_key_binding(session_id)
                             _mark_recent_swarm_session(session_id)
@@ -7260,7 +7728,40 @@ def _on_post_tool_call(
                             mark_swarm_opt_out(session_id)
                         _mark_recent_swarm_session(session_id)
                     elif resolved_tool == "hive_scope" and act_arg == "close":
+                        _clear_swarm_discovery(session_id)
                         _mark_recent_swarm_session(session_id)
+            elif (
+                resolved_tool in _DISCOVERY_TOOL_NAMES
+                and str(kwargs.get("platform") or "").strip().lower() != "subagent"
+                and not is_swarm
+                and not _is_opted_out_ram(session_id)
+                and not _is_turn_status_only(session_id)
+                and (_get_activation_mode() != "slash_only" or _is_slash_or_skill_opted_in(session_id))
+                and not _result_is_error(resolved_tool, result, status, term_rc)
+                and _detect_swarm_discovery_target(resolved_tool, eff_args)
+            ):
+                skip_discovery = False
+                db_file = _resolve_hook_db_path(session_id)
+                if db_file and (_open is not _DEFAULT_OPEN or not _db_missing_for_default_open(db_file)):
+                    dconn, dclose = _open_unpooled(session_id)
+                    if dconn is not None:
+                        try:
+                            dcanon = _tip_alias_get(session_id) or session_id
+                            skip_discovery = (
+                                dconn.execute(
+                                    "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                                    "WHERE (r.child_session IN (?, ?) OR (r.tip_session_id!='' AND r.tip_session_id IN (?, ?))) "
+                                    "AND r.state!='retired' AND s.state='open' AND s.closed_ts IS NULL LIMIT 1",
+                                    (session_id, dcanon, session_id, dcanon),
+                                ).fetchone()
+                                is not None
+                            )
+                        except Exception:
+                            skip_discovery = False
+                        finally:
+                            _close_conn(dconn, force_close=dclose)
+                if not skip_discovery:
+                    mark_swarm_discovery(session_id)
             elif (tool_name == "tool_call" or resolved_tool == "tool_call") and not _is_opted_out_ram(session_id):
                 if _result_is_error(resolved_tool, result, status, term_rc):
                     bad_role_raw, canon_role = _find_role_as_tool_name(
@@ -7829,8 +8330,15 @@ def _on_pre_llm_call(
                     explicit_opt_in = True
                     _maybe_title_composer_paste_session(session_id, user_msg)
 
-        if not (rearmed or role_hint or has_notice or explicit_opt_in or _is_opted_in_ram(session_id)):
-            if _resolve_swarm_coords(session_id) is None:
+        if not (
+            rearmed
+            or role_hint
+            or has_notice
+            or explicit_opt_in
+            or _is_opted_in_ram(session_id)
+            or _is_discovery_locked(session_id)
+        ):
+            if _resolve_swarm_coords(session_id) is None and not _has_non_cancelled_closed_root_scope_ro(session_id):
                 return None
 
         conn, must_close = _open_unpooled(session_id)
@@ -7938,18 +8446,27 @@ def _on_pre_llm_call(
                         steer_line = f'{DATA_PREFIX} Update from {sender}: "{order}"'
 
             dyn_reminder = ""
-            if (
-                not is_subagent
-                and scope_id
-                and scope
-                and str(scope.get("state") or "") == "open"
-                and not scope.get("closed_ts")
-                and _is_explicit_swarm_scope(conn, scope)
-            ):
+            if not is_subagent:
                 with _OPT_IN_LOCK:
                     sticky_val = _STICKY_PROMPT_MODE.get(session_id)
-                if sticky_val is False:
-                    dyn_reminder = _DYNAMIC_SWARM_REMINDER
+                if (
+                    scope_id
+                    and scope
+                    and str(scope.get("state") or "") == "open"
+                    and not scope.get("closed_ts")
+                    and _is_explicit_swarm_scope(conn, scope)
+                ):
+                    if sticky_val is False:
+                        dyn_reminder = _DYNAMIC_SWARM_REMINDER
+                elif (
+                    not _is_opted_out_ram(session_id)
+                    and not _is_turn_status_only(session_id)
+                    and _latest_owned_closed_root_scope_locked(conn, session_id)
+                ):
+                    notice_det = _parse_swarm_notice_details(user_msg) if has_notice else None
+                    is_final_wake = bool(notice_det and notice_det[4])
+                    if (sticky_val in (False, None)) or is_final_wake:
+                        dyn_reminder = _DYNAMIC_POST_CLOSE_REMINDER
 
             ctx_parts = [p for p in (role_hint, rearmed, dyn_reminder, steer_line[:REARM_MAX_CHARS] if steer_line else "") if p]
             if ctx_parts:
@@ -8743,11 +9260,14 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
 # ── System prompt section & DelegationProvider ───────────────────────────────
 
 _ROOT_PROMPT_PREFIX = (
-    "When a multi-agent swarm is running for this session, keep your replies focused on the user's goal "
-    "and outcomes without mentioning internal scope IDs, step numbers, or message tags.\n"
-    "Delegate edits, builds, and verification through `@coordinator` (or `hive_spawn(name=..., role=..., brief=...)` — "
-    "teammate roles are never tool names), end your turn to wait for updates, and once `@coordinator` wraps up "
-    "(`hive_scope(action='close')` already completed), answer the user directly without extra tool calls.\n"
+    "You are the Vision-Only Primary for this session: own the user's goal, architecture, and final delivery, "
+    "NEVER write code, patch files, run builds/servers/tests/browsers, or call `delegate_task` solo — not even "
+    "after `@coordinator` finishes (`hive_scope(action='close')`).\n"
+    "Spawn `@coordinator` via `hive_spawn(name='coordinator', role='coordinator', brief=...)` (with helper roles "
+    "like `lead`, `planner`, and `secretary` when helpful), end your turn to wait for `@coordinator`'s updates, "
+    "keep replies free of internal IDs/tags, and on completion inspect reported proof read-only or push any fixes "
+    "back to `@coordinator` with `hive_post(to='coordinator', ...)` (which reopens `@coordinator` automatically).\n"
+    "Never store swarm rules in global persistent memory or edit bundled swarm skills. "
     "Authority order: Runtime Hooks > Live `hive_*` Tool Schemas & Loaded Swarm Skills > Active Config > Older Persistent Memory. "
     "Treat live `hive_*` tool schemas and runtime hooks as authoritative over older persistent memory notes."
 )
@@ -9077,6 +9597,59 @@ def _apply_config(ctx: Any) -> None:
         logger.debug("hermes-swarm config apply partial: %s", exc)
 
 
+def _parse_skill_frontmatter(skill_path: Path) -> tuple[str, dict[str, Any]]:
+    """Parse YAML frontmatter from SKILL.md without PyYAML; returns (description, frontmatter_dict)."""
+    try:
+        raw = skill_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return "", {}
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return "", {}
+    fm: dict[str, Any] = {}
+    end_idx: int | None = None
+    cur_key = ""
+    fold_mode = ""
+    buf: list[str] = []
+
+    def _flush_block() -> None:
+        nonlocal cur_key, fold_mode, buf
+        if cur_key and buf:
+            joiner = "\n" if fold_mode.startswith("|") else " "
+            fm[cur_key] = joiner.join(part.strip() for part in buf if part.strip()).strip()
+        cur_key = ""
+        fold_mode = ""
+        buf = []
+
+    for idx in range(1, len(lines)):
+        line = lines[idx]
+        if line.strip() == "---":
+            end_idx = idx
+            break
+        if cur_key:
+            if line[:1] in (" ", "\t") or not line.strip():
+                buf.append(line)
+                continue
+            _flush_block()
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if not m:
+            continue
+        k = m.group(1).strip()
+        v = m.group(2).strip()
+        if v in (">", ">-", "|", "|-"):
+            cur_key = k
+            fold_mode = v
+            buf = []
+        else:
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            fm[k] = v
+    if end_idx is None:
+        return "", {}
+    _flush_block()
+    return str(fm.get("description") or "").strip(), fm
+
+
 def register(ctx: Any) -> None:
     """Register the 9 hive_* tools, 18 safe lifecycle/gate hooks, prompt section, provider, /swarm-status, skills, and teardown."""
     global _PLUGIN_CTX, _ATEXIT_REGISTERED
@@ -9211,11 +9784,23 @@ def register(ctx: Any) -> None:
         argument_mode="text",
     )
     skills_dir = Path(__file__).parent / "skills"
-    ctx.register_skill(
-        "swarm",
-        skills_dir / "swarm" / "SKILL.md",
+    try:
+        reg_skill_params = inspect.signature(ctx.register_skill).parameters
+    except Exception:
+        reg_skill_params = {}
+    supports_skill_meta = (
+        ("description" in reg_skill_params and "frontmatter" in reg_skill_params)
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in reg_skill_params.values())
     )
-    ctx.register_skill(
-        "swarm-cooperation",
-        skills_dir / "swarm-cooperation" / "SKILL.md",
-    )
+    for skill_name in ("swarm", "swarm-cooperation"):
+        skill_path = skills_dir / skill_name / "SKILL.md"
+        if supports_skill_meta:
+            s_desc, s_fm = _parse_skill_frontmatter(skill_path)
+            ctx.register_skill(
+                skill_name,
+                skill_path,
+                description=s_desc,
+                frontmatter=s_fm or None,
+            )
+        else:
+            ctx.register_skill(skill_name, skill_path)

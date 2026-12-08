@@ -463,25 +463,33 @@ def test_v90_concurrent_hive_spawn_optin_and_cold_pre_verify(tmp_path, monkeypat
         ctx.config["activation_mode"] = "dynamic"
         init._apply_config(ctx)
 
-        # 3. Barrier(2) concurrent hive_spawn auto-open on opted-in session opens ONE root scope
+        # 3. Cold specialist auto-open is refused; Barrier(2) concurrent coordinator hive_spawn auto-open opens ONE root scope
         init.mark_swarm_opt_in("prim_barrier")
+        cold_spec = json.loads(
+            tools.hive_spawn(
+                {"name": "api", "role": "coder", "brief": "Implement api", "paths": [str(tmp_path / "api.py")]},
+                session_id="prim_barrier",
+            )
+        )
+        assert cold_spec["ok"] is False and "Spawn @coordinator first" in cold_spec["error"]
+
         barrier = threading.Barrier(2)
         results: list[dict] = []
         res_lock = threading.Lock()
 
-        def _worker(lane: str):
+        def _worker(lane: str, role_name: str):
             barrier.wait(timeout=5.0)
             out = json.loads(
                 tools.hive_spawn(
-                    {"name": lane, "role": "coder", "brief": f"Implement {lane}", "paths": [str(tmp_path / f"{lane}.py")]},
+                    {"name": lane, "role": role_name, "brief": f"Coordinate {lane}"},
                     session_id="prim_barrier",
                 )
             )
             with res_lock:
                 results.append(out)
 
-        t1 = threading.Thread(target=_worker, args=("api",))
-        t2 = threading.Thread(target=_worker, args=("web",))
+        t1 = threading.Thread(target=_worker, args=("coordinator", "coordinator"))
+        t2 = threading.Thread(target=_worker, args=("lead-ui", "lead"))
         t1.start()
         t2.start()
         t1.join(timeout=10.0)

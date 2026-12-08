@@ -756,6 +756,35 @@ def consume_intentional_cancel(
         return _INTENTIONAL_CANCELS.pop((str(scope_id), str(child_session)), None)
 
 
+def clear_intentional_cancel(
+    child_session: str,
+    *,
+    scope_id: str = "",
+) -> None:
+    """Clear any intentional cancel/retire marker and retire timer so a reopened member can wake cleanly."""
+    cs = str(child_session or "").strip()
+    if not cs:
+        return
+    sid = str(scope_id or "").strip()
+    with _RUNNERS_LOCK:
+        if sid:
+            _INTENTIONAL_CANCELS.pop((sid, cs), None)
+            _QUEUED_WAKES.pop((sid, cs), None)
+            _QUEUED_WAKE_TEXTS.pop((sid, cs), None)
+        else:
+            for k in [k for k in _INTENTIONAL_CANCELS if k[1] == cs]:
+                _INTENTIONAL_CANCELS.pop(k, None)
+            for k in [k for k in _QUEUED_WAKES if k[1] == cs]:
+                _QUEUED_WAKES.pop(k, None)
+                _QUEUED_WAKE_TEXTS.pop(k, None)
+    with _RETIRE_TIMERS_LOCK:
+        for k in [k for k in _RETIRE_TIMERS if (not sid or k[0] == sid) and k[1] == cs]:
+            pair = _RETIRE_TIMERS.pop(k, None)
+            if pair is not None and pair[1] is not None:
+                with contextlib.suppress(Exception):
+                    pair[1].cancel()
+
+
 def register_active_child(
     scope_id: str,
     child_session: str,
@@ -1650,24 +1679,47 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         else "- Post blockers via hive_post if anything stalls.\n"
     )
 
-    if is_coordinator_role(profile.name):
+    is_child_lead = is_coordinator_role(profile.name) and bool(scope.get("parent_scope_id"))
+    if is_child_lead:
+        header = (
+            f"You are @{lane_key} ({profile.name}) coordinating this sub-swarm. "
+            "Report ONLY to your parent @coordinator (never to Primary or the user directly); "
+            "specialists collaborate with you on this sub-swarm's board."
+        )
+        impl_noun = "work files" if is_non_code else "application implementation files"
+        guidance = (
+            "How your sub-swarm works:\n"
+            "- Split domain work across focused specialists via hive_spawn(name, role, brief, paths, workstream) "
+            "with disjoint paths (or hive_task for structured sub-tasks) so two writers never edit the same file.\n"
+            f"- Keep your focus on domain integration, contracts, and unblocking specialists — leave {impl_noun} to specialists.\n"
+            "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
+            "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
+            "- Have a separate verifier, breaker, or hive_review inspect completed work (PASS) before wrapping up; "
+            "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
+            "- Shut down any temporary background servers or browsers, retire finished specialists via hive_scope(action='retire', target='@name'), "
+            "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
+            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...)."
+        )
+    elif is_coordinator_role(profile.name):
         header = (
             f"You are @{lane_key} ({profile.name}) coordinating this team. "
-            "Primary handles the conversation with the user; specialists collaborate with you on the shared board."
+            "Primary handles vision and alignment with the user; specialists and helpers collaborate with you on the shared board."
         )
         impl_noun = "work files" if is_non_code else "application implementation files"
         guidance = (
             "How your team works:\n"
-            "- Split independent work across named teammates via hive_spawn(name, role, brief, paths, workstream) "
-            "with disjoint paths so two writers never edit the same file. Pass complete, self-contained briefs.\n"
-            f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to your specialists.\n"
+            "- Split independent work across focused single-role specialists via hive_spawn(name, role, brief, paths, workstream) "
+            "with disjoint paths (or hive_task for dependencies) so two writers never edit the same file. Pass complete, self-contained briefs.\n"
+            "- On large or multi-domain builds, delegate with Coordinator Helpers to keep context crisp: launch `planner` for specs/DAGs, "
+            "`secretary` for board/artifact digests, or nested domain `lead` sub-swarms via hive_scope(action='open', parent_scope_id=..., parent_step_id=...) -> hive_spawn(scope_id=child_id, role='lead', ...).\n"
+            f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to specialists.\n"
             "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
             "or submits finished work.\n"
-            f"- Have a separate verifier or breaker inspect completed work (outcome='pass'|'fail'|'needs_info') before wrapping up. "
-            "Record shared findings/contracts in hive_memory, large diffs/reports in hive_artifact, and use hive_review for peer consensus.\n"
-            "- Shut down any temporary background servers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
-            "and close the swarm yourself via hive_scope(action='close', summary=..., attachments=[...]) so the user gets a verified final report directly.\n"
+            "- Independent QA is required before closing writer deliverables: have a separate verifier/breaker/critic record PASS (or converge a hive_review), "
+            "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
+            "- Shut down any temporary background servers or browsers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
+            "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
             "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
         )
     elif profile.can_judge:
@@ -3781,8 +3833,10 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             _db_write(
                 conn,
                 lambda: conn.execute(
-                    "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
-                    (subagent_id, lane_key, scope_id, int(step_id)),
+                    "UPDATE steps SET subagent_id = ?, lane_key = ?, "
+                    "child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                    "WHERE scope_id = ? AND step_id = ?",
+                    (subagent_id, lane_key, placeholder_session or "", scope_id, int(step_id)),
                 ),
             )
             _update_step_packet(conn, scope_id, step_id, {"_handle": handle_dict, "lane_key": lane_key})
@@ -3839,12 +3893,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                                 (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
                             ),
                         )
-                if subagent_id:
+                if subagent_id or placeholder_session:
                     _db_write(
                         conn,
                         lambda: conn.execute(
-                            "UPDATE steps SET subagent_id = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
-                            (subagent_id, lane_key, scope_id, int(step_id)),
+                            "UPDATE steps SET subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
+                            "lane_key = ?, child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                            "WHERE scope_id = ? AND step_id = ?",
+                            (subagent_id, lane_key, placeholder_session or "", scope_id, int(step_id)),
                         ),
                     )
                 _publish_lifecycle_event(

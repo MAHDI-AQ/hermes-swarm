@@ -153,7 +153,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         can_judge=False,
         needs_refinery=False,
         requires_evidence_by_default=False,
-        default_path_globs=("**",),
+        default_path_globs=_COORDINATOR_COORD_GLOBS,
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="reasoning",
         default_reasoning_effort="high",
@@ -172,7 +172,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=("**",),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web", "notes"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="fast",
         default_reasoning_effort="medium",
         max_attempts=2,
@@ -445,7 +445,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=("docs/**", "*.md", "**/*.md"),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "notes"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="fast",
         default_reasoning_effort="low",
         max_attempts=2,
@@ -480,7 +480,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         can_judge=False,
         needs_refinery=False,
         requires_evidence_by_default=False,
-        default_path_globs=("**",),
+        default_path_globs=_COORDINATOR_COORD_GLOBS,
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="reasoning",
         default_reasoning_effort="medium",
@@ -526,6 +526,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
 }
 
 CANONICAL_ROLES: tuple[str, ...] = tuple(ROLE_PROFILES.keys())
+COORDINATOR_HELPER_ROLES = frozenset({"lead", "planner", "secretary"})
 
 ROLE_ALIASES: dict[str, str] = {
     # Orchestration
@@ -534,6 +535,11 @@ ROLE_ALIASES: dict[str, str] = {
     "parent": "coordinator",
     "sub-coordinator": "lead",
     "supervisor": "lead",
+    "domain-lead": "lead",
+    "sub-lead": "lead",
+    "sublead": "lead",
+    "domain_lead": "lead",
+    "sub_lead": "lead",
     # Research / Strategy / Briefing / Knowledge / Support
     "analyst": "analyst",
     "analytics": "analyst",

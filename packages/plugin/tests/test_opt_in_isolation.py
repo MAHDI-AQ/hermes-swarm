@@ -349,24 +349,24 @@ def test_schemas_and_skills_enforce_strict_opt_in_copy():
         assert "never unprompted" not in desc
 
     manifest_txt = (REPO_ROOT / "packages" / "plugin" / "plugin.yaml").read_text(encoding="utf-8").lower()
-    assert 'version: "13.2.0"' in manifest_txt
-    assert "stays dormant on simple single-step work" in manifest_txt
+    assert 'version: "14.0.0"' in manifest_txt
+    assert "stays dormant on simple single-step chats" in manifest_txt
+    assert "vision-only primary" in manifest_txt
     assert "session-bound" in manifest_txt
 
     swarm_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     swarm_head = "\n".join(swarm_txt.splitlines()[:12]).lower()
-    assert 'version: "13.2.0"' in swarm_head
-    assert "keep simple single-step requests single-agent" in swarm_head
-    assert "unless the user opts out" in swarm_head
-    assert "start dynamically on demand" in swarm_head
-    assert "for multi-phase goals, launch `@coordinator`" in swarm_head
+    assert 'version: "14.0.0"' in swarm_head
+    assert "vision-only primary" in swarm_head
+    assert "never code or self-verify solo" in swarm_head
+    assert "launch `@coordinator` immediately" in swarm_head
     assert "on every multi-file project" not in swarm_txt.lower()
     assert "single-file / trivial edit" not in swarm_txt.lower()
 
     coop_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'version: "13.2.0"' in coop_txt.lower()
-    assert "session-bound" in coop_txt.lower()
-    assert "prefer `patch` for targeted edits" in coop_txt.lower()
+    assert 'version: "14.0.0"' in coop_txt.lower()
+    assert "vision-only primary stays hands-off" in coop_txt.lower()
+    assert "never write swarm rules to `memory.md`" in coop_txt.lower()
     assert "opt-in law" not in coop_txt.lower()
     assert "primary iron wall" not in coop_txt.lower()
     assert "on every multi-file project" not in coop_txt.lower()

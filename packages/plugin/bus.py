@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "13.2.0"
+version = VERSION = "14.0.0"
 ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
     _schema.ensure_v12_schema, _schema.ensure_lineage_schema,
@@ -435,6 +435,53 @@ def lineage_mark_state(
                     conn.execute(
                         "UPDATE active_roots SET state=?, updated_ts=? WHERE root_owner_session=? AND root_swarm_id=?",
                         (st, now, own, root_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE active_roots SET state=?, updated_ts=? WHERE root_owner_session=?",
+                        (st, now, own),
+                    )
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        finally:
+            conn.close()
+
+
+def lineage_update_root_state(
+    scope_id: str,
+    state: str,
+    *,
+    root_owner_session: str = "",
+    base_db_path: str | os.PathLike[str] | None = None,
+) -> None:
+    """Update active_roots.state cleanly by root_swarm_id (and optional owner) if session_lineage.db exists."""
+    sc_id = str(scope_id or "").strip()
+    own = str(root_owner_session or "").strip()
+    st = (state or "open").strip().lower() or "open"
+    if not (sc_id or own):
+        return
+    lpath = lineage_db_path(base_db_path)
+    if not lpath.is_file():
+        return
+    now = _now()
+    with _LINEAGE_LOCK:
+        conn = _open_lineage_conn(lpath, readonly=False)
+        try:
+            _schema.ensure_lineage_schema(conn)
+            _schema._begin_immediate(conn)
+            try:
+                if own and sc_id:
+                    conn.execute(
+                        "UPDATE active_roots SET state=?, updated_ts=? WHERE root_owner_session=? AND root_swarm_id=?",
+                        (st, now, own, sc_id),
+                    )
+                elif sc_id:
+                    conn.execute(
+                        "UPDATE active_roots SET state=?, updated_ts=? WHERE root_swarm_id=?",
+                        (st, now, sc_id),
                     )
                 else:
                     conn.execute(
@@ -1550,6 +1597,211 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
         except Exception:
             pass
     return res
+
+_NON_WRITER_VERIF_ROLES = frozenset({
+    "coordinator", "lead", "planner", "secretary", "researcher", "librarian",
+    "briefer", "analyst", "strategist", "synthesizer", "verifier", "auditor",
+    "breaker", "critic", "security",
+})
+
+
+def scope_verification_summary(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """Summarize deliverable writer steps, passed independent judge steps, and converged peer reviews for scope_id."""
+    if not scope_id:
+        return {
+            "has_writer_steps": False,
+            "has_judge_pass": False,
+            "has_converged_review": False,
+            "writer_steps": [],
+            "judge_pass_steps": [],
+            "converged_review_ids": [],
+        }
+    scope = scope_get(conn, scope_id)
+    scope_owner = str(scope.get("owner_session") or "") if scope else ""
+    steps = step_list(conn, scope_id)
+    verdict_rows = conn.execute(
+        "SELECT step_id, producer_session, meta_json, body FROM artifacts"
+        " WHERE scope_id=? AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
+        (scope_id,),
+    ).fetchall()
+    latest_verdict_by_step: dict[int, tuple[str, str]] = {}
+    for vr in verdict_rows:
+        t_sid = int(vr["step_id"] or 0)
+        if t_sid in latest_verdict_by_step:
+            continue
+        meta = _parse_meta(vr["meta_json"])
+        vword = str(meta.get("verdict") or "").strip().upper()
+        if not vword:
+            bup = str(vr["body"] or "").strip().upper()
+            if bup.startswith("PASS"):
+                vword = "PASS"
+            elif bup.startswith("FAIL"):
+                vword = "FAIL"
+        latest_verdict_by_step[t_sid] = (vword, str(vr["producer_session"] or "").strip())
+
+    writer_steps: list[str] = []
+    judge_pass_steps: list[str] = []
+    for st in steps:
+        status = str(st.get("status") or "pending").strip().lower()
+        if status in ("skipped", "cancelled", "canceled"):
+            continue
+        pkt = _parse_meta(st.get("work_packet_json"))
+        if pkt.get("cancelled"):
+            continue
+        sid_i = int(st["step_id"])
+        st_name = str(st.get("name") or st.get("lane_key") or f"step-{sid_i}")
+        role_raw = str(st.get("role_profile") or "coder").strip().lower()
+        prof = _policies.resolve_role_profile(role_raw)
+        if prof.can_judge:
+            if status != "done":
+                continue
+            cs = str(st.get("child_session") or "").strip()
+            self_lv = latest_verdict_by_step.get(sid_i)
+            has_self_pass = bool(self_lv and self_lv[0] == "PASS" and self_lv[1] != scope_owner)
+            has_target_pass = bool(
+                cs and any(
+                    v == "PASS" and prod == cs and prod != scope_owner
+                    for v, prod in latest_verdict_by_step.values()
+                )
+            )
+            has_unresolved_fail = bool(
+                (self_lv and self_lv[0] == "FAIL")
+                or (cs and any(v == "FAIL" and prod == cs for v, prod in latest_verdict_by_step.values()))
+            )
+            if (has_self_pass or has_target_pass) and not has_unresolved_fail:
+                judge_pass_steps.append(st_name)
+        elif not (
+            prof.name in _NON_WRITER_VERIF_ROLES
+            or _policies.is_coordinator_role(prof.name)
+            or not prof.allow_write_by_default
+        ):
+            writer_steps.append(st_name)
+            lv = latest_verdict_by_step.get(sid_i)
+            cs_author = str(st.get("child_session") or "").strip()
+            if lv and lv[0] == "PASS" and lv[1] and lv[1] != scope_owner and lv[1] != cs_author:
+                jm = member_row(conn, scope_id, lv[1])
+                j_prof = _policies.resolve_role_profile(str(jm.get("role_profile") or "")) if jm else None
+                if j_prof is None or j_prof.can_judge:
+                    judge_pass_steps.append(f"{st_name}:verdict")
+
+    rev_rows = conn.execute("SELECT id, state FROM reviews WHERE scope_id=? ORDER BY id ASC", (scope_id,)).fetchall()
+    converged_ids = [int(r["id"]) for r in rev_rows if str(r["state"] or "").strip().lower() == "converged"]
+    return {
+        "has_writer_steps": bool(writer_steps),
+        "has_judge_pass": bool(judge_pass_steps),
+        "has_converged_review": bool(converged_ids),
+        "writer_steps": writer_steps,
+        "judge_pass_steps": judge_pass_steps,
+        "converged_review_ids": converged_ids,
+    }
+
+
+def scope_reopen(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    reopened_by: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Atomically reopen a non-cancelled closed scope, reactivate its latest coordinator/lead, and sync lineage."""
+    if not scope_id:
+        return {"ok": False, "error": "scope_not_found"}
+
+    def _latest_coord_row() -> dict[str, Any] | None:
+        rows = conn.execute(
+            "SELECT * FROM roster WHERE scope_id=? ORDER BY started_ts DESC, rowid DESC",
+            (scope_id,),
+        ).fetchall()
+        coord_best: dict[str, Any] | None = None
+        lead_best: dict[str, Any] | None = None
+        for r in rows:
+            rp = _policies.resolve_role_profile(str(r["role_profile"] or "")).name
+            if rp == "coordinator" and coord_best is None:
+                coord_best = dict(r)
+                break
+            if rp == "lead" and lead_best is None:
+                lead_best = dict(r)
+        return coord_best or lead_best
+
+    def _op() -> dict[str, Any]:
+        scope = scope_get(conn, scope_id)
+        if scope is None:
+            return {"ok": False, "error": "scope_not_found"}
+        coord = _latest_coord_row()
+        coord_name = str(coord.get("role_name") or "") if coord else ""
+        coord_sess = str(coord.get("child_session") or "") if coord else ""
+        st = str(scope.get("state") or "open").strip().lower()
+        closed_by = str(scope.get("closed_by") or "").strip()
+        if st == "open" and not scope.get("closed_ts"):
+            return {
+                "ok": True,
+                "already_open": True,
+                "scope_id": scope_id,
+                "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+                "coordinator_name": coord_name,
+                "coordinator_session": coord_sess,
+            }
+        if st != "closed" or closed_by.lower() == "cancelled":
+            return {
+                "ok": False,
+                "error": "cannot_reopen_cancelled_or_invalid",
+                "state": scope.get("state"),
+                "closed_by": closed_by,
+            }
+        now = _now()
+        conn.execute(
+            "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0 WHERE scope_id=?",
+            (scope_id,),
+        )
+        if coord is not None and coord_sess:
+            conn.execute(
+                "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=?",
+                (now, scope_id, coord_sess),
+            )
+            st_row = conn.execute(
+                "SELECT step_id FROM steps WHERE scope_id=? AND (child_session=? OR (?!='' AND lower(name)=lower(?))) ORDER BY step_id DESC LIMIT 1",
+                (scope_id, coord_sess, coord_name, coord_name),
+            ).fetchone()
+            if st_row is not None:
+                conn.execute(
+                    "UPDATE steps SET status='active', ended_ts=NULL WHERE scope_id=? AND step_id=?",
+                    (scope_id, int(st_row["step_id"])),
+                )
+        return {
+            "ok": True,
+            "reopened": True,
+            "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "coordinator_name": coord_name,
+            "coordinator_session": coord_sess,
+        }
+
+    res = _run_immediate(conn, _op)
+    if res.get("reopened"):
+        _set_closing_mark(conn, scope_id, False)
+        r_id = str(res.get("root_swarm_id") or scope_id)
+        updated_sc = scope_get(conn, scope_id)
+        if updated_sc is not None:
+            _partition_sync_scope(conn, updated_sc, state="open")
+        pctx = _partition_context_for_conn(conn)
+        base_db = pctx[1] if pctx is not None else None
+        root_own = _scope_root_owner(conn, scope_id)
+        lineage_update_root_state(r_id, "open", root_owner_session=root_own, base_db_path=base_db)
+        _publish_scope_event(
+            conn,
+            "scope.reopened",
+            root_swarm_id=r_id,
+            scope_id=scope_id,
+            root_owner_session=root_own,
+            payload={
+                "scope_id": scope_id,
+                "reopened_by": str(reopened_by or "")[:128],
+                "reason": str(reason or "")[:400],
+                "coordinator": str(res.get("coordinator_name") or ""),
+            },
+        )
+    return res
+
 
 def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
                          depends_on: list[int] | None = None, require_multi_mutator: bool = True) -> int | None:
@@ -5427,3 +5679,8 @@ def review_status(
     rows = conn.execute("SELECT * FROM reviews WHERE scope_id=? ORDER BY id DESC LIMIT 50", (scope_id,)).fetchall()
     items = [_format_review(conn, r, viewer_session=viewer_session) for r in rows]
     return {"ok": True, "scope_id": scope_id, "reviews": items, "count": len(items)}
+
+
+def review_list(conn: sqlite3.Connection, scope_id: str, *, viewer_session: str = "") -> list[dict[str, Any]]:
+    """Return all peer reviews in scope_id (respecting sealed-bid visibility for viewer_session)."""
+    return list(review_status(conn, scope_id, viewer_session=viewer_session).get("reviews") or [])

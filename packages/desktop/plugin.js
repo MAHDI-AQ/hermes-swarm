@@ -220,6 +220,23 @@ const collectBindingScopeAndMembers = data => {
   return { scopeIds, memberSessions }
 }
 
+const isScopeReopenEvent = evtName => {
+  const e = String(evtName || '').trim().toLowerCase()
+  return (
+    e === 'scope.reopened' ||
+    e === 'scope_reopened' ||
+    e === 'scope.reopen' ||
+    e === 'scope_reopen' ||
+    e === 'lifecycle.scope_reopened' ||
+    e === 'lifecycle.scope.reopened'
+  )
+}
+
+const isScopeLifecycleEvent = evtName => {
+  const e = String(evtName || '').trim().toLowerCase()
+  return e === 'scope.opened' || e === 'scope_opened' || isScopeReopenEvent(e)
+}
+
 const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } = {}) => {
   if (!binding) return false
   const p = payload && typeof payload === 'object' ? payload : {}
@@ -231,7 +248,7 @@ const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } =
 
   if (evOwner) {
     if (!myOwners.has(evOwner)) return false
-    if (evRoot && binding.rootSwarmId && evRoot !== binding.rootSwarmId && evtName !== 'scope.opened') {
+    if (evRoot && binding.rootSwarmId && evRoot !== binding.rootSwarmId && !isScopeLifecycleEvent(evtName)) {
       return false
     }
     return true
@@ -381,6 +398,12 @@ const reconcileStateData = (prev, next) => {
   const prevRoot = getRootSwarmId(prev)
   const nextRoot = getRootSwarmId(next)
   if (prevRoot && nextRoot && prevRoot !== nextRoot) return next
+  if (
+    (Boolean((prev.status || {}).closed) && !Boolean((next.status || {}).closed)) ||
+    (prev._optimisticReopen && !next._optimisticReopen)
+  ) {
+    return next
+  }
   const out = { ...next }
   const prevRevs = prev.slice_revs || {}
   const nextRevs = next.slice_revs || {}
@@ -425,6 +448,7 @@ const mergeStatePatch = (prev, patch) => {
   const prevRoot = getRootSwarmId(prev)
   const patchRoot = getRootSwarmId(patch.data)
   if (prevRoot && patchRoot && prevRoot !== patchRoot) return null
+  if (Boolean((prev.status || {}).closed) && patch.data.status && patch.data.status.closed === false) return null
   const merged = {
     ...prev,
     ...(patch.data || {}),
@@ -439,6 +463,97 @@ const mergeStatePatch = (prev, patch) => {
     merged.messages = reuseArrayItems(prev.messages, merged.messages, m => String(m.db_id || m.board_seq || m.seq))
   }
   return merged
+}
+
+const applyOptimisticReopenState = (prev, payload) => {
+  if (!prev || typeof prev !== 'object' || prev.ok !== true) return prev
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const targetCoordSess = String(p.coordinator_session || p.session_id || '').trim()
+  const targetCoordName = String(p.coordinator_name || p.coordinator || '').trim().toLowerCase()
+  const isCoordMatch = m => {
+    if (!m || typeof m !== 'object') return false
+    const sid = String(m.session || m.id || '').trim()
+    const nm = String(m.name || m.label || '').trim().toLowerCase()
+    const rp = String(m.role_profile || m.role || m.kind || '').trim().toLowerCase()
+    if (targetCoordSess && sid === targetCoordSess) return true
+    if (targetCoordName && nm === targetCoordName) return true
+    return rp === 'coordinator' || rp === 'lead'
+  }
+  const nextMembers = Array.isArray(prev.members)
+    ? prev.members.map(m =>
+        isCoordMatch(m) ? { ...m, state: 'active', display_state: 'working', status: 'active', stopped_ts: null } : m
+      )
+    : prev.members
+  const prevCounts = prev.counts || {}
+  const prevTreeCounts = prev.tree_counts || prevCounts
+  const nextActive = Math.max(1, Number(prevCounts.active) || 0)
+  const nextTreeActive = Math.max(1, Number(prevTreeCounts.active) || 0)
+  const prevOverview = prev.overview || {}
+  const prevProg = prevOverview.summary_progress || {}
+  const nextOverview = {
+    ...prevOverview,
+    scope_cancelled: false,
+    reopened: true,
+    summary_progress: { ...prevProg, scope_cancelled: false },
+    workstreams: Array.isArray(prevOverview.workstreams)
+      ? prevOverview.workstreams.map(ws => {
+          const ms = Array.isArray(ws && ws.members) ? ws.members : []
+          const hasCoord = ms.some(isCoordMatch)
+          if (!hasCoord) return ws
+          return {
+            ...ws,
+            state: 'active',
+            members: ms.map(mm => (isCoordMatch(mm) ? { ...mm, state: 'active', display_state: 'working' } : mm))
+          }
+        })
+      : prevOverview.workstreams
+  }
+  const prevGraph = prev.graph && typeof prev.graph === 'object' ? prev.graph : null
+  const nextGraph = prevGraph
+    ? {
+        ...prevGraph,
+        scope_cancelled: false,
+        center: prevGraph.center ? { ...prevGraph.center, state: 'active' } : prevGraph.center,
+        nodes: Array.isArray(prevGraph.nodes)
+          ? prevGraph.nodes.map(n => (isCoordMatch(n) ? { ...n, state: 'active', retired: false } : n))
+          : prevGraph.nodes,
+        timeline:
+          prevGraph.timeline && typeof prevGraph.timeline === 'object'
+            ? {
+                ...prevGraph.timeline,
+                lanes: Array.isArray(prevGraph.timeline.lanes)
+                  ? prevGraph.timeline.lanes.map(ln => {
+                      if (!isCoordMatch(ln)) return ln
+                      const spList = Array.isArray(ln.spans)
+                        ? ln.spans.map((sp, i, arr) => (i === arr.length - 1 ? { ...sp, state: 'working' } : sp))
+                        : ln.spans
+                      return { ...ln, state: 'working', display_state: 'working', spans: spList }
+                    })
+                  : prevGraph.timeline.lanes
+              }
+            : prevGraph.timeline
+      }
+    : prevGraph
+  return {
+    ...prev,
+    _optimisticReopen: true,
+    rev: '',
+    live_rev: -1,
+    status: {
+      ...(prev.status || {}),
+      closed: false,
+      closed_by: '',
+      cancelled: false,
+      scope_cancelled: false,
+      reopened: true,
+      run_status: 'running'
+    },
+    counts: { ...prevCounts, active: nextActive },
+    tree_counts: { ...prevTreeCounts, active: nextTreeActive },
+    overview: nextOverview,
+    members: nextMembers,
+    graph: nextGraph
+  }
 }
 
 const clearedTsBySid = new Map()
@@ -3801,16 +3916,18 @@ const FootMetric = AbsorbMetric
 
 // ── data hooks ─────────────────────────────────────────────────────────────
 
-function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSessionId = '', mountId = '', rootSwarmId = '', scopeIds = null, onPushPatch = null, onLaneDelta = null } = {}) {
+function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSessionId = '', mountId = '', rootSwarmId = '', scopeIds = null, onPushPatch = null, onLaneDelta = null, onScopeReopened = null } = {}) {
   const [live, setLive] = useState(false)
   const [transport, setTransport] = useState('poll')
   const onHintRef = useRef(onHint)
   const onPatchRef = useRef(onPushPatch)
   const onLaneRef = useRef(onLaneDelta)
+  const onReopenRef = useRef(onScopeReopened)
   const bindingRef = useRef({ viewer: '', storedSessionId: '', rootSwarmId: '', scopeIds: null })
   onHintRef.current = onHint
   onPatchRef.current = onPushPatch
   onLaneRef.current = onLaneDelta
+  onReopenRef.current = onScopeReopened
   bindingRef.current = { viewer: String(viewer || ''), storedSessionId: String(storedSessionId || ''), rootSwarmId: String(rootSwarmId || ''), scopeIds }
 
   useEffect(() => {
@@ -3911,12 +4028,25 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
         if (closed) return
         const liveBinding = (mountId && mountedSessions.get(mountId)) || bindingRef.current
         if (!payloadMatchesBinding(liveBinding, evtName, payload, { isStream: false })) return
-        if (roomReady && stream && evtName !== 'scope.opened') return
-        if (roomReady && wsFrameSeen && evtName !== 'scope.opened') return
+        const isLifecycle = isScopeLifecycleEvent(evtName)
+        const isReopen = isScopeReopenEvent(evtName)
+        if (isReopen) {
+          roomReady = true
+          setLive(true)
+          if (onReopenRef.current) onReopenRef.current(payload)
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer)
+            fallbackTimer = null
+          }
+          if (onHintRef.current) onHintRef.current({ type: 'scope_reopened', forceRefresh: true, scope_id: (payload && payload.scope_id) || '' })
+          return
+        }
+        if (roomReady && stream && !isLifecycle) return
+        if (roomReady && wsFrameSeen && !isLifecycle) return
         if (fallbackTimer) return
         fallbackTimer = setTimeout(() => {
           fallbackTimer = null
-          if (!closed && onHintRef.current) onHintRef.current(null)
+          if (!closed && onHintRef.current) onHintRef.current(isLifecycle ? { type: evtName, forceRefresh: true } : null)
         }, 120)
       }
       boardFallbackListeners.add(handler)
@@ -3987,6 +4117,13 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
               setLiveStreamSnapshot(msg.session_id, msg.live_stream || null, Number(msg.ts) || 0)
             }
             if (onLaneRef.current) onLaneRef.current(msg)
+            return
+          }
+          if (isScopeReopenEvent(msg.type) || isScopeReopenEvent(msg.event)) {
+            roomReady = true
+            setLive(true)
+            if (onReopenRef.current) onReopenRef.current(msg.payload && typeof msg.payload === 'object' ? msg.payload : msg)
+            if (onHintRef.current) onHintRef.current({ ...msg, forceRefresh: true })
             return
           }
           setLive(true)
@@ -4667,7 +4804,11 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
   const runSt =
     scopeCancelled && ['closed', 'done', 'idle', 'empty', ''].includes(rawRunSt)
       ? 'cancelled'
-      : status.run_status || 'empty'
+      : !status.closed && (rawRunSt === 'closed' || (Boolean(status.reopened) && rawRunSt === 'done'))
+        ? activeAgents > 0
+          ? 'running'
+          : 'idle'
+        : status.run_status || 'empty'
 
   return jsxs('footer', {
     className: 'hsw-foot',
@@ -6062,7 +6203,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '13.2.0',
+    version: '14.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -6480,6 +6621,12 @@ const Overview = memo(function Overview({
 
   const overview = data.overview || {}
   const isClosed = Boolean((data.status || {}).closed)
+  const isReopened = !isClosed && Boolean((data.status || {}).reopened || overview.reopened)
+  const prevClosedOvRef = useRef(isClosed)
+  useEffect(() => {
+    if (prevClosedOvRef.current && !isClosed) setEscHandled({})
+    prevClosedOvRef.current = isClosed
+  }, [isClosed])
   const awaiting = data.awaiting || {}
   const needsYou = !isClosed && Boolean(awaiting.needs_you ?? overview.needs_you)
   const humanEscalations = useMemo(() => {
@@ -6533,7 +6680,7 @@ const Overview = memo(function Overview({
     cancelledTasks > 0
       ? Math.max(rawTotalTasks, doneTasks + cancelledTasks)
       : Number(summaryProg.active_total ?? rawTotalTasks) || rawTotalTasks
-  const allTasksDone = totalTasks > 0 && doneTasks >= totalTasks && cancelledTasks === 0 && !scopeCancelled
+  const allTasksDone = totalTasks > 0 && doneTasks >= totalTasks && cancelledTasks === 0 && !scopeCancelled && !isReopened
   const isTasksCancelled = cancelledTasks > 0 || (scopeCancelled && !allTasksDone)
   const locksOrigin = useZeroOrigin(claims.length)
 
@@ -10255,6 +10402,12 @@ const Members = memo(function Members({
   const [isWide, setIsWide] = useState(false)
   const membersRootRef = useRef(null)
   const searchWrapRef = useRef(null)
+  const membersClosed = Boolean((data.status || {}).closed)
+  const prevClosedMemRef = useRef(membersClosed)
+  useEffect(() => {
+    if (prevClosedMemRef.current && !membersClosed) setRetiredOpen(null)
+    prevClosedMemRef.current = membersClosed
+  }, [membersClosed])
 
   useEffect(() => {
     const el = membersRootRef.current
@@ -12876,10 +13029,13 @@ export const GraphTab = memo(function GraphTab({
 }) {
   const hasGraphSliceRev = Boolean(state && state.slice_revs && state.slice_revs.graph)
   const graphRev = hasGraphSliceRev ? state.slice_revs.graph : ''
+  const graphClosed = Boolean(state && state.status && state.status.closed)
+  const graphReopened = Boolean(state && state.status && state.status.reopened)
+  const graphRunStatus = String((state && state.status && state.status.run_status) || '')
   const graph = useMemo(
     () => normalizeGraphData(state),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [hasGraphSliceRev ? graphRev : state, state && state.graph]
+    [hasGraphSliceRev ? graphRev : state, state && state.graph, graphClosed, graphReopened, graphRunStatus]
   )
   const events = (graph && graph.timeline && graph.timeline.events) || []
 
@@ -12906,6 +13062,15 @@ export const GraphTab = memo(function GraphTab({
   const [selectedClusterId, setSelectedClusterId] = useState(null)
   const [hoverId, setHoverId] = useState(null)
   const [zoom, setZoom] = useState(1)
+  const prevGraphClosedRef = useRef(graphClosed)
+
+  useEffect(() => {
+    if (prevGraphClosedRef.current && !graphClosed) {
+      setPlaying(false)
+      setIsLive(true)
+    }
+    prevGraphClosedRef.current = graphClosed
+  }, [graphClosed])
 
   useEffect(() => {
     if (modeNonce > 0 && initialMode) setMode(initialMode)
@@ -14505,11 +14670,40 @@ function SwarmSurface({ ctx }) {
 
   const onStateHint = useCallback(msg => {
     if (msg && (msg.type === 'heartbeat' || msg.type === 'ping')) return
-    if (msg && msg.rev && committedRef.current.rev && String(msg.rev) === committedRef.current.rev) {
+    const force = Boolean(msg && (msg.forceRefresh || isScopeLifecycleEvent(msg.type)))
+    if (!force && msg && msg.rev && committedRef.current.rev && String(msg.rev) === committedRef.current.rev) {
       return
     }
     if (typeof refetchRef.current === 'function') refetchRef.current()
   }, [])
+
+  const onScopeReopened = useCallback(
+    payload => {
+      const stateKey = [ID, 'state', viewer, scopeId || '']
+      committedRef.current = { ...committedRef.current, liveRev: -1, rev: '' }
+      if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
+        SdkQueryClient.setQueryData(stateKey, prev => applyOptimisticReopenState(prev, payload))
+      } else {
+        setPushedState(prev =>
+          prev && prev.key === scopeKey && prev.data ? { key: scopeKey, data: applyOptimisticReopenState(prev.data, payload) } : prev
+        )
+      }
+      if (viewer || effStoredSession) {
+        const cur = $swarmStatus.get()
+        const keys = [viewer, effStoredSession].filter(Boolean)
+        let changed = false
+        const next = { ...cur }
+        for (const k of keys) {
+          if (!cur[k] || cur[k].known !== true || cur[k].open !== true) {
+            next[k] = { known: true, open: true }
+            changed = true
+          }
+        }
+        if (changed) $swarmStatus.set(next)
+      }
+    },
+    [viewer, effStoredSession, scopeId, scopeKey]
+  )
 
   const onPushPatch = useCallback(
     msg => {
@@ -14607,7 +14801,8 @@ function SwarmSurface({ ctx }) {
     rootSwarmId: activeRootId,
     scopeIds: activeBindingMeta.scopeIds,
     onPushPatch,
-    onLaneDelta
+    onLaneDelta,
+    onScopeReopened
   })
   const query = useSwarm(ctx, viewer, scopeId, expanded, events.live, effStoredSession)
   const rawQueryData = query.data && query.data.ok === true ? query.data : null
@@ -14686,7 +14881,12 @@ function SwarmSurface({ ctx }) {
     const prev = committedRef.current
     const prevRootId = prev.rootId || getRootSwarmId(prev.data)
     const sameSwarm = Boolean(nextRootId && prevRootId ? nextRootId === prevRootId : !nextRootId && !prevRootId)
-    if (prev.key === scopeKey && prev.data && sameSwarm) {
+    const reopenedTransition = Boolean(
+      prev.data &&
+        (((prev.data.status || {}).closed && !(rawData.status || {}).closed) ||
+          (prev.data._optimisticReopen && !rawData._optimisticReopen))
+    )
+    if (prev.key === scopeKey && prev.data && sameSwarm && !reopenedTransition) {
       if (headSeq < prev.headSeq || (headSeq === prev.headSeq && liveRev < prev.liveRev)) {
         return prev.data
       }
@@ -14694,7 +14894,7 @@ function SwarmSurface({ ctx }) {
         return prev.data
       }
     }
-    const reconciled = reconcileStateData(prev.key === scopeKey && sameSwarm ? prev.data : null, rawData)
+    const reconciled = reconcileStateData(prev.key === scopeKey && sameSwarm && !reopenedTransition ? prev.data : null, rawData)
     committedRef.current = { key: scopeKey, rootId: nextRootId, headSeq, liveRev, rev, data: reconciled }
     return reconciled
   }, [rawData, scopeKey])
@@ -16604,6 +16804,7 @@ export default {
           evtName.startsWith('board.') ||
           evtName.startsWith('lifecycle.') ||
           evtName.startsWith('scope.') ||
+          evtName.startsWith('scope_') ||
           evtName.startsWith('telemetry.')
         ) {
           for (const fn of boardFallbackListeners) {

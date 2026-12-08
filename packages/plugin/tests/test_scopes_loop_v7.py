@@ -275,8 +275,9 @@ def test_attempt_2_pass_allows_clean_scope_close_and_digest(env):
 def test_tier_a_and_durable_kanban_fallback(env):
     _, conn = env
     root = "sw_tiera"
-    sc = bus.scope_open(conn, root_swarm_id=root, owner_session="coord", tier="A", vision_anchor="Fast", scope_id="sc_a")
+    sc = bus.scope_open(conn, root_swarm_id=root, owner_session="primary", tier="A", vision_anchor="Fast", scope_id="sc_a")
     sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "coord", role_name="coordinator", role_profile="coordinator", parent_session="primary")
     bus.roster_upsert(conn, sid, "w1", role_name="w1", role_profile="coder", parent_session="coord")
     s1 = bus.step_create(conn, sid, name="quick", role_profile="coder", requires_verdict=0)
     s_keep_open = bus.step_create(conn, sid, name="lane-pending", role_profile="coder", requires_verdict=0)
@@ -648,8 +649,9 @@ def test_p0_3_subagent_stop_marks_unsubmitted_active_step_failed_before_loop(env
 
 def test_p1_1_p1_2_tier_b_requires_verdict_default_and_glob_prefix_claims(env, tmp_path):
     _, conn = env
-    sc = bus.scope_open(conn, root_swarm_id="sw_p1_12", owner_session="coord", tier="B", vision_anchor="Defaults", scope_id="sc_def")
+    sc = bus.scope_open(conn, root_swarm_id="sw_p1_12", owner_session="primary", tier="B", vision_anchor="Defaults", scope_id="sc_def")
     sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "coord", role_name="coordinator", role_profile="coordinator", parent_session="primary")
 
     # P1-1 (v12): hive_spawn / step_create default requires_verdict=0 unless explicitly opted in
     sp_def = json.loads(tools.hive_spawn({"scope_id": sid, "name": "default-coder", "role": "coder", "brief": "Default coder"}, session_id="coord"))
@@ -1038,10 +1040,21 @@ def test_domain_role_aliases_and_custom_task_fitted_names(env):
     assert loop_driver.get_role_profile("orchestrator", strict=True).name == "coordinator"
     assert loop_driver.get_role_profile("manager", strict=True).name == "coordinator"
     assert loop_driver.get_role_profile("supervisor", strict=True).name == "lead"
+    assert loop_driver.get_role_profile("domain-lead", strict=True).name == "lead"
+    assert loop_driver.get_role_profile("sub-lead", strict=True).name == "lead"
     with pytest.raises(ValueError):
         loop_driver.get_role_profile("cto", strict=True)
 
-    # hive_spawn preserves custom task-fitted names while normalizing capability profile
+    # Root Primary cannot bypass @coordinator; @coordinator preserves custom task-fitted names
+    direct_rej = json.loads(
+        tools.hive_spawn(
+            {"scope_id": sid, "role_profile": "coder", "name": "rogue-coder", "goal": "No coord"},
+            session_id="primary",
+        )
+    )
+    assert direct_rej["ok"] is False and "Spawn @coordinator first" in direct_rej["error"]
+
+    bus.roster_upsert(conn, sid, "coord_al", role_name="coordinator", role_profile="coordinator", parent_session="primary")
     for alias, custom_name, expected_prof in (
         ("architect", "sqlite-architect", "architect"),
         ("engineer", "storage-engineer", "coder"),
@@ -1050,7 +1063,7 @@ def test_domain_role_aliases_and_custom_task_fitted_names(env):
         out = json.loads(
             tools.hive_spawn(
                 {"scope_id": sid, "role_profile": alias, "name": custom_name, "goal": f"Handle {custom_name}"},
-                session_id="primary",
+                session_id="coord_al",
             )
         )
         assert out["ok"] is True
@@ -1108,8 +1121,9 @@ def test_ephemeral_waiting_retire_frees_claims_budget_and_allows_retry_attempt_2
 
 def test_failed_hive_spawn_cleans_up_pending_step_and_cancel_marks_skipped(env, tmp_path):
     _, conn = env
-    sc = bus.scope_open(conn, root_swarm_id="sw_zombie", owner_session="coord", tier="B", vision_anchor="No zombies", scope_id="sc_z")
+    sc = bus.scope_open(conn, root_swarm_id="sw_zombie", owner_session="primary", tier="B", vision_anchor="No zombies", scope_id="sc_z")
     sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "coord", role_name="coordinator", role_profile="coordinator", parent_session="primary")
     bus.roster_upsert(conn, sid, "holder", role_name="holder", role_profile="coder", parent_session="coord")
     locked = str(tmp_path / "locked.py")
     bus.claim_upsert(conn, sid, locked, "holder", ttl=600)
