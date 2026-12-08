@@ -945,6 +945,10 @@ const TONE = {
   idle: 'parked',
   sleeping: 'parked',
   waiting_escalation: 'warn',
+  cancelled: 'warn',
+  canceled: 'warn',
+  stopped: 'warn',
+  skipped: 'warn',
   pending: 'muted',
   queued: 'muted',
   blocked: 'bad',
@@ -955,6 +959,28 @@ const TONE = {
 const isParkedState = state => ['waiting', 'idle', 'sleeping'].includes(String(state || '').toLowerCase())
 
 const isWorkingState = state => ['active', 'working'].includes(String(state || '').toLowerCase())
+
+const isCancelledState = state => ['cancelled', 'canceled', 'stopped', 'skipped'].includes(String(state || '').toLowerCase())
+
+const isSwarmCancelled = data => {
+  if (!data || typeof data !== 'object') return false
+  const st = data.status || {}
+  const ov = data.overview || {}
+  const sp = ov.summary_progress || {}
+  const rs = data.root_swarm || data.swarm || {}
+  const asc = data.active_scope || {}
+  const runSt = String(st.run_status || '').toLowerCase()
+  return Boolean(
+    st.cancelled ||
+      st.scope_cancelled ||
+      ov.scope_cancelled ||
+      sp.scope_cancelled ||
+      runSt === 'cancelled' ||
+      runSt === 'canceled' ||
+      runSt === 'stopped' ||
+      String(st.closed_by || asc.closed_by || rs.closed_by || '').toLowerCase() === 'cancelled'
+  )
+}
 
 const toneOf = m => {
   if (isRetiredMember(m)) return 'muted'
@@ -999,6 +1025,40 @@ const stripSwarmMarkers = s =>
     .trim()
 
 const cleanUiText = s => stripSwarmMarkers(s).replace(/\s+/g, ' ').trim()
+
+const EVIDENCE_SLUG_RE = /^evidence:[0-9a-f]{4,}$/i
+
+const cleanCmdPreview = (raw, max = 96) => {
+  let s = cleanUiText(raw)
+  if (!s) return ''
+  s = s.replace(/^\s*(?:\$|>\s*)+/, '').trim()
+  s = s.replace(/^evidence:[0-9a-f]{4,}\s*[:\-–—]?\s*/i, '').trim()
+  s = s.replace(/^cd\s+(?:"[^"]+"|'[^']+'|[^\s&;]+)\s*(?:&&|;)\s*/i, '').trim()
+  if (!s) return ''
+  return s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`
+}
+
+const humanizeCheckDisplay = (item, t) => {
+  if (!item || typeof item !== 'object') return { title: '', detail: '', isSlug: false }
+  const rawName = cleanUiText(item.title || item.key || item.name || '')
+  const isSlug = EVIDENCE_SLUG_RE.test(rawName)
+  const rawCmd = cleanCmdPreview(item.cmd || item.command || '', 96)
+  const rawBody = cleanCmdPreview(item.body || '', 96)
+  const rawSummary = cleanUiText(item.summary ?? item.statement ?? '')
+  if (isSlug) {
+    const title = rawCmd || rawSummary || rawBody || (typeof t === 'function' ? t('blackboard.checkFallback') : 'Verification check')
+    const detail = rawSummary && rawSummary !== title ? rawSummary : ''
+    return { title, detail, isSlug: true }
+  }
+  const title = rawName || rawCmd || rawBody || ''
+  const valTxt =
+    item.value !== undefined && item.value !== null
+      ? cleanUiText(typeof item.value === 'object' ? JSON.stringify(item.value) : String(item.value))
+      : ''
+  const detailCandidate = rawSummary || valTxt || rawCmd || rawBody || ''
+  const detail = detailCandidate && detailCandidate !== title ? detailCandidate : ''
+  return { title, detail, isSlug: false }
+}
 
 const ACRONYMS = new Set(['ui', 'ux', 'qa', 'ci', 'cd', 'sre', 'api', 'db', 'pr', 'ws', 'sse'])
 
@@ -1047,6 +1107,8 @@ const statusLabel = (t, runSt) => {
   if (s === 'running') return t('foot.statusRunning')
   if (s === 'idle') return t('foot.statusIdle')
   if (s === 'done') return t('foot.statusDone')
+  if (s === 'cancelled' || s === 'canceled') return t('foot.statusCancelled')
+  if (s === 'stopped') return t('foot.statusStopped')
   if (s === 'closed') return t('foot.statusClosed')
   if (s === 'empty') return t('foot.statusEmpty')
   return t('foot.status', runSt)
@@ -1056,7 +1118,14 @@ const stateWord = (t, m) => {
   const ds = String((m && m.display_state) || '').toLowerCase()
   const state = String((m && m.state) || '').toLowerCase()
   const status = String((m && m.status) || '').toLowerCase()
-  if (ds === 'retired' || status === 'departed' || state === 'retired') return t('state.departed')
+  const finalStep = String((m && m.final_step_state) || '').toLowerCase()
+  if (ds === 'cancelled' || ds === 'canceled' || state === 'cancelled' || state === 'canceled' || status === 'cancelled' || status === 'canceled') return t('state.cancelled')
+  if (ds === 'stopped' || state === 'stopped' || status === 'stopped') return t('state.stopped')
+  if (ds === 'skipped' || state === 'skipped' || status === 'skipped') return t('state.stopped')
+  if (ds === 'retired' || status === 'departed' || state === 'retired') {
+    if (isCancelledState(finalStep)) return t('state.stopped')
+    return t('state.departed')
+  }
   if (ds === 'error' || state === 'error') return t('state.error')
   if (ds === 'working' || state === 'active' || state === 'working') return t('state.active')
   if (ds === 'waiting_escalation') return t('state.needsReply')
@@ -2113,7 +2182,8 @@ const AttachmentThumb = memo(function AttachmentThumb({ t, ctx, scopeId, att }) 
 })
 
 const FileChip = memo(function FileChip({ t, ctx, scopeId, att, expanded, onToggle }) {
-  const name = String((att && (att.name || att.path || att.artifact_id || att.id)) || t('attachments.file'))
+  const rawName = String((att && (att.name || att.path || att.artifact_id || att.id)) || t('attachments.file'))
+  const name = EVIDENCE_SLUG_RE.test(rawName.trim()) ? humanizeCheckDisplay(att, t).title || rawName : rawName
   const bytesTxt = formatBytesShort(att && (att.bytes ?? att.byte_size))
   const canOpen = Boolean((att && (att.sha256 || att.artifact_id || att.id || att.text || att.body)) && onToggle)
   const kindLabel = String((att && (att.kind || att.type)) || '').toLowerCase()
@@ -2127,7 +2197,7 @@ const FileChip = memo(function FileChip({ t, ctx, scopeId, att, expanded, onTogg
     onClick: canOpen ? onToggle : undefined,
     children: [
       jsx('span', { className: 'hsw-file-ico', 'aria-hidden': 'true', children: iconChar }, 'ico'),
-      jsx('span', { className: 'hsw-file-name hsw-mono', children: shortPath(name) }, 'nm'),
+      jsx('span', { className: 'hsw-file-name hsw-mono', children: EVIDENCE_SLUG_RE.test(rawName.trim()) ? name : shortPath(name) }, 'nm'),
       bytesTxt ? jsx('span', { className: 'hsw-file-bytes hsw-mono hsw-dim', children: bytesTxt }, 'sz') : null,
       canOpen ? jsx('span', { className: 'hsw-file-caret hsw-dim', 'aria-hidden': 'true', children: expanded ? '⌄' : '›' }, 'cr') : null
     ]
@@ -2136,7 +2206,8 @@ const FileChip = memo(function FileChip({ t, ctx, scopeId, att, expanded, onTogg
 
 const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, scopeId, att, onClose }) {
   const content = useAttachmentContent(ctx, scopeId, att, true)
-  const name = String((att && (att.name || att.path)) || t('attachments.file'))
+  const rawName = String((att && (att.name || att.path)) || t('attachments.file'))
+  const name = EVIDENCE_SLUG_RE.test(rawName.trim()) ? humanizeCheckDisplay(att, t).title || rawName : rawName
   const bodyText = content.text || ''
   const isDiff = isDiffAttachment(att, bodyText)
 
@@ -3654,7 +3725,7 @@ const StatusPulse = memo(function StatusPulse({ runSt, label, title }) {
         ? 'activated'
         : runSt === 'done' || runSt === 'closed'
           ? 'standby'
-          : runSt === 'error' || runSt === 'failed' || runSt === 'blocked'
+          : runSt === 'error' || runSt === 'failed' || runSt === 'blocked' || runSt === 'cancelled' || runSt === 'stopped'
             ? 'attention'
             : runSt === 'waiting' || runSt === 'idle'
               ? 'standby'
@@ -3668,9 +3739,14 @@ const StatusPulse = memo(function StatusPulse({ runSt, label, title }) {
     })
   }, [runSt])
 
+  const stLower = String(runSt || '').toLowerCase()
   return jsx('span', {
     ref: valRef,
-    className: cn('hsw-stat-val hsw-absorb-val hsw-foot-status', runSt === 'running' && 'is-running'),
+    className: cn(
+      'hsw-stat-val hsw-absorb-val hsw-foot-status',
+      stLower === 'running' && 'is-running',
+      (stLower === 'cancelled' || stLower === 'canceled' || stLower === 'stopped') && 'is-cancelled'
+    ),
     title,
     children: label
   })
@@ -4064,6 +4140,7 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
   const swarmInfo = data.root_swarm || data.swarm || {}
   const short = swarmInfo.short || ''
   const closed = Boolean((data.status || {}).closed)
+  const scopeCancelled = isSwarmCancelled(data)
   const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
   const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
   const totals = (telemetry || {}).totals || {}
@@ -4088,7 +4165,7 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
       jsx(
         StatusDot,
         {
-          tone: closed ? 'muted' : needsYou ? 'warn' : active > 0 ? 'good' : 'muted',
+          tone: closed ? (scopeCancelled ? 'warn' : 'muted') : needsYou ? 'warn' : active > 0 ? 'good' : 'muted',
           className: 'hsw-band-dot',
           'aria-hidden': 'true'
         },
@@ -4097,7 +4174,14 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'title'),
       jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
       closed
-        ? jsx('span', { className: 'hsw-band-count', children: t('band.closed') }, 'count')
+        ? jsx(
+            'span',
+            {
+              className: cn('hsw-band-count', scopeCancelled && 'is-cancelled'),
+              children: scopeCancelled ? t('band.cancelled') : t('band.closed')
+            },
+            'count'
+          )
         : jsx(
             DualAbsorbMetric,
             {
@@ -4267,6 +4351,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
+  const scopeCancelled = isSwarmCancelled(data)
   const overview = data.overview || {}
   const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? overview.needs_you)
   const swarmInfo = data.root_swarm || data.swarm || {}
@@ -4313,10 +4398,20 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
             jsxs(
               'span',
               {
-                className: cn('hsw-live-badge', closed ? 'is-closed' : activeMembers > 0 ? 'is-live' : 'is-idle'),
+                className: cn(
+                  'hsw-live-badge',
+                  closed ? (scopeCancelled ? 'is-cancelled' : 'is-closed') : activeMembers > 0 ? 'is-live' : 'is-idle'
+                ),
                 children: [
                   jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
-                  jsx('span', { className: 'hsw-live-label', children: closed ? t('band.closed') : t('panel.live') }, 'lbl')
+                  jsx(
+                    'span',
+                    {
+                      className: 'hsw-live-label',
+                      children: closed ? (scopeCancelled ? t('band.cancelled') : t('band.closed')) : t('panel.live')
+                    },
+                    'lbl'
+                  )
                 ]
               },
               'live'
@@ -4548,7 +4643,12 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
   const hasCost = Boolean(money(costVal))
   const costZeroOrigin = useZeroOrigin(quantizeCents(costVal))
   const cachePct = Math.round((Number(totals.cacheHitRate) || 0) * 100)
-  const runSt = status.run_status || 'empty'
+  const scopeCancelled = isSwarmCancelled(data)
+  const rawRunSt = String(status.run_status || 'empty').toLowerCase()
+  const runSt =
+    scopeCancelled && ['closed', 'done', 'idle', 'empty', ''].includes(rawRunSt)
+      ? 'cancelled'
+      : status.run_status || 'empty'
 
   return jsxs('footer', {
     className: 'hsw-foot',
@@ -4704,18 +4804,24 @@ function deriveWorkstreamsFallback(data) {
   }
   const steps = data.steps || []
   if (!steps.length) return []
-  const done = steps.filter(s => ['done', 'skipped'].includes(String(s.status || s.state || '').toLowerCase())).length
+  const done = steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
+  const cancelled = steps.filter(s => isCancelledState(s.status || s.state)).length
   const blocked = steps.some(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase()))
   const active = steps.some(s => isWorkingState(s.status || s.state))
+  const allStopped = !active && !blocked && cancelled > 0 && done + cancelled >= steps.length
   return [
     {
       id: 'all-work',
       title: 'Swarm workstream',
-      description: `${done} of ${steps.length} steps completed`,
-      state: active ? 'active' : blocked ? 'blocked' : done === steps.length ? 'done' : 'queued',
+      description:
+        cancelled > 0
+          ? `${done} of ${steps.length} done · ${cancelled} stopped`
+          : `${done} of ${steps.length} steps completed`,
+      state: active ? 'active' : blocked ? 'blocked' : allStopped ? 'cancelled' : done === steps.length ? 'done' : 'queued',
       has_issues: blocked,
       issue_count: blocked ? steps.filter(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase())).length : 0,
       done,
+      cancelled,
       total: steps.length,
       scope_id: (data.active_scope || {}).scope_id || '',
       is_child_scope: false,
@@ -4724,22 +4830,28 @@ function deriveWorkstreamsFallback(data) {
   ]
 }
 
-function progressTone(state, done, total) {
+function progressTone(state, done, total, cancelled = 0) {
   const s = String(state || '').toLowerCase()
   if (s === 'active' || s === 'working') return 'active'
   if (s === 'review') return 'review'
   if (s === 'blocked' || s === 'failed' || s === 'error') return 'bad'
-  if (s === 'done' || (total > 0 && done >= total)) return 'good'
+  if (isCancelledState(s)) return 'cancelled'
+  if (s === 'done' || (total > 0 && done >= total && cancelled <= 0)) return 'good'
   if (s === 'waiting_escalation') return 'warn'
   return 'muted'
 }
 
-function resolveWorkstreamDisplay(ws, done = 0, total = 0) {
+function resolveWorkstreamDisplay(ws, done = 0, total = 0, cancelled = 0) {
   const rawMembers = Array.isArray(ws && ws.members) ? ws.members : []
   const workingMember = rawMembers.some(mm => !isRetiredMember(mm) && isWorkingState(mm.display_state || mm.state))
   const rawState = String((ws && ws.state) || '').toLowerCase()
+  const effCancelled = Math.max(Number(cancelled) || 0, Number(ws && (ws.cancelled ?? ws.skipped)) || 0)
   const isWorking = workingMember || rawState === 'active' || rawState === 'working'
-  const state = isWorking ? 'active' : rawState || 'queued'
+  const isCancelled =
+    !isWorking &&
+    (isCancelledState(rawState) ||
+      (effCancelled > 0 && done < total && rawState !== 'blocked' && rawState !== 'failed' && rawState !== 'error' && rawState !== 'review'))
+  const state = isWorking ? 'active' : isCancelled ? 'cancelled' : rawState || 'queued'
   const rawIssues = Number(ws && ws.issue_count) || 0
   const memberErr = rawMembers.some(mm => {
     const ms = String((mm && (mm.display_state || mm.state)) || '').toLowerCase()
@@ -4751,9 +4863,10 @@ function resolveWorkstreamDisplay(ws, done = 0, total = 0) {
   return {
     state,
     isWorking,
+    isCancelled,
     hasIssues,
     issueCount,
-    pTone: progressTone(state, done, total)
+    pTone: progressTone(state, done, total, effCancelled)
   }
 }
 
@@ -4774,15 +4887,17 @@ function buildWorkstreamFilterIndex(data) {
         sessions.add(String(m.session))
       }
     }
+    const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
     const done = Number(ws.done_only ?? ws.done) || 0
-    const total = Number(ws.active_total ?? ws.total) || 0
+    const rawTotal = Number(ws.total) || 0
+    const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
     const entry = {
       id,
       title: String(ws.title || id),
       scope_id: ws.scope_id || '',
       is_child_scope: Boolean(ws.is_child_scope),
       sessions,
-      disp: resolveWorkstreamDisplay(ws, done, total)
+      disp: resolveWorkstreamDisplay(ws, done, total, wsCancelled)
     }
     byId.set(id, entry)
     return entry
@@ -4970,10 +5085,14 @@ function WorkstreamDetail({
     a => a.type === 'evidence' && (!workstream.scope_id || !a.scope_id || a.scope_id === workstream.scope_id)
   )
   const rawCount = workstream.raw_evidence_count ?? rawEvidence.length
+  const wsCancelled =
+    Number(workstream.cancelled ?? workstream.skipped) ||
+    scopedSteps.filter(s => isCancelledState(s.status || s.state)).length
   const done = Number(workstream.done_only ?? workstream.done) || 0
-  const total = Number(workstream.active_total ?? workstream.total) || scopedSteps.length || 0
+  const rawTotal = Number(workstream.total) || scopedSteps.length || 0
+  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(workstream.active_total ?? rawTotal) || scopedSteps.length || 0
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
-  const wsDisp = resolveWorkstreamDisplay(workstream, done, total)
+  const wsDisp = resolveWorkstreamDisplay(workstream, done, total, wsCancelled)
   const pTone = wsDisp.pTone
   const stepsOrigin = useZeroOrigin(scopedSteps.length)
   const delivOrigin = useZeroOrigin(deliverables.length)
@@ -5051,6 +5170,9 @@ function WorkstreamDetail({
                   jsx(StateDot, { state: wsDisp.state }, 'dot'),
                   jsx('span', { className: 'hsw-ws-title', children: workstream.title }, 'title'),
                   jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
+                  wsCancelled > 0
+                    ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
+                    : null,
                   wsDisp.isWorking && wsDisp.hasIssues
                     ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
                     : null,
@@ -5320,10 +5442,12 @@ const WorkstreamCard = memo(function WorkstreamCard({
   onFilterBoard = null,
   onFilterMembers = null
 }) {
+  const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
   const done = Number(ws.done_only ?? ws.done) || 0
-  const total = Number(ws.active_total ?? ws.total) || 0
+  const rawTotal = Number(ws.total) || 0
+  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
-  const wsDisp = resolveWorkstreamDisplay(ws, done, total)
+  const wsDisp = resolveWorkstreamDisplay(ws, done, total, wsCancelled)
   const pTone = wsDisp.pTone
   const wsMembers = Array.isArray(ws.members) ? ws.members : []
   const isLive = wsDisp.isWorking
@@ -5366,6 +5490,9 @@ const WorkstreamCard = memo(function WorkstreamCard({
             jsx(StateDot, { state: wsDisp.state }, 'dot'),
             jsx('span', { className: 'hsw-ws-title', children: ws.title }, 'title'),
             jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
+            wsCancelled > 0
+              ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
+              : null,
             wsDisp.isWorking && wsDisp.hasIssues
               ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
               : null,
@@ -5754,7 +5881,15 @@ function normalizeFilesData(data) {
     const sha = String(item.sha256 || '').trim()
     const nm = String(item.name || item.path || attId || '').trim()
     if (!nm && !sha && !attId) continue
-    const key = sha ? `sha:${sha}` : attId ? `id:${attId}` : `nm:${nm}:${item.producer_session || item.producer_label || ''}`
+    const tp = String(item.type || item.kind || '').toLowerCase()
+    const bodySig = String(item.body || item.cmd || '').trim().slice(0, 120)
+    const key = sha
+      ? `sha:${sha}`
+      : !sha && (tp === 'evidence' || EVIDENCE_SLUG_RE.test(nm)) && bodySig
+        ? `ev:${tp}:${nm}:${bodySig}`
+        : attId
+          ? `id:${attId}`
+          : `nm:${nm}:${item.producer_session || item.producer_label || ''}`
     const prev = byKey.get(key)
     byKey.set(key, prev ? { ...prev, ...item } : item)
   }
@@ -5858,22 +5993,40 @@ function normalizeBlackboardData(data) {
     ...(bb && Array.isArray(bb.contracts) ? bb.contracts : []),
     ...(bb ? [] : fallbackFacts)
   ])
-  const checks = dedup([
-    ...rawBbChecks,
-    ...rawBbReviews,
-    ...(bb
-      ? []
-      : [
-          ...fallbackReviews,
-          ...((d.artifacts || []).filter(isCheckFileEntry).map(a => ({
-            id: a.id || a.artifact_id || a.name,
-            name: a.name,
-            summary: a.summary || '',
-            sender_label: a.producer_label || '',
-            kind: a.type || a.kind || 'check'
-          })))
-        ])
-  ])
+  const checks = (() => {
+    const raw = [
+      ...rawBbChecks,
+      ...rawBbReviews,
+      ...(bb
+        ? []
+        : [
+            ...fallbackReviews,
+            ...((d.artifacts || []).filter(isCheckFileEntry).map(a => ({
+              id: a.id || a.artifact_id || a.name,
+              name: a.name,
+              cmd: (a.meta && (a.meta.cmd || a.meta.command)) || '',
+              body: a.body || '',
+              summary: a.summary || '',
+              sender_label: a.producer_label || '',
+              kind: a.type || a.kind || 'check'
+            })))
+          ])
+    ]
+    const seen = new Set()
+    const out = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const disp = humanizeCheckDisplay(item)
+      const semKey =
+        disp.isSlug || String(item.kind || '').toLowerCase() === 'evidence'
+          ? `chk:${String(item.kind || 'check').toLowerCase()}:${disp.title}:${String(item.status || '').toLowerCase()}:${item.exit_code ?? ''}`
+          : String(item.seq ?? item.id ?? item.key ?? JSON.stringify(item))
+      if (seen.has(semKey)) continue
+      seen.add(semKey)
+      out.push(item)
+    }
+    return out
+  })()
 
   return {
     open: dedup(rawOpen),
@@ -5890,7 +6043,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '13.0.0',
+    version: '13.1.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -6048,6 +6201,21 @@ const BlackboardPanel = memo(function BlackboardPanel({
         },
         'tabs'
       ),
+      jsx(
+        'div',
+        {
+          className: 'hsw-bb-sub',
+          children:
+            section === 'open'
+              ? t('blackboard.subOpen')
+              : section === 'resolved'
+                ? t('blackboard.subResolved')
+                : section === 'facts'
+                  ? t('blackboard.subFacts')
+                  : t('blackboard.subChecks')
+        },
+        'sub'
+      ),
       shown.length
         ? jsxs(
             'div',
@@ -6060,23 +6228,27 @@ const BlackboardPanel = memo(function BlackboardPanel({
                   const sending = seq && escSending === seq
                   const replyOpen = seq && escReplySeq === seq
                   const who = cleanHandle(item.sender_label || item.author_label || item.owner_label || item.producer_label || item.author || '')
-                  const headTitle = cleanUiText(item.title || item.key || item.name || '')
-                  const rawVal =
-                    item.summary ??
-                    item.statement ??
-                    (item.value !== undefined && item.value !== null
-                      ? typeof item.value === 'object'
-                        ? JSON.stringify(item.value)
-                        : String(item.value)
-                      : null) ??
-                    item.body ??
-                    item.cmd ??
-                    ''
+                  const isCheckRow = section === 'checks'
+                  const checkDisp = isCheckRow ? humanizeCheckDisplay(item, t) : null
+                  const headTitle = isCheckRow ? checkDisp.title : cleanUiText(item.title || item.key || item.name || '')
+                  const rawVal = isCheckRow
+                    ? checkDisp.detail
+                    : item.summary ??
+                      item.statement ??
+                      (item.value !== undefined && item.value !== null
+                        ? typeof item.value === 'object'
+                          ? JSON.stringify(item.value)
+                          : String(item.value)
+                        : null) ??
+                      item.body ??
+                      item.cmd ??
+                      ''
                   const detailTxt = cleanUiText(rawVal)
                   const showTitle = Boolean(headTitle && headTitle !== detailTxt)
-                  const body = detailTxt || headTitle
+                  const body = detailTxt || (showTitle ? '' : headTitle)
                   const stLower = String(item.status || item.state || '').toLowerCase()
                   const isVerified = Boolean(item.verified || stLower === 'verified' || stLower === 'passed' || stLower === 'converged')
+                  const isFailed = !isVerified && (stLower === 'failed' || stLower === 'error')
                   const showActions = section === 'open' && seq > 0 && ctx
                   return jsxs(
                     'div',
@@ -6106,6 +6278,17 @@ const BlackboardPanel = memo(function BlackboardPanel({
                               isVerified
                                 ? jsx('span', { className: 'hsw-chip is-kind-verdict', 'aria-label': 'Verified', children: '✓' }, 'ver')
                                 : null,
+                              isFailed
+                                ? jsx(
+                                    'span',
+                                    {
+                                      className: 'hsw-chip is-kind-fail hsw-mono',
+                                      'aria-label': t('blackboard.checkFailed'),
+                                      children: item.exit_code != null ? `✕ ${item.exit_code}` : '✕'
+                                    },
+                                    'fail'
+                                  )
+                                : null,
                               who
                                 ? jsx(
                                     'button',
@@ -6118,7 +6301,7 @@ const BlackboardPanel = memo(function BlackboardPanel({
                                     'who'
                                   )
                                 : null,
-                              showTitle ? jsx('strong', { className: 'hsw-bb-title', children: headTitle }, 'ttl') : null,
+                              showTitle ? jsx('strong', { className: cn('hsw-bb-title', isCheckRow && 'hsw-mono'), children: headTitle }, 'ttl') : null,
                               body ? jsx('span', { className: 'hsw-bb-text', children: body }, 'txt') : null
                             ]
                           },
@@ -6313,17 +6496,26 @@ const Overview = memo(function Overview({
   }, [overview.team_preview, data.members])
 
   const summaryProg = overview.summary_progress || {}
+  const scopeCancelled = isSwarmCancelled(data)
   const rawTotalTasks = Number(summaryProg.total ?? steps.length) || 0
-  const skippedTasks =
-    Number(summaryProg.skipped ?? steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'skipped').length) || 0
+  const cancelledTasks =
+    Number(
+      summaryProg.cancelled ??
+        summaryProg.skipped ??
+        steps.filter(s => isCancelledState(s.status || s.state)).length
+    ) || 0
   const doneTasks =
     Number(
       summaryProg.done_only ??
         summaryProg.done ??
         steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
     ) || 0
-  const totalTasks = Number(summaryProg.active_total ?? Math.max(0, rawTotalTasks - skippedTasks)) || rawTotalTasks
-  const skippedOrigin = useZeroOrigin(skippedTasks)
+  const totalTasks =
+    cancelledTasks > 0
+      ? Math.max(rawTotalTasks, doneTasks + cancelledTasks)
+      : Number(summaryProg.active_total ?? rawTotalTasks) || rawTotalTasks
+  const allTasksDone = totalTasks > 0 && doneTasks >= totalTasks && cancelledTasks === 0 && !scopeCancelled
+  const isTasksCancelled = cancelledTasks > 0 || (scopeCancelled && !allTasksDone)
   const locksOrigin = useZeroOrigin(claims.length)
 
   const selectedWs = activeWorkstreamId ? workstreams.find(w => w.id === activeWorkstreamId) || null : null
@@ -6702,9 +6894,9 @@ const Overview = memo(function Overview({
                       jsx(
                         'span',
                         {
-                          className: cn('hsw-check-ring', totalTasks > 0 && doneTasks >= totalTasks && 'is-done'),
+                          className: cn('hsw-check-ring', allTasksDone ? 'is-done' : isTasksCancelled && 'is-cancelled'),
                           'aria-hidden': 'true',
-                          children: totalTasks > 0 && doneTasks >= totalTasks ? '✓' : '·'
+                          children: allTasksDone ? '✓' : isTasksCancelled ? '■' : '·'
                         },
                         'ring'
                       ),
@@ -6713,7 +6905,10 @@ const Overview = memo(function Overview({
                         {
                           primary: doneTasks,
                           secondary: totalTasks,
-                          format: (d, tot) => t('overview.tasksDone', Math.round(d), Math.round(tot)),
+                          format: (d, tot) =>
+                            cancelledTasks > 0
+                              ? t('overview.tasksDoneStopped', Math.round(d), Math.round(tot), cancelledTasks)
+                              : t('overview.tasksDone', Math.round(d), Math.round(tot)),
                           tone: 'neutral',
                           primaryGainTone: 'activated',
                           secondaryGainTone: 'info',
@@ -6723,22 +6918,8 @@ const Overview = memo(function Overview({
                         },
                         'sum'
                       ),
-                      skippedTasks > 0
-                        ? jsx(
-                            AbsorbMetric,
-                            {
-                              rawValue: skippedTasks,
-                              format: v => t('overview.tasksSkipped', Math.round(v)),
-                              deltaFormat: d => String(Math.round(d)),
-                              tone: 'muted',
-                              gainTone: 'attention',
-                              placement: 'compact',
-                              animateFrom: skippedOrigin,
-                              metricKey: scopeMetricKey(data, 'ov-skipped'),
-                              className: 'hsw-mono hsw-muted'
-                            },
-                            'skip'
-                          )
+                      cancelledTasks === 0 && scopeCancelled && !allTasksDone
+                        ? jsx('span', { className: 'hsw-ws-state is-cancelled', children: t('state.cancelled') }, 'canc')
                         : null,
                       claims.length > 0
                         ? jsx(
@@ -10522,27 +10703,49 @@ function inferGraphAvatarRole(profile, name) {
 
 function normalizeGraphData(state) {
   if (!state || typeof state !== 'object') return null
+  const scopeCancelled = isSwarmCancelled(state)
+  const rawSteps = Array.isArray(state.steps) ? state.steps : []
+  const fallbackCancelled =
+    Number(state.overview && state.overview.summary_progress && (state.overview.summary_progress.cancelled ?? state.overview.summary_progress.skipped)) ||
+    rawSteps.filter(s => isCancelledState(s && (s.status || s.state))).length
   if (state.graph && typeof state.graph === 'object') {
     const g = state.graph
+    const gCenter = g.center || { id: 'primary', label: 'Primary', avatar_role: 'primary', done: 0, total: 0, state: 'idle' }
+    const gClusters = (Array.isArray(g.clusters) ? g.clusters : []).map(c => ({
+      ...c,
+      cancelled: Number(c && (c.cancelled ?? c.skipped)) || 0
+    }))
+    const clusterCancelledSum = gClusters.reduce((acc, c) => acc + (Number(c.cancelled) || 0), 0)
+    const centerCancelled = Number(gCenter.cancelled ?? gCenter.skipped) || clusterCancelledSum || fallbackCancelled || 0
+    const centerDone = Number(gCenter.done) || 0
+    const centerTotal = centerCancelled > 0 ? Math.max(Number(gCenter.total) || 0, centerDone + centerCancelled) : Number(gCenter.total) || 0
+    const rawCenterState = String(gCenter.state || 'idle').toLowerCase()
+    const centerState =
+      (centerCancelled > 0 && centerDone < centerTotal && (rawCenterState === 'done' || rawCenterState === 'idle' || rawCenterState === 'queued')) ||
+      (scopeCancelled && rawCenterState === 'done')
+        ? 'cancelled'
+        : gCenter.state || 'idle'
     return {
-      center: g.center || { id: 'coordinator', label: 'Coordinator', avatar_role: 'coordinator', done: 0, total: 0, state: 'idle' },
-      clusters: Array.isArray(g.clusters) ? g.clusters : [],
+      center: { ...gCenter, done: centerDone, total: centerTotal, cancelled: centerCancelled, state: centerState },
+      clusters: gClusters,
       nodes: Array.isArray(g.nodes) ? g.nodes : [],
       edges: Array.isArray(g.edges) ? g.edges : [],
       dep_edges: Array.isArray(g.dep_edges) ? g.dep_edges : [],
+      scope_cancelled: Boolean(g.scope_cancelled || scopeCancelled),
       timeline: g.timeline || { total_posts: 0, start_ts: 0, end_ts: 0, span_seconds: 0, events: [] }
     }
   }
 
   // Graceful fallback when viewing legacy/fixture state without precomputed `state.graph`
   const members = Array.isArray(state.members) ? state.members : []
-  const steps = Array.isArray(state.steps) ? state.steps : []
+  const steps = rawSteps
   const messages = Array.isArray(state.messages) ? state.messages : []
   if (!members.length && !steps.length && !messages.length) return null
 
-  const doneCount = steps.filter(s => s.status === 'done' || s.status === 'skipped').length
+  const doneCount = steps.filter(s => String(s.status || '').toLowerCase() === 'done').length
+  const cancelledCount = steps.filter(s => isCancelledState(s.status || s.state)).length
   const centerNode = members.find(m => (m.role_profile || m.kind || m.role) === 'coordinator')
-  const centerId = centerNode ? centerNode.session : 'coordinator'
+  const centerId = centerNode ? centerNode.session : 'primary'
   const nodes = members
     .filter(m => m.session !== centerId)
     .map(m => ({
@@ -10569,16 +10772,21 @@ function normalizeGraphData(state) {
   const clusters = [...byScope.entries()].slice(0, 8).map(([cid, list]) => {
     const scopeSteps = steps.filter(s => (s.scope_id || 'other') === cid)
     const cDone = scopeSteps.length
-      ? scopeSteps.filter(s => s.status === 'done' || s.status === 'skipped').length
+      ? scopeSteps.filter(s => String(s.status || '').toLowerCase() === 'done').length
       : list.filter(x => x.retired || x.state === 'done').length
+    const cCancelled = scopeSteps.length
+      ? scopeSteps.filter(s => isCancelledState(s.status || s.state)).length
+      : 0
     const cTotal = scopeSteps.length || list.length
     const hasWait = scopeSteps.some(s => s.status === 'waiting' || s.status === 'failed')
     const hasActive = scopeSteps.some(s => s.status === 'active') || list.some(x => x.state === 'active')
+    const cAllStopped = !hasActive && !hasWait && cCancelled > 0 && cDone + cCancelled >= cTotal
     return {
       id: cid,
       title: (members.find(m => (m.scope_id || 'other') === cid) || {}).scope_label || 'Workstream',
-      state: cTotal && cDone >= cTotal ? 'done' : hasActive ? 'active' : hasWait ? 'waiting' : 'queued',
+      state: hasActive ? 'active' : hasWait ? 'waiting' : cAllStopped ? 'cancelled' : cTotal && cDone >= cTotal ? 'done' : 'queued',
       done: cDone,
+      cancelled: cCancelled,
       total: cTotal,
       scope_id: cid,
       member_ids: list.map(x => x.id),
@@ -10624,16 +10832,25 @@ function normalizeGraphData(state) {
     center: {
       id: centerId,
       session: centerNode ? centerNode.session : '',
-      label: centerNode ? (centerNode.name || 'Coordinator') : 'Coordinator',
-      avatar_role: 'coordinator',
+      label: centerNode ? (centerNode.name || 'Coordinator') : 'Primary',
+      avatar_role: centerNode ? 'coordinator' : 'primary',
       done: doneCount,
+      cancelled: cancelledCount,
       total: steps.length,
-      state: steps.length && doneCount >= steps.length ? 'done' : 'active'
+      state:
+        cancelledCount > 0 && doneCount + cancelledCount >= steps.length
+          ? 'cancelled'
+          : steps.length && doneCount >= steps.length
+            ? (scopeCancelled ? 'cancelled' : 'done')
+            : scopeCancelled
+              ? 'cancelled'
+              : 'active'
     },
     clusters,
     nodes,
     edges: [],
     dep_edges,
+    scope_cancelled: scopeCancelled,
     timeline: {
       total_posts: events.length,
       start_ts: startTs,
@@ -10647,6 +10864,7 @@ function normalizeGraphData(state) {
 function clusterTone(state) {
   const s = String(state || '').toLowerCase()
   if (s === 'done') return 'done'
+  if (isCancelledState(s)) return 'cancelled'
   if (s === 'waiting' || s === 'failed' || s === 'blocked' || s === 'review') return 'wait'
   if (s === 'active') return 'active'
   return 'muted'
@@ -11012,13 +11230,16 @@ const HiveCanvas = memo(function HiveCanvas({
                 {
                   className: 'hsw-hive-hero-info',
                   children: [
-                    jsx('span', { className: 'hsw-hive-hero-name', children: graph.center.label || t('graph.coordinator') }, 'nm'),
+                    jsx('span', { className: 'hsw-hive-hero-name', children: graph.center.label || t('graph.primary') }, 'nm'),
                     jsx(
                       DualAbsorbMetric,
                       {
                         primary: replay.centerDone,
                         secondary: replay.centerTotal,
-                        format: (d, tot) => t('graph.doneOf', Math.round(d), Math.round(tot)),
+                        format: (d, tot) =>
+                          replay.centerCancelled > 0
+                            ? t('graph.doneStopped', Math.round(d), Math.round(tot), replay.centerCancelled)
+                            : t('graph.doneOf', Math.round(d), Math.round(tot)),
                         tone: 'muted',
                         primaryGainTone: 'good',
                         secondaryGainTone: 'info',
@@ -11045,8 +11266,9 @@ const HiveCanvas = memo(function HiveCanvas({
               const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
               const hasEsc = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'wait')
               const hasWorking = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'working')
+              const cCancelled = Number(cInfo.cancelled ?? c.cancelled) || 0
               const rawTone = clusterTone(cInfo.state)
-              const tone = rawTone === 'done' ? 'done' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
+              const tone = rawTone === 'done' ? 'done' : rawTone === 'cancelled' ? 'cancelled' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
                 activeEvent &&
@@ -11067,7 +11289,7 @@ const HiveCanvas = memo(function HiveCanvas({
                         type: 'button',
                         className: 'hsw-hive-cell-head',
                         onClick: () => onSelectCluster && onSelectCluster(c),
-                        title: `${c.title} · ${t('graph.doneOf', cInfo.done, cInfo.total)}`,
+                        title: `${c.title} · ${cCancelled > 0 ? t('graph.doneStopped', cInfo.done, cInfo.total, cCancelled) : t('graph.doneOf', cInfo.done, cInfo.total)}`,
                         children: [
                           jsx('span', { className: 'hsw-hive-cell-title', children: c.title }, 'ttl'),
                           jsx(
@@ -11238,8 +11460,9 @@ const HiveCanvas = memo(function HiveCanvas({
               const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
               const hasEsc = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'wait')
               const hasWorking = cNodes.some(n => nodeDotKind(n.replayState, n.replayRetired, n.waiting_on) === 'working')
+              const cCancelled = Number(cInfo.cancelled ?? c.cancelled) || 0
               const rawTone = clusterTone(cInfo.state)
-              const tone = rawTone === 'done' ? 'done' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
+              const tone = rawTone === 'done' ? 'done' : rawTone === 'cancelled' ? 'cancelled' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
                 activeEvent &&
@@ -11290,7 +11513,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                 type: 'button',
                                 className: 'hsw-hex-head',
                                 onClick: () => onSelectCluster && onSelectCluster(c),
-                                title: `${c.title} · ${t('graph.doneOf', cInfo.done, cInfo.total)}`,
+                                title: `${c.title} · ${cCancelled > 0 ? t('graph.doneStopped', cInfo.done, cInfo.total, cCancelled) : t('graph.doneOf', cInfo.done, cInfo.total)}`,
                                 children: [
                                   jsx('span', { className: 'hsw-hex-title', children: c.title }, 'ttl'),
                                   jsx(
@@ -11459,13 +11682,16 @@ const HiveCanvas = memo(function HiveCanvas({
                             },
                             'av'
                           ),
-                          jsx('span', { className: 'hsw-hex-center-name', children: graph.center.label || t('graph.coordinator') }, 'nm'),
+                          jsx('span', { className: 'hsw-hex-center-name', children: graph.center.label || t('graph.primary') }, 'nm'),
                           jsx(
                             DualAbsorbMetric,
                             {
                               primary: replay.centerDone,
                               secondary: replay.centerTotal,
-                              format: (d, tot) => t('graph.doneOf', Math.round(d), Math.round(tot)),
+                              format: (d, tot) =>
+                                replay.centerCancelled > 0
+                                  ? t('graph.doneStopped', Math.round(d), Math.round(tot), replay.centerCancelled)
+                                  : t('graph.doneOf', Math.round(d), Math.round(tot)),
                               tone: 'muted',
                               primaryGainTone: 'good',
                               secondaryGainTone: 'info',
@@ -12349,9 +12575,9 @@ function buildTimelineModel(graph, state, replay, criticalOnly, t) {
     if (g.center && g.center.id) {
       pushActor(g.center.id, {
         id: g.center.id,
-        label: g.center.label || 'coordinator',
-        avatar_role: g.center.avatar_role || 'coordinator',
-        role_profile: 'Coordinator',
+        label: g.center.label || 'primary',
+        avatar_role: g.center.avatar_role || 'primary',
+        role_profile: friendlyRoleLabel(g.center.avatar_role || g.center.label || 'primary'),
         session: g.center.session || '',
         state: (replay && replay.centerState) || g.center.state || 'active',
         started_ts: g.center.started_ts || 0
@@ -12492,11 +12718,13 @@ const TimelineCanvas = memo(function TimelineCanvas({
             const st = String(ln.state || 'idle').toLowerCase()
             const stCls = isWorkingState(st)
               ? 'is-working'
-              : st === 'blocked' || st === 'error' || st === 'failed'
-                ? 'is-blocked'
-                : st === 'done' || st === 'retired'
-                  ? 'is-done'
-                  : 'is-waiting'
+              : isCancelledState(st)
+                ? 'is-cancelled'
+                : st === 'blocked' || st === 'error' || st === 'failed'
+                  ? 'is-blocked'
+                  : st === 'done' || st === 'retired'
+                    ? 'is-done'
+                    : 'is-waiting'
             const laneCrit = ln.spans.some(sp => sp.critical)
             const laneDimmed = Boolean(criticalOnly && hasAnyCritical && !laneCrit)
             return jsxs(
@@ -12555,11 +12783,13 @@ const TimelineCanvas = memo(function TimelineCanvas({
                               const spState = String(sp.state || st).toLowerCase()
                               const spCls = isWorkingState(spState)
                                 ? 'is-working'
-                                : spState === 'blocked' || spState === 'error' || spState === 'failed'
-                                  ? 'is-blocked'
-                                  : spState === 'done' || spState === 'retired'
-                                    ? 'is-done'
-                                    : stCls
+                                : isCancelledState(spState)
+                                  ? 'is-cancelled'
+                                  : spState === 'blocked' || spState === 'error' || spState === 'failed'
+                                    ? 'is-blocked'
+                                    : spState === 'done' || spState === 'retired'
+                                      ? 'is-done'
+                                      : stCls
                               const dimBar = Boolean(criticalOnly && hasAnyCritical && !sp.critical)
                               const durSec = Math.max(1, Math.round(endTs - sp.start_ts))
                               return jsx(
@@ -12712,6 +12942,7 @@ export const GraphTab = memo(function GraphTab({
         edges: [],
         activeEvent: null,
         centerDone: 0,
+        centerCancelled: 0,
         centerTotal: 0,
         centerState: 'idle'
       }
@@ -12721,6 +12952,15 @@ export const GraphTab = memo(function GraphTab({
 
     if (atLiveHead) {
       const clusterMap = new Map(graph.clusters.map(c => [c.id, c]))
+      const centerCancelled = Number(graph.center.cancelled) || 0
+      const centerDone = Number(graph.center.done) || 0
+      const centerTotal = Number(graph.center.total) || 0
+      const rawCenterState = String(graph.center.state || 'idle').toLowerCase()
+      const centerState =
+        (centerCancelled > 0 && centerDone < centerTotal && (rawCenterState === 'done' || rawCenterState === 'idle')) ||
+        (graph.scope_cancelled && rawCenterState === 'done')
+          ? 'cancelled'
+          : graph.center.state || 'idle'
       return {
         nodes: graph.nodes.map(n => ({
           ...n,
@@ -12731,9 +12971,10 @@ export const GraphTab = memo(function GraphTab({
         clusterMap,
         edges: graph.edges,
         activeEvent,
-        centerDone: Number(graph.center.done) || 0,
-        centerTotal: Number(graph.center.total) || 0,
-        centerState: graph.center.state || 'idle'
+        centerDone,
+        centerCancelled,
+        centerTotal,
+        centerState
       }
     }
 
@@ -12834,6 +13075,7 @@ export const GraphTab = memo(function GraphTab({
       edges: [...edgeAgg.values()],
       activeEvent,
       centerDone: totalDone,
+      centerCancelled: 0,
       centerTotal: graph.center.total || totalSteps,
       centerState
     }
@@ -13191,6 +13433,11 @@ export const GraphTab = memo(function GraphTab({
                   },
                   'cnt'
                 ),
+                Number(selectedCluster.cancelled) > 0
+                  ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', Number(selectedCluster.cancelled)) }, 'stp')
+                  : isCancelledState(selectedCluster.state)
+                    ? jsx('span', { className: 'hsw-ws-state is-cancelled', children: t('state.cancelled') }, 'canc')
+                    : null,
                 selectedClusterNodes.length
                   ? jsx(
                       'div',
@@ -14731,6 +14978,9 @@ const CSS = `
 .hsw-live-badge.is-live{color:var(--ui-text-secondary)}
 .hsw-live-badge.is-live .hsw-live-dot{background:var(--ui-green,rgb(31,138,101));box-shadow:0 0 6px color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,transparent)}
 .hsw-live-badge.is-idle .hsw-live-dot{background:var(--ui-green,rgb(31,138,101));opacity:.75}
+.hsw-live-badge.is-cancelled{color:var(--ui-yellow,#d9a441)}
+.hsw-live-badge.is-cancelled .hsw-live-dot{background:var(--ui-yellow,#d9a441)}
+.hsw-band-count.is-cancelled{color:var(--ui-yellow,#d9a441)}
 .hsw-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.75rem;cursor:pointer}
 .hsw-icon-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-icon-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
@@ -14785,6 +15035,7 @@ const CSS = `
 .hsw-accordion-btn:hover{background:var(--ui-row-hover-background)}
 .hsw-check-ring{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:700;flex:none}
 .hsw-check-ring.is-done{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 20%,transparent);color:var(--ui-green,rgb(31,138,101))}
+.hsw-check-ring.is-cancelled{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 18%,transparent);color:var(--ui-yellow,#d9a441)}
 .hsw-tasks-summary{font-weight:550}
 .hsw-accordion-body{display:flex;flex-direction:column;gap:4px;padding:6px 12px 10px;border-top:1px solid var(--ui-stroke-tertiary)}
 .hsw-task-row{display:flex;align-items:center;gap:8px;min-height:24px;padding:2px 4px;border-radius:6px;font-size:.73rem;color:var(--ui-text-secondary)}
@@ -14806,7 +15057,9 @@ const CSS = `
 .hsw-ws-state.is-active{color:var(--ui-green,rgb(31,138,101))}
 .hsw-ws-state.is-review{color:var(--ui-cyan,rgb(76,127,140))}
 .hsw-ws-state.is-warn{color:var(--ui-yellow,#d9a441)}
+.hsw-ws-state.is-cancelled{color:var(--ui-yellow,#d9a441);padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--ui-yellow,#d9a441) 12%,transparent);border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 34%,transparent)}
 .hsw-ws-state.is-bad{color:var(--ui-red,rgb(207,45,86))}
+.hsw-stopped-pill{font-size:.64rem;color:var(--ui-yellow,#d9a441);flex:none}
 .hsw-ws-tele{font-size:.66rem;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums;flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px}
 .hsw-ws-members{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding-left:15px}
 .hsw-ws-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.64rem;line-height:1.35;color:var(--ui-text-secondary);cursor:pointer;transition:border-color .12s ease,background-color .12s ease}
@@ -14832,6 +15085,7 @@ const CSS = `
 .hsw-prog-fill.is-good,.hsw-prog-fill.is-active{background:var(--ui-green,rgb(31,138,101))}
 .hsw-prog-fill.is-review{background:var(--ui-cyan,rgb(76,127,140))}
 .hsw-prog-fill.is-warn{background:var(--ui-yellow,#d9a441)}
+.hsw-prog-fill.is-cancelled{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 72%,var(--ui-text-tertiary))}
 .hsw-prog-fill.is-bad{background:var(--ui-red,rgb(207,45,86))}
 
 .hsw-dot-parked{display:inline-block;width:7px;height:7px;border-radius:50%;border:1.5px solid color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 55%,var(--ui-text-quaternary));background:transparent;box-sizing:border-box;flex:none}
@@ -14935,6 +15189,7 @@ const CSS = `
 .hsw-chip.is-kind-need_decision{color:var(--ui-yellow,#d9a441);border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 35%,transparent)}
 .hsw-chip.is-kind-steer{color:var(--ui-accent)}
 .hsw-chip.is-kind-verdict{color:var(--ui-green,rgb(31,138,101))}
+.hsw-chip.is-kind-fail{color:var(--ui-red,rgb(207,45,86));border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 40%,transparent)}
 .hsw-chip.is-kind-woke{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 32%,transparent)}
 .hsw-feed-time{font-size:.68rem;color:var(--ui-text-quaternary)}
 .hsw-feed-body-text{font-size:.75rem;line-height:1.48;color:var(--ui-text-secondary);word-break:break-word}
@@ -15189,6 +15444,7 @@ const CSS = `
 .hsw-hex.is-done{stroke:color-mix(in srgb,var(--ui-green) 78%,transparent)}
 .hsw-hex.is-active{stroke:color-mix(in srgb,var(--ui-accent) 75%,transparent)}
 .hsw-hex.is-wait{stroke:color-mix(in srgb,var(--ui-yellow,#d9a441) 82%,transparent)}
+.hsw-hex.is-cancelled{stroke:color-mix(in srgb,var(--ui-yellow,#d9a441) 68%,var(--ui-stroke-secondary))}
 .hsw-hex.is-muted{stroke:var(--ui-stroke-secondary)}
 .hsw-hex.is-sent{stroke:var(--ui-blue,var(--ui-accent));stroke-width:2.3}
 .hsw-hex.is-selected{fill:color-mix(in srgb,var(--ui-bg-tertiary) 92%,var(--ui-bg-elevated));stroke-width:2.4}
@@ -15207,6 +15463,7 @@ const CSS = `
 .hsw-hive-hero.is-done{border-color:color-mix(in srgb,var(--ui-green) 55%,var(--ui-stroke-secondary))}
 .hsw-hive-hero.is-active{border-color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-stroke-secondary))}
 .hsw-hive-hero.is-wait{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 60%,var(--ui-stroke-secondary))}
+.hsw-hive-hero.is-cancelled{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,var(--ui-stroke-secondary))}
 .hsw-hive-hero.is-sent{border-color:var(--ui-blue,var(--ui-accent));box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 35%,transparent)}
 .hsw-hive-hero-info{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
 .hsw-hive-hero-name{font-size:.76rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -15216,6 +15473,7 @@ const CSS = `
 .hsw-hive-cell.is-done{border-color:color-mix(in srgb,var(--ui-green) 55%,transparent)}
 .hsw-hive-cell.is-active{border-color:color-mix(in srgb,var(--ui-accent) 55%,transparent)}
 .hsw-hive-cell.is-wait{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 65%,transparent)}
+.hsw-hive-cell.is-cancelled{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 58%,transparent)}
 .hsw-hive-cell.is-sent{border-color:var(--ui-blue,var(--ui-accent))}
 .hsw-hive-cell.is-selected{background:color-mix(in srgb,var(--ui-bg-tertiary) 92%,var(--ui-bg-elevated));border-width:1.5px}
 .hsw-hive-cell.is-dimmed{opacity:.42}
@@ -15389,6 +15647,7 @@ const CSS = `
 @keyframes hsw-impact-pop-a{0%{transform:scale(1)}28%{transform:scale(1.18)}64%{transform:scale(.96)}84%{transform:scale(1.03)}100%{transform:scale(1)}}
 @keyframes hsw-impact-pop-b{0%{transform:scale(1)}28%{transform:scale(1.18)}64%{transform:scale(.96)}84%{transform:scale(1.03)}100%{transform:scale(1)}}
 .hsw-foot-status.is-running{color:var(--ui-green,rgb(31,138,101))}
+.hsw-foot-status.is-cancelled{color:var(--ui-yellow,#d9a441)}
 
 @starting-style{
   .hsw-board-card,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user{opacity:0}
@@ -15441,6 +15700,8 @@ const CSS = `
 .hsw-bb-card{display:flex;flex-direction:column;gap:8px}
 .hsw-bb-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .hsw-bb-tabs{align-self:flex-start;max-width:100%;overflow-x:auto}
+.hsw-bb-sub{font-size:.67rem;color:var(--ui-text-tertiary);line-height:1.35;padding:0 2px}
+.hsw-bb-title{font-size:.73rem;font-weight:600;color:var(--ui-text-primary);min-width:0;word-break:break-word}
 .hsw-bb-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;overscroll-behavior:contain}
 .hsw-bb-row{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.38)}
 .hsw-bb-row-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
@@ -15473,6 +15734,7 @@ const CSS = `
 .hsw-tl-bar.is-working{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 34%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,transparent)}
 .hsw-tl-bar.is-done{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 22%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 45%,transparent)}
 .hsw-tl-bar.is-blocked{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 30%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 60%,transparent)}
+.hsw-tl-bar.is-cancelled{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 20%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 52%,transparent);color:var(--ui-text-secondary)}
 .hsw-tl-bar.is-waiting{background:var(--ui-bg-tertiary);border-color:var(--ui-stroke-tertiary);color:var(--ui-text-tertiary)}
 .hsw-tl-bar.is-critical{box-shadow:0 0 0 1px var(--ui-accent),0 0 10px color-mix(in srgb,var(--ui-accent) 45%,transparent)}
 .hsw-tl-bar.is-dimmed{opacity:.3}
@@ -15604,6 +15866,7 @@ const EN = {
     active: (active, total) => `${active}/${total} active`,
     idle: total => `${total} standby`,
     closed: 'closed',
+    cancelled: 'cancelled',
     unread: n => `${n} unread`,
     offline: 'offline'
   },
@@ -15648,7 +15911,9 @@ const EN = {
     deliverables: 'Deliverables',
     openFiles: 'Open in Files →',
     tasksDone: (done, total) => `${done} of ${total} tasks done`,
+    tasksDoneStopped: (done, total, stopped) => `${done} of ${total} done · ${stopped} stopped`,
     tasksSkipped: n => `· ${n} skipped`,
+    stoppedTag: n => `· ${n} stopped`,
     locksBadge: n => (n === 1 ? '1 file lock' : `${n} file locks`),
     rawEvidence: n => (Number(n) === 1 ? '1 verification check' : `${n} verification checks`),
     needsYou: 'Needs your decision',
@@ -15687,6 +15952,8 @@ const EN = {
     failed: 'Failed',
     error: 'Error',
     skipped: 'Skipped',
+    cancelled: 'Cancelled',
+    stopped: 'Stopped',
     idle: 'Standby',
     sleeping: 'Standby',
     done: 'Done',
@@ -15824,6 +16091,7 @@ const EN = {
     postsOver: (n, span) => (span ? `${n} posts over ${span}` : `${n} posts`),
     postOf: (idx, total) => `${idx} / ${total}`,
     doneOf: (done, total) => `${done} of ${total} done`,
+    doneStopped: (done, total, stopped) => `${done} of ${total} done · ${stopped} stopped`,
     tasksDone: 'Tasks done',
     msgSent: 'Active post',
     waitingOn: 'Waiting on',
@@ -15870,6 +16138,12 @@ const EN = {
     tabResolved: 'Resolved',
     tabFacts: 'Facts & Contracts',
     tabChecks: 'Checks',
+    subOpen: 'Pending decisions and alerts awaiting action.',
+    subResolved: 'Completed decisions and archived escalations.',
+    subFacts: 'Shared contracts and verified facts stored in swarm memory.',
+    subChecks: 'Automated verification runs and reviews — separate from Board messages.',
+    checkFallback: 'Verification check',
+    checkFailed: 'Failed',
     empty: 'No items in this view yet.',
     viewAll: 'Open in Board →',
     filterChip: 'Open decisions'
@@ -15910,6 +16184,8 @@ const EN = {
     statusRunning: 'Active',
     statusIdle: 'Idle',
     statusDone: 'Completed',
+    statusCancelled: 'Cancelled',
+    statusStopped: 'Stopped',
     statusClosed: 'Closed',
     statusEmpty: 'Ready',
     statusTitle: 'Overall swarm execution state'
@@ -15931,6 +16207,7 @@ const AR = {
     active: (active, total) => `${active}/${total} نشط`,
     idle: total => `${total} خامل`,
     closed: 'مغلق',
+    cancelled: 'ملغى',
     unread: n => `${n} غير مقروء`,
     offline: 'غير متصل'
   },
@@ -15975,7 +16252,9 @@ const AR = {
     deliverables: 'المخرجات',
     openFiles: 'فتح في الملفات ←',
     tasksDone: (done, total) => `أُنجزت ${done} من ${total} مهمة`,
+    tasksDoneStopped: (done, total, stopped) => `أُنجز ${done} من ${total} · توقّف ${stopped}`,
     tasksSkipped: n => `· تخطّى ${n}`,
+    stoppedTag: n => `· توقّف ${n}`,
     locksBadge: n => (n === 1 ? 'ملف محجوز واحد' : `${n} ملفات محجوزة`),
     rawEvidence: n => `${n} فحص تحقق`,
     needsYou: 'بانتظار قرارك',
@@ -16014,6 +16293,8 @@ const AR = {
     failed: 'فشل',
     error: 'خطأ',
     skipped: 'تخطّى',
+    cancelled: 'ملغى',
+    stopped: 'متوقف',
     idle: 'استعداد',
     sleeping: 'استعداد',
     done: 'انتهى',
@@ -16151,6 +16432,7 @@ const AR = {
     postsOver: (n, span) => (span ? `${n} منشوراً خلال ${span}` : `${n} منشوراً`),
     postOf: (idx, total) => `${idx} / ${total}`,
     doneOf: (done, total) => `أُنجز ${done} من ${total}`,
+    doneStopped: (done, total, stopped) => `أُنجز ${done} من ${total} · توقّف ${stopped}`,
     tasksDone: 'المهام المنجزة',
     msgSent: 'منشور نشط',
     waitingOn: 'بانتظار',
@@ -16197,6 +16479,12 @@ const AR = {
     tabResolved: 'محسومة',
     tabFacts: 'الحقائق والعقود',
     tabChecks: 'الفحوصات',
+    subOpen: 'قرارات وتنبيهات معلّقة بانتظار إجراء.',
+    subResolved: 'قرارات محسومة وتصعيدات مؤرشفة.',
+    subFacts: 'عقود مشتركة وحقائق موثّقة في ذاكرة السرب.',
+    subChecks: 'فحوصات تحقق ومراجعات آلية — منفصلة عن رسائل اللوحة.',
+    checkFallback: 'فحص تحقق',
+    checkFailed: 'فشل',
     empty: 'لا توجد عناصر في هذا العرض بعد.',
     viewAll: 'فتح في اللوحة ←',
     filterChip: 'قرارات مفتوحة'
@@ -16237,6 +16525,8 @@ const AR = {
     statusRunning: 'نشط',
     statusIdle: 'خامل',
     statusDone: 'مكتمل',
+    statusCancelled: 'ملغى',
+    statusStopped: 'متوقف',
     statusClosed: 'مغلق',
     statusEmpty: 'جاهز',
     statusTitle: 'حالة تنفيذ السرب'

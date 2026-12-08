@@ -204,13 +204,13 @@ def v13_env(tmp_path, monkeypatch):
 
 
 def test_v13_version_lockstep_and_tool_namespaces():
-    assert init.VERSION == "13.0.0"
-    assert bus.VERSION == "13.0.0"
-    assert 'version: "13.0.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert 'version: "13.0.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'version: "13.0.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    assert init.VERSION == "13.1.0"
+    assert bus.VERSION == "13.1.0"
+    assert 'version: "13.1.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    assert 'version: "13.1.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'version: "13.1.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     pkg_meta = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert pkg_meta["version"] == "13.0.0"
+    assert pkg_meta["version"] == "13.1.0"
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "check_tool_namespaces.py")],
@@ -951,3 +951,266 @@ def test_v13_wave35_p2_3_cancel_target_all_scope_opt_out_and_wrapper_role_hint(v
     )
     nxt = ctx.hooks["pre_llm_call"](session_id=sid_role, platform="desktop", user_message="Continue")
     assert isinstance(nxt, dict) and "hive_spawn(name='researcher', role='researcher'" in nxt.get("context", "")
+
+
+def test_v13_1_artifact_dedup_gateway_runner_push_and_workspace_relative_publish(v13_env, monkeypatch):
+    tmp_path, ws_dir, ctx = v13_env
+    owner = "sess_v131_engine"
+    scope_id = "sw-v131-eng"
+
+    # 1. bus.artifact_add deduplicates non-blob evidence & unchanged inline artifacts while versioning changes
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": f"Build app inside {ws_dir}"}, session_id=owner))["ok"] is True
+    db_file = bus.db_path_for_owner(owner)
+    conn = bus.connect(db_file)
+    try:
+        for i in range(4):
+            bus.artifact_add(
+                conn,
+                scope_id,
+                owner,
+                "evidence:db528997",
+                "evidence",
+                body="$ python -m pytest -q",
+                meta={"cmd": "pytest -q", "exit_code": 0, "seq": i},
+            )
+        ev_rows = conn.execute("SELECT id, version FROM artifacts WHERE scope_id=? AND name='evidence:db528997'", (scope_id,)).fetchall()
+        assert len(ev_rows) == 1 and int(ev_rows[0]["version"]) == 1
+
+        r1 = bus.artifact_add(conn, scope_id, owner, "spec.md", "report", body="draft v1")
+        r2 = bus.artifact_add(conn, scope_id, owner, "spec.md", "report", body="  draft v1  ")
+        r3 = bus.artifact_add(conn, scope_id, owner, "spec.md", "report", body="draft v2")
+        assert int(r1["id"]) == int(r2["id"]) and int(r2["version"]) == 1
+        assert int(r3["id"]) != int(r1["id"]) and int(r3["version"]) == 2
+    finally:
+        bus.close_pooled(db_file)
+
+    # 2. event_hub._broadcast_desktop pushes via emit_plugin_session_event when gateway.run_api._ACTIVE_RUNNER is set (without tui_gateway.server)
+    monkeypatch.delitem(sys.modules, "tui_gateway.server", raising=False)
+    monkeypatch.setitem(sys.modules, "gateway.run_api", SimpleNamespace(_ACTIVE_RUNNER=object()))
+    session_emits: list[tuple[str, str, str, dict]] = []
+    global_bcasts: list[tuple[str, str, dict]] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugin_events",
+        SimpleNamespace(
+            emit_plugin_session_event=lambda p, s, t, payload: session_emits.append((p, s, t, dict(payload))),
+            broadcast_plugin_event=lambda p, t, payload: global_bcasts.append((p, t, dict(payload))),
+        ),
+    )
+    event_hub._broadcast_desktop("board.posted", {"root_swarm_id": scope_id, "root_owner_session": owner})
+    assert len(session_emits) == 1 and session_emits[0][1] == owner and session_emits[0][2] == "board.posted"
+    assert global_bcasts == []
+
+    # 3. Explicit project workspace extraction + relative hive_artifact(publish) resolution + strict traversal block
+    proj_dir = tmp_path / "external_proj"
+    docs_dir = proj_dir / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    res_md = docs_dir / "RESEARCH.md"
+    res_md.write_text("# Research\nFindings\n", encoding="utf-8")
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("SECRET", encoding="utf-8")
+
+    # Open scope referencing proj_dir in goal while process cwd is elsewhere (ws_dir)
+    sid_rel = "sess_v131_relpath"
+    op_rel = json.loads(
+        tools.hive_scope(
+            {"action": "open", "scope_id": "sw-v131-rel", "goal": f"Research and design project at {proj_dir}"},
+            session_id=sid_rel,
+        )
+    )
+    assert op_rel["ok"] is True
+    assert "@coordinator" in op_rel.get("orchestration_guidance", "")
+    assert "hive_wake" in op_rel.get("orchestration_guidance", "")
+
+    conn_r = bus.connect(bus.db_path_for_owner(sid_rel))
+    try:
+        sc_row = bus.scope_get(conn_r, "sw-v131-rel")
+        spec = json.loads(sc_row["loop_spec_json"])
+        assert Path(spec.get("project_root") or "").resolve() == proj_dir.resolve()
+        bus.roster_upsert(conn_r, "sw-v131-rel", "res_v131", role_name="researcher", role_profile="researcher", parent_session=sid_rel)
+    finally:
+        bus.close_pooled(bus.db_path_for_owner(sid_rel))
+
+    # Relative path "docs/RESEARCH.md" resolves cleanly against loop_spec.project_root even though os.getcwd() == ws_dir
+    pub_rel = json.loads(
+        tools.hive_artifact(
+            {"action": "publish", "scope_id": "sw-v131-rel", "kind": "report", "path": "docs/RESEARCH.md"},
+            session_id="res_v131",
+        )
+    )
+    assert pub_rel["ok"] is True
+
+    # Traversal outside workspace MUST remain strictly blocked
+    pub_esc = json.loads(
+        tools.hive_artifact(
+            {"action": "publish", "scope_id": "sw-v131-rel", "kind": "report", "path": "../outside_secret.txt"},
+            session_id="res_v131",
+        )
+    )
+    assert pub_esc["ok"] is False and "outside" in pub_esc["error"].lower()
+
+
+def test_v13_1_windows_write_lockout_shield_primary_guard_and_junk_evidence_filter(v13_env):
+    tmp_path, ws_dir, ctx = v13_env
+    sid = "sess_v131_shield"
+    scope_id = "sw-v131-shield"
+
+    # 1. Open swarm with specialist workers ONLY (0 coordinators): Primary MUST NOT be blocked with phantom @coordinator!
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": "No coord test"}, session_id=sid))["ok"] is True
+    conn = bus.connect(bus.db_path_for_owner(sid))
+    try:
+        bus.roster_upsert(conn, scope_id, "arch_1", role_name="architect", role_profile="architect", parent_session=sid)
+        bus.roster_upsert(conn, scope_id, "des_1", role_name="designer", role_profile="designer", parent_session=sid)
+    finally:
+        bus.close_pooled(bus.db_path_for_owner(sid))
+
+    assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(ws_dir / "main.py"), "content": "x=1\n"}, session_id=sid) is None
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "python -m pytest -q"}, session_id=sid) is None
+
+    # Adding an active @coordinator DOES re-engage the coordinator delegation guard for Primary
+    conn = bus.connect(bus.db_path_for_owner(sid))
+    try:
+        bus.roster_upsert(conn, scope_id, "coord_1", role_name="coordinator", role_profile="coordinator", parent_session=sid)
+    finally:
+        bus.close_pooled(bus.db_path_for_owner(sid))
+    blk_coord = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(ws_dir / "main.py"), "content": "x=2\n"}, session_id=sid)
+    assert isinstance(blk_coord, dict) and blk_coord.get("action") == "block" and "@coordinator" in blk_coord["message"]
+
+    # 2. Windows write_file partial-read lockout shield: failure #1 -> patch hint, and error signature folds both phrasings
+    lock_err_1 = "Error (stale_write_blocked): Refusing to overwrite 'docs/DESIGN.md' — file exists but this task has not seen its full current content."
+    lock_err_2 = "Error (stale_write_blocked): Refusing to overwrite 'docs/DESIGN.md' — was last read with offset/limit pagination (partial view)."
+    sig_1 = init._normalize_error_signature(lock_err_1, "write_file")
+    sig_2 = init._normalize_error_signature(lock_err_2, "write_file")
+    assert sig_1[0] and sig_1[0] == sig_2[0]
+
+    ctx.hooks["post_tool_call"](
+        tool_name="write_file",
+        args={"path": str(ws_dir / "docs" / "DESIGN.md"), "content": "# Design"},
+        result=lock_err_1,
+        status="error",
+        session_id="des_1",
+    )
+    llm_ctx = ctx.hooks["pre_llm_call"](session_id="des_1", platform="subagent", user_message="Continue")
+    assert isinstance(llm_ctx, dict) and "patch(path=..., old_string=..., new_string=...)" in llm_ctx.get("context", "")
+
+    # 3. Junk auto-evidence filter: ls/find/wc/cat/mkdir record 0 artifacts; pytest records evidence
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "ls -la"}, result="Exit code: 0", status="ok", session_id="arch_1")
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "find docs -maxdepth 2"}, result="Exit code: 0", status="ok", session_id="arch_1")
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "wc -l docs/CONTRACT.md"}, result="Exit code: 0", status="ok", session_id="arch_1")
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "cat docs/CONTRACT.md"}, result="Exit code: 0", status="ok", session_id="arch_1")
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "mkdir -p docs"}, result="Exit code: 0", status="ok", session_id="arch_1")
+    ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "pytest -q tests/"}, result="Exit code: 0", status="ok", session_id="arch_1")
+
+    conn = bus.connect(bus.db_path_for_owner(sid))
+    try:
+        ev_rows = conn.execute("SELECT body FROM artifacts WHERE scope_id=? AND type='evidence'", (scope_id,)).fetchall()
+        bodies = [str(r["body"]) for r in ev_rows]
+        assert len(bodies) == 1 and "pytest -q tests/" in bodies[0]
+    finally:
+        bus.close_pooled(bus.db_path_for_owner(sid))
+
+    # 4. Residual P2 shell speedbumps closed: PowerShell -EncodedCommand & cmd /c %VAR% env expansion + type audit.log
+    ps_evil_script = f"Get-Content '{(bus.swarm_bus_root() / 'session_lineage.db').as_posix()}'"
+    ps_evil_b64 = base64.b64encode(ps_evil_script.encode("utf-16le")).decode("ascii")
+    ps_ok_b64 = base64.b64encode("Get-ChildItem src".encode("utf-16le")).decode("ascii")
+    cmd_evil = 'cmd /c "set A=swarm&& set B=-bus&& type %HERMES_HOME%\\plugin-data\\%A%%B%\\audit.log"'
+
+    for caller in ("sess_v131_cold", sid):
+        blk_ps = ctx.hooks["pre_tool_call"](
+            tool_name="terminal",
+            args={"command": f"powershell -EncodedCommand {ps_evil_b64}"},
+            session_id=caller,
+        )
+        assert isinstance(blk_ps, dict) and blk_ps.get("action") == "block"
+        blk_cmd = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": cmd_evil}, session_id=caller)
+        assert isinstance(blk_cmd, dict) and blk_cmd.get("action") == "block"
+
+        assert ctx.hooks["pre_tool_call"](
+            tool_name="terminal",
+            args={"command": f"powershell -EncodedCommand {ps_ok_b64}"},
+            session_id=caller,
+        ) is None
+
+    # 5. compiled worker packet embeds patch guidance + hive_post tip
+    conn = bus.connect(bus.db_path_for_owner(sid))
+    try:
+        st_id = bus.step_create(conn, scope_id, name="worker-patch", role_profile="coder", work_packet={"objective": "Edit cleanly", "paths": [str(ws_dir)]})
+        pkt = loop_driver.compile_work_packet(conn, scope_id, st_id)
+        pkt_txt = json.dumps(pkt)
+        assert "patch(path, old_string, new_string)" in pkt_txt and "hive_post" in pkt_txt
+    finally:
+        bus.close_pooled(bus.db_path_for_owner(sid))
+
+
+def test_v13_1_board_state_honest_cancelled_states_primary_center_and_clean_checks(v13_env):
+    _, _, _ = v13_env
+    owner = "sess_v131_board"
+    scope_id = "sw-v131-board"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": "Cancel Board Check"}, session_id=owner))["ok"] is True
+    db_file = bus.db_path_for_owner(owner)
+    conn = bus.connect(db_file)
+    try:
+        # 3 specialist steps, 0 coordinators: 1 done, 2 cancelled/skipped
+        bus.roster_upsert(conn, scope_id, "r_s1", role_name="researcher", role_profile="researcher", parent_session=owner)
+        bus.roster_upsert(conn, scope_id, "a_s2", role_name="architect", role_profile="architect", parent_session=owner)
+        bus.roster_upsert(conn, scope_id, "d_s3", role_name="designer", role_profile="designer", parent_session=owner)
+        s1 = bus.step_create(conn, scope_id, name="researcher", role_profile="researcher", work_packet={"objective": "Research"})
+        s2 = bus.step_create(conn, scope_id, name="architect", role_profile="architect", work_packet={"objective": "Architecture"})
+        s3 = bus.step_create(conn, scope_id, name="designer", role_profile="designer", work_packet={"objective": "Design"})
+        bus.step_claim_cas(conn, scope_id, "r_s1", role_name="researcher", step_id=s1)
+        bus.step_submit(conn, scope_id, s1, "r_s1", status="done", summary="Research ready")
+
+        # Repeated evidence + internal brief:* context_pack + real deliverable report
+        for ver in range(1, 4):
+            conn.execute(
+                "INSERT INTO artifacts (scope_id, step_id, attempt, version, name, type, body, meta_json, producer_session, created_ts)"
+                " VALUES (?, ?, 1, ?, 'evidence:abcd1234', 'evidence', '$ pytest -q tests/', '{\"cmd\": \"pytest -q tests/\", \"returncode\": 0}', 'r_s1', ?)",
+                (scope_id, s1, ver, time.time() + ver),
+            )
+        conn.commit()
+        bus.artifact_add(conn, scope_id, "r_s1", "brief:researcher", "context_pack", body="Brief prompt pack")
+        bus.artifact_add(conn, scope_id, "r_s1", "RESEARCH.md", "report", body="# Findings\nAll grounded.")
+        bus.scope_cancel(conn, scope_id, reason="User halted the build.")
+
+        payload, refused = board_state.payload_for(conn, viewer=owner)
+        assert refused is False and payload["ok"] is True
+
+        # Honest cancelled metrics across status, overview, workstreams & graph
+        assert payload["status"]["run_status"] == "cancelled"
+        prog = payload["overview"]["summary_progress"]
+        assert prog["done"] == 1 and prog["cancelled"] == 2 and prog["total"] == 3 and prog["scope_cancelled"] is True
+        gs = payload["graph"]["summary"]
+        assert gs["done"] == 1 and gs["cancelled"] == 2 and gs["total"] == 3 and gs["scope_cancelled"] is True
+        center = payload["graph"]["center"]
+        assert center["label"] == "primary" and center["avatar_role"] == "primary" and center["state"] == "cancelled"
+        incomplete_ws = [w for w in payload["overview"]["workstreams"] if w["done"] < w["total"]]
+        assert incomplete_ws and all(w["state"] == "cancelled" for w in incomplete_ws)
+
+        # Files tab excludes brief:* context_pack and evidence:* rows; Blackboard -> Checks deduplicates and strips evidence:<hex>
+        file_names = [f["name"] for f in payload["files"]["items"]]
+        assert file_names == ["RESEARCH.md"]
+        checks_obj = payload["blackboard"]["checks"]
+        assert checks_obj["summary"] == {"total": 1, "passed": 1, "failed": 0, "pending": 0}
+        checks = checks_obj["items"]
+        assert len(checks) == 1
+        assert "evidence:" not in checks[0]["name"].lower()
+        assert "pytest" in checks[0]["cmd"].lower() and checks[0]["status"] == "passed"
+
+        # Verify won race_group sibling stays "done" rather than turning into "cancelled"
+        scope_race = "sw-v131-race"
+        bus.scope_open(conn, root_swarm_id=scope_race, owner_session=owner, vision_anchor="Race win", scope_id=scope_race)
+        bus.roster_upsert(conn, scope_race, "sc_a", role_name="scout-a", role_profile="researcher", parent_session=owner)
+        bus.roster_upsert(conn, scope_race, "sc_b", role_name="scout-b", role_profile="researcher", parent_session=owner)
+        rs1 = bus.step_create(conn, scope_race, name="scout-a", role_profile="researcher", race_group="rg-1", work_packet={"objective": "A"})
+        rs2 = bus.step_create(conn, scope_race, name="scout-b", role_profile="researcher", race_group="rg-1", work_packet={"objective": "B"})
+        bus.step_claim_cas(conn, scope_race, "sc_a", role_name="scout-a", step_id=rs1)
+        bus.step_submit(conn, scope_race, rs1, "sc_a", status="done", summary="Winner")
+        conn.execute("UPDATE steps SET status='skipped' WHERE step_id=?", (rs2,))
+        conn.commit()
+        bus.scope_close(conn, scope_race, closed_by=owner, force=True, summary="Done")
+        race_pay, _ = board_state.payload_for(conn, swarm_ref=scope_race, viewer=owner)
+        assert race_pay["overview"]["summary_progress"]["done"] == 1
+        assert race_pay["overview"]["summary_progress"]["cancelled"] == 0
+        assert all(w["state"] == "done" for w in race_pay["overview"]["workstreams"])
+    finally:
+        bus.close_pooled(db_file)

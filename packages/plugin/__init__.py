@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "13.0.0"
+VERSION = "13.1.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -233,6 +233,75 @@ _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:Set-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Add-Content|Clear-Content)\b",
         re.IGNORECASE,
     ),
+)
+_STALE_WRITE_LOCKOUT_RE = re.compile(
+    r"(?:stale_write_blocked|offset/limit\s+pagination|partial\s+view|has\s+not\s+seen\s+its\s+full\s+current\s+content|modified\s+since\s+(?:it\s+was\s+)?last\s+read)",
+    re.IGNORECASE,
+)
+_LOCKOUT_PATH_RE = re.compile(
+    r"(?:overwrite|edit|writing|write)\s+['\"]?((?:[A-Za-z]:)?[^\r\n'\"]+?)['\"]?(?::\s|\s+(?:exists|was|has|is)\b|$)",
+    re.IGNORECASE,
+)
+_PS_ENCODED_CMD_RE = re.compile(
+    r"(?:^|[\s;|&(/\\])(?:powershell|pwsh)(?:\.exe)?\s+(?:[^\r\n]*?\s)?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+(['\"]?)([A-Za-z0-9+/=]{8,})\1",
+    re.IGNORECASE,
+)
+_NON_EVIDENCE_SHELL_VERBS = frozenset(
+    {
+        "ls",
+        "dir",
+        "find",
+        "wc",
+        "head",
+        "tail",
+        "cat",
+        "sed",
+        "grep",
+        "rg",
+        "pwd",
+        "echo",
+        "date",
+        "mkdir",
+        "rm",
+        "cp",
+        "mv",
+        "chmod",
+        "chown",
+        "netstat",
+        "ps",
+        "which",
+        "where",
+        "env",
+        "cd",
+        "pushd",
+        "popd",
+        "stat",
+        "file",
+        "du",
+        "df",
+        "tree",
+        "type",
+        "more",
+        "less",
+        "sort",
+        "uniq",
+        "basename",
+        "dirname",
+        "realpath",
+        "readlink",
+        "true",
+        "false",
+        "get-childitem",
+        "gci",
+        "get-content",
+        "gc",
+        "select-string",
+        "sls",
+        "measure-object",
+        "select-object",
+        "format-table",
+        "out-string",
+    }
 )
 _PYTHON_INLINE_RE = re.compile(
     r"(?:^|[\s;|&(/\\])(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?\s+(?:-\S+\s+)*(?:-c|-(?=\s|$))",
@@ -946,7 +1015,15 @@ def _role_hint_put(session_id: str, text: str) -> None:
     if not sid or not msg:
         return
     with _ROLE_HINT_LOCK:
-        _ROLE_HINT_QUEUE[sid] = msg
+        prev = str(_ROLE_HINT_QUEUE.get(sid, "") or "").strip()
+        if prev:
+            if msg in prev:
+                combined = prev
+            else:
+                combined = f"{prev}\n{msg}"
+        else:
+            combined = msg
+        _ROLE_HINT_QUEUE[sid] = combined[: REARM_MAX_CHARS]
         _ROLE_HINT_QUEUE.move_to_end(sid)
         while len(_ROLE_HINT_QUEUE) > REARM_CAP:
             _ROLE_HINT_QUEUE.popitem(last=False)
@@ -3552,17 +3629,21 @@ def _is_bus_tamper(cmd: str, *, is_exec_code: bool = False) -> bool:
     """Detect direct SQL/API mutation or sqlite access targeting swarm_bus.db / session_lineage.db / session swarm.db."""
     if not cmd:
         return False
-    if _BUS_WRITE_API_RE.search(cmd):
-        return True
-    low = cmd.replace("\\", "/").lower()
-    touches_db = bool(_SWARM_STORE_FILES_RE.search(low)) or (
-        "swarm.db" in low and ("sessions/" in low or "swarm-bus" in low or "plugin-data" in low)
-    )
-    if touches_db:
-        if _SQL_WRITE_KW_RE.search(cmd) or "sqlite" in low:
+    texts = [cmd]
+    if not is_exec_code:
+        texts.extend(_decode_ps_encoded_commands(cmd))
+    for text in texts:
+        if _BUS_WRITE_API_RE.search(text):
             return True
-        if _is_mutating_execute_code({"code": cmd}) if is_exec_code else _is_mutating_terminal({"command": cmd}):
-            return True
+        low = text.replace("\\", "/").lower()
+        touches_db = bool(_SWARM_STORE_FILES_RE.search(low)) or (
+            "swarm.db" in low and ("sessions/" in low or "swarm-bus" in low or "plugin-data" in low)
+        )
+        if touches_db:
+            if _SQL_WRITE_KW_RE.search(text) or "sqlite" in low:
+                return True
+            if _is_mutating_execute_code({"code": text}) if is_exec_code else _is_mutating_terminal({"command": text}):
+                return True
     return False
 
 
@@ -3770,32 +3851,118 @@ def _expand_home_and_env(raw: str, hermes_home: Path) -> str:
     return _strip_win32_verbatim_prefix(val)
 
 
-def _extract_shell_raw_candidates(cmd: str, shell_args: Mapping[str, Any], hermes_home: Path) -> list[str]:
+def _decode_ps_encoded_commands(cmd: str) -> list[str]:
+    """Decode PowerShell `-EncodedCommand` / `-ec` base64 UTF-16LE payloads cleanly without execution."""
+    out: list[str] = []
+    if not cmd or ("powershell" not in cmd.lower() and "pwsh" not in cmd.lower()):
+        return out
+    import base64
+
+    for m in _PS_ENCODED_CMD_RE.finditer(cmd):
+        b64_tok = str(m.group(2) or "").strip()
+        if not b64_tok:
+            continue
+        pad = (-len(b64_tok)) % 4
+        if pad:
+            b64_tok += "=" * pad
+        try:
+            raw_bytes = base64.b64decode(b64_tok, validate=False)
+        except Exception:
+            continue
+        if not raw_bytes:
+            continue
+        decoded = ""
+        if b"\x00" in raw_bytes or (len(raw_bytes) % 2 == 0):
+            try:
+                decoded = raw_bytes.decode("utf-16-le", errors="ignore").strip("\x00\r\n ")
+            except Exception:
+                decoded = ""
+        if not decoded or any(ord(ch) < 9 for ch in decoded[:32]):
+            try:
+                decoded = raw_bytes.decode("utf-8", errors="ignore").strip("\x00\r\n ")
+            except Exception:
+                decoded = ""
+        if decoded:
+            out.append(decoded[:16384])
+    return out
+
+
+_SHELL_VAR_ASSIGN_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:set\s+)?(?:(\$env:|\$)?([A-Za-z_][A-Za-z0-9_]{0,31}))\s*=\s*(['\"]?)([^'\"&\r\n;|]+?)\3(?=$|[\s;&|)])",
+    re.IGNORECASE,
+)
+
+
+def _expand_shell_inline_vars(text: str) -> str:
+    """Resolve simple inline `set A=foo` / `$A='foo'` concatenations like `%A%%B%` inside shell commands."""
+    s = str(text or "")
+    if not s or ("=" not in s and "%" not in s and "$" not in s):
+        return s
+    vars_map: dict[str, str] = {}
+    for m in _SHELL_VAR_ASSIGN_RE.finditer(s):
+        vname = str(m.group(2) or "").strip()
+        vval = str(m.group(4) or "").strip()
+        if vname and vname.upper() not in ("HERMES_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE", "PATH"):
+            vars_map[vname.upper()] = vval
+    if not vars_map:
+        return s
+    for _ in range(3):
+        prev = s
+        s = re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%", lambda m: vars_map.get(m.group(1).upper(), m.group(0)), s)
+        s = re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", lambda m: vars_map.get(m.group(1).upper(), m.group(0)), s)
+        if s == prev:
+            break
+    return s
+
+
+def _extract_shell_raw_candidates(
+    cmd: str,
+    shell_args: Mapping[str, Any],
+    hermes_home: Path,
+    *,
+    decoded_ps: list[str] | None = None,
+) -> list[str]:
     cands = [_strip_win32_verbatim_prefix(t) for t in _terminal_target_paths(shell_args)]
-    cands.extend(_strip_win32_verbatim_prefix(d) for d in _extract_shell_cd(cmd))
-    for m in _SHELL_TOKEN_SPLIT_RE.finditer(cmd):
-        tok = m.group(1) or m.group(2) or m.group(3) or ""
-        low_t = tok.lower()
-        if tok and (
-            "/" in tok
-            or "\\" in tok
-            or "swarm" in low_t
-            or "lineage" in low_t
-            or "scratch" in low_t
-            or "plugin-data" in low_t
-            or "hermes_home" in low_t
-            or "localappdata" in low_t
-            or ".hermes" in low_t
-            or "audit.log" in low_t
-            or ".db" in low_t
-            or "blobs" in low_t
-            or "cache" in low_t
-        ):
-            cands.append(_strip_win32_verbatim_prefix(tok))
-    analyzed = _analyze_shell(cmd)
-    if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
-        for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
-            cands.extend(_ast_all_strings(chunk))
+    texts = [cmd]
+    if decoded_ps:
+        texts.extend(decoded_ps)
+    expanded_texts: list[str] = []
+    for raw_t in texts:
+        expanded_texts.append(raw_t)
+        sub_t = _expand_shell_inline_vars(raw_t)
+        if sub_t != raw_t:
+            expanded_texts.append(sub_t)
+        analyzed_t = _analyze_shell(raw_t)
+        for q_chunk in (*analyzed_t["quoted_literals"], *analyzed_t["heredoc_bodies"]):
+            q_sub = _expand_shell_inline_vars(q_chunk)
+            if q_sub != q_chunk or any(op in q_chunk for op in ("&&", "||", ";", "%", "$", "/", "\\")):
+                expanded_texts.append(q_sub)
+
+    for text in expanded_texts:
+        cands.extend(_strip_win32_verbatim_prefix(d) for d in _extract_shell_cd(text))
+        for m in _SHELL_TOKEN_SPLIT_RE.finditer(text):
+            tok = m.group(1) or m.group(2) or m.group(3) or ""
+            low_t = tok.lower()
+            if tok and (
+                "/" in tok
+                or "\\" in tok
+                or "swarm" in low_t
+                or "lineage" in low_t
+                or "scratch" in low_t
+                or "plugin-data" in low_t
+                or "hermes_home" in low_t
+                or "localappdata" in low_t
+                or ".hermes" in low_t
+                or "audit.log" in low_t
+                or ".db" in low_t
+                or "blobs" in low_t
+                or "cache" in low_t
+            ):
+                cands.append(_strip_win32_verbatim_prefix(tok))
+        analyzed = _analyze_shell(text)
+        if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
+            for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                cands.extend(_ast_all_strings(chunk))
     expanded = [_expand_home_and_env(c, hermes_home) for c in cands]
     return [c for c in dict.fromkeys(expanded) if c]
 
@@ -3892,6 +4059,14 @@ def _is_obfuscated_store_probe(src_text: str, raw_cands: list[str], hh_vars: tup
         )
         or "-recurse" in low_src
         or ("*" in low_src and any(k in low_all for k in ("plugin-data", "audit.log", ".db", "swarm", "scratch")))
+        or (
+            re.search(r"%[A-Za-z_]\w*%\s*%[A-Za-z_]\w*%|\bset\s+[A-Za-z_]\w*=|\$\{?[A-Za-z_]\w*\}?", low_src)
+            and any(k in low_all for k in ("plugin-data", "audit.log", "swarm", "lineage", "hermes_home"))
+        )
+        or (
+            re.search(r"\b(?:type|cat|more|head|tail|get-content|gc|copy|xcopy|robocopy)\b", low_src, re.IGNORECASE)
+            and any(k in low_all for k in ("plugin-data", "audit.log", "swarm-bus", "swarm_bus", "session_lineage"))
+        )
     )
     return has_glob_or_list_shell
 
@@ -3922,8 +4097,10 @@ def _swarm_storage_access_block_reason(
         norm_cmd = code.replace("\\", "/").lower()
     elif is_shell:
         cmd = _terminal_command(shell_args)
-        raw_cands.extend(_extract_shell_raw_candidates(cmd, shell_args, hh))
-        norm_cmd = cmd.replace("\\", "/").lower()
+        decoded_ps = _decode_ps_encoded_commands(cmd)
+        raw_cands.extend(_extract_shell_raw_candidates(cmd, shell_args, hh, decoded_ps=decoded_ps))
+        extra_sub = _expand_shell_inline_vars("\n".join([cmd, *decoded_ps]))
+        norm_cmd = (cmd + "\n" + "\n".join(decoded_ps) + "\n" + extra_sub).replace("\\", "/").lower()
     else:
         norm_cmd = ""
 
@@ -4570,33 +4747,39 @@ _ERR_LINE_COL_RE = re.compile(r"\b(?:line|lines|col|column|row)s?[\s:=]+\d+(?:\s
 _ERR_COLON_LINE_RE = re.compile(r":\d+(?::\d+)?(?=\b|[:\s,\)\]\"'])")
 
 
-def _normalize_error_signature(result: Any, tool_name: str = "") -> tuple[str, str]:
-    """Return `(sig_hash, concise_snippet)` stripping line numbers, temp paths, ports, timestamps, and UUIDs."""
-    raw_txt = ""
+def _extract_error_text(result: Any) -> str:
     if isinstance(result, Mapping):
         for k in ("error", "stderr", "message", "output", "detail"):
             val = result.get(k)
             if isinstance(val, str) and val.strip():
-                raw_txt = val.strip()
-                break
-        if not raw_txt:
-            raw_txt = _coerce_text(result, 1200)
-    elif isinstance(result, str) and result.strip().startswith("{"):
+                return val.strip()
+        return _coerce_text(result, 1200)
+    if isinstance(result, str) and result.strip().startswith("{"):
         try:
             parsed = json.loads(result)
             if isinstance(parsed, Mapping):
                 for k in ("error", "stderr", "message", "output", "detail"):
                     val = parsed.get(k)
                     if isinstance(val, str) and val.strip():
-                        raw_txt = val.strip()
-                        break
+                        return val.strip()
         except Exception:
             pass
-    if not raw_txt:
-        raw_txt = _coerce_text(result, 1200)
+    return _coerce_text(result, 1200)
+
+
+def _normalize_error_signature(result: Any, tool_name: str = "") -> tuple[str, str]:
+    """Return `(sig_hash, concise_snippet)` stripping line numbers, temp paths, ports, timestamps, and UUIDs."""
+    raw_txt = _extract_error_text(result)
     cleaned = _CTRL_RE.sub("", _ANSI_RE.sub("", str(raw_txt or ""))).strip()
     if not cleaned:
         return "", ""
+    if _STALE_WRITE_LOCKOUT_RE.search(cleaned):
+        path_m = _LOCKOUT_PATH_RE.search(cleaned)
+        path_tok = (path_m.group(1) if path_m else "").strip().replace("\\", "/").lower()
+        base_tok = path_tok.rsplit("/", 1)[-1] if path_tok else ""
+        norm_key = f"stale_write_lockout:{base_tok or tool_name}"
+        sig = hashlib.sha256(f"{tool_name}:{norm_key}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+        return sig, _flat(cleaned, 140)
     norm = _ERR_TMP_PATH_RE.sub("<TMP>", cleaned)
     norm = _ERR_UUID_RE.sub("<UUID>", norm)
     norm = _ERR_TS_RE.sub("<TS>", norm)
@@ -6697,17 +6880,17 @@ def _on_pre_tool_call(
                     )
                 return None
 
-            # 3b. Active-team Primary guard: keep edits/builds/QA with the team while allowing calm read-only spot checks.
+            # 3b. Active-team Primary guard: enforce ONLY when an active coordinator/lead exists in roster!
             if is_owner:
-                has_team = (
+                has_coordinator = (
                     _is_explicit_swarm_scope(conn, scope)
                     and conn.execute(
-                        "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' LIMIT 1",
+                        "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' AND LOWER(role_profile) IN ('coordinator','lead') LIMIT 1",
                         (scope_id,),
                     ).fetchone()
                     is not None
                 )
-                if has_team and (is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell):
+                if has_coordinator and (is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell):
                     return _block_pre_tool_call(
                         session_id,
                         coords,
@@ -6890,21 +7073,46 @@ def _extract_terminal_exit_code(result: Any, status: str) -> int:
     return 0 if status in ("", "ok") else 1
 
 
+def _is_non_evidence_shell_cmd(command: str) -> bool:
+    """True when every segment of a shell command/pipeline is routine filesystem/inspection noise."""
+    cmd = str(command or "").strip()
+    if not cmd:
+        return True
+    skel = _scrub_shell_for_redirects(cmd)
+    segs = [seg.strip() for seg in re.split(r"(?:&&|\|\||[;|\r\n]+)", skel) if seg.strip()]
+    if not segs:
+        return True
+    for seg in segs:
+        parts = seg.split()
+        idx = 0
+        while idx < len(parts) and ("=" in parts[idx] or parts[idx].lower() in ("env", "command", "builtin", "nohup")):
+            idx += 1
+        if idx >= len(parts):
+            continue
+        verb = parts[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if verb not in _NON_EVIDENCE_SHELL_VERBS:
+            return False
+    return True
+
+
 def _result_is_error(tool_name: str, result: Any, status: str, term_rc: int | None) -> bool:
     if status == "error":
         return True
     if tool_name == "terminal" and term_rc is not None and term_rc != 0:
         return True
+    if isinstance(result, Mapping):
+        if result.get("error") or result.get("ok") is False or result.get("blocked") is True or result.get("status") == "error":
+            return True
     if isinstance(result, str) and result.strip().startswith("{"):
         try:
             parsed = json.loads(result)
             if isinstance(parsed, dict):
-                if parsed.get("error"):
-                    return True
-                if parsed.get("ok") is False:
+                if parsed.get("error") or parsed.get("ok") is False or parsed.get("blocked") is True or parsed.get("status") == "error":
                     return True
         except Exception:
             pass
+    if isinstance(result, str) and _STALE_WRITE_LOCKOUT_RE.search(result):
+        return True
     return False
 
 
@@ -7027,6 +7235,21 @@ def _on_post_tool_call(
                             f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...').",
                         )
 
+        if session_id and is_write and _result_is_error(resolved_tool, result, status, term_rc):
+            err_txt = _extract_error_text(result)
+            if _STALE_WRITE_LOCKOUT_RE.search(err_txt):
+                target_p = str(_args_dict(eff_args).get("path") or _args_dict(eff_args).get("file_path") or "").strip()
+                if not target_p:
+                    pm = _LOCKOUT_PATH_RE.search(err_txt)
+                    target_p = (pm.group(1) if pm else "").strip() or "that file"
+                _role_hint_put(
+                    session_id,
+                    (
+                        f"[swarm] write_file hit a Windows read-tracking lockout on '{target_p}'. "
+                        "Do NOT re-read or rm the file — use patch(path=..., old_string=..., new_string=...) to update existing files cleanly."
+                    ),
+                )
+
         if not session_id or not is_swarm or not (is_term or is_write or is_mut_term):
             return
 
@@ -7068,7 +7291,7 @@ def _on_post_tool_call(
 
             tree_sha = _compute_git_tree_sha(cwd)
 
-            if is_term and not _is_spoof_command(captured_cmd):
+            if is_term and not _is_spoof_command(captured_cmd) and not _is_non_evidence_shell_cmd(captured_cmd):
                 ev_fn = getattr(_bus, "evidence_record", None)
                 if callable(ev_fn):
                     rc = int(term_rc if term_rc is not None else 0)

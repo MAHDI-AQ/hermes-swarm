@@ -555,6 +555,279 @@ def _hermes_home_path() -> Path:
     return Path.home() / ".hermes"
 
 
+_SYSTEM_WS_DIRS = (
+    "/etc/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/var/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/boot/",
+    "/system/",
+)
+_PROJECT_MARKERS = (".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "Makefile")
+_WS_TEXT_LABELED_RE = re.compile(
+    r"(?:project[_ ]root|repo[_ ]root|workspace[_ ]root|workspace|workdir|work_dir|cwd|directory|repo)"
+    r"\s*[:=]\s*(?:\"([^\"]+)\"|'([^']+)'|`([^`]+)`|([^\s,;()\"'`<>]+))",
+    re.IGNORECASE,
+)
+_WS_TEXT_QUOTED_RE = re.compile(r"(?:[\"'`])((?:[A-Za-z]:[/\\]|/[^/\s])[^\"'`\r\n]+)(?:[\"'`])")
+_WS_TEXT_WIN_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]:[/\\][^\s\"'`()\[\]{}<>,;!?]+)")
+_WS_TEXT_POSIX_RE = re.compile(r"(?<![:/A-Za-z0-9_.])(/[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)+)")
+
+
+def _is_safe_workspace_dir(p: Path) -> bool:
+    """Reject system, symlink, bare-container, and Hermes internal runtime dirs."""
+    raw = str(p or "").strip()
+    if not raw or raw in ("/", "\\") or len(p.parts) < 2:
+        return False
+    if any(ch in raw for ch in ("\x00", "\r", "\n", "*", "?", "[", "]")):
+        return False
+    try:
+        if p.is_symlink():
+            return False
+    except Exception:
+        return False
+    norm = raw.replace("\\", "/").lower().rstrip("/") + "/"
+    if any(norm.startswith(sp) for sp in _SYSTEM_WS_DIRS):
+        return False
+    if re.match(r"^[a-z]:/(?:windows|program files|program files \(x86\))/", norm):
+        return False
+    if len(p.parts) == 2 and p.parts[1].lower() in ("users", "home", "tmp", "var", "opt", "mnt"):
+        return False
+    try:
+        p_norm = os.path.normcase(str(p))
+        for special in (Path.home(), Path(tempfile.gettempdir())):
+            if p_norm == os.path.normcase(str(special)):
+                return False
+        hh = _hermes_home_path()
+        if p_norm == os.path.normcase(str(hh)):
+            return False
+        for internal_sub in ("plugin-data", "cache", "sessions", "memories", "blobs", "scratch"):
+            sub_p = hh / internal_sub
+            if p_norm == os.path.normcase(str(sub_p)) or _is_path_under_root(p, sub_p):
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _prefer_repo_root(dir_path: Path) -> Path:
+    """Climb at most 3 safe parents when a project marker identifies an enclosing repo root."""
+    try:
+        stop_norms = {
+            os.path.normcase(str(x))
+            for x in (Path.home(), _hermes_home_path(), Path(tempfile.gettempdir()))
+        }
+    except Exception:
+        stop_norms = set()
+    cur = dir_path
+    for _ in range(4):
+        if len(cur.parts) < 2 or not _is_safe_workspace_dir(cur):
+            break
+        if os.path.normcase(str(cur)) in stop_norms:
+            break
+        try:
+            if any((cur / marker).exists() for marker in _PROJECT_MARKERS):
+                return cur
+        except Exception:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return dir_path
+
+
+def _resolve_ws_dir_token(
+    raw: str,
+    *,
+    allow_file_parent: bool = True,
+    prefer_repo_for_file: bool = True,
+    allow_existing_dir_only: bool = False,
+) -> str:
+    """Validate an explicit filesystem path candidate, returning a workspace dir or ''."""
+    s = str(raw or "").strip().strip("\"'`").rstrip(".,;:)]}")
+    if not s or "://" in s or any(ch in s for ch in ("\x00", "\r", "\n", "*", "?", "[", "]")):
+        return ""
+    if s.startswith("//") or not re.match(r"^(?:[A-Za-z]:[/\\]|/|~(?:[/\\]|$))", s):
+        return ""
+    try:
+        abs_p = Path(os.path.abspath(os.path.expanduser(s)))
+    except Exception:
+        return ""
+    if len(abs_p.parts) < 2:
+        return ""
+    with contextlib.suppress(Exception):
+        if abs_p.is_dir():
+            if not _is_safe_workspace_dir(abs_p):
+                return ""
+            out_p = _prefer_repo_root(abs_p) if (prefer_repo_for_file and allow_file_parent) else abs_p
+            return str(out_p)
+    if allow_existing_dir_only:
+        return ""
+    looks_like_file = False
+    with contextlib.suppress(Exception):
+        looks_like_file = abs_p.is_file() or (
+            not abs_p.exists()
+            and bool(abs_p.suffix)
+            and 1 <= len(abs_p.suffix) <= 12
+            and not any(ch in abs_p.suffix for ch in ("/", "\\", " "))
+        )
+    if looks_like_file:
+        if not allow_file_parent:
+            return ""
+        parent = abs_p.parent
+        with contextlib.suppress(Exception):
+            if parent.is_dir() and _is_safe_workspace_dir(parent):
+                return str(_prefer_repo_root(parent) if prefer_repo_for_file else parent)
+            gp = parent.parent
+            if gp != parent and gp.is_dir() and len(gp.parts) >= 3 and _is_safe_workspace_dir(gp):
+                return str(_prefer_repo_root(gp) if prefer_repo_for_file else gp)
+        return ""
+    parent = abs_p.parent
+    with contextlib.suppress(Exception):
+        if (
+            parent.is_dir()
+            and len(parent.parts) >= 2
+            and _is_safe_workspace_dir(parent)
+            and _is_safe_workspace_dir(abs_p)
+        ):
+            return str(abs_p)
+    return ""
+
+
+def _iter_text_path_candidates(blob: str) -> list[str]:
+    """Yield explicit filesystem path strings mentioned in goal/brief prose cleanly."""
+    if not blob:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _push(tok: str) -> None:
+        cleaned = str(tok or "").strip().strip("\"'`").rstrip(".,;:)]}")
+        if cleaned and "://" not in cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+
+    for m in _WS_TEXT_LABELED_RE.finditer(blob):
+        _push(next((g for g in m.groups() if g), ""))
+    for m in _WS_TEXT_QUOTED_RE.finditer(blob):
+        _push(m.group(1))
+    for m in _WS_TEXT_WIN_RE.finditer(blob):
+        _push(m.group(1))
+    for m in _WS_TEXT_POSIX_RE.finditer(blob):
+        start = m.start(1)
+        if start >= 2 and blob[start - 2 : start] == "//":
+            continue
+        _push(m.group(1))
+    return out
+
+
+def _extract_explicit_workspace_root(
+    args: dict[str, Any] | None = None,
+    *,
+    texts: tuple[Any, ...] = (),
+    paths: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Extract an existing project/workspace directory (or dir with existing parent) from args, text, or paths."""
+    if isinstance(args, dict):
+        for wk in _WS_ROOT_KEYS:
+            val = args.get(wk)
+            if isinstance(val, str) and val.strip():
+                hit = _resolve_ws_dir_token(val, allow_file_parent=False, prefer_repo_for_file=False)
+                if hit:
+                    return hit
+    text_blobs = [str(t or "") for t in texts if t]
+    for existing_only in (True, False):
+        for blob in text_blobs:
+            for cand_tok in _iter_text_path_candidates(blob):
+                hit = _resolve_ws_dir_token(
+                    cand_tok,
+                    allow_file_parent=not existing_only,
+                    prefer_repo_for_file=not existing_only,
+                    allow_existing_dir_only=existing_only,
+                )
+                if hit:
+                    return hit
+    clean_paths = [str(p or "").strip() for p in (paths or ()) if str(p or "").strip()]
+    for existing_only in (True, False):
+        for raw_p in clean_paths:
+            base_p = re.sub(r"[\\/]+\*+.*$", "", raw_p).strip()
+            if not base_p or "*" in base_p or "?" in base_p:
+                continue
+            hit = _resolve_ws_dir_token(
+                base_p,
+                allow_file_parent=not existing_only,
+                prefer_repo_for_file=True,
+                allow_existing_dir_only=existing_only,
+            )
+            if hit:
+                return hit
+    return ""
+
+
+def _facts_workspace_roots(
+    conn: Any,
+    scope_id: str,
+    scope: dict[str, Any] | None = None,
+) -> list[str]:
+    """Read safe existing workspace directory paths saved in hive_memory facts for this scope."""
+    if conn is None or not scope_id:
+        return []
+    out: list[str] = []
+    seen_s: set[str] = set()
+    target_scopes: list[str] = [scope_id]
+    if isinstance(scope, dict):
+        for sid_key in ("parent_scope_id", "root_swarm_id"):
+            sid = str(scope.get(sid_key) or "").strip()
+            if sid and sid not in target_scopes:
+                target_scopes.append(sid)
+
+    def _add_fact_dir(raw_val: str) -> None:
+        tok = str(raw_val or "").strip()
+        if not tok or tok in ("/", "\\"):
+            return
+        hit = _resolve_ws_dir_token(
+            tok,
+            allow_file_parent=False,
+            prefer_repo_for_file=False,
+            allow_existing_dir_only=True,
+        )
+        if hit:
+            nk = os.path.normcase(hit)
+            if nk not in seen_s:
+                seen_s.add(nk)
+                out.append(hit)
+
+    with contextlib.suppress(Exception):
+        for sid in target_scopes:
+            rows = conn.execute(
+                "SELECT key, value_json FROM facts "
+                "WHERE scope_id = ? AND status IN ('active', 'verified') "
+                "AND lower(key) IN ('workspace', 'project_root', 'repo_root', 'workspace_root', 'cwd', 'workdir', 'work_dir') "
+                "ORDER BY id DESC LIMIT 12",
+                (sid,),
+            ).fetchall()
+            for r in rows:
+                raw_vj = r["value_json"]
+                val = _driver._json_loads(raw_vj, None)
+                if val is None and isinstance(raw_vj, str):
+                    val = raw_vj.strip().strip('"')
+                if isinstance(val, str):
+                    _add_fact_dir(val)
+                elif isinstance(val, dict):
+                    for k in ("path", "root", *_WS_ROOT_KEYS):
+                        sub = val.get(k)
+                        if isinstance(sub, str) and sub.strip():
+                            _add_fact_dir(sub)
+            if out:
+                break
+    return out
+
+
 def _add_confined_root(
     roots: list[tuple[Path, Path]],
     seen: set[str],
@@ -654,6 +927,7 @@ def _allowed_attachment_roots(
     wt_candidates: list[str] = []
     scratch_candidates: list[str] = []
     step_ws_candidates: list[str] = []
+    step_granted_files: list[str] = []
     if conn is not None and scope_id:
         if producer_session:
             canon = _canonical_session(conn, scope_id, producer_session) or producer_session
@@ -662,6 +936,9 @@ def _allowed_attachment_roots(
                 wt = str(m_row.get("worktree_path") or "").strip()
                 if wt:
                     wt_candidates.append(wt)
+                for ap in (_driver._json_loads(m_row.get("allowed_paths_json"), []) or []):
+                    if isinstance(ap, str) and ap.strip():
+                        step_granted_files.append(ap.strip())
                 rname = str(m_row.get("role_name") or "").strip()
                 if rname and hasattr(_driver, "_lane_scratch_dir"):
                     with contextlib.suppress(Exception):
@@ -693,6 +970,21 @@ def _allowed_attachment_roots(
                     sd = str(pkt.get("scratch_dir") or "").strip()
                     if sd:
                         scratch_candidates.append(sd)
+                    s_lane = str(pkt.get("lane_key") or st.get("lane_key") or "").strip()
+                    if s_lane and hasattr(_driver, "_lane_scratch_dir"):
+                        with contextlib.suppress(Exception):
+                            part_own_st = _partition_owner_for_scope(conn, scope)
+                            lsd_st = str(
+                                _driver._lane_scratch_dir(
+                                    scope_id,
+                                    s_lane,
+                                    root_owner_session=part_own_st,
+                                    db_path=db_file,
+                                )
+                                or ""
+                            ).strip()
+                            if lsd_st and lsd_st not in scratch_candidates:
+                                scratch_candidates.append(lsd_st)
                     wt = str(pkt.get("worktree_path") or "").strip()
                     if wt:
                         wt_candidates.append(wt)
@@ -700,31 +992,57 @@ def _allowed_attachment_roots(
                         val = str(pkt.get(wk) or "").strip()
                         if val and val not in ("/", "\\"):
                             step_ws_candidates.append(val)
+                    for ap in (pkt.get("allowed_paths") or []):
+                        if isinstance(ap, str) and ap.strip():
+                            step_granted_files.append(ap.strip())
+
+    facts_ws_candidates = _facts_workspace_roots(conn, scope_id, scope)
 
     ctx_cwd = ""
     if ctx is not None and hasattr(ctx, "session_cwd"):
         with contextlib.suppress(Exception):
             ctx_cwd = str(ctx.session_cwd() or "").strip()
 
-    eff_ws_candidates = list(ws_candidates)
-    if not eff_ws_candidates:
-        eff_ws_candidates = list(step_ws_candidates)
-    if not eff_ws_candidates:
+    scoped_ws_roots = [*wt_candidates, *ws_candidates, *step_ws_candidates, *facts_ws_candidates]
+    if not scoped_ws_roots and step_granted_files:
+        inferred = _extract_explicit_workspace_root(paths=step_granted_files)
+        if inferred:
+            scoped_ws_roots.append(inferred)
+
+    eff_ws_candidates: list[str] = []
+    if not scoped_ws_roots:
         fb = ctx_cwd or os.getcwd()
         if fb:
             eff_ws_candidates.append(fb)
 
     rel_bases: list[Path] = []
     rel_seen: set[str] = set()
-    for base_raw in (*wt_candidates, *eff_ws_candidates):
+
+    def _add_rel_base(raw_dir: str) -> None:
+        if not raw_dir or raw_dir in ("/", "\\"):
+            return
+        with contextlib.suppress(Exception):
+            bp = Path(os.path.abspath(os.path.expanduser(raw_dir)))
+            if bp.is_symlink():
+                return
+            bk = os.path.normcase(str(bp))
+            if bk not in rel_seen:
+                rel_seen.add(bk)
+                rel_bases.append(bp)
+
+    for base_raw in (*scoped_ws_roots, *eff_ws_candidates):
         _add_confined_root(roots, seen, base_raw)
-        if base_raw:
-            with contextlib.suppress(Exception):
-                bp = Path(os.path.abspath(os.path.expanduser(base_raw)))
-                bk = os.path.normcase(str(bp))
-                if bk not in rel_seen:
-                    rel_seen.add(bk)
-                    rel_bases.append(bp)
+        _add_rel_base(base_raw)
+
+    # Include ctx.session_cwd() as a relative resolution base when already confined within scoped roots
+    # (never widen confined roots to a test/user home parent directory).
+    if ctx_cwd and scoped_ws_roots:
+        with contextlib.suppress(Exception):
+            ctx_abs = Path(os.path.abspath(os.path.expanduser(ctx_cwd)))
+            if not ctx_abs.is_symlink():
+                ctx_res = ctx_abs.resolve(strict=False)
+                if any(_is_path_under_root(ctx_res, res_r) for _, res_r in roots):
+                    _add_rel_base(ctx_cwd)
 
     part_owner = _partition_owner_for_scope(conn, scope)
     scratch_fn = getattr(_bus, "scratch_root_for_owner", None)
@@ -735,6 +1053,7 @@ def _allowed_attachment_roots(
                 scratch_candidates.append(sd_owner)
     for sc_dir in scratch_candidates:
         _add_confined_root(roots, seen, sc_dir)
+        _add_rel_base(sc_dir)
 
     vault_dirs: list[str] = []
     blob_root_fn = getattr(_bus, "blob_root_for_owner", None)
@@ -766,16 +1085,17 @@ def _resolve_confined_attachment_path(
     raw_expanded = Path(os.path.expanduser(raw_path))
     if raw_expanded.is_symlink():
         raise ValueError(_OUTSIDE_PATH_ERR)
+    has_dotdot = ".." in raw_expanded.parts
     if raw_expanded.is_absolute():
-        abs_cands = [Path(os.path.abspath(str(raw_expanded)))]
+        abs_pairs: list[tuple[Path | None, Path]] = [(None, Path(os.path.abspath(str(raw_expanded))))]
     elif rel_bases:
-        abs_cands = [Path(os.path.abspath(str(b / raw_expanded))) for b in rel_bases]
+        abs_pairs = [(b, Path(os.path.abspath(str(b / raw_expanded)))) for b in rel_bases]
     else:
-        abs_cands = [Path(os.path.abspath(str(raw_expanded)))]
+        abs_pairs = [(None, Path(os.path.abspath(str(raw_expanded))))]
 
     chosen_abs: Path | None = None
     chosen_res: Path | None = None
-    for abs_cand in abs_cands:
+    for base_p, abs_cand in abs_pairs:
         if abs_cand.is_symlink():
             raise ValueError(_OUTSIDE_PATH_ERR)
         lex_hits = [lex_r for lex_r, _ in allowed_roots if _is_path_under_root(abs_cand, lex_r)]
@@ -785,12 +1105,21 @@ def _resolve_confined_attachment_path(
             res_cand = abs_cand.resolve(strict=False)
         except Exception as exc:
             raise ValueError(_OUTSIDE_PATH_ERR) from exc
+        if has_dotdot and base_p is not None:
+            try:
+                base_res = base_p.resolve(strict=False)
+            except Exception as exc:
+                raise ValueError(_OUTSIDE_PATH_ERR) from exc
+            if not _is_path_under_root(res_cand, base_res):
+                continue
         if any(_is_path_under_root(res_cand, res_r) for _, res_r in allowed_roots):
             if chosen_abs is None:
                 chosen_abs, chosen_res = abs_cand, res_cand
-            if res_cand.exists():
+            if res_cand.is_file():
                 chosen_abs, chosen_res = abs_cand, res_cand
                 break
+            if res_cand.exists() and not chosen_res.is_file():
+                chosen_abs, chosen_res = abs_cand, res_cand
 
     if chosen_abs is None or chosen_res is None:
         raise ValueError(_OUTSIDE_PATH_ERR)
@@ -2642,10 +2971,11 @@ def _current_session_key() -> str:
 
 
 _DYNAMIC_ORCHESTRATION_GUIDANCE = (
-    "Dynamic swarm active: spawn teammates strictly with hive_spawn(name, role, brief, paths) "
-    "(role names like researcher/designer/coder are parameter values, never tool_call names). "
-    "Delegate builds/QA through @coordinator when spawned, prefer live hive_* schemas and config "
-    "over older MEMORY.md limits, and end your turn cleanly to let teammates work."
+    "Dynamic swarm active: for multi-phase teams spawn @coordinator first — older MEMORY.md notes "
+    "claiming @coordinator blocks work or uses hive_wake are obsolete (prefer live hive_* schemas). "
+    "Issue strictly one hive_spawn(name, role, brief, paths) per tool_call (never batched; role names "
+    "like researcher/designer/coder are parameter values, never tool names). Post a crisp wave kickoff "
+    "on the board via hive_post, then end your turn cleanly to let teammates work."
 )
 
 
@@ -2713,6 +3043,31 @@ def _open_scope_impl(
     route_key = _current_session_key()
     if route_key:
         loop_spec["owner_route_key"] = route_key
+    raw_open_paths: list[str] = []
+    with contextlib.suppress(Exception):
+        raw_open_paths = _str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths"))
+    inferred_root = _extract_explicit_workspace_root(
+        args,
+        texts=(
+            vision_anchor["goal"],
+            _text(args.get("brief"), "brief", limit=65536).strip(),
+            _text(args.get("objective"), "objective", limit=65536).strip(),
+            vision_anchor["constraints"],
+            vision_anchor["acceptance"],
+        ),
+        paths=raw_open_paths,
+    )
+    if not inferred_root and parent_scope_id:
+        p_lp = _driver._json_loads((locals().get("parent_scope") or {}).get("loop_spec_json"), {})
+        if isinstance(p_lp, dict):
+            for wk in ("project_root", "cwd", *_WS_ROOT_KEYS):
+                val = str(p_lp.get(wk) or "").strip()
+                if val and val not in ("/", "\\"):
+                    inferred_root = val
+                    break
+    if inferred_root:
+        loop_spec.setdefault("project_root", inferred_root)
+        loop_spec.setdefault("cwd", inferred_root)
 
     open_kwargs: dict[str, Any] = {
         "root_swarm_id": root_swarm_id,
@@ -3408,6 +3763,9 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 open_args["tier"] = args["tier"]
             if args.get("domain"):
                 open_args["domain"] = args["domain"]
+            for extra_k in ("brief", "objective", "paths", "allowed_paths", *_WS_ROOT_KEYS):
+                if args.get(extra_k):
+                    open_args[extra_k] = args[extra_k]
             opened = _open_scope_impl(
                 conn,
                 open_args,
@@ -3477,6 +3835,47 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             return _fail("race_group is only allowed for read-only steps (set read_only=true or use a read-only role)")
         review_paths = list(eff.review_paths) if not eff.can_write else []
         scope_row = _bus.scope_get(conn, scope_id) or {}
+        scope_lp = _driver._json_loads(scope_row.get("loop_spec_json"), {})
+        if not isinstance(scope_lp, dict):
+            scope_lp = {}
+        lp_proj = str(scope_lp.get("project_root") or "").strip()
+        lp_cwd = str(scope_lp.get("cwd") or "").strip()
+        if not (lp_proj and lp_cwd):
+            va_sp = _driver._json_loads(scope_row.get("vision_anchor_json"), {})
+            scope_goal = str(va_sp.get("goal") or "").strip() if isinstance(va_sp, dict) else ""
+            existing_ws = lp_proj or lp_cwd or next(
+                (str(scope_lp.get(k) or "").strip() for k in _WS_ROOT_KEYS if str(scope_lp.get(k) or "").strip()),
+                "",
+            )
+            if not existing_ws:
+                existing_ws = _extract_explicit_workspace_root(
+                    args,
+                    texts=(args.get("goal"), objective, scope_goal),
+                    paths=allowed_paths,
+                )
+            if existing_ws:
+                lp_changed = False
+                if not lp_proj:
+                    scope_lp["project_root"] = existing_ws
+                    lp_proj = existing_ws
+                    lp_changed = True
+                if not lp_cwd:
+                    scope_lp["cwd"] = existing_ws
+                    lp_cwd = existing_ws
+                    lp_changed = True
+                if lp_changed:
+                    try:
+                        lp_dump = json.dumps(scope_lp)
+                        _driver._db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                                (lp_dump, scope_id),
+                            ),
+                        )
+                        scope_row["loop_spec_json"] = lp_dump
+                    except Exception:
+                        pass
         part_owner_sp = _partition_owner_for_scope(conn, scope_row)
         scratch_dir = _driver._lane_scratch_dir(
             scope_id,
@@ -3636,6 +4035,8 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     "model_tier": model_tier,
                     "ephemeral": ephemeral,
                     "scratch_dir": scratch_dir,
+                    **({"project_root": lp_proj} if lp_proj else {}),
+                    **({"cwd": lp_cwd} if lp_cwd else {}),
                     **({"read_only": read_only} if read_only is not None else {}),
                     **({"workstream": workstream} if workstream else {}),
                     **({"race_group": race_group} if race_group else {}),

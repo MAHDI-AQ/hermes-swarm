@@ -1644,6 +1644,14 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         else ""
     )
 
+    worker_comm_tip = (
+        "- Prefer patch(path, old_string, new_string) when editing existing files "
+        "(avoid write_file overwrites on already-created files); post a crisp 1-line kickoff "
+        "or blocker via hive_post(to='all'|'coordinator', ...) if anything stalls.\n"
+        if eff.can_write
+        else "- Post a crisp 1-line kickoff or blocker via hive_post(to='all'|'coordinator', ...) if anything stalls.\n"
+    )
+
     if is_coordinator_role(profile.name):
         header = (
             f"You are @{lane_key} ({profile.name}) coordinating this team. "
@@ -1694,7 +1702,8 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "How to finish:\n"
             + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else ro_shell_line)
             + f"- Check hive_memory first, record verified facts, and submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
-            "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
+            + worker_comm_tip
+            + "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
             "- Ending your turn pauses your session until needed."
         )
     else:
@@ -1710,7 +1719,8 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                 else ro_shell_line
             )
             + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=..., files=[...]{ev_part}).\n"
-            "- Query hive_memory for shared commands/contracts, coordinate via hive_post(@name), or set decision=True if blocked.\n"
+            + worker_comm_tip
+            + "- Query hive_memory for shared commands/contracts, coordinate via hive_post(@name), or set decision=True if blocked.\n"
             "- Ending your turn pauses your session until someone addresses you."
         )
 

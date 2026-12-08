@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "13.0.0"
+version = VERSION = "13.1.0"
 ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
     _schema.ensure_v12_schema, _schema.ensure_lineage_schema,
@@ -4256,6 +4256,14 @@ def _artifact_stem(raw_name: str) -> str:
         return p.stem.lower()
     return clean
 
+def _evidence_cmd_key(raw_body: str, raw_meta: dict[str, Any]) -> str:
+    cmd = str(raw_meta.get("command") or "").strip()
+    if not cmd:
+        lines = (raw_body or "").splitlines()
+        first = lines[0].strip() if lines else ""
+        cmd = first[2:].strip() if first.startswith("$ ") else first
+    return _norm_cmd(cmd) if cmd else ""
+
 def artifact_add(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -4285,6 +4293,9 @@ def artifact_add(
     msg_int = max(0, int(message_id or 0))
     tree_s = (git_tree_sha or "").strip()
     stem = _artifact_stem(clean_name)
+    new_meta = _parse_meta(meta_s)
+    new_cmd_key = _evidence_cmd_key(body or "", new_meta) if (tv == "evidence" and not sha_s) else ""
+    new_body_norm = (body or "").strip()
     def _op() -> dict[str, Any]:
         now = _now()
         if sha_s and stem:
@@ -4300,7 +4311,7 @@ def artifact_add(
                 old_tv = str(dup["type"] or "file").strip().lower()
                 final_tv = tv if (old_tv == "file" and tv != "file") else old_tv
                 merged_meta = _parse_meta(dup["meta_json"])
-                merged_meta.update({k: v for k, v in _parse_meta(meta_s).items() if v not in ("", None)})
+                merged_meta.update({k: v for k, v in new_meta.items() if v not in ("", None)})
                 final_meta_s = json.dumps(merged_meta, ensure_ascii=False)
                 final_body = (body or "") or str(dup["body"] or "")
                 final_mime = mime_s or str(dup["mime_type"] or "")
@@ -4322,6 +4333,61 @@ def artifact_add(
                     )
                 return {
                     "id": dup_id, "name": final_name, "type": final_tv, "step_id": int(dup["step_id"] or sid),
+                    "attempt": int(dup["attempt"] or att), "version": final_ver, "replaced": True, "deduplicated": True,
+                    "mime_type": final_mime, "byte_size": final_bsize, "sha256": sha_s, "uri": final_uri, "message_id": final_msg,
+                }
+        elif not sha_s:
+            if sid > 0:
+                cand_rows = conn.execute(
+                    "SELECT * FROM artifacts WHERE scope_id=? AND lower(COALESCE(sha256, ''))='' AND type=?"
+                    " AND step_id=? AND attempt=? AND producer_session=? ORDER BY id DESC",
+                    (scope_id, tv, sid, att, producer_session),
+                ).fetchall()
+            else:
+                cand_rows = conn.execute(
+                    "SELECT * FROM artifacts WHERE scope_id=? AND lower(COALESCE(sha256, ''))='' AND type=?"
+                    " AND step_id=0 ORDER BY id DESC",
+                    (scope_id, tv),
+                ).fetchall()
+            dup = None
+            for r in cand_rows:
+                r_name = _clean_artifact_name(str(r["name"] or ""))
+                r_body_norm = str(r["body"] or "").strip()
+                if tv == "evidence":
+                    r_cmd_key = _evidence_cmd_key(str(r["body"] or ""), _parse_meta(r["meta_json"]))
+                    if (
+                        (r_name == clean_name and (r_body_norm == new_body_norm or sid > 0 or str(r["producer_session"] or "") == producer_session))
+                        or (new_cmd_key and r_cmd_key == new_cmd_key)
+                    ):
+                        dup = r
+                        break
+                elif r_name == clean_name and r_body_norm == new_body_norm:
+                    dup = r
+                    break
+            if dup is not None:
+                dup_id = int(dup["id"])
+                dup_name = _clean_artifact_name(str(dup["name"] or "")) or clean_name
+                merged_meta = _parse_meta(dup["meta_json"])
+                merged_meta.update({k: v for k, v in new_meta.items() if v not in ("", None)})
+                if tv == "evidence" and new_meta.get("valid") is True and new_meta.get("stale") is not True:
+                    merged_meta.pop("stale", None)
+                    merged_meta.pop("invalidated_by_tree", None)
+                    merged_meta.pop("invalidated_ts", None)
+                final_meta_s = json.dumps(merged_meta, ensure_ascii=False)
+                final_body = (body or "") if (body or tv == "evidence") else str(dup["body"] or "")
+                final_tree = tree_s if tv == "evidence" else (tree_s or str(dup["git_tree_sha"] or ""))
+                final_mime = mime_s or str(dup["mime_type"] or "")
+                final_bsize = bsize or int(dup["byte_size"] or 0)
+                final_uri = uri_s or str(dup["uri"] or "")
+                final_msg = int(dup["message_id"] or 0) or msg_int
+                final_ver = int(dup["version"] or 1)
+                conn.execute(
+                    "UPDATE artifacts SET body=?, meta_json=?, git_tree_sha=?, created_ts=?,"
+                    " mime_type=?, byte_size=?, uri=?, message_id=? WHERE id=?",
+                    (final_body, final_meta_s, final_tree, now, final_mime, final_bsize, final_uri, final_msg, dup_id),
+                )
+                return {
+                    "id": dup_id, "name": dup_name, "type": tv, "step_id": int(dup["step_id"] or sid),
                     "attempt": int(dup["attempt"] or att), "version": final_ver, "replaced": True, "deduplicated": True,
                     "mime_type": final_mime, "byte_size": final_bsize, "sha256": sha_s, "uri": final_uri, "message_id": final_msg,
                 }
