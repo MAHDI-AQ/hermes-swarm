@@ -252,11 +252,13 @@ def test_explicit_opt_in_triggers_and_restart_persistence_allowed(optin_env):
         opened = json.loads(tools.hive_scope({"action": "open", "scope_id": f"sw-opt-{idx}", "goal": "Goal"}, session_id=sid))
         assert opened["ok"] is True
 
-        # Child scope with parent_scope_id also passes opt-in gate
+        # Enrolled member/coordinator with parent_scope_id passes opt-in gate
+        coord_sid = f"coord_{idx}"
+        bus.roster_upsert(conn, opened["scope_id"], coord_sid, role_name=coord_sid, role_profile="coordinator", parent_session=sid)
         child = json.loads(
             tools.hive_scope(
                 {"action": "open", "parent_scope_id": opened["scope_id"], "scope_id": f"sw-opt-{idx}:sub", "goal": "Sub"},
-                session_id=f"coord_{idx}",
+                session_id=coord_sid,
             )
         )
         assert child["ok"] is True
