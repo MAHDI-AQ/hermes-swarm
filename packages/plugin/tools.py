@@ -425,6 +425,8 @@ def _ok(**fields: Any) -> str:
 _ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
     ("already belongs to another session", "scope_id_conflict", False),
     ("depends_on cycle detected", "invalid_param", False),
+    ("only an active @coordinator", "unauthorized", False),
+    ("only @coordinator or @lead", "unauthorized", False),
     ("not authorized", "unauthorized", False),
     ("bus unavailable", "bus_unavailable", True),
     ("database is locked", "bus_busy", True),
@@ -3431,6 +3433,19 @@ def _open_scope_impl(
         if not parent_scope:
             raise ValueError("Not authorized to access the requested scope.")
         root_swarm_id = str(parent_scope.get("root_swarm_id") or parent_scope_id)
+        canon_par = _canonical_session(conn, parent_scope_id, sess)
+        par_member = _bus.member_row(conn, parent_scope_id, canon_par) if canon_par else None
+        if (
+            par_member is None
+            and parent_scope.get("parent_scope_id")
+            and canon_par
+            and canon_par == str(parent_scope.get("owner_session") or "")
+        ):
+            par_member = _bus.roster_find_in_tree(conn, root_swarm_id, canon_par)
+        par_state = str((par_member or {}).get("state") or "").strip().lower()
+        par_role = str((par_member or {}).get("role_profile") or "").strip().lower()
+        if par_member is None or par_state == "retired" or not _driver.is_coordinator_role(par_role):
+            raise ValueError("Only @coordinator or @lead may open nested sub-swarms.")
         parent_root_owner = _partition_owner_for_scope(conn, parent_scope) or str(parent_scope.get("owner_session") or "")
         if explicit_scope_id:
             conflict = _check_scope_id_lineage_conflict(
@@ -4261,7 +4276,10 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
 
         return _fail("action must be one of: open, status, retire, cancel, close, reopen")
     except ValueError as exc:
-        return _fail(str(exc))
+        msg_e = str(exc)
+        if "nested sub-swarms" in msg_e.lower():
+            return _fail(msg_e, error_code="unauthorized", hint="Only @coordinator or @lead may open nested sub-swarms.")
+        return _fail(msg_e)
     except Exception as exc:
         logger.warning("hive_scope failed: %s", exc)
         return _fail(f"internal error: {exc}")

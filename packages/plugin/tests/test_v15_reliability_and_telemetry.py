@@ -1155,3 +1155,86 @@ def test_v15_wave5b_honest_force_close_batch_cycles_worker_spawn_and_post_thinki
     assert "verified_ship" not in swarm_badge_ids
     m_coder = next(m for m in st["members"] if m["name"] == "coder")
     assert "deep_researcher" not in {b["id"] for b in m_coder["badges"]}
+
+
+def test_v15_wave6d_nested_subswarm_role_gate(v15_env, monkeypatch):
+    """Wave 6D: only active @coordinator or @lead may open nested sub-swarms (blocks root Primary, @verifier & @coder)."""
+    _hh_dir, _ws_dir, ctx = v15_env
+    pri_flat = "sess_v15_w6d_pri_flat"
+    pri = "sess_v15_w6d_pri"
+    coord = "sess_v15_w6d_coord"
+    coder = "sess_v15_w6d_coder"
+    verifier = "sess_v15_w6d_ver"
+    lead = "sess_v15_w6d_lead"
+
+    # 1. Root Primary with 0 @coordinator CANNOT open nested sub-swarm to bypass mandatory @coordinator
+    ctx.hooks["pre_llm_call"](session_id=pri_flat, user_message="/swarm Flat primary root", system_prompt="")
+    flat_open = json.loads(tools.hive_scope({"action": "open", "goal": "Flat root"}, session_id=pri_flat))
+    assert flat_open["ok"] is True
+    pri_nested = json.loads(
+        tools.hive_scope(
+            {"action": "open", "goal": "Primary bypass", "parent_scope_id": flat_open["scope_id"]},
+            session_id=pri_flat,
+        )
+    )
+    assert pri_nested["ok"] is False and pri_nested.get("error_code") == "unauthorized"
+    assert "Only @coordinator or @lead may open nested sub-swarms" in pri_nested["error"]
+
+    # 2. Root scope with @coordinator, confined @coder & read-only @verifier
+    root_sc, db_file = _bootstrap_root_with_coord(ctx, monkeypatch, owner_sess=pri, coord_sess=coord)
+    conn = bus.connect(db_file)
+    try:
+        st_c = bus.step_create(
+            conn,
+            root_sc,
+            name="coder",
+            role_profile="coder",
+            work_packet={"objective": "Work inside src/api", "allowed_paths": ["src/api/**"]},
+        )
+        bus.roster_upsert(
+            conn, root_sc, coder, subagent_id="sa-w6d-c", role_name="coder",
+            role_profile="coder", allowed_paths=["src/api/**"], state="active",
+        )
+        bus.step_claim_cas(conn, root_sc, coder, step_id=int(st_c))
+
+        st_v = bus.step_create(conn, root_sc, name="verifier", role_profile="verifier", work_packet={"objective": "Verify"})
+        bus.roster_upsert(conn, root_sc, verifier, subagent_id="sa-w6d-v", role_name="verifier", role_profile="verifier", state="active")
+        bus.step_claim_cas(conn, root_sc, verifier, step_id=int(st_v))
+    finally:
+        bus.close_pooled(db_file)
+
+    for worker_sess in (verifier, coder, pri):
+        blocked = json.loads(
+            tools.hive_scope(
+                {"action": "open", "goal": "Unauthorized sub-swarm", "parent_scope_id": root_sc},
+                session_id=worker_sess,
+            )
+        )
+        assert blocked["ok"] is False and blocked.get("error_code") == "unauthorized"
+        assert "Only @coordinator or @lead may open nested sub-swarms" in blocked["error"]
+
+    # 3. Active @coordinator CAN open a nested sub-swarm, and active child @lead CAN open level-2 sub-swarm
+    coord_sub = json.loads(
+        tools.hive_scope(
+            {"action": "open", "goal": "Legit coordinator sub-swarm", "parent_scope_id": root_sc},
+            session_id=coord,
+        )
+    )
+    assert coord_sub["ok"] is True and coord_sub["scope_id"]
+    sub1_id = coord_sub["scope_id"]
+
+    conn = bus.connect(db_file)
+    try:
+        st_l = bus.step_create(conn, sub1_id, name="lead", role_profile="lead", work_packet={"objective": "Lead sub1"})
+        bus.roster_upsert(conn, sub1_id, lead, subagent_id="sa-w6d-l", role_name="lead", role_profile="lead", state="active")
+        bus.step_claim_cas(conn, sub1_id, lead, step_id=int(st_l))
+    finally:
+        bus.close_pooled(db_file)
+
+    lead_sub = json.loads(
+        tools.hive_scope(
+            {"action": "open", "goal": "Legit lead level-2 sub-swarm", "parent_scope_id": sub1_id},
+            session_id=lead,
+        )
+    )
+    assert lead_sub["ok"] is True and lead_sub["scope_id"]
