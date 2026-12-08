@@ -259,11 +259,10 @@ def test_v81_warm_discovery_to_execution_cross_role_promotion(v81_env, monkeypat
     assert "src/core/**" in json.loads(m_after["allowed_paths_json"])
     assert wakes, "Expected wake_teammate call during cross-role promotion"
     wake_prompt = str(wakes[0][0][3])
-    assert "[ROLE/STEP ASSIGNMENT:" in wake_prompt
-    assert "role=coder" in wake_prompt
-    assert "read_only=False" in wake_prompt
-    assert "src/core/**" in wake_prompt
-    assert "pytest -q" in wake_prompt
+    assert "Updated assignment (@scout-1, coder | workstream: Core):" in wake_prompt
+    assert "Editable paths: src/core/**" in wake_prompt
+    assert "Checks: pytest -q" in wake_prompt
+    assert "write permissions: read-only" not in wake_prompt.lower()
 
 
 def test_v81_zero_brand_and_adaptive_brownfield_skills(v81_env):
@@ -275,6 +274,7 @@ def test_v81_zero_brand_and_adaptive_brownfield_skills(v81_env):
 
     brand_re = re.compile(r"obsidian", re.IGNORECASE)
     slop_re = re.compile(r"\b(?:CEO|CTO)\b")
+    leak_re = re.compile(r"(?:Path\s+[1-4]\b|Archetype\s+0\b|Primary Iron Wall|Golden Loop|OPT-IN GUARD|STRICT OPT-IN LAW|NON-NEGOTIABLE|HARD PROHIBITIONS|\$0 tokens|WORK PACKET|PLAYBOOK ROUTER|\bTier\s+[ABC]\b)")
     for label, text in (
         ("skills/swarm/SKILL.md", swarm_skill),
         ("skills/swarm-cooperation/SKILL.md", coop_skill),
@@ -283,11 +283,22 @@ def test_v81_zero_brand_and_adaptive_brownfield_skills(v81_env):
     ):
         assert not brand_re.search(text), f"Hardcoded brand reference found in {label}"
         assert not slop_re.search(text), f"Corporate slop CEO/CTO found in {label}"
+        assert not leak_re.search(text), f"Leaked v8 framework token found in {label}"
 
-    for marker in ("Path 1", "Path 2", "Path 3", "Path 4", "[discovery_ready]", "[approved]", "Archetype 0", "Brownfield Discovery"):
+    for marker in (
+        "Open-ended idea in an empty workspace",
+        "Open-ended request on an existing codebase",
+        "Clear, concrete goal",
+        "read_only=True",
+        "Keep plumbing invisible",
+    ):
         assert marker in swarm_skill, f"Missing {marker!r} in skills/swarm/SKILL.md"
 
-    for marker in ("0. Brownfield Discovery", "[discovery_ready]", "[approved]", "Brownfield-First"):
+    for marker in (
+        "Write self-contained briefs",
+        "Keep file paths disjoint",
+        "Verify independently and clean up",
+    ):
         assert marker in coop_skill, f"Missing {marker!r} in skills/swarm-cooperation/SKILL.md"
 
     sid = "sw-v81pkt"
@@ -295,5 +306,6 @@ def test_v81_zero_brand_and_adaptive_brownfield_skills(v81_env):
     st_c = bus.step_create(conn, sid, name="coordinator", role_profile="coordinator", work_packet={"objective": "Coordinate"})
     pkt = loop_driver.compile_work_packet(conn, sid, st_c)
     assert not brand_re.search(pkt)
-    for marker in ("Brownfield Discovery", "[discovery_ready]", "[approved]"):
+    assert not leak_re.search(pkt)
+    for marker in ("coordinating this team", "hive_spawn", "Ending your turn cleanly parks your session automatically"):
         assert marker in pkt, f"Missing {marker!r} in coordinator compile_work_packet"

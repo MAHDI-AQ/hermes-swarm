@@ -156,7 +156,10 @@ def test_v722_clean_coordinator_park_vs_crash_and_settle_nudge(v722_env):
     )
     assert bus.step_get(conn, sid, st_coord)["status"] == "failed"
     assert bus.member_row(conn, sid, "coord_g1")["state"] == "error"
-    assert any(target == "prim_g1" and f"step={st_coord}]" in body for target, body in ctx.injected)
+    assert any(
+        target == "prim_g1" and f"scope={sid}" in body and "exited with error" in body and "Process exited with error" in body
+        for target, body in ctx.injected
+    )
 
 
 def test_v722_leaf_submit_wake_preserves_step_ownership(v722_env):
@@ -283,7 +286,9 @@ def test_v722_submit_gate_consistency_wake_auto_resolve_and_all_workers_settle(v
     assert sres["ok"] is True
     loop_driver.on_step_completed(ctx, conn, sid, st_w)
     assert any(
-        name == "delegate_task" and args.get("subagent_id") == "sa-c5" and "terminal" in args.get("message", "").lower()
+        name == "delegate_task"
+        and args.get("subagent_id") == "sa-c5"
+        and "all teammate tasks have finished" in args.get("message", "").lower()
         for name, args in ctx.dispatched
     )
     assert bus.step_get(conn, sid, st_w)["child_session"] == "w_g5"

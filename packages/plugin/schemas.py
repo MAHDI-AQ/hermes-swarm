@@ -1,4 +1,4 @@
-"""Tool schemas for hermes-swarm v8.0 — 8 flat hive_* tools across 3 toolsets."""
+"""Tool schemas for hermes-swarm v9.0 — 5 calm hive_* tools across 3 toolsets."""
 
 from __future__ import annotations
 
@@ -10,118 +10,118 @@ TOOLSET_MANAGE = "swarm-manage"
 HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
-        "Active swarm only: submit deliverable or verifier verdict ('PASS'|'FAIL'), "
-        "mark step done, and park in waiting ($0 tokens)."
+        "Report your finished work, verification outcome, or blocker. "
+        "Ending your turn after submitting pauses until another teammate addresses you."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "status": {"type": "string", "description": "done | fail | pass | blocked."},
-            "summary": {"type": "string", "description": "Deliverable summary or verdict reason (<=2000 chars)."},
-            "step_id": {"type": "integer", "description": "Step id (defaults to active step)."},
-            "scope_id": {"type": "string", "description": "Scope id."},
-            "verdict": {"type": "string", "description": "Verifier only: PASS or FAIL."},
-            "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Modified paths."},
-            "evidence_refs": {"type": "array", "items": {"type": "string"}, "description": "Test commands/refs."},
+            "outcome": {
+                "type": "string",
+                "enum": ["done", "pass", "fail", "blocked", "needs_info"],
+                "description": "Use done or blocked for builders; pass, fail, or needs_info for reviewers.",
+            },
+            "summary": {
+                "type": "string",
+                "description": "Concise summary of changes, checks run, findings, or blockers.",
+            },
+            "target": {
+                "type": "string",
+                "description": "Reviewers only: @name of the teammate being verified.",
+            },
+            "files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Workspace files created or modified.",
+            },
+            "evidence": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Verification commands executed or test results observed.",
+            },
         },
-        "required": ["status", "summary"],
-    },
-}
-
-HIVE_ESCALATE = {
-    "name": "hive_escalate",
-    "description": "Active swarm only: route blocker (worker->@coordinator, coord->@primary; to='human' root-owner only).",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "description": "open | resolve | up | list (default open)."},
-            "question": {"type": "string", "description": "Decision needed (for open)."},
-            "tried": {"type": "string", "description": "Approaches tried."},
-            "answer": {"type": "string", "description": "Decision text (for resolve)."},
-            "to": {"type": "string", "description": "'coordinator' | 'primary' | 'human' (root-owner only)."},
-            "step_id": {"type": "integer", "description": "Step id."},
-            "scope_id": {"type": "string", "description": "Scope id."},
-        },
-        "required": ["action"],
-    },
-}
-
-HIVE_INBOX = {
-    "name": "hive_inbox",
-    "description": "Active swarm only: read bounded scope messages (advances read cursor).",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "scope_id": {"type": "string", "description": "Scope id."},
-            "channel": {"type": "string", "description": "Channel filter (default 'main'; '*' all)."},
-            "limit": {"type": "integer", "description": "Max messages (1-25, default 10)."},
-            "since_seq": {"type": "integer", "description": "Read after seq."},
-            "advance": {"type": "boolean", "description": "Advance read cursor (default true)."},
-        },
-        "required": [],
+        "required": ["outcome", "summary"],
     },
 }
 
 HIVE_POST = {
     "name": "hive_post",
-    "description": "Swarm: post to board (@name wakes/steers; @all queues).",
+    "description": (
+        "Post a message on the team board. Mentioning @name wakes or steers that teammate; "
+        "using @all shares an update with everyone."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
-            "body": {"type": "string", "description": "Message text (<=6000 chars)."},
-            "kind": {"type": "string", "description": "info|need_decision|verdict|steer (default info)."},
-            "to": {"type": "string", "description": "Name, session id, owner, or all."},
-            "channel": {"type": "string", "description": "Channel (default main)."},
-            "grant_paths": {"type": "array", "items": {"type": "string"}, "description": "Authority: add writable paths."},
-            "scope_id": {"type": "string", "description": "Scope id."},
+            "message": {"type": "string", "description": "Message text for the board or addressee."},
+            "to": {
+                "type": "string",
+                "description": "Addressee handle (@name, coordinator, all, or human only for genuine user decisions).",
+            },
+            "decision": {
+                "type": "boolean",
+                "description": "Set true when asking for a blocking decision and pausing for guidance.",
+            },
+            "resolves": {
+                "type": "integer",
+                "description": "Message id of an open decision request this post answers.",
+            },
+            "grant_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Coordinator or owner only: grant additional writable paths to the addressee.",
+            },
         },
-        "required": ["body"],
+        "required": ["message"],
     },
 }
 
-HIVE_CLAIM = {
-    "name": "hive_claim",
-    "description": "Swarm: claim, release, or list exclusive leases.",
+HIVE_INBOX = {
+    "name": "hive_inbox",
+    "description": "Read recent messages on the active swarm board.",
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "description": "claim | release | list."},
-            "item": {"type": "string", "description": "Path/resource key."},
-            "ttl": {"type": "integer", "description": "TTL s (600, max 3600)."},
-            "scope_id": {"type": "string", "description": "Scope id."},
+            "since_seq": {
+                "type": "integer",
+                "description": "Read messages after this sequence number (pass 0 for full catch-up).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of messages to return (1-25).",
+            },
         },
-        "required": ["action"],
+        "required": [],
     },
 }
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": (
-        "OPT-IN ONLY: Use ONLY if /swarm invoked, swarm requested, or active swarm exists "
-        "(NEVER unprompted). Manage scope: open|plan|status|close."
-    ),
+    "description": "Check team progress, retire or cancel a teammate, open a child scope, or close the swarm.",
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "description": "open | plan | status | close."},
-            "scope_id": {"type": "string", "description": "Scope id."},
-            "tier": {"type": "string", "description": "open: A|B|C."},
-            "goal": {"type": "string", "description": "open: goal."},
-            "constraints": {"type": "string", "description": "open: constraints."},
-            "acceptance": {"type": "string", "description": "open: criteria."},
-            "parent_scope_id": {"type": "string", "description": "open: parent scope."},
-            "parent_step_id": {"type": "integer", "description": "open: parent step."},
-            "owner": {"type": "string", "description": "open: lead/owner."},
-            "workstream": {"type": "string", "description": "Workstream."},
-            "max_members": {"type": "integer", "description": "open: member cap."},
-            "steps": {
-                "type": "array",
-                "items": {"type": "object"},
-                "description": "plan: [{name,role_profile,objective,allowed_paths,workstream,acceptance_cmd,depends_on}].",
+            "action": {
+                "type": "string",
+                "enum": ["status", "retire", "cancel", "open", "close"],
+                "description": "Scope operation: status, retire, cancel, open, or close.",
             },
-            "summary": {"type": "string", "description": "close: summary."},
-            "force": {"type": "boolean", "description": "close: force."},
-            "include_messages": {"type": "boolean", "description": "status: msgs."},
+            "target": {
+                "type": "string",
+                "description": "Teammate @name when action is retire or cancel.",
+            },
+            "goal": {
+                "type": "string",
+                "description": "Goal statement when opening a scope.",
+            },
+            "constraints": {
+                "type": "string",
+                "description": "Key constraints or acceptance expectations when opening a scope.",
+            },
+            "summary": {
+                "type": "string",
+                "description": "Brief completion summary when closing a scope.",
+            },
         },
         "required": ["action"],
     },
@@ -130,58 +130,67 @@ HIVE_SCOPE = {
 HIVE_SPAWN = {
     "name": "hive_spawn",
     "description": (
-        "OPT-IN ONLY: Use ONLY in /swarm or active swarm (NEVER unprompted). "
-        "Spawn @name teammate."
+        "Add a persistent @name teammate (or message an existing one) with a clear brief and scoped paths. "
+        "Automatically initializes the swarm on first call."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "role_profile": {
-                "type": "string",
-                "description": "coordinator|lead|architect|strategist|librarian|coder|designer|documenter|auditor|verifier|refinery|researcher|briefer.",
-            },
-            "objective": {"type": "string", "description": "Task brief."},
             "name": {
                 "type": "string",
-                "description": "Handle e.g. storage, verifier.",
+                "description": "Short teammate handle, e.g. api, ui, docs, verifier.",
             },
-            "scope_id": {"type": "string", "description": "Scope id."},
-            "step_id": {"type": "integer", "description": "Retry step id."},
-            "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Writable paths."},
-            "read_only": {"type": "boolean", "description": "Lock writes."},
-            "workstream": {"type": "string", "description": "Workstream."},
-            "acceptance_cmd": {"type": "string", "description": "Check command."},
-            "depends_on": {"type": "array", "items": {"type": "integer"}, "description": "Prereq steps."},
-            "model_tier": {"type": "string", "description": "Model tier."},
-            "requires_verdict": {"type": "boolean", "description": "Require verdict."},
-            "ephemeral": {"type": "boolean", "description": "1-turn only."},
-            "durable": {"type": "boolean", "description": "Kanban bridge."},
+            "role": {
+                "type": "string",
+                "enum": [
+                    "coordinator",
+                    "lead",
+                    "architect",
+                    "strategist",
+                    "librarian",
+                    "coder",
+                    "designer",
+                    "documenter",
+                    "auditor",
+                    "verifier",
+                    "refinery",
+                    "researcher",
+                    "briefer",
+                ],
+                "description": "Role profile governing write permissions and verification behavior.",
+            },
+            "brief": {
+                "type": "string",
+                "description": "Complete self-contained assignment and quality expectations.",
+            },
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Workspace paths or globs owned by this teammate (disjoint for writers).",
+            },
+            "read_only": {
+                "type": "boolean",
+                "description": "Set true to keep this teammate read-only for exploration or audit.",
+            },
+            "workstream": {
+                "type": "string",
+                "description": "Logical workstream name for grouping progress.",
+            },
+            "depends_on": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Teammate @names that must finish before this teammate starts.",
+            },
         },
-        "required": ["role_profile", "objective"],
+        "required": ["name", "role", "brief"],
     },
 }
 
-HIVE_WAKE = {
-    "name": "hive_wake",
-    "description": "Swarm: wake, steer, cancel, retire, or wait.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "target": {"type": "string", "description": "Member, session, or step_id."},
-            "action": {"type": "string", "description": "wake | steer | cancel | retire | wait."},
-            "message": {"type": "string", "description": "Instruction or reason."},
-            "grant_paths": {"type": "array", "items": {"type": "string"}, "description": "steer: add writable paths."},
-            "timeout_s": {"type": "integer", "description": "wait seconds (1-60)."},
-            "scope_id": {"type": "string", "description": "Scope id."},
-        },
-        "required": ["action"],
-    },
-}
-
-LEAF_SCHEMAS = (HIVE_SUBMIT, HIVE_ESCALATE, HIVE_INBOX)
-COLLAB_SCHEMAS = (HIVE_POST, HIVE_CLAIM)
-MANAGE_SCHEMAS = (HIVE_SCOPE, HIVE_SPAWN, HIVE_WAKE)
+LEAF_SCHEMAS = (HIVE_SUBMIT,)
+COLLAB_SCHEMAS = (HIVE_POST, HIVE_INBOX)
+MANAGE_SCHEMAS = (HIVE_SCOPE, HIVE_SPAWN)
 ALL_SCHEMAS = (*LEAF_SCHEMAS, *COLLAB_SCHEMAS, *MANAGE_SCHEMAS)
+PUBLIC_SCHEMAS = ALL_SCHEMAS
 
 TOOLSET_SCHEMAS = {
     TOOLSET_LEAF: LEAF_SCHEMAS,

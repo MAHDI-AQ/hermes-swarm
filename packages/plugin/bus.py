@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "8.2.2"
+version = VERSION = "9.0.0"
 ensure_v7_columns = _schema.ensure_v7_columns
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
@@ -60,7 +60,7 @@ STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_E
 STATES = (STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR, STATE_RETIRED)
 LIVE_STATES = frozenset({STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE, STATE_SLEEPING, STATE_ERROR})
 AUDIENCES = frozenset({"", "coordinator", "lead", "primary", "human"})
-STEP_OPEN, STEP_STATES = ("pending", "active", "waiting"), ("pending", "active", "waiting", "done", "failed", "skipped")
+STEP_OPEN, STEP_STATES = ("pending", "active", "waiting"), ("pending", "active", "waiting", "done", "failed", "blocked", "skipped")
 DONE_STATUSES = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
 FAILED_STATUSES = frozenset({"failed", "error", "errored", "timeout", "timed_out", "cancelled", "canceled", "killed", "interrupted"})
 MESSAGE_KINDS = ("info", "need_decision", "verdict", "steer")
@@ -503,6 +503,56 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
         pass
     return res
 
+def scope_get_or_open_root(
+    conn: sqlite3.Connection,
+    *,
+    owner_session: str,
+    root_swarm_id: str = "",
+    tier: str = "B",
+    vision_anchor: Any = None,
+    plan_json: Any = None,
+    loop_spec: Any = None,
+    max_members: int = 0,
+) -> tuple[dict[str, Any], bool]:
+    """Atomically reuse an open explicit depth=0 root scope for owner_session or open one under BEGIN IMMEDIATE."""
+    own = (owner_session or "").strip()
+    if not own:
+        raise ValueError("owner_session is required")
+
+    def _op() -> tuple[dict[str, Any], bool]:
+        rows = conn.execute(
+            "SELECT * FROM scopes WHERE depth=0 AND parent_scope_id IS NULL AND state='open'"
+            " AND closed_ts IS NULL AND owner_session=? ORDER BY created_ts DESC",
+            (own,),
+        ).fetchall()
+        for r in rows:
+            if is_explicit_swarm_scope_row(str(r["scope_id"]), str(r["loop_spec_json"] or ""), str(r["root_swarm_id"] or "")):
+                return dict(r), False
+        rid = (root_swarm_id or "").strip() or f"sw-{uuid.uuid4().hex[:10]}"
+        conn.execute(
+            "INSERT OR IGNORE INTO scopes(scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, depth, owner_session,"
+            " tier, vision_anchor_json, plan_json, loop_spec_json, max_members, state, created_ts) VALUES(?, ?, NULL, NULL, '/', 0, ?, ?, ?, ?, ?, ?, 'open', ?)",
+            (rid, rid, own, (tier or "B").strip().upper()[:4], _to_json(vision_anchor, "{}"),
+             _to_json(plan_json, "{}"), _to_json(loop_spec, "{}"), max(0, int(max_members or 0)), _now()),
+        )
+        conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', 0)", (rid, own))
+        out = scope_get(conn, rid)
+        assert out is not None
+        return out, True
+
+    res, created = _run_immediate(conn, _op)
+    if created:
+        try:
+            EVENT_HUB.publish(
+                "scope.opened",
+                root_swarm_id=str(res.get("root_swarm_id") or res["scope_id"]),
+                scope_id=str(res["scope_id"]),
+                payload={"scope_id": str(res["scope_id"]), "depth": 0},
+            )
+        except Exception:
+            pass
+    return res, created
+
 def scope_of_session(conn: sqlite3.Connection, session_id: str, include_idle: bool = True, *, prefer_owned: bool = False) -> str | None:
     if not session_id:
         return None
@@ -519,14 +569,16 @@ def scope_of_session(conn: sqlite3.Connection, session_id: str, include_idle: bo
     return (_owned() or _member()) if prefer_owned else (_member() or _owned())
 
 def _compile_scope_digest(scope: dict[str, Any], steps: list[dict[str, Any]], summary: str, verified: bool) -> str:
-    done_n, fail_n, skip_n = sum(1 for s in steps if s["status"] == "done"), sum(1 for s in steps if s["status"] == "failed"), sum(1 for s in steps if s["status"] == "skipped")
-    head = f"Scope {scope['scope_id']} ({scope.get('tier', 'B')}, {'verified' if verified else 'unverified'}): {done_n}/{len(steps)} done"
-    head += (f", {fail_n} failed" if fail_n else "") + (f", {skip_n} skipped" if skip_n else "")
+    done_n = sum(1 for s in steps if s["status"] == "done")
+    fail_n = sum(1 for s in steps if s["status"] in ("failed", "blocked"))
+    skip_n = sum(1 for s in steps if s["status"] == "skipped")
+    head = f"Completed {done_n}/{len(steps)} tasks ({'verified' if verified else 'unverified'})"
+    head += (f", {fail_n} incomplete" if fail_n else "") + (f", {skip_n} skipped" if skip_n else "")
     parts = [head] + ([summary.strip()] if summary.strip() else [])
     for s in steps:
         if len("\n".join(parts)) >= SCOPE_DIGEST_MAX_CHARS:
             break
-        parts.append(f"- {s.get('name') or s['step_id']} [{s['status']}]")
+        parts.append(f"- {s.get('name') or s['step_id']} ({s['status']})")
     text = "\n".join(parts)
     return text if len(text) <= SCOPE_DIGEST_MAX_CHARS else (text[: SCOPE_DIGEST_MAX_CHARS - 3].rstrip() + "...")
 
@@ -609,7 +661,7 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
             if status == "skipped":
                 continue
             ev = gate_eval(conn, scope_id, int(st["step_id"]))
-            if status in STEP_OPEN or status == "failed":
+            if status in STEP_OPEN or status in ("failed", "blocked"):
                 open_steps.append({"step_id": int(st["step_id"]), "name": st["name"], "status": status, "gate_ok": ev["ok"], "reason": ev.get("reason", "")})
             elif status == "done" and not ev["ok"]:
                 unverified.append({"step_id": int(st["step_id"]), "name": st["name"], "reason": ev.get("reason", "")})
@@ -723,7 +775,7 @@ def scope_close(
             if status == "skipped":
                 continue
             ev = gate_eval(conn, scope_id, int(st["step_id"]))
-            if status in STEP_OPEN or status == "failed":
+            if status in STEP_OPEN or status in ("failed", "blocked"):
                 open_steps.append({"step_id": int(st["step_id"]), "name": st["name"], "status": status, "gate_ok": ev["ok"], "reason": ev.get("reason", "")})
             elif status == "done" and not ev["ok"]:
                 unverified.append({"step_id": int(st["step_id"]), "name": st["name"], "reason": ev.get("reason", "")})
@@ -780,7 +832,7 @@ def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet
         if scope is None or scope.get("state") != "open":
             return None
         steps = step_list(conn, scope_id)
-        if (any(s["status"] in ("pending", "active", "waiting", "failed") for s in steps)
+        if (any(s["status"] in ("pending", "active", "waiting", "failed", "blocked") for s in steps)
             or any(str(s.get("role_profile") or "").lower() == "refinery" for s in steps)
             or any(not gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps)):
             return None
@@ -806,7 +858,7 @@ def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
         if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
             return False
         steps = step_list(conn, scope_id)
-        if any(s["status"] in ("pending", "active", "waiting", "failed") for s in steps) or any(
+        if any(s["status"] in ("pending", "active", "waiting", "failed", "blocked") for s in steps) or any(
                 s["status"] != "skipped" and not gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps):
             return False
         wave_sig = [[int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1)] for s in steps]
@@ -886,6 +938,41 @@ def step_for_session(conn: sqlite3.Connection, scope_id: str, child_session: str
         (scope_id, canon, child_session),
     ).fetchone()
     return dict(row) if row else None
+
+def resolve_step_id_by_name(conn: sqlite3.Connection, scope_id: str, name: Any) -> int | None:
+    """Resolve @name, step name, lane_key, or numeric step ID within scope_id to its active/latest step_id."""
+    if not scope_id or name is None or isinstance(name, bool):
+        return None
+    if isinstance(name, int):
+        row = step_get(conn, scope_id, int(name))
+        return int(row["step_id"]) if row is not None else None
+    clean = str(name).strip().lstrip("@").strip()
+    if not clean:
+        return None
+    if clean.isdigit():
+        by_id = step_get(conn, scope_id, int(clean))
+        if by_id is not None:
+            return int(by_id["step_id"])
+    low = clean.lower()
+    prio = (
+        "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'waiting' THEN 1 WHEN 'pending' THEN 2"
+        " WHEN 'done' THEN 3 WHEN 'blocked' THEN 4 WHEN 'failed' THEN 5 ELSE 6 END, step_id DESC LIMIT 1"
+    )
+    row = conn.execute(
+        f"SELECT step_id FROM steps WHERE scope_id=? AND (lower(trim(COALESCE(lane_key, '')))=? OR lower(trim(COALESCE(name, '')))=?) {prio}",
+        (scope_id, low, low),
+    ).fetchone()
+    if row is not None:
+        return int(row["step_id"])
+    member = resolve_member(conn, scope_id, clean)
+    if member is not None:
+        m_row = conn.execute(
+            f"SELECT step_id FROM steps WHERE scope_id=? AND child_session=? {prio}",
+            (scope_id, str(member["child_session"])),
+        ).fetchone()
+        if m_row is not None:
+            return int(m_row["step_id"])
+    return None
 
 def _deps_satisfied(row: sqlite3.Row | dict[str, Any], smap: dict[int, str]) -> bool:
     try:
@@ -972,7 +1059,7 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
         if step is None:
             raise ValueError(f"no step {step_id} in scope {scope_id!r}")
         raw = (status or "done").strip().lower()
-        norm = "done" if raw in DONE_STATUSES else ("failed" if raw in FAILED_STATUSES else (raw if raw in ("waiting", "skipped") else ""))
+        norm = "done" if raw in DONE_STATUSES else ("failed" if raw in FAILED_STATUSES else (raw if raw in ("waiting", "blocked", "skipped") else ""))
         if not norm:
             raise ValueError(f"invalid submit status {status!r}")
         m = member_row(conn, scope_id, producer_session) if producer_session else None
@@ -993,7 +1080,7 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
                            step_id=int(step_id), attempt=attempt, git_tree_sha=git_tree_sha or "")
         final_status = "waiting" if (norm == "done" and int(step["requires_verdict"] or 0) and not _has_valid_verdict(conn, scope_id, step, attempt)) else norm
         now = _now()
-        if final_status in ("done", "failed", "skipped"):
+        if final_status in ("done", "failed", "blocked", "skipped"):
             conn.execute("UPDATE steps SET status=?, attempt=?, ended_ts=? WHERE scope_id=? AND step_id=?", (final_status, attempt, now, scope_id, int(step_id)))
         else:
             conn.execute("UPDATE steps SET status=?, attempt=? WHERE scope_id=? AND step_id=?", (final_status, attempt, scope_id, int(step_id)))
@@ -1288,7 +1375,7 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
     if step is None:
         return {"ok": False, "step_id": int(step_id), "reason": "step not found"}
     attempt = int(step["attempt"] or 1)
-    if step["status"] in ("skipped", "failed"):
+    if step["status"] in ("skipped", "failed", "blocked"):
         return {"ok": step["status"] == "skipped", "step_id": int(step_id), "attempt": attempt, "reason": step["status"]}
     delta = conn.execute("SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='delta' ORDER BY id DESC LIMIT 1",
                          (scope_id, int(step_id), attempt)).fetchone()
@@ -2400,7 +2487,7 @@ def grant_member_paths(conn: sqlite3.Connection, scope_id: str, session_id: str,
             if pkt.get("read_only") is True or s_prof.name in _NON_WRITABLE_GRANT_ROLES or not s_prof.allow_write_by_default:
                 return {
                     "ok": False,
-                    "error": f"Cannot grant writable paths to read-only role {s_prof.name!r} (step #{sr['step_id']}); spawn or promote to a writable role instead",
+                    "error": f"Cannot grant writable paths to read-only role {s_prof.name!r}; spawn or promote to a writable role instead",
                     "allowed_paths": [],
                 }
         ws_root = _extract_workspace_root(scope, m, step_rows)

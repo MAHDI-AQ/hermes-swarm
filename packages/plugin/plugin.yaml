@@ -1,19 +1,16 @@
 name: hermes-swarm
-version: "8.2.2"
-description: OPT-IN ONLY persistent-teammate multi-agent orchestration for Hermes — activates strictly when the user invokes /swarm or explicitly asks for a swarm (dormant in normal sessions); adaptive topologies (Tier A/B/C), @mention auto-wakeup with full session resume, 3-tier escalations, atomic SQLite claims & evidence gates, and live WebSocket telemetry across 8 flat hive_* tools.
+version: "9.0.0"
+description: "Persistent-teammate multi-agent orchestration for Hermes (dormant unless /swarm or multi-agent teamwork is requested): self-contained lanes, mention-based wakes, SQLite board state, and live telemetry across 5 flat hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
 requires_hermes: ">=0.21.4"
 provides_tools:
-  - hive_submit
-  - hive_escalate
-  - hive_inbox
-  - hive_post
-  - hive_claim
   - hive_scope
   - hive_spawn
-  - hive_wake
+  - hive_post
+  - hive_inbox
+  - hive_submit
 provides_hooks:
   - pre_tool_call
   - post_tool_call

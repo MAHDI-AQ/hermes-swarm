@@ -2,8 +2,22 @@
 from __future__ import annotations
 
 import json
+import os
+import posixpath
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+_COORDINATOR_COORD_GLOBS: tuple[str, ...] = (
+    "docs/**",
+    "*CONTRACT*.md",
+    "*HANDOFF*.md",
+    "*SPEC*.md",
+    "*RFC*.md",
+    "README.md",
+)
+_VIRTUAL_FILE_EXT_RE = re.compile(r"\.[a-z][a-z0-9]{0,9}$")
 
 
 @dataclass(frozen=True)
@@ -50,6 +64,7 @@ class EffectiveWritePolicy:
     review_paths: tuple[str, ...]
     read_only: bool
     profile_name: str
+    clamped: bool = False
 
 
 ROLE_PROFILES: dict[str, RoleProfile] = {
@@ -64,7 +79,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         can_judge=False,
         needs_refinery=False,
         requires_evidence_by_default=False,
-        default_path_globs=("docs/**", "*CONTRACT*.md", "*HANDOFF*.md", "*SPEC*.md", "*RFC*.md"),
+        default_path_globs=_COORDINATOR_COORD_GLOBS,
         allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
         default_model_tier="reasoning",
         max_attempts=2,
@@ -81,7 +96,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         can_judge=False,
         needs_refinery=False,
         requires_evidence_by_default=False,
-        default_path_globs=("docs/**", "*CONTRACT*.md", "*HANDOFF*.md", "*SPEC*.md", "*RFC*.md"),
+        default_path_globs=_COORDINATOR_COORD_GLOBS,
         allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
         default_model_tier="reasoning",
         max_attempts=2,
@@ -366,11 +381,98 @@ def _coerce_str_tuple(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+def _is_lane_scratch_path(raw_p: str, segs: list[str]) -> bool:
+    """Return True strictly for <HERMES_HOME>/cache/scratch/<scope>/<lane> per-lane scratch dirs."""
+    if len(segs) < 4:
+        return False
+    for i in range(len(segs) - 3):
+        if segs[i] == "cache" and segs[i + 1] == "scratch":
+            tail = segs[i + 2 :]
+            return len(tail) >= 2 and all(s and s not in (".", "..") and not any(ch in s for ch in "*?[") for s in tail[:2])
+    return False
+
+
+def _looks_like_file_path(raw_p: str, base_lower: str) -> bool:
+    """Distinguish concrete file paths from directory roots without requiring disk presence."""
+    if not base_lower:
+        return False
+    try:
+        cand = Path(raw_p)
+        if cand.exists():
+            return not cand.is_dir()
+    except Exception:
+        pass
+    if base_lower.startswith("."):
+        return False
+    return bool(_VIRTUAL_FILE_EXT_RE.search(base_lower))
+
+
+def _is_coord_doc_name(base_lower: str) -> bool:
+    if base_lower == "readme.md":
+        return True
+    return base_lower.endswith(".md") and any(tok in base_lower for tok in ("contract", "handoff", "spec", "rfc"))
+
+
+def _normalize_clamp_posix(raw_p: str) -> tuple[str, bool]:
+    """Normalize slashes and collapse '..' safely; reject escaping relative traversal."""
+    p_fwd = str(raw_p or "").strip().replace("\\", "/")
+    if not p_fwd:
+        return "", True
+    # Reject explicit '..' segments mixed with glob wildcards (e.g. 'docs/../*.py').
+    if any(ch in p_fwd for ch in "*?[") and ".." in p_fwd.split("/"):
+        return "", True
+    if len(p_fwd) >= 2 and p_fwd[1] == ":" and p_fwd[0].isalpha():
+        drive, rest = p_fwd[:2], p_fwd[2:] or "/"
+        norm_rest = posixpath.normpath(rest)
+        if not norm_rest.startswith("/"):
+            norm_rest = "/" + norm_rest
+        norm = drive + ("/" if norm_rest == "/" else norm_rest.rstrip("/"))
+        return norm, False
+    norm = posixpath.normpath(p_fwd)
+    if norm == ".." or norm.startswith("../"):
+        return "", True
+    return norm, False
+
+
+def _clamp_coordinator_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
+    """Restrict coordinator/lead allowed_paths to coordination docs inside each root plus lane scratch."""
+    out: list[str] = []
+    for raw_p in paths:
+        norm, rejected = _normalize_clamp_posix(raw_p)
+        if rejected or not norm:
+            continue
+        root_clean = "/" if norm == "/" else norm.rstrip("/")
+        segs = [s for s in root_clean.lower().split("/") if s]
+        if _is_lane_scratch_path(norm, segs):
+            out.append(norm)
+            continue
+        if norm in (".", "./", "*", "**", "./**") or root_clean == ".":
+            out.extend(_COORDINATOR_COORD_GLOBS)
+            continue
+        base = segs[-1] if segs else ""
+        has_wild = any(ch in norm for ch in "*?[")
+        if "docs" in segs:
+            if has_wild or _looks_like_file_path(norm, base):
+                out.append(norm)
+            else:
+                out.append(f"{root_clean}/**")
+            continue
+        if _is_coord_doc_name(base):
+            out.append(norm)
+            continue
+        if has_wild or _looks_like_file_path(norm, base):
+            continue
+        prefix = "/" if root_clean == "/" else (f"{root_clean}/" if root_clean else "")
+        out.extend(f"{prefix}{pat}" for pat in _COORDINATOR_COORD_GLOBS)
+    return tuple(dict.fromkeys(out))
+
+
 def resolve_effective_write_policy(
     profile: RoleProfile | str,
     *,
     allowed_paths: Any = None,
     read_only: bool | None = None,
+    allow_code_writes: bool = False,
 ) -> EffectiveWritePolicy:
     """Compute effective write & mutating-shell rights given role profile + scope overrides."""
     prof = profile if isinstance(profile, RoleProfile) else resolve_role_profile(str(profile or ""))
@@ -383,6 +485,37 @@ def resolve_effective_write_policy(
             review_paths=paths,
             read_only=True,
             profile_name=prof.name,
+        )
+    if is_coordinator_role(prof.name) and not allow_code_writes:
+        if paths:
+            clamped = _clamp_coordinator_paths(paths)
+            if not clamped:
+                return EffectiveWritePolicy(
+                    can_write=False,
+                    can_mutating_shell=False,
+                    write_paths=(),
+                    review_paths=paths,
+                    read_only=True,
+                    profile_name=prof.name,
+                    clamped=True,
+                )
+            return EffectiveWritePolicy(
+                can_write=True,
+                can_mutating_shell=False,
+                write_paths=clamped,
+                review_paths=(),
+                read_only=False,
+                profile_name=prof.name,
+                clamped=True,
+            )
+        return EffectiveWritePolicy(
+            can_write=True,
+            can_mutating_shell=False,
+            write_paths=tuple(prof.default_path_globs) or _COORDINATOR_COORD_GLOBS,
+            review_paths=(),
+            read_only=False,
+            profile_name=prof.name,
+            clamped=True,
         )
     if paths and (prof.allow_write_by_default or prof.allow_scoped_write or read_only is False):
         return EffectiveWritePolicy(

@@ -39,8 +39,8 @@ from .policies import (
 
 logger = logging.getLogger(__name__)
 
-WORK_PACKET_MAX_CHARS = 4400  # <= 1,100 tokens (under 1,200-token hard cap)
-SCOPE_DIGEST_MAX_CHARS = 600
+WORK_PACKET_MAX_CHARS = 32000  # preserve full user specs without mid-brief truncation
+SCOPE_DIGEST_MAX_CHARS = 800
 MIN_WAKE_COOLDOWN_S = 1.0
 MAX_PAIR_BOUNCES = 4
 MAX_WAKES_PER_MEMBER = 20
@@ -967,11 +967,39 @@ def _clip(text: str, limit: int) -> str:
     return s[: max(0, limit - 3)].rstrip() + "..."
 
 
-def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
-    """Compile a self-contained <=1,200-token work packet for a step.
+def _hermes_home_root() -> str:
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if env_home:
+        return env_home
+    try:
+        from hermes_constants import get_hermes_home
 
-    Never instructs leaves to call ``hive_status()``, ``hive_scope()``, or ``hive_spawn()``.
-    """
+        hh = str(get_hermes_home() or "").strip()
+        if hh:
+            return hh
+    except Exception:
+        pass
+    local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+    if local_app:
+        cand = os.path.join(local_app, "hermes")
+        if os.path.isdir(cand):
+            return cand
+    return os.path.join(os.path.expanduser("~"), ".hermes")
+
+
+def _lane_scratch_dir(scope_id: str, lane_key: str) -> str:
+    """Return an isolated per-lane scratch directory inside HERMES_HOME."""
+    def _slug(val: str, fallback: str) -> str:
+        cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (val or "").strip())
+        return cleaned.strip("_-") or fallback
+
+    sc_slug = _slug(scope_id, "scope")
+    ln_slug = _slug(lane_key, "lane")
+    return os.path.join(_hermes_home_root(), "cache", "scratch", sc_slug, ln_slug).replace("\\", "/")
+
+
+def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
+    """Compile a self-contained, calm opening context for a coordinator or specialist."""
     step_dict = _step_fetch(conn, scope_id, step) if isinstance(step, int) else dict(step)
     if step_dict is None:
         raise ValueError(f"step {step} not found in scope {scope_id}")
@@ -983,26 +1011,31 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     step_id = int(step_dict.get("step_id") or 0)
     role_profile = str(step_dict.get("role_profile") or "coder")
     profile = get_role_profile(role_profile)
-    attempt = max(1, int(step_dict.get("attempt") or 1))
     lane_key = str(step_dict.get("lane_key") or packet.get("lane_key") or step_dict.get("name") or profile.name)
+    workstream = str(packet.get("workstream") or "").strip()
 
-    objective = str(packet.get("objective") or step_dict.get("name") or "")
+    goal = str(vision.get("goal") or "").strip()
+    constraints = str(vision.get("constraints") or "").strip()
+    acceptance = str(vision.get("acceptance") or "").strip()
+    objective = str(packet.get("objective") or packet.get("brief") or step_dict.get("name") or "").strip()
+    scratch_dir = str(packet.get("scratch_dir") or _lane_scratch_dir(scope_id, lane_key)).strip()
+
     eff = resolve_effective_write_policy(
         profile,
         allowed_paths=packet.get("allowed_paths"),
         read_only=packet.get("read_only"),
     )
     if eff.can_write:
-        allowed_paths = list(eff.write_paths) or ["(any workspace path)"]
+        allowed_paths = list(eff.write_paths) or ["(workspace files)"]
         review_paths: list[Any] = list(packet.get("review_paths") or [])
     else:
         review_paths = list(packet.get("review_paths") or eff.review_paths)
-        allowed_paths = ["(read-only)"]
-    out_of_scope = str(packet.get("out_of_scope") or vision.get("constraints") or "Do not edit outside allowed_paths.")
-    acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or vision.get("acceptance") or "")
-    failure_delta = str(packet.get("failure_delta") or packet.get("last_failure") or "")
+        allowed_paths = []
+    out_of_scope = str(packet.get("out_of_scope") or "").strip()
+    acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
+    failure_delta = str(packet.get("failure_delta") or packet.get("last_failure") or "").strip()
 
-    # Briefer context_pack pointers in this scope (latest 3), plus parent scope inheritance
+    # Context pointers from prior explorers in this scope (latest 3), plus parent scope inheritance
     ctx_rows = list(
         conn.execute(
             "SELECT name, body, meta_json FROM artifacts "
@@ -1025,103 +1058,98 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         rd = dict(r)
         meta = _json_loads(rd.get("meta_json"), {})
         paths = meta.get("paths") or meta.get("files") or ""
-        snippet = _clip(str(rd.get("body") or ""), 460)
-        ptr = f"{rd.get('name', 'context_pack')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
+        snippet = _clip(str(rd.get("body") or ""), 600)
+        ptr = f"{rd.get('name', 'notes')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
         context_ptrs.append(ptr)
 
-    if profile.can_judge:
-        output_schema = (
-            f"Run independent checks, then submit REQUIRED verdict via hive_submit(status='done', verdict='PASS'|'FAIL'|'NEEDS_INFO', "
-            f"step_id={step_id}, scope_id='{scope_id}', summary='...', evidence_refs=['<cmd>']) (and optional @<member> post). "
-            f"End turn cleanly to park ($0 tokens); NEVER poll in sleep loops."
-        )
-    elif is_coordinator_role(profile.name):
-        output_schema = (
-            f"Assemble persistent @name teammates via hive_spawn, collaborate via hive_post('@name ...'), "
-            f"retire finished teammates via hive_wake(action='retire'), close child scopes you own (depth >= 1) "
-            f"via hive_scope(action='close'), then hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', summary='...') "
-            f"and post '@primary [done] ...'."
-        )
-    elif profile.name in ("briefer", "researcher", "librarian"):
-        write_note = " (and files_changed=[...] if you wrote scoped artifacts)" if eff.can_write else ""
-        output_schema = (
-            f"hive_submit(status='done', step_id={step_id}, scope_id='{scope_id}', "
-            f"summary='<compact brief / findings & paths>'{write_note})"
-        )
-    elif not profile.requires_evidence_by_default and not acceptance_cmd:
-        output_schema = (
-            f"Write inside allowed_paths, then call hive_submit(status='done'|'fail'|'blocked', "
-            f"step_id={step_id}, scope_id='{scope_id}', summary='...', files_changed=[...]) (parks cleanly at $0 tokens)."
-        )
-    else:
-        output_schema = (
-            f"Run acceptance_cmd AFTER all edits, then call hive_submit(status='done'|'fail'|'blocked', "
-            f"step_id={step_id}, scope_id='{scope_id}', summary='...', files_changed=[...], evidence_refs=['<cmd>']) "
-            f"(parks you cleanly in waiting for follow-up @mentions)."
-        )
-
     if is_coordinator_role(profile.name):
-        lead_playbook = (
-            "COORDINATOR PLAYBOOK: You own specs/contracts, staffing, workstreams, and QA end-to-end — NEVER rely on @primary for execution. "
-            "PLAYBOOK ROUTER: (0) Brownfield Discovery/Sprint: @researcher/@briefer/@architect/@strategist/@auditor(read_only=True map of code/docs/roadmaps/tests, 0 edits)->post '@primary [discovery_ready]' & park warm at $0 (NO retire/close) until '@coordinator [approved]'; "
-            "(1) Build: @architect->CONTRACT.md->@coder/@designer+@verifier; "
-            "(2) Debug: @researcher/@auditor->@coder->@verifier; "
-            "(3) Research/Knowledge: @researcher/@librarian(writes docs/KB/notes/roadmaps in allowed_paths)+@auditor; "
-            "(4) RFC: scouts+@strategist/@architect+@auditor; "
-            "(5) UI/UX: @designer+@verifier(browser/vision); "
-            "(6) Audit/Refactor/Ops: @auditor/@researcher->@coder/@documenter->@verifier. "
-            "RULES: (a) Teammates inherit parent tools (vision/web/browser/skills/MCP) & write inside allowed_paths (set read_only=True only for strict discovery/audit/verify); "
-            "(b) Name 3-5 domain teammates once + pass workstream tag (NO *-patcher or duplicate verify clones); "
-            "(c) @name wakes peers via hive_post; after spawning/steering a wave END YOUR TURN cleanly ($0 tokens, NEVER loop sleep/hive_wake(wait)); "
-            "(d) Require verdict='PASS'|'FAIL' on verifier/auditor submit; on warm approval promote parked lanes via hive_spawn(name=lane, role_profile=..., allowed_paths=..., read_only=False); cancel obsolete steps, retire finished lanes before final hive_submit & @primary [done]."
+        header = (
+            f"You are @{lane_key} ({profile.name}) coordinating this team. "
+            "Primary handles the conversation with the user; specialists collaborate with you on the shared board."
         )
-        recovery_rules = (
-            f"{lead_playbook} "
-            f"If blocked by scope/vision limits, hive_escalate(action='open', step_id={step_id}, "
-            f"scope_id='{scope_id}', question='...', tried='...'). Mail: hive_inbox(scope_id='{scope_id}')."
+        guidance = (
+            "How your team works:\n"
+            "- Split independent work across 3-5 named teammates via hive_spawn(name, role, brief, paths, workstream) "
+            "with disjoint paths so two writers never edit the same file. Pass complete, self-contained briefs.\n"
+            "- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave application "
+            "implementation files to your builders.\n"
+            "- Mentioning @name in hive_post wakes parked teammates or steers active ones automatically.\n"
+            "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
+            "or submits finished work.\n"
+            "- Have a separate verifier or auditor check completed work (outcome='pass'|'fail'|'needs_info') before wrapping up. "
+            "Retire finished teammates via hive_scope(action='retire', target='@name'), call hive_submit(outcome='done', summary=...), "
+            "and post a concise summary to @primary.\n"
+            "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
+        )
+    elif profile.can_judge:
+        target_hint = str(packet.get("verify_of_lane") or packet.get("target") or "").strip().lstrip("@")
+        target_part = f", target='@{target_hint}'" if target_hint else ""
+        header = f"You are @{lane_key} ({profile.name})."
+        guidance = (
+            "How to finish:\n"
+            "- Inspect the implementation independently without editing source files and run relevant verification checks.\n"
+            f"- Submit your findings via hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...]).\n"
+            "- If you hit a blocker or need missing context, ask via hive_post(to='coordinator', decision=True, message=...).\n"
+            "- Ending your turn pauses your session automatically until someone addresses you."
         )
     elif profile.name in ("briefer", "researcher", "librarian"):
-        posture = (
-            "Write scoped notes/docs/KB files inside allowed_paths; "
-            if eff.can_write
-            else "Gather read-only findings/pointers; "
-        )
-        recovery_rules = (
-            f"{posture}submit via hive_submit(status='done', ...) (auto-stored as context_pack downstream) and park in waiting ($0 tokens). "
-            f"If blocked, hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', question='...', tried='...')."
+        header = f"You are @{lane_key} ({profile.name})."
+        files_part = ", files=[...]" if eff.can_write else ""
+        guidance = (
+            "How to finish:\n"
+            + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else "- Explore read-only without editing files.\n")
+            + f"- Submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
+            "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
+            "- Ending your turn pauses your session until needed."
         )
     else:
-        step_check = " -> run lane acceptance_cmd" if (acceptance_cmd or profile.requires_evidence_by_default) else ""
-        recovery_rules = (
-            f"Golden Loop: {'edit only allowed_paths' if eff.can_write else 'inspect review_paths read-only'}{step_check} -> hive_submit(status='done', ...) "
-            f"(parks in waiting at $0 tokens, wakes on @mention). "
-            f"If blocked, hive_escalate(action='open', step_id={step_id}, scope_id='{scope_id}', "
-            f"question='...', tried='...') (wakes @coordinator). Mail: hive_inbox(scope_id='{scope_id}')."
+        header = f"You are @{lane_key} ({profile.name})."
+        ev_part = ", evidence=[...]" if (acceptance_cmd or profile.requires_evidence_by_default) else ""
+        check_step = "run verification checks after your edits, " if (acceptance_cmd or profile.requires_evidence_by_default) else ""
+        guidance = (
+            "How to finish:\n"
+            + (
+                f"- Stay inside your owned paths (use {scratch_dir} for any temporary logs or test scripts), "
+                if eff.can_write
+                else "- Inspect your assigned paths read-only without editing files, "
+            )
+            + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=..., files=[...]{ev_part}).\n"
+            "- Coordinate with teammates using @name in hive_post, or set decision=True if blocked.\n"
+            "- Ending your turn pauses your session until someone addresses you."
         )
 
-    lines = [
-        f"[WORK PACKET] scope_id={scope_id} | step_id={step_id} | role={profile.name} | lane={lane_key} | attempt={attempt}",
-        f"vision_anchor.goal: {_clip(str(vision.get('goal') or ''), 320)}",
-        f"vision_anchor.constraints: {_clip(str(vision.get('constraints') or 'none'), 240)}",
-        f"objective: {_clip(objective, 1100)}",
-        f"allowed_paths: {', '.join(str(p) for p in allowed_paths[:12])}",
-        *(
-            [f"review_paths: {', '.join(str(p) for p in review_paths[:12])}"]
-            if review_paths
-            else []
-        ),
-        f"out_of_scope: {_clip(out_of_scope, 300)}",
-        f"acceptance_cmd: {_clip(acceptance_cmd or 'none specified', 260)}",
-        f"output_schema: {output_schema}",
-        f"recovery: {recovery_rules}",
-    ]
-    if context_ptrs:
-        lines.insert(6, "context_pack: " + _clip(" | ".join(context_ptrs), 1100))
+    lines: list[str] = [header]
+    if workstream:
+        lines.append(f"Workstream: {workstream}")
+    if goal and goal != objective:
+        lines.append(f"Goal:\n{goal}")
+    if objective:
+        lines.append(f"Assignment:\n{objective}")
+    if constraints:
+        lines.append(f"Constraints:\n{constraints}")
+    if acceptance:
+        lines.append(f"Acceptance:\n{acceptance}")
+    if eff.can_write:
+        lines.append(f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}")
+        if scratch_dir:
+            lines.append(f"Scratch directory: {scratch_dir}")
+    else:
+        if review_paths:
+            lines.append(f"Review scope (read-only): {', '.join(str(p) for p in review_paths[:16])}")
+        else:
+            lines.append("Write permissions: read-only (do not modify files)")
+    if out_of_scope:
+        lines.append(f"Out of scope: {out_of_scope}")
+    if acceptance_cmd:
+        lines.append(f"Checks: {acceptance_cmd}")
     if failure_delta:
-        lines.insert(6, "prior_failure_delta: " + _clip(failure_delta, 700))
+        lines.append(f"Prior feedback:\n{failure_delta}")
+    if context_ptrs:
+        lines.append("Shared notes:\n" + "\n".join(f"- {ptr}" for ptr in context_ptrs))
+    lines.append(guidance)
 
-    text = "\n".join(lines)
-    return _clip(text, WORK_PACKET_MAX_CHARS)
+    text = "\n\n".join(lines)
+    return text if len(text) <= WORK_PACKET_MAX_CHARS else _clip(text, WORK_PACKET_MAX_CHARS)
 
 
 def _resolve_model_tier(ctx: Any, tier_name: str) -> tuple[str | None, str | None]:
@@ -2046,19 +2074,19 @@ def wake_teammate(
     max_injected_seq = max(
         [int(ticket or 0), *(int(m.get("id") or 0) for m in unread if m.get("id"))]
     )
-    lines = [f"[WAKEUP] scope_id={m_scope_id} | teammate=@{role_name} | wave={int(claimed.get('wake_count') or 1)}"]
+    lines = [f"Resuming @{role_name}:"]
     if can_bind_step:
         st_obj = _step_fetch(c, m_scope_id, int(step_id))
         if st_obj:
-            lines.append(f"assigned_step=#{step_id} ({st_obj.get('name') or ''}): {compile_work_packet(c, m_scope_id, st_obj)}")
+            lines.append(compile_work_packet(c, m_scope_id, st_obj))
     if claim_notes:
-        lines.append("[CLAIM NOTE] Active sibling claims: " + "; ".join(claim_notes))
+        lines.append("Paths currently held by other teammates: " + "; ".join(claim_notes))
     if wakeup_text:
         lines.append(wakeup_text)
     if unread:
-        extra = [f"#{m['id']} @{m.get('sender_name') or m.get('sender_session')}: {_clip(str(m.get('body') or ''), 240)}" for m in unread[-6:]]
-        lines.append("Unread mentions:\n" + "\n".join(extra))
-    full_wake_msg = "\n".join(lines)
+        extra = [f"@{m.get('sender_name') or m.get('sender_session')}: {_clip(str(m.get('body') or ''), 400)}" for m in unread[-6:]]
+        lines.append("Unread messages:\n" + "\n".join(extra))
+    full_wake_msg = "\n\n".join(lines)
 
     p_agent = _resolve_live_parent_agent(ctx, root_id)
     if _can_persistent_resume(p_agent, claimed, allow_stand_in):
@@ -2173,9 +2201,9 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
                     ),
                 )
             continue
-        parts = ["[RESTART REPLAY] Resuming pending wake after gateway restart."]
+        parts = ["Resuming pending task after gateway restart."]
         if st_row is not None:
-            parts.append(f"Open step #{st_id}: {st_row['name'] or ''}")
+            parts.append(f"Task: {st_row['name'] or ''}")
         wres = wake_teammate(
             str(root_swarm_id),
             sid,
@@ -2270,8 +2298,13 @@ def notify_owner_or_wake(
     dest = route_key or resolved_target or root_owner
     if dest.lstrip("@").lower() in ("owner", "primary"):
         dest = route_key or root_owner
-    notice_tag = f"[swarm-notice scope={scope_id} bseq={bseq} msg_id={ticket_int} step={int(step_id or 0)}]"
-    notice_body = message if message.startswith("[swarm-notice ") else f"{notice_tag} {message}".strip()
+    if message.startswith(("[swarm-notice ", "<!-- swarm ")):
+        notice_body = message
+    else:
+        meta_parts = [f"scope={scope_id}"]
+        if ticket_int > 0:
+            meta_parts.append(f"msg_id={ticket_int}")
+        notice_body = f"<!-- swarm {' '.join(meta_parts)} -->\n{message}".strip()
     injected = False
     if ctx is not None and hasattr(ctx, "inject_message") and dest:
         with contextlib.suppress(Exception):
@@ -2321,10 +2354,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if st_status in ("done", "skipped"):
         return {
             "ok": False,
-            "error": (
-                f"step_id={step_id} is already terminal ({st_status}). "
-                "Omit step_id so a dedicated step is created."
-            ),
+            "error": f"Task @{req_lane_key} has already finished ({st_status}); pick a distinct name for follow-up work.",
         }
     if (
         st_status == "active"
@@ -2333,28 +2363,28 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             or (prev_cs and prev_m is not None and str(prev_m.get("state") or "") != "retired")
         )
     ):
-        holder_lbl = (prev_m.get("role_name") or prev_cs) if prev_m else (prev_cs or "active runner")
+        holder_lbl = (prev_m.get("role_name") or prev_cs) if prev_m else (prev_cs or "active teammate")
         return {
             "ok": False,
             "error": (
-                f"step_id={step_id} is already {st_status} for @{holder_lbl}. "
-                "Omit step_id so a dedicated step is created."
+                f"@{req_lane_key} is already active (assigned to @{holder_lbl}); "
+                "message them via hive_post or pick a distinct name."
             ),
         }
     if orig_step_role and is_coordinator_role(orig_step_role) != is_coordinator_role(profile.name):
         return {
             "ok": False,
             "error": (
-                f"step_id={step_id} has role_profile={orig_step_role!r}, incompatible with {profile.name!r}. "
-                "Omit step_id so a dedicated step is created."
+                f"@{req_lane_key} already exists with role {orig_step_role!r}, incompatible with {profile.name!r}; "
+                "choose a distinct name."
             ),
         }
     if st_status == "waiting" and overrides.get("explicit_step_id") and orig_step_role and orig_step_role != profile.name.lower():
         return {
             "ok": False,
             "error": (
-                f"step_id={step_id} is waiting with role_profile={orig_step_role!r}, incompatible with {profile.name!r}. "
-                "Omit step_id so a dedicated step is created."
+                f"@{req_lane_key} is paused with role {orig_step_role!r}, incompatible with {profile.name!r}; "
+                "choose a distinct name."
             ),
         }
     active_lane_conflict = conn.execute(
@@ -2366,10 +2396,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if active_lane_conflict is not None:
         return {
             "ok": False,
-            "error": (
-                f"lane_key {req_lane_key!r} is already owned by active step #{active_lane_conflict['step_id']}; "
-                "omit step_id so a dedicated step is created."
-            ),
+            "error": f"@{req_lane_key} is already active in this team; message them via hive_post or choose a distinct name.",
         }
     if (
         overrides.get("explicit_step_id")
@@ -2384,9 +2411,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         return {
             "ok": False,
             "error": (
-                f"step_id={step_id} already belongs to @{prev_m.get('role_name') or prev_cs} "
-                f"({prev_m.get('role_profile') or orig_step_role}); "
-                "omit step_id so a dedicated step is created."
+                f"@{req_lane_key} is already assigned to @{prev_m.get('role_name') or prev_cs}; "
+                "choose a distinct name."
             ),
         }
 
@@ -2413,13 +2439,53 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if deps:
         placeholders = ",".join("?" for _ in deps)
         dep_rows = conn.execute(
-            f"SELECT step_id, status FROM steps WHERE scope_id = ? AND step_id IN ({placeholders})",
+            f"SELECT step_id, name, lane_key, status FROM steps WHERE scope_id = ? AND step_id IN ({placeholders})",
             (scope_id, *[int(d) for d in deps]),
         ).fetchall()
         by_id = {int(r["step_id"]): r["status"] for r in dep_rows}
+        name_by_id = {
+            int(r["step_id"]): str(r["lane_key"] or r["name"] or r["step_id"])
+            for r in dep_rows
+        }
         unmet = [int(d) for d in deps if by_id.get(int(d)) not in ("done", "skipped")]
         if unmet:
-            return {"ok": False, "error": f"unmet step dependencies: {unmet}", "unmet_dependencies": unmet}
+            waiting_on = [f"@{name_by_id[d]}" if d in name_by_id else str(d) for d in unmet]
+            if overrides.get("queue_if_unmet"):
+                pkt_q = _json_loads(step.get("work_packet_json"), {})
+                q_updates: dict[str, Any] = {}
+                if not pkt_q.get("auto_spawn_on_ready"):
+                    q_updates["auto_spawn_on_ready"] = True
+                raw_q_paths = overrides.get("allowed_paths") if overrides.get("allowed_paths") is not None else pkt_q.get("allowed_paths")
+                if raw_q_paths and pkt_q.get("allowed_paths") != raw_q_paths:
+                    q_updates["allowed_paths"] = raw_q_paths
+                if overrides.get("model_tier") and pkt_q.get("model_tier") != overrides["model_tier"]:
+                    q_updates["model_tier"] = overrides["model_tier"]
+                if overrides.get("read_only") is not None and pkt_q.get("read_only") != bool(overrides["read_only"]):
+                    q_updates["read_only"] = bool(overrides["read_only"])
+                if overrides.get("workstream") and pkt_q.get("workstream") != overrides["workstream"]:
+                    q_updates["workstream"] = overrides["workstream"]
+                scratch_q = str(pkt_q.get("scratch_dir") or _lane_scratch_dir(scope_id, req_lane_key)).strip()
+                if scratch_q and pkt_q.get("scratch_dir") != scratch_q:
+                    q_updates["scratch_dir"] = scratch_q
+                if q_updates:
+                    _update_step_packet(conn, scope_id, int(step_id), q_updates)
+                return {
+                    "ok": True,
+                    "queued": True,
+                    "launched": False,
+                    "mode": "queued",
+                    "scope_id": scope_id,
+                    "step_id": int(step_id),
+                    "role_profile": profile.name,
+                    "lane_key": req_lane_key,
+                    "waiting_on": waiting_on,
+                    "unmet_dependencies": unmet,
+                }
+            return {
+                "ok": False,
+                "error": f"waiting on prerequisites: {', '.join(waiting_on)}",
+                "unmet_dependencies": unmet,
+            }
 
     packet = _json_loads(step.get("work_packet_json"), {})
     lane_key = req_lane_key
@@ -2440,11 +2506,18 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     workstream_src = overrides["workstream"] if ("workstream" in overrides and overrides["workstream"] is not None) else packet.get("workstream")
     workstream = str(workstream_src or "").strip()
 
-    # Resolve write/read_only policy dynamically and persist clean packet boundaries BEFORE compile_work_packet
+    # Resolve write/read_only policy dynamically and provision per-lane scratch directory
     raw_allowed_src = overrides["allowed_paths"] if ("allowed_paths" in overrides and overrides["allowed_paths"] is not None) else packet.get("allowed_paths")
-    raw_allowed = list(raw_allowed_src or [])
+    raw_allowed = [str(x) for x in (raw_allowed_src or []) if str(x).strip()]
+    scratch_dir = str(packet.get("scratch_dir") or _lane_scratch_dir(scope_id, lane_key)).strip()
     eff = resolve_effective_write_policy(profile, allowed_paths=raw_allowed, read_only=read_only)
     pkt_updates: dict[str, Any] = {}
+    if scratch_dir and packet.get("scratch_dir") != scratch_dir:
+        pkt_updates["scratch_dir"] = scratch_dir
+        packet["scratch_dir"] = scratch_dir
+    if ctx is not None and scratch_dir:
+        with contextlib.suppress(Exception):
+            os.makedirs(scratch_dir, exist_ok=True)
     if lane_key and packet.get("lane_key") != lane_key:
         pkt_updates["lane_key"] = lane_key
         packet["lane_key"] = lane_key
@@ -2454,6 +2527,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if workstream and packet.get("workstream") != workstream:
         pkt_updates["workstream"] = workstream
         packet["workstream"] = workstream
+    workspace_claims: list[str] = list(raw_allowed) if eff.can_write else []
     if not eff.can_write:
         if raw_allowed and not packet.get("review_paths"):
             pkt_updates["review_paths"] = raw_allowed
@@ -2462,10 +2536,13 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             packet["allowed_paths"] = []
         allowed_paths: list[str] = []
     else:
-        if raw_allowed and packet.get("allowed_paths") != raw_allowed:
-            pkt_updates["allowed_paths"] = raw_allowed
-            packet["allowed_paths"] = raw_allowed
-        allowed_paths = raw_allowed
+        effective_allowed = list(raw_allowed)
+        if (effective_allowed or is_coordinator_role(profile.name)) and scratch_dir and scratch_dir not in effective_allowed:
+            effective_allowed.append(scratch_dir)
+        if effective_allowed and packet.get("allowed_paths") != effective_allowed:
+            pkt_updates["allowed_paths"] = effective_allowed
+            packet["allowed_paths"] = effective_allowed
+        allowed_paths = effective_allowed
     if pkt_updates:
         _update_step_packet(conn, scope_id, step_id, pkt_updates)
         step = _step_fetch(conn, scope_id, step_id) or step
@@ -2492,15 +2569,15 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "budget": budget,
             }
 
-    # Pre-bind exclusive claims for concrete paths or glob prefixes when role writes
+    # Pre-bind exclusive claims for workspace paths when role writes (skip coordinator roots and unique lane scratch)
     pre_holder = str(
         step.get("child_session")
         or (existing_member.get("child_session") if existing_member else "")
         or f"step:{step_id}"
     )
     bound_claims: list[str] = []
-    if eff.can_write and not is_coordinator_role(profile.name) and allowed_paths:
-        concrete = list(dict.fromkeys(p for p in (_claim_prefix_for(str(x)) for x in allowed_paths) if p))
+    if eff.can_write and not is_coordinator_role(profile.name) and workspace_claims:
+        concrete = list(dict.fromkeys(p for p in (_claim_prefix_for(str(x)) for x in workspace_claims) if p))
         if concrete:
             conflicts = _bus.claim_conflicts_prefix(conn, scope_id, pre_holder, concrete)
             if conflicts:
@@ -2623,22 +2700,20 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     (*update_vals, scope_id, existing_cs),
                 ),
             )
-        paths_hdr = (
-            ", ".join(str(p) for p in allowed_paths[:12])
+        scope_note = (
+            f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}"
             if (eff.can_write and allowed_paths)
-            else ("none (read-only)" if not eff.can_write else "role defaults")
+            else ("Write permissions: read-only (do not modify files)" if not eff.can_write else "Editable paths: workspace defaults")
         )
-        cmd_hdr = str(packet.get("acceptance_cmd") or step.get("evidence_cmd") or "none")
-        hdr_bits = [
-            f"step_id=#{step_id}",
-            f"role={profile.name}",
-            f"read_only={not eff.can_write}",
-            f"allowed_paths={paths_hdr}",
-            f"acceptance_cmd={cmd_hdr}",
-        ]
-        if workstream:
-            hdr_bits.append(f"workstream={workstream}")
-        wake_prompt = f"[ROLE/STEP ASSIGNMENT: {' | '.join(hdr_bits)}]\n{goal_text}"
+        cmd_hdr = str(packet.get("acceptance_cmd") or step.get("evidence_cmd") or "").strip()
+        ws_note = f" | workstream: {workstream}" if workstream else ""
+        wake_prompt = (
+            f"Updated assignment (@{lane_key}, {profile.name}{ws_note}):\n"
+            f"{goal_text}\n"
+            f"{scope_note}"
+            + (f"\nScratch directory: {scratch_dir}" if scratch_dir else "")
+            + (f"\nChecks: {cmd_hdr}" if cmd_hdr else "")
+        )
         wres = wake_teammate(
             root_swarm_id,
             scope_id,
@@ -3069,7 +3144,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
 def _resolve_target(conn: Any, scope_id: str, target: str) -> dict[str, Any]:
     """Resolve target (step_id, child_session, role_name, lane_key) in a scope."""
-    ref = (target or "").strip()
+    ref = (target or "").strip().lstrip("@").strip()
     if not ref:
         raise ValueError("target is required")
 
@@ -3406,8 +3481,7 @@ def wake_member(
         if timed_out and consec_timeouts >= 1:
             out["consecutive_timeouts"] = consec_timeouts
             out["hint"] = (
-                "Stop polling hive_wake(wait); end your turn cleanly at $0 tokens and you will auto-wake "
-                "on teammate submissions/@mentions."
+                "End your turn cleanly to wait for teammates; you will automatically wake when updates arrive."
             )
         return out
 
@@ -3777,12 +3851,12 @@ def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
     done = sum(1 for s in steps if s.get("status") == "done")
     total = len(steps)
     failed = [s.get("name") or s.get("step_id") for s in steps if s.get("status") in ("failed", "waiting")]
-    goal = _clip(str(_json_loads(scope.get("vision_anchor_json"), {}).get("goal") or ""), 180)
-    parts = [f"Scope {scope['scope_id']} (tier {scope.get('tier','B')}): {done}/{total} steps done."]
+    goal = _clip(str(_json_loads(scope.get("vision_anchor_json"), {}).get("goal") or ""), 240)
+    parts = [f"Completed {done}/{total} tasks."]
     if goal:
         parts.append(f"Goal: {goal}")
     if failed:
-        parts.append(f"Attention: {', '.join(str(x) for x in failed[:4])}")
+        parts.append(f"Needs attention: {', '.join(str(x) for x in failed[:4])}")
     return _clip(" ".join(parts), SCOPE_DIGEST_MAX_CHARS)
 
 
@@ -4213,6 +4287,55 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     attempt_hint=target_attempt,
                 )
 
+    # 2b. Unblock any pending queued steps whose dependencies are now satisfied
+    if status in ("done", "skipped") and scope.get("state") == "open" and not scope.get("closed_ts"):
+        pending_steps = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? AND status = 'pending' "
+            "AND (child_session IS NULL OR child_session = '') ORDER BY step_id ASC",
+            (scope_id,),
+        ).fetchall()
+        if pending_steps:
+            all_st_rows = conn.execute(
+                "SELECT step_id, status FROM steps WHERE scope_id = ?",
+                (scope_id,),
+            ).fetchall()
+            st_by_id = {int(r["step_id"]): str(r["status"] or "").lower() for r in all_st_rows}
+            ready_names: list[str] = []
+            for ps_row in pending_steps:
+                ps = dict(ps_row)
+                ps_deps = _json_loads(ps.get("depends_on_json"), [])
+                if not ps_deps:
+                    continue
+                if all(st_by_id.get(int(d)) in ("done", "skipped") for d in ps_deps):
+                    ps_pkt = _json_loads(ps.get("work_packet_json"), {})
+                    if ps_pkt.get("auto_spawn_on_ready"):
+                        if ctx is not None:
+                            sp_res = spawn_step(ctx, conn, scope_id, int(ps["step_id"]))
+                            if isinstance(sp_res, dict) and sp_res.get("launched"):
+                                continue
+                        ps_name = str(ps.get("lane_key") or ps.get("name") or ps["step_id"])
+                        ready_names.append(f"@{ps_name}")
+            if ready_names:
+                coord_r = conn.execute(
+                    "SELECT role_name, child_session FROM roster "
+                    "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+                    "ORDER BY started_ts ASC LIMIT 1",
+                    (scope_id,),
+                ).fetchone()
+                wake_target = str(coord_r["child_session"]) if coord_r is not None else str(scope.get("owner_session") or "")
+                wake_label = str(coord_r["role_name"] or "coordinator") if coord_r is not None else ("coordinator" if scope.get("parent_scope_id") else "primary")
+                if wake_target and wake_target != str(step.get("child_session") or ""):
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        wake_target,
+                        f"@{wake_label} Prerequisites completed; {', '.join(ready_names)} is now ready to start.",
+                        ctx=ctx,
+                        audience="coordinator" if (coord_r is not None or scope.get("parent_scope_id")) else "primary",
+                        by_session=str(step.get("child_session") or ""),
+                    )
+
     # 3. Check if all steps in scope are terminal (done/skipped) using atomic CAS helpers
     steps = _steps_in_scope(conn, scope_id)
     open_steps = [s for s in steps if s.get("status") not in ("done", "skipped")]
@@ -4220,8 +4343,19 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
         worker_steps = [
             s for s in steps if not is_coordinator_role(s.get("role_profile"))
         ]
-        if worker_steps and all(
-            str(s.get("status") or "").lower() in ("done", "skipped", "failed") for s in worker_steps
+        st_lookup = {int(s["step_id"]): str(s.get("status") or "").lower() for s in steps}
+        no_live_workers = not any(
+            str(s.get("status") or "").lower() in ("active", "waiting")
+            for s in worker_steps
+        )
+        all_pending_blocked = all(
+            any(st_lookup.get(int(d)) in ("failed", "blocked") for d in (_json_loads(s.get("depends_on_json"), []) or []))
+            for s in worker_steps
+            if str(s.get("status") or "").lower() == "pending" and not s.get("child_session")
+        )
+        if worker_steps and no_live_workers and (
+            all(str(s.get("status") or "").lower() in ("done", "skipped", "failed", "blocked") for s in worker_steps)
+            or (all_pending_blocked and any(str(s.get("status") or "").lower() in ("failed", "blocked") for s in worker_steps))
         ):
             coord_row = conn.execute(
                 "SELECT role_name, child_session, state FROM roster "
@@ -4238,7 +4372,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                         str(scope.get("root_swarm_id") or scope_id),
                         scope_id,
                         coord_cs,
-                        f"@{cname} All worker steps are now terminal; please verify, retire finished teammates, and submit final [done] to @primary.",
+                        f"@{cname} All teammate tasks have finished. Review or verify the results, retire finished teammates, and submit your final summary to @primary.",
                         ctx=ctx,
                         audience="coordinator",
                         by_session=str(step.get("child_session") or ""),
@@ -4253,7 +4387,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                         str(scope.get("root_swarm_id") or scope_id),
                         scope_id,
                         owner_cs,
-                        f"@{olabel} All worker steps are now terminal in {scope_id}; please review deliverables and close scope when complete.",
+                        f"@{olabel} All teammate tasks have finished. Review the deliverables and close the swarm when ready.",
                         ctx=ctx,
                         audience=olabel,
                         by_session=str(step.get("child_session") or ""),
@@ -4343,7 +4477,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             str(scope.get("root_swarm_id") or scope_id),
             str(target_scope),
             str(scope.get("owner_session") or ""),
-            f"[swarm-notice scope={scope_id} kind=scope_ready] [Scope Ready] {digest}",
+            f"<!-- swarm scope={scope_id} kind=scope_ready -->\nTeam update: {digest}",
             ctx=ctx,
             audience="primary" if not scope.get("parent_scope_id") else "coordinator",
         )

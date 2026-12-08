@@ -1,4 +1,4 @@
-"""Google-Swarm-style deterministic anti-stall monitor ($0 LLM cost while healthy)."""
+"""Google-Swarm-style deterministic anti-stall monitor (zero LLM overhead while healthy)."""
 from __future__ import annotations
 
 import collections
@@ -461,10 +461,10 @@ def _has_busy_child_scope(
 
 def _step_summary_text(scope: dict[str, Any], steps: list[dict[str, Any]]) -> str:
     done_n = sum(1 for s in steps if s.get("status") == "done")
-    parts = [f"#{s['step_id']} {s.get('name') or s.get('role_profile') or 'step'}[{s.get('status')}]" for s in steps[:6]]
+    parts = [f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in steps[:6]]
     if len(steps) > 6:
         parts.append(f"+{len(steps) - 6} more")
-    return f"Scope {scope['scope_id']}: {done_n}/{len(steps)} steps done ({', '.join(parts)})"
+    return f"{done_n}/{len(steps)} tasks complete ({', '.join(parts)})"
 
 
 def _send_nudge_action(
@@ -561,7 +561,7 @@ def _dispatch_with_ladder(
             # Root primary already exhausted budget 2 without progress -> emit ONE human escalation and park hands-off.
             b = _bus()
             if not b.scope_has_open_human_escalation(conn, scope_id):
-                q = f"[Watchdog Pause] Scope {scope_id} remained stalled ({rule}) after automated nudges across all tiers. Owner guidance needed."
+                q = "[Watchdog Pause] The team stopped making progress after automated nudges across all levels. User guidance is needed to continue."
                 esc = b.escalation_open(conn, scope_id, asked_by=root_owner, question=q, audience="human")
                 esc_mid = int(esc.get("message_id") or 0)
                 if root_owner:
@@ -573,7 +573,7 @@ def _dispatch_with_ladder(
                         target_scope_id=root_id,
                         tier="primary",
                         rule=f"{rule}_human_pause",
-                        message=f"[Watchdog Pause msg_id={esc_mid}] {q} Respond to owner or resume via hive_spawn / hive_post(steer).",
+                        message=f"[Watchdog Pause] (id={esc_mid}) Automated nudges stalled without progress. Check with the user or resume the team via hive_spawn / hive_post.",
                         ctx=ctx,
                         ticket=0,
                     )
@@ -747,8 +747,8 @@ def _run_scope(
             for st in b.step_list(conn, scope_id):
                 if st.get("status") == "active" and str(st.get("child_session") or "") in ids_set:
                     sid_i = int(st["step_id"])
-                    if b.step_mark_failed_if_active(conn, scope_id, sid_i, reason=f"watchdog zombie ({z_reason})"):
-                        r_res = retry_fn(conn, scope_id, sid_i, f"watchdog zombie @{role_label} ({z_reason})")
+                    if b.step_mark_failed_if_active(conn, scope_id, sid_i, reason="teammate exited unexpectedly"):
+                        r_res = retry_fn(conn, scope_id, sid_i, f"@{role_label} exited before submitting")
                         recovered_steps.append({"step_id": sid_i, "retry": r_res})
 
             # Refresh steps/epoch after zombie recovery and wake ONE single unsticker.
@@ -758,8 +758,10 @@ def _run_scope(
             u_target, u_scope, u_tier = _resolve_unsticker_target(conn, scope, root_scope, exclude=zombie_sids)
             if u_target:
                 msg = (
-                    f"[Watchdog: Recovered Zombie] @{role_label} ({cs}) died/stalled ({z_reason}); "
-                    f"claims released, roster parked, steps={len(recovered_steps)} recovered."
+                    f"@{role_label} stopped unexpectedly; active file locks were released "
+                    f"and {len(recovered_steps)} active task(s) reset for retry or reassignment."
+                    if recovered_steps
+                    else f"@{role_label} stopped unexpectedly; active file locks were released."
                 )
                 act, blocked = _dispatch_with_ladder(
                     conn, scope, root_scope, epoch,
@@ -822,7 +824,7 @@ def _run_scope(
             continue
         is_mgr_role = str(m.get("role_profile") or st.get("role_profile") or "").lower() in ("coordinator", "lead")
         if is_mgr_role and has_open_worker_work:
-            # Coordinator is intentionally parked at $0 waiting on active worker steps / child scopes.
+            # Coordinator is intentionally parked waiting on active worker steps / child scopes.
             continue
         cs = str(m["child_session"])
         if _session_is_live(scope_id, m, cs, rt, act_map, now_ts) or _has_queued_or_cooldown(scope_id, m, cs, rt):
@@ -832,18 +834,19 @@ def _run_scope(
             continue
         st_id = int(st["step_id"])
         role_label = str(m.get("role_name") or st.get("name") or cs[-8:])
+        task_label = str(st.get("name") or role_label)
         tier0 = "coordinator" if is_mgr_role else "worker"
         msg = (
-            f"[Watchdog: Mid-Step Resume] @{role_label}: step #{st_id} ({st.get('name') or ''}) is still active "
-            "after your last turn ended. Finish remaining work or call hive_submit / hive_escalate."
+            f"@{role_label}: your task ({task_label}) is still active after your previous turn ended. "
+            "Finish remaining work and call hive_submit, or ask for help via hive_post(decision=True)."
         )
         act, blocked = _dispatch_with_ladder(
             conn, scope, root_scope, epoch,
             initial_target=cs, initial_scope_id=scope_id, initial_tier=tier0,
             rule="parked_active_step",
             message=msg,
-            escalated_message_fn=lambda _t, _tr, rl=role_label, sid_i=st_id: (
-                f"[Watchdog Escalation] @{rl} failed to resume active step #{sid_i} after retries; intervene or reassign."
+            escalated_message_fn=lambda _t, _tr, rl=role_label, tl=task_label: (
+                f"@{rl} has not resumed active work ({tl}) after repeated nudges; check in or reassign."
             ),
             now_ts=now_ts, ctx=ctx, step_id=st_id,
         )
@@ -888,22 +891,20 @@ def _run_scope(
         role_label = str(m.get("role_name") or cs[-8:])
         tier0 = "coordinator" if str(m.get("role_profile") or "").lower() in ("coordinator", "lead") else "worker"
         if pw_ready:
-            msg = f"[Watchdog: Pending Wake] @{role_label}: replaying interrupted pending wake for scope {scope_id}."
+            msg = f"@{role_label}: resuming your interrupted turn."
             tick = 0
         else:
             newest = direct_unread[-1]
             tick = int(newest.get("id") or 0)
-            msg = (
-                f"[Watchdog: Unread Direct Message #{tick}] @{role_label}: unread direct message from "
-                f"{newest.get('sender_name') or 'peer'}: {str(newest.get('body') or '')[:220]}"
-            )
+            sender_lbl = str(newest.get("sender_name") or "a teammate")
+            msg = f"@{role_label}: you have an unread message from {sender_lbl}: {str(newest.get('body') or '')[:220]}"
         act, blocked = _dispatch_with_ladder(
             conn, scope, root_scope, epoch,
             initial_target=cs, initial_scope_id=scope_id, initial_tier=tier0,
             rule="pending_wake_or_unread_mention",
             message=msg,
             escalated_message_fn=lambda _t, _tr, rl=role_label: (
-                f"[Watchdog Escalation] @{rl} failed to process pending wake / direct mention; intervene."
+                f"@{rl} has not responded to pending updates after repeated nudges; please check in."
             ),
             now_ts=now_ts, ctx=ctx, ticket=tick, use_replay=pw_ready,
         )
@@ -968,7 +969,9 @@ def _run_scope(
                 continue
             t_tier = "primary" if holder == root_owner else "coordinator"
         q_txt = str(esc.get("question") or "")[:200]
-        msg = f"[Watchdog: Stale Escalation step #{st_id}] Waiting decision: {q_txt}. Respond via hive_escalate(resolve) or hive_post(steer)."
+        asker_lbl = str(st.get("name") or "a teammate")
+        resolve_hint = f"resolves={esc_mid}" if esc_mid > 0 else "your response"
+        msg = f"A question from {asker_lbl} is waiting on a decision: {q_txt}. Reply via hive_post ({resolve_hint})."
         act, blocked = _dispatch_with_ladder(
             conn, scope, root_scope, epoch,
             initial_target=holder, initial_scope_id=t_scope, initial_tier=t_tier,
@@ -1019,7 +1022,8 @@ def _run_scope(
                 continue
         elif _is_fresh_activity(act_map.get(holder), now_ts) or holder in (rt.get("active_sessions") or ()):
             continue
-        msg = f"[Watchdog: Unresolved Decision #{mid}] {str(r['sender_name'] or 'teammate')}: {str(r['body'] or '')[:220]}"
+        sender_lbl = str(r["sender_name"] or "a teammate")
+        msg = f"Unresolved decision from {sender_lbl}: {str(r['body'] or '')[:220]} (reply via hive_post with resolves={mid})."
         act, blocked = _dispatch_with_ladder(
             conn, scope, root_scope, epoch,
             initial_target=holder, initial_scope_id=t_scope, initial_tier=t_tier,
@@ -1054,12 +1058,12 @@ def _run_scope(
         if not any_worker_busy and not owner_busy and last_act < now_ts - ALL_PARKED_STALE_S:
             non_skipped = [s for s in steps if s.get("status") != "skipped"]
             all_done = bool(steps) and all(s.get("status") == "done" for s in non_skipped)
-            stranded = [s for s in steps if s.get("status") in ("pending", "active", "waiting", "failed")]
+            stranded = [s for s in steps if s.get("status") in ("pending", "active", "waiting", "failed", "blocked")]
             u_target, u_scope, u_tier = _resolve_unsticker_target(conn, scope, root_scope)
             if u_target:
                 if all_done:
                     summary = _step_summary_text(scope, steps)
-                    msg = f"[Watchdog: Scope Ready] {summary}. Verify/close scope cleanly or assign follow-up work."
+                    msg = f"The team finished all tasks ({summary}). Review the work, update the user, and close the swarm when ready."
                     act, _ = _dispatch_with_ladder(
                         conn, scope, root_scope, epoch,
                         initial_target=u_target, initial_scope_id=u_scope, initial_tier=u_tier,
@@ -1071,10 +1075,10 @@ def _run_scope(
                         actions.append(act)
                 elif stranded or not steps:
                     if stranded:
-                        st_brief = ", ".join(f"#{s['step_id']}({s.get('status')})" for s in stranded[:6])
-                        msg = f"[Watchdog: Open Scope Stalled] Scope {scope_id} has 0 live workers and stranded steps: {st_brief}."
+                        st_brief = ", ".join(f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in stranded[:6])
+                        msg = f"No teammates are currently active, and these tasks still need attention: {st_brief}."
                     else:
-                        msg = f"[Watchdog: Open Scope Idle] Scope {scope_id} is open with 0 live workers and no steps planned."
+                        msg = "The team is idle with no active teammates or pending tasks. Assign follow-up work or close the swarm."
                     act, _ = _dispatch_with_ladder(
                         conn, scope, root_scope, epoch,
                         initial_target=u_target, initial_scope_id=u_scope, initial_tier=u_tier,

@@ -289,15 +289,23 @@ def test_closed_scope_scope_ready_notice_blocked_at_zero_api_calls(optin_env):
 
 
 def test_schemas_and_skills_enforce_strict_opt_in_copy():
+    # Tool schemas remain calm (zero OPT-IN ONLY panic inside tool_describe while runtime gates opt-in)
     for schema in (schemas.HIVE_SCOPE, schemas.HIVE_SPAWN):
         desc = schema["description"].lower()
-        assert "opt-in only" in desc
-        assert "never" in desc and "unprompted" in desc
+        assert "opt-in only" not in desc
+        assert "never unprompted" not in desc
 
-    for rel in ("packages/plugin/skills/swarm/SKILL.md", "packages/plugin/skills/swarm-cooperation/SKILL.md"):
-        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        head = "\n".join(txt.splitlines()[:15]).lower()
-        assert "opt-in only" in head, rel
-        assert "never" in head and "unprompted" in head, rel
-        assert "on every multi-file project" not in txt.lower(), rel
-        assert "single-file / trivial edit" not in txt.lower(), rel
+    manifest_txt = (REPO_ROOT / "packages" / "plugin" / "plugin.yaml").read_text(encoding="utf-8").lower()
+    assert "dormant unless /swarm" in manifest_txt
+
+    swarm_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    swarm_head = "\n".join(swarm_txt.splitlines()[:12]).lower()
+    assert "only launch a swarm when the user invokes `/swarm`" in swarm_head
+    assert "keep dormant" in swarm_head
+    assert "on every multi-file project" not in swarm_txt.lower()
+    assert "single-file / trivial edit" not in swarm_txt.lower()
+
+    coop_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    assert "opt-in law" not in coop_txt.lower()
+    assert "primary iron wall" not in coop_txt.lower()
+    assert "on every multi-file project" not in coop_txt.lower()

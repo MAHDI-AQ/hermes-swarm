@@ -73,17 +73,15 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
     ctx = FakePluginContext(config={"claims_enforce": "refuse", "max_members": 4})
     init.register(ctx)
 
-    # Verify registration counts
+    # Verify registration counts (5 flat v9.0 public tools; legacy tools stay callable on tools.LEGACY_TOOL_HANDLERS)
     assert {t["name"] for t in ctx.tools} == {
         "hive_submit",
-        "hive_escalate",
         "hive_inbox",
         "hive_post",
-        "hive_claim",
         "hive_scope",
         "hive_spawn",
-        "hive_wake",
     }
+    assert set(tools.LEGACY_TOOL_HANDLERS) == {"hive_wake", "hive_claim", "hive_escalate"}
     assert len(ctx.hooks) == 18
     assert "swarm-status" in ctx.commands
     assert "swarm" not in ctx.commands
@@ -94,6 +92,16 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
     cmd_out = ctx.commands["swarm-status"]["fn"]("status")
     assert "swarm" in cmd_out.lower()
     assert not bus.db_path().endswith("missing")
+
+    # Simulate user invoking /swarm before Primary opens scope
+    assert (
+        ctx.hooks["pre_llm_call"](
+            session_id=primary_sess,
+            platform="desktop",
+            user_message="/swarm Build checkout endpoint",
+        )
+        is None
+    )
 
     conn = bus.connect(db)
     try:
@@ -218,14 +226,16 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         for role in ("coordinator", "lead"):
             st = bus.step_create(conn, sid, name=f"{role}-step", role_profile=role, work_packet={"objective": f"Coordinate {role}"})
             pkt = loop_driver.compile_work_packet(conn, sid, st)
-            assert "COORDINATOR PLAYBOOK" in pkt
-            for kw in ("hive_scope", "hive_spawn", "hive_wake", "workstream", "retire"):
+            assert "coordinating this team" in pkt
+            assert "COORDINATOR PLAYBOOK" not in pkt
+            assert "hive_wake" not in pkt
+            for kw in ("hive_scope", "hive_spawn", "hive_post", "workstream", "retire"):
                 assert kw in pkt
             assert len(pkt) // 4 <= 1200
 
         st_br = bus.step_create(conn, sid, name="env-briefer", role_profile="briefer", work_packet={"objective": "Scout repo"})
         br_pkt = loop_driver.compile_work_packet(conn, sid, st_br)
-        assert "context_pack" in br_pkt and "findings/pointers" in br_pkt.lower()
+        assert "read-only" in br_pkt.lower() and "hive_submit" in br_pkt
         assert len(br_pkt) // 4 <= 1200
 
         st_leaf = bus.step_create(conn, sid, name="leaf-step", role_profile="coder", work_packet={"objective": "Write x.py"})
@@ -234,13 +244,14 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         assert "hive_scope" not in leaf_pkt and "hive_spawn" not in leaf_pkt
         assert len(leaf_pkt) // 4 <= 1200
 
-        # Root vs subagent prompt section (v7.2.1 strict opt-in: empty unless session owns/belongs to open sw-* scope)
+        # Root vs subagent prompt section (v9 strict opt-in: empty unless session owns/belongs to open sw-* scope)
         assert init._system_prompt_section({"platform": "desktop"}) == ""
         assert init._system_prompt_section({"platform": "desktop", "session_id": "innocent_no_swarm"}) == ""
         root_sec = init._system_prompt_section({"platform": "desktop", "session_id": "sess_primary_prompts"})
         assert root_sec and len(root_sec) <= 1200
-        assert "primary" in root_sec.lower() and "@coordinator" in root_sec.lower() and "@briefer" in root_sec.lower()
-        assert "end your turn cleanly" in root_sec.lower()
+        assert "@coordinator" in root_sec.lower()
+        assert "end your turn" in root_sec.lower()
+        assert "hive_scope(action='close')" in root_sec
         assert not re.search(r"\b(?:CEO|CTO)\b", root_sec)
         assert init._system_prompt_section({"platform": "subagent", "session_id": "sess_primary_prompts"}) == ""
 
@@ -324,7 +335,15 @@ def test_swarm_command_and_notify_parent_route_via_session_key(tmp_path, monkeyp
         monkeypatch.setenv("HERMES_SESSION_ID", "local-env")
         monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:local:dm:local-env")
 
-        # 3. hive_scope(open) persists owner_route_key from HERMES_SESSION_KEY; /swarm-status status resolves via HERMES_SESSION_ID
+        # 3. Opted-in hive_scope(open) persists owner_route_key from HERMES_SESSION_KEY; /swarm-status status resolves via HERMES_SESSION_ID
+        assert (
+            ctx.hooks["pre_llm_call"](
+                session_id="local-env",
+                platform="desktop",
+                user_message="/swarm Env wave",
+            )
+            is None
+        )
         opened = json.loads(
             tools.hive_scope(
                 {"action": "open", "tier": "B", "goal": "Env wave"},
@@ -337,7 +356,7 @@ def test_swarm_command_and_notify_parent_route_via_session_key(tmp_path, monkeyp
 
         status_out = handler("status")
         assert opened["scope_id"] in status_out
-        assert "tier B" in status_out and "open" in status_out
+        assert "open" in status_out and "tier" not in status_out.lower()
 
         # 4. _notify_parent prefers loop_spec.owner_route_key and falls back to owner_session when absent
         prev_len = len(ctx.injected)

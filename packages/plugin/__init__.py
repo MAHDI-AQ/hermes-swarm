@@ -1,6 +1,6 @@
-"""hermes-swarm v8.0: hooks, role/claim/verify gates, telemetry, event bridge, and runtime wiring.
+"""hermes-swarm v9.0: hooks, role/claim/verify gates, telemetry, event bridge, and runtime wiring.
 
-Wires the 8 flat ``hive_*`` tools across ``swarm-leaf`` / ``swarm-collab`` /
+Wires the 5 flat ``hive_*`` tools across ``swarm-leaf`` / ``swarm-collab`` /
 ``swarm-manage``, registers the KV-cache-safe system prompt section (empty for
 subagent leaves and non-swarm sessions), registers the ``hermes-swarm``
 ``DelegationProvider``, exposes ``LIVE_TELEMETRY`` / ``get_live_telemetry(root_swarm_id)``
@@ -12,9 +12,9 @@ gates via Hermes lifecycle hooks:
    wake, step/reservation policy preservation, and ``allowed_paths`` claims.
 2. ``subagent_stop`` — flush pending evidence, exact-once steer ticket drain,
    closing/closed guard, persistent ``waiting``/``error`` park with claim
-   release + unread tail-drain wake, and ``ephemeral=1`` retire.
+   release + unread tail-drain wake, and ``ephemeral`` cleanup.
 3. ``pre_tool_call`` — ``tool_call`` envelope repair + single-count telemetry,
-   loop-entropy circuit breaker, Layer-3 opt-in guard, Primary Iron Wall,
+   loop-entropy circuit breaker, opt-in guard, active-team Primary guard,
    table-driven ``policies.resolve_effective_write_policy`` write/shell/glob
    enforcement, and write-only prefix claim conflicts (skipping ``hive_*``).
 4. ``transform_terminal_output`` — capture true subprocess ``returncode`` in RAM
@@ -22,8 +22,8 @@ gates via Hermes lifecycle hooks:
 5. ``post_tool_call`` — correlate terminal exit codes, reject spoof commands,
    record ``git_tree_sha``-bound evidence per turn/attempt, invalidate evidence
    on writes/mutating shell, and update circuit breaker failure streaks.
-6. ``pre_verify`` — enforce current-tree evidence (when required by role or
-   ``acceptance_cmd``) and ``hive_submit`` on mutating turns.
+6. ``pre_verify`` — enforce current-tree evidence (when required by role)
+   and ``hive_submit`` on mutating turns.
 7. ``pre_llm_call`` — 100% KV-cache safe (zero DB writes on normal turns):
    stale notice veto, root-owner rebind + restart pending-wake replay, and
    1-shot compaction recovery merged cleanly with pending ``steer`` digests.
@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "8.2.2"
+VERSION = "9.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -146,12 +146,25 @@ _PRIMARY_QA_SHELL_RE = re.compile(
     r"python(?:\d+(?:\.\d+)*)?\s+(?:-m\s+(?:pytest|unittest|http\.server|pip)\b|[^\s;|&]*\.py\b))",
     re.IGNORECASE,
 )
-_COORDINATOR_SLEEP_RE = re.compile(r"(?:^|[\s;|&(])(?:sleep\s+\d+|Start-Sleep\b)", re.IGNORECASE)
+_COORDINATOR_SLEEP_RE = re.compile(r"(?:^|[\s;|&({])(?:sleep\s+\d+|Start-Sleep\b)", re.IGNORECASE)
+_SLEEP_LOOP_HEADER_RE = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:while|until|for\s+(?:[A-Za-z_]\w*\s+in\b|\(\()|foreach\b)",
+    re.IGNORECASE,
+)
+_SLEEP_TOKEN_RE = re.compile(
+    r"(?:^|[\s;|&({])(?:sleep\s+(?P<posix>\d+(?:\.\d+)?)\s*(?P<punit>[smhd])?|Start-Sleep(?:\s+(?P<pflag>-Seconds|-s|-Milliseconds|-m))?\s+(?P<ps>\d+(?:\.\d+)?))",
+    re.IGNORECASE,
+)
+_SLEEP_TRIVIAL_TAIL_RE = re.compile(
+    r"^(?:sleep\b.*|Start-Sleep\b.*|true|:|echo\b.*|\)|done|fi|}|&|\s)*$",
+    re.IGNORECASE,
+)
 _TEST_CMD_RE = re.compile(
     r"(?:^|[\s;|&(])(?:pytest|py\.test|unittest|vitest|jest|mocha|playwright|"
     r"node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test)\b",
     re.IGNORECASE,
 )
+_SWARM_HTML_NOTICE_RE = re.compile(r"^<!--\s*swarm\s+([^>]+?)\s*-->", re.IGNORECASE)
 _SWARM_NOTICE_KV_RE = re.compile(r"^\[swarm-notice\s+([^\]]+)\]", re.IGNORECASE)
 _ESC_NOTICE_RE = re.compile(r"^\[Escalation\s+step=(\d+)\s+#(\d+)\]", re.IGNORECASE)
 _SENDER_NOTICE_RE = re.compile(r"^\[[A-Za-z0-9_.:@-]{1,40}\s+#(\d+)\]")
@@ -179,9 +192,8 @@ _OPT_IN_LAUNCH_RE = re.compile(
     re.IGNORECASE,
 )
 _OPT_IN_BLOCK_MSG = (
-    "[swarm] Blocked unprompted swarm launch: the user did not invoke /swarm or explicitly ask for a swarm "
-    "in this session. Answer the user directly using your normal tools (or delegate_task if requested) and "
-    "never start a swarm unprompted."
+    "[swarm] Blocked unprompted swarm launch: the user did not invoke /swarm or ask for a swarm "
+    "in this session. Answer directly with your normal tools (or delegate_task if requested)."
 )
 _TOUCH_DEBOUNCE_SECONDS = 30.0
 _GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
@@ -262,6 +274,58 @@ _PY_SHUTIL_FIRST_MUT = frozenset({"rmtree", "chown"})
 _PY_ARCHIVE_OPENERS = frozenset({"ZipFile", "zipfile.ZipFile", "tarfile.open", "gzip.open", "bz2.open", "lzma.open"})
 _PY_SUBPROCESS_CALLS = frozenset({"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"})
 _PY_SQL_EXEC_METHODS = frozenset({"execute", "executemany", "executescript"})
+_V4A_PATCH_PATH_RE = re.compile(
+    r"^\*{3}\s+(?:Update File|Add File|Delete File|Move to)\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_PY_DYNAMIC_MUT_ATTRS = frozenset(
+    {
+        "open",
+        "write",
+        "write_text",
+        "write_bytes",
+        "unlink",
+        "remove",
+        "rmdir",
+        "mkdir",
+        "makedirs",
+        "rename",
+        "renames",
+        "replace",
+        "chmod",
+        "chown",
+        "lchown",
+        "truncate",
+        "system",
+        "popen",
+        "fdopen",
+        "move",
+        "copy",
+        "copy2",
+        "copyfile",
+        "copytree",
+        "rmtree",
+        "make_archive",
+        "unpack_archive",
+        "execute",
+        "executemany",
+        "executescript",
+        "run",
+        "Popen",
+        "call",
+        "check_call",
+        "check_output",
+        "__import__",
+        "import_module",
+        "eval",
+        "exec",
+        "symlink",
+        "symlink_to",
+        "link",
+        "hardlink_to",
+        "touch",
+    }
+)
 
 _SPOOF_PREFIX_RE = re.compile(r"^\s*(?:echo|printf|write-output|true|:)(?:\s|$)", re.IGNORECASE)
 _SPOOF_FRAGMENT_RE = re.compile(
@@ -360,7 +424,7 @@ def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
         return False
     if _SWARM_STATUS_CMD_RE.match(raw):
         return False
-    if raw.startswith("[swarm] Start an autonomous"):
+    if raw.startswith(("Start a persistent-teammate swarm for ", "[swarm] Start an autonomous")):
         return True
     if _SKILL_SWARM_INVOKED_RE.search(raw):
         return True
@@ -543,7 +607,7 @@ def is_swarm_opt_in_allowed(
     session_id: str,
     args: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
-    """Enforce Layer-3 opt-in gate: block unprompted hive_scope(open) in live non-opted-in sessions."""
+    """Enforce Layer-3 opt-in gate: require explicit opt-in or existing open explicit swarm ownership/membership."""
     payload = _args_dict(args)
     if str(payload.get("parent_scope_id") or "").strip():
         return True, ""
@@ -551,10 +615,16 @@ def is_swarm_opt_in_allowed(
     if not sid:
         return True, ""
     with _OPT_IN_LOCK:
-        is_live = sid in _LIVE_LLM_SESSIONS
         opted_in = sid in _SWARM_OPT_IN_SESSIONS
-    if not is_live or opted_in:
+    if opted_in:
         return True, ""
+    if _open is _DEFAULT_OPEN:
+        try:
+            db_file = _db_path()
+        except Exception:
+            return False, _OPT_IN_BLOCK_MSG
+        if not db_file or _db_missing_for_default_open(db_file):
+            return False, _OPT_IN_BLOCK_MSG
     conn, must_close = _open_unpooled()
     if conn is not None:
         try:
@@ -973,6 +1043,8 @@ def _classify_tool_activity(tool_name: str, args: Any) -> tuple[str, str, str]:
         return "run", (f"Running {short}" if short else "Running command"), short
     if tlow == "hive_post":
         to = str(payload.get("to") or "").strip().lstrip("@")[:24]
+        if payload.get("decision") or str(payload.get("kind") or "").strip().lower() == "need_decision":
+            return "escalate", (f"Asking @{to}" if to else "Raising decision"), to
         return "post", (f"Posting to @{to}" if to else "Posting update"), to
     if tlow == "hive_wake":
         act = str(payload.get("action") or "wake").strip().lower()
@@ -981,13 +1053,19 @@ def _classify_tool_activity(tool_name: str, args: Any) -> tuple[str, str, str]:
             return "wait", "Waiting on board", to
         return "post", (f"Waking @{to}" if to else "Waking teammate"), to
     if tlow == "hive_spawn":
-        who = str(payload.get("name") or payload.get("role_profile") or "").strip().lstrip("@")[:24]
+        who = str(payload.get("name") or payload.get("role") or payload.get("role_profile") or "").strip().lstrip("@")[:24]
         return "spawn", (f"Spawning @{who}" if who else "Spawning teammate"), who
     if tlow == "hive_submit":
-        return "submit", "Submitting step", str(payload.get("status") or "")
+        return "submit", "Submitting step", str(payload.get("outcome") or payload.get("status") or "")
     if tlow == "hive_escalate":
         return "escalate", "Escalating", str(payload.get("to") or payload.get("action") or "")
-    if tlow in ("hive_inbox", "hive_scope", "hive_claim"):
+    if tlow == "hive_scope":
+        act = str(payload.get("action") or "status").strip().lower()
+        target = str(payload.get("target") or "").strip().lstrip("@")[:24]
+        if act in ("retire", "cancel") and target:
+            return "coord", f"{act.capitalize()} @{target}", target
+        return "coord", f"Scope {act}", target
+    if tlow in ("hive_inbox", "hive_claim"):
         return "coord", f"Checking {tlow}", ""
     return "tool", f"Running {tname}"[:48], tname
 
@@ -1309,6 +1387,22 @@ def _hermes_home_dir() -> Path:
     raw = str(os.environ.get("HERMES_HOME") or "").strip()
     if raw:
         return Path(raw).expanduser()
+    try:
+        import hermes_constants  # type: ignore[import-not-found]
+
+        get_home = getattr(hermes_constants, "get_hermes_home", None)
+        if callable(get_home):
+            hc_home = Path(get_home()).expanduser()
+            if str(hc_home):
+                return hc_home
+    except Exception:
+        pass
+    if os.name == "nt":
+        la = str(os.environ.get("LOCALAPPDATA") or "").strip()
+        if la:
+            cand = Path(la) / "hermes"
+            if cand.exists():
+                return cand
     return Path.home() / ".hermes"
 
 
@@ -1638,6 +1732,15 @@ def _write_targets(tool_name: str, args: Any) -> list[str]:
         for edit in edits:
             if isinstance(edit, dict) and isinstance(edit.get("file_path"), str) and edit["file_path"].strip():
                 out.append(edit["file_path"].strip())
+    for patch_key in ("patch", "diff"):
+        raw_patch = payload.get(patch_key)
+        if isinstance(raw_patch, str) and raw_patch.strip():
+            for line in raw_patch.splitlines():
+                m_v4a = _V4A_PATCH_PATH_RE.match(line.strip())
+                if m_v4a:
+                    cand = m_v4a.group(1).strip().strip("'\"")
+                    if cand and not _NULL_REDIR_RE.match(cand):
+                        out.append(cand)
     return list(dict.fromkeys(out))
 
 
@@ -1781,12 +1884,19 @@ def _is_mutating_terminal(args: Any) -> bool:
     skel = analyzed["skeleton"]
     if any(pat.search(skel) for pat in _MUTATING_SHELL_PATTERNS):
         return True
-    inline_blob = "\n".join([*analyzed["quoted_literals"], *analyzed["heredoc_bodies"], skel])
+    inline_chunks = [*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]]
+    inline_blob = "\n".join([*inline_chunks, skel])
     if _PYTHON_INLINE_RE.search(skel):
         if _PY_WRITE_OPEN_RE.search(inline_blob):
             return True
         low = inline_blob.lower()
-        return any(ind in low for ind in _PYTHON_MUTATION_INDICATORS)
+        if any(ind in low for ind in _PYTHON_MUTATION_INDICATORS):
+            return True
+        for chunk in inline_chunks:
+            sub_mut, _ = _inspect_execute_code(chunk)
+            if sub_mut:
+                return True
+        return False
     if _NODE_INLINE_RE.search(skel):
         low = inline_blob.lower()
         return any(ind in low for ind in _JS_MUTATION_INDICATORS)
@@ -1797,7 +1907,14 @@ def _terminal_target_paths(args: Any) -> list[str]:
     cmd = _terminal_command(args)
     if not cmd:
         return []
-    return list(_analyze_shell(cmd)["targets"])
+    analyzed = _analyze_shell(cmd)
+    targets = list(analyzed["targets"])
+    if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
+        for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+            sub_mut, sub_targets = _inspect_execute_code(chunk)
+            if sub_mut and sub_targets:
+                targets.extend(sub_targets)
+    return list(dict.fromkeys(targets))
 
 
 def _ast_collect_env(tree: ast.AST) -> tuple[dict[str, str], dict[str, str], dict[str, ast.AST]]:
@@ -1819,24 +1936,66 @@ def _ast_collect_env(tree: ast.AST) -> tuple[dict[str, str], dict[str, str], dic
     return mod_aliases, sym_aliases, bindings
 
 
-def _ast_qual_name(node: ast.AST | None, mod_aliases: dict[str, str], sym_aliases: dict[str, str]) -> str:
-    if node is None:
+def _ast_qual_name(
+    node: ast.AST | None,
+    mod_aliases: dict[str, str],
+    sym_aliases: dict[str, str],
+    bindings: dict[str, ast.AST] | None = None,
+    _depth: int = 0,
+    _seen: set[str] | None = None,
+) -> str:
+    if node is None or _depth > 6:
         return ""
     if isinstance(node, ast.Name):
-        resolved = sym_aliases.get(node.id, node.id)
-        if resolved in ("builtins.open",):
+        resolved = sym_aliases.get(node.id) or mod_aliases.get(node.id) or ""
+        if resolved in ("builtins.open", "__builtins__.open"):
             return "open"
-        return resolved
+        if resolved in ("builtins.getattr", "__builtins__.getattr"):
+            return "getattr"
+        if resolved in ("builtins.__import__", "__builtins__.__import__"):
+            return "__import__"
+        if resolved:
+            return resolved
+        seen = _seen or set()
+        if bindings and node.id not in seen and node.id in bindings:
+            bound = bindings[node.id]
+            if isinstance(bound, (ast.Call, ast.Attribute, ast.Name)):
+                sub_q = _ast_qual_name(bound, mod_aliases, sym_aliases, bindings, _depth + 1, seen | {node.id})
+                if sub_q:
+                    return sub_q
+        return node.id
+    if isinstance(node, ast.Call):
+        fn_q = _ast_qual_name(node.func, mod_aliases, sym_aliases, bindings, _depth + 1, _seen)
+        if fn_q == "getattr" and len(node.args) >= 2:
+            attr_s = _ast_str_value(node.args[1], bindings or {})
+            base_q = _ast_qual_name(node.args[0], mod_aliases, sym_aliases, bindings, _depth + 1, _seen)
+            if attr_s:
+                if base_q in ("builtins", "__builtins__", "__builtin__"):
+                    return "open" if attr_s == "open" else f"builtins.{attr_s}"
+                if base_q:
+                    return f"{base_q}.{attr_s}"
+                return f"<expr>.{attr_s}"
+        if fn_q in ("__import__", "importlib.import_module"):
+            mod_s = _ast_str_value(_ast_kw_or_arg(node, 0, "name"), bindings or {})
+            if mod_s:
+                return mod_s
+        return ""
     if isinstance(node, ast.Attribute):
         parts = [node.attr]
         cur = node.value
         while isinstance(cur, ast.Attribute):
             parts.append(cur.attr)
             cur = cur.value
-        if isinstance(cur, ast.Name):
-            head = sym_aliases.get(cur.id) or mod_aliases.get(cur.id) or cur.id
-            parts.append(head)
-            return ".".join(reversed(parts))
+        head = _ast_qual_name(cur, mod_aliases, sym_aliases, bindings, _depth + 1, _seen) if isinstance(cur, (ast.Name, ast.Call)) else ""
+        if head:
+            joined = f"{head}.{'.'.join(reversed(parts))}"
+            if joined in ("builtins.open", "__builtins__.open"):
+                return "open"
+            if joined in ("builtins.getattr", "__builtins__.getattr"):
+                return "getattr"
+            if joined in ("builtins.__import__", "__builtins__.__import__"):
+                return "__import__"
+            return joined
         return "<expr>." + ".".join(reversed(parts))
     return ""
 
@@ -1887,7 +2046,7 @@ def _ast_path_str(
             return left.rstrip("/\\") + "/" + right.lstrip("/\\")
         return left or right
     if isinstance(node, ast.Call):
-        q = _ast_qual_name(node.func, mod_aliases, sym_aliases)
+        q = _ast_qual_name(node.func, mod_aliases, sym_aliases, bindings)
         short = q.split(".")[-1]
         if (
             q in ("str", "os.fspath", "os.path.join", "os.path.abspath", "os.path.realpath", "os.path.normpath", "os.path.expanduser")
@@ -1915,7 +2074,7 @@ def _ast_is_path_receiver(
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         return True
     if isinstance(node, ast.Call):
-        q = _ast_qual_name(node.func, mod_aliases, sym_aliases)
+        q = _ast_qual_name(node.func, mod_aliases, sym_aliases, bindings)
         if q.split(".")[-1] in _PY_PATHLIB_CTORS:
             return True
     if isinstance(node, ast.Name):
@@ -1972,8 +2131,24 @@ def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        qual = _ast_qual_name(node.func, mod_aliases, sym_aliases)
+        qual = _ast_qual_name(node.func, mod_aliases, sym_aliases, bindings)
         short = qual.split(".")[-1]
+
+        # Dynamic dispatch escapes (subscripts like __builtins__['open'] or unresolved dynamic getattr calls)
+        if isinstance(node.func, ast.Subscript):
+            mutating = True
+            continue
+        if isinstance(node.func, ast.Call) and not qual:
+            mutating = True
+            continue
+        if qual in ("getattr", "setattr", "delattr", "importlib.import_module", "__import__"):
+            if qual in ("setattr", "delattr", "importlib.import_module", "__import__"):
+                mutating = True
+            elif len(node.args) >= 2:
+                attr_val = _ast_str_value(node.args[1], bindings)
+                if attr_val is None or attr_val in _PY_DYNAMIC_MUT_ATTRS:
+                    mutating = True
+            continue
 
         # 1. Standard / archive / db opens
         if qual in ("open", "io.open", "codecs.open"):
@@ -2081,13 +2256,39 @@ def _inspect_execute_code(code: str, *, _depth: int = 0) -> tuple[bool, list[str
                         all_const = False
                         break
                     elem_strs.append(s_el)
-                if all_const and elem_strs:
-                    cmd_str = " ".join(shlex.quote(tok) for tok in elem_strs)
-            if cmd_str is None:
-                mutating = True
-            elif _is_mutating_terminal({"command": cmd_str}):
-                mutating = True
-                targets.extend(_terminal_target_paths({"command": cmd_str}))
+                raw_elts = [_ast_str_value(el, bindings) for el in cmd_node.elts]
+                head_exe = Path(raw_elts[0]).name.lower() if raw_elts and raw_elts[0] else ""
+                is_py_head = head_exe.startswith(("python", "py")) or (
+                    bool(cmd_node.elts) and _ast_qual_name(cmd_node.elts[0], mod_aliases, sym_aliases, bindings) == "sys.executable"
+                )
+                handled_inline_py = False
+                if is_py_head and "-c" in raw_elts:
+                    c_idx = raw_elts.index("-c")
+                    if c_idx + 1 < len(cmd_node.elts):
+                        inline_py = raw_elts[c_idx + 1]
+                        if inline_py is None:
+                            mutating = True
+                            handled_inline_py = True
+                        elif _depth < 2:
+                            sub_mut, sub_targets = _inspect_execute_code(inline_py, _depth=_depth + 1)
+                            if sub_mut:
+                                mutating = True
+                                targets.extend(sub_targets)
+                            handled_inline_py = True
+                if not handled_inline_py:
+                    if all_const and elem_strs:
+                        cmd_str = " ".join(shlex.quote(tok) for tok in elem_strs)
+                    if cmd_str is None:
+                        mutating = True
+                    elif _is_mutating_terminal({"command": cmd_str}):
+                        mutating = True
+                        targets.extend(_terminal_target_paths({"command": cmd_str}))
+            else:
+                if cmd_str is None:
+                    mutating = True
+                elif _is_mutating_terminal({"command": cmd_str}):
+                    mutating = True
+                    targets.extend(_terminal_target_paths({"command": cmd_str}))
             continue
 
         # 7. Dynamic exec / eval / __import__
@@ -2734,6 +2935,14 @@ def _on_subagent_start(
     parent_sid = str(parent_session_id)
     child_sid = str(child_session_id)
     sub_id_str = str(child_subagent_id or "")
+    if _open is _DEFAULT_OPEN:
+        try:
+            db_file = _db_path()
+        except Exception:
+            db_file = ""
+        if db_file and _db_missing_for_default_open(db_file):
+            _record_live_llm_session(child_sid)
+            return
     conn, must_close = _open_unpooled()
     if conn is None:
         return
@@ -2778,6 +2987,7 @@ def _on_subagent_start(
             scope_id = _resolve_scope_for_session(conn, parent_sid, prefer_owned=True) or ""
         # Layer-1 Opt-In Isolation: NEVER auto-open a scope on vanilla delegate_task!
         if not scope_id:
+            _record_live_llm_session(child_sid)
             return
 
         declared = str(child_role or "").strip()
@@ -2829,6 +3039,7 @@ def _on_subagent_start(
                 pass
         # Never hijack an untracked vanilla delegate_task child into roster/steps!
         if not (tagged_scope or existing_member is not None or target_step_id or sub_registered or pending_placeholder):
+            _record_live_llm_session(child_sid)
             return
 
         step: dict[str, Any] | None = None
@@ -3539,9 +3750,10 @@ def _on_subagent_stop(
                             wake_fn = getattr(ld, "wake_teammate", None) if ld is not None else None
                             if should_nudge and callable(wake_fn):
                                 settle_msg = (
-                                    f"{DATA_PREFIX} All {len(non_coord_rows)} teammate step(s) have settled "
-                                    "(done/skipped/failed) while you parked. Verify deliverables and call "
-                                    "hive_submit(status='done', ...) + hive_post(to='primary', body='@primary [done] ...') to finish."
+                                    f"{DATA_PREFIX} All {len(non_coord_rows)} teammate lanes have settled "
+                                    "while you were paused. Review deliverables, retire finished teammates with "
+                                    "hive_scope(action='retire', target='@name'), and report the outcome via "
+                                    "hive_submit(outcome='done', ...) and hive_post(to='primary', message='...')."
                                 )
                                 with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
                                     wake_fn(
@@ -3631,20 +3843,54 @@ def _is_primary_disallowed_shell(cmd: str, args: Any) -> bool:
     return bool(cmd and _PRIMARY_QA_SHELL_RE.search(cmd))
 
 
-_HIVE_TOOL_NAMES = frozenset(
+def _is_coordinator_sleep_poll(cmd: str) -> bool:
+    """Allow short startup/smoke sleeps (e.g. `server & && sleep 3 && curl`); block polling loops & bare/long sleeps."""
+    text = str(cmd or "")
+    if not text or not _COORDINATOR_SLEEP_RE.search(text):
+        return False
+    if _SLEEP_LOOP_HEADER_RE.search(text):
+        return True
+    matches = list(_SLEEP_TOKEN_RE.finditer(text))
+    if not matches:
+        return True
+    unit_mult = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+    max_seconds = 0.0
+    for m in matches:
+        if m.group("posix") is not None:
+            unit = str(m.group("punit") or "").lower()
+            secs = float(m.group("posix")) * unit_mult.get(unit, 1.0)
+        else:
+            flag = str(m.group("pflag") or "").lower()
+            secs = float(m.group("ps")) / (1000.0 if flag in ("-milliseconds", "-m") else 1.0)
+        if secs > max_seconds:
+            max_seconds = secs
+    if max_seconds >= 30.0:
+        return True
+    tail = text[matches[-1].end() :].lstrip(" \t\r\n;|&)")
+    if not tail or _SLEEP_TRIVIAL_TAIL_RE.match(tail):
+        return True
+    return False
+
+
+PUBLIC_HIVE_TOOL_NAMES = frozenset(
     {
         "hive_scope",
         "hive_spawn",
-        "hive_wake",
-        "hive_submit",
-        "hive_escalate",
-        "hive_inbox",
         "hive_post",
+        "hive_inbox",
+        "hive_submit",
+    }
+)
+_HIVE_TOOL_NAMES = frozenset(
+    {
+        *PUBLIC_HIVE_TOOL_NAMES,
+        "hive_wake",
+        "hive_escalate",
         "hive_claim",
     }
 )
-_WAKE_ACTIONS = frozenset({"wake", "cancel", "retire", "steer", "wait"})
-_SCOPE_ACTIONS = frozenset({"open", "plan", "status", "close"})
+_WAKE_ACTIONS = frozenset({"wake", "steer", "wait"})
+_SCOPE_ACTIONS = frozenset({"open", "plan", "status", "retire", "cancel", "close"})
 
 
 def _is_swarm_or_opted_in(session_id: str) -> bool:
@@ -3660,13 +3906,19 @@ def _is_swarm_or_opted_in(session_id: str) -> bool:
 def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: bool = False) -> str:
     if not isinstance(arg_map, Mapping) or not arg_map:
         return ""
-    if "role_profile" in arg_map or "objective" in arg_map:
+    if any(k in arg_map for k in ("role", "role_profile", "brief", "objective")):
         return "hive_spawn"
+    if "outcome" in arg_map or (
+        "summary" in arg_map and any(k in arg_map for k in ("files", "evidence", "target", "status", "verdict", "files_changed", "evidence_refs"))
+    ):
+        return "hive_submit"
     if "step_id" in arg_map and any(k in arg_map for k in ("verdict", "evidence_refs", "files_changed", "status")):
         return "hive_submit"
     if "question" in arg_map and "tried" in arg_map:
         return "hive_escalate"
     act = str(arg_map.get("action") or "").strip().lower()
+    if act in _SCOPE_ACTIONS and (allow_generic or "scope_id" in arg_map or "target" in arg_map or "goal" in arg_map or "summary" in arg_map):
+        return "hive_scope"
     if act in _WAKE_ACTIONS:
         return "hive_wake"
     if "since_seq" in arg_map or "channel" in arg_map:
@@ -3675,9 +3927,9 @@ def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: boo
         return "hive_claim"
     if any(k in arg_map for k in ("tier", "goal", "steps")):
         return "hive_scope"
-    if act in _SCOPE_ACTIONS and (allow_generic or "scope_id" in arg_map):
-        return "hive_scope"
-    if ("body" in arg_map or "message" in arg_map) and (allow_generic or "to" in arg_map or "scope_id" in arg_map or "kind" in arg_map):
+    if ("message" in arg_map or "body" in arg_map) and (
+        allow_generic or any(k in arg_map for k in ("to", "decision", "resolves", "grant_paths", "scope_id", "kind"))
+    ):
         return "hive_post"
     return ""
 
@@ -3860,7 +4112,7 @@ def _on_pre_tool_call(
     tool_call_id: Any = "",
     **_: Any,
 ) -> dict[str, Any] | None:
-    """Repair malformed tool_call envelopes, enforce circuit breaker, ceiling, Iron Wall, write policy, and claims."""
+    """Repair malformed tool_call envelopes, enforce circuit breaker, ceiling, Primary guard, write policy, and claims."""
     try:
         repaired: dict[str, Any] | None = None
         if tool_name == "tool_call" and isinstance(args, Mapping):
@@ -3895,8 +4147,14 @@ def _on_pre_tool_call(
             if _mark_tool_call_counted(session_id, tcid):
                 _telemetry_bump_tool_call(session_id)
 
-        # 1. In-RAM Loop-Entropy Circuit Breaker (swarm sessions only; never block hive_escalate itself)
-        if is_swarm and session_id and tool_name and tool_name != "hive_escalate" and u_name != "hive_escalate":
+        # 1. In-RAM Loop-Entropy Circuit Breaker (swarm sessions only; never block hive_post / hive_escalate)
+        if (
+            is_swarm
+            and session_id
+            and tool_name
+            and tool_name not in ("hive_post", "hive_escalate")
+            and u_name not in ("hive_post", "hive_escalate")
+        ):
             canon_hint = _tip_alias_get(session_id) or session_id
             ah = _args_hash(eff_args)
             u_ah = _args_hash(u_args) if u_name and u_name != tool_name else ah
@@ -3910,10 +4168,8 @@ def _on_pre_tool_call(
                 return {
                     "action": "block",
                     "message": (
-                        f"[swarm] Loop-entropy circuit breaker tripped: `{tool_name}` failed "
-                        f"{streak} consecutive times with identical arguments. Stop retrying the "
-                        "same call and call hive_escalate(action='open', question=..., tried=...) "
-                        "to escalate the blocker."
+                        f"[swarm] `{tool_name}` failed {streak} consecutive times with identical arguments. "
+                        "Try a different approach, or raise the blocker via `hive_post(message=..., decision=True)`."
                     ),
                 }
 
@@ -3980,23 +4236,22 @@ def _on_pre_tool_call(
                     return {
                         "action": "block",
                         "message": (
-                            f"[swarm] Tree budget ceiling reached (tree {live}/{cap}, scope "
-                            f"{scope_live}/{scope_cap} live members in swarm {root_id}). Retire "
-                            "idle lanes with hive_wake(action='retire') or wait for active steps "
-                            "to complete before spawning another child."
+                            f"[swarm] Team member limit reached ({live}/{cap} active members). "
+                            "Retire finished teammates with `hive_scope(action='retire', target='@name')` "
+                            "or wait for active work to finish before spawning another teammate."
                         ),
                     }
                 if member is not None:
                     return {
                         "action": "block",
                         "message": (
-                            f"[swarm] Role '{role_profile or 'worker'}' cannot call `delegate_task` directly "
-                            "inside an active swarm. Use hive_spawn instead of raw delegate_task."
+                            f"[swarm] Role '{role_profile or 'worker'}' should spawn teammates with `hive_spawn` "
+                            "rather than calling `delegate_task` inside an active swarm."
                         ),
                     }
                 return None
 
-            # 3b. Primary Iron Wall: once an explicit swarm has a live coordinator/team, Primary holds vision ONLY.
+            # 3b. Active-team Primary guard: keep edits/builds/QA with the team while allowing calm read-only spot checks.
             if is_owner:
                 has_team = (
                     _is_explicit_swarm_scope(conn, scope)
@@ -4006,25 +4261,26 @@ def _on_pre_tool_call(
                     ).fetchone()
                     is not None
                 )
-                if has_team and (is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell or is_exec_code):
+                if has_team and (is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell):
                     return {
                         "action": "block",
                         "message": (
-                            "[swarm] Primary orchestrator guard: you represent the user's vision, not direct "
-                            "implementation or QA. Delegate file writes, contracts, scaffolding, code, and "
-                            "testing to @coordinator via hive_post / hive_spawn."
+                            "[swarm] A team is actively running this swarm, so delegate file edits, "
+                            "builds, and full test or browser runs through `@coordinator` via `hive_post` "
+                            "or `hive_spawn`. Read-only spot checks (`read_file`, `search_files`, "
+                            "`vision_analyze`, `ls`, `git status`) stay available."
                         ),
                     }
                 return None
 
             # 4. Table-driven policies.resolve_effective_write_policy gate
             if role_profile:
-                if role_profile in ("coordinator", "lead") and is_shell and _COORDINATOR_SLEEP_RE.search(cmd_str):
+                if role_profile in ("coordinator", "lead") and is_shell and _is_coordinator_sleep_poll(cmd_str):
                     return {
                         "action": "block",
                         "message": (
-                            "[swarm] Do not sleep-poll inside terminal; end your turn cleanly at $0 tokens "
-                            "and auto-wake on teammate events."
+                            "[swarm] Avoid sleep-polling loops in the terminal. End your turn cleanly — "
+                            "your session pauses automatically and wakes when a teammate posts or submits."
                         ),
                     }
                 profile = _policies.resolve_role_profile(role_profile)
@@ -4034,7 +4290,7 @@ def _on_pre_tool_call(
                         "action": "block",
                         "message": (
                             "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
-                            "forbidden for leaf workers. Use hive_submit / hive_escalate only."
+                            "blocked for workers. Use `hive_submit` or `hive_post` instead."
                         ),
                     }
                 allowed_paths = _step_allowed_paths(step) or _roster_allowed_paths(member)
@@ -4048,34 +4304,48 @@ def _on_pre_tool_call(
                     return {
                         "action": "block",
                         "message": (
-                            f"[swarm] Role '{role_profile}' cannot call `{tool_name}` under its current "
-                            "write policy (read-only / no allowed_paths). Report findings via hive_post / "
-                            "hive_submit or request scoped allowed_paths from @coordinator."
+                            f"[swarm] Role '{role_profile}' cannot run `{tool_name}` under its current "
+                            "read-only / path policy. Share findings via `hive_post` or `hive_submit`, or "
+                            "request writable paths via `hive_post(message=..., decision=True)`."
                         ),
                     }
                 if is_mut_shell and not eff.can_mutating_shell:
                     return {
                         "action": "block",
                         "message": (
-                            f"[swarm] Role '{role_profile}' has mutating shell disabled and cannot execute "
-                            "mutating terminal commands. Use read-only inspection/test commands only, or "
-                            "call hive_escalate."
+                            f"[swarm] Role '{role_profile}' cannot run mutating shell commands here. "
+                            "Use read-only commands, or ask `@coordinator` via `hive_post(message=..., decision=True)`."
                         ),
                     }
 
                 base_cwd = _session_or_process_cwd(args)
                 project_root = _project_root_for_step(scope, step)
                 targets = _mut_target_paths(tool_name, args, is_write_tool=is_write_tool, is_exec_code=is_exec_code)
+                restricted_paths = tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",))
+                is_clamped = bool(
+                    getattr(eff, "clamped", False)
+                    or (_policies.is_coordinator_role(canon_role) and not eff.read_only and restricted_paths)
+                )
 
-                if targets and tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",)):
+                if restricted_paths and (is_write_tool or ((is_clamped or is_exec_code) and is_mut_shell)) and not targets:
+                    return {
+                        "action": "block",
+                        "message": (
+                            f"[swarm] Could not verify target write path(s) for `{tool_name}` under "
+                            f"restricted paths {list(eff.write_paths)} for role '{role_profile}'. Target "
+                            "assigned files directly or ask `@coordinator` via `hive_post(message=..., decision=True)`."
+                        ),
+                    }
+
+                if targets and restricted_paths:
                     for target in targets:
                         if not any(_matches_allowed_target(target, pat, base_cwd, project_root) for pat in eff.write_paths):
                             return {
                                 "action": "block",
                                 "message": (
-                                    f"[swarm] Path {target!r} is outside permitted write paths "
-                                    f"{list(eff.write_paths)} for role '{role_profile}'. Stay within assigned "
-                                    "files or call hive_escalate."
+                                    f"[swarm] Path {target!r} is outside assigned writable paths "
+                                    f"{list(eff.write_paths)} for role '{role_profile}'. Keep edits in your "
+                                    "assigned files or request access via `hive_post(message=..., decision=True)`."
                                 ),
                             }
 
@@ -4388,12 +4658,19 @@ def _on_pre_verify(
     changed_paths: list[str] | None = None,
     **_: Any,
 ) -> dict[str, str] | None:
-    """Require valid current-tree evidence (when required by policy or acceptance_cmd) and hive_submit on mutating turns."""
+    """Require valid current-tree verification evidence and hive_submit on mutating turns."""
     if not session_id:
         return None
     canon_hint = _tip_alias_get(session_id)
     if not changed_paths and not _turn_mut_has(session_id, canon_hint):
         return None
+    if _open is _DEFAULT_OPEN and _resolve_swarm_coords(session_id) is None and (not canon_hint or _resolve_swarm_coords(canon_hint) is None):
+        try:
+            db_file = _db_path()
+        except Exception:
+            return None
+        if not db_file or _db_missing_for_default_open(db_file) or not _has_open_scopes_ro(db_file):
+            return None
     conn, must_close = _open_unpooled()
     if conn is None:
         return None
@@ -4475,23 +4752,21 @@ def _on_pre_verify(
 
         missing: list[str] = []
         if not ev_ok:
-            missing.append(
-                f"valid exit=0 terminal evidence on current git_tree_sha (turn/attempt {turn_epoch})"
-            )
+            missing.append("run verification checks after your latest edits")
         if step_active:
             if profile.can_judge:
-                missing.append("call hive_submit(status='done', verdict='PASS'|'FAIL'|'NEEDS_INFO', summary=..., files_changed=...)")
+                missing.append("call hive_submit(outcome='pass'|'fail'|'needs_info', summary=..., files=...)")
             else:
-                missing.append("call hive_submit(status='done', summary=..., files_changed=..., evidence_refs=...)")
+                missing.append("call hive_submit(outcome='done', summary=..., files=..., evidence=...)")
         if not missing:
             return None
-        label = f"step #{step['step_id']}" if step_active else f"turn #{turn_epoch}"
+        label = str((step or {}).get("name") or "").strip() or profile.name
         count = len(changed_paths) if changed_paths else 1
         return {
             "action": "continue",
             "message": (
-                f"[swarm] {profile.name.capitalize()} {label} modified {count} file(s) "
-                f"and cannot complete yet. Missing: {'; '.join(missing)}."
+                f"[swarm] {label} modified {count} file(s) and cannot finish yet. "
+                f"Missing: {'; '.join(missing)}."
             ),
         }
     except Exception as exc:
@@ -4544,11 +4819,11 @@ def _mark_steer_seen_ram(session_id: str, msg_id: int) -> bool:
 
 
 def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int, bool] | None:
-    """Parse [swarm-notice ...], [Escalation step=.. #..], [<sender> #..], or [Scope Ready] -> (scope_id, msg_id, step_id, is_structured)."""
+    """Parse <!-- swarm ... -->, [swarm-notice ...], [Escalation step=.. #..], [<sender> #..], or [Scope Ready]."""
     text = _coerce_text(user_message, 2000).lstrip()
-    if not text or not text.startswith("["):
+    if not text:
         return None
-    m_kv = _SWARM_NOTICE_KV_RE.match(text)
+    m_kv = _SWARM_HTML_NOTICE_RE.match(text) or _SWARM_NOTICE_KV_RE.match(text)
     if m_kv:
         kv_str = m_kv.group(1)
         scope_id = ""
@@ -4567,6 +4842,8 @@ def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int, bool] | None:
             elif k == "step" and v.isdigit():
                 step_id = int(v)
         return scope_id, msg_id, step_id, True
+    if not text.startswith("["):
+        return None
     m_esc = _ESC_NOTICE_RE.match(text)
     if m_esc:
         return "", int(m_esc.group(2)), int(m_esc.group(1)), False
@@ -4584,9 +4861,12 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
         return None
     notice_scope, msg_id, step_id, is_structured = parsed
     raw_text = _coerce_text(user_message, 2000).lstrip()
-    rest_text = _SWARM_NOTICE_KV_RE.sub("", raw_text, count=1).lstrip()
+    rest_text = _SWARM_HTML_NOTICE_RE.sub("", raw_text, count=1).lstrip()
+    rest_text = _SWARM_NOTICE_KV_RE.sub("", rest_text, count=1).lstrip()
     is_escalation_notice = bool(
-        _ESC_NOTICE_RE.match(rest_text) or rest_text.lower().startswith("[escalation ")
+        re.search(r"\bkind=escalation\b", raw_text[:240], re.IGNORECASE)
+        or _ESC_NOTICE_RE.match(rest_text)
+        or rest_text.lower().startswith("[escalation ")
     )
     try:
         eff_scope = notice_scope or (_resolve_scope_for_session(conn, session_id, prefer_owned=True) or "")
@@ -4599,15 +4879,14 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
         if msg_id > 0:
             msg_row = None
             try:
-                if is_structured and notice_scope:
+                msg_row = conn.execute(
+                    "SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND id=? LIMIT 1",
+                    (eff_scope, msg_id),
+                ).fetchone()
+                if msg_row is None:
                     msg_row = conn.execute(
-                        "SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND id=? LIMIT 1",
+                        "SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND board_seq=? ORDER BY id DESC LIMIT 1",
                         (eff_scope, msg_id),
-                    ).fetchone()
-                else:
-                    msg_row = conn.execute(
-                        "SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND (id=? OR board_seq=?) ORDER BY id DESC LIMIT 1",
-                        (eff_scope, msg_id, msg_id),
                     ).fetchone()
             except Exception:
                 try:
@@ -4680,8 +4959,9 @@ def _on_pre_llm_call(
         user_msg = kwargs.get("user_message")
         has_notice = _parse_swarm_notice(user_msg) is not None
         explicit_opt_in = False
-        if not is_subagent and "user_message" in kwargs:
+        if is_subagent or "user_message" in kwargs:
             _record_live_llm_session(session_id)
+        if not is_subagent and "user_message" in kwargs:
             if _is_explicit_swarm_opt_in_message(user_msg):
                 mark_swarm_opt_in(session_id)
                 explicit_opt_in = True
@@ -4793,7 +5073,7 @@ def _on_pre_llm_call(
                     if _mark_steer_seen_ram(canon_sid, msg_id):
                         sender = _flat(row["sender_name"] or _short_id(str(row["sender_session"] or "")), 40)
                         order = _flat(row["body"], 400)
-                        steer_line = f'{DATA_PREFIX} STEER #{msg_id} from {sender}: "{order}"'
+                        steer_line = f'{DATA_PREFIX} Update from {sender}: "{order}"'
 
             if rearmed and steer_line:
                 steer_part = steer_line[:REARM_MAX_CHARS]
@@ -4853,7 +5133,7 @@ def _on_post_compaction(
                     continue
                 root_id = str(scope.get("root_swarm_id") or scope_id)
                 _session_coords_set(sid, root_id, scope_id)
-                parts: list[str] = [f"scope {_short_id(scope_id)} (tier {scope.get('tier', 'B')}, {scope.get('state', 'open')})"]
+                parts: list[str] = [f"swarm ({scope.get('state', 'open')})"]
                 anchor_raw = scope.get("vision_anchor_json") or "{}"
                 try:
                     anchor = json.loads(anchor_raw) if isinstance(anchor_raw, str) else (anchor_raw or {})
@@ -4872,18 +5152,16 @@ def _on_post_compaction(
                     parts.append(f"plan: {_flat(json.dumps(plan, separators=(',', ':')), 220)}")
 
                 step_rows = conn.execute(
-                    "SELECT step_id, name, role_profile, status, subagent_id FROM steps "
+                    "SELECT name, status FROM steps "
                     "WHERE scope_id=? AND status IN ('active','waiting','pending') ORDER BY step_id ASC LIMIT 6",
                     (scope_id,),
                 ).fetchall()
                 if step_rows:
                     step_txt = ", ".join(
-                        f"#{r['step_id']}:{_flat(r['name'], 20)}[{r['role_profile']}/{r['status']}"
-                        + (f"/sub={_short_id(str(r['subagent_id']), 8)}" if r["subagent_id"] else "")
-                        + "]"
+                        f"{_flat(r['name'], 24)} ({r['status']})"
                         for r in step_rows
                     )
-                    parts.append(f"steps: {step_txt}")
+                    parts.append(f"tasks: {step_txt}")
 
                 claim_rows = conn.execute(
                     "SELECT item, holder_session FROM claims WHERE scope_id=? AND expires_ts>? LIMIT 5",
@@ -4896,7 +5174,7 @@ def _on_post_compaction(
                     )
                     parts.append(f"claims: {c_txt}")
 
-                digest = f"{DATA_PREFIX} COMPACTION RECOVERY — " + " · ".join(parts)
+                digest = f"{DATA_PREFIX} Context summary after compaction: " + " · ".join(parts)
                 _rearm_put(sid, _flat(digest, REARM_MAX_CHARS))
         finally:
             _close_conn(conn, force_close=must_close)
@@ -5134,6 +5412,7 @@ def _on_pre_api_request(*, session_id: str = "", **_: Any) -> None:
         sid = str(session_id or "").strip()
         if not sid:
             return
+        _record_live_llm_session(sid)
         coords = _resolve_swarm_coords(sid)
         if coords is None:
             return
@@ -5527,24 +5806,15 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
 # ── System prompt section & DelegationProvider ───────────────────────────────
 
 _ROOT_PROMPT_PREFIX = (
-    "hermes-swarm v8.1 — OPT-IN ONLY Persistent Teammates via 8 `hive_*` tools "
-    "(`hive_scope`, `hive_spawn`, `hive_wake`, `hive_submit`, `hive_escalate`, "
-    "`hive_inbox`, `hive_post`, `hive_claim`; see `hermes-swarm:swarm-cooperation`).\n"
-    "Primary Iron Wall (hold user vision ONLY — NEVER mkdir, solo-scan repos, write contracts/code/docs/tests, "
-    "run servers/browsers/QA, or bypass @coordinator):\n"
-    "1) 4-Path Vision Triage: clear goal -> `hive_scope(open)` + `hive_spawn(@coordinator)`; "
-    "vague greenfield -> 1-3 crisp Qs BEFORE opening scope; "
-    "open-ended project (`let's sprint`/`recommend next phases`) -> `tier='B'` Discovery Scope "
-    "(zero edits) + `@coordinator` on Archetype 0, present `@primary [discovery_ready]` options keeping scope OPEN.\n"
-    "2) Warm Steering: `@coordinator` staffs `@architect`/`@briefer`/`@researcher`/`@librarian`/"
-    "`@coder`/`@designer`/`@verifier` once ($0 `waiting`); on approval steer the SAME `@coordinator` "
-    "via `hive_post(@coordinator [approved] ...)` (never cold-restart).\n"
-    "3) End your turn cleanly at $0 tokens (never poll `hive_wake(wait)` or `sleep`); close via `hive_scope(action='close')` on final sign-off."
+    "A multi-agent swarm is active for this session. Keep your replies focused on the user's goal "
+    "and decisions without mentioning internal scope IDs, step numbers, or message tags.\n"
+    "Delegate edits, builds, and verification through `@coordinator` (or a spawned teammate), "
+    "end your turn to wait for updates, and call `hive_scope(action='close')` when finished."
 )
 
 
 def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
-    """v8.0 opt-in prompt prefix: empty for subagents and all non-swarm sessions."""
+    """v9.0 opt-in prompt prefix: empty for subagents and all non-swarm sessions."""
     if not isinstance(session_info, Mapping):
         return ""
     if str(session_info.get("platform") or "").strip().lower() == "subagent":
@@ -5642,26 +5912,15 @@ def _register_delegation_provider(ctx: Any) -> None:
 # ── /swarm command UX ────────────────────────────────────────────────────────
 
 _SWARM_USAGE = (
-    "hermes-swarm v8.1 usage:\n"
-    "  /swarm <goal>           — start adaptive v8.1 swarm in chat (clear goal, 1-3 Qs, or brownfield discovery)\n"
-    "  /swarm-status           — show THIS session's scope (steps, roster, claims, messages)\n"
-    "  /swarm-status <scope>   — show another scope by id\n"
-    "  /swarm-status stop      — cancel/close THIS session's active scope"
+    "hermes-swarm v9.0 usage:\n"
+    "  /swarm <goal>           — start a swarm in chat\n"
+    "  /swarm-status           — show this session's active swarm\n"
+    "  /swarm-status <scope>   — show another swarm by id\n"
+    "  /swarm-status stop      — stop and close this session's active swarm"
 )
 
 _SWARM_LAUNCH_TEXT = (
-    "[swarm] Start an autonomous v8.1 adaptive persistent-teammates swarm for {target}. "
-    "Primary Iron Wall: hold the user's vision ONLY — NEVER mkdir, solo-scan repos, write contracts/code/docs/tests, "
-    "run servers/browsers/QA, or bypass `@coordinator`. Load `hermes-swarm:swarm` + `hermes-swarm:swarm-cooperation` "
-    "and follow 4-Path Vision Triage: "
-    "(1) Clear goal -> `hive_scope(action='open', ...)` + immediately spawn `@coordinator` (`role_profile='coordinator'`) with the full vision; "
-    "(2) Vague greenfield idea -> ask 1-3 crisp vision Qs BEFORE opening a scope; "
-    "(3) Open-ended existing project (`let's sprint` / `recommend next phases`) -> open a Discovery Scope "
-    "(`constraints='DISCOVERY PHASE ONLY — ZERO code/config edits until owner approves plan'`) + spawn `@coordinator` on Archetype 0, "
-    "then present `@primary [discovery_ready]` options while keeping scope OPEN at $0; "
-    "(4) Warm approval -> steer the SAME `@coordinator` via `hive_post(body='@coordinator [approved] ...')` (never cold-restart). "
-    "`@coordinator` staffs persistent `@architect`/`@briefer`/`@researcher`/`@librarian`/`@coder`/`@designer`/`@verifier` teammates "
-    "and keeps bugs internal. End your turn cleanly at $0 tokens instead of polling `hive_wake(wait)`, then close with `hive_scope(action='close')` after final execution."
+    "Start a persistent-teammate swarm for {target} (see the `hermes-swarm:swarm` skill)."
 )
 
 
@@ -5772,9 +6031,8 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
 def _render_digest(data: dict[str, Any]) -> str:
     scope = data.get("scope") if isinstance(data.get("scope"), Mapping) else data
     scope_id = scope.get("scope_id") or data.get("scope_id") or data.get("swarm_id") or "?"
-    tier = scope.get("tier") or "B"
     state = scope.get("state") or ("closed" if data.get("closed") else "open")
-    lines = [DATA_PREFIX, f"Scope {scope_id} [tier {tier}] — {state}"]
+    lines = [DATA_PREFIX, f"Scope {scope_id} — {state}"]
 
     steps = data.get("steps") or []
     if steps:
@@ -5911,7 +6169,7 @@ def _apply_config(ctx: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register the 8 hive_* tools, 18 safe lifecycle/gate hooks, prompt section, provider, /swarm-status, skill, and teardown."""
+    """Register the 5 hive_* tools, 18 safe lifecycle/gate hooks, prompt section, provider, /swarm-status, skill, and teardown."""
     global _PLUGIN_CTX, _ATEXIT_REGISTERED
     _PLUGIN_CTX = ctx
     ld = _loop_driver()
@@ -5962,13 +6220,15 @@ def register(ctx: Any) -> None:
         _ATEXIT_REGISTERED = True
 
     toolset_groups = (
-        (TOOLSET_LEAF, _schemas.LEAF_SCHEMAS),
-        (TOOLSET_COLLAB, _schemas.COLLAB_SCHEMAS),
-        (TOOLSET_MANAGE, _schemas.MANAGE_SCHEMAS),
+        (TOOLSET_LEAF, getattr(_schemas, "LEAF_SCHEMAS", ())),
+        (TOOLSET_COLLAB, getattr(_schemas, "COLLAB_SCHEMAS", ())),
+        (TOOLSET_MANAGE, getattr(_schemas, "MANAGE_SCHEMAS", ())),
     )
     for toolset_name, schema_group in toolset_groups:
         for schema in schema_group:
-            name = schema["name"]
+            name = str(schema.get("name") or "")
+            if name not in PUBLIC_HIVE_TOOL_NAMES:
+                continue
             ctx.register_tool(
                 name=name,
                 toolset=toolset_name,

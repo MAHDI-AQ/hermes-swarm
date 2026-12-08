@@ -410,6 +410,46 @@ def _table_columns(conn: Any, table: str) -> set[str]:
         return set()
 
 
+_OWNER_SESSION_ALIASES = frozenset({"primary", "owner", "user", "human"})
+
+
+def _route_key_session(loop_spec_or_json: Any) -> str:
+    """Extract canonical session id from ``loop_spec.owner_route_key`` when present."""
+    ls = loop_spec_or_json if isinstance(loop_spec_or_json, dict) else _json_load(loop_spec_or_json, {})
+    if not isinstance(ls, dict):
+        return ""
+    rk = str(ls.get("owner_route_key") or "").strip()
+    if ":" not in rk:
+        return ""
+    tail = rk.rsplit(":", 1)[-1].strip()
+    if not tail or tail.lower() in _OWNER_SESSION_ALIASES:
+        return ""
+    return tail
+
+
+def _route_key_matches_viewer(loop_spec_or_json: Any, viewer: str) -> bool:
+    """Return True if ``loop_spec.owner_route_key`` matches ``viewer`` exactly or after ``:``."""
+    who = (viewer or "").strip()
+    if not who:
+        return False
+    ls = loop_spec_or_json if isinstance(loop_spec_or_json, dict) else _json_load(loop_spec_or_json, {})
+    if not isinstance(ls, dict):
+        return False
+    rk = str(ls.get("owner_route_key") or "").strip()
+    if not rk:
+        return False
+    return rk == who or rk.endswith(f":{who}")
+
+
+def _scope_state_rank(state: Any) -> int:
+    s = str(state or "").strip().lower()
+    if s == "open":
+        return 2
+    if s != "closed":
+        return 1
+    return 0
+
+
 def _viewer_belongs_to_root(conn: Any, root_swarm_id: str, viewer: str) -> bool:
     if not root_swarm_id or not viewer:
         return False
@@ -419,15 +459,31 @@ def _viewer_belongs_to_root(conn: Any, root_swarm_id: str, viewer: str) -> bool:
     ).fetchone()
     if row is not None:
         return True
-    has_tip = "tip_session_id" in _table_columns(conn, "roster")
-    tip_clause = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
-    params: tuple[Any, ...] = (root_swarm_id, viewer, viewer) if has_tip else (root_swarm_id, viewer)
+    roster_cols = _table_columns(conn, "roster")
+    conds = ["r.child_session=?"]
+    params: list[Any] = [root_swarm_id, viewer]
+    if "tip_session_id" in roster_cols:
+        conds.append("(r.tip_session_id!='' AND r.tip_session_id=?)")
+        params.append(viewer)
+    if "root_parent_session_id" in roster_cols:
+        conds.append("(r.root_parent_session_id!='' AND r.root_parent_session_id=?)")
+        params.append(viewer)
     row = conn.execute(
         f"SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-        f"WHERE s.root_swarm_id=? AND (r.child_session=?{tip_clause}) LIMIT 1",
-        params,
+        f"WHERE s.root_swarm_id=? AND ({' OR '.join(conds)}) LIMIT 1",
+        tuple(params),
     ).fetchone()
-    return row is not None
+    if row is not None:
+        return True
+    if "loop_spec_json" in _table_columns(conn, "scopes"):
+        for sc_row in conn.execute(
+            "SELECT loop_spec_json FROM scopes "
+            "WHERE root_swarm_id=? AND loop_spec_json IS NOT NULL AND loop_spec_json != ''",
+            (root_swarm_id,),
+        ).fetchall():
+            if _route_key_matches_viewer(sc_row[0], viewer):
+                return True
+    return False
 
 
 def _resolve_root_ref(conn: Any, swarm_ref: str) -> str | None:
@@ -456,8 +512,9 @@ def resolve_room(conn: Any, swarm_ref: str = "", viewer: str = "") -> str | None
     """Strictly resolve the root swarm for ``viewer`` (and optional ``swarm_ref``).
 
     NEVER falls back to the newest room when ``viewer`` is empty or unknown.
-    Returns ``None`` unless ``viewer`` matches a valid scope's ``owner_session``
-    or roster ``child_session``. When ``swarm_ref`` is provided, ``viewer`` MUST
+    Returns ``None`` unless ``viewer`` matches a valid scope's ``owner_session``,
+    ``loop_spec.owner_route_key``, or roster ``child_session`` / ``tip_session_id``
+    / ``root_parent_session_id``. When ``swarm_ref`` is provided, ``viewer`` MUST
     belong to that ``root_swarm_id``.
     """
     ref = (swarm_ref or "").strip()
@@ -471,21 +528,58 @@ def resolve_room(conn: Any, swarm_ref: str = "", viewer: str = "") -> str | None
             return None
         return root_id if _viewer_belongs_to_root(conn, root_id, who) else None
 
-    # Primary/root owner first (prefer open, newest)
+    scope_cols = _table_columns(conn, "scopes")
+    roster_cols = _table_columns(conn, "roster")
+
+    # Root owner candidates: direct owner_session, roster.root_parent_session_id, or loop_spec.owner_route_key
+    owner_candidates: list[tuple[int, float, str]] = []
     row = conn.execute(
-        "SELECT root_swarm_id FROM scopes WHERE owner_session=? AND depth=0 "
-        "ORDER BY (state='open') DESC, created_ts DESC LIMIT 1",
+        "SELECT root_swarm_id, state, created_ts FROM scopes WHERE owner_session=? AND depth=0 "
+        "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC LIMIT 1",
         (who,),
     ).fetchone()
     if row is not None:
-        return str(row[0])
+        owner_candidates.append((_scope_state_rank(row[1]), float(row[2] or 0.0), str(row[0])))
+
+    if "root_parent_session_id" in roster_cols:
+        rp_row = conn.execute(
+            "SELECT s.root_swarm_id, COALESCE(rs.state, s.state), COALESCE(rs.created_ts, s.created_ts) "
+            "FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+            "LEFT JOIN scopes rs ON rs.scope_id=s.root_swarm_id "
+            "WHERE r.root_parent_session_id!='' AND r.root_parent_session_id=? "
+            "ORDER BY (COALESCE(rs.state, s.state)='open') DESC, "
+            "(COALESCE(rs.state, s.state)!='closed') DESC, "
+            "COALESCE(rs.created_ts, s.created_ts) DESC, r.started_ts DESC LIMIT 1",
+            (who,),
+        ).fetchone()
+        if rp_row is not None:
+            owner_candidates.append((_scope_state_rank(rp_row[1]), float(rp_row[2] or 0.0), str(rp_row[0])))
+
+    if "loop_spec_json" in scope_cols:
+        for ls_row in conn.execute(
+            "SELECT root_swarm_id, state, created_ts, loop_spec_json FROM scopes "
+            "WHERE depth=0 AND loop_spec_json LIKE ? "
+            "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC",
+            (f"%{who}%",),
+        ).fetchall():
+            if _route_key_matches_viewer(ls_row[3], who):
+                owner_candidates.append((_scope_state_rank(ls_row[1]), float(ls_row[2] or 0.0), str(ls_row[0])))
+                break
+
+    if owner_candidates:
+        return max(owner_candidates, key=lambda item: (item[0], item[1]))[2]
 
     # Roster member (prefer open scope, non-retired, newest)
+    member_conds = ["r.child_session=?"]
+    member_params: list[Any] = [who]
+    if "tip_session_id" in roster_cols:
+        member_conds.append("(r.tip_session_id!='' AND r.tip_session_id=?)")
+        member_params.append(who)
     row = conn.execute(
-        "SELECT s.root_swarm_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-        "WHERE r.child_session=? "
-        "ORDER BY (s.state='open') DESC, (r.state!='retired') DESC, r.started_ts DESC LIMIT 1",
-        (who,),
+        f"SELECT s.root_swarm_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+        f"WHERE ({' OR '.join(member_conds)}) "
+        f"ORDER BY (s.state='open') DESC, (s.state!='closed') DESC, (r.state!='retired') DESC, r.started_ts DESC LIMIT 1",
+        tuple(member_params),
     ).fetchone()
     if row is not None:
         return str(row[0])
@@ -493,7 +587,7 @@ def resolve_room(conn: Any, swarm_ref: str = "", viewer: str = "") -> str | None
     # Sub-scope owner
     row = conn.execute(
         "SELECT root_swarm_id FROM scopes WHERE owner_session=? "
-        "ORDER BY (state='open') DESC, created_ts DESC LIMIT 1",
+        "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC LIMIT 1",
         (who,),
     ).fetchone()
     return str(row[0]) if row is not None else None
@@ -943,7 +1037,7 @@ def _step_to_overview_state(step: dict[str, Any], has_evidence: bool = False) ->
     raw = str(step.get("status") or "pending").lower()
     if raw in ("done", "skipped"):
         return "done"
-    if raw == "failed" or _step_is_frozen(step):
+    if raw in ("failed", "blocked") or _step_is_frozen(step):
         return "blocked"
     if raw == "waiting":
         esc = step.get("escalation")
@@ -1133,7 +1227,7 @@ def state_payload(
                     "done": sum(1 for x in sc_steps if x["status"] in ("done", "skipped")),
                     "active": sum(1 for x in sc_steps if x["status"] == "active"),
                     "waiting": sum(1 for x in sc_steps if x["status"] == "waiting"),
-                    "failed": sum(1 for x in sc_steps if x["status"] == "failed"),
+                    "failed": sum(1 for x in sc_steps if x["status"] in ("failed", "blocked")),
                 },
             }
         )
@@ -1210,7 +1304,7 @@ def state_payload(
             all_scope_ids,
         )
     )
-    root_owner = str(root_scope.get("owner_session") or "")
+    raw_root_owner = str(root_scope.get("owner_session") or "").strip()
     root_label = "primary" if has_distinct_coord else "coordinator"
 
     role_label_by_session: dict[str, str] = {}
@@ -1220,13 +1314,28 @@ def state_payload(
     tip_col = "tip_session_id" if "tip_session_id" in roster_cols else "'' AS tip_session_id"
     wake_col = "wake_count" if "wake_count" in roster_cols else "0 AS wake_count"
     turn_end_col = "last_turn_end_ts" if "last_turn_end_ts" in roster_cols else "NULL AS last_turn_end_ts"
+    root_par_col = "root_parent_session_id" if "root_parent_session_id" in roster_cols else "'' AS root_parent_session_id"
     all_roster_rows = conn.execute(
         f"SELECT scope_id, child_session, subagent_id, role_name, role_profile, parent_session, "
         f"model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts, stopped_ts, "
-        f"{tip_col}, {wake_col}, {turn_end_col} "
+        f"{tip_col}, {wake_col}, {turn_end_col}, {root_par_col} "
         f"FROM roster WHERE scope_id IN ({marks}) ORDER BY started_ts ASC",
         all_scope_ids,
     ).fetchall()
+
+    root_owner = raw_root_owner
+    if not root_owner or root_owner.lower() in _OWNER_SESSION_ALIASES:
+        healed_owner = ""
+        for rr in all_roster_rows:
+            rps = str(rr["root_parent_session_id"] or "").strip()
+            if rps and rps.lower() not in _OWNER_SESSION_ALIASES:
+                healed_owner = rps
+                break
+        if not healed_owner:
+            healed_owner = _route_key_session(root_scope.get("loop_spec"))
+        if healed_owner:
+            root_owner = healed_owner
+    root_owner_aliases = {x for x in (raw_root_owner, root_owner) if x}
 
     for st_row in all_steps_rows:
         cs = str(st_row["child_session"] or "").strip()
@@ -1263,15 +1372,16 @@ def state_payload(
 
     for sc in raw_scopes:
         ow = str(sc.get("owner_session") or "").strip()
+        if int(sc.get("depth") or 0) == 0:
+            for alias in root_owner_aliases:
+                role_label_by_session[alias] = root_label
+                role_profile_by_session.setdefault(alias, "coordinator")
+            continue
         if not ow:
             continue
-        if int(sc.get("depth") or 0) == 0:
-            role_label_by_session[ow] = root_label
-            role_profile_by_session.setdefault(ow, "coordinator")
-        else:
-            if ow not in role_label_by_session or _RAW_ID_RE.match(role_label_by_session[ow]):
-                role_label_by_session[ow] = sc["label"] if sc["label"] and not _RAW_ID_RE.match(sc["label"]) else "coordinator"
-            role_profile_by_session.setdefault(ow, "coordinator")
+        if ow not in role_label_by_session or _RAW_ID_RE.match(role_label_by_session[ow]):
+            role_label_by_session[ow] = sc["label"] if sc["label"] and not _RAW_ID_RE.match(sc["label"]) else "coordinator"
+        role_profile_by_session.setdefault(ow, "coordinator")
 
     suffix_to_session: dict[str, str] = {}
     for sid in role_label_by_session:
@@ -1288,7 +1398,9 @@ def state_payload(
         if sid in tip_to_canonical:
             sid = tip_to_canonical[sid]
         fb = str(fallback_name or "").strip()
-        # Normalize 'lead' / 'coordinator' sender alias posted by root owner
+        # Normalize 'lead' / 'coordinator' / root owner alias posted by root owner
+        if sid in root_owner_aliases and root_owner:
+            return root_owner, root_label
         if sid == "coordinator" and fb.lower() == "lead" and has_distinct_coord and root_owner:
             return root_owner, root_label
         if sid in role_label_by_session:
@@ -1386,7 +1498,7 @@ def state_payload(
             key=lambda s: (
                 0 if str(s.get("status") or "") == "active" else (
                     1 if str(s.get("status") or "") == "waiting" else (
-                        2 if str(s.get("status") or "") == "failed" else 3
+                        2 if str(s.get("status") or "") in ("failed", "blocked") else 3
                     )
                 ),
                 -int(s.get("step_id") or 0),
@@ -1465,7 +1577,7 @@ def state_payload(
                 -int(s.get("step_id") or 0),
             ),
         ):
-            if str(x.get("status") or "") in ("active", "waiting", "failed"):
+            if str(x.get("status") or "") in ("active", "waiting", "failed", "blocked"):
                 x_wp = _json_load(x.get("work_packet_json"), {})
                 x_obj = str(x_wp.get("objective") or x_wp.get("brief") or "") if isinstance(x_wp, dict) else ""
                 active_task = {
@@ -1688,9 +1800,9 @@ def state_payload(
             child_closed = bool(child_sc.get("state") == "closed" or child_sc.get("closed_ts") is not None)
             step_terminal = str(st.get("status") or "") in ("done", "skipped")
             cs_frozen = False if (parent_closed or child_closed or step_terminal) else bool(
-                (st["status"] in ("waiting", "failed") and cs_attempt >= cs_max)
+                (st["status"] in ("waiting", "failed", "blocked") and cs_attempt >= cs_max)
                 or any(
-                    x["status"] in ("waiting", "failed") and int(x.get("attempt") or 1) >= int(x.get("max_attempts") or 2)
+                    x["status"] in ("waiting", "failed", "blocked") and int(x.get("attempt") or 1) >= int(x.get("max_attempts") or 2)
                     for x in cs_steps
                 )
                 or (isinstance(esc, dict) and esc.get("frozen"))
@@ -1755,7 +1867,7 @@ def state_payload(
     if is_all_scopes:
         steps.sort(
             key=lambda s: (
-                0 if s["status"] == "active" else (1 if s["status"] in ("waiting", "failed") else (2 if s["status"] == "pending" else 3)),
+                0 if s["status"] == "active" else (1 if s["status"] in ("waiting", "failed", "blocked") else (2 if s["status"] == "pending" else 3)),
                 int(s.get("scope_depth") or 0),
                 int(s["step_id"]),
             )
@@ -1975,9 +2087,10 @@ def state_payload(
             return raw_aud
         ss_c = str(msg.get("sender_canonical") or msg.get("sender_session") or "")
         to_r = str(msg.get("to_session") or "").strip()
-        if ss_c == root_owner and (not to_r or to_r.lower() == "human"):
+        to_c = str(msg.get("to_canonical") or "").strip()
+        if ss_c in root_owner_aliases and (not to_r or to_r.lower() == "human"):
             return "human"
-        if to_r == root_owner and ss_c != root_owner:
+        if (to_r in root_owner_aliases or to_c in root_owner_aliases) and ss_c not in root_owner_aliases:
             if has_distinct_coord and ss_c in coord_sessions:
                 return "primary"
             return "coordinator"
@@ -2010,7 +2123,7 @@ def state_payload(
                 (m_to_c and r_sender_c == m_to_c)
                 or (m_to_raw and str(r.get("sender_session") or "") == m_to_raw)
                 or (r_sender_c in coord_sessions)
-                or (root_owner and r_sender_c == root_owner)
+                or (root_owner_aliases and r_sender_c in root_owner_aliases)
                 or (str(r.get("sender_label") or "").strip().lower() in ("coordinator", "lead"))
             )
             if not r_is_resolver:
@@ -2096,9 +2209,28 @@ def state_payload(
                 if sender_k:
                     member_waiting_on[sender_k] = aud
 
+    open_step_esc_msg_ids = [
+        int(st["escalation"]["msg_id"])
+        for st in steps
+        if isinstance(st.get("escalation"), dict)
+        and str(st["escalation"].get("state") or "").lower() == "open"
+        and int(st["escalation"].get("msg_id") or 0) > 0
+    ]
+    resolved_esc_msg_ids = {int(m["db_id"]) for m in messages if m.get("resolved_ts") is not None}
+    unresolved_lookup_ids = [mid for mid in open_step_esc_msg_ids if mid not in resolved_esc_msg_ids]
+    if unresolved_lookup_ids and "resolved_ts" in msg_cols:
+        id_marks = ",".join("?" * len(unresolved_lookup_ids))
+        for r_mid in conn.execute(
+            f"SELECT id FROM messages WHERE id IN ({id_marks}) AND resolved_ts IS NOT NULL",
+            unresolved_lookup_ids,
+        ).fetchall():
+            resolved_esc_msg_ids.add(int(r_mid[0]))
+
     for st in steps:
         esc = st.get("escalation")
         if not isinstance(esc, dict) or str(esc.get("state") or "").lower() != "open":
+            continue
+        if int(esc.get("msg_id") or 0) in resolved_esc_msg_ids:
             continue
         if str(st.get("status") or "").lower() in ("done", "skipped"):
             continue
@@ -2131,7 +2263,11 @@ def state_payload(
             if m_sc.get("state") == "closed" or m_sc.get("closed_ts") is not None:
                 continue
             ss_c = str(m.get("sender_canonical") or m.get("sender_session") or "")
-            is_prim_sender = (ss_c == root_owner) if root_owner else (str(m.get("sender_label") or "").lower() == "primary")
+            is_prim_sender = (
+                (ss_c in root_owner_aliases)
+                if root_owner_aliases
+                else (str(m.get("sender_label") or "").lower() == "primary")
+            )
             if not is_prim_sender:
                 continue
             aud_m = str(m.get("audience") or "").lower()
@@ -2147,7 +2283,7 @@ def state_payload(
         if (t.get("raw_status") == "done" or (not t.get("raw_status") and t["state"] == "done"))
     )
     skipped_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "skipped")
-    failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "failed")
+    failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") in ("failed", "blocked"))
     active_total_cnt = max(0, len(overview_tasks) - skipped_cnt)
     summary_progress = {
         "done": done_only_cnt,
@@ -2513,9 +2649,8 @@ def state_payload(
     }
 
     # Viewer identity & unread
-    root_owner = str(root_scope.get("owner_session") or "")
     eff_viewer = (viewer or "").strip() or root_owner
-    is_primary = bool(eff_viewer and eff_viewer == root_owner)
+    is_primary = bool(eff_viewer and eff_viewer in root_owner_aliases)
     viewer_role = "primary" if is_primary else "child"
     for m in members:
         if m["session"] == eff_viewer:
@@ -2523,12 +2658,15 @@ def state_payload(
             break
     if viewer_role == "child" and eff_viewer == active_row.get("owner_session"):
         viewer_role = "coordinator" if int(active_row.get("depth") or 0) > 0 else "primary"
-    viewer_last_read = cursor_max_by_session.get(eff_viewer, 0)
+    viewer_self_ids = sorted(x for x in (({eff_viewer} | root_owner_aliases) if is_primary else {eff_viewer}) if x) or [""]
+    viewer_last_read = max((cursor_max_by_session.get(k, 0) for k in viewer_self_ids), default=0)
+    self_marks = ",".join("?" * len(viewer_self_ids))
     viewer_unread = int(
         conn.execute(
             f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({target_marks}) AND id>? "
-            "AND sender_session!=? AND (to_session IS NULL OR to_session='' OR to_session=?)",
-            (*target_scope_ids, viewer_last_read, eff_viewer, eff_viewer),
+            f"AND sender_session NOT IN ({self_marks}) "
+            f"AND (to_session IS NULL OR to_session='' OR to_session IN ({self_marks}))",
+            (*target_scope_ids, viewer_last_read, *viewer_self_ids, *viewer_self_ids),
         ).fetchone()[0]
     )
 
@@ -2557,7 +2695,7 @@ def state_payload(
             "done": sum(1 for s in steps if s["status"] in ("done", "skipped")),
             "active": sum(1 for s in steps if s["status"] == "active"),
             "waiting": waiting_steps,
-            "failed": sum(1 for s in steps if s["status"] == "failed"),
+            "failed": sum(1 for s in steps if s["status"] in ("failed", "blocked")),
         },
         "unverified_completion_rate": (
             round(unverified_cnt / len(verdict_req_done), 3) if verdict_req_done else None

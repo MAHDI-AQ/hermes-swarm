@@ -72,7 +72,7 @@ SCHEMA_V7 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "artifacts")
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "events", "threads", "notes", "escalations", "slots", "swarms", "members")
-_STEP_STATUSES = frozenset({"pending", "active", "waiting", "done", "failed", "skipped"})
+_STEP_STATUSES = frozenset({"pending", "active", "waiting", "done", "failed", "blocked", "skipped"})
 _ROSTER_STATES = frozenset({"spawning", "active", "waiting", "idle", "sleeping", "error", "retired"})
 _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "roster": (

@@ -933,7 +933,9 @@ def test_orbital_drift_8_native_swarm_skill_exists_and_installs():
     assert skill_md.is_file()
     txt = skill_md.read_text(encoding="utf-8")
     assert "name: swarm" in txt
-    assert "Primary Iron Wall" in txt
+    assert "Primary Iron Wall" not in txt
+    assert "hive_spawn" in txt and "hive_scope" in txt
+    assert "Leave implementation edits" in txt
 
     proc = _sp.run(
         [_sys.executable, str(repo_root / "scripts" / "install.py"), "--dry-run"],
