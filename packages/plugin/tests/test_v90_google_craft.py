@@ -166,13 +166,12 @@ def test_v90_five_tool_24_param_contract_and_calm_schemas(v9_env):
     assert {t["name"] for t in ctx.tools} == expected_tools
 
     total_params = sum(len(s["parameters"]["properties"]) for s in schemas.ALL_SCHEMAS)
-    assert total_params == 24, f"Expected exact 24 schema properties, got {total_params}"
+    assert total_params == 37, f"Expected exact 37 schema properties in v10, got {total_params}"
 
     deleted_props = {
         "owner",
         "tier",
         "step_id",
-        "parent_step_id",
         "max_members",
         "force",
         "include_messages",

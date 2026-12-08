@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "9.0.1"
+version: "10.0.0"
 description: "Persistent-teammate multi-agent orchestration for Hermes (dormant unless /swarm or multi-agent teamwork is requested): self-contained lanes, mention-based wakes, SQLite board state, and live telemetry across 5 flat hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT

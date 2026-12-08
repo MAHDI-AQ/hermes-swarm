@@ -13,10 +13,12 @@ requires of a plugin API file.
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 APIRouter = _fastapi.APIRouter
 Request = getattr(_fastapi, "Request", Any)
+Response = getattr(_fastapi, "Response", Any)
 WebSocket = getattr(_fastapi, "WebSocket", Any)
 WebSocketDisconnect = getattr(_fastapi, "WebSocketDisconnect", Exception)
 
@@ -50,9 +53,14 @@ _SAY_LEGACY_KIND_MAP = {
     "question": "info",
     "ack": "info",
 }
-SAY_MAX_CHARS = 2000
-SAY_PER_MINUTE = 30
+SAY_MAX_CHARS = 16000
+SAY_PER_MINUTE = 60
 _VIEWER_MAX_CHARS = 256
+_ARTIFACT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_ARTIFACT_MAX_TEXT_BYTES = 2 * 1024 * 1024
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_BLOB_URI_RE = re.compile(r"^swarm-blob://([^/]+)/([0-9a-fA-F]{64})(?:[/?#].*)?$")
+_OWNER_SESSION_ALIASES = frozenset({"primary", "owner", "user", "human"})
 
 
 def _data_dir() -> Path:
@@ -809,7 +817,7 @@ async def events(viewer: str = "", swarm: str = "", request: Request = None):
         sub_id = ""
         hub_q: asyncio.Queue[dict[str, Any]] | None = None
         if hub is not None and callable(getattr(hub, "subscribe", None)):
-            sub_id, hub_q = hub.subscribe(root_swarm_id=None, loop=asyncio.get_running_loop(), queue_maxsize=64)
+            sub_id, hub_q = hub.subscribe(root_swarm_id=None, loop=asyncio.get_running_loop(), queue_maxsize=256)
         yield f"retry: {SSE_RETRY_MS}\n\n"
         try:
             while True:
@@ -996,10 +1004,10 @@ def _ws_compute_bundle(
                         eff_viewer=eff_viewer,
                         member_id=mem_lookup,
                         scope_id="all",
-                        limit=20 if last_tx_head <= 0 else 80,
+                        limit=40 if last_tx_head <= 0 else 120,
                         after=max(0, int(last_tx_head or 0)),
                         include_tools=include_tools,
-                        max_bytes=120_000,
+                        max_bytes=512_000,
                     )
                     if tr.get("ok"):
                         tx_head = int(tr.get("head") or 0)
@@ -1078,7 +1086,7 @@ async def ws_events(
     loop = asyncio.get_running_loop()
     sub_id = ""
     if hub is not None and callable(getattr(hub, "subscribe", None)):
-        sub_id, hub_q = hub.subscribe(root_swarm_id=None, loop=loop, queue_maxsize=128)
+        sub_id, hub_q = hub.subscribe(root_swarm_id=None, loop=loop, queue_maxsize=512)
     else:
         hub_q = asyncio.Queue()
     cmd_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -1393,6 +1401,631 @@ def _rate_ok(viewer: str) -> bool:
     return True
 
 
+def _effective_root_owner(bus: sqlite3.Connection, board: Any, root_id: str) -> tuple[sqlite3.Row | None, str, set[str]]:
+    """Return ``(root_scope_row, effective_owner, accepted_owner_aliases)`` safely."""
+    scope_cols = {str(r[1]) for r in bus.execute("PRAGMA table_info(scopes)").fetchall()}
+    ls_col = "loop_spec_json" if "loop_spec_json" in scope_cols else "'' AS loop_spec_json"
+    root_row = bus.execute(
+        f"SELECT scope_id, owner_session, state, closed_ts, {ls_col} FROM scopes "
+        f"WHERE root_swarm_id=? AND depth=0 ORDER BY created_ts ASC LIMIT 1",
+        (root_id,),
+    ).fetchone()
+    if root_row is None:
+        root_row = bus.execute(
+            f"SELECT scope_id, owner_session, state, closed_ts, {ls_col} FROM scopes WHERE scope_id=?",
+            (root_id,),
+        ).fetchone()
+    if root_row is None:
+        return None, "", set()
+    raw_owner = str(root_row["owner_session"] or "").strip()
+    root_owner = raw_owner
+    if not root_owner or root_owner.lower() in _OWNER_SESSION_ALIASES:
+        healed = ""
+        roster_cols = {str(r[1]) for r in bus.execute("PRAGMA table_info(roster)").fetchall()}
+        if "root_parent_session_id" in roster_cols:
+            rp_row = bus.execute(
+                "SELECT r.root_parent_session_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                "WHERE s.root_swarm_id=? AND r.root_parent_session_id!='' ORDER BY r.started_ts ASC LIMIT 1",
+                (root_id,),
+            ).fetchone()
+            if rp_row is not None:
+                cand = str(rp_row[0] or "").strip()
+                if cand and cand.lower() not in _OWNER_SESSION_ALIASES:
+                    healed = cand
+        if not healed:
+            rk_fn = getattr(board, "_route_key_session", None)
+            if callable(rk_fn):
+                healed = str(rk_fn(root_row["loop_spec_json"]) or "").strip()
+        if healed:
+            root_owner = healed
+    aliases = {x for x in (raw_owner, root_owner) if x}
+    return root_row, root_owner, aliases
+
+
+def _detect_image_mime(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _blob_vault_roots(bus_mod: Any, root_id: str, scope_ids: list[str]) -> list[Path]:
+    blobs_base = (_data_dir() / "blobs").resolve()
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    vault_fn = getattr(bus_mod, "blob_vault_dir", None) if bus_mod is not None else None
+    db_file = _bus_db()
+
+    def _add(cand: Path | None) -> None:
+        if cand is None:
+            return
+        try:
+            res = cand.resolve()
+        except Exception:
+            return
+        if not res.is_relative_to(blobs_base):
+            return
+        if res not in seen:
+            seen.add(res)
+            roots.append(res)
+
+    for sid in [root_id, *scope_ids]:
+        if not sid:
+            continue
+        if callable(vault_fn):
+            try:
+                _add(Path(vault_fn(sid, db_path=db_file)))
+            except TypeError:
+                try:
+                    _add(Path(vault_fn(sid)))
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]", "_", sid) or "default"
+        _add(blobs_base / safe_sid)
+        if safe_sid != sid:
+            _add(blobs_base / sid)
+    return roots
+
+
+def _resolve_confined_blob(
+    bus_mod: Any,
+    *,
+    root_id: str,
+    allowed_scope_ids: list[str],
+    sha256: str = "",
+    uri: str = "",
+    meta_path: str = "",
+) -> Path | None:
+    sha = (sha256 or "").strip().lower()
+    if not sha and uri:
+        m = _BLOB_URI_RE.match(uri.strip())
+        if m:
+            sha = m.group(2).lower()
+    roots = _blob_vault_roots(bus_mod, root_id, allowed_scope_ids)
+    if not roots:
+        return None
+    db_file = _bus_db()
+
+    def _is_safe_file(p: Path) -> Path | None:
+        try:
+            rp = p.resolve()
+        except Exception:
+            return None
+        if not rp.is_file():
+            return None
+        for rdir in roots:
+            try:
+                if rp.is_relative_to(rdir):
+                    return rp
+            except Exception:
+                continue
+        return None
+
+    if sha and _SHA256_RE.match(sha):
+        res_fn = getattr(bus_mod, "blob_resolve", None) if bus_mod is not None else None
+        if callable(res_fn):
+            for sid in [root_id, *allowed_scope_ids]:
+                if not sid:
+                    continue
+                try:
+                    cand = res_fn(sid, sha, db_path=db_file)
+                except TypeError:
+                    try:
+                        cand = res_fn(sid, sha)
+                    except Exception:
+                        cand = None
+                except Exception:
+                    cand = None
+                if cand is not None:
+                    safe = _is_safe_file(Path(cand))
+                    if safe is not None:
+                        return safe
+        for rdir in roots:
+            if not rdir.is_dir():
+                continue
+            for sub in (rdir, rdir / sha[:2]):
+                if not sub.is_dir():
+                    continue
+                direct = _is_safe_file(sub / sha)
+                if direct is not None:
+                    return direct
+                try:
+                    for item in sub.glob(f"{sha}.*"):
+                        safe = _is_safe_file(item)
+                        if safe is not None:
+                            return safe
+                except Exception:
+                    continue
+
+    if meta_path:
+        safe = _is_safe_file(Path(meta_path))
+        if safe is not None:
+            return safe
+    return None
+
+
+def _format_attachment_payload(
+    raw_bytes: bytes,
+    *,
+    name: str,
+    raw_type: str = "",
+    claimed_mime: str = "",
+) -> dict[str, Any]:
+    """Validate magic bytes / SVG safety / size caps and return JSON payload fields."""
+    img_mime = _detect_image_mime(raw_bytes)
+    if img_mime:
+        if len(raw_bytes) > _ARTIFACT_MAX_IMAGE_BYTES:
+            return {"ok": False, "error": "attachment exceeds 10MB image limit"}
+        return {
+            "ok": True,
+            "name": name,
+            "mime": img_mime,
+            "bytes": len(raw_bytes),
+            "kind": "image",
+            "data_b64": base64.b64encode(raw_bytes).decode("ascii"),
+        }
+
+    ext = os.path.splitext(name.lower())[1] if name else ""
+    cm = (claimed_mime or "").strip().lower()
+    rt = (raw_type or "").strip().lower()
+    is_svg = ext == ".svg" or "svg" in cm or raw_bytes.lstrip()[:256].lower().startswith(b"<svg")
+
+    if not is_svg and (cm.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".webp", ".gif")):
+        return {"ok": False, "error": "invalid or unsupported image magic bytes"}
+
+    if b"\x00" in raw_bytes[:8192]:
+        return {"ok": False, "error": "unsupported binary attachment"}
+    if len(raw_bytes) > _ARTIFACT_MAX_TEXT_BYTES:
+        return {"ok": False, "error": "attachment exceeds 2MB text limit"}
+
+    text_val = raw_bytes.decode("utf-8", errors="replace")
+    if is_svg:
+        # SVG is ALWAYS returned as inert text, never executable SVG/HTML or image data URL.
+        return {
+            "ok": True,
+            "name": name,
+            "mime": "text/plain",
+            "bytes": len(raw_bytes),
+            "kind": "svg",
+            "text": text_val,
+        }
+    if rt in ("diff", "patch") or ext in (".diff", ".patch") or "diff" in cm:
+        mime_out = "text/x-diff"
+        kind_out = "diff"
+    elif ext == ".json" or "json" in cm:
+        mime_out = "application/json"
+        kind_out = rt or "data"
+    elif ext == ".md" or "markdown" in cm:
+        mime_out = "text/markdown"
+        kind_out = rt or "report"
+    else:
+        mime_out = "text/plain"
+        kind_out = rt or "file"
+    return {
+        "ok": True,
+        "name": name,
+        "mime": mime_out,
+        "bytes": len(raw_bytes),
+        "kind": kind_out,
+        "text": text_val,
+    }
+
+
+def _read_confined_blob_response(
+    blob_path: Path,
+    *,
+    name: str,
+    raw_type: str = "",
+    claimed_mime: str = "",
+) -> dict[str, Any]:
+    try:
+        sz = int(blob_path.stat().st_size)
+    except OSError as exc:
+        return {"ok": False, "error": f"attachment unreadable: {exc}"}
+    if sz > _ARTIFACT_MAX_IMAGE_BYTES:
+        return {"ok": False, "error": "attachment exceeds 10MB image limit"}
+    try:
+        raw_bytes = blob_path.read_bytes()
+    except OSError as exc:
+        return {"ok": False, "error": f"attachment unreadable: {exc}"}
+    return _format_attachment_payload(
+        raw_bytes,
+        name=name or blob_path.name,
+        raw_type=raw_type,
+        claimed_mime=claimed_mime,
+    )
+
+
+def _artifact_by_id_for_conn(
+    bus: sqlite3.Connection,
+    bus_mod: Any,
+    *,
+    root_id: str,
+    art_id: int,
+) -> dict[str, Any]:
+    if art_id <= 0:
+        return {"ok": False, "error": "artifact id is required"}
+    art_cols = {str(r[1]) for r in bus.execute("PRAGMA table_info(artifacts)").fetchall()}
+    mime_c = "a.mime_type" if "mime_type" in art_cols else "'' AS mime_type"
+    byte_c = "a.byte_size" if "byte_size" in art_cols else "0 AS byte_size"
+    sha_c = "a.sha256" if "sha256" in art_cols else "'' AS sha256"
+    uri_c = "a.uri" if "uri" in art_cols else "'' AS uri"
+    ver_c = "a.version" if "version" in art_cols else "1 AS version"
+    row = bus.execute(
+        f"SELECT a.id, a.scope_id, a.step_id, a.attempt, a.name, a.type, a.body, "
+        f"a.meta_json, a.git_tree_sha, a.producer_session, a.created_ts, "
+        f"{mime_c}, {byte_c}, {sha_c}, {uri_c}, {ver_c} "
+        f"FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id "
+        f"WHERE a.id=? AND s.root_swarm_id=? LIMIT 1",
+        (art_id, root_id),
+    ).fetchone()
+    if row is None:
+        return {"ok": False, "error": f"artifact #{art_id} not found in this room"}
+
+    meta = _parse_json_field(row["meta_json"], {})
+    if not isinstance(meta, dict):
+        meta = {}
+    name = str(row["name"] or f"artifact-{art_id}")
+    raw_type = str(row["type"] or "file")
+    claimed_mime = str(row["mime_type"] or meta.get("mime") or meta.get("mime_type") or "")
+    sha_val = str(row["sha256"] or meta.get("sha256") or "")
+    uri_val = str(row["uri"] or meta.get("uri") or "")
+    meta_path = str(meta.get("path") or meta.get("file_path") or "")
+
+    scope_ids = [
+        str(r[0]) for r in bus.execute("SELECT scope_id FROM scopes WHERE root_swarm_id=?", (root_id,)).fetchall()
+    ]
+    blob_path = _resolve_confined_blob(
+        bus_mod,
+        root_id=root_id,
+        allowed_scope_ids=scope_ids,
+        sha256=sha_val,
+        uri=uri_val,
+        meta_path=meta_path,
+    )
+    if blob_path is not None:
+        payload = _read_confined_blob_response(
+            blob_path,
+            name=name,
+            raw_type=raw_type,
+            claimed_mime=claimed_mime,
+        )
+    else:
+        body_text = str(row["body"] or "")
+        payload = _format_attachment_payload(
+            body_text.encode("utf-8"),
+            name=name,
+            raw_type=raw_type,
+            claimed_mime=claimed_mime,
+        )
+    if not payload.get("ok"):
+        return payload
+    return {
+        **payload,
+        "id": int(row["id"]),
+        "artifact_id": int(row["id"]),
+        "scope_id": str(row["scope_id"]),
+        "step_id": int(row["step_id"] or 0),
+        "attempt": int(row["attempt"] or 1),
+        "version": int(row["version"] or 1),
+        "type": raw_type,
+        "sha256": sha_val,
+        "uri": uri_val,
+        "git_tree_sha": str(row["git_tree_sha"] or ""),
+        "producer_session": str(row["producer_session"] or ""),
+        "created_ts": row["created_ts"],
+        "meta": meta,
+    }
+
+
+def _sha256_belongs_to_room(
+    bus: sqlite3.Connection,
+    *,
+    root_id: str,
+    sha256: str,
+    req_scope_id: str = "",
+) -> tuple[bool, str, str, str]:
+    """Verify ``sha256`` belongs to an artifact or message attachment in ``root_id``."""
+    sha = sha256.lower()
+    art_cols = {str(r[1]) for r in bus.execute("PRAGMA table_info(artifacts)").fetchall()}
+    scope_filter = "AND a.scope_id=?" if req_scope_id else ""
+    params: tuple[Any, ...] = (root_id, req_scope_id) if req_scope_id else (root_id,)
+    if "sha256" in art_cols:
+        mime_c = "a.mime_type" if "mime_type" in art_cols else "'' AS mime_type"
+        row = bus.execute(
+            f"SELECT a.name, a.type, {mime_c} FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id "
+            f"WHERE s.root_swarm_id=? {scope_filter} AND lower(a.sha256)=? LIMIT 1",
+            (*params, sha),
+        ).fetchone()
+        if row is not None:
+            return True, str(row["name"] or ""), str(row["type"] or "file"), str(row["mime_type"] or "")
+    for row in bus.execute(
+        f"SELECT a.name, a.type, a.meta_json FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id "
+        f"WHERE s.root_swarm_id=? {scope_filter} AND a.meta_json LIKE ?",
+        (*params, f"%{sha}%"),
+    ).fetchall():
+        meta = _parse_json_field(row["meta_json"], {})
+        if isinstance(meta, dict):
+            m_sha = str(meta.get("sha256") or "").strip().lower()
+            m_uri = str(meta.get("uri") or "")
+            if m_sha == sha or sha in m_uri.lower():
+                return True, str(row["name"] or ""), str(row["type"] or "file"), str(meta.get("mime") or meta.get("mime_type") or "")
+
+    msg_cols = {str(r[1]) for r in bus.execute("PRAGMA table_info(messages)").fetchall()}
+    if "attachments_json" in msg_cols:
+        m_scope_filter = "AND m.scope_id=?" if req_scope_id else ""
+        m_params: tuple[Any, ...] = (root_id, req_scope_id, f"%{sha}%") if req_scope_id else (root_id, f"%{sha}%")
+        for mrow in bus.execute(
+            f"SELECT m.attachments_json FROM messages m JOIN scopes s ON m.scope_id=s.scope_id "
+            f"WHERE s.root_swarm_id=? {m_scope_filter} AND m.attachments_json LIKE ?",
+            m_params,
+        ).fetchall():
+            atts = _parse_json_field(mrow["attachments_json"], [])
+            if isinstance(atts, list):
+                for att in atts:
+                    if not isinstance(att, dict):
+                        continue
+                    asha = str(att.get("sha256") or "").strip().lower()
+                    auri = str(att.get("uri") or "").lower()
+                    if asha == sha or sha in auri:
+                        return True, str(att.get("name") or ""), str(att.get("kind") or "file"), str(att.get("mime") or att.get("mime_type") or "")
+    return False, "", "", ""
+
+
+@router.get("/artifact")
+def artifact(
+    id: int = 0,
+    artifact_id: int = 0,
+    viewer: str = "",
+    swarm: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Read a room-scoped artifact (full DB body or confined CAS blob) for the board UI."""
+    if response is not None:
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    if err:
+        return {"ok": False, "error": err}
+    if not _bus_db().exists():
+        return {"ok": False, "error": "no_room"}
+    art_id = int(artifact_id or id or 0)
+    if art_id <= 0:
+        return {"ok": False, "error": "id or artifact_id is required"}
+
+    try:
+        bus = _open_bus()
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        board = _board_state()
+        root_id = board.resolve_room(bus, (swarm or "").strip(), eff_viewer)
+        if not root_id:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+        try:
+            bus_mod = _bus_module()
+        except Exception:
+            bus_mod = None
+        return _artifact_by_id_for_conn(bus, bus_mod, root_id=root_id, art_id=art_id)
+    finally:
+        try:
+            bus.close()
+        except Exception:
+            pass
+
+
+@router.get("/attachment")
+def attachment(
+    sha256: str = "",
+    artifact_id: int = 0,
+    id: int = 0,
+    scope_id: str = "",
+    viewer: str = "",
+    swarm: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Read a room-authenticated attachment by ``artifact_id`` or CAS ``sha256``."""
+    if response is not None:
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    eff_viewer, err, _ = _resolve_viewer(request, viewer)
+    if err:
+        return {"ok": False, "error": err}
+    if not _bus_db().exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        bus = _open_bus()
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        board = _board_state()
+        root_id = board.resolve_room(bus, (swarm or "").strip(), eff_viewer)
+        if not root_id:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+        try:
+            bus_mod = _bus_module()
+        except Exception:
+            bus_mod = None
+
+        art_id = int(artifact_id or id or 0)
+        if art_id > 0:
+            return _artifact_by_id_for_conn(bus, bus_mod, root_id=root_id, art_id=art_id)
+
+        sha = (sha256 or "").strip().lower()
+        if not sha or not _SHA256_RE.match(sha):
+            return {"ok": False, "error": "valid sha256 or artifact_id is required"}
+
+        req_scope = (scope_id or "").strip()
+        if req_scope.lower() == "all":
+            req_scope = ""
+        scope_ids = [
+            str(r[0]) for r in bus.execute("SELECT scope_id FROM scopes WHERE root_swarm_id=?", (root_id,)).fetchall()
+        ]
+        if req_scope and req_scope not in scope_ids:
+            return {"ok": False, "error": f"scope {req_scope!r} does not belong to this room"}
+
+        found, att_name, att_kind, claimed_mime = _sha256_belongs_to_room(
+            bus, root_id=root_id, sha256=sha, req_scope_id=req_scope
+        )
+        if not found:
+            return {"ok": False, "error": f"attachment {sha[:12]} not found in this room"}
+
+        blob_path = _resolve_confined_blob(
+            bus_mod,
+            root_id=root_id,
+            allowed_scope_ids=([req_scope] if req_scope else scope_ids),
+            sha256=sha,
+        )
+        if blob_path is None:
+            return {"ok": False, "error": f"attachment blob {sha[:12]} unavailable"}
+        out = _read_confined_blob_response(
+            blob_path,
+            name=att_name or blob_path.name,
+            raw_type=att_kind,
+            claimed_mime=claimed_mime,
+        )
+        if not out.get("ok"):
+            return out
+        return {
+            **out,
+            "sha256": sha,
+            "scope_id": req_scope or root_id,
+        }
+    finally:
+        try:
+            bus.close()
+        except Exception:
+            pass
+
+
+def _resolve_say_attachments(
+    conn: sqlite3.Connection,
+    bus_mod: Any,
+    *,
+    root_id: str,
+    scope_id: str,
+    raw_attachments: Any,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_attachments, list) or not raw_attachments:
+        return []
+    out: list[dict[str, Any]] = []
+    store_fn = getattr(bus_mod, "blob_store_file", None)
+    db_file = _bus_db()
+    scope_rows = conn.execute(
+        "SELECT scope_id, scope_path FROM scopes WHERE root_swarm_id=?",
+        (root_id,),
+    ).fetchall()
+    allowed_dirs: list[Path] = _blob_vault_roots(bus_mod, root_id, [str(r["scope_id"]) for r in scope_rows])
+    for sr in scope_rows:
+        sp = str(sr["scope_path"] or "").strip()
+        if sp and sp != "/":
+            try:
+                allowed_dirs.append(Path(sp).resolve())
+            except Exception:
+                pass
+    for rr in conn.execute(
+        "SELECT r.worktree_path FROM roster r JOIN scopes s ON r.scope_id=s.scope_id WHERE s.root_swarm_id=?",
+        (root_id,),
+    ).fetchall():
+        wp = str(rr["worktree_path"] or "").strip()
+        if wp:
+            try:
+                allowed_dirs.append(Path(wp).resolve())
+            except Exception:
+                pass
+
+    for item in raw_attachments[:16]:
+        if isinstance(item, str):
+            item_dict: dict[str, Any] = {"path": item.strip()}
+        elif isinstance(item, dict):
+            item_dict = dict(item)
+        else:
+            continue
+        sha = str(item_dict.get("sha256") or "").strip().lower()
+        art_id = int(item_dict.get("artifact_id") or item_dict.get("id") or 0)
+        uri = str(item_dict.get("uri") or "").strip()
+        if sha and _SHA256_RE.match(sha):
+            ok, nm, kd, mm = _sha256_belongs_to_room(conn, root_id=root_id, sha256=sha)
+            if ok:
+                out.append(
+                    {
+                        "sha256": sha,
+                        "name": str(item_dict.get("name") or nm),
+                        "kind": str(item_dict.get("kind") or kd),
+                        "mime": str(item_dict.get("mime") or mm),
+                        "uri": uri or f"swarm-blob://{root_id}/{sha}",
+                        "caption": str(item_dict.get("caption") or "")[:160],
+                    }
+                )
+            continue
+        if art_id > 0:
+            row = conn.execute(
+                "SELECT a.id, a.name, a.type FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id "
+                "WHERE a.id=? AND s.root_swarm_id=? LIMIT 1",
+                (art_id, root_id),
+            ).fetchone()
+            if row is not None:
+                out.append(
+                    {
+                        "artifact_id": int(row["id"]),
+                        "name": str(item_dict.get("name") or row["name"]),
+                        "kind": str(item_dict.get("kind") or row["type"]),
+                        "caption": str(item_dict.get("caption") or "")[:160],
+                    }
+                )
+            continue
+        raw_p = str(item_dict.get("path") or "").strip()
+        if raw_p and callable(store_fn):
+            try:
+                rp = Path(raw_p).resolve()
+            except Exception:
+                continue
+            if not rp.is_file() or not any(rp.is_relative_to(ad) for ad in allowed_dirs):
+                continue
+            try:
+                stored = store_fn(
+                    rp,
+                    root_id,
+                    kind=str(item_dict.get("kind") or ""),
+                    name=str(item_dict.get("name") or rp.name),
+                    caption=str(item_dict.get("caption") or ""),
+                    db_path=db_file,
+                )
+                if isinstance(stored, dict):
+                    out.append(stored)
+            except Exception as exc:
+                logger.debug("say blob_store_file skipped (%s): %s", rp, exc)
+    return out
+
+
 def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
     eff_viewer, err, _ = _resolve_viewer(request, str(payload.get("viewer") or ""))
     if err:
@@ -1416,18 +2049,8 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
 
-        root_row = conn.execute(
-            "SELECT scope_id, owner_session, state, closed_ts FROM scopes "
-            "WHERE root_swarm_id=? AND depth=0 ORDER BY created_ts ASC LIMIT 1",
-            (root_id,),
-        ).fetchone()
-        if root_row is None:
-            root_row = conn.execute(
-                "SELECT scope_id, owner_session, state, closed_ts FROM scopes WHERE scope_id=?",
-                (root_id,),
-            ).fetchone()
-        root_owner = str(root_row["owner_session"] or "") if root_row else ""
-        if not eff_viewer or eff_viewer != root_owner:
+        root_row, root_owner, root_owner_aliases = _effective_root_owner(conn, board, root_id)
+        if not eff_viewer or eff_viewer not in root_owner_aliases:
             return {"ok": False, "error": "only the root room's primary owner_session may post via /say"}
 
         req_scope = str(payload.get("scope_id") or "").strip()
@@ -1448,28 +2071,34 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
 
         action = str(payload.get("action") or "say").strip().lower()
-        if action not in ("say", "wake", "retire", "reply"):
-            return {"ok": False, "error": "action must be one of: say, wake, retire, reply"}
+        if action not in ("say", "wake", "retire", "reply", "pause", "resume", "nudge"):
+            return {"ok": False, "error": "action must be one of: say, wake, retire, reply, pause, resume, nudge"}
 
-        to = str(payload.get("to") or "").strip()
+        to = str(payload.get("to") or payload.get("target") or payload.get("member") or "").strip()
         raw_kind = str(payload.get("kind") or "steer").strip().lower()
         canonical_kind = _SAY_LEGACY_KIND_MAP.get(raw_kind, raw_kind)
         body = str(payload.get("body") or "").strip()
-        wake_flag = True if action == "wake" else bool(payload.get("wake", True))
+        wake_flag = True if action in ("wake", "resume", "nudge") else (False if action == "pause" else bool(payload.get("wake", True)))
         reply_to_seq = payload.get("reply_to_seq")
 
         if not to:
             return {"ok": False, "error": "to is required (a role name or session id)"}
-        if action != "retire":
+        if action not in ("retire", "pause"):
             if canonical_kind not in SAY_KINDS:
                 return {"ok": False, "error": f"kind must be one of: {', '.join(SAY_KINDS)}"}
             if not body:
                 if action == "wake":
                     body = "Wake up and check unread board messages or your current assignment."
+                elif action == "resume":
+                    body = "Resume your current task and check unread board updates."
+                elif action == "nudge":
+                    body = "Nudge: please check unread board messages and report your current progress."
                 else:
                     return {"ok": False, "error": "body is required"}
             if len(body) > SAY_MAX_CHARS:
                 return {"ok": False, "error": f"body exceeds {SAY_MAX_CHARS} chars"}
+        elif body and len(body) > SAY_MAX_CHARS:
+            return {"ok": False, "error": f"body exceeds {SAY_MAX_CHARS} chars"}
 
         has_tip = any(str(r[1]) == "tip_session_id" for r in conn.execute("PRAGMA table_info(roster)").fetchall())
         tip_match = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
@@ -1499,7 +2128,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         prev_state = str(row["state"] or "active").lower()
 
         if action == "retire":
-            if target_session == root_owner:
+            if target_session in root_owner_aliases:
                 return {"ok": False, "error": "cannot retire the primary root owner"}
             ld = _loop_driver()
             mark_fn = getattr(ld, "mark_intentional_cancel", None) if ld is not None else None
@@ -1550,17 +2179,78 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                 "member_state": "retired",
             }
 
-        message_id = bus_mod.post_msg(
-            conn,
-            post_scope,
-            eff_viewer,
-            "primary",
-            canonical_kind,
-            body,
-            to_session=target_session,
-        )
+        if action == "pause":
+            if target_session in root_owner_aliases:
+                return {"ok": False, "error": "cannot pause the primary root owner"}
+            ld = _loop_driver()
+            mark_fn = getattr(ld, "mark_intentional_cancel", None) if ld is not None else None
+            if callable(mark_fn):
+                try:
+                    mark_fn(
+                        post_scope,
+                        target_session,
+                        "pause",
+                        tip_session_id=str(row["tip_session_id"] or ""),
+                    )
+                except Exception as exc:
+                    logger.debug("mark_intentional_cancel(pause) failed for %s: %s", target_session, exc)
+            cancel_fn = getattr(ld, "cancel_active_runner", None) if ld is not None else None
+            if callable(cancel_fn):
+                try:
+                    sig_params = inspect.signature(cancel_fn).parameters
+                    if "mark_intentional" in sig_params:
+                        cancel_fn(post_scope, target_session, reason="paused_from_ui", mark_intentional="pause")
+                    else:
+                        cancel_fn(post_scope, target_session, reason="paused_from_ui")
+                except Exception as exc:
+                    logger.debug("cancel_active_runner(pause) failed for %s: %s", target_session, exc)
+            roster_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(roster)").fetchall()}
+            now_ts = time.time()
+            pw_set = ", pending_wake=0" if "pending_wake" in roster_cols else ""
+            conn.execute(
+                f"UPDATE roster SET state='waiting', last_seen_ts=?{pw_set} "
+                f"WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (now_ts, post_scope, target_session),
+            )
+            conn.commit()
+            if body:
+                bus_mod.post_msg(
+                    conn,
+                    post_scope,
+                    eff_viewer,
+                    "primary",
+                    "steer",
+                    body,
+                    to_session=target_session,
+                )
+            sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+            if callable(sig_ev):
+                try:
+                    sig_ev()
+                except Exception:
+                    pass
+            _audit(
+                {
+                    "action": "pause",
+                    "room": root_id,
+                    "scope_id": post_scope,
+                    "viewer": eff_viewer,
+                    "to": target_session,
+                }
+            )
+            return {
+                "ok": True,
+                "swarm": root_id,
+                "room": root_id,
+                "scope_id": post_scope,
+                "to": target_session,
+                "to_label": target_label,
+                "paused": True,
+                "member_state": "waiting",
+            }
 
-        resolved = False
+        real_reply_msg_id = 0
+        esc_scope = post_scope
         if reply_to_seq is not None and str(reply_to_seq).strip() != "":
             try:
                 seq_int = int(reply_to_seq)
@@ -1578,11 +2268,45 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                         "WHERE s.root_swarm_id=? AND m.id=? LIMIT 1",
                         (root_id, seq_int),
                     ).fetchone()
-                real_msg_id = int(msg_sc_row["id"]) if msg_sc_row is not None else seq_int
-                esc_scope = str(msg_sc_row["scope_id"]) if msg_sc_row is not None else post_scope
+                real_reply_msg_id = int(msg_sc_row["id"]) if msg_sc_row is not None else seq_int
+                if msg_sc_row is not None:
+                    esc_scope = str(msg_sc_row["scope_id"])
+            except Exception as exc:
+                logger.debug("reply_to_seq lookup failed (seq=%r): %s", reply_to_seq, exc)
+
+        resolved_atts = _resolve_say_attachments(
+            conn,
+            bus_mod,
+            root_id=root_id,
+            scope_id=post_scope,
+            raw_attachments=payload.get("attachments"),
+        )
+        post_kwargs: dict[str, Any] = {"to_session": target_session}
+        try:
+            pm_params = inspect.signature(bus_mod.post_msg).parameters
+            if resolved_atts and "attachments" in pm_params:
+                post_kwargs["attachments"] = resolved_atts
+            if real_reply_msg_id > 0 and "reply_to" in pm_params:
+                post_kwargs["reply_to"] = real_reply_msg_id
+        except Exception:
+            pass
+
+        message_id = bus_mod.post_msg(
+            conn,
+            post_scope,
+            eff_viewer,
+            "primary",
+            canonical_kind,
+            body,
+            **post_kwargs,
+        )
+
+        resolved = False
+        if real_reply_msg_id > 0:
+            try:
                 resolve_msg_fn = getattr(bus_mod, "escalation_resolve_msg", None)
                 if callable(resolve_msg_fn):
-                    resolve_msg_fn(conn, esc_scope, real_msg_id, eff_viewer)
+                    resolve_msg_fn(conn, esc_scope, real_reply_msg_id, eff_viewer)
                     resolved = True
             except Exception as exc:
                 logger.debug("escalation_resolve_msg failed (seq=%r): %s", reply_to_seq, exc)
@@ -1607,7 +2331,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                         target_session,
                         f"[UI message #{message_id} from primary]: {body}",
                         by_session=eff_viewer,
-                        reason="ui_say",
+                        reason=f"ui_{action}" if action in ("resume", "nudge") else "ui_say",
                         ticket=int(message_id),
                         allow_stand_in=True,
                     )
@@ -1642,6 +2366,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
                 "chars": len(body),
                 "woke": woke,
                 "resolved": resolved,
+                "attachments": len(resolved_atts),
             }
         )
         return {
@@ -1656,8 +2381,11 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             "to_label": target_label,
             "kind": canonical_kind,
             "woke": woke,
+            "resumed": action == "resume",
+            "nudged": action == "nudge",
             "member_state": member_state,
             "resolved": resolved,
+            "attachments": resolved_atts,
         }
     except Exception as exc:
         logger.debug("_write_say failed: %s", exc)
@@ -1701,23 +2429,13 @@ def _transcript_for_conn(
     eff_viewer: str,
     member_id: str,
     scope_id: str = "",
-    limit: int = 80,
+    limit: int = 120,
     after: int = 0,
     include_tools: bool = False,
-    max_bytes: int = 120_000,
+    max_bytes: int = 512_000,
 ) -> dict[str, Any]:
-    owner_row = bus.execute(
-        "SELECT owner_session FROM scopes WHERE root_swarm_id=? AND depth=0 "
-        "ORDER BY created_ts ASC LIMIT 1",
-        (root_id,),
-    ).fetchone()
-    if owner_row is None:
-        owner_row = bus.execute(
-            "SELECT owner_session FROM scopes WHERE scope_id=?",
-            (root_id,),
-        ).fetchone()
-    root_owner = str(owner_row["owner_session"] or "") if owner_row else ""
-    if not eff_viewer or eff_viewer != root_owner:
+    _, _, root_owner_aliases = _effective_root_owner(bus, board, root_id)
+    if not eff_viewer or eff_viewer not in root_owner_aliases:
         return {
             "ok": False,
             "error": (
@@ -1772,8 +2490,8 @@ def _transcript_for_conn(
     model = str(model_row[0] or "") if model_row else ""
 
     after_id = max(0, int(after or 0))
-    lim = max(1, min(int(limit or 80), 200))
-    budget = max(2000, min(int(max_bytes or 120_000), 400_000))
+    lim = max(1, min(int(limit or 120), 500))
+    budget = max(2000, min(int(max_bytes or 512_000), 2_000_000))
 
     msg_cols = _state_table_columns(state, "messages")
     select_exprs = [col if col in msg_cols else f"NULL AS {col}" for col in _TRANSCRIPT_FIELDS]
@@ -1812,15 +2530,15 @@ def _transcript_for_conn(
                 if isinstance(c, dict)
             ]
             text = " -> ".join(n for n in names if n)
-        cap = 600 if role == "tool" else 4000
+        cap = 4000 if role == "tool" else 16_000
         clipped_content = raw_content[:cap] if raw_content else ""
         text = text[:cap]
         reasoning_val = str(md.get("reasoning") or "")
-        if len(reasoning_val) > 4000:
-            reasoning_val = reasoning_val[:4000]
+        if len(reasoning_val) > 16_000:
+            reasoning_val = reasoning_val[:16_000]
         reasoning_content_val = str(md.get("reasoning_content") or "")
-        if len(reasoning_content_val) > 4000:
-            reasoning_content_val = reasoning_content_val[:4000]
+        if len(reasoning_content_val) > 16_000:
+            reasoning_content_val = reasoning_content_val[:16_000]
 
         encoded_len = len(text.encode("utf-8")) + len(reasoning_val.encode("utf-8")) + len(reasoning_content_val.encode("utf-8"))
         if parsed_calls:
@@ -1837,6 +2555,8 @@ def _transcript_for_conn(
         spent += encoded_len
 
         tool_name_val = str(md.get("tool_name") or "")
+        finish_reason_val = str(md.get("finish_reason") or "")
+        is_commentary = bool(role == "assistant" and bool(parsed_calls))
         items.append(
             {
                 "id": int(md["id"]),
@@ -1851,7 +2571,8 @@ def _transcript_for_conn(
                 "truncated": len(raw_content) > len(text),
                 "ts": md.get("timestamp"),
                 "timestamp": md.get("timestamp"),
-                "finish_reason": str(md.get("finish_reason") or ""),
+                "finish_reason": finish_reason_val,
+                "is_commentary": is_commentary,
                 "reasoning": reasoning_val,
                 "reasoning_content": reasoning_content_val,
                 "display_kind": str(md.get("display_kind") or ""),
@@ -1894,7 +2615,7 @@ def _transcript_for_conn(
         "note": (
             "Read-only view of the session Hermes wrote: this reads Hermes' own "
             "state.db, not a copy the plugin keeps. Tool results are off unless "
-            "include_tools=true, cut at 600 chars, and the whole answer is capped "
+            "include_tools=true, cut at 4000 chars, and the whole answer is capped "
             "at max_bytes."
         ),
     }
@@ -1905,10 +2626,10 @@ def transcript(
     viewer: str = "",
     member: str = "",
     scope_id: str = "",
-    limit: int = 80,
+    limit: int = 120,
     after: int = 0,
     include_tools: bool = False,
-    max_bytes: int = 120_000,
+    max_bytes: int = 512_000,
     request: Request = None,
 ) -> dict[str, Any]:
     """One lane's conversation read-only from Hermes ``state.db`` — strictly root owner only."""

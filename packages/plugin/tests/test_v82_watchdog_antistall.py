@@ -841,10 +841,10 @@ def test_v822_headless_chrome_tab_cleanup_and_skill_hygiene(v82_env):
         srv.shutdown()
         srv.server_close()
 
-    # Skill hygiene assertions (disjoint paths + scratch directory, tab/server cleanup, 0 Obsidian/CEO/CTO)
+    # Skill hygiene assertions (non-overlapping paths, browser/server cleanup, 0 Obsidian/CEO/CTO)
     coop_path = Path(__file__).resolve().parent.parent / "skills" / "swarm-cooperation" / "SKILL.md"
     coop_txt = coop_path.read_text(encoding="utf-8")
-    assert "disjoint" in coop_txt.lower() and "scratch directory" in coop_txt.lower()
-    assert "close temporary browser tabs or test servers" in coop_txt.lower()
+    assert "non-overlapping" in coop_txt.lower() and "paths" in coop_txt.lower()
+    assert "shut down temporary browsers or servers" in coop_txt.lower()
     assert "obsidian" not in coop_txt.lower()
     assert "CEO" not in coop_txt and "CTO" not in coop_txt

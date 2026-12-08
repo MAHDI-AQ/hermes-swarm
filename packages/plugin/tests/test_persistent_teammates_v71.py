@@ -577,8 +577,8 @@ def test_scenario_l_boot_reconcile_legacy_ro_migration_and_say_wake_retire_graph
     assert bus.member_row(conn, "sw_l", "stale_a")["state"] == "waiting"
     assert bus.open_claims(conn, "sw_l") == []
 
-    # 2. Exact 6-route surface preserved (/ws added for Desktop socket push); POST /say handles wake + reply_to_seq resolve + retire
-    assert {r.path for r in plugin_api.router.routes} == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript"}
+    # 2. Exact 8-route surface preserved (/artifact & /attachment added for v10 media); POST /say handles wake + reply_to_seq resolve + retire
+    assert {r.path for r in plugin_api.router.routes} == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript", "/artifact", "/attachment"}
     esc = bus.escalation_open(conn, "sw_l", asked_by="stale_a", question="Use JSONL?")
     wake_say = plugin_api.say(
         {
@@ -957,8 +957,8 @@ def test_wave_d1_bug_b_owner_only_scope_close_and_closed_scope_guards(v71_env):
     bus.scope_open(conn, root_swarm_id=root, parent_scope_id=root, owner_session="coord_b", tier="B", vision_anchor="Child B", scope_id="sw_bugb:sub")
     bus.roster_upsert(conn, "sw_bugb:sub", "w_b", role_name="cli", role_profile="coder", parent_session="coord_b")
 
-    # 1. @coordinator is refused from closing @primary's depth=0 root scope
-    bad_close = json.loads(tools.hive_scope({"action": "close", "scope_id": root, "force": True}, session_id="coord_b"))
+    # 1. Non-owner leaf teammate is refused from closing root scope (owner or active coordinator allowed in v10)
+    bad_close = json.loads(tools.hive_scope({"action": "close", "scope_id": root, "force": True}, session_id="ver_b"))
     assert bad_close["ok"] is False and "owner" in bad_close["error"].lower()
     assert bus.scope_get(conn, root)["state"] == "open"
     assert bus.member_row(conn, root, "ver_b")["state"] == "active"

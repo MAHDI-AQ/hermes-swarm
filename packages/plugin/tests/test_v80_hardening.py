@@ -97,11 +97,14 @@ def v80_env(tmp_path, monkeypatch):
 
 
 def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
-    expected_13 = {
+    expected_14 = {
         "coordinator", "lead", "briefer", "architect", "strategist", "librarian",
-        "researcher", "coder", "designer", "documenter", "auditor", "verifier", "refinery",
+        "researcher", "coder", "designer", "documenter", "auditor", "verifier", "breaker", "refinery",
     }
-    assert set(policies.ROLE_PROFILES) == expected_13
+    assert set(policies.ROLE_PROFILES) == expected_14
+    brkr = policies.resolve_role_profile("breaker", strict=True)
+    assert brkr.name == "breaker" and getattr(brkr, "blinded_review", False) is True
+    assert {"browser", "vision"} <= set(brkr.allowed_toolsets)
     assert policies.resolve_role_profile("inspector", strict=True).name == "researcher"
     assert policies.resolve_role_profile("forensics", strict=True).name == "researcher"
     assert policies.resolve_role_profile("curator", strict=True).name == "librarian"

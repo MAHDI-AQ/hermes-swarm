@@ -34,7 +34,7 @@ NUDGE_BACKOFF_1_TO_2_S = 30.0
 NUDGE_BACKOFF_2_TO_ESC_S = 60.0
 MAX_NUDGES_PER_TARGET = 2
 _LONG_RUNNING_TOOLS = frozenset({"terminal", "browser_exec", "execute_code"})
-_BUDGETS_MAX = 512
+_BUDGETS_MAX = 2048
 _BOOT_TS = time.time()
 _STANDALONE_PKG = "_hermes_swarm_plugin_pkg"
 
@@ -461,9 +461,9 @@ def _has_busy_child_scope(
 
 def _step_summary_text(scope: dict[str, Any], steps: list[dict[str, Any]]) -> str:
     done_n = sum(1 for s in steps if s.get("status") == "done")
-    parts = [f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in steps[:6]]
-    if len(steps) > 6:
-        parts.append(f"+{len(steps) - 6} more")
+    parts = [f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in steps[:12]]
+    if len(steps) > 12:
+        parts.append(f"+{len(steps) - 12} more")
     return f"{done_n}/{len(steps)} tasks complete ({', '.join(parts)})"
 
 
@@ -897,7 +897,7 @@ def _run_scope(
             newest = direct_unread[-1]
             tick = int(newest.get("id") or 0)
             sender_lbl = str(newest.get("sender_name") or "a teammate")
-            msg = f"@{role_label}: you have an unread message from {sender_lbl}: {str(newest.get('body') or '')[:220]}"
+            msg = f"@{role_label}: you have an unread message from {sender_lbl}: {str(newest.get('body') or '')[:1000]}"
         act, blocked = _dispatch_with_ladder(
             conn, scope, root_scope, epoch,
             initial_target=cs, initial_scope_id=scope_id, initial_tier=tier0,
@@ -968,7 +968,7 @@ def _run_scope(
             if _is_fresh_activity(act_map.get(holder), now_ts) or holder in (rt.get("active_sessions") or ()):
                 continue
             t_tier = "primary" if holder == root_owner else "coordinator"
-        q_txt = str(esc.get("question") or "")[:200]
+        q_txt = str(esc.get("question") or "")[:1000]
         asker_lbl = str(st.get("name") or "a teammate")
         resolve_hint = f"resolves={esc_mid}" if esc_mid > 0 else "your response"
         msg = f"A question from {asker_lbl} is waiting on a decision: {q_txt}. Reply via hive_post ({resolve_hint})."
@@ -1023,7 +1023,7 @@ def _run_scope(
         elif _is_fresh_activity(act_map.get(holder), now_ts) or holder in (rt.get("active_sessions") or ()):
             continue
         sender_lbl = str(r["sender_name"] or "a teammate")
-        msg = f"Unresolved decision from {sender_lbl}: {str(r['body'] or '')[:220]} (reply via hive_post with resolves={mid})."
+        msg = f"Unresolved decision from {sender_lbl}: {str(r['body'] or '')[:1000]} (reply via hive_post with resolves={mid})."
         act, blocked = _dispatch_with_ladder(
             conn, scope, root_scope, epoch,
             initial_target=holder, initial_scope_id=t_scope, initial_tier=t_tier,
@@ -1075,7 +1075,7 @@ def _run_scope(
                         actions.append(act)
                 elif stranded or not steps:
                     if stranded:
-                        st_brief = ", ".join(f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in stranded[:6])
+                        st_brief = ", ".join(f"{s.get('name') or s.get('role_profile') or 'task'} ({s.get('status')})" for s in stranded[:12])
                         msg = f"No teammates are currently active, and these tasks still need attention: {st_brief}."
                     else:
                         msg = "The team is idle with no active teammates or pending tasks. Assign follow-up work or close the swarm."
@@ -1113,6 +1113,13 @@ def run_once(
         return []
     act_map = _live_activity_map(live_activity)
 
+    sweep_fn = getattr(b, "sweep_expired_claims", None)
+    if callable(sweep_fn):
+        try:
+            sweep_fn(conn)
+        except Exception as exc:
+            _log.debug("watchdog sweep_expired_claims skipped: %s", exc)
+
     open_scopes = [
         dict(r)
         for r in conn.execute(
@@ -1144,7 +1151,7 @@ def run_once(
         _STATS["last_sweep_ts"] = now_ts
         _STATS["last_error"] = ""
         if all_actions:
-            _STATS["last_actions"] = list(all_actions[-10:])
+            _STATS["last_actions"] = list(all_actions[-25:])
     return all_actions
 
 

@@ -22,11 +22,11 @@ _CRITICAL_EVENT_PREFIXES = ("scope.", "board.", "lifecycle.", "step.", "escalati
 _LOW_PRIO_EVENTS = _COALESCE_EVENTS | frozenset({"telemetry.delta", "activity.update"})
 _COALESCE_INTERVAL_S = 0.10
 _SLOW_COALESCE_INTERVAL_S = 0.40
-_BRIDGE_QUEUE_MAX = 256
-_MAX_STREAM_SESSIONS = 64
-_MAX_TEXT_CHARS = 12 * 1024
-_MAX_RECENT_TOOLS = 8
-_MAX_COALESCED_CHUNK = 4 * 1024
+_BRIDGE_QUEUE_MAX = 1024
+_MAX_STREAM_SESSIONS = 128
+_MAX_TEXT_CHARS = 65536
+_MAX_RECENT_TOOLS = 24
+_MAX_COALESCED_CHUNK = 16384
 _SETTLED_TTL_S = 6.0
 
 
@@ -137,6 +137,48 @@ class EventHub:
         self._bridge_order_seq: int = 0
         self._bridge_stopping: bool = False
         self._bridge_thread: threading.Thread | None = None
+        self._stream_store: Any = None
+
+    def stream_begin_iteration(self, session_id: str) -> None:
+        """Reset prior-round draft/thinking at an LLM iteration boundary while keeping tools & turn start."""
+        store = self._stream_store
+        if store is None:
+            return
+        snap = store.begin_iteration(session_id)
+        if snap is None:
+            return
+        r_id = snap["root_swarm_id"]
+        s_id = snap["scope_id"]
+        gen1, seq1 = self.advance_stream_cursor(session_id, start_new=False)
+        self.publish(
+            "thinking.delta",
+            root_swarm_id=r_id,
+            scope_id=s_id,
+            session_id=session_id,
+            payload={
+                "delta": "",
+                "append": False,
+                "phase": snap["phase"],
+                "turn_started_ts": snap["turn_started_ts"],
+                "stream_gen": gen1,
+                "seq": seq1,
+            },
+        )
+        gen2, seq2 = self.advance_stream_cursor(session_id, start_new=False)
+        self.publish(
+            "stream.delta",
+            root_swarm_id=r_id,
+            scope_id=s_id,
+            session_id=session_id,
+            payload={
+                "delta": "",
+                "append": False,
+                "phase": snap["phase"],
+                "turn_started_ts": snap["turn_started_ts"],
+                "stream_gen": gen2,
+                "seq": seq2,
+            },
+        )
 
     def get_rev(self, root_swarm_id: str = "") -> int:
         with self._lock:
@@ -734,7 +776,7 @@ class LiveMemberStreamStore:
                 "tool_name": str(tool_name or ""),
                 "emoji": str(emoji or ""),
                 "label": str(label or tool_name or "Running tool"),
-                "args_preview": str(args_preview or "")[:240],
+                "args_preview": str(args_preview or "")[:512],
                 "started_ts": now,
             }
             e["phase"] = "tool_running"
@@ -781,6 +823,26 @@ class LiveMemberStreamStore:
                 if len(e["recent_tools"]) > _MAX_RECENT_TOOLS:
                     e["recent_tools"] = e["recent_tools"][-_MAX_RECENT_TOOLS:]
             e["phase"] = "tool_running" if e["active_tools"] else "awaiting_tool"
+            return self._copy_entry(e)
+
+    def begin_iteration(self, session_id: str) -> dict[str, Any] | None:
+        """Clear prior-iteration draft/thinking when transitioning into a new LLM round."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        now = time.time()
+        with self._lock:
+            e = self._entries.get(sid)
+            if e is None or e.get("phase") == "settled":
+                return None
+            if not e.get("assistant_draft") and not e.get("thinking_text") and e.get("phase") == "thinking":
+                return None
+            self._entries.move_to_end(sid)
+            e["assistant_draft"] = ""
+            e["thinking_text"] = ""
+            e["thinking_started_ts"] = 0.0
+            e["phase"] = "thinking"
+            e["updated_ts"] = now
             return self._copy_entry(e)
 
     def settle_session(
@@ -885,8 +947,10 @@ def _shared_state() -> types.ModuleType:
         return existing
     box = types.ModuleType(_SHARED_MOD_KEY)
     hub = EventHub()
+    store = LiveMemberStreamStore(hub=hub)
+    hub._stream_store = store
     box.EVENT_HUB = hub
-    box.LIVE_MEMBER_STREAM = LiveMemberStreamStore(hub=hub)
+    box.LIVE_MEMBER_STREAM = store
     return sys.modules.setdefault(_SHARED_MOD_KEY, box)
 
 
@@ -1094,6 +1158,10 @@ def stream_clear(
 
 def stream_snapshot(session_id: str) -> dict[str, Any] | None:
     return LIVE_MEMBER_STREAM.snapshot(session_id)
+
+
+def stream_begin_iteration(session_id: str) -> None:
+    EVENT_HUB.stream_begin_iteration(session_id)
 
 
 def stream_snapshots_for_sessions(sids: Any) -> dict[str, dict[str, Any]]:

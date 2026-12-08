@@ -1,4 +1,4 @@
-"""Tool schemas for hermes-swarm v9.0 — 5 calm hive_* tools across 3 toolsets."""
+"""Tool schemas for hermes-swarm v10.0 — 5 calm hive_* tools across 3 toolsets."""
 
 from __future__ import annotations
 
@@ -6,12 +6,40 @@ TOOLSET_LEAF = "swarm-leaf"
 TOOLSET_COLLAB = "swarm-collab"
 TOOLSET_MANAGE = "swarm-manage"
 
+_ATTACHMENT_ITEMS = {
+    "anyOf": [
+        {"type": "string"},
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace or scratch path to image, diff, log, or file."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["image", "screenshot", "visual_diff", "file", "diff", "log", "report", "data"],
+                    "description": "Attachment kind.",
+                },
+                "name": {"type": "string", "description": "Short display label."},
+                "caption": {"type": "string", "description": "One-line context or finding note."},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    ]
+}
+
+_ATTACHMENTS_PROP = {
+    "type": "array",
+    "items": _ATTACHMENT_ITEMS,
+    "description": "Screenshots, images, diffs, logs, reports, or file paths (strings or {path, kind, name, caption}).",
+}
+
 
 HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
-        "Report your finished work, verification outcome, or blocker. "
-        "Ending your turn after submitting pauses until another teammate addresses you."
+        "Report finished work, a verification verdict, or a blocker for your assigned task. "
+        "Do NOT use for mid-task questions or status chatter — use hive_post. "
+        "End your turn after submitting so updates can arrive."
     ),
     "parameters": {
         "type": "object",
@@ -19,126 +47,186 @@ HIVE_SUBMIT = {
             "outcome": {
                 "type": "string",
                 "enum": ["done", "pass", "fail", "blocked", "needs_info"],
-                "description": "Use done or blocked for builders; pass, fail, or needs_info for reviewers.",
+                "description": "Builders use 'done' or 'blocked'; reviewers (verifier/auditor/breaker) use 'pass', 'fail', or 'needs_info'.",
             },
             "summary": {
                 "type": "string",
-                "description": "Concise summary of changes, checks run, findings, or blockers.",
+                "description": "Concise summary of deliverables, test results, findings, or exact blocker.",
             },
             "target": {
                 "type": "string",
-                "description": "Reviewers only: @name of the teammate being verified.",
+                "description": "Reviewers only: @name of the teammate being verified (e.g. '@api').",
             },
             "files": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Workspace files created or modified.",
+                "description": "Workspace file paths created or modified.",
             },
             "evidence": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Verification commands executed or test results observed.",
+                "description": "Commands run and observed results (e.g. ['pytest -q: 14 passed']).",
             },
+            "attachments": _ATTACHMENTS_PROP,
         },
         "required": ["outcome", "summary"],
+        "additionalProperties": False,
     },
 }
 
 HIVE_POST = {
     "name": "hive_post",
     "description": (
-        "Post a message on the team board. Mentioning @name wakes or steers that teammate; "
-        "using @all shares an update with everyone."
+        "Post a message, question, decision, or attachment on the team board. "
+        "Mentioning @name wakes or steers that teammate; @all notifies everyone. "
+        "Do NOT use as your final task completion report — use hive_submit."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "message": {"type": "string", "description": "Message text for the board or addressee."},
             "to": {
                 "type": "string",
-                "description": "Addressee handle (@name, coordinator, all, or human only for genuine user decisions).",
+                "description": "Recipient handle ('@api', 'coordinator', 'all', or 'human' only for genuine user decisions).",
+            },
+            "message": {
+                "type": "string",
+                "description": "Clear, self-contained message body for the board or addressee.",
+            },
+            "attachments": _ATTACHMENTS_PROP,
+            "reply_to": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional message seq number this post replies to directly.",
+            },
+            "thread_id": {
+                "type": "string",
+                "description": "Optional topic thread slug (e.g. 'auth-contract', 'ui-qa').",
+            },
+            "urgency": {
+                "type": "string",
+                "enum": ["normal", "high", "blocking"],
+                "description": "Message priority hint ('normal', 'high', or 'blocking').",
+            },
+            "pin": {
+                "type": "boolean",
+                "description": "Set true to pin an important contract or decision for all teammates.",
             },
             "decision": {
                 "type": "boolean",
-                "description": "Set true when asking for a blocking decision and pausing for guidance.",
+                "description": "Set true when asking a blocking question and ending your turn for an answer.",
             },
             "resolves": {
                 "type": "integer",
-                "description": "Message id of an open decision request this post answers.",
+                "minimum": 1,
+                "description": "Message seq of an open decision request that this reply resolves.",
             },
             "grant_paths": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Coordinator or owner only: grant additional writable paths to the addressee.",
+                "description": "Coordinator/owner only: grant extra writable workspace paths to a single addressee.",
             },
         },
         "required": ["message"],
+        "additionalProperties": False,
     },
 }
 
 HIVE_INBOX = {
     "name": "hive_inbox",
-    "description": "Read recent messages on the active swarm board.",
+    "description": (
+        "Read recent or pinned board messages and attachment pointers. "
+        "Call on wake-up or before replying to catch up; pass your last seen seq as since_seq."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
             "since_seq": {
                 "type": "integer",
-                "description": "Read messages after this sequence number (pass 0 for full catch-up).",
+                "minimum": 0,
+                "description": "Fetch messages after this sequence number (0 for full catch-up).",
             },
             "limit": {
                 "type": "integer",
-                "description": "Maximum number of messages to return (1-25).",
+                "minimum": 1,
+                "maximum": 200,
+                "description": "Maximum number of messages to return (1-200, default 40).",
+            },
+            "channel": {
+                "type": "string",
+                "description": "Optional channel filter (e.g. 'main').",
+            },
+            "thread_id": {
+                "type": "string",
+                "description": "Optional topic thread slug filter.",
+            },
+            "pinned_only": {
+                "type": "boolean",
+                "description": "Set true to fetch pinned messages only.",
             },
         },
         "required": [],
+        "additionalProperties": False,
     },
 }
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": "Check team progress, retire or cancel a teammate, open a child scope, or close the swarm.",
+    "description": (
+        "Manage the swarm lifecycle: check status, retire/cancel a teammate, open a nested sub-swarm, or close cleanly. "
+        "Do NOT call status in a loop to poll — end your turn to wait for updates."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["status", "retire", "cancel", "open", "close"],
-                "description": "Scope operation: status, retire, cancel, open, or close.",
+                "description": "Required inputs by action: retire/cancel -> target; open -> goal; close -> summary (+ attachments).",
             },
             "target": {
                 "type": "string",
-                "description": "Teammate @name when action is retire or cancel.",
+                "description": "Teammate @name when action is 'retire' or 'cancel'.",
             },
             "goal": {
                 "type": "string",
-                "description": "Goal statement when opening a scope.",
+                "description": "Goal statement when action is 'open'.",
             },
             "constraints": {
                 "type": "string",
-                "description": "Key constraints or acceptance expectations when opening a scope.",
+                "description": "Key constraints or acceptance criteria when action is 'open'.",
             },
             "summary": {
                 "type": "string",
-                "description": "Brief completion summary when closing a scope.",
+                "description": "Verified executive summary when action is 'close' (or reason when retiring).",
+            },
+            "attachments": _ATTACHMENTS_PROP,
+            "parent_scope_id": {
+                "type": "string",
+                "description": "Optional parent scope id when opening a nested sub-swarm.",
+            },
+            "parent_step_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional parent task index when delegating a nested sub-swarm.",
             },
         },
         "required": ["action"],
+        "additionalProperties": False,
     },
 }
 
 HIVE_SPAWN = {
     "name": "hive_spawn",
     "description": (
-        "Add a persistent @name teammate (or message an existing one) with a clear brief and scoped paths. "
-        "Automatically initializes the swarm on first call."
+        "Add a persistent @name teammate (or assign follow-up work to an existing one) with owned paths. "
+        "Initializes the swarm automatically on first call. Use hive_post instead for quick questions."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "name": {
                 "type": "string",
-                "description": "Short teammate handle, e.g. api, ui, docs, verifier.",
+                "description": "Short unique teammate handle (e.g. 'api', 'ui', 'verifier', 'breaker').",
             },
             "role": {
                 "type": "string",
@@ -153,36 +241,46 @@ HIVE_SPAWN = {
                     "documenter",
                     "auditor",
                     "verifier",
+                    "breaker",
                     "refinery",
                     "researcher",
                     "briefer",
                 ],
-                "description": "Role profile governing write permissions and verification behavior.",
+                "description": (
+                    "Capability profile — builders (edit owned paths): coder, designer, documenter, refinery; "
+                    "QA (read-only/blinded): verifier, auditor, breaker; explorers: researcher, librarian, briefer; "
+                    "coordination: coordinator, lead, architect, strategist."
+                ),
             },
             "brief": {
                 "type": "string",
-                "description": "Complete self-contained assignment and quality expectations.",
+                "description": "Self-contained assignment, verification commands to run, and acceptance criteria.",
             },
             "paths": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Workspace paths or globs owned by this teammate (disjoint for writers).",
+                "description": "Disjoint workspace paths or globs owned by this writer (leave empty or read_only=true for QA/research).",
             },
             "read_only": {
                 "type": "boolean",
-                "description": "Set true to keep this teammate read-only for exploration or audit.",
+                "description": "Set true to prevent workspace file edits (recommended for research, review, or racing).",
             },
             "workstream": {
                 "type": "string",
-                "description": "Logical workstream name for grouping progress.",
+                "description": "Logical workstream label for grouping progress (e.g. 'backend', 'ui').",
             },
             "depends_on": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Teammate @names that must finish before this teammate starts.",
+                "description": "Teammate @names that must finish first (queues cleanly and auto-launches when ready).",
+            },
+            "race_group": {
+                "type": "string",
+                "description": "Optional parallel race group for read-only explorers/debuggers; first verified result cancels siblings.",
             },
         },
         "required": ["name", "role", "brief"],
+        "additionalProperties": False,
     },
 }
 
