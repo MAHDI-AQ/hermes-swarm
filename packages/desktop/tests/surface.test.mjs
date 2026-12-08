@@ -181,7 +181,18 @@ writeFileSync(join(HERE, '.plugin-under-test.mjs'), source)
 
 const mod = await import(pathToFileURL(join(HERE, '.plugin-under-test.mjs')).href + '?t=' + Date.now())
 const plugin = mod.default
-const { RoleAvatar, LaneDetail, GraphTab, MASCOT_STATES, IDLE_VARIANTS, MASCOT_ROLES } = mod
+const {
+  RoleAvatar,
+  LaneDetail,
+  GraphTab,
+  MASCOT_STATES,
+  IDLE_VARIANTS,
+  MASCOT_ROLES,
+  SKIN_TONES,
+  FACE_STYLES,
+  CODER_PERSONAS,
+  getMemberPersona
+} = mod
 
 // ── assertions ──────────────────────────────────────────────────────────────
 let failures = 0
@@ -1464,12 +1475,22 @@ const v11FgColors = new Set(v11AvatarHtmls.map(x => (x.html.match(/color:(rgb\([
 const v11ThinkAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'coder', size: 46, state: 'working', phase: 'thinking', animated: true }))
 const v11BlockedAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'breaker', size: 46, state: 'blocked', animated: true }))
 const v11DoneAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'verifier', size: 46, state: 'done', animated: false }))
-check('v15 RoleAvatar renders 128x128 geometricPrecision cel-shaded mascots across all 26 roles with px+ms WAAPI hooks',
+const v15CoderSamples = ['backend', 'engine', 'frontend-core', 'frontend-panels', 'bootstrap'].map(nm => getMemberPersona('coder', nm))
+const v15CoderIds = new Set(v15CoderSamples.map(p => p.variantId))
+const v15CoderVisuals = new Set(v15CoderSamples.map(p => `${p.skinTone}:${p.hairstyle}:${p.hairRamp}:${p.wardrobe}:${p.faceStyle}`))
+check('v15 RoleAvatar renders 64x64 crispEdges true pixel-art mascots across all 26 roles + 8 coder personas (0 curves)',
   MASCOT_ROLES.length === 26 &&
+  Object.keys(SKIN_TONES || {}).length === 6 &&
+  Array.isArray(FACE_STYLES) && FACE_STYLES.length === 4 &&
+  Array.isArray(CODER_PERSONAS) && CODER_PERSONAS.length === 8 &&
+  v15CoderIds.size === 5 &&
+  v15CoderVisuals.size === 5 &&
+  css.includes('image-rendering:pixelated') &&
   v11AvatarHtmls.every(x =>
-    x.html.includes('viewBox="0 0 128 128"') &&
-    x.html.includes('shape-rendering="geometricPrecision"') &&
+    x.html.includes('viewBox="0 0 64 64"') &&
+    x.html.includes('shape-rendering="crispEdges"') &&
     x.html.includes('hsw-avatar-svg') &&
+    !/<path[^>]*\sd="[^"]*[CcQqSsTtAa]/.test(x.html) &&
     x.html.includes('data-px-layer="desk-bg"') &&
     x.html.includes('data-px-layer="body-rig"') &&
     x.html.includes('data-px-layer="pose-a"') &&
@@ -1482,6 +1503,8 @@ check('v15 RoleAvatar renders 128x128 geometricPrecision cel-shaded mascots acro
     x.html.includes('data-ms-layer="hair-front"') &&
     x.html.includes('data-ms-layer="torso-wardrobe"') &&
     x.html.includes('data-ms-role="') &&
+    x.html.includes('data-ms-skin="') &&
+    x.html.includes('data-ms-face="') &&
     x.html.includes('data-av-live="1"') &&
     !/#[0-9a-fA-F]{3,8}\b/.test(x.html)
   ) &&
@@ -1491,7 +1514,7 @@ check('v15 RoleAvatar renders 128x128 geometricPrecision cel-shaded mascots acro
   v11BlockedAvHtml.includes('data-px-layer="fx-alert"') &&
   v11DoneAvHtml.includes('data-px-layer="fx-check"') &&
   v11DoneAvHtml.includes('data-av-live="0"'),
-  `roles=${v11AvatarHtmls.length} distinctFg=${v11FgColors.size}`
+  `roles=${v11AvatarHtmls.length} distinctFg=${v11FgColors.size} coderIds=${v15CoderIds.size}`
 )
 
 const v11Tones = ['tokens', 'tools', 'posts', 'activated', 'standby', 'retiring', 'attention']
@@ -1889,13 +1912,17 @@ const v15IdleHtmls = IDLE_VARIANTS.map(iv => ({
   html: renderToStaticMarkup(h(RoleAvatar, { role: 'researcher', size: 46, state: 'waiting', activityKind: 'standby', idleVariant: iv, animated: true }))
 }))
 const v15StudioHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'architect', size: 512, state: 'waiting', activityKind: 'standby', idleVariant: 'music', animated: true }))
-check('v15 Mascot renders all 11 canonical states, alive Standby vignettes (coffee/phone/music), studio LOD=512 & zero #hex',
+check('v15 Mascot renders all 11 canonical states, alive Standby vignettes (coffee/phone/music), studio LOD=512 (0 curves) & zero #hex',
   v15AllStatesOk &&
   IDLE_VARIANTS.join(',') === 'coffee,phone,music' &&
   v15IdleHtmls.every(x => x.html.includes(`data-av-idle="${x.iv}"`) && x.html.includes('data-av-live="1"')) &&
+  v15StudioHtml.includes('viewBox="0 0 64 64"') &&
+  v15StudioHtml.includes('shape-rendering="crispEdges"') &&
+  !/<path[^>]*\sd="[^"]*[CcQqSsTtAa]/.test(v15StudioHtml) &&
   v15StudioHtml.includes('data-ms-lod="studio"') &&
   v15StudioHtml.includes('data-ms-layer="music-headphones"') &&
-  v15StudioHtml.includes('data-ms-layer="fx-music"') &&
+  v15StudioHtml.includes('data-ms-layer="fx-notes"') &&
+  v15StudioHtml.includes('data-px-layer="fx-music"') &&
   !/#[0-9a-fA-F]{3,8}\b/.test(v15StudioHtml)
 )
 
@@ -2017,6 +2044,56 @@ check('v15 Files tab exposes Notes category pill & disables 0-count filter pills
     rep: v15FilesHtml.includes('Report'),
     disBtn: /<button[^>]*is-disabled[^>]*>/.exec(v15FilesHtml)?.[0] || '',
     cssDis: css.includes('.hsw-triage-pill:disabled,.hsw-triage-pill.is-disabled')
+  })
+)
+
+const v15MonitoringCoord = {
+  session: 'rt-v15-coord-mon',
+  scope_id: 'local-abc',
+  name: 'coordinator',
+  role: 'coordinator',
+  role_profile: 'coordinator',
+  avatar_role: 'coordinator',
+  state: 'waiting',
+  display_state: 'waiting',
+  activity_kind: 'waiting_tool',
+  parked: true,
+  waiting_on_workers: [{ session: 'rt-v15-active', name: 'active-qa' }],
+  live_stream: null,
+  live_activity: null,
+  badges: [],
+  telemetry: { tool_calls: 6, tokens: 800 }
+}
+const v15MonitorState = {
+  ...v15ZeroState,
+  overview: { ...v15ZeroState.overview, team_preview: [v15MonitoringCoord, v15ActiveMember, v15StandbyMember] },
+  members: [v15MonitoringCoord, v15ActiveMember, v15StandbyMember]
+}
+const prevQh15Mon = queryHandler
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+  if (queryKey[1] === 'lane') return { data: v11LaneTranscript, isError: false }
+  return { data: v15MonitorState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, height: {}, scopeId: {}, openSteps: {} }
+const v15MonMembersHtml = renderToStaticMarkup(h(surface, { ctx }))
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, height: { 'stored-this-chat': 210 }, scopeId: {}, openSteps: {} }
+const v15MinHeightHtml = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = prevQh15Mon
+check('v15 parked @coordinator Monitoring pill (is-warn, never Standby) & MIN_H=300 clamping',
+  globalThis.__HSW_BUNDLES?.en?.mascot?.state?.waiting_tool === 'Monitoring' &&
+  v15MonMembersHtml.includes('hsw-member-state is-warn') &&
+  v15MonMembersHtml.includes('<span>Monitoring</span>') &&
+  v15MonMembersHtml.includes('Monitoring 1 active') &&
+  (v15MonMembersHtml.match(/hsw-standby-veil/g) || []).length === 1 &&
+  /style="height:300px"/.test(v15MinHeightHtml) &&
+  css.includes('.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:300px'),
+  JSON.stringify({
+    monLabel: globalThis.__HSW_BUNDLES?.en?.mascot?.state?.waiting_tool,
+    warnState: v15MonMembersHtml.includes('hsw-member-state is-warn'),
+    hasMonitoring: v15MonMembersHtml.includes('<span>Monitoring</span>'),
+    veils: (v15MonMembersHtml.match(/hsw-standby-veil/g) || []).length,
+    panelStyle: /class="hsw-panel"[^>]*style="[^"]+"/.exec(v15MinHeightHtml)?.[0] || ''
   })
 )
 

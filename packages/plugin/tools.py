@@ -7,6 +7,7 @@ and never raises into the agent loop.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import inspect
 import json
@@ -21,7 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import bus as _bus
@@ -422,6 +423,8 @@ def _ok(**fields: Any) -> str:
 
 
 _ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
+    ("already belongs to another session", "scope_id_conflict", False),
+    ("depends_on cycle detected", "invalid_param", False),
     ("not authorized", "unauthorized", False),
     ("bus unavailable", "bus_unavailable", True),
     ("database is locked", "bus_busy", True),
@@ -1904,30 +1907,42 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 explicit_targets.append(resolved_t)
         explicit_target = explicit_targets[0] if explicit_targets else 0
 
-        step_id = _resolve_step_id_ref(conn, scope_id, args.get("step_id"))
-        step = _driver._step_fetch(conn, scope_id, step_id) if step_id else _active_step_for_session(conn, scope_id, session_id)
-        if (
-            not step
-            and explicit_target > 0
-            and (bool(raw_verdict) or raw_status in ("pass", "passed", "fail", "failed", "needs_info"))
-        ):
-            step = _driver._step_fetch(conn, scope_id, explicit_target)
-        if not step:
-            return _fail(f"no matching step found in scope {scope_id!r}")
-        step_id = int(step["step_id"])
-
         canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
         caller_member = _bus.member_row(conn, scope_id, canon_caller) if canon_caller else None
         caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
         caller_prof = _driver.resolve_role_profile(caller_role) if caller_role else None
         caller_is_coord = _driver.is_coordinator_role(caller_role)
         caller_is_judge = bool(caller_prof and caller_prof.can_judge)
+
+        step_id = _resolve_step_id_ref(conn, scope_id, args.get("step_id"))
+        step = _driver._step_fetch(conn, scope_id, step_id) if step_id else _active_step_for_session(conn, scope_id, session_id)
+        if not step and caller_is_judge and canon_caller:
+            own_j_row = conn.execute(
+                "SELECT * FROM steps WHERE scope_id = ? AND child_session = ? "
+                "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'waiting' THEN 1 WHEN 'pending' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, step_id DESC LIMIT 1",
+                (scope_id, canon_caller),
+            ).fetchone()
+            if own_j_row is not None:
+                step = dict(own_j_row)
+        judge_without_own_step = False
+        if (
+            not step
+            and explicit_target > 0
+            and (bool(raw_verdict) or raw_status in ("pass", "passed", "fail", "failed", "needs_info"))
+        ):
+            step = _driver._step_fetch(conn, scope_id, explicit_target)
+            if step is not None and caller_is_judge:
+                judge_without_own_step = True
+        if not step:
+            return _fail(f"no matching step found in scope {scope_id!r}")
+        step_id = int(step["step_id"])
+
         scope_row = _bus.scope_get(conn, scope_id) or {}
         step_owner = str(step.get("child_session") or "")
         step_role = str(step.get("role_profile") or "").strip().lower()
         step_prof = _driver.resolve_role_profile(step_role)
         step_is_coord = _driver.is_coordinator_role(step_role)
-        if session_id and step_owner and canon_caller != step_owner:
+        if session_id and step_owner and canon_caller != step_owner and not judge_without_own_step:
             is_owner_coord = caller_is_coord or canon_caller == str(scope_row.get("owner_session") or "")
             step_label = str(step.get("lane_key") or step.get("name") or step_role or step_owner)
             if is_owner_coord and not step_is_coord:
@@ -1936,6 +1951,11 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 )
             if not is_owner_coord:
                 if caller_is_judge:
+                    if explicit_targets:
+                        return _fail(
+                            f"Your verifier lane has no active step for this session; ask @coordinator to activate your lane before judging @{step_label}.",
+                            error_code="invalid_param",
+                        )
                     return _fail(
                         f"Pass target='@{step_label}' with outcome='pass'|'fail'|'needs_info' to review @{step_label}'s work."
                     )
@@ -2136,8 +2156,8 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                             sup_fn(conn, scope_id, t_lane, int(tid_i), child_session=t_cs)
 
             # Mark judge step itself done directly without writing a delta artifact
-            # (including standalone FAIL verdicts so the verifier step does not stay active/waiting)
-            if standalone or step_id != target_step_id:
+            # (never mark the target builder's step done if judge has no own step row)
+            if not judge_without_own_step and (standalone or step_id != target_step_id):
                 mark_fn = getattr(_bus, "step_mark_done", None)
                 if callable(mark_fn):
                     mark_fn(conn, scope_id, step_id)
@@ -3361,6 +3381,32 @@ def _reopen_scope_runtime(
     return reopen_res
 
 
+def _check_scope_id_lineage_conflict(
+    explicit_scope_id: str,
+    *,
+    expected_root_owner: str,
+    expected_root_swarm_id: str = "",
+) -> str | None:
+    """Return a conflict error if explicit_scope_id is already owned by a different root session."""
+    sc_id = str(explicit_scope_id or "").strip()
+    if not sc_id:
+        return None
+    lineage_fn = getattr(_bus, "lineage_resolve", None)
+    if not callable(lineage_fn):
+        return None
+    _, ov_cur = _is_explicit_db_override()
+    lin = lineage_fn(scope_id=sc_id, base_db_path=ov_cur)
+    if not isinstance(lin, dict):
+        return None
+    lin_owner = str(lin.get("root_owner_session") or "").strip()
+    lin_root = str(lin.get("root_swarm_id") or "").strip()
+    if lin_owner and expected_root_owner and lin_owner != expected_root_owner:
+        return f"Scope ID {sc_id!r} already belongs to another session."
+    if expected_root_swarm_id and lin_root and lin_root != expected_root_swarm_id:
+        return f"Scope ID {sc_id!r} already belongs to another session."
+    return None
+
+
 def _open_scope_impl(
     conn: Any,
     args: dict[str, Any],
@@ -3377,6 +3423,7 @@ def _open_scope_impl(
     if tier not in ("A", "B", "C"):
         raise ValueError("tier must be A, B, or C")
     parent_scope_id = _text(args.get("parent_scope_id"), "parent_scope_id").strip() or None
+    explicit_scope_id = _text(args.get("scope_id"), "scope_id").strip()
     if parent_scope_id:
         if not _is_session_authorized_for_scope(conn, parent_scope_id, sess):
             raise ValueError("Not authorized to access the requested scope.")
@@ -3384,6 +3431,15 @@ def _open_scope_impl(
         if not parent_scope:
             raise ValueError("Not authorized to access the requested scope.")
         root_swarm_id = str(parent_scope.get("root_swarm_id") or parent_scope_id)
+        parent_root_owner = _partition_owner_for_scope(conn, parent_scope) or str(parent_scope.get("owner_session") or "")
+        if explicit_scope_id:
+            conflict = _check_scope_id_lineage_conflict(
+                explicit_scope_id,
+                expected_root_owner=parent_root_owner or sess,
+                expected_root_swarm_id=root_swarm_id,
+            )
+            if conflict:
+                raise ValueError(conflict)
     else:
         pkg = _plugin_module()
         gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
@@ -3394,7 +3450,11 @@ def _open_scope_impl(
                     gate_reason
                     or "Swarm launch blocked: user did not invoke /swarm or explicitly request a swarm."
                 )
-        root_swarm_id = _text(args.get("scope_id"), "scope_id").strip() or f"sw-{uuid.uuid4().hex[:10]}"
+        if explicit_scope_id:
+            conflict = _check_scope_id_lineage_conflict(explicit_scope_id, expected_root_owner=sess)
+            if conflict:
+                raise ValueError(conflict)
+        root_swarm_id = explicit_scope_id or f"sw-{uuid.uuid4().hex[:10]}"
 
     vision_anchor = {
         "goal": _text(args.get("goal"), "goal", limit=65536).strip(),
@@ -3405,13 +3465,11 @@ def _open_scope_impl(
     parent_step_id = _int(args.get("parent_step_id"), 0, low=0) or None
     workstream = _text(args.get("workstream"), "workstream", limit=80).strip()
     owner_ref = _text(args.get("owner"), "owner", limit=120).strip()
-    owner_session = session_id or root_swarm_id
-    if owner_ref:
-        if parent_scope_id:
-            m_own = _bus.resolve_member(conn, parent_scope_id, owner_ref)
-            owner_session = str((m_own or {}).get("child_session") or owner_ref)
-        elif owner_ref.lower() not in ("primary", "owner", "user", "coordinator", "lead"):
-            owner_session = owner_ref
+    # Root opens ALWAYS bind owner_session to the caller so foreign owner= values cannot hijack lineage.
+    owner_session = sess
+    if owner_ref and parent_scope_id:
+        m_own = _bus.resolve_member(conn, parent_scope_id, owner_ref)
+        owner_session = str((m_own or {}).get("child_session") or owner_ref)
 
     explicit_domain = _text(args.get("domain"), "domain", limit=32).strip().lower() or "auto"
     eff_domain = _infer_domain_profile(
@@ -3572,6 +3630,12 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
     if is_root_open:
         try:
             _check_opt_in_before_open(session_id, args)
+            conflict = _check_scope_id_lineage_conflict(
+                _text(args.get("scope_id"), "scope_id").strip(),
+                expected_root_owner=str(session_id or "").strip(),
+            )
+            if conflict:
+                return _fail(conflict, error_code="scope_id_conflict")
         except ValueError as exc:
             return _fail(str(exc))
     conn = None
@@ -4296,50 +4360,74 @@ _COORDINATOR_FIRST_MSG = (
 )
 
 
-def _batch_primary_gate(args: dict[str, Any], session_id: str, profiles: list[Any]) -> str:
-    """Return a rejection message when root Primary tries to batch-spawn specialists (else '')."""
-    if all(_driver.is_coordinator_role(p.name) for p in profiles):
-        return ""
-    if _text(args.get("parent_scope_id"), "parent_scope_id").strip():
-        return ""
+def _batch_primary_gate(args: dict[str, Any], session_id: str, profiles: list[Any]) -> tuple[str, str]:
+    """Validate batch caller authority BEFORE opening/spawning. Returns (err_msg, error_code)."""
+    all_coord = all(_driver.is_coordinator_role(p.name) for p in profiles)
+    has_parent_arg = bool(_text(args.get("parent_scope_id"), "parent_scope_id").strip())
     conn = None
     close_conn = False
     try:
         conn, _, close_conn = _connect_for_session(args, session_id, create_for_owner=False)
         if conn is None:
-            return _COORDINATOR_FIRST_MSG
+            if all_coord or has_parent_arg:
+                return "", ""
+            return _COORDINATOR_FIRST_MSG, "coordinator_required"
         sid = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
         if not sid:
-            return _COORDINATOR_FIRST_MSG
+            if all_coord or has_parent_arg:
+                return "", ""
+            return _COORDINATOR_FIRST_MSG, "coordinator_required"
         sc = _bus.scope_get(conn, sid) or {}
-        if sc.get("parent_scope_id"):
-            return ""
-        root_owner = str(sc.get("owner_session") or "")
+        root_id = str(sc.get("root_swarm_id") or sid)
+        root_sc = _bus.scope_get(conn, root_id) if root_id != sid else sc
+        root_owner = str((root_sc or sc).get("owner_session") or "")
+        scope_owner = str(sc.get("owner_session") or "")
         canon = _canonical_session(conn, sid, session_id) if session_id else ""
+        if canon and canon not in {root_owner, scope_owner}:
+            caller_m = _bus.member_row(conn, sid, canon) or _bus.roster_find_in_tree(conn, root_id, canon)
+            if caller_m is not None:
+                c_role = str(caller_m.get("role_profile") or "").strip().lower()
+                if not _driver.is_coordinator_role(c_role):
+                    return (
+                        f"Only @coordinator or @lead may spawn teammates (your role is {c_role or 'worker'!r}). "
+                        "Post spawn requests to @coordinator via hive_post.",
+                        "unauthorized",
+                    )
+        if all_coord or has_parent_arg or sc.get("parent_scope_id"):
+            return "", ""
         if not (canon and root_owner and canon == root_owner):
-            return ""
+            return "", ""
         coord_row = conn.execute(
             "SELECT role_name FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') "
             "AND state != 'retired' AND child_session != ? ORDER BY started_ts ASC LIMIT 1",
             (sid, root_owner),
         ).fetchone()
         if coord_row is None:
-            return _COORDINATOR_FIRST_MSG
+            return _COORDINATOR_FIRST_MSG, "coordinator_required"
         cname = str(coord_row["role_name"] or "coordinator")
         return (
             f"@{cname} is leading this swarm. Primary stays Vision-Only — route tasks to @{cname} "
-            f"via hive_post(to='@{cname}', message=...) instead of batch-spawning specialists."
+            f"via hive_post(to='@{cname}', message=...) instead of batch-spawning specialists.",
+            "coordinator_required",
         )
-    except Exception:
-        return ""
+    except Exception as exc:
+        if all_coord:
+            return "", ""
+        logger.debug("_batch_primary_gate failed closed: %s", exc)
+        return (
+            "Unable to verify coordinator authority for specialist spawn; ensure @coordinator is active.",
+            "coordinator_required",
+        )
     finally:
         if close_conn and conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
 
 
-def _order_batch_by_deps(entries: list[tuple[int, dict[str, Any], Any]]) -> list[tuple[int, dict[str, Any], Any]]:
-    """Stable topological order so in-batch depends_on targets are spawned before dependents."""
+def _order_batch_by_deps(
+    entries: list[tuple[int, dict[str, Any], Any]],
+) -> tuple[list[tuple[int, dict[str, Any], Any]], list[str]]:
+    """Topologically order in-batch depends_on; return (ordered_entries, cycle_names)."""
     by_name: dict[str, int] = {}
     for pos, (_, item, _) in enumerate(entries):
         nm = str(item.get("name") or "").strip().lstrip("@").lower()
@@ -4352,7 +4440,7 @@ def _order_batch_by_deps(entries: list[tuple[int, dict[str, Any], Any]]) -> list
         deps[pos] = {
             by_name[str(r).strip().lstrip("@").lower()]
             for r in refs
-            if str(r).strip().lstrip("@").lower() in by_name and by_name[str(r).strip().lstrip("@").lower()] != pos
+            if str(r).strip().lstrip("@").lower() in by_name
         }
     ordered: list[int] = []
     placed: set[int] = set()
@@ -4364,9 +4452,13 @@ def _order_batch_by_deps(entries: list[tuple[int, dict[str, Any], Any]]) -> list
                 placed.add(pos)
                 progressed = True
         if not progressed:
-            ordered.extend(p for p in range(len(entries)) if p not in placed)
-            break
-    return [entries[p] for p in ordered]
+            cycle_names = [
+                str(entries[p][1].get("name") or entries[p][2].name)
+                for p in range(len(entries))
+                if p not in placed
+            ]
+            return [], cycle_names
+    return [entries[p] for p in ordered], []
 
 
 def _hive_spawn_batch(
@@ -4429,9 +4521,19 @@ def _hive_spawn_batch(
             )
         seen_names.add(low_nm)
 
-    gate_msg = _batch_primary_gate(args, session_id, [p for _, _, p in entries])
+    gate_msg, gate_code = _batch_primary_gate(args, session_id, [p for _, _, p in entries])
     if gate_msg:
-        return _fail(gate_msg, error_code="coordinator_required", **({"errors": errors} if errors else {}))
+        return _fail(gate_msg, error_code=gate_code or "coordinator_required", **({"errors": errors} if errors else {}))
+
+    ordered_entries, cycle_names = _order_batch_by_deps(entries)
+    if cycle_names:
+        cyc_disp = ", ".join(f"@{c}" for c in cycle_names[:8])
+        return _fail(
+            f"depends_on cycle detected involving {cyc_disp}",
+            error_code="invalid_param",
+            cycle=cycle_names,
+            next="Break circular depends_on references between workers and retry.",
+        )
 
     shared: dict[str, Any] = {
         k: args[k] for k in _SPAWN_BATCH_SHARED_KEYS if args.get(k) is not None and args.get(k) != ""
@@ -4440,7 +4542,7 @@ def _hive_spawn_batch(
     skipped: list[dict[str, Any]] = []
     batch_scope = str(shared.get("scope_id") or "")
     extra_fields: dict[str, Any] = {}
-    for idx, it, prof in _order_batch_by_deps(entries):
+    for idx, it, prof in ordered_entries:
         sub_args = {**shared, **{k: v for k, v in it.items() if k not in ("workers", "team")}}
         try:
             res = json.loads(hive_spawn(sub_args, session_id=session_id, task_id=task_id, **kwargs))
@@ -4511,12 +4613,20 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
     conn = None
     db_file: Path | None = None
     close_conn = False
+    raw_role_pre = args.get("role") if args.get("role") is not None else args.get("role_profile")
+    role_pre = _text(raw_role_pre, "role").strip()
     try:
         conn, db_file, close_conn = _connect_for_session(args, session_id, create_for_owner=False)
         if conn is None:
             if _text(args.get("scope_id"), "scope_id").strip() or _text(args.get("parent_scope_id"), "parent_scope_id").strip():
                 return _fail("Not authorized to access the requested scope.")
             _check_opt_in_before_open(session_id, args)
+            # Validate role & enforce Primary @coordinator gate BEFORE creating an empty swarm.db on disk.
+            if not role_pre:
+                return _fail("role is required", next="Pass role='coordinator'|'coder'|'verifier'|'breaker'|'researcher'|...")
+            pre_profile = _driver.get_role_profile(role_pre, strict=True)
+            if not _driver.is_coordinator_role(pre_profile.name):
+                return _fail(_COORDINATOR_FIRST_MSG, error_code="coordinator_required")
             conn, db_file, close_conn = _connect_for_session(args, session_id, create_for_owner=True)
             if conn is None:
                 return _fail("Not authorized to access the requested scope.")
@@ -4683,7 +4793,18 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
         root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
         root_owner = str((root_scope or scope_row).get("owner_session") or "")
+        scope_owner = str(scope_row.get("owner_session") or "")
         canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+        if canon_caller and canon_caller not in {root_owner, scope_owner}:
+            caller_m = _bus.member_row(conn, scope_id, canon_caller) or _bus.roster_find_in_tree(conn, root_id, canon_caller)
+            if caller_m is not None:
+                c_role = str(caller_m.get("role_profile") or "").strip().lower()
+                if not _driver.is_coordinator_role(c_role):
+                    return _fail(
+                        f"Only @coordinator or @lead may spawn teammates (your role is {c_role or 'worker'!r}). "
+                        "Post spawn requests to @coordinator via hive_post.",
+                        error_code="unauthorized",
+                    )
         if (
             session_id
             and root_owner
@@ -5558,6 +5679,143 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 conn.close()
 
 
+def _is_task_owner_or_coord(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+    canon_caller: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Return (is_owner_or_coordinator, caller_member_row)."""
+    caller_member = _bus.member_row(conn, scope_id, canon_caller) if canon_caller else None
+    caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
+    if not canon_caller:
+        return False, caller_member
+    root_id = str(scope_row.get("root_swarm_id") or scope_id)
+    root_sc = _bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
+    root_owner = str((root_sc or scope_row).get("owner_session") or "")
+    scope_owner = str(scope_row.get("owner_session") or "")
+    is_priv = _driver.is_coordinator_role(caller_role) or (canon_caller in {root_owner, scope_owner})
+    return is_priv, caller_member
+
+
+def _normalize_task_path(raw_p: Any, project_root: str = "") -> str:
+    """Normalize a claim/task path or glob to POSIX forward-slash form; return '' on '..' traversal."""
+    s = str(raw_p or "").strip()
+    if not s:
+        return ""
+    if ".." in [p for p in s.replace("\\", "/").split("/") if p]:
+        return ""
+    norm_fn = getattr(_bus, "claim_normalize_path", None)
+    if project_root and callable(norm_fn):
+        with contextlib.suppress(Exception):
+            s = norm_fn(s, project_root)
+    s = s.replace("\\", "/")
+    while "//" in s:
+        s = s.replace("//", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if len(s) > 1:
+        s = s.rstrip("/")
+    parts = [p for p in s.split("/") if p]
+    if ".." in parts:
+        return ""
+    return s
+
+
+def _caller_task_write_globs(
+    conn: Any,
+    scope_id: str,
+    canon_caller: str,
+    caller_member: dict[str, Any] | None,
+    *,
+    parent_step: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    """Return (can_write, existing_allowed_globs) for a non-coordinator/non-owner caller."""
+    c_role = str((caller_member or {}).get("role_profile") or (parent_step or {}).get("role_profile") or "coder").strip().lower()
+    c_prof = _driver.resolve_role_profile(c_role)
+    if not c_prof.allow_scoped_write or c_prof.can_judge:
+        return False, []
+    p_pkt = _driver._json_loads((parent_step or {}).get("work_packet_json"), {})
+    if isinstance(p_pkt, dict) and p_pkt.get("read_only"):
+        return False, []
+    raw_globs: list[str] = []
+    if isinstance(p_pkt, dict):
+        raw_globs.extend(str(x) for x in (p_pkt.get("allowed_paths") or []) if x)
+    if caller_member is not None:
+        m_paths = _driver._json_loads(caller_member.get("allowed_paths_json"), [])
+        if isinstance(m_paths, list):
+            raw_globs.extend(str(x) for x in m_paths if x)
+    if canon_caller:
+        act = _active_step_for_session(conn, scope_id, canon_caller)
+        if act is not None:
+            a_pkt = _driver._json_loads(act.get("work_packet_json"), {})
+            if isinstance(a_pkt, dict):
+                raw_globs.extend(str(x) for x in (a_pkt.get("allowed_paths") or []) if x)
+    return True, list(dict.fromkeys(raw_globs))
+
+
+def _task_paths_within_globs(requested: list[str], auth_globs: list[str], project_root: str = "") -> bool:
+    """Return True iff every path/glob in requested is strictly contained in auth_globs."""
+    if not requested:
+        return True
+    if not auth_globs:
+        return False
+    norm_auth = [g for g in (_normalize_task_path(ag, project_root) for ag in auth_globs) if g]
+    if not norm_auth:
+        return False
+    for raw_rp in requested:
+        rp = _normalize_task_path(raw_rp, project_root)
+        if not rp:
+            return False
+        rp_l = rp.lower()
+        rp_is_glob = any(c in rp_l for c in "*?[")
+        covered = False
+        for ag in norm_auth:
+            ag_l = ag.lower()
+            if rp_l == ag_l:
+                covered = True
+                break
+            if rp_is_glob:
+                if ag_l == "**":
+                    covered = True
+                    break
+                if ag_l.endswith("/**"):
+                    pref = ag_l[:-3].rstrip("/")
+                    if pref and rp_l.startswith(pref + "/"):
+                        covered = True
+                        break
+                elif ag_l.endswith("/*"):
+                    pref = ag_l[:-2].rstrip("/")
+                    if pref and "**" not in rp_l and rp_l.startswith(pref + "/") and "/" not in rp_l[len(pref) + 1 :]:
+                        covered = True
+                        break
+            else:
+                if ag_l == "**":
+                    covered = True
+                    break
+                if ag_l.endswith("/**"):
+                    pref = ag_l[:-3].rstrip("/")
+                    if pref and (rp_l == pref or rp_l.startswith(pref + "/")):
+                        covered = True
+                        break
+                elif any(c in ag_l for c in "*?["):
+                    if fnmatch.fnmatch(rp_l, ag_l):
+                        covered = True
+                        break
+                    with contextlib.suppress(Exception):
+                        if PurePosixPath(rp_l).match(ag_l):
+                            covered = True
+                            break
+                else:
+                    p_clean = ag_l.rstrip("/")
+                    if p_clean and (rp_l == p_clean or rp_l.startswith(p_clean + "/")):
+                        covered = True
+                        break
+        if not covered:
+            return False
+    return True
+
+
 def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
     conn = None
@@ -5629,6 +5887,16 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 )
             role_filter = _text(args.get("role"), "role", limit=64).strip()
             extra_paths = _str_list(args.get("paths"))
+            is_owner_or_coord, caller_member = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+            if extra_paths and not is_owner_or_coord:
+                can_w, auth_globs = _caller_task_write_globs(conn, scope_id, canon_caller, caller_member)
+                proj_root_claim = _scope_project_root(conn, scope_id)
+                if not can_w or not _task_paths_within_globs(extra_paths, auth_globs, proj_root_claim):
+                    return _fail(
+                        "Only @coordinator or scope owner can expand task allowed_paths beyond your existing scope.",
+                        error_code="unauthorized",
+                        next="Omit paths= when claiming an existing task, or ask @coordinator to grant paths via hive_post.",
+                    )
             claimer = canon_caller or session_id or "worker"
             res = _bus.step_claim_ready(conn, scope_id, claimer, step_id=target_sid, role_profile=role_filter)
             if not res.get("claimed"):
@@ -5680,6 +5948,28 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             )
             if parent_sid <= 0:
                 return _fail("task (@name or ID) is required to split", next="Call hive_task(action='dag') to inspect task IDs.")
+            parent_step = _driver._step_fetch(conn, scope_id, parent_sid)
+            if not parent_step:
+                return _fail(f"task #{parent_sid} not found in scope {scope_id!r}", next="Call hive_task(action='dag') to inspect task IDs.")
+            is_owner_or_coord, caller_member = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+            parent_pkt = _driver._json_loads(parent_step.get("work_packet_json"), {})
+            parent_allowed = [str(x) for x in (parent_pkt.get("allowed_paths") or []) if x] if isinstance(parent_pkt, dict) else []
+            can_split_write, split_auth_globs = (True, [])
+            proj_root_split = _scope_project_root(conn, scope_id)
+            if not is_owner_or_coord:
+                p_owner = str(parent_step.get("child_session") or "").strip()
+                if p_owner and p_owner != canon_caller:
+                    return _fail(
+                        "Only the assigned teammate or @coordinator may split this task.",
+                        error_code="unauthorized",
+                    )
+                can_split_write, split_auth_globs = _caller_task_write_globs(
+                    conn,
+                    scope_id,
+                    canon_caller,
+                    caller_member,
+                    parent_step=parent_step,
+                )
             raw_subs = args.get("subtasks")
             if isinstance(raw_subs, str):
                 with contextlib.suppress(Exception):
@@ -5699,7 +5989,20 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 srole_raw = _text(raw_item.get("role"), "role", limit=64).strip()
                 spaths = _str_list(raw_item.get("paths"))
                 pkt: dict[str, Any] = {"objective": sobj}
-                if spaths:
+                if not is_owner_or_coord:
+                    if spaths:
+                        if not can_split_write or not _task_paths_within_globs(spaths, split_auth_globs, proj_root_split):
+                            return _fail(
+                                "Only @coordinator or scope owner can grant paths outside your existing allowed_paths.",
+                                error_code="unauthorized",
+                                next="Keep split subtask paths within your assigned allowed_paths or omit paths to inherit them.",
+                            )
+                        pkt["allowed_paths"] = spaths
+                    elif parent_allowed or split_auth_globs:
+                        pkt["allowed_paths"] = list(parent_allowed or split_auth_globs)
+                    if not can_split_write or (isinstance(parent_pkt, dict) and parent_pkt.get("read_only")):
+                        pkt["read_only"] = True
+                elif spaths:
                     pkt["allowed_paths"] = spaths
                 dep_indices: list[int] = []
                 ext_deps: list[int] = []

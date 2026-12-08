@@ -27,8 +27,20 @@ DESKTOP_SRC = ROOT / "packages" / "desktop"
 SWARM_SKILL_SRC = PLUGIN_SRC / "skills" / "swarm"
 ID = "hermes-swarm"
 IGNORE = shutil.ignore_patterns(
-    "__pycache__", "*.pyc", "*.db", "*.db-wal", "*.db-shm", "node_modules", ".venv-test"
+    "__pycache__",
+    "*.pyc",
+    ".pytest_cache",
+    "tests",
+    ".plugin-under-test.mjs",
+    ".sdk-stub.mjs",
+    ".DS_Store",
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+    "node_modules",
+    ".venv-test",
 )
+PRUNE_ON_INSTALL = frozenset({".pytest_cache", "tests", ".plugin-under-test.mjs", ".sdk-stub.mjs", ".DS_Store"})
 
 
 def hermes_home() -> Path:
@@ -162,6 +174,16 @@ def copy_tree(src: Path, dst: Path, dry: bool) -> None:
                 child.unlink()
         except OSError:
             kept.append(child.name)
+    for stale_name in PRUNE_ON_INSTALL:
+        stale_path = dst / stale_name
+        if stale_path.exists():
+            try:
+                if stale_path.is_dir():
+                    shutil.rmtree(stale_path, ignore_errors=True)
+                else:
+                    stale_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     shutil.copytree(src, dst, ignore=IGNORE, dirs_exist_ok=True)
     print(f"files: {dst}" + (f" (left in place: {', '.join(kept)})" if kept else ""))
 

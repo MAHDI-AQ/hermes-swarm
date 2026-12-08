@@ -605,14 +605,22 @@ def _compute_mission_phase(
     summary_progress: dict[str, Any],
     active_row: dict[str, Any],
     goal: str,
+    verif_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute SQLite-derived mission phase HUD telemetry with zero invented metrics."""
     chk_sum = bb_checks.get("summary") or {}
     checks_passed = int(chk_sum.get("passed") or 0)
     checks_failed = int(chk_sum.get("failed") or 0)
-    reviews_passed = sum(
-        1 for r in bb_reviews if str(r.get("state") or "").lower() in ("passed", "approved", "converged", "accepted", "done")
-    )
+    vs = verif_summary if isinstance(verif_summary, dict) else {}
+    has_writer_steps = bool(vs.get("has_writer_steps"))
+    has_judge_pass = bool(vs.get("has_judge_pass"))
+    has_converged_review = bool(vs.get("has_converged_review"))
+    judge_pass_steps = list(vs.get("judge_pass_steps") or ())
+    converged_review_ids = list(vs.get("converged_review_ids") or ())
+    closed_by_val = str(active_row.get("closed_by") or "").strip().lower()
+    is_forced_close = closed_by_val == "forced"
+    independently_verified = bool((has_judge_pass or has_converged_review) and not is_forced_close)
+    reviews_passed = len(judge_pass_steps) + len(converged_review_ids)
     open_reviews = sum(1 for r in bb_reviews if str(r.get("state") or "").lower() == "open")
     awaiting_qa = max(int(summary_progress.get("review") or 0), open_reviews)
     active_workers = sum(
@@ -655,7 +663,13 @@ def _compute_mission_phase(
             completed.append("build")
     elif run_status in ("closed", "done"):
         current = "shipped"
-        completed = ["launch", "plan", "build", "verify", "shipped"]
+        if independently_verified:
+            completed = ["launch", "plan", "build", "verify", "shipped"]
+        else:
+            completed = ["launch", "plan"]
+            if steps_done > 0 or has_writer_steps:
+                completed.append("build")
+            completed.append("shipped")
     elif has_reopened_signal:
         current = "reopened"
         completed = ["launch", "plan", "build"]
@@ -727,6 +741,7 @@ def _compute_mission_phase(
         "awaiting_qa": awaiting_qa,
         "velocity_ppm": velocity_ppm,
         "last_progress_ts": last_progress_ts,
+        "verified": independently_verified,
         "cancelled": is_cancelled,
     }
 
@@ -738,12 +753,16 @@ def _compute_member_badges(
     tool_stats: dict[str, Any],
     checks_stats: dict[str, int],
     deliverables_cnt: int,
+    research_notes_cnt: int = 0,
     verdict_passed_cnt: int,
     verdict_failed_cnt: int,
     review_crs_cnt: int,
     contract_cnt: int,
     team_steps_total: int,
     run_done_or_shipped: bool,
+    step_verified_by_judge: bool = False,
+    independently_verified: bool = False,
+    is_forced_close: bool = False,
 ) -> list[dict[str, str]]:
     """Compute strictly SQLite/telemetry-proven member badges (zero invented numbers)."""
     badges: list[dict[str, str]] = []
@@ -817,27 +836,43 @@ def _compute_member_badges(
             "proof": f"{team_steps_total} steps planned" if team_steps_total >= 2 else f"{contract_cnt} contract(s)",
         })
 
-    if read_search_cnt >= 3 or (
-        deliverables_cnt >= 1
-        and (av_role in ("researcher", "briefer", "librarian", "analyst", "synthesizer", "documenter", "architect") or read_search_cnt >= 1 or deliverables_cnt >= 2)
+    is_research_role = av_role in ("researcher", "briefer", "librarian", "analyst", "synthesizer")
+    if read_search_cnt >= 10 or research_notes_cnt >= 2 or (
+        is_research_role and (tasks_done >= 1 or research_notes_cnt >= 1 or read_search_cnt >= 3)
     ):
+        proof_dr = (
+            f"{read_search_cnt} reads/searches"
+            if read_search_cnt >= 10
+            else (
+                f"{research_notes_cnt} research note(s)"
+                if research_notes_cnt >= 2
+                else (f"{read_search_cnt} reads/searches" if read_search_cnt >= 3 else "Research role deliverables")
+            )
+        )
         badges.append({
             "id": "deep_researcher",
             "label": "Deep Researcher",
             "tone": "violet",
-            "proof": f"{read_search_cnt} reads/searches" if read_search_cnt >= 3 else f"{deliverables_cnt} deliverable(s)",
+            "proof": proof_dr,
         })
 
-    verified_cnt = chk_passed + verdict_passed_cnt
-    if tasks_done >= 1 and (
-        verified_cnt >= 1
-        or (run_done_or_shipped and any(st.get("requires_verdict") and str(st.get("status") or "").lower() == "done" for st in non_sup_steps))
+    if not is_forced_close and (
+        (is_qa and verdict_passed_cnt >= 1 and tasks_done >= 1)
+        or (
+            tasks_done >= 1
+            and (step_verified_by_judge or (run_done_or_shipped and independently_verified))
+        )
     ):
+        proof_vs = (
+            f"{verdict_passed_cnt} verdict PASS(es)"
+            if (is_qa and verdict_passed_cnt >= 1)
+            else "Verified by independent QA"
+        )
         badges.append({
             "id": "verified_ship",
             "label": "Verified Ship",
             "tone": "emerald",
-            "proof": f"{verified_cnt} check(s) passed" if verified_cnt >= 1 else "Verified step shipped",
+            "proof": proof_vs,
         })
     return badges
 
@@ -859,6 +894,10 @@ def _compute_swarm_badges(
     workstreams: list[dict[str, Any]],
     failed_verdicts_total: int,
     reviews_passed: int,
+    total_research_notes: int = 0,
+    independently_verified: bool = False,
+    judge_pass_steps: list[str] | tuple[str, ...] = (),
+    converged_review_ids: list[int] | tuple[int, ...] = (),
 ) -> list[dict[str, str]]:
     """Compute strictly SQLite/telemetry-proven swarm-level badges."""
     badges: list[dict[str, str]] = []
@@ -929,11 +968,20 @@ def _compute_swarm_badges(
         + int(((v or {}).get("tools_by_kind") or {}).get("searching") or 0)
         for v in live_tool_stats.values()
     )
-    if tot_rs >= 5 or len(deliverables) >= 2 or len(bb_facts) >= 2:
+    has_active_researcher = any(
+        str(m.get("avatar_role") or "") in ("researcher", "briefer", "librarian", "analyst", "synthesizer")
+        and int(m.get("tasks_done") or 0) >= 1
+        for m in members
+    )
+    if tot_rs >= 10 or total_research_notes >= 2 or len(bb_facts) >= 2 or has_active_researcher:
         proof_txt = (
             f"{tot_rs} reads/searches"
-            if tot_rs >= 5
-            else (f"{len(deliverables)} deliverables" if len(deliverables) >= 2 else f"{len(bb_facts)} facts recorded")
+            if tot_rs >= 10
+            else (
+                f"{total_research_notes} research note(s)"
+                if total_research_notes >= 2
+                else (f"{len(bb_facts)} facts recorded" if len(bb_facts) >= 2 else "Research role verified")
+            )
         )
         badges.append({
             "id": "deep_researcher",
@@ -942,12 +990,14 @@ def _compute_swarm_badges(
             "proof": proof_txt,
         })
 
-    if run_status in ("done", "closed") and not scope_cancelled and (chk_passed >= 1 or reviews_passed >= 1):
+    if run_status in ("done", "closed") and not scope_cancelled and independently_verified:
+        jp_cnt = len(judge_pass_steps)
+        cr_cnt = len(converged_review_ids)
         badges.append({
             "id": "verified_ship",
             "label": "Verified Ship",
             "tone": "emerald",
-            "proof": f"{chk_passed} checks passed" if chk_passed >= 1 else f"{reviews_passed} review(s) approved",
+            "proof": f"{jp_cnt} judge pass(es)" if jp_cnt >= 1 else f"{cr_cnt} converged review(s)",
         })
     return badges
 
@@ -3443,6 +3493,8 @@ def state_payload(
     check_items_raw: list[dict[str, Any]] = []
     checks_by_producer: dict[str, dict[str, int]] = {}
     deliverables_by_producer: dict[str, int] = {}
+    research_notes_by_producer: dict[str, int] = {}
+    total_research_notes = 0
     verdict_outcomes_by_producer: dict[str, dict[str, int]] = {}
     files_prose_map: dict[int, tuple[str, bool]] = {}
     failed_verdicts_total = 0
@@ -3655,6 +3707,11 @@ def state_payload(
             canon_prod_d = tip_to_canonical.get(prod_sess, prod_sess)
             if canon_prod_d:
                 deliverables_by_producer[canon_prod_d] = deliverables_by_producer.get(canon_prod_d, 0) + 1
+        if stype.strip().lower() in ("note", "research", "plan", "context_pack"):
+            total_research_notes += 1
+            canon_prod_rn = tip_to_canonical.get(prod_sess, prod_sess)
+            if canon_prod_rn:
+                research_notes_by_producer[canon_prod_rn] = research_notes_by_producer.get(canon_prod_rn, 0) + 1
         artifacts.append(entry)
 
     # Steps for target_scope_ids (with child_scope_id & sub_progress)
@@ -5339,24 +5396,62 @@ def state_payload(
         for mem in members:
             if mem["name"].lower() == a_lbl_c:
                 contracts_by_author[mem["session"]] = contracts_by_author.get(mem["session"], 0) + 1
+    verif_summary: dict[str, Any] = {
+        "has_writer_steps": False,
+        "has_judge_pass": False,
+        "has_converged_review": False,
+        "writer_steps": [],
+        "judge_pass_steps": [],
+        "converged_review_ids": [],
+    }
+    try:
+        bus_mod = _bus or load_bus()
+        sv_fn = getattr(bus_mod, "scope_verification_summary", None) if bus_mod is not None else None
+        if callable(sv_fn):
+            sv_scope = str(root_scope["scope_id"] if is_all_scopes else active_scope_id)
+            sv_res = sv_fn(conn, sv_scope)
+            if isinstance(sv_res, dict):
+                verif_summary = sv_res
+    except Exception:
+        pass
+    judge_pass_steps = list(verif_summary.get("judge_pass_steps") or ())
+    converged_review_ids = list(verif_summary.get("converged_review_ids") or ())
+    judge_pass_set = {str(x) for x in judge_pass_steps}
+    closed_by_val = str(active_row.get("closed_by") or root_scope.get("closed_by") or "").strip().lower()
+    is_forced_close = closed_by_val == "forced"
+    independently_verified = bool(
+        (verif_summary.get("has_judge_pass") or verif_summary.get("has_converged_review"))
+        and not is_forced_close
+    )
+
     non_sup_steps_all = [s for s in steps if not s.get("superseded")]
     run_done_or_shipped = bool(run_status in ("done", "closed") and not scope_cancelled)
     for mem in members:
         m_sid = mem["session"]
         mem_non_sup = [s for s in member_steps_map.get(m_sid, []) if not _step_is_superseded(s)]
         vo = verdict_outcomes_by_producer.get(m_sid, {})
+        mem_step_verified = False
+        for s in mem_non_sup:
+            s_nm = str(s.get("name") or s.get("lane_key") or f"step-{int(s.get('step_id') or 0)}")
+            if s_nm in judge_pass_set or f"{s_nm}:verdict" in judge_pass_set:
+                mem_step_verified = True
+                break
         mem["badges"] = _compute_member_badges(
             mem,
             non_sup_steps=mem_non_sup,
             tool_stats=live_tool_stats.get(m_sid) or {},
             checks_stats=checks_by_producer.get(m_sid) or {},
             deliverables_cnt=deliverables_by_producer.get(m_sid, 0),
+            research_notes_cnt=research_notes_by_producer.get(m_sid, 0),
             verdict_passed_cnt=int(vo.get("passed") or 0),
             verdict_failed_cnt=int(vo.get("failed") or 0),
             review_crs_cnt=review_crs_by_author.get(m_sid, 0),
             contract_cnt=contracts_by_author.get(m_sid, 0),
             team_steps_total=steps_live_total,
             run_done_or_shipped=run_done_or_shipped,
+            step_verified_by_judge=mem_step_verified,
+            independently_verified=independently_verified,
+            is_forced_close=is_forced_close,
         )
     for tp in team_preview:
         mm_tp = member_by_session.get(str(tp.get("session") or ""))
@@ -5381,6 +5476,7 @@ def state_payload(
         summary_progress=summary_progress,
         active_row=active_row,
         goal=goal,
+        verif_summary=verif_summary,
     )
     overview["mission_phase"] = mission_phase
     overview["swarm_badges"] = _compute_swarm_badges(
@@ -5399,6 +5495,10 @@ def state_payload(
         workstreams=workstreams,
         failed_verdicts_total=failed_verdicts_total,
         reviews_passed=int(mission_phase.get("reviews_passed") or 0),
+        total_research_notes=total_research_notes,
+        independently_verified=independently_verified,
+        judge_pass_steps=judge_pass_steps,
+        converged_review_ids=converged_review_ids,
     )
 
     waiting_steps = sum(1 for s in steps if s["status"] == "waiting")

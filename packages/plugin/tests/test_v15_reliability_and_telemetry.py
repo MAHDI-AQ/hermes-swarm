@@ -29,6 +29,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import contextlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -54,7 +55,29 @@ plugin_api = load("dashboard.plugin_api")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
 DESKTOP_DIR = REPO_ROOT / "packages" / "desktop"
-HERMES_AGENT_DIR = Path(r"C:\Users\mahdi\AppData\Local\hermes\hermes-agent")
+
+
+def _find_hermes_agent_dir() -> Path | None:
+    env_dir = (os.environ.get("HERMES_AGENT_DIR") or "").strip()
+    local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+    hermes_home = (os.environ.get("HERMES_HOME") or "").strip()
+    candidates = [
+        Path(env_dir) if env_dir else None,
+        (Path(hermes_home).parent / "hermes-agent") if hermes_home else None,
+        (Path(local_app) / "hermes" / "hermes-agent") if local_app else None,
+        Path.home() / "AppData" / "Local" / "hermes" / "hermes-agent",
+        Path.home() / ".local" / "share" / "hermes" / "hermes-agent",
+        Path.home() / ".hermes" / "hermes-agent",
+        REPO_ROOT.parent / "hermes-agent",
+        REPO_ROOT.parent.parent / "hermes-agent",
+    ]
+    for cand in candidates:
+        if cand is not None and (cand / "tools" / "deferral.py").is_file():
+            return cand
+    return None
+
+
+HERMES_AGENT_DIR = _find_hermes_agent_dir()
 
 
 def _clear_runtime_state() -> None:
@@ -275,17 +298,21 @@ def test_v15_deferred_schemas_pass_hermes_validator(v15_env):
         params = s.get("parameters") or {}
         assert params.get("additionalProperties") is not False, f"{s['name']} must omit top-level additionalProperties:false"
 
-    assert HERMES_AGENT_DIR.is_dir()
-    ha_str = str(HERMES_AGENT_DIR)
-    added = ha_str not in sys.path
+    assert schemas.HIVE_SUBMIT["parameters"]["required"] == []
+
+    ha_str = str(HERMES_AGENT_DIR) if HERMES_AGENT_DIR is not None else ""
+    added = bool(ha_str and ha_str not in sys.path)
     if added:
         sys.path.insert(0, ha_str)
 
     registered_names = []
     saved_entries = {}
     try:
-        from tools.deferral import validate_deferred_call_args
-        from tools.registry import registry
+        try:
+            from tools.deferral import validate_deferred_call_args
+            from tools.registry import registry
+        except ImportError:
+            pytest.skip("hermes-agent checkout not available for deferred validator check")
 
         with registry._lock:  # noqa: SLF001
             for s in schemas.ALL_SCHEMAS:
@@ -322,10 +349,12 @@ def test_v15_deferred_schemas_pass_hermes_validator(v15_env):
             ("hive_memory", {"action": "list", "scope_id": "sw-demo"}),
             ("hive_memory", {"action": "store", "key": "wal_mode", "value": "enabled", "kind": "decision", "scope_id": "sw-demo"}),
             ("hive_submit", {"action": "submit", "outcome": "done", "summary": "Verified build", "evidence": ["pytest -q"], "scope_id": "sw-demo"}),
+            ("hive_submit", {"message": "Verified via message alias", "evidence": ["pytest -q"], "scope_id": "sw-demo"}),
+            ("hive_submit", {"body": "Verified via body alias", "evidence": ["pytest -q"], "scope_id": "sw-demo"}),
             ("hive_task", {"action": "dag", "filter": "ready", "scope_id": "sw-demo"}),
             ("hive_artifact", {"action": "slice", "artifact_id": 12, "start_line": 1, "end_line": 40, "scope_id": "sw-demo"}),
         ]
-        assert len(deferred_payloads) == 11
+        assert len(deferred_payloads) == 13
         for tool_name, call_args in deferred_payloads:
             err = validate_deferred_call_args(tool_name, call_args)
             assert err is None, f"Deferred validation rejected {tool_name}({call_args}): {err}"
@@ -807,25 +836,30 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
     assert s_fm.get("version") == "15.0.0" and len(s_desc) == 58
     assert c_fm.get("version") == "15.0.0" and len(c_desc) == 57
 
-    ha_str = str(HERMES_AGENT_DIR)
-    added = ha_str not in sys.path
+    ha_str = str(HERMES_AGENT_DIR) if HERMES_AGENT_DIR is not None else ""
+    added = bool(ha_str and ha_str not in sys.path)
     if added:
         sys.path.insert(0, ha_str)
     prev_ctx = init._PLUGIN_CTX  # noqa: SLF001
     prev_tools_ctx = tools.get_ctx()
     try:
-        import hermes_cli.plugins as hp
-        import agent.skill_utils as su
+        try:
+            import hermes_cli.plugins as hp
+            import agent.skill_utils as su
+        except ImportError:
+            hp = None
+            su = None
 
-        manifest = hp.parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
-        pm = hp.PluginManager(owner_home=tmp_path)
-        real_ctx = hp.PluginContext(manifest, pm)
-        init.register(real_ctx)
-        by_qname = {m["name"]: m for m in pm.list_plugin_skill_metadata()}
-        assert by_qname["hermes-swarm:swarm"]["description"] == s_desc
-        assert by_qname["hermes-swarm:swarm-cooperation"]["description"] == c_desc
-        assert su.clip_skill_description(s_desc, su.SKILL_PROMPT_DESC_LIMIT) == s_desc
-        assert su.clip_skill_description(c_desc, su.SKILL_PROMPT_DESC_LIMIT) == c_desc
+        if hp is not None and su is not None:
+            manifest = hp.parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
+            pm = hp.PluginManager(owner_home=tmp_path)
+            real_ctx = hp.PluginContext(manifest, pm)
+            init.register(real_ctx)
+            by_qname = {m["name"]: m for m in pm.list_plugin_skill_metadata()}
+            assert by_qname["hermes-swarm:swarm"]["description"] == s_desc
+            assert by_qname["hermes-swarm:swarm-cooperation"]["description"] == c_desc
+            assert su.clip_skill_description(s_desc, su.SKILL_PROMPT_DESC_LIMIT) == s_desc
+            assert su.clip_skill_description(c_desc, su.SKILL_PROMPT_DESC_LIMIT) == c_desc
     finally:
         with contextlib.suppress(Exception):
             watchdog.stop(timeout_s=1.0)
@@ -852,3 +886,272 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
         assert not forbin_re.search(txt), f"Unexpected forbidden token in {label}"
         if label != "plugin.yaml":
             assert not re.search(r"\bmahdi\b", txt, re.IGNORECASE), f"Unexpected personal reference in {label}"
+
+
+def test_v15_wave5b_p0_tool_call_gates_scope_isolation_and_store_probe(v15_env, monkeypatch):
+    """Covers Wave 5B P0/P1 fixes: repaired/batched tool_call gates, cross-swarm scope_id isolation, hive_task paths & store probes."""
+    _hh_dir, ws_dir, ctx = v15_env
+    pri = "sess_v15_w5b_pri"
+    coord = "sess_v15_w5b_coord"
+    coder = "sess_v15_w5b_coder"
+    verifier = "sess_v15_w5b_ver"
+
+    scope_id, db_file = _bootstrap_root_with_coord(ctx, monkeypatch, owner_sess=pri, coord_sess=coord)
+
+    # 1. Vision-Only Primary: malformed flat tool_call(name='delegate_task') MUST repair AND still fail Step 3 block (no early-return bypass)
+    pri_rep_del = ctx.hooks["pre_tool_call"](
+        tool_name="tool_call",
+        args={"name": "delegate_task", "goal": "bypass primary gate"},
+        session_id=pri,
+    )
+    assert isinstance(pri_rep_del, dict) and pri_rep_del.get("action") == "block"
+
+    conn = bus.connect(db_file)
+    try:
+        st_code = bus.step_create(
+            conn,
+            scope_id,
+            name="coder",
+            role_profile="coder",
+            work_packet={"objective": "Implement API", "allowed_paths": ["src/api/**"]},
+        )
+        bus.roster_upsert(
+            conn,
+            scope_id,
+            coder,
+            subagent_id="sa-w5b-c",
+            role_name="coder",
+            role_profile="coder",
+            allowed_paths=["src/api/**"],
+            state="active",
+        )
+        bus.step_claim_cas(conn, scope_id, coder, step_id=int(st_code))
+
+        st_ready = bus.step_create(
+            conn,
+            scope_id,
+            name="unclaimed-doc",
+            role_profile="coder",
+            work_packet={"objective": "Write helper", "allowed_paths": ["src/api/helpers.py"]},
+        )
+        st_ver = bus.step_create(conn, scope_id, name="verifier", role_profile="verifier", work_packet={"objective": "Verify API"})
+        bus.roster_upsert(conn, scope_id, verifier, subagent_id="sa-w5b-v", role_name="verifier", role_profile="verifier", state="active")
+        bus.step_claim_cas(conn, scope_id, verifier, step_id=int(st_ver))
+        bus.evidence_record(conn, scope_id, st_code, 1, coder, "pytest -q", 0, "tree-w5b")
+    finally:
+        bus.close_pooled(db_file)
+
+    # 1b. Confined coder malformed flat tool_call(name='write_file', path outside allowed_paths) MUST still be blocked,
+    #     read-only verifier flat write_file blocked, whereas legitimate flat read_file still repairs cleanly via modify
+    coder_rep_bad = ctx.hooks["pre_tool_call"](
+        tool_name="tool_call",
+        args={"name": "write_file", "path": str(ws_dir / "docs" / "escape.py"), "content": "x = 1"},
+        session_id=coder,
+    )
+    assert isinstance(coder_rep_bad, dict) and coder_rep_bad.get("action") == "block"
+
+    ver_rep_bad = ctx.hooks["pre_tool_call"](
+        tool_name="tool_call",
+        args={"name": "write_file", "path": str(ws_dir / "src" / "api" / "app.py"), "content": "x = 1"},
+        session_id=verifier,
+    )
+    assert isinstance(ver_rep_bad, dict) and ver_rep_bad.get("action") == "block"
+
+    coder_rep_read = ctx.hooks["pre_tool_call"](
+        tool_name="tool_call",
+        args={"name": "read_file", "path": "README.md"},
+        session_id=coder,
+    )
+    assert isinstance(coder_rep_read, dict) and coder_rep_read.get("action") == "modify"
+    assert coder_rep_read["args"]["calls"][0]["name"] == "read_file"
+
+    # 2. Multi-entry tool_call(calls=[read_file, write_file(outside)]) MUST block AND calls=[hive_inbox, write_file] invalidates evidence
+    batch_escape = ctx.hooks["pre_tool_call"](
+        tool_name="tool_call",
+        args={
+            "calls": [
+                {"name": "read_file", "arguments": {"path": str(ws_dir / "src" / "api" / "app.py")}},
+                {"name": "write_file", "arguments": {"path": str(ws_dir / "docs" / "escape2.py"), "content": "boom"}},
+            ]
+        },
+        session_id=coder,
+    )
+    assert isinstance(batch_escape, dict) and batch_escape.get("action") == "block"
+
+    ctx.hooks["post_tool_call"](
+        tool_name="tool_call",
+        args={
+            "calls": [
+                {"name": "hive_inbox", "arguments": {}},
+                {"name": "write_file", "arguments": {"path": str(ws_dir / "src" / "api" / "app.py"), "content": "updated"}},
+            ]
+        },
+        session_id=coder,
+    )
+    conn = bus.connect(db_file)
+    try:
+        ev_rows = bus.artifact_list(conn, scope_id, step_id=st_code, limit=10)
+        assert json.loads(ev_rows[0]["meta_json"]).get("valid") is False
+
+        # Re-record fresh evidence, then verify compound shell with trailing doc redirect STILL invalidates evidence
+        bus.evidence_record(conn, scope_id, st_code, 1, coder, "pytest -q", 0, "tree-w5b-2")
+    finally:
+        bus.close_pooled(db_file)
+
+    compound_cmd = "sed -i 's/a/b/' src/api/app.py && echo ok > README.md"
+    assert init._shell_has_compound_mutation({"command": compound_cmd}) is True  # noqa: SLF001
+    ctx.hooks["post_tool_call"](
+        tool_name="terminal",
+        args={"command": compound_cmd},
+        result={"output": "", "returncode": 0},
+        session_id=coder,
+    )
+    conn = bus.connect(db_file)
+    try:
+        ev_rows2 = bus.artifact_list(conn, scope_id, step_id=st_code, limit=10)
+        assert json.loads(ev_rows2[0]["meta_json"]).get("valid") is False
+    finally:
+        bus.close_pooled(db_file)
+
+    # 3. Cross-swarm hive_scope(open, scope_id=victim, owner=victim, force_new=True) fails closed & owner= spoofing ignored
+    attacker = "sess_v15_w5b_attacker"
+    hijack = json.loads(
+        tools.hive_scope(
+            {"action": "open", "goal": "Hijack scope", "scope_id": scope_id, "owner": pri, "force_new": True},
+            session_id=attacker,
+        )
+    )
+    assert hijack["ok"] is False and hijack.get("error_code") == "scope_id_conflict"
+    conn = bus.connect(db_file)
+    try:
+        victim_row = bus.scope_get(conn, scope_id)
+        assert victim_row is not None and victim_row["owner_session"] == pri and "Hijack" not in str(victim_row.get("vision_anchor_json") or "")
+    finally:
+        bus.close_pooled(db_file)
+
+    spoof_open = json.loads(
+        tools.hive_scope(
+            {"action": "open", "goal": "Legit attacker own scope", "owner": pri},
+            session_id=attacker,
+        )
+    )
+    assert spoof_open["ok"] is True
+    att_db = bus.db_path_for_owner(attacker)
+    aconn = bus.connect(att_db)
+    try:
+        att_row = bus.scope_get(aconn, spoof_open["scope_id"])
+        assert att_row is not None and att_row["owner_session"] == attacker
+    finally:
+        bus.close_pooled(att_db)
+
+    # 4. Confined worker hive_task(claim) & hive_task(split) path escalation (paths=['**']) rejected with unauthorized
+    bad_claim = json.loads(tools.hive_task({"action": "claim", "task": st_ready, "paths": ["**"]}, session_id=coder))
+    assert bad_claim["ok"] is False and bad_claim.get("error_code") == "unauthorized"
+
+    bad_split = json.loads(
+        tools.hive_task(
+            {"action": "split", "subtasks": [{"name": "wide-sub", "objective": "Break confinement", "paths": ["**"]}]},
+            session_id=coder,
+        )
+    )
+    assert bad_split["ok"] is False and bad_split.get("error_code") == "unauthorized"
+
+    ok_split = json.loads(
+        tools.hive_task(
+            {"action": "split", "subtasks": [{"name": "narrow-sub", "objective": "Stay in src/api"}]},
+            session_id=coder,
+        )
+    )
+    assert ok_split["ok"] is True and ok_split["created_steps"]
+    conn = bus.connect(db_file)
+    try:
+        sub_row = bus.step_get(conn, scope_id, int(ok_split["created_steps"][0]["step_id"]))
+        sub_pkt = json.loads((sub_row or {}).get("work_packet_json") or "{}")
+        assert sub_pkt.get("allowed_paths") == ["src/api/**"]
+    finally:
+        bus.close_pooled(db_file)
+
+    # 5. Path.home() / AppData / Local / hermes / plugin-data .iterdir() probe blocked
+    home_probe = ctx.hooks["pre_tool_call"](
+        tool_name="execute_code",
+        args={"code": "from pathlib import Path\nprint(list((Path.home() / 'AppData' / 'Local' / 'hermes' / 'plugin-data').iterdir()))"},
+        session_id=coder,
+    )
+    assert isinstance(home_probe, dict) and home_probe.get("action") == "block"
+
+
+def test_v15_wave5b_honest_force_close_batch_cycles_worker_spawn_and_post_thinking(v15_env, monkeypatch):
+    """Covers forced unverified close truth, batch cycle detection, worker hive_spawn block & post-tool activity_kind='thinking'."""
+    _hh_dir, ws_dir, ctx = v15_env
+    pri = "sess_v15_w5bh_pri"
+    coord = "sess_v15_w5bh_coord"
+    coder = "sess_v15_w5bh_coder"
+
+    scope_id, db_file = _bootstrap_root_with_coord(ctx, monkeypatch, owner_sess=pri, coord_sess=coord)
+
+    # 1. Batch hive_spawn rejects cyclic depends_on cleanly with explicit cycle error
+    cyc = json.loads(
+        tools.hive_spawn(
+            {
+                "workers": [
+                    {"name": "alpha", "role": "coder", "brief": "A", "paths": ["src/a/"], "depends_on": ["beta"]},
+                    {"name": "beta", "role": "coder", "brief": "B", "paths": ["src/b/"], "depends_on": ["alpha"]},
+                ]
+            },
+            session_id=coord,
+        )
+    )
+    assert cyc["ok"] is False and "depends_on cycle detected" in cyc["error"]
+
+    # 2. Worker session calling hive_spawn is blocked defense-in-depth with error_code='unauthorized'
+    conn = bus.connect(db_file)
+    try:
+        st_c = bus.step_create(conn, scope_id, name="coder", role_profile="coder", work_packet={"objective": "Implement fix"})
+        bus.roster_upsert(conn, scope_id, coder, subagent_id="sa-w5bh-c", role_name="coder", role_profile="coder", state="active")
+        bus.step_claim_cas(conn, scope_id, coder, step_id=int(st_c))
+    finally:
+        bus.close_pooled(db_file)
+
+    worker_sp = json.loads(
+        tools.hive_spawn(
+            {"name": "rogue", "role": "coder", "brief": "Unauthorized child"},
+            session_id=coder,
+        )
+    )
+    assert worker_sp["ok"] is False and worker_sp.get("error_code") == "unauthorized"
+
+    # 3. Non-failing post_tool_call sets activity_kind='thinking'
+    ctx.hooks["post_tool_call"](
+        tool_name="read_file",
+        args={"path": str(ws_dir / "README.md")},
+        result={"ok": True, "content": "hello"},
+        session_id=coder,
+    )
+    act = init.LIVE_ACTIVITY.get(coder) or {}
+    assert act.get("activity_kind") == "thinking"
+
+    # 4. Honest unverified force=True scope_close: verified=False, closed_by='forced', no verify/verified_ship/deep_researcher
+    conn = bus.connect(db_file)
+    try:
+        bus.step_submit(conn, scope_id, st_c, coder, status="done", summary="Writer finished without QA")
+        bus.artifact_add(conn, scope_id, coder, "submit", type_value="delta", body="A" * 260, step_id=st_c, attempt=1)
+    finally:
+        bus.close_pooled(db_file)
+
+    forced = json.loads(tools.hive_scope({"action": "close", "force": True, "summary": "Force close without QA"}, session_id=pri))
+    assert forced["ok"] is True and forced["verified"] is False
+
+    conn = bus.connect(db_file)
+    try:
+        closed_row = bus.scope_get(conn, scope_id)
+        assert closed_row is not None and closed_row["closed_by"] == "forced"
+        st = board_state.state_payload(conn, scope_id, viewer=pri, scope_id=scope_id)
+    finally:
+        bus.close_pooled(db_file)
+    m_phase = st["overview"]["mission_phase"]
+    assert m_phase.get("verified") is False
+    assert "verify" not in (m_phase.get("completed") or [])
+    swarm_badge_ids = {b["id"] for b in st["overview"]["swarm_badges"]}
+    assert "verified_ship" not in swarm_badge_ids
+    m_coder = next(m for m in st["members"] if m["name"] == "coder")
+    assert "deep_researcher" not in {b["id"] for b in m_coder["badges"]}
