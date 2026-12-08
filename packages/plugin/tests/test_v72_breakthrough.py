@@ -195,7 +195,9 @@ def test_v72_escalation_routing_and_at_prefix_normalization(v72_env):
         )
         assert esc_at["ok"] is True and esc_at["holder"] == "coord_er"
         p_at = json.loads(tools.hive_post({"scope_id": sid, "to": target_ref, "body": "ping"}, session_id=audio_sess))
-        assert p_at["ok"] is True and p_at["to_sessions"] == ["coord_er"]
+        assert p_at["ok"] is True and "to_sessions" not in p_at and "wake_results" not in p_at
+        row_p = conn.execute("SELECT to_session FROM messages WHERE id=?", (p_at["message_id"],)).fetchone()
+        assert row_p is not None and row_p["to_session"] == "coord_er"
 
 
 def test_v72_post_done_followup_evidence_and_cmd_satisfies(v72_env, tmp_path, monkeypatch):

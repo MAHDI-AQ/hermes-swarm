@@ -37,8 +37,10 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "11.0.0"
-ensure_v7_columns, ensure_v10_columns, ensure_v11_columns = _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns
+version = VERSION = "12.0.0"
+ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema = (
+    _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns, _schema.ensure_v12_schema
+)
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
 ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER)
@@ -335,7 +337,11 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                     _INITIALIZED.add(key)
         else:
             try:
-                if (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scopes'").fetchone() is None
+                tbl_set = {str(r[0]) for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('scopes', 'swarms', 'facts', 'artifact_annotations', 'reviews')"
+                ).fetchall()}
+                if ("scopes" not in tbl_set or "swarms" in tbl_set
+                    or "facts" not in tbl_set or "artifact_annotations" not in tbl_set or "reviews" not in tbl_set
                     or int(conn.execute("PRAGMA user_version").fetchone()[0]) != _schema.SCHEMA_VERSION
                     or "owner_pid" not in _schema._cols(conn, "roster")
                     or "board_seq" not in _schema._cols(conn, "messages")
@@ -344,8 +350,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                     or "race_group" not in _schema._cols(conn, "steps")
                     or "watchdog_state_json" not in _schema._cols(conn, "scopes")
                     or "watchdog_muted" not in _schema._cols(conn, "scopes")
-                    or "domain_profile" not in _schema._cols(conn, "scopes")
-                    or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarms'").fetchone() is not None):
+                    or "domain_profile" not in _schema._cols(conn, "scopes")):
                     raise sqlite3.OperationalError("re-migrate needed")
             except sqlite3.OperationalError:
                 with _INIT_LOCK:
@@ -428,9 +433,6 @@ def _parse_meta(raw: str | None) -> dict[str, Any]:
 def role_kind(raw: str) -> str:
     return _ROLE_MAP.get((raw or "").strip().lower(), "")
 
-def kind_of_member(role: str, stored: str | None = None) -> str:
-    return role_kind(stored or "") or role_kind(role) or ROLE_SPECIALIST
-
 def normalise_channel(raw: Any) -> str:
     text = str(raw or "").strip().lower().lstrip("#")
     return text if CHANNEL_RE.match(text) else DEFAULT_CHANNEL
@@ -472,9 +474,6 @@ def set_retention_days(days: Any) -> int:
 def scope_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
     return dict(row) if row else None
-
-def scope_tree(conn: sqlite3.Connection, root_swarm_id: str) -> list[dict[str, Any]]:
-    return [dict(r) for r in conn.execute("SELECT * FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC", (root_swarm_id,)).fetchall()]
 
 def _norm_domain_profile(raw: Any) -> str:
     txt = str(raw or "auto").strip().lower()
@@ -628,13 +627,19 @@ def scope_of_session(conn: sqlite3.Connection, session_id: str, include_idle: bo
     return (_owned() or _member()) if prefer_owned else (_member() or _owned())
 
 def _compile_scope_digest(scope: dict[str, Any], steps: list[dict[str, Any]], summary: str, verified: bool) -> str:
-    done_n = sum(1 for s in steps if s["status"] == "done")
-    fail_n = sum(1 for s in steps if s["status"] in ("failed", "blocked"))
-    skip_n = sum(1 for s in steps if s["status"] == "skipped")
-    head = f"Completed {done_n}/{len(steps)} tasks ({'verified' if verified else 'unverified'})"
+    work_steps = [
+        s for s in steps
+        if str(s.get("role_profile") or "").strip().lower() != "coordinator"
+        and str(s.get("name") or "").strip().lower() != "coordinator"
+    ] or list(steps)
+    done_n = sum(1 for s in work_steps if s["status"] == "done")
+    fail_n = sum(1 for s in work_steps if s["status"] in ("failed", "blocked"))
+    skip_n = sum(1 for s in work_steps if s["status"] == "skipped")
+    denom = max(done_n, len(work_steps) - skip_n) if skip_n < len(work_steps) else len(work_steps)
+    head = f"Completed {done_n}/{denom} tasks ({'verified' if verified else 'unverified'})"
     head += (f", {fail_n} incomplete" if fail_n else "") + (f", {skip_n} skipped" if skip_n else "")
     parts = [head] + ([summary.strip()] if summary.strip() else [])
-    for s in steps:
+    for s in work_steps:
         if len("\n".join(parts)) >= SCOPE_DIGEST_MAX_CHARS:
             break
         parts.append(f"- {s.get('name') or s['step_id']} ({s['status']})")
@@ -1795,9 +1800,6 @@ def _extract_cd_dir_and_clean(text: Any) -> tuple[str, str]:
         s = s2
     return cd_dir, _norm_cmd(s)
 
-def _clean_evidence_cmd(text: Any) -> str:
-    return _extract_cd_dir_and_clean(text)[1]
-
 def _strip_cd_base(cmd_text: str, base_dir: str) -> str:
     norm = cmd_text.replace("\\", "/")
     if base_dir:
@@ -2356,6 +2358,8 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
                     message_id=msg_id,
                 )
                 desc["artifact_id"] = int(art["id"])
+                if art.get("name"):
+                    desc["name"] = str(art["name"])
                 atts_changed = True
         if atts_changed:
             conn.execute("UPDATE messages SET attachments_json=? WHERE id=?", (json.dumps(local_atts, ensure_ascii=False), msg_id))
@@ -2470,10 +2474,12 @@ def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, s
             + extra_clauses
         )
         params: list[Any] = [scope_id, canon, canon, seq_floor] + ([chan] if chan else []) + extra_params
+        order_by = " ORDER BY COALESCE(NULLIF(m.board_seq, 0), m.id) ASC, m.id ASC LIMIT ?"
     else:
         sql = "SELECT * FROM messages m WHERE " + _UNREAD_FILTER + (" AND m.channel=?" if chan else "") + extra_clauses
         params = [scope_id, canon, canon, canon] + ([chan] if chan else []) + extra_params
-    rows = conn.execute(sql + " ORDER BY m.id ASC LIMIT ?", (*params, lim + 1)).fetchall()
+        order_by = " ORDER BY m.id ASC LIMIT ?"
+    rows = conn.execute(sql + order_by, (*params, lim + 1)).fetchall()
     has_more, msgs, steer_ids, max_non_steer = len(rows) > lim, [], [], 0
     for r in rows[:lim]:
         d = dict(r)
@@ -2504,8 +2510,10 @@ def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, s
                 conn.execute(f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?) WHERE scope_id=? AND id IN ({','.join('?' * len(steer_ids))})",
                              (_now(), scope_id, *steer_ids))
         _run_immediate(conn, _ack)
+    b_head = board_head_seq(conn, scope_id)
+    next_since = int(msgs[-1]["board_seq"]) if msgs else (max(0, int(since_seq)) if since_seq is not None else b_head)
     return {"messages": msgs, "count": len(msgs), "has_more": has_more, "channel": chan or CURSOR_ALL,
-            "head_seq": head_seq(conn, scope_id), "board_head_seq": board_head_seq(conn, scope_id)}
+            "head_seq": head_seq(conn, scope_id), "board_head_seq": b_head, "next_since_seq": next_since}
 
 
 # ── Claims (Normalized + Prefix Containment + Lease Gen) ──────────────────────
@@ -2622,11 +2630,72 @@ def claim_release_all(conn: sqlite3.Connection, scope_id: str, holder_session: s
 
 claim_release_all_for_session = claim_release_all
 
-def claim_transfer(conn: sqlite3.Connection, scope_id: str, old_holder: str, new_holder: str) -> int:
-    """Atomically transfer pre-bound claims (e.g. step:<id>) to a live child_session."""
-    if not (scope_id and old_holder and new_holder) or old_holder == new_holder:
-        return 0
-    return int(_run_immediate(conn, lambda: int(conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (new_holder, _now(), scope_id, old_holder)).rowcount or 0)))
+def claim_transfer(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    old_holder: str,
+    new_holder: str,
+    paths: list[str] | None = None,
+    *,
+    ttl_s: int = DEFAULT_CLAIM_TTL,
+) -> int | dict[str, Any]:
+    """Transfer claims between holders: returns int count for whole-holder transfer, or dict summary when paths are specified."""
+    if paths is None:
+        if not (scope_id and old_holder and new_holder) or old_holder == new_holder:
+            return 0
+        return int(_run_immediate(conn, lambda: int(conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (new_holder, _now(), scope_id, old_holder)).rowcount or 0)))
+    if not (scope_id and new_holder):
+        raise ValueError("scope_id and to_session are required")
+    wanted = list(dict.fromkeys(normalize_claim_item(p) for p in (paths or []) if normalize_claim_item(p)))
+    if not wanted:
+        return {"ok": True, "transferred": [], "conflicts": [], "from": old_holder, "to": new_holder, "ttl": int(ttl_s or DEFAULT_CLAIM_TTL)}
+    ttl_clamped = max(1, min(int(ttl_s or DEFAULT_CLAIM_TTL), MAX_CLAIM_TTL))
+    def _op() -> dict[str, Any]:
+        mf = member_row(conn, scope_id, old_holder) if old_holder else None
+        mt = member_row(conn, scope_id, new_holder)
+        from_canon = str(mf["child_session"]) if mf else str(old_holder or "")
+        to_canon = str(mt["child_session"]) if mt else str(new_holder)
+        from_ids = {x for x in (old_holder, from_canon, str(mf.get("tip_session_id") or "") if mf else "") if x}
+        to_ids = {x for x in (new_holder, to_canon, str(mt.get("tip_session_id") or "") if mt else "") if x}
+        now = _now()
+        expires = now + ttl_clamped
+        _sweep_expired_claims(conn, scope_id, now)
+        transferred: list[dict[str, Any]] = []
+        conflicts: list[dict[str, Any]] = []
+        active_rows = conn.execute(
+            "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!=''",
+            (scope_id, now),
+        ).fetchall()
+        for norm_item in wanted:
+            blockers = [
+                r for r in active_rows
+                if _paths_overlap(norm_item, normalize_claim_item(str(r["item"])))
+                and str(r["holder_session"]) not in from_ids
+                and str(r["holder_session"]) not in to_ids
+            ]
+            if blockers:
+                b0 = blockers[0]
+                conflicts.append({
+                    "item": norm_item, "held_by": b0["holder_session"], "conflict_item": b0["item"],
+                    "lease_gen": int(b0["lease_gen"] or 1), "expires_in": max(0, int(float(b0["expires_ts"]) - now)),
+                })
+                continue
+            existing = conn.execute("SELECT holder_session, lease_gen FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts) VALUES(?, ?, ?, 1, ?, ?, ?)",
+                    (scope_id, norm_item, to_canon, expires, now, now),
+                )
+                transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": 1, "expires_in": ttl_clamped})
+            else:
+                nxt_gen = int(existing["lease_gen"] or 1) + 1
+                conn.execute(
+                    "UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
+                    (to_canon, nxt_gen, expires, now, now, scope_id, norm_item),
+                )
+                transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
+        return {"ok": len(conflicts) == 0, "transferred": transferred, "conflicts": conflicts, "from": from_canon, "to": to_canon, "ttl": ttl_clamped}
+    return _run_immediate(conn, _op)
 
 def open_claims(conn: sqlite3.Connection, scope_id: str, *, sweep: bool = False) -> list[dict[str, Any]]:
     now = _now()
@@ -3550,6 +3619,21 @@ def resolve_member(conn: sqlite3.Connection, scope_id: str, ref: str) -> dict[st
             return hits[0]
     return None
 
+_SHA_SUFFIX_RE = re.compile(r"#[0-9a-f]{6,16}$", re.IGNORECASE)
+
+def _clean_artifact_name(raw_name: str) -> str:
+    clean = _SHA_SUFFIX_RE.sub("", (raw_name or "").strip()).strip()[:128]
+    return clean
+
+def _artifact_stem(raw_name: str) -> str:
+    clean = _clean_artifact_name(raw_name).lower()
+    if not clean:
+        return ""
+    p = Path(clean)
+    if p.suffix and p.stem:
+        return p.stem.lower()
+    return clean
+
 def artifact_add(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -3568,7 +3652,7 @@ def artifact_add(
     uri: str = "",
     message_id: int = 0,
 ) -> dict[str, Any]:
-    clean_name, tv = (name or "").strip()[:128], (type_value or "delta").strip().lower()
+    clean_name, tv = _clean_artifact_name(name), (type_value or "delta").strip().lower()
     if not producer_session or not clean_name or tv not in ARTIFACT_TYPES or len(body or "") > MAX_ARTIFACT_BODY:
         raise ValueError("invalid artifact parameters")
     att, sid, meta_s = max(1, int(attempt or 1)), int(step_id or 0), _to_json(meta, "{}")
@@ -3578,8 +3662,47 @@ def artifact_add(
     bsize = max(0, int(byte_size or 0)) or len((body or "").encode("utf-8", errors="replace"))
     msg_int = max(0, int(message_id or 0))
     tree_s = (git_tree_sha or "").strip()
+    stem = _artifact_stem(clean_name)
     def _op() -> dict[str, Any]:
         now = _now()
+        if sha_s and stem:
+            same_sha_rows = conn.execute(
+                "SELECT * FROM artifacts WHERE scope_id=? AND lower(COALESCE(sha256, ''))=? ORDER BY id DESC",
+                (scope_id, sha_s),
+            ).fetchall()
+            dup = next((r for r in same_sha_rows if _artifact_stem(str(r["name"] or "")) == stem), None)
+            if dup is not None:
+                dup_id = int(dup["id"])
+                dup_name = _clean_artifact_name(str(dup["name"] or "")) or clean_name
+                final_name = clean_name if (Path(clean_name).suffix and not Path(dup_name).suffix) else dup_name
+                old_tv = str(dup["type"] or "file").strip().lower()
+                final_tv = tv if (old_tv == "file" and tv != "file") else old_tv
+                merged_meta = _parse_meta(dup["meta_json"])
+                merged_meta.update({k: v for k, v in _parse_meta(meta_s).items() if v not in ("", None)})
+                final_meta_s = json.dumps(merged_meta, ensure_ascii=False)
+                final_body = (body or "") or str(dup["body"] or "")
+                final_mime = mime_s or str(dup["mime_type"] or "")
+                final_bsize = bsize or int(dup["byte_size"] or 0)
+                final_uri = uri_s or str(dup["uri"] or "")
+                final_msg = int(dup["message_id"] or 0) or msg_int
+                final_ver = int(dup["version"] or 1)
+                try:
+                    conn.execute(
+                        "UPDATE artifacts SET name=?, type=?, body=?, meta_json=?, git_tree_sha=COALESCE(NULLIF(git_tree_sha, ''), ?),"
+                        " created_ts=?, mime_type=?, byte_size=?, uri=?, message_id=? WHERE id=?",
+                        (final_name, final_tv, final_body, final_meta_s, tree_s, now, final_mime, final_bsize, final_uri, final_msg, dup_id),
+                    )
+                except sqlite3.IntegrityError:
+                    final_name = dup_name
+                    conn.execute(
+                        "UPDATE artifacts SET type=?, body=?, meta_json=?, created_ts=?, mime_type=?, byte_size=?, uri=?, message_id=? WHERE id=?",
+                        (final_tv, final_body, final_meta_s, now, final_mime, final_bsize, final_uri, final_msg, dup_id),
+                    )
+                return {
+                    "id": dup_id, "name": final_name, "type": final_tv, "step_id": int(dup["step_id"] or sid),
+                    "attempt": int(dup["attempt"] or att), "version": final_ver, "replaced": True, "deduplicated": True,
+                    "mime_type": final_mime, "byte_size": final_bsize, "sha256": sha_s, "uri": final_uri, "message_id": final_msg,
+                }
         row = conn.execute(
             "SELECT id, COALESCE(version, 1) AS version FROM artifacts"
             " WHERE scope_id=? AND producer_session=? AND step_id=? AND name=? AND attempt=?"
@@ -3626,3 +3749,750 @@ def artifact_get(conn: sqlite3.Connection, scope_id: str, name: str, step_id: in
     params: list[Any] = [scope_id, int(step_id or 0), (name or "").strip()] + ([int(attempt)] if attempt is not None else [])
     row = conn.execute(sql + " ORDER BY COALESCE(version, 1) DESC, id DESC LIMIT 1", params).fetchone()
     return dict(row) if row else None
+
+
+# ── Artifact Annotations (v12 ADE) ───────────────────────────────────────────
+_ANNOTATION_SEVERITIES = frozenset({"info", "nit", "suggestion", "minor", "major", "blocker"})
+
+def _norm_ann_severity(raw: Any) -> str:
+    s = str(raw or "nit").strip().lower()
+    if s in ("critical", "error", "blocking"):
+        return "blocker"
+    return s if s in _ANNOTATION_SEVERITIES else "nit"
+
+def _format_annotation(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(r)
+    return {
+        "id": int(d["id"]),
+        "scope_id": str(d["scope_id"]),
+        "artifact_id": int(d["artifact_id"]),
+        "author_session": str(d.get("author_session") or ""),
+        "author_name": str(d.get("author_name") or ""),
+        "severity": str(d.get("severity") or "nit"),
+        "anchor": _parse_meta(d.get("anchor_json")),
+        "body": str(d.get("body") or ""),
+        "resolved": bool(int(d.get("resolved") or 0)),
+        "created_ts": float(d.get("created_ts") or 0.0),
+    }
+
+def artifact_annotate(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    artifact_id: int,
+    *,
+    body: str,
+    severity: str = "nit",
+    anchor: Any = None,
+    author_session: str = "",
+    author_name: str = "",
+) -> dict[str, Any]:
+    """Attach a structured inline/visual annotation to an existing artifact."""
+    txt = (body or "").strip()
+    if not scope_id or int(artifact_id or 0) <= 0 or not txt:
+        raise ValueError("scope_id, artifact_id, and non-empty body are required")
+    sev = _norm_ann_severity(severity)
+    anchor_s = _to_json(anchor, "{}")
+    def _op() -> dict[str, Any]:
+        art = conn.execute("SELECT id FROM artifacts WHERE scope_id=? AND id=?", (scope_id, int(artifact_id))).fetchone()
+        if art is None:
+            raise ValueError(f"artifact #{artifact_id} not found in scope {scope_id!r}")
+        m = member_row(conn, scope_id, author_session) if author_session else None
+        canon = str(m["child_session"]) if m else str(author_session or "")
+        aname = (author_name or (str(m.get("role_name") or "") if m else "")).strip()[:128]
+        now = _now()
+        ann_id = int(conn.execute(
+            "INSERT INTO artifact_annotations(scope_id, artifact_id, author_session, author_name, severity, anchor_json, body, resolved, created_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            (scope_id, int(artifact_id), canon, aname, sev, anchor_s, txt[:16_000], now),
+        ).lastrowid or 0)
+        row = conn.execute("SELECT * FROM artifact_annotations WHERE id=?", (ann_id,)).fetchone()
+        assert row is not None
+        out = _format_annotation(row)
+        out["ok"] = True
+        return out
+    return _run_immediate(conn, _op)
+
+def artifact_annotations_list(conn: sqlite3.Connection, scope_id: str, artifact_id: int) -> list[dict[str, Any]]:
+    """List annotations for artifact_id inside scope_id in chronological order."""
+    if not scope_id or int(artifact_id or 0) <= 0:
+        return []
+    rows = conn.execute(
+        "SELECT * FROM artifact_annotations WHERE scope_id=? AND artifact_id=? ORDER BY id ASC",
+        (scope_id, int(artifact_id)),
+    ).fetchall()
+    return [_format_annotation(r) for r in rows]
+
+
+# ── Shared Workspace Memory / Facts (v12 ADE) ────────────────────────────────
+def _decode_json_val(raw: str | None) -> Any:
+    try:
+        return json.loads(raw if raw is not None else "{}")
+    except Exception:
+        return raw or ""
+
+def _format_fact(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(r)
+    return {
+        "id": int(d["id"]),
+        "scope_id": str(d["scope_id"]),
+        "project_key": str(d.get("project_key") or ""),
+        "namespace": str(d.get("namespace") or "workspace"),
+        "key": str(d.get("key") or ""),
+        "value": _decode_json_val(d.get("value_json")),
+        "kind": str(d.get("kind") or "env"),
+        "confidence": float(d.get("confidence") if d.get("confidence") is not None else 0.8),
+        "status": str(d.get("status") or "active"),
+        "author_session": str(d.get("author_session") or ""),
+        "author_name": str(d.get("author_name") or ""),
+        "evidence_ref": str(d.get("evidence_ref") or ""),
+        "supersedes_id": int(d.get("supersedes_id") or 0),
+        "created_ts": float(d.get("created_ts") or 0.0),
+    }
+
+def fact_put(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    key: str,
+    value: Any,
+    *,
+    kind: str = "env",
+    namespace: str = "workspace",
+    confidence: float = 0.8,
+    author_session: str = "",
+    author_name: str = "",
+    evidence_ref: str = "",
+    project_key: str = "",
+    supersedes_id: int = 0,
+) -> dict[str, Any]:
+    """Record a typed workspace/project fact atomically, superseding prior active entries for (scope_id, namespace, key)."""
+    clean_key = (key or "").strip()[:160]
+    if not scope_id or not clean_key:
+        raise ValueError("scope_id and key are required")
+    ns = (namespace or "workspace").strip().lower()[:64] or "workspace"
+    kd = (kind or "env").strip().lower()[:48] or "env"
+    conf = max(0.0, min(1.0, float(0.8 if confidence is None else confidence)))
+    pk = (project_key or "").strip()[:160]
+    val_json = json.dumps(value, ensure_ascii=False)
+    def _op() -> dict[str, Any]:
+        scope = scope_get(conn, scope_id)
+        if scope is None:
+            raise ValueError(f"no such scope {scope_id!r}")
+        m = member_row(conn, scope_id, author_session) if author_session else None
+        canon = str(m["child_session"]) if m else str(author_session or "")
+        aname = (author_name or (str(m.get("role_name") or "") if m else "")).strip()[:128]
+        prev = conn.execute(
+            "SELECT id FROM facts WHERE scope_id=? AND namespace=? AND key=? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT 1",
+            (scope_id, ns, clean_key),
+        ).fetchone()
+        sup_id = int(supersedes_id or 0) or (int(prev["id"]) if prev is not None else 0)
+        if prev is not None:
+            conn.execute(
+                "UPDATE facts SET status='superseded' WHERE scope_id=? AND namespace=? AND key=? AND status IN ('active', 'verified')",
+                (scope_id, ns, clean_key),
+            )
+        if int(supersedes_id or 0) > 0:
+            conn.execute("UPDATE facts SET status='superseded' WHERE id=? AND scope_id=?", (int(supersedes_id), scope_id))
+        now = _now()
+        fid = int(conn.execute(
+            "INSERT INTO facts(scope_id, project_key, namespace, key, value_json, kind, confidence, status, author_session, author_name, evidence_ref, supersedes_id, created_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
+            (scope_id, pk, ns, clean_key, val_json, kd, conf, canon, aname, (evidence_ref or "").strip()[:512], sup_id, now),
+        ).lastrowid or 0)
+        row = conn.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
+        assert row is not None
+        out = _format_fact(row)
+        out["ok"] = True
+        return out
+    res = _run_immediate(conn, _op)
+    try:
+        EVENT_HUB.publish(
+            "fact.put",
+            root_swarm_id=str((scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            payload={"fact_id": res["id"], "namespace": ns, "key": clean_key, "kind": kd},
+        )
+    except Exception:
+        pass
+    return res
+
+def fact_query(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    namespace: str | None = None,
+    kind: str | None = None,
+    since_id: int = 0,
+    min_confidence: float = 0.0,
+    include_project_key: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Query active/verified facts monotonically (KV-cache append-friendly with optional project_key carryover)."""
+    lim = max(1, min(int(limit or 50), 200))
+    pk = (include_project_key or "").strip()[:160]
+    floor = max(0, int(since_id or 0))
+    min_c = max(0.0, float(min_confidence or 0.0))
+    if pk:
+        sql = "SELECT * FROM facts WHERE (scope_id=? OR project_key=?) AND status IN ('active', 'verified') AND confidence>=? AND id>?"
+        params: list[Any] = [scope_id, pk, min_c, floor]
+    else:
+        sql = "SELECT * FROM facts WHERE scope_id=? AND status IN ('active', 'verified') AND confidence>=? AND id>?"
+        params = [scope_id, min_c, floor]
+    if namespace:
+        sql += " AND namespace=?"
+        params.append(str(namespace).strip().lower()[:64])
+    if kind:
+        sql += " AND kind=?"
+        params.append(str(kind).strip().lower()[:48])
+    rows = conn.execute(sql + " ORDER BY id ASC", tuple(params)).fetchall()
+    if pk and rows:
+        # Prefer scope-local rows or newest cross-run row per (namespace, key) while preserving ascending ID order.
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            k_pair = (str(d["namespace"]), str(d["key"]))
+            cur = by_key.get(k_pair)
+            if cur is None or (d["scope_id"] == scope_id and cur["scope_id"] != scope_id) or (d["scope_id"] == cur["scope_id"] and int(d["id"]) > int(cur["id"])):
+                by_key[k_pair] = d
+        deduped = sorted(by_key.values(), key=lambda x: int(x["id"]))
+    else:
+        deduped = [dict(r) for r in rows]
+    has_more = len(deduped) > lim
+    items = [_format_fact(r) for r in deduped[:lim]]
+    last_id = int(items[-1]["id"]) if items else floor
+    return {"ok": True, "scope_id": scope_id, "facts": items, "count": len(items), "has_more": has_more, "last_id": last_id}
+
+def fact_verify(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    fact_id: int,
+    *,
+    verdict: str = "confirmed",
+    evidence_ref: str = "",
+    author_session: str = "",
+    author_name: str = "",
+) -> dict[str, Any]:
+    """Confirm or dispute a stored fact and adjust confidence atomically."""
+    if not scope_id or int(fact_id or 0) <= 0:
+        raise ValueError("scope_id and fact_id are required")
+    v_low = (verdict or "confirmed").strip().lower()
+    is_confirm = v_low in ("confirmed", "verified", "confirm", "pass", "ok", "true")
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM facts WHERE scope_id=? AND id=?", (scope_id, int(fact_id))).fetchone()
+        if row is None:
+            raise ValueError(f"fact #{fact_id} not found in scope {scope_id!r}")
+        cur_conf = float(row["confidence"] if row["confidence"] is not None else 0.8)
+        if is_confirm:
+            new_status = "verified"
+            new_conf = min(1.0, max(cur_conf, 0.95))
+        else:
+            new_status = "retracted" if v_low == "retracted" else "disputed"
+            new_conf = max(0.0, min(cur_conf, 0.25))
+        new_ev = (evidence_ref or "").strip()[:512] or str(row["evidence_ref"] or "")
+        conn.execute(
+            "UPDATE facts SET status=?, confidence=?, evidence_ref=? WHERE id=? AND scope_id=?",
+            (new_status, new_conf, new_ev, int(fact_id), scope_id),
+        )
+        updated = conn.execute("SELECT * FROM facts WHERE id=?", (int(fact_id),)).fetchone()
+        assert updated is not None
+        out = _format_fact(updated)
+        out["ok"] = True
+        return out
+    return _run_immediate(conn, _op)
+
+def fact_retract(conn: sqlite3.Connection, scope_id: str, fact_id: int, *, reason: str = "", author_session: str = "") -> dict[str, Any]:
+    """Retract a stale or incorrect fact so subsequent queries stop surfacing it."""
+    if not scope_id or int(fact_id or 0) <= 0:
+        raise ValueError("scope_id and fact_id are required")
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM facts WHERE scope_id=? AND id=?", (scope_id, int(fact_id))).fetchone()
+        if row is None:
+            raise ValueError(f"fact #{fact_id} not found in scope {scope_id!r}")
+        new_ev = (reason or "").strip()[:512] or str(row["evidence_ref"] or "")
+        conn.execute("UPDATE facts SET status='retracted', evidence_ref=? WHERE id=? AND scope_id=?", (new_ev, int(fact_id), scope_id))
+        updated = conn.execute("SELECT * FROM facts WHERE id=?", (int(fact_id),)).fetchone()
+        assert updated is not None
+        out = _format_fact(updated)
+        out["ok"] = True
+        return out
+    return _run_immediate(conn, _op)
+
+
+# ── Autonomous Task Self-Claiming & Splitting (v12 ADE) ──────────────────────
+def step_claim_ready(conn: sqlite3.Connection, scope_id: str, session_id: str, *, step_id: int = 0, role_profile: str = "") -> dict[str, Any]:
+    """Atomically claim an unassigned ready pending step under BEGIN IMMEDIATE."""
+    if not scope_id or not (session_id or "").strip():
+        raise ValueError("scope_id and session_id are required")
+    req_sid = max(0, int(step_id or 0))
+    req_role = _policies.resolve_role_profile(role_profile).name if (role_profile or "").strip() else ""
+    def _op() -> dict[str, Any]:
+        m = member_row(conn, scope_id, session_id)
+        canon = str(m["child_session"]) if m else str(session_id).strip()
+        rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
+        smap = {int(r["step_id"]): str(r["status"]) for r in rows}
+        unassigned_ready = [
+            r for r in rows
+            if r["status"] == "pending"
+            and not str(r["child_session"] or "").strip()
+            and _deps_satisfied(r, smap)
+        ]
+        if req_sid > 0:
+            chosen = next((r for r in unassigned_ready if int(r["step_id"]) == req_sid), None)
+        elif req_role:
+            chosen = next(
+                (r for r in unassigned_ready if _policies.resolve_role_profile(str(r["role_profile"] or "")).name == req_role),
+                None,
+            )
+        else:
+            chosen = unassigned_ready[0] if unassigned_ready else None
+        if chosen is None:
+            return {"ok": False, "claimed": False, "step_id": 0, "step": None, "error": "no matching unassigned ready step"}
+        sid_chosen = int(chosen["step_id"])
+        cur = conn.execute(
+            "UPDATE steps SET status='active', child_session=?, started_ts=COALESCE(started_ts, ?)"
+            " WHERE scope_id=? AND step_id=? AND status='pending' AND COALESCE(child_session, '')=''",
+            (canon, _now(), scope_id, sid_chosen),
+        )
+        if cur.rowcount != 1:
+            return {"ok": False, "claimed": False, "step_id": 0, "step": None, "error": "step claimed concurrently"}
+        claimed = step_get(conn, scope_id, sid_chosen)
+        return {"ok": True, "claimed": True, "step_id": sid_chosen, "step": claimed}
+    return _run_immediate(conn, _op)
+
+def _rewire_dep_expr(expr: Any, old_id: int, new_ids: list[int]) -> Any:
+    if isinstance(expr, bool):
+        return expr
+    if isinstance(expr, (int, str)):
+        try:
+            if int(expr) == old_id:
+                return list(new_ids)
+            return int(expr)
+        except (TypeError, ValueError):
+            return expr
+    if isinstance(expr, list):
+        out: list[Any] = []
+        for item in expr:
+            rep = _rewire_dep_expr(item, old_id, new_ids)
+            if isinstance(rep, list) and not isinstance(item, list):
+                out.extend(rep)
+            else:
+                out.append(rep)
+        return out
+    if isinstance(expr, dict):
+        nd: dict[str, Any] = {}
+        for k, v in expr.items():
+            if k in ("all", "any", "on_fail") and isinstance(v, list):
+                nd[k] = _rewire_dep_expr(v, old_id, new_ids)
+            elif k == "quorum" and isinstance(v, dict):
+                q = dict(v)
+                if isinstance(q.get("of"), list):
+                    q["of"] = _rewire_dep_expr(q["of"], old_id, new_ids)
+                nd[k] = q
+            else:
+                nd[k] = _rewire_dep_expr(v, old_id, new_ids)
+        return nd
+    return expr
+
+def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, subtasks: list[dict[str, Any]], *, actor_session: str = "") -> dict[str, Any]:
+    """Atomically split parent_step_id into ordered/DAG subtasks and rewire downstream depends_on references."""
+    if not scope_id or int(parent_step_id or 0) <= 0:
+        raise ValueError("scope_id and valid parent_step_id are required")
+    if not isinstance(subtasks, list) or not subtasks or len(subtasks) > 24:
+        raise ValueError("subtasks must be a non-empty list (max 24)")
+    pid = int(parent_step_id)
+    def _op() -> dict[str, Any]:
+        pstep = step_get(conn, scope_id, pid)
+        if pstep is None:
+            raise ValueError(f"step #{pid} not found in scope {scope_id!r}")
+        if pstep.get("status") in ("done", "skipped"):
+            raise ValueError(f"cannot split terminal step #{pid} ({pstep.get('status')})")
+        try:
+            orig_deps = json.loads(pstep.get("depends_on_json") or "[]")
+        except Exception:
+            orig_deps = []
+        created_ids: list[int] = []
+        for idx, raw_sub in enumerate(subtasks):
+            sub = raw_sub if isinstance(raw_sub, dict) else {"name": str(raw_sub)}
+            sname = str(sub.get("name") or sub.get("lane_key") or f"{pstep.get('name') or pid}-{idx + 1}").strip()[:128]
+            srole = str(sub.get("role_profile") or sub.get("role") or pstep.get("role_profile") or "coder").strip().lower()
+            skind = str(sub.get("kind") or pstep.get("kind") or "lane").strip().lower()
+            pkt = sub.get("work_packet") if isinstance(sub.get("work_packet"), dict) else {}
+            if sub.get("objective") and "objective" not in pkt:
+                pkt = {**pkt, "objective": str(sub["objective"])}
+            pkt = {**pkt, "split_from_step": pid}
+            raw_deps = sub.get("depends_on")
+            idx_deps = sub.get("depends_on_indices")
+            if isinstance(idx_deps, list):
+                resolved_idx = [created_ids[int(i)] for i in idx_deps if isinstance(i, int) and 0 <= i < len(created_ids)]
+                eff_deps: Any = resolved_idx if raw_deps is None else raw_deps
+            elif raw_deps is None:
+                eff_deps = orig_deps
+            else:
+                eff_deps = raw_deps
+            req_v = 1 if sub.get("requires_verdict", pstep.get("requires_verdict")) else 0
+            ev_cmd = str(sub.get("evidence_cmd") or "").strip()
+            lk = str(sub.get("lane_key") or sname).strip()[:128]
+            rg = str(sub.get("race_group") or pstep.get("race_group") or "").strip()[:128]
+            max_att = max(1, int(sub.get("max_attempts") or _policies.resolve_role_profile(srole).max_attempts))
+            new_id = int(conn.execute(
+                "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"
+                " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key, race_group)"
+                " VALUES(?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (scope_id, sname, srole, skind, max_att, json.dumps(_normalize_depends_on(eff_deps), ensure_ascii=False),
+                 json.dumps(pkt, ensure_ascii=False), req_v, ev_cmd, str(pstep.get("git_base_sha") or ""), lk, rg),
+            ).lastrowid or 0)
+            created_ids.append(new_id)
+        rewired: list[int] = []
+        for other in conn.execute("SELECT step_id, depends_on_json FROM steps WHERE scope_id=? AND step_id!=? AND status IN ('pending', 'active', 'waiting')", (scope_id, pid)).fetchall():
+            oid = int(other["step_id"])
+            if oid in created_ids:
+                continue
+            try:
+                cur_expr = json.loads(other["depends_on_json"] or "[]")
+            except Exception:
+                continue
+            nxt_expr = _rewire_dep_expr(cur_expr, pid, created_ids)
+            if nxt_expr != cur_expr:
+                conn.execute("UPDATE steps SET depends_on_json=? WHERE scope_id=? AND step_id=?", (json.dumps(nxt_expr, ensure_ascii=False), scope_id, oid))
+                rewired.append(oid)
+        ppkt = _parse_meta(pstep.get("work_packet_json"))
+        ppkt["split_into"] = created_ids
+        if actor_session:
+            ppkt["split_by"] = actor_session
+        conn.execute(
+            "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?), work_packet_json=? WHERE scope_id=? AND step_id=?",
+            (_now(), json.dumps(ppkt, ensure_ascii=False), scope_id, pid),
+        )
+        conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, f"step:{pid}"))
+        created_rows = [step_get(conn, scope_id, cid) for cid in created_ids]
+        return {
+            "ok": True, "scope_id": scope_id, "parent_step_id": pid,
+            "created_step_ids": created_ids, "steps": [r for r in created_rows if r is not None], "rewired_steps": rewired,
+        }
+    res = _run_immediate(conn, _op)
+    try:
+        EVENT_HUB.publish(
+            "step.split",
+            root_swarm_id=str((scope_get(conn, scope_id) or {}).get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            payload={"parent_step_id": pid, "created_step_ids": res["created_step_ids"], "rewired_steps": res["rewired_steps"]},
+        )
+    except Exception:
+        pass
+    return res
+
+
+# ── Sealed-Bid Blind Peer Reviews & Consensus (v12 ADE) ──────────────────────
+def _review_viewer_aliases(conn: sqlite3.Connection, scope_id: str, session_id: str) -> set[str]:
+    clean = (session_id or "").strip()
+    if not clean:
+        return set()
+    aliases = {clean}
+    m = member_row(conn, scope_id, clean)
+    if m is not None:
+        for k in ("child_session", "tip_session_id"):
+            if m.get(k):
+                aliases.add(str(m[k]))
+    return aliases
+
+def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *, viewer_session: str = "") -> dict[str, Any]:
+    d = dict(r)
+    scope_id = str(d["scope_id"])
+    state = str(d.get("state") or "open")
+    blind = bool(int(d.get("blind") if d.get("blind") is not None else 1))
+    cur_round = int(d.get("round") or 1)
+    max_rounds = int(d.get("max_rounds") or 2)
+    rubric = _decode_json_val(d.get("rubric_json"))
+    if not isinstance(rubric, list):
+        rubric = []
+    reviewers = _decode_json_val(d.get("reviewers_json"))
+    if not isinstance(reviewers, list):
+        reviewers = []
+    quorum = _parse_meta(d.get("quorum_json"))
+    all_votes = _decode_json_val(d.get("votes_json"))
+    if not isinstance(all_votes, list):
+        all_votes = []
+    all_crs = _decode_json_val(d.get("crs_json"))
+    if not isinstance(all_crs, list):
+        all_crs = []
+    sealed = blind and state == "open"
+    viewer_ids = _review_viewer_aliases(conn, scope_id, viewer_session)
+    cur_round_votes = [v for v in all_votes if isinstance(v, dict) and int(v.get("round") or 1) == cur_round]
+    if sealed:
+        visible_votes = [v for v in all_votes if isinstance(v, dict) and str(v.get("reviewer_session") or "") in viewer_ids]
+        visible_crs = []
+        for c in all_crs:
+            if not isinstance(c, dict):
+                continue
+            cc = dict(c)
+            if str(cc.get("reviewer_session") or "") not in viewer_ids:
+                cc["reviewer_session"] = ""
+                cc["reviewer_name"] = "blinded"
+            visible_crs.append(cc)
+    else:
+        visible_votes = all_votes
+        visible_crs = all_crs
+    need_approvals = max(1, int(quorum.get("approve") or quorum.get("k") or (len(reviewers) if reviewers else 1)))
+    expected_n = max(need_approvals, int(quorum.get("of") or len(reviewers) or need_approvals))
+    return {
+        "ok": True,
+        "id": int(d["id"]),
+        "review_id": int(d["id"]),
+        "scope_id": scope_id,
+        "artifact_ref": str(d.get("artifact_ref") or ""),
+        "author_session": str(d.get("author_session") or ""),
+        "author_name": str(d.get("author_name") or ""),
+        "rubric": rubric,
+        "reviewers": reviewers,
+        "quorum": {"approve": need_approvals, "of": expected_n},
+        "blind": blind,
+        "sealed": sealed,
+        "round": cur_round,
+        "max_rounds": max_rounds,
+        "state": state,
+        "votes": visible_votes,
+        "votes_cast_count": len(cur_round_votes),
+        "votes_expected": expected_n,
+        "change_requests": visible_crs,
+        "created_ts": float(d.get("created_ts") or 0.0),
+        "updated_ts": float(d.get("updated_ts") or 0.0),
+    }
+
+def review_open(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    artifact_ref: str,
+    *,
+    author_session: str = "",
+    author_name: str = "",
+    rubric: list[str] | None = None,
+    reviewers: list[str] | None = None,
+    quorum: dict[str, Any] | None = None,
+    blind: bool = True,
+    max_rounds: int = 2,
+) -> dict[str, Any]:
+    """Open a blinded or transparent structured peer review with quorum convergence tracking."""
+    ref_clean = (artifact_ref or "").strip()[:256]
+    if not scope_id or not ref_clean:
+        raise ValueError("scope_id and artifact_ref are required")
+    def _op() -> dict[str, Any]:
+        if scope_get(conn, scope_id) is None:
+            raise ValueError(f"no such scope {scope_id!r}")
+        am = member_row(conn, scope_id, author_session) if author_session else None
+        a_canon = str(am["child_session"]) if am else str(author_session or "")
+        a_name = (author_name or (str(am.get("role_name") or "") if am else "")).strip()[:128]
+        rev_list: list[str] = []
+        for r in (reviewers or []):
+            rtok = str(r or "").strip()
+            if not rtok:
+                continue
+            rm = resolve_member(conn, scope_id, rtok.lstrip("@"))
+            rev_list.append(str(rm["child_session"]) if rm else rtok)
+        rev_list = list(dict.fromkeys(rev_list))
+        q_raw = dict(quorum or {})
+        need_app = max(1, int(q_raw.get("approve") or q_raw.get("k") or (min(len(rev_list), 2) if len(rev_list) >= 2 else (len(rev_list) or 1))))
+        of_n = max(need_app, int(q_raw.get("of") or len(rev_list) or need_app))
+        q_obj = {"approve": need_app, "of": of_n}
+        now = _now()
+        rid = int(conn.execute(
+            "INSERT INTO reviews(scope_id, artifact_ref, author_session, author_name, rubric_json, reviewers_json, quorum_json, blind, round, max_rounds, state, votes_json, crs_json, created_ts, updated_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', '[]', '[]', ?, ?)",
+            (scope_id, ref_clean, a_canon, a_name, json.dumps([str(x) for x in (rubric or [])], ensure_ascii=False),
+             json.dumps(rev_list, ensure_ascii=False), json.dumps(q_obj, ensure_ascii=False),
+             1 if blind else 0, max(1, int(max_rounds or 2)), now, now),
+        ).lastrowid or 0)
+        row = conn.execute("SELECT * FROM reviews WHERE id=?", (rid,)).fetchone()
+        assert row is not None
+        return _format_review(conn, row, viewer_session=a_canon)
+    return _run_immediate(conn, _op)
+
+def review_critique(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    review_id: int,
+    *,
+    reviewer_session: str,
+    reviewer_name: str = "",
+    summary: str = "",
+    findings: list[dict[str, Any]] | None = None,
+    severity: str = "minor",
+    anchor: Any = None,
+) -> dict[str, Any]:
+    """Attach a structured rubric critique / change-request to an active review."""
+    if not scope_id or int(review_id or 0) <= 0 or not (reviewer_session or "").strip():
+        raise ValueError("scope_id, review_id, and reviewer_session are required")
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
+        if row is None:
+            raise ValueError(f"review #{review_id} not found in scope {scope_id!r}")
+        if str(row["state"]) not in ("open", "changes_requested"):
+            raise ValueError(f"review #{review_id} is {row['state']}")
+        rm = member_row(conn, scope_id, reviewer_session)
+        canon = str(rm["child_session"]) if rm else str(reviewer_session).strip()
+        if str(row["author_session"] or "") and canon in _review_viewer_aliases(conn, scope_id, str(row["author_session"])):
+            raise ValueError("author cannot critique own review")
+        rname = (reviewer_name or (str(rm.get("role_name") or "") if rm else "")).strip()[:128]
+        crs = _decode_json_val(row["crs_json"])
+        if not isinstance(crs, list):
+            crs = []
+        now = _now()
+        crs.append({
+            "id": len(crs) + 1,
+            "round": int(row["round"] or 1),
+            "reviewer_session": canon,
+            "reviewer_name": rname,
+            "summary": (summary or "").strip()[:4000],
+            "findings": list(findings or []),
+            "severity": _norm_ann_severity(severity),
+            "anchor": _parse_meta(_to_json(anchor, "{}")),
+            "resolved": False,
+            "ts": now,
+        })
+        conn.execute("UPDATE reviews SET crs_json=?, updated_ts=? WHERE id=?", (json.dumps(crs, ensure_ascii=False), now, int(review_id)))
+        updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
+        assert updated is not None
+        return _format_review(conn, updated, viewer_session=canon)
+    return _run_immediate(conn, _op)
+
+def review_vote(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    review_id: int,
+    *,
+    reviewer_session: str,
+    reviewer_name: str = "",
+    decision: str,
+    rationale: str = "",
+) -> dict[str, Any]:
+    """Cast a sealed-bid blinded vote and automatically evaluate quorum convergence."""
+    if not scope_id or int(review_id or 0) <= 0 or not (reviewer_session or "").strip():
+        raise ValueError("scope_id, review_id, and reviewer_session are required")
+    d_low = (decision or "").strip().lower()
+    if d_low in ("approve", "approved", "pass", "ok", "accept"):
+        norm_dec = "approve"
+    elif d_low in ("request_changes", "changes_requested", "reject", "fail", "block", "revise"):
+        norm_dec = "request_changes"
+    elif d_low == "abstain":
+        norm_dec = "abstain"
+    else:
+        raise ValueError(f"invalid review decision {decision!r}")
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
+        if row is None:
+            raise ValueError(f"review #{review_id} not found in scope {scope_id!r}")
+        if str(row["state"]) != "open":
+            raise ValueError(f"review #{review_id} is {row['state']} (resolve first for next round)" if row["state"] == "changes_requested" else f"review #{review_id} already {row['state']}")
+        rm = member_row(conn, scope_id, reviewer_session)
+        canon = str(rm["child_session"]) if rm else str(reviewer_session).strip()
+        if str(row["author_session"] or "") and canon in _review_viewer_aliases(conn, scope_id, str(row["author_session"])):
+            raise ValueError("author cannot vote on own review")
+        rname = (reviewer_name or (str(rm.get("role_name") or "") if rm else "")).strip()[:128]
+        cur_round = int(row["round"] or 1)
+        max_rounds = int(row["max_rounds"] or 2)
+        votes = _decode_json_val(row["votes_json"])
+        if not isinstance(votes, list):
+            votes = []
+        votes = [v for v in votes if isinstance(v, dict) and not (int(v.get("round") or 1) == cur_round and str(v.get("reviewer_session") or "") == canon)]
+        now = _now()
+        votes.append({
+            "round": cur_round,
+            "reviewer_session": canon,
+            "reviewer_name": rname,
+            "decision": norm_dec,
+            "rationale": (rationale or "").strip()[:4000],
+            "ts": now,
+        })
+        quorum_d = _parse_meta(row["quorum_json"])
+        rev_list = _decode_json_val(row["reviewers_json"])
+        if not isinstance(rev_list, list):
+            rev_list = []
+        need_app = max(1, int(quorum_d.get("approve") or quorum_d.get("k") or (len(rev_list) if rev_list else 1)))
+        expected_n = max(need_app, int(quorum_d.get("of") or len(rev_list) or len(votes) or need_app))
+        cur_votes = [v for v in votes if int(v.get("round") or 1) == cur_round]
+        approvals = sum(1 for v in cur_votes if v.get("decision") == "approve")
+        changes = sum(1 for v in cur_votes if v.get("decision") == "request_changes")
+        new_state = "open"
+        if approvals >= need_app:
+            new_state = "converged"
+        elif changes > (expected_n - need_app) or len(cur_votes) >= expected_n:
+            new_state = "escalated" if cur_round >= max_rounds else "changes_requested"
+        conn.execute(
+            "UPDATE reviews SET votes_json=?, state=?, updated_ts=? WHERE id=?",
+            (json.dumps(votes, ensure_ascii=False), new_state, now, int(review_id)),
+        )
+        updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
+        assert updated is not None
+        return _format_review(conn, updated, viewer_session=canon)
+    return _run_immediate(conn, _op)
+
+def review_resolve(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    review_id: int,
+    *,
+    actor_session: str = "",
+    resolution: str = "",
+    next_round: bool = True,
+) -> dict[str, Any]:
+    """Mark open review change-requests resolved and optionally open the next review round."""
+    if not scope_id or int(review_id or 0) <= 0:
+        raise ValueError("scope_id and review_id are required")
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
+        if row is None:
+            raise ValueError(f"review #{review_id} not found in scope {scope_id!r}")
+        cur_round = int(row["round"] or 1)
+        max_rounds = int(row["max_rounds"] or 2)
+        now = _now()
+        crs = _decode_json_val(row["crs_json"])
+        if not isinstance(crs, list):
+            crs = []
+        for c in crs:
+            if isinstance(c, dict) and not c.get("resolved"):
+                c["resolved"] = True
+                c["resolved_by"] = (actor_session or "").strip()
+                if resolution:
+                    c["resolution"] = resolution.strip()[:2000]
+                c["resolved_ts"] = now
+        if next_round and cur_round < max_rounds and str(row["state"]) in ("changes_requested", "open"):
+            new_round = cur_round + 1
+            new_state = "open"
+        elif not next_round and str(row["state"]) == "changes_requested":
+            new_round = cur_round
+            new_state = "escalated"
+        else:
+            new_round = cur_round
+            new_state = str(row["state"])
+        conn.execute(
+            "UPDATE reviews SET crs_json=?, round=?, state=?, updated_ts=? WHERE id=?",
+            (json.dumps(crs, ensure_ascii=False), new_round, new_state, now, int(review_id)),
+        )
+        updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
+        assert updated is not None
+        return _format_review(conn, updated, viewer_session=actor_session)
+    return _run_immediate(conn, _op)
+
+def review_status(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    review_id: int = 0,
+    *,
+    artifact_ref: str = "",
+    viewer_session: str = "",
+) -> dict[str, Any]:
+    """Return sealed-bid aware status for a specific review or all reviews in scope_id."""
+    if not scope_id:
+        raise ValueError("scope_id is required")
+    if int(review_id or 0) > 0:
+        row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"review #{review_id} not found"}
+        return _format_review(conn, row, viewer_session=viewer_session)
+    ref_clean = (artifact_ref or "").strip()
+    if ref_clean:
+        row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND artifact_ref=? ORDER BY id DESC LIMIT 1", (scope_id, ref_clean)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"no review for {ref_clean!r}"}
+        return _format_review(conn, row, viewer_session=viewer_session)
+    rows = conn.execute("SELECT * FROM reviews WHERE scope_id=? ORDER BY id DESC LIMIT 50", (scope_id,)).fetchall()
+    items = [_format_review(conn, r, viewer_session=viewer_session) for r in rows]
+    return {"ok": True, "scope_id": scope_id, "reviews": items, "count": len(items)}

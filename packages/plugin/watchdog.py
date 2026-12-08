@@ -320,7 +320,7 @@ def _scope_progress_epoch(conn: sqlite3.Connection, scope_id: str, steps: list[d
     """Compute execution-only progress epoch (never reset by raw chat messages or wake state flips)."""
     row_art = conn.execute(
         "SELECT COALESCE(MAX(id), 0) AS n FROM artifacts "
-        "WHERE scope_id=? AND type IN ('delta', 'verdict', 'evidence', 'context_pack', 'scope_digest')",
+        "WHERE scope_id=? AND type IN ('delta', 'verdict', 'evidence', 'context_pack', 'scope_digest', 'report')",
         (scope_id,),
     ).fetchone()
     max_art = int(row_art["n"]) if row_art else 0
@@ -372,7 +372,7 @@ def _parent_coordinator_or_owner(
     *,
     exclude: set[str] | tuple[str, ...] = (),
 ) -> tuple[str, str, str]:
-    """Walk ancestor scopes returning (session_id, target_scope_id, tier_label) for the first non-retired manager."""
+    """Walk ancestor scopes returning (session_id, target_scope_id, level_label) for the first non-retired coordinator or owner."""
     b = _bus()
     excl = {str(x) for x in exclude if x}
     seen = {str(scope["scope_id"])}

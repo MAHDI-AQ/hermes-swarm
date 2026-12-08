@@ -150,8 +150,8 @@ def test_v7_schema_has_exactly_seven_tables_and_no_triggers_or_views(tmp_path, m
         }
         triggers = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
         views = conn.execute("SELECT name FROM sqlite_master WHERE type='view'").fetchall()
-        assert tables == set(store_schema.V7_TABLES)
-        assert len(tables) == 7
+        assert tables == set(store_schema.ALL_TABLES)
+        assert len(tables) == 10
         assert triggers == []
         assert views == []
         assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION == 7
@@ -202,7 +202,7 @@ def test_v6_to_v7_migration_is_lossless_and_idempotent(tmp_path):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
         }
-        assert tables == set(store_schema.V7_TABLES)
+        assert tables == set(store_schema.ALL_TABLES)
         assert conn.execute("SELECT name FROM sqlite_master WHERE type IN ('trigger','view')").fetchall() == []
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
 
@@ -288,7 +288,7 @@ def test_hybrid_v7_tables_plus_recreated_v6_swarms_migrates_cleanly(tmp_path):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
         }
-        assert tables == set(store_schema.V7_TABLES)
+        assert tables == set(store_schema.ALL_TABLES)
         assert "swarms" not in tables
         assert conn2.execute("PRAGMA user_version").fetchone()[0] == 7
         assert conn2.execute("PRAGMA quick_check").fetchone()[0] == "ok"

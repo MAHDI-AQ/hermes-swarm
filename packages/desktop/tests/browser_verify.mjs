@@ -1102,6 +1102,8 @@ try {
     '.hsw-tabs',
     '.hsw-breadcrumbs',
     '.hsw-ws-card',
+    '.hsw-bb-card',
+    '.hsw-bb-row',
     '.hsw-team-card',
     '.hsw-member-card',
     '.hsw-member-meta',
@@ -1109,6 +1111,9 @@ try {
     '.hsw-lock-pill',
     '.hsw-board-card',
     '.hsw-md-pre',
+    '.hsw-files',
+    '.hsw-file-card',
+    '.hsw-file-thumb-card',
     '.hsw-drawer',
     '.hsw-drawer-head',
     '.hsw-tool-card',
@@ -1117,6 +1122,8 @@ try {
     '.hsw-scrubber-track',
     '.hsw-scrubber-thumb-pos',
     '.hsw-event-callout',
+    '.hsw-tl-row',
+    '.hsw-tl-track',
     '.hsw-foot'
   ]
 
@@ -1178,7 +1185,7 @@ try {
       if ((await backBtn.count()) > 0) await backBtn.click()
     }
 
-    // Graph (Hive + Mentions)
+    // Graph (Hive + Mentions + Timeline)
     await page.getByRole('tab', { name: /Graph/i }).click()
     await page.waitForSelector('.hsw-graph')
     await page.waitForTimeout(90)
@@ -1191,6 +1198,10 @@ try {
     await page.waitForTimeout(80)
     issues = await measureOverflow(OVERFLOW_SELECTORS)
     assertCheck(`Overflow [${w}px] Graph Message flow`, issues.length === 0, issues.slice(0, 3).join('; '))
+    await page.getByRole('button', { name: /^Timeline$/i }).click()
+    await page.waitForTimeout(80)
+    issues = await measureOverflow(OVERFLOW_SELECTORS)
+    assertCheck(`Overflow [${w}px] Graph Timeline`, issues.length === 0, issues.slice(0, 3).join('; '))
     await page.getByRole('button', { name: /Clusters/i }).click()
   }
 
@@ -1400,8 +1411,8 @@ try {
   const wsEscapesRows = wsM.spawned.some(s => s.chipRects.some(c => c.inFxLayer && !c.inRows && s.valTop !== null && c.top < s.valTop))
   assertCheck(
     'WorkstreamCard merges live /ws telemetry (telFor) & escapes .hsw-rows overflow-y:auto cleanly',
-    !wsBeforeTxt.includes('3.745M') && wsAfterTxt.includes('3.745M') && wsAfterTxt.includes('345 tools') && wsM.waapiRunning && wsEscapesRows && wsM.ringFired,
-    `afterTok=${wsAfterTxt.includes('3.745M')}, afterCalls=${wsAfterTxt.includes('345 tools')}, escapedRows=${wsEscapesRows}`
+    !wsBeforeTxt.includes('3.745M') && wsAfterTxt.includes('3.745M') && wsAfterTxt.includes('345 calls') && wsM.waapiRunning && wsEscapesRows && wsM.ringFired,
+    `afterTok=${wsAfterTxt.includes('3.745M')}, afterCalls=${wsAfterTxt.includes('345 calls')}, escapedRows=${wsEscapesRows}`
   )
 
   // Foot StatusPulse WAAPI transition check ('running' -> 'idle' -> 'running')
@@ -1653,7 +1664,7 @@ try {
     btn: document.querySelector('.hsw-fx-btn')?.textContent?.trim(),
     pressed: document.querySelector('.hsw-fx-btn')?.getAttribute('aria-pressed')
   }))
-  assertCheck('Head defaults to full FX mode', fxInitial.attr === 'full' && fxInitial.btn === 'FX' && fxInitial.pressed === 'true')
+  assertCheck('Head defaults to full Motion mode', fxInitial.attr === 'full' && fxInitial.btn === 'Motion' && fxInitial.pressed === 'true')
 
   await fxBtn.click()
   await page.waitForTimeout(60)
@@ -1664,8 +1675,8 @@ try {
     stored: window.localStorage.getItem('hsw:fxMode')
   }))
   assertCheck(
-    'Clicking FX toggles to FX Lite & persists localStorage',
-    fxLiteAfterClick.attr === 'lite' && fxLiteAfterClick.btn === 'FX Lite' && fxLiteAfterClick.pressed === 'false' && fxLiteAfterClick.stored === 'lite'
+    'Clicking Motion toggles to Minimal & persists localStorage',
+    fxLiteAfterClick.attr === 'lite' && fxLiteAfterClick.btn === 'Minimal' && fxLiteAfterClick.pressed === 'false' && fxLiteAfterClick.stored === 'lite'
   )
 
   const liteBurst = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok', durationMs: 650 }, () =>
@@ -1710,8 +1721,8 @@ try {
     stored: window.localStorage.getItem('hsw:fxMode')
   }))
   assertCheck(
-    'FX Lite mode persists across full page reload',
-    persistedAttrCollapsed === 'lite' && persistedPanel.attr === 'lite' && persistedPanel.btn === 'FX Lite' && persistedPanel.stored === 'lite'
+    'Minimal motion mode persists across full page reload',
+    persistedAttrCollapsed === 'lite' && persistedPanel.attr === 'lite' && persistedPanel.btn === 'Minimal' && persistedPanel.stored === 'lite'
   )
 
   // Toggle back to Full FX & verify full dive + ring return cleanly
@@ -2753,7 +2764,7 @@ try {
       wsAndWatchdogInit.stateText === 'Working' &&
       !wsAndWatchdogInit.hasBlockedLabel &&
       wsAndWatchdogInit.issueText.includes('2 issues') &&
-      wsAndWatchdogInit.dismissText === 'Dismiss Watchdog' &&
+      wsAndWatchdogInit.dismissText === 'Dismiss alert' &&
       wsAndWatchdogInit.cancelText === 'Cancel Swarm',
     JSON.stringify(wsAndWatchdogInit)
   )
@@ -2789,7 +2800,7 @@ try {
   const allMembersAfterReset = await page.evaluate(() => {
     const cards = [...document.querySelectorAll('.hsw-member-card')]
     const svgs = [...document.querySelectorAll('.hsw-member-card svg.hsw-avatar-svg')]
-    const crisp = svgs.filter(s => s.getAttribute('viewBox') === '0 0 32 32' && s.getAttribute('shape-rendering') === 'crispEdges').length
+    const crisp = svgs.filter(s => s.getAttribute('viewBox') === '0 0 40 40' && s.getAttribute('shape-rendering') === 'crispEdges').length
     const fgs = new Set(cards.map(c => getComputedStyle(c.querySelector('.hsw-avatar') || c).color).filter(Boolean))
     const liveAvs = [...document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]')]
     const animRunning = liveAvs.filter(av => {
@@ -2818,7 +2829,7 @@ try {
   await page.waitForTimeout(80)
   const restoredAvLive = await page.evaluate(() => document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]').length)
   assertCheck(
-    'v11 Workstream Filter Members jump + 9-role 32x32 pixel mascots animate in Full FX and pause cleanly in FX Lite',
+    'v12 Workstream Filter Members jump + 9-role 40x40 pixel mascots animate in Motion and pause cleanly in Minimal',
     filteredJumpMembers.onFilter &&
       filteredJumpMembers.visibleMembers > 0 &&
       filteredJumpMembers.visibleMembers < v11Members.length &&
@@ -2930,6 +2941,15 @@ try {
     const diffDel = document.querySelectorAll('.hsw-drawer .hsw-diff-block .hsw-diff-line.is-del').length
     const writeBadge = document.querySelector('.hsw-drawer .hsw-tool-badge.is-write')?.textContent?.trim() || ''
     const pinnedBottom = body ? body.scrollHeight - body.scrollTop - body.clientHeight <= 28 : false
+    const diffCards = [...document.querySelectorAll('.hsw-drawer .hsw-tool-card')].filter(card => {
+      const txt = card.textContent || ''
+      return (/src\/auth\.py/i.test(txt) || /src\/guard\.py/i.test(txt)) && Boolean(card.querySelector('.hsw-diff-block'))
+    })
+    const redundantDiffArgsCount = diffCards.filter(card => {
+      const lbls = [...card.querySelectorAll('.hsw-tool-sec-lbl')].map(el => (el.textContent || '').trim())
+      const bodyTxt = card.querySelector('.hsw-tool-card-body')?.textContent || ''
+      return lbls.some(l => /^Arguments$/i.test(l)) || /"old_string"|"new_string"|"content":/i.test(bodyTxt)
+    }).length
     const hasOlderItemBeforeScroll = drawerText.includes('OLDER_BATCH_START_ITEM_1')
     const hasLoadOlderBtn = Boolean(document.querySelector('.hsw-drawer .hsw-load-older'))
     const prematureBeforeCalls = window.__HSW_TEST.restCalls
@@ -2945,11 +2965,13 @@ try {
       writeBadge,
       hasOlderItemBeforeScroll,
       hasLoadOlderBtn,
-      prematureBeforeCount: prematureBeforeCalls.length
+      prematureBeforeCount: prematureBeforeCalls.length,
+      diffCardCount: diffCards.length,
+      redundantDiffArgsCount
     }
   })
   assertCheck(
-    'v11 Live Session starts pinned at bottom with latest-100, puts completed recent_tools ABOVE active Thinking, dedups normToolSig & renders InlineDiff +3 lines',
+    'v11 Live Session starts pinned at bottom with latest-100, puts completed recent_tools ABOVE active Thinking, dedups normToolSig & renders InlineDiff +3 lines (zero redundant Arguments JSON)',
     liveLaneCheck.pinnedBottom &&
       liveLaneCheck.dupCount === 1 &&
       liveLaneCheck.probeBottom > 0 &&
@@ -2957,6 +2979,8 @@ try {
       liveLaneCheck.diffAdd >= 2 &&
       liveLaneCheck.diffDel >= 2 &&
       liveLaneCheck.writeBadge === '+3 lines' &&
+      liveLaneCheck.diffCardCount === 2 &&
+      liveLaneCheck.redundantDiffArgsCount === 0 &&
       !liveLaneCheck.hasOlderItemBeforeScroll &&
       liveLaneCheck.hasLoadOlderBtn &&
       liveLaneCheck.prematureBeforeCount === 0,
@@ -3023,6 +3047,15 @@ try {
     const seqs = cards.map(c => Number(c.getAttribute('data-board-seq')) || 0)
     const ascending = seqs.every((v, i) => i === 0 || v > seqs[i - 1])
     const pinnedBottom = body ? body.scrollHeight - body.scrollTop - body.clientHeight <= 28 : false
+    const diffCards = [...document.querySelectorAll('.hsw-drawer .hsw-tool-card')].filter(card => {
+      const txt = card.textContent || ''
+      return (/src\/auth\.py/i.test(txt) || /src\/guard\.py/i.test(txt)) && Boolean(card.querySelector('.hsw-diff-block'))
+    })
+    const redundantDiffArgsCount = diffCards.filter(card => {
+      const lbls = [...card.querySelectorAll('.hsw-tool-sec-lbl')].map(el => (el.textContent || '').trim())
+      const bodyTxt = card.querySelector('.hsw-tool-card-body')?.textContent || ''
+      return lbls.some(l => /^Arguments$/i.test(l)) || /"old_string"|"new_string"|"content":/i.test(bodyTxt)
+    }).length
     const liveBoardAvatars = document.querySelectorAll('.hsw-board-card .hsw-avatar[data-av-live="1"]').length
     const hasOlderLoadedYet = (document.querySelector('.hsw-feed-body')?.textContent || '').includes('BOARD_OLDER_SEQ_301')
     return {
@@ -3093,6 +3126,541 @@ try {
       boardAfterOlder.scrollTop > 40 &&
       boardAfterOlder.scrollTop < boardAfterOlder.scrollMax - 20,
     JSON.stringify({ boardInit, boardFilteredCnt, boardResetCnt, boardAfterOlder, ov1200: boardIssues1200.length, ov280: boardIssues280.length })
+  )
+
+  // ── SUITE 11: v12.0.0 Flagship ADE Cockpit (Enlarged 40x40 Mascots, Zero $0 Slop, Files, Blackboard, Timeline, Ctrl+K, Export, Split j/k) ──
+  const nowV12 = Math.floor(Date.now() / 1000)
+  const v12Roles = [
+    'coordinator',
+    'coder',
+    'debugger',
+    'security',
+    'perf',
+    'devops',
+    'editor',
+    'critic',
+    'synthesizer',
+    'verifier',
+    'designer'
+  ]
+  const v12Members = v12Roles.map((role, idx) => {
+    const sid = `s-v12-${role}`
+    const stName = role === 'designer' ? 'retired' : role === 'security' ? 'blocked' : idx % 3 === 2 ? 'waiting' : 'active'
+    const dispState = role === 'designer' ? 'retired' : role === 'security' ? 'blocked' : idx % 3 === 2 ? 'waiting' : role === 'perf' ? 'thinking' : 'working'
+    return {
+      session: sid,
+      child: role,
+      scope_id: 'sc-v12-root',
+      scope_label: 'Primary',
+      name: role,
+      role,
+      kind: role,
+      role_profile: role,
+      avatar_role: role,
+      workstream_id: idx < 6 ? 'ws-v12-core' : 'ws-v12-ux',
+      group: role === 'designer' ? 'retired' : 'team',
+      state: stName,
+      display_state: dispState,
+      retired: role === 'designer',
+      triage_tier: role === 'security' ? 'attention' : dispState === 'working' || dispState === 'thinking' ? 'active' : 'standby',
+      activity_bins: [2, 4, 6, 3, 5, (idx % 5) + 2],
+      objective: `Execute v12 ${role} ADE workflow checks`,
+      model: 'gemini-4-hydrogen',
+      wake_count: idx + 1,
+      tasks_done: idx % 3,
+      tasks_total: 3,
+      active_claims: role === 'coder' ? ['packages/desktop/plugin.js'] : [],
+      live_activity: dispState === 'working' || dispState === 'thinking'
+        ? { label: `Running ${role} verification`, kind: role === 'perf' ? 'think' : 'edit', since_ts: nowV12 - 6 }
+        : null,
+      telemetry: { tool_calls: (idx + 1) * 9, proc: (idx + 1) * 95000 }
+    }
+  })
+  const v12Workstreams = [
+    {
+      id: 'ws-v12-core',
+      title: 'Core ADE Engine & Leases',
+      description: 'SQLite WAL CAS locks, 9 tools & quorum gates',
+      state: 'active',
+      done: 3,
+      total: 5,
+      done_only: 3,
+      active_total: 5,
+      telemetry: { tool_calls: 240, tokens: 4200000 },
+      members: v12Members.slice(0, 4),
+      member_sessions: v12Members.slice(0, 6).map(m => m.session)
+    },
+    {
+      id: 'ws-v12-ux',
+      title: '40x40 Mascot & Cockpit UI',
+      description: 'Files, Blackboard, Timeline waterfall & Ctrl+K palette',
+      state: 'active',
+      done: 2,
+      total: 4,
+      done_only: 2,
+      active_total: 4,
+      telemetry: { tool_calls: 145, tokens: 1850000 },
+      members: v12Members.slice(6, 10),
+      member_sessions: v12Members.slice(6).map(m => m.session)
+    }
+  ]
+  const v12PngB64 = makeSamplePngBase64(64, 48)
+  const v12DiffText = [
+    'diff --git a/crates/physics/solver.rs b/crates/physics/solver.rs',
+    '--- a/crates/physics/solver.rs',
+    '+++ b/crates/physics/solver.rs',
+    '@@ -40,2 +40,3 @@',
+    '-let tol = 1e-3;',
+    '+let tol = 1e-6;',
+    '+clamp_substep(tol);'
+  ].join('\n')
+  const v12Msgs = [
+    { db_id: 488, seq: 488, board_seq: 488, kind: 'info', sender_session: 's-v12-verifier', sender_label: 'verifier', workstream_id: 'ws-v12-core', body: 'Verified pytest suite baseline passes cleanly.', ts: nowV12 - 100 },
+    { db_id: 490, seq: 490, board_seq: 490, kind: 'verdict', sender_session: 's-v12-coord', sender_label: 'coordinator', workstream_id: 'ws-v12-core', body: 'PASS: WAL CAS lease contract ratified.', ts: nowV12 - 80 },
+    { db_id: 491, seq: 491, board_seq: 491, kind: 'steer', sender_session: 's-v12-coder', sender_label: 'coder', workstream_id: 'ws-v12-core', body: 'Published solver.diff for quorum review.', ts: nowV12 - 60 },
+    { db_id: 495, seq: 495, board_seq: 495, kind: 'verdict', sender_session: 's-v12-verifier', sender_label: 'verifier', workstream_id: 'ws-v12-ux', body: 'PASS: Desktop surface 0 findings and 0 unauthorized hex literals.', ts: nowV12 - 30 },
+    { db_id: 502, seq: 502, board_seq: 502, kind: 'need_decision', sender_session: 's-v12-security', sender_label: 'security', audience: 'human', workstream_id: 'ws-v12-core', body: 'Allow token clock leeway = 30s on edge proxy?', ts: nowV12 - 10 }
+  ]
+  const v12State = {
+    ok: true,
+    v: 3,
+    viewer: { session: 's-viewer', unread: 1, is_primary: true },
+    root_swarm: { id: 'sw-v12-ade', short: 'sw-v12', owner: 's-v12-coord' },
+    swarm: { id: 'sw-v12-ade', short: 'sw-v12', owner: 's-v12-coord' },
+    active_scope: { scope_id: 'all', label: 'All teams' },
+    scopes_tree: [
+      { scope_id: 'sc-v12-root', label: 'Primary', depth: 0, active_count: 6, member_count: v12Members.length },
+      { scope_id: 'sc-v12-ui', label: 'desktop-ui', depth: 1, attempt: 1, max_attempts: 2, active_count: 3, member_count: 5 }
+    ],
+    status: { run_status: 'running', closed: false },
+    counts: { active: 6, members: v12Members.length, messages: v12Msgs.length, claims: 1, artifacts: 4 },
+    tree_counts: { active: 6, members: v12Members.length, messages: v12Msgs.length },
+    board_head_seq: 502,
+    head_seq: 502,
+    live_rev: 600,
+    rev: 'r600',
+    slice_revs: { overview: 600, members: 600, board: 600, files: 600, blackboard: 600, graph: 600, activity: 600 },
+    overview: {
+      goal_title: 'Hermes Swarm v12 Flagship ADE Cockpit',
+      goal: 'Zero-slop interface with 40x40 workstation mascots, Files & Annotations, Blackboard decisions, Timeline waterfall & Ctrl+K palette.',
+      vision_anchor: { title: 'ADE Zero-Slop Spec v12' },
+      summary_progress: { done: 5, total: 9, active: 4, waiting: 2, blocked: 0 },
+      needs_you: false,
+      workstreams: v12Workstreams,
+      team_preview: [v12Members[0], v12Members[1], v12Members[2], v12Members[3]]
+    },
+    awaiting: {
+      needs_you: false,
+      total: 2,
+      human_escalations: [],
+      internal_escalations: [],
+      escalations_resolved: []
+    },
+    blackboard: {
+      open_decisions: [
+        { seq: 501, kind: 'watchdog_pause', is_watchdog: true, sender_label: 'watchdog', summary: '[Watchdog Pause] Scope stalled — approve to continue or dismiss' },
+        { seq: 502, kind: 'need_decision', sender_label: 'security', sender_session: 's-v12-security', summary: 'Allow token clock leeway = 30s on edge proxy?' }
+      ],
+      resolved_decisions: [
+        { seq: 490, sender_label: 'coordinator', resolved: true, summary: 'Adopt WAL mode + optimistic CAS leases across v12 store' }
+      ],
+      facts: [
+        { id: 'f-cmd', key: 'pytest_suite', value: 'pytest packages/plugin/tests -q', kind: 'cmd', verified: true, seq: 488, author: 'verifier' },
+        { id: 'f-css', title: 'Zero-Hex CSS Contract', statement: 'All components resolve colors strictly via var(--ui-*) tokens.', kind: 'contract', verified: true, owner_label: 'critic', seq: 489 }
+      ],
+      checks: [
+        { id: 'chk-surf', name: 'desktop_surface', summary: '0 findings / 0 unauthorized hex literals', sender_label: 'verifier', verified: true, seq: 495 }
+      ]
+    },
+    claims: [
+      { item: 'packages/desktop/plugin.js', holder: 's-v12-coder', holder_label: 'coder', lease_gen: 2, expires_in: 420 }
+    ],
+    artifacts: [
+      { id: 900, artifact_id: 900, sha256: 'sha_v12_shot', name: '1280x800.png', type: 'screenshot', mime: 'image/png', bytes: 8192, producer_label: 'designer', producer_session: 's-v12-designer', scope_id: 'sc-v12-ui', scope_label: 'desktop-ui', board_seq: 491 },
+      { id: 901, artifact_id: 901, sha256: 'sha_v12_shot', name: '1280x800', type: 'image', mime: 'image/png', bytes: 8192, producer_label: 'designer', producer_session: 's-v12-designer', scope_id: 'sc-v12-ui', scope_label: 'desktop-ui', board_seq: 491 },
+      { id: 902, artifact_id: 902, name: 'solver.diff', type: 'delta', mime: 'text/x-diff', bytes: 1024, producer_label: 'coder', producer_session: 's-v12-coder', scope_id: 'sc-v12-root', scope_label: 'Primary', board_seq: 491 },
+      { id: 903, artifact_id: 903, name: 'pytest.log', type: 'evidence', mime: 'text/plain', bytes: 512, producer_label: 'verifier', producer_session: 's-v12-verifier', scope_id: 'sc-v12-root', scope_label: 'Primary', board_seq: 495 }
+    ],
+    files: {
+      locks: [{ item: 'packages/desktop/plugin.js', holder_session: 's-v12-coder', holder_label: 'coder' }],
+      all: [
+        { id: 900, artifact_id: 900, sha256: 'sha_v12_shot', name: '1280x800.png', type: 'screenshot', mime: 'image/png', bytes: 8192, producer_label: 'designer', producer_session: 's-v12-designer', scope_id: 'sc-v12-ui', scope_label: 'desktop-ui', board_seq: 491 },
+        { id: 901, artifact_id: 901, sha256: 'sha_v12_shot', name: '1280x800', type: 'image', mime: 'image/png', bytes: 8192, producer_label: 'designer', producer_session: 's-v12-designer', scope_id: 'sc-v12-ui', scope_label: 'desktop-ui', board_seq: 491 },
+        { id: 902, artifact_id: 902, name: 'solver.diff', type: 'delta', mime: 'text/x-diff', bytes: 1024, producer_label: 'coder', producer_session: 's-v12-coder', scope_id: 'sc-v12-root', scope_label: 'Primary', board_seq: 491 },
+        { id: 903, artifact_id: 903, name: 'pytest.log', type: 'evidence', mime: 'text/plain', bytes: 512, producer_label: 'verifier', producer_session: 's-v12-verifier', scope_id: 'sc-v12-root', scope_label: 'Primary', board_seq: 495 }
+      ]
+    },
+    members: v12Members,
+    messages: v12Msgs,
+    graph: {
+      center: { id: 's-v12-coord', session: 's-v12-coord', label: 'coordinator', avatar_role: 'coordinator', done: 5, total: 9, state: 'active' },
+      clusters: [
+        { id: 'ws-v12-core', title: 'Core ADE Engine & Leases', state: 'active', done: 3, total: 5, member_ids: v12Members.slice(0, 6).map(m => m.session) },
+        { id: 'ws-v12-ux', title: '40x40 Mascot & Cockpit UI', state: 'active', done: 2, total: 4, member_ids: v12Members.slice(6).map(m => m.session) }
+      ],
+      nodes: v12Members.map(m => ({ id: m.session, session: m.session, label: m.name, role_profile: m.role_profile, avatar_role: m.avatar_role, cluster_id: m.workstream_id, state: m.display_state, retired: m.retired, wake_count: m.wake_count })),
+      edges: [
+        { from_id: 's-v12-coord', to_id: 's-v12-coder', kind: 'steer', count: 2, last_seq: 491 },
+        { from_id: 's-v12-coder', to_id: 's-v12-verifier', kind: 'verdict_pass', count: 1, last_seq: 495 }
+      ],
+      timeline: {
+        total_posts: 3,
+        start_ts: nowV12 - 120,
+        end_ts: nowV12,
+        span_seconds: 120,
+        critical_path_steps: ['step-10', 'step-12', 'step-14'],
+        lanes: [
+          {
+            id: 's-v12-coord',
+            session: 's-v12-coord',
+            label: 'coordinator',
+            role_profile: 'coordinator',
+            avatar_role: 'coordinator',
+            state: 'working',
+            spans: [{ id: 'sp-10', step_id: 'step-10', start_ts: nowV12 - 120, end_ts: nowV12 - 10, state: 'working', label: 'Wave planning', critical: true }],
+            handoffs: [{ seq: 491, ts: nowV12 - 90, to_label: 'coder', summary: 'Dispatch solver patch' }]
+          },
+          {
+            id: 's-v12-coder',
+            session: 's-v12-coder',
+            label: 'coder',
+            role_profile: 'coder',
+            avatar_role: 'coder',
+            state: 'working',
+            spans: [
+              { id: 'sp-12', step_id: 'step-12', start_ts: nowV12 - 90, end_ts: nowV12 - 22, state: 'working', label: 'Solver & UI diffs', critical: true },
+              { id: 'sp-12w', step_id: 'step-12w', start_ts: nowV12 - 22, end_ts: nowV12, state: 'waiting', label: 'Awaiting review', critical: true }
+            ],
+            handoffs: [{ seq: 495, ts: nowV12 - 22, to_label: 'verifier', summary: 'Verify tolerance fix' }]
+          },
+          {
+            id: 's-v12-verifier',
+            session: 's-v12-verifier',
+            label: 'verifier',
+            role_profile: 'verifier',
+            avatar_role: 'verifier',
+            state: 'working',
+            spans: [{ id: 'sp-14', step_id: 'step-14', start_ts: nowV12 - 35, end_ts: nowV12, state: 'working', label: 'Surface & browser gate', critical: true }],
+            handoffs: []
+          },
+          {
+            id: 's-v12-editor',
+            session: 's-v12-editor',
+            label: 'editor',
+            role_profile: 'editor',
+            avatar_role: 'editor',
+            state: 'done',
+            spans: [{ id: 'sp-15', step_id: 'step-15', start_ts: nowV12 - 80, end_ts: nowV12 - 48, state: 'done', label: 'EN/AR copy sweep', critical: false }],
+            handoffs: []
+          },
+          {
+            id: 's-v12-perf',
+            session: 's-v12-perf',
+            label: 'perf',
+            role_profile: 'perf',
+            avatar_role: 'perf',
+            state: 'waiting',
+            spans: [{ id: 'sp-16', step_id: 'step-16', start_ts: nowV12 - 70, end_ts: nowV12 - 42, state: 'waiting', label: 'Frame budget check', critical: false }],
+            handoffs: []
+          }
+        ],
+        events: [
+          { seq: 491, ts: nowV12 - 90, from_id: 's-v12-coord', from_label: 'coordinator', to_id: 's-v12-coder', to_label: 'coder', kind: 'steer', summary: 'Dispatch solver patch' },
+          { seq: 495, ts: nowV12 - 22, from_id: 's-v12-coder', from_label: 'coder', to_id: 's-v12-verifier', to_label: 'verifier', kind: 'verdict_pass', summary: 'Verify tolerance fix' }
+        ]
+      }
+    }
+  }
+  const v12Tele = {
+    ok: true,
+    totals: { tool_calls: 385, proc: 6050000, cost_usd: 1.18, cacheHitRate: 0.84 },
+    members: v12Members.map(m => ({ session: m.session, telemetry: m.telemetry }))
+  }
+  const v12Tx = {
+    ...makeStressTranscripts(),
+    's-v12-security': {
+      ok: true,
+      name: 'security',
+      head: 1,
+      items: [
+        { id: 1, role: 'user', content: 'Audit edge token clock leeway policy and check locks.' },
+        { id: 2, role: 'assistant', content: 'Escalated 30s leeway question `#502` on Blackboard for decision.' }
+      ]
+    },
+    's-v12-coder': {
+      ok: true,
+      name: 'coder',
+      head: 2,
+      items: [
+        { id: 1, role: 'user', content: 'Implement v12 ADE tolerance patch and verify.' },
+        { id: 2, role: 'assistant', content: 'Patched `crates/physics/solver.rs` and published `solver.diff` for `@critic`.' }
+      ]
+    }
+  }
+  await page.evaluate(
+    ({ st, tel, tx, pngB64, diffTxt }) => {
+      window.__HSW_TEST.resetSpies()
+      window.__HSW_TEST.setWidth(1200)
+      window.__HSW_TEST.setAttachment('sha_v12_shot', { ok: true, name: '1280x800.png', mime: 'image/png', data_b64: pngB64 })
+      window.__HSW_TEST.setArtifact('902', {
+        ok: true,
+        id: 902,
+        name: 'solver.diff',
+        mime: 'text/x-diff',
+        text: diffTxt,
+        annotations: [{ line: 42, author: 'critic', note: 'Verify tolerance floor before merge' }]
+      })
+      window.__HSW_TEST.setArtifact('903', { ok: true, id: 903, name: 'pytest.log', mime: 'text/plain', text: '141 passed in 1.2s' })
+      window.__HSW_TEST.setScenario(st, tel, tx, st.messages)
+      window.__HSW_TEST.pushWs({ type: 'hello', state: st, telemetry: tel })
+    },
+    { st: v12State, tel: v12Tele, tx: v12Tx, pngB64: v12PngB64, diffTxt: v12DiffText }
+  )
+
+  // 11a. Overview + Blackboard Panel (Open | Resolved | Facts & Contracts | Checks) + zero $0
+  await page.getByRole('tab', { name: /^Overview$/i }).click()
+  await page.waitForSelector('.hsw-bb-card')
+  await page.waitForTimeout(90)
+  const bbOpenCheck = await page.evaluate(() => {
+    const ovTxt = document.querySelector('.hsw-overview')?.innerText || ''
+    const bbTxt = document.querySelector('.hsw-bb-card')?.innerText || ''
+    const parkedTips = [...document.querySelectorAll('.hsw-parked-chip')].map(el => el.getAttribute('title') || '')
+    return {
+      hasOpenTab: Boolean(document.querySelector('.hsw-bb-card [role="tab"][aria-selected="true"]')),
+      hasCleanDismiss: bbTxt.includes('Dismiss alert') && !bbTxt.includes('Dismiss Watchdog'),
+      noRawWatchdogMarker: !bbTxt.includes('[Watchdog Pause]'),
+      zeroDollarZero: !ovTxt.includes('$0') && parkedTips.every(tp => !tp.includes('$0')),
+      teamAvW: document.querySelector('.hsw-team-card .hsw-avatar')?.getBoundingClientRect().width || 0
+    }
+  })
+  const bbOv1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-bb-card', '.hsw-bb-row', '.hsw-team-card'])
+  if (screenshotsDir) {
+    await page.locator('.hsw-bb-card').scrollIntoViewIfNeeded()
+    await page.waitForTimeout(40)
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v12_blackboard_overview.png') })
+  }
+  await page.locator('.hsw-bb-tabs [role="tab"]', { hasText: /Resolved/i }).click()
+  await page.waitForTimeout(40)
+  const bbResolvedTxt = await page.locator('.hsw-bb-card').innerText()
+  await page.locator('.hsw-bb-tabs [role="tab"]', { hasText: /Facts & Contracts/i }).click()
+  await page.waitForTimeout(40)
+  const bbFactsCheck = await page.evaluate(() => ({
+    txt: document.querySelector('.hsw-bb-card')?.innerText || '',
+    hasVerified: Boolean(document.querySelector('.hsw-bb-card [aria-label="Verified"]'))
+  }))
+  await page.locator('.hsw-bb-tabs [role="tab"]', { hasText: /Checks/i }).click()
+  await page.waitForTimeout(40)
+  const bbChecksTxt = await page.locator('.hsw-bb-card').innerText()
+  await page.locator('.hsw-bb-tabs [role="tab"]', { hasText: /^Open/i }).click()
+  await page.evaluate(() => window.__HSW_TEST.setWidth(280))
+  await page.waitForTimeout(80)
+  const bbOv280 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-bb-card', '.hsw-bb-row', '.hsw-team-card'])
+  await page.evaluate(() => window.__HSW_TEST.setWidth(1200))
+  await page.waitForTimeout(80)
+  assertCheck(
+    'v12 Blackboard Panel renders Open/Resolved/Facts/Checks cleanly with Dismiss alert, ✓ verified facts, zero $0 & 0px overflow (280–1200px)',
+    bbOpenCheck.hasOpenTab &&
+      bbOpenCheck.hasCleanDismiss &&
+      bbOpenCheck.noRawWatchdogMarker &&
+      bbOpenCheck.zeroDollarZero &&
+      Math.round(bbOpenCheck.teamAvW) === 46 &&
+      bbResolvedTxt.includes('WAL mode') &&
+      bbFactsCheck.hasVerified &&
+      bbFactsCheck.txt.includes('pytest_suite') &&
+      bbChecksTxt.includes('desktop_surface') &&
+      bbOv1200.length === 0 &&
+      bbOv280.length === 0,
+    JSON.stringify({ bbOpenCheck, bbOv1200, bbOv280 })
+  )
+
+  // Board -> verify Open decisions pill
+  await page.locator('.hsw-tab', { hasText: /^Board/i }).click()
+  await page.waitForSelector('.hsw-bb-board-pill')
+  const boardV12Check = await page.evaluate(() => ({
+    hasPill: (document.querySelector('.hsw-bb-board-pill')?.textContent || '').includes('Open decisions'),
+    boardAvW: Math.round(document.querySelector('.hsw-board-card .hsw-avatar')?.getBoundingClientRect().width || 0)
+  }))
+  assertCheck('v12 Board renders Open decisions pill & enlarged 34px BoardCard mascot', boardV12Check.hasPill && boardV12Check.boardAvW === 34, JSON.stringify(boardV12Check))
+
+  // 11b. Members -> 40x40 Enlarged Mascots, Zero $0, Desktop Split j/k Navigation & Multi-Color Delta Chips
+  await page.locator('.hsw-tab', { hasText: /^Members/i }).click()
+  await page.waitForSelector('.hsw-member-card')
+  await page.waitForTimeout(90)
+  await page.locator('.hsw-member-card').first().click()
+  await page.waitForTimeout(60)
+  const nameAfterClick = (await page.locator('.hsw-drawer-head .hsw-lane-name').innerText()).trim()
+  await page.keyboard.press('j')
+  await page.waitForTimeout(60)
+  const nameAfterJ = (await page.locator('.hsw-drawer-head .hsw-lane-name').innerText()).trim()
+  await page.keyboard.press('k')
+  await page.waitForTimeout(60)
+  const nameAfterK = (await page.locator('.hsw-drawer-head .hsw-lane-name').innerText()).trim()
+
+  const mascotRosterCheck = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('.hsw-member-card')]
+    const svgs = [...document.querySelectorAll('.hsw-member-card svg.hsw-avatar-svg')]
+    const compactAvW = Math.round(document.querySelector('.hsw-member-card.is-compact .hsw-avatar')?.getBoundingClientRect().width || 0)
+    const drawerAvW = Math.round(document.querySelector('.hsw-drawer-head .hsw-avatar')?.getBoundingClientRect().width || 0)
+    const txt = document.querySelector('.hsw-members-root')?.innerText || ''
+    const standbyTips = [...document.querySelectorAll('.hsw-member-state')].map(el => el.getAttribute('title') || '')
+    return {
+      all40: svgs.length >= 10 && svgs.every(s => s.getAttribute('viewBox') === '0 0 40 40'),
+      zero32: svgs.every(s => s.getAttribute('viewBox') !== '0 0 32 32'),
+      compactAvW,
+      drawerAvW,
+      noDollarZero: !txt.includes('$0') && standbyTips.every(tp => !tp.includes('$0')),
+      hasNewRoles: ['@debugger', '@security', '@perf', '@critic', '@synthesizer'].every(r => txt.includes(r))
+    }
+  })
+  // Switch triage to Attention (<= 8 -> non-compact) briefly to verify 46px standard MemberCard mascot width, then restore All
+  await page.locator('.hsw-triage-pill', { hasText: /Attention/i }).click()
+  await page.waitForTimeout(40)
+  const memberAvW = await page.evaluate(() => Math.round(document.querySelector('.hsw-member-card:not(.is-compact) .hsw-avatar')?.getBoundingClientRect().width || 0))
+  await page.locator('.hsw-triage-pill', { hasText: /Attention/i }).click()
+  await page.waitForTimeout(40)
+  // Trigger live telemetry delta pulse right before capturing v12_mascot_enlarged_roster.png
+  await page.evaluate(
+    ({ st, tel }) => {
+      window.__HSW_TEST.pushWs({
+        type: 'patch',
+        rev: 601,
+        live_rev: 601,
+        slice_revs: { ...st.slice_revs, activity: 601, members: 601 },
+        data: { ...st, live_rev: 601, counts: { ...st.counts, messages: st.counts.messages + 2 }, board_head_seq: 504 },
+        telemetry: { ...tel, totals: { tool_calls: 412, proc: 6320000, cost_usd: 1.24, cacheHitRate: 0.85 } }
+      })
+    },
+    { st: v12State, tel: v12Tele }
+  )
+  await page.waitForTimeout(210)
+  if (screenshotsDir) {
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v12_mascot_enlarged_roster.png') })
+  }
+  await page.waitForTimeout(300)
+  const memOv1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-member-card', '.hsw-drawer-head'])
+  assertCheck(
+    'v12 Enlarged 40x40 mascots (38px compact / 46px card / 58px LaneDetail), new v12 roles, zero $0 & desktop split j/k nav pass',
+    mascotRosterCheck.all40 &&
+      mascotRosterCheck.zero32 &&
+      mascotRosterCheck.compactAvW === 38 &&
+      memberAvW === 46 &&
+      mascotRosterCheck.drawerAvW === 58 &&
+      mascotRosterCheck.noDollarZero &&
+      mascotRosterCheck.hasNewRoles &&
+      nameAfterJ !== nameAfterClick &&
+      nameAfterK === nameAfterClick &&
+      memOv1200.length === 0,
+    JSON.stringify({ ...mascotRosterCheck, memberAvW, nameAfterClick, nameAfterJ, nameAfterK, memOv1200 })
+  )
+
+  // 11c. Files Tab (Locks Banner, Deduped Gallery -> Lightbox Esc, FilePreviewDrawer + Annotations + Diff, @producer jump, 280px–1200px overflow)
+  await page.locator('.hsw-tab', { hasText: /^Files/i }).click()
+  await page.waitForSelector('.hsw-files')
+  await page.waitForSelector('.hsw-attach-thumb img[src^="blob:"]')
+  await page.waitForSelector('.hsw-file-chip.is-diff')
+  await page.locator('.hsw-file-chip.is-diff').first().click()
+  await page.waitForSelector('.hsw-file-preview .hsw-annotations')
+  await page.waitForTimeout(80)
+  const filesCheck = await page.evaluate(() => ({
+    thumbCards: document.querySelectorAll('.hsw-file-thumb-card').length,
+    locksText: document.querySelector('.hsw-locks-strip')?.innerText || '',
+    annText: document.querySelector('.hsw-file-preview .hsw-annotations')?.innerText || '',
+    hasDiffBlock: Boolean(document.querySelector('.hsw-file-preview .hsw-diff-block')),
+    filterTabs: [...document.querySelectorAll('.hsw-files [role="tab"]')].map(el => el.innerText.trim())
+  }))
+  const filesOv1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-files', '.hsw-locks-strip', '.hsw-file-thumb-card', '.hsw-file-card'])
+  if (screenshotsDir) {
+    await page.locator('.hsw-file-preview').scrollIntoViewIfNeeded()
+    await page.waitForTimeout(40)
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v12_files_artifacts_tab.png') })
+  }
+  await page.evaluate(() => window.__HSW_TEST.setWidth(280))
+  await page.waitForTimeout(80)
+  const filesOv280 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-files', '.hsw-file-thumb-card', '.hsw-file-card'])
+  await page.evaluate(() => window.__HSW_TEST.setWidth(1200))
+  await page.waitForTimeout(60)
+  // Test MediaLightbox Esc from Files tab + @producer jump
+  await page.locator('.hsw-files-gallery .hsw-attach-thumb').first().click()
+  await page.waitForSelector('.hsw-lightbox .hsw-lightbox-img[src^="blob:"]')
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('.hsw-lightbox', { state: 'detached' })
+  await page.locator('.hsw-file-card .hsw-link', { hasText: '@coder' }).first().click()
+  await page.waitForSelector('.hsw-drawer-head')
+  const jumpedLaneName = (await page.locator('.hsw-drawer-head .hsw-lane-name').innerText()).trim()
+  assertCheck(
+    'v12 Files tab renders locks, deduped gallery -> Lightbox Esc, diff + L42 @critic annotations, @producer jump & 0px overflow (280–1200px)',
+    filesCheck.thumbCards === 1 &&
+      filesCheck.locksText.includes('desktop/plugin.js') &&
+      filesCheck.locksText.includes('@coder') &&
+      filesCheck.annText.includes('L42') &&
+      filesCheck.annText.includes('@critic') &&
+      filesCheck.annText.includes('Verify tolerance floor') &&
+      filesCheck.hasDiffBlock &&
+      jumpedLaneName === '@coder' &&
+      filesOv1200.length === 0 &&
+      filesOv280.length === 0,
+    JSON.stringify({ filesCheck, jumpedLaneName, filesOv1200, filesOv280 })
+  )
+
+  // 11d. Graph -> Timeline Waterfall + Critical Path Toggle + Ctrl+K Command Palette + Export Swarm Bundle
+  await page.locator('.hsw-tab', { hasText: /^Graph/i }).click()
+  await page.waitForSelector('.hsw-graph')
+  await page.getByRole('button', { name: /^Timeline$/i }).click()
+  await page.waitForSelector('.hsw-timeline-stage')
+  await page.waitForTimeout(60)
+  const critBtn = page.getByRole('button', { name: /Critical path/i })
+  await critBtn.click()
+  await page.waitForTimeout(60)
+  const tlCheck = await page.evaluate(() => ({
+    critPressed: document.querySelector('.hsw-graph-bar .hsw-graph-pill[aria-pressed="true"]')?.textContent?.trim() || '',
+    rows: document.querySelectorAll('.hsw-tl-row').length,
+    dimmedRows: document.querySelectorAll('.hsw-tl-row.is-dimmed').length,
+    critBars: document.querySelectorAll('.hsw-tl-bar.is-critical').length,
+    dots: document.querySelectorAll('.hsw-tl-dot').length
+  }))
+  const tlOv1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-timeline-stage', '.hsw-tl-row', '.hsw-tl-track'])
+  if (screenshotsDir) {
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v12_timeline_waterfall_palette.png') })
+  }
+  await page.evaluate(() => window.__HSW_TEST.setWidth(280))
+  await page.waitForTimeout(80)
+  const tlOv280 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-timeline-stage', '.hsw-tl-row', '.hsw-tl-track'])
+  await page.evaluate(() => window.__HSW_TEST.setWidth(1200))
+  await page.waitForTimeout(60)
+
+  // Click Export Swarm Bundle -> verify URL.revokeObjectURL fires cleanly
+  const revBeforeExport = await page.evaluate(() => window.__HSW_TEST.revokedUrls.length)
+  await page.locator('.hsw-export-btn').click()
+  await page.waitForTimeout(40)
+  const revAfterExport = await page.evaluate(() => window.__HSW_TEST.revokedUrls.length)
+
+  // Press Ctrl+K -> Command Palette opens -> Esc closes ONLY Palette -> Ctrl+K + Enter navigates cleanly
+  await page.keyboard.press('Control+k')
+  await page.waitForSelector('.hsw-palette-dialog[role="dialog"]')
+  await page.locator('.hsw-palette-input').fill('Files')
+  await page.waitForTimeout(40)
+  const paletteMatchText = await page.locator('.hsw-palette-list').innerText()
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('.hsw-palette-dialog', { state: 'detached' })
+  const panelAfterPaletteEsc = await page.locator('.hsw-panel').count()
+  await page.keyboard.press('Control+k')
+  await page.waitForSelector('.hsw-palette-dialog')
+  await page.locator('.hsw-palette-input').fill('Files')
+  await page.keyboard.press('Enter')
+  await page.waitForSelector('.hsw-files')
+  assertCheck(
+    'v12 Timeline Waterfall (Critical path dims non-critical, 280–1200px 0px overflow), Export revokeObjectURL & Ctrl+K Palette Esc/Enter pass',
+    tlCheck.critPressed === 'Critical path' &&
+      tlCheck.rows === 5 &&
+      tlCheck.dimmedRows === 2 &&
+      tlCheck.critBars >= 4 &&
+      tlCheck.dots >= 2 &&
+      tlOv1200.length === 0 &&
+      tlOv280.length === 0 &&
+      revAfterExport - revBeforeExport >= 1 &&
+      paletteMatchText.includes('Files') &&
+      panelAfterPaletteEsc === 1,
+    JSON.stringify({ tlCheck, tlOv1200, tlOv280, revDelta: revAfterExport - revBeforeExport })
   )
 
   assertCheck('Zero console errors during Chromium verification', consoleErrors.length === 0, consoleErrors.join(' | '))

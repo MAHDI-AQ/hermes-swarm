@@ -1,6 +1,6 @@
-"""hermes-swarm v9.0: hooks, role/claim/verify gates, telemetry, event bridge, and runtime wiring.
+"""hermes-swarm: hooks, role/claim/verify gates, telemetry, event bridge, and runtime wiring.
 
-Wires the 5 flat ``hive_*`` tools across ``swarm-leaf`` / ``swarm-collab`` /
+Wires the 9 flat ``hive_*`` tools across ``swarm-leaf`` / ``swarm-collab`` /
 ``swarm-manage``, registers the KV-cache-safe system prompt section (empty for
 subagent leaves and non-swarm sessions), registers the ``hermes-swarm``
 ``DelegationProvider``, exposes ``LIVE_TELEMETRY`` / ``get_live_telemetry(root_swarm_id)``
@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "11.0.0"
+VERSION = "12.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -1390,6 +1390,23 @@ def _classify_tool_activity(tool_name: str, args: Any) -> tuple[str, str, str]:
         return "coord", f"Scope {act}", target
     if tlow in ("hive_inbox", "hive_claim"):
         return "coord", f"Checking {tlow}", ""
+    if tlow == "hive_memory":
+        act = str(payload.get("action") or "query").strip().lower()
+        key = str(payload.get("key") or "").strip()[:24]
+        return "coord", (f"Memory {act}: {key}" if key else f"Memory {act}"), key
+    if tlow == "hive_artifact":
+        act = str(payload.get("action") or "list").strip().lower()
+        target_art = str(payload.get("artifact_id") or payload.get("kind") or "").strip()[:24]
+        kind_tag = "read" if act in ("list", "fetch", "slice") else "write"
+        return kind_tag, (f"Artifact {act}: {target_art}" if target_art else f"Artifact {act}"), target_art
+    if tlow == "hive_task":
+        act = str(payload.get("action") or "dag").strip().lower()
+        target_task = str(payload.get("task") or payload.get("step_id") or payload.get("task_id") or payload.get("parent_step_id") or "").strip()[:24]
+        return "coord", (f"Task {act}" if not target_task else f"Task {act} {target_task}"), target_task
+    if tlow == "hive_review":
+        act = str(payload.get("action") or "status").strip().lower()
+        target_rev = str(payload.get("review_id") or payload.get("artifact_ref") or "").strip()[:24]
+        return "coord", (f"Review {act}: {target_rev}" if target_rev else f"Review {act}"), target_rev
     return "tool", f"Running {tname}"[:48], tname
 
 
@@ -4680,6 +4697,10 @@ PUBLIC_HIVE_TOOL_NAMES = frozenset(
         "hive_post",
         "hive_inbox",
         "hive_submit",
+        "hive_memory",
+        "hive_artifact",
+        "hive_task",
+        "hive_review",
     }
 )
 _HIVE_TOOL_NAMES = frozenset(
@@ -4692,6 +4713,10 @@ _HIVE_TOOL_NAMES = frozenset(
 )
 _WAKE_ACTIONS = frozenset({"wake", "steer", "wait"})
 _SCOPE_ACTIONS = frozenset({"open", "plan", "status", "retire", "cancel", "close"})
+_MEMORY_ACTIONS = frozenset({"put", "query", "verify", "retract"})
+_ARTIFACT_ACTIONS = frozenset({"publish", "list", "fetch", "slice", "annotate"})
+_TASK_ACTIONS = frozenset({"dag", "claim", "split", "lease", "checkpoint"})
+_REVIEW_ACTIONS = frozenset({"open", "critique", "vote", "resolve", "status"})
 
 
 def _is_swarm_or_opted_in(session_id: str) -> bool:
@@ -4707,24 +4732,153 @@ def _is_swarm_or_opted_in(session_id: str) -> bool:
 def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: bool = False) -> str:
     if not isinstance(arg_map, Mapping) or not arg_map:
         return ""
+    act = str(arg_map.get("action") or "").strip().lower()
+    if act:
+        if act in _MEMORY_ACTIONS and (
+            allow_generic
+            or any(
+                k in arg_map
+                for k in (
+                    "key",
+                    "value",
+                    "namespace",
+                    "kind",
+                    "confidence",
+                    "fact_id",
+                    "min_confidence",
+                    "since_id",
+                    "verdict",
+                    "reason",
+                    "supersedes_id",
+                    "evidence_ref",
+                    "project_key",
+                )
+            )
+        ):
+            return "hive_memory"
+        if act in _ARTIFACT_ACTIONS:
+            if act in ("publish", "fetch", "slice", "annotate") and (
+                allow_generic
+                or any(
+                    k in arg_map
+                    for k in (
+                        "artifact_id",
+                        "parts",
+                        "path",
+                        "kind",
+                        "body",
+                        "severity",
+                        "anchor",
+                        "start_line",
+                        "end_line",
+                        "version",
+                        "tags",
+                        "tag",
+                    )
+                )
+            ):
+                return "hive_artifact"
+            if act == "list":
+                if any(k in arg_map for k in ("filter", "role_profile", "role", "task", "step_id", "task_id", "status")):
+                    return "hive_task"
+                if allow_generic or any(k in arg_map for k in ("artifact_id", "kind", "author", "tag", "tags", "mime", "parts", "limit")):
+                    return "hive_artifact"
+        if act in _TASK_ACTIONS:
+            if (
+                act == "claim"
+                and "items" in arg_map
+                and not any(k in arg_map for k in ("task", "step_id", "task_id", "role", "role_profile", "paths"))
+            ):
+                return "hive_claim"
+            if allow_generic or any(
+                k in arg_map
+                for k in (
+                    "task",
+                    "step_id",
+                    "task_id",
+                    "parent_step_id",
+                    "parent_id",
+                    "subtasks",
+                    "paths",
+                    "to_session",
+                    "to_agent",
+                    "to",
+                    "ttl_s",
+                    "op",
+                    "summary",
+                    "done",
+                    "files",
+                    "artifacts",
+                    "role",
+                    "role_profile",
+                    "filter",
+                )
+            ):
+                return "hive_task"
+        if act in _REVIEW_ACTIONS:
+            if any(
+                k in arg_map
+                for k in (
+                    "review_id",
+                    "artifact_ref",
+                    "rubric",
+                    "reviewers",
+                    "quorum_mode",
+                    "quorum",
+                    "min_votes",
+                    "blind",
+                    "max_rounds",
+                    "decision",
+                    "severity",
+                    "crs",
+                )
+            ):
+                return "hive_review"
+            if act in ("critique", "vote") and (
+                allow_generic or any(k in arg_map for k in ("verdict", "summary", "body", "severity", "comments", "comment"))
+            ):
+                return "hive_review"
+            if act == "resolve" and any(k in arg_map for k in ("message_id", "question", "answer")):
+                return "hive_escalate"
+            if act == "resolve" and allow_generic:
+                return "hive_review"
+        if act in _SCOPE_ACTIONS and not ("question" in arg_map and "goal" not in arg_map and "target" not in arg_map):
+            if allow_generic or any(
+                k in arg_map
+                for k in (
+                    "scope_id",
+                    "target",
+                    "goal",
+                    "summary",
+                    "force",
+                    "domain",
+                    "constraints",
+                    "parent_scope_id",
+                    "parent_step_id",
+                )
+            ):
+                return "hive_scope"
+        if act in _WAKE_ACTIONS:
+            return "hive_wake"
     if any(k in arg_map for k in ("role", "role_profile", "brief", "objective")):
         return "hive_spawn"
     if "outcome" in arg_map or (
-        "summary" in arg_map and any(k in arg_map for k in ("files", "evidence", "target", "status", "verdict", "files_changed", "evidence_refs", "attachments"))
+        "summary" in arg_map
+        and any(k in arg_map for k in ("files", "evidence", "target", "status", "verdict", "files_changed", "evidence_refs", "attachments"))
     ):
         return "hive_submit"
     if "step_id" in arg_map and any(k in arg_map for k in ("verdict", "evidence_refs", "files_changed", "status")):
         return "hive_submit"
+    if "review_id" in arg_map or "artifact_ref" in arg_map or ("rubric" in arg_map and "reviewers" in arg_map):
+        return "hive_review"
+    if "artifact_id" in arg_map or ("start_line" in arg_map and "end_line" in arg_map):
+        return "hive_artifact"
+    if "subtasks" in arg_map:
+        return "hive_task"
+    if "fact_id" in arg_map or ("namespace" in arg_map and "key" in arg_map):
+        return "hive_memory"
     if "question" in arg_map and "tried" in arg_map:
         return "hive_escalate"
-    act = str(arg_map.get("action") or "").strip().lower()
-    if act in _SCOPE_ACTIONS and (
-        allow_generic
-        or any(k in arg_map for k in ("scope_id", "target", "goal", "summary", "force", "domain", "parent_scope_id", "parent_step_id"))
-    ):
-        return "hive_scope"
-    if act in _WAKE_ACTIONS:
-        return "hive_wake"
     if any(k in arg_map for k in ("since_seq", "pinned_only")):
         return "hive_inbox"
     if "channel" in arg_map and "message" not in arg_map and "body" not in arg_map:
@@ -4742,12 +4896,12 @@ def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: boo
     return ""
 
 
-_HIVE_NAME_HINT_RE = re.compile(r"\b(hive_(?:scope|spawn|post|inbox|submit|wake|escalate|claim))\b")
+_HIVE_NAME_HINT_RE = re.compile(r"\b(hive_(?:scope|spawn|post|inbox|submit|memory|artifact|task|review|wake|escalate|claim))\b")
 
 
-def _is_empty_tool_call_payload(args: Any) -> bool:
-    """True when `tool_call` arrived empty (`{}`), had `calls: []`, or lacked both name and args."""
-    if args is None:
+def _is_empty_tool_call_payload(args: Any, *, _depth: int = 0) -> bool:
+    """True when `tool_call` arrived empty (`{}`), had `calls: []` (incl. nested), or lacked both name and args."""
+    if _depth > 4 or args is None:
         return True
     if isinstance(args, str):
         s = args.strip()
@@ -4758,23 +4912,49 @@ def _is_empty_tool_call_payload(args: Any) -> bool:
         return True
     if "calls" in payload:
         calls = payload.get("calls")
+        if isinstance(calls, str):
+            try:
+                calls = json.loads(calls)
+            except Exception:
+                pass
         if calls is None or calls == [] or calls == "":
             return True
         if isinstance(calls, (list, tuple)):
-            meaningful = False
-            for item in calls:
-                if isinstance(item, Mapping):
-                    has_name = bool(str(item.get("name") or item.get("tool") or item.get("tool_name") or "").strip())
-                    raw_a = item.get("arguments") if "arguments" in item else (item.get("args") or item.get("params"))
-                    has_args = bool(_parse_json_mapping(raw_a)) or any(
-                        k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params")
-                        for k in item.keys()
-                    )
-                    if has_name or has_args:
-                        meaningful = True
-                        break
-            return not meaningful
-    return False
+            return not any(not _is_empty_tool_call_payload(item, _depth=_depth + 1) for item in calls)
+        if isinstance(calls, Mapping):
+            return _is_empty_tool_call_payload(calls, _depth=_depth + 1)
+    fn_obj = payload.get("function")
+    flat_name_raw = (
+        payload.get("name")
+        or payload.get("tool")
+        or payload.get("tool_name")
+        or (fn_obj.get("name") if isinstance(fn_obj, Mapping) else fn_obj)
+    )
+    flat_name_str = str(flat_name_raw or "").strip()
+    has_name = bool(flat_name_str) and flat_name_str.lower() != "tool_call"
+    raw_a = (
+        payload.get("arguments")
+        if "arguments" in payload
+        else (
+            payload.get("args")
+            if "args" in payload
+            else (
+                payload.get("params")
+                if "params" in payload
+                else (fn_obj.get("arguments") if isinstance(fn_obj, Mapping) and "arguments" in fn_obj else None)
+            )
+        )
+    )
+    parsed_a = _parse_json_mapping(raw_a)
+    if parsed_a is not None:
+        has_args = not _is_empty_tool_call_payload(parsed_a, _depth=_depth + 1) if "calls" in parsed_a else bool(parsed_a)
+    else:
+        has_args = False
+    has_extra = any(
+        k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls")
+        for k in payload.keys()
+    )
+    return not (has_name or has_args or has_extra)
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any] | None:
@@ -4795,6 +4975,8 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
     if not isinstance(args, Mapping):
         return None
     payload = dict(args)
+    if _is_empty_tool_call_payload(payload):
+        return None
     in_swarm = _is_swarm_or_opted_in(session_id)
     changed = False
 
@@ -4837,6 +5019,8 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
                     calls_list = [dict(parsed_nc)]
                     changed = True
                 elif isinstance(parsed_nc, (list, tuple)):
+                    if not parsed_nc:
+                        return None
                     calls_list = list(parsed_nc)
                     changed = True
             if not calls_list:
@@ -6922,7 +7106,9 @@ _ROOT_PROMPT_PREFIX = (
     "and outcomes without mentioning internal scope IDs, step numbers, or message tags.\n"
     "Delegate edits, builds, and verification through `@coordinator` (or a spawned teammate), "
     "end your turn to wait for updates, and once `@coordinator` wraps up (`hive_scope(action='close')` "
-    "already completed), answer the user directly without extra tool calls."
+    "already completed), answer the user directly without extra tool calls.\n"
+    "Treat live `hive_*` tool schemas, loaded swarm skills, and current configuration as authoritative "
+    "over any older swarm limits or tool notes in persistent memory."
 )
 
 
@@ -6987,8 +7173,9 @@ def _register_delegation_provider(ctx: Any) -> None:
                     "type": "string",
                     "description": (
                         "Swarm role profile (coordinator, lead, briefer, architect, strategist, "
-                        "librarian, researcher, coder, designer, documenter, auditor, verifier, "
-                        "refinery, or domain alias)."
+                        "librarian, researcher, coder, debugger, security, perf, devops, "
+                        "designer, documenter, editor, synthesizer, auditor, verifier, breaker, "
+                        "critic, refinery, planner, secretary, chore, analyst, or domain alias)."
                     ),
                 }
             }
@@ -7024,11 +7211,11 @@ def _register_delegation_provider(ctx: Any) -> None:
 # ── /swarm command UX ────────────────────────────────────────────────────────
 
 _SWARM_USAGE = (
-    "hermes-swarm v9.0 usage:\n"
-    "  /swarm <goal>           — start a swarm in chat\n"
-    "  /swarm-status           — show this session's active swarm\n"
-    "  /swarm-status <scope>   — show another swarm by id\n"
-    "  /swarm-status stop      — stop and close this session's active swarm"
+    "hermes-swarm usage:\n"
+    "  /swarm <goal>              — start a swarm in chat\n"
+    "  /swarm-status              — show this session's active swarm\n"
+    "  /swarm-status <swarm-id>   — show another swarm by id\n"
+    "  /swarm-status stop         — stop and close this session's active swarm"
 )
 
 _SWARM_LAUNCH_TEXT = (
@@ -7130,7 +7317,7 @@ def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = 
     if accepted:
         return (
             "hermes-swarm: swarm launch queued — the session's agent starts the wave now.\n"
-            "  watch it: /swarm status"
+            "  watch it: /swarm-status"
         )
     return (
         "hermes-swarm: launch refused — turn injection is not enabled for this plugin.\n"
@@ -7223,10 +7410,10 @@ def _make_swarm_handler(ctx: Any):
             err = (data.get("error") if isinstance(data, dict) else None) or "no active swarm for this session"
             rooms = _recent_room_ids()
             diag = f" (session={session or '(unresolved)'})"
-            room_line = ("\n  newest scopes: " + " | ".join(rooms)) if rooms else ""
+            room_line = ("\n  newest swarms: " + " | ".join(rooms)) if rooms else ""
             return (
                 f"hermes-swarm: {err}{diag}\n"
-                "  /swarm <goal> starts a swarm cleanly in chat; /swarm-status <scope-id> shows another scope."
+                "  /swarm <goal> starts a swarm cleanly in chat; /swarm-status <swarm-id> shows another swarm."
                 f"{room_line}"
             )
         return _render_digest(data)
@@ -7281,7 +7468,7 @@ def _apply_config(ctx: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register the 5 hive_* tools, 18 safe lifecycle/gate hooks, prompt section, provider, /swarm-status, skill, and teardown."""
+    """Register the 9 hive_* tools, 18 safe lifecycle/gate hooks, prompt section, provider, /swarm-status, skills, and teardown."""
     global _PLUGIN_CTX, _ATEXIT_REGISTERED
     _PLUGIN_CTX = ctx
     _install_relay_noise_filter()
@@ -7332,21 +7519,33 @@ def register(ctx: Any) -> None:
         atexit.register(_shutdown_runtime)
         _ATEXIT_REGISTERED = True
 
-    toolset_groups = (
-        (TOOLSET_LEAF, getattr(_schemas, "LEAF_SCHEMAS", ())),
-        (TOOLSET_COLLAB, getattr(_schemas, "COLLAB_SCHEMAS", ())),
-        (TOOLSET_MANAGE, getattr(_schemas, "MANAGE_SCHEMAS", ())),
-    )
+    toolset_schemas_map = getattr(_schemas, "TOOLSET_SCHEMAS", None)
+    if isinstance(toolset_schemas_map, Mapping) and toolset_schemas_map:
+        toolset_groups = tuple(
+            (ts, toolset_schemas_map.get(ts) or ()) for ts in (TOOLSET_LEAF, TOOLSET_COLLAB, TOOLSET_MANAGE)
+        )
+    else:
+        toolset_groups = (
+            (TOOLSET_LEAF, getattr(_schemas, "LEAF_SCHEMAS", ())),
+            (TOOLSET_COLLAB, getattr(_schemas, "COLLAB_SCHEMAS", ())),
+            (TOOLSET_MANAGE, getattr(_schemas, "MANAGE_SCHEMAS", ())),
+        )
+    seen_tools: set[str] = set()
     for toolset_name, schema_group in toolset_groups:
         for schema in schema_group:
             name = str(schema.get("name") or "")
-            if name not in PUBLIC_HIVE_TOOL_NAMES:
+            if name not in PUBLIC_HIVE_TOOL_NAMES or name in seen_tools:
                 continue
+            handler = getattr(_tools, name, None)
+            if handler is None:
+                logger.warning("hermes-swarm tool handler missing for %s; skipping registration", name)
+                continue
+            seen_tools.add(name)
             ctx.register_tool(
                 name=name,
                 toolset=toolset_name,
                 schema=schema,
-                handler=getattr(_tools, name),
+                handler=handler,
             )
 
     if hasattr(ctx, "register_system_prompt_section"):
@@ -7386,12 +7585,17 @@ def register(ctx: Any) -> None:
         "swarm-status",
         _make_swarm_handler(ctx),
         description=(
-            "Swarm utility command. No arg or status = this session's scope; "
-            "stop = close active scope; <scope-id> = inspect another scope."
+            "Swarm utility command. No arg or status = this session's active swarm; "
+            "stop = close active swarm; <swarm-id> = inspect another swarm."
         ),
         argument_mode="text",
     )
+    skills_dir = Path(__file__).parent / "skills"
+    ctx.register_skill(
+        "swarm",
+        skills_dir / "swarm" / "SKILL.md",
+    )
     ctx.register_skill(
         "swarm-cooperation",
-        Path(__file__).parent / "skills" / "swarm-cooperation" / "SKILL.md",
+        skills_dir / "swarm-cooperation" / "SKILL.md",
     )

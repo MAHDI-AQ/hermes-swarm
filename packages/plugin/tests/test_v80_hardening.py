@@ -97,12 +97,13 @@ def v80_env(tmp_path, monkeypatch):
 
 
 def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
-    expected_18 = {
+    expected_25 = {
         "coordinator", "lead", "briefer", "architect", "strategist", "planner", "librarian",
         "researcher", "coder", "designer", "documenter", "secretary", "auditor", "verifier",
         "breaker", "chore", "analyst", "refinery",
+        "debugger", "security", "perf", "devops", "editor", "critic", "synthesizer",
     }
-    assert set(policies.ROLE_PROFILES) == expected_18
+    assert set(policies.ROLE_PROFILES) == expected_25
     assert policies.resolve_role_profile("scribe", strict=True).name == "secretary"
     assert policies.resolve_role_profile("janitor", strict=True).name == "chore"
     assert policies.resolve_role_profile("roadmap", strict=True).name == "planner"
@@ -133,13 +134,15 @@ def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
     coord = policies.resolve_role_profile("coordinator", strict=True)
     assert policies.resolve_effective_write_policy(coord).can_write is True
 
-    # Marketplace toolset inheritance keeps vision/notes/mcp while stripping delegate_task & leaf swarm-manage
-    leaf_ts = policies.resolve_child_toolsets(
-        "librarian",
-        parent_toolsets=["file", "terminal", "vision", "notes", "mcp__kb", "delegate_task", "swarm-manage"],
-    )
-    assert {"vision", "notes", "mcp__kb", "swarm-leaf", "swarm-collab"} <= set(leaf_ts)
-    assert "delegate_task" not in leaf_ts and "swarm-manage" not in leaf_ts
+    # Toolset inheritance narrows to RoleProfile.allowed_toolsets & disallowed_parent_mcp_toolsets strips unrequested MCPs
+    parent_ts = ["file", "terminal", "vision", "notes", "mcp__kb", "mcp-playwright", "delegate_task", "swarm-manage"]
+    leaf_ts = policies.resolve_child_toolsets("librarian", parent_toolsets=parent_ts)
+    assert {"file", "terminal", "notes", "swarm-leaf", "swarm-collab"} <= set(leaf_ts)
+    for blocked_ts in ("vision", "mcp__kb", "mcp-playwright", "delegate_task", "swarm-manage"):
+        assert blocked_ts not in leaf_ts
+    opt_in_ts = policies.resolve_child_toolsets("librarian", parent_toolsets=parent_ts, explicit_toolsets=["vision", "mcp__kb"])
+    assert {"vision", "mcp__kb", "swarm-leaf", "swarm-collab"} <= set(opt_in_ts)
+    assert policies.disallowed_parent_mcp_toolsets(parent_ts, "librarian") == ("mcp__kb", "mcp-playwright")
 
 
 def test_v80_true_zero_cost_non_swarm_isolation_and_tool_call_repair(v80_env):

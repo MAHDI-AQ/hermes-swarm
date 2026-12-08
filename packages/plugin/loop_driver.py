@@ -1,4 +1,4 @@
-"""Execution engine, PersistentRunner & outer loop driver for hermes-swarm v7.1."""
+"""Execution engine, PersistentRunner & outer loop driver for hermes-swarm v12.0."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from .policies import (
     ROLE_PROFILES,
     EffectiveWritePolicy,
     RoleProfile,
+    disallowed_parent_mcp_toolsets,
     get_role_profile,
     intersect_toolsets,
     is_coordinator_role,
@@ -78,6 +79,9 @@ _OWNER_NOTICE_LOCK = threading.Lock()
 _RECENT_OWNER_NOTICES: dict[tuple[str, int], float] = {}
 _WAIT_TIMEOUT_LOCK = threading.Lock()
 _CONSECUTIVE_WAIT_TIMEOUTS: dict[tuple[str, str], int] = {}
+_CHILD_BUILD_LOCK = threading.Lock()
+_RETIRE_TIMERS_LOCK = threading.Lock()
+_RETIRE_TIMERS: dict[tuple[str, str], tuple[int, threading.Timer]] = {}
 
 
 def _unpack_msg_ref(res: Any) -> tuple[int, int]:
@@ -203,6 +207,66 @@ def _cancel_all_cooldown_timers() -> None:
         if tm is not None:
             with contextlib.suppress(Exception):
                 tm.cancel()
+
+
+def _cancel_retire_timer(scope_id: str, child_session: str) -> None:
+    key = (str(scope_id or ""), str(child_session or ""))
+    with _RETIRE_TIMERS_LOCK:
+        pair = _RETIRE_TIMERS.pop(key, None)
+    if pair is not None and pair[1] is not None:
+        with contextlib.suppress(Exception):
+            pair[1].cancel()
+
+
+def _cancel_scope_retire_timers(scope_id: str) -> None:
+    sid = str(scope_id or "")
+    with _RETIRE_TIMERS_LOCK:
+        keys = [k for k in _RETIRE_TIMERS if k[0] == sid]
+        pairs = [_RETIRE_TIMERS.pop(k, None) for k in keys]
+    for pair in pairs:
+        if pair is not None and pair[1] is not None:
+            with contextlib.suppress(Exception):
+                pair[1].cancel()
+
+
+def _cancel_all_retire_timers() -> None:
+    with _RETIRE_TIMERS_LOCK:
+        pairs = list(_RETIRE_TIMERS.values())
+        _RETIRE_TIMERS.clear()
+    for pair in pairs:
+        if pair is not None and pair[1] is not None:
+            with contextlib.suppress(Exception):
+                pair[1].cancel()
+
+
+def _schedule_retire_grace_cancel(scope_id: str, child_session: str, reason: str = "retired", delay_s: float = 3.0) -> None:
+    """Allow a post-submit closing turn to drain cleanly before falling back to hard interrupt."""
+    key = (str(scope_id or ""), str(child_session or ""))
+    with _RUNNERS_LOCK:
+        rec = _ACTIVE_RUNNERS.get(key)
+        tok = int(rec.get("run_token") or 0) if rec else 0
+    if not tok:
+        return
+    _cancel_retire_timer(scope_id, child_session)
+
+    def _fire() -> None:
+        with _RETIRE_TIMERS_LOCK:
+            cur_pair = _RETIRE_TIMERS.get(key)
+            if cur_pair and cur_pair[0] == tok:
+                _RETIRE_TIMERS.pop(key, None)
+        if _SHUTTING_DOWN:
+            return
+        with _RUNNERS_LOCK:
+            cur_rec = _ACTIVE_RUNNERS.get(key)
+            still_same = bool(cur_rec and cur_rec.get("run_token") == tok and not cur_rec.get("exiting"))
+        if still_same:
+            cancel_active_runner(scope_id, child_session, reason=reason)
+
+    tm = threading.Timer(max(0.1, float(delay_s or 3.0)), _fire)
+    tm.daemon = True
+    with _RETIRE_TIMERS_LOCK:
+        _RETIRE_TIMERS[key] = (tok, tm)
+    tm.start()
 
 
 def _db_write(conn: Any, op: Any) -> Any:
@@ -596,6 +660,7 @@ def register_active_child(
             "subagent_id": str(subagent_id or ""),
             "cancel_event": threading.Event(),
             "run_token": tok,
+            "exiting": False,
         }
         _IN_FLIGHT_STEERS.setdefault(key, set())
     return tok
@@ -630,6 +695,8 @@ def steer_or_wake_active_runner(
     key = (str(scope_id), str(child_session))
     with _RUNNERS_LOCK:
         rec = _ACTIVE_RUNNERS.get(key)
+        if rec is not None and rec.get("exiting"):
+            return False
     child = rec.get("agent") if rec else None
     sid_ref = str((rec or {}).get("subagent_id") or subagent_id or "")
     if child is None and sid_ref:
@@ -665,6 +732,13 @@ def steer_or_wake_active_runner(
     return False
 
 
+def _is_runner_exiting(scope_id: str, canon_sid: str) -> bool:
+    key = (str(scope_id), str(canon_sid))
+    with _RUNNERS_LOCK:
+        rec = _ACTIVE_RUNNERS.get(key)
+        return bool(rec is not None and rec.get("exiting"))
+
+
 def _is_live_in_runtime(
     scope_id: str,
     canon_sid: str,
@@ -675,6 +749,8 @@ def _is_live_in_runtime(
     with _RUNNERS_LOCK:
         rec = _ACTIVE_RUNNERS.get(key)
         if rec is not None:
+            if rec.get("exiting"):
+                return False, None
             return True, rec.get("agent")
         if key in _QUEUED_WAKES:
             return True, None
@@ -698,11 +774,14 @@ def drain_steer_tickets_for_session(
     scope_id: str,
     child_session: str,
 ) -> tuple[list[int], list[int]]:
-    """Withdraw pending steer tickets on turn end -> (consumed_ids, missed_ids)."""
+    """Withdraw pending steer tickets on turn end and mark runner exiting -> (consumed_ids, missed_ids)."""
     key = (str(scope_id), str(child_session))
+    _cancel_retire_timer(scope_id, child_session)
     with _RUNNERS_LOCK:
         tickets = sorted(_IN_FLIGHT_STEERS.pop(key, set()))
         rec = _ACTIVE_RUNNERS.get(key)
+        if rec is not None:
+            rec["exiting"] = True
     if not tickets:
         return [], []
     child = rec.get("agent") if rec else None
@@ -765,16 +844,24 @@ def cancel_scope_runners(
     *,
     mark_intentional: str = "",
     drain_s: float = 0.0,
+    exclude_session: str = "",
+    exclude_sessions: list[str] | tuple[str, ...] | set[str] = (),
 ) -> int:
-    """Cancel all queued/cooldown/active runners belonging to scope_id, optionally marking intentional and draining."""
+    """Cancel all queued/cooldown/active runners belonging to scope_id, excluding optional caller sessions."""
     _cancel_scope_cooldown_timers(scope_id)
+    _cancel_scope_retire_timers(scope_id)
+    excluded: set[str] = {str(x).strip() for x in (exclude_session, *exclude_sessions) if str(x or "").strip()}
     with _RUNNERS_LOCK:
-        keys = {k for k in _ACTIVE_RUNNERS if k[0] == scope_id} | {k for k in _QUEUED_WAKES if k[0] == scope_id}
-        if mark_intentional:
-            for sc, cs in keys:
-                rec = _ACTIVE_RUNNERS.get((sc, cs)) or {}
-                ag = rec.get("agent")
-                tip = str(getattr(ag, "session_id", "") or "") if ag is not None else ""
+        raw_keys = {k for k in _ACTIVE_RUNNERS if k[0] == scope_id} | {k for k in _QUEUED_WAKES if k[0] == scope_id}
+        keys: set[tuple[str, str]] = set()
+        for sc, cs in raw_keys:
+            rec = _ACTIVE_RUNNERS.get((sc, cs)) or {}
+            ag = rec.get("agent")
+            tip = str(getattr(ag, "session_id", "") or "") if ag is not None else ""
+            if cs in excluded or (tip and tip in excluded):
+                continue
+            keys.add((sc, cs))
+            if mark_intentional:
                 _INTENTIONAL_CANCELS[(str(sc), str(cs))] = (
                     "retire" if str(mark_intentional).strip().lower() == "retire" else "cancel"
                 )
@@ -786,12 +873,16 @@ def cancel_scope_runners(
         try:
             conn = _bus.connect(_bus.db_path())
             for r in _bus.roster_list(conn, scope_id):
+                rcs = str(r.get("child_session") or "")
+                rtip = str(r.get("tip_session_id") or "")
+                if rcs in excluded or (rtip and rtip in excluded):
+                    continue
                 if str(r.get("state") or "") != "retired":
                     mark_intentional_cancel(
                         scope_id,
-                        str(r.get("child_session") or ""),
+                        rcs,
                         mark_intentional,
-                        tip_session_id=str(r.get("tip_session_id") or ""),
+                        tip_session_id=rtip,
                     )
         except Exception as exc:
             logger.debug("mark_intentional_cancel failed for scope %s: %s", scope_id, exc)
@@ -803,7 +894,7 @@ def cancel_scope_runners(
         deadline = time.monotonic() + min(float(drain_s), 2.0)
         while time.monotonic() < deadline:
             with _RUNNERS_LOCK:
-                still_running = any(k[0] == scope_id for k in _ACTIVE_RUNNERS)
+                still_running = any(k in _ACTIVE_RUNNERS for k in keys)
             if not still_running:
                 break
             time.sleep(0.05)
@@ -816,13 +907,16 @@ def _silence_scope_runtime(
     conn: Any = None,
     session_ids: list[str] | tuple[str, ...] = (),
     scope_ids: list[str] | tuple[str, ...] = (),
+    exclude_session: str = "",
+    exclude_sessions: list[str] | tuple[str, ...] | set[str] = (),
 ) -> dict[str, int]:
     """Silence all runtime runners, timers, deferred wakes, and RAM budgets for a closed/cancelled scope."""
     sid = str(scope_id or "").strip()
     if not sid:
         return {"runners_cancelled": 0, "timers_cancelled": 0, "budgets_purged": 0}
+    excluded: set[str] = {str(x).strip() for x in (exclude_session, *exclude_sessions) if str(x or "").strip()}
     target_scopes: list[str] = list(dict.fromkeys([sid, *(str(s).strip() for s in scope_ids if str(s or "").strip())]))
-    all_sids: set[str] = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    all_sids: set[str] = {str(s).strip() for s in session_ids if str(s or "").strip()} - excluded
     c = conn
     if c is None:
         with contextlib.suppress(Exception):
@@ -840,20 +934,28 @@ def _silence_scope_runtime(
         for sc_i in target_scopes:
             with contextlib.suppress(Exception):
                 for m in _bus.roster_list(c, sc_i):
-                    for k in ("child_session", "tip_session_id"):
-                        v = str(m.get(k) or "").strip()
-                        if v:
-                            all_sids.add(v)
+                    m_ids = {str(m.get(k) or "").strip() for k in ("child_session", "tip_session_id") if str(m.get(k) or "").strip()}
+                    if m_ids & excluded:
+                        continue
+                    all_sids.update(m_ids)
     runners_cancelled = 0
     for sc_i in target_scopes:
-        runners_cancelled += cancel_scope_runners(sc_i, reason="scope_silenced", mark_intentional="cancel")
+        runners_cancelled += cancel_scope_runners(
+            sc_i,
+            reason="scope_silenced",
+            mark_intentional="cancel",
+            exclude_session=exclude_session,
+            exclude_sessions=excluded,
+        )
         _cancel_scope_cooldown_timers(sc_i)
+        _cancel_scope_retire_timers(sc_i)
 
     with _RUNNERS_LOCK:
         for sc_i in target_scopes:
-            for k in [k for k in _QUEUED_WAKES if k[0] == sc_i]:
+            for k in [k for k in _QUEUED_WAKES if k[0] == sc_i and k[1] not in excluded]:
                 _QUEUED_WAKES.pop(k, None)
-            for k in [k for k in _IN_FLIGHT_STEERS if k[0] == sc_i]:
+                _QUEUED_WAKE_TEXTS.pop(k, None)
+            for k in [k for k in _IN_FLIGHT_STEERS if k[0] == sc_i and k[1] not in excluded]:
                 _IN_FLIGHT_STEERS.pop(k, None)
     with _OWNER_NOTICE_LOCK:
         for sc_i in target_scopes:
@@ -958,6 +1060,7 @@ def shutdown_runtime() -> None:
     global _SHUTTING_DOWN, _PLUGIN_EXECUTOR
     _stop_watchdog(timeout_s=2.0)
     _cancel_all_cooldown_timers()
+    _cancel_all_retire_timers()
     with contextlib.suppress(Exception):
         _event_hub.EVENT_HUB.shutdown()
     with _EXECUTOR_LOCK:
@@ -1412,8 +1515,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
             "or submits finished work.\n"
-            "- Have a separate verifier or breaker inspect completed work (outcome='pass'|'fail'|'needs_info') before wrapping up. "
-            "Shut down any temporary background servers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
+            f"- Have a separate verifier or breaker inspect completed work (outcome='pass'|'fail'|'needs_info') before wrapping up. "
+            "Record shared findings/contracts in hive_memory, large diffs/reports in hive_artifact, and use hive_review for peer consensus.\n"
+            "- Shut down any temporary background servers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
             "and close the swarm yourself via hive_scope(action='close', summary=..., attachments=[...]) so the user gets a verified final report directly.\n"
             "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
         )
@@ -1440,13 +1544,13 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "- If you hit a blocker or need missing context, ask via hive_post(to='coordinator', decision=True, message=...).\n"
             "- Ending your turn waits for updates until someone addresses you."
         )
-    elif profile.name in ("briefer", "researcher", "librarian", "analyst"):
+    elif profile.name in ("briefer", "researcher", "librarian", "analyst", "synthesizer", "strategist", "planner"):
         header = f"You are @{lane_key} ({profile.name})."
         files_part = ", files=[...]" if eff.can_write else ""
         guidance = (
             "How to finish:\n"
             + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else ro_shell_line)
-            + f"- Submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
+            + f"- Check hive_memory first, record verified facts, and submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
             "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
             "- Ending your turn pauses your session until needed."
         )
@@ -1463,7 +1567,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                 else ro_shell_line
             )
             + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=..., files=[...]{ev_part}).\n"
-            "- Coordinate with teammates using @name in hive_post, or set decision=True if blocked.\n"
+            "- Query hive_memory for shared commands/contracts, coordinate via hive_post(@name), or set decision=True if blocked.\n"
             "- Ending your turn pauses your session until someone addresses you."
         )
 
@@ -1501,27 +1605,67 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     return text if len(text) <= WORK_PACKET_MAX_CHARS else _clip(text, WORK_PACKET_MAX_CHARS)
 
 
-def _resolve_model_tier(ctx: Any, tier_name: str) -> tuple[str | None, str | None]:
+def _resolve_model_tier_spec(ctx: Any, tier_name: str) -> dict[str, Any]:
+    """Resolve model, provider, reasoning_effort, and service_tier from swarm_model_tiers config."""
+    out: dict[str, Any] = {"model": None, "provider": None, "reasoning_effort": None, "service_tier": None}
     if ctx is None or not hasattr(ctx, "get_config"):
-        return None, None
+        return out
     try:
         tiers = ctx.get_config("swarm_model_tiers", {}) or {}
     except Exception:
-        return None, None
+        return out
     if not isinstance(tiers, dict):
-        return None, None
+        return out
     entry = tiers.get(tier_name)
     if isinstance(entry, dict):
-        model = str(entry.get("model") or "").strip() or None
-        provider = str(entry.get("provider") or "").strip() or None
-        return model, provider
+        out["model"] = str(entry.get("model") or "").strip() or None
+        out["provider"] = str(entry.get("provider") or "").strip() or None
+        effort = str(entry.get("reasoning_effort") or "").strip().lower() or None
+        out["reasoning_effort"] = effort
+        st = str(entry.get("service_tier") or "").strip() or None
+        out["service_tier"] = st
+        return out
     if isinstance(entry, str) and entry.strip():
         raw = entry.strip()
         if "/" in raw and ":" not in raw:
             prov, mod = raw.split("/", 1)
-            return mod.strip() or None, prov.strip() or None
-        return raw, None
-    return None, None
+            out["model"] = mod.strip() or None
+            out["provider"] = prov.strip() or None
+            return out
+        out["model"] = raw
+    return out
+
+
+def _resolve_model_tier(ctx: Any, tier_name: str) -> tuple[str | None, str | None]:
+    spec = _resolve_model_tier_spec(ctx, tier_name)
+    return spec["model"], spec["provider"]
+
+
+def _resolve_reasoning_effort(
+    ctx: Any,
+    profile: RoleProfile,
+    tier_spec: dict[str, Any] | None = None,
+    *,
+    overrides: dict[str, Any] | None = None,
+    packet: dict[str, Any] | None = None,
+) -> str | None:
+    ov = overrides or {}
+    pkt = packet or {}
+    explicit = str(ov.get("reasoning_effort") or pkt.get("reasoning_effort") or "").strip().lower()
+    if explicit:
+        return explicit
+    if ctx is not None and hasattr(ctx, "get_config"):
+        with contextlib.suppress(Exception):
+            re_cfg = ctx.get_config("swarm_reasoning_effort", {}) or {}
+            if isinstance(re_cfg, dict):
+                val = re_cfg.get(profile.name) or re_cfg.get(profile.default_model_tier)
+                if isinstance(val, str) and val.strip():
+                    return val.strip().lower()
+    ts_effort = str((tier_spec or {}).get("reasoning_effort") or "").strip().lower()
+    if ts_effort:
+        return ts_effort
+    prof_effort = str(getattr(profile, "default_reasoning_effort", "") or "").strip().lower()
+    return prof_effort or None
 
 
 def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any], root_swarm_id: str = "") -> Any:
@@ -1555,53 +1699,6 @@ def _parent_enabled_toolsets(ctx: Any, overrides: dict[str, Any], root_swarm_id:
         if ts is not None:
             return ts
     return getattr(ctx, "parent_enabled_toolsets", None)
-
-
-def _resolve_parent_session(ctx: Any, scope: dict) -> str | None:
-    if ctx is not None:
-        cli_ref = getattr(getattr(ctx, "_manager", None), "_cli_ref", None)
-        agent = getattr(cli_ref, "agent", None) if cli_ref is not None else None
-        sid = getattr(agent, "session_id", None)
-        if sid:
-            return str(sid)
-    return str(scope.get("owner_session") or "") or None
-
-
-def _bridge_kanban(
-    *,
-    scope_id: str,
-    step_id: int,
-    title: str,
-    body: str,
-    model: str | None,
-    provider: str | None,
-    owner_session: str | None,
-) -> dict[str, Any]:
-    """Optional bridge into hermes_cli.kanban_db when durable=True."""
-    try:
-        from hermes_cli import kanban_db
-        from hermes_cli import kanban_db_connect
-    except Exception as exc:
-        return {"ok": False, "error": f"kanban_db unavailable: {exc}"}
-
-    try:
-        db_file = kanban_db.kanban_db_path()
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-        conn_fn = getattr(kanban_db, "connect", None) or kanban_db_connect.connect
-        with contextlib.closing(conn_fn(db_file)) as kconn:
-            task_id = kanban_db.create_task(
-                kconn,
-                title=title[:200],
-                body=body,
-                idempotency_key=f"hive:{scope_id}:{step_id}",
-                model_override=model,
-                provider_override=provider,
-                session_id=owner_session,
-            )
-        return {"ok": True, "kanban_task_id": task_id}
-    except Exception as exc:
-        logger.debug("kanban bridge skipped: %s", exc)
-        return {"ok": False, "error": str(exc)}
 
 
 def _claim_prefix_for(pattern: str) -> str:
@@ -1771,6 +1868,30 @@ def _resolve_child_max_iterations(parent_agent: Any) -> int:
     return max(250, chosen)
 
 
+@contextlib.contextmanager
+def _with_parent_disabled_toolsets(parent_agent: Any, extra_disabled: tuple[str, ...] | list[str]):
+    """Temporarily append disallowed MCP toolsets onto parent_agent.disabled_toolsets during child build."""
+    extra = [str(t).strip() for t in (extra_disabled or ()) if str(t).strip()]
+    with _CHILD_BUILD_LOCK:
+        if parent_agent is None or not extra:
+            yield
+            return
+        had_attr = hasattr(parent_agent, "disabled_toolsets")
+        orig_val = getattr(parent_agent, "disabled_toolsets", None)
+        orig_list = [str(x) for x in orig_val] if isinstance(orig_val, (list, tuple, set)) else []
+        try:
+            parent_agent.disabled_toolsets = list(dict.fromkeys([*orig_list, *extra]))
+            yield
+        finally:
+            try:
+                if had_attr:
+                    parent_agent.disabled_toolsets = orig_val
+                elif hasattr(parent_agent, "disabled_toolsets"):
+                    delattr(parent_agent, "disabled_toolsets")
+            except Exception:
+                pass
+
+
 def _build_child_kwargs(
     *,
     goal: str,
@@ -1779,6 +1900,9 @@ def _build_child_kwargs(
     model: str | None,
     parent_agent: Any,
     override_provider: str | None = None,
+    override_reasoning_effort: Any = None,
+    override_service_tier: str | None = None,
+    disabled_toolsets: list[str] | tuple[str, ...] | None = None,
     role: str = "leaf",
     subagent_id: str | None = None,
     session_id: str | None = None,
@@ -1798,6 +1922,12 @@ def _build_child_kwargs(
     }
     if override_provider:
         kw["override_provider"] = override_provider
+    if override_reasoning_effort:
+        kw["override_reasoning_effort"] = override_reasoning_effort
+    if override_service_tier:
+        kw["override_service_tier"] = override_service_tier
+    if disabled_toolsets:
+        kw["disabled_toolsets"] = list(disabled_toolsets)
     if subagent_id:
         kw["subagent_id"] = subagent_id
     if session_id:
@@ -2095,8 +2225,14 @@ def _submit_persistent_child_turn(
                 orig_model = str(m_now.get("model") or "").strip() or None
                 orig_provider = str(m_now.get("provider") or "").strip() or None
                 orig_endpoint = _parse_endpoint_tuple(m_now.get("endpoint"))
-                orig_role = get_role_profile(str(m_now.get("role_profile") or "coder")).hermes_role
-                with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
+                orig_prof = get_role_profile(str(m_now.get("role_profile") or "coder"))
+                orig_role = orig_prof.hermes_role
+                res_tier_spec = _resolve_model_tier_spec(ctx, orig_prof.default_model_tier)
+                res_effort = _resolve_reasoning_effort(ctx, orig_prof, res_tier_spec)
+                res_svc_tier = str(res_tier_spec.get("service_tier") or "").strip() or None
+                p_enabled_res = getattr(p_agent, "enabled_toolsets", None)
+                disallowed_res = disallowed_parent_mcp_toolsets(p_enabled_res, orig_prof, explicit_toolsets=orig_toolsets)
+                with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False), _with_parent_disabled_toolsets(p_agent, disallowed_res):
                     active_child = build_fn(
                         **_build_child_kwargs(
                             goal=orig_goal,
@@ -2105,6 +2241,9 @@ def _submit_persistent_child_turn(
                             model=orig_model,
                             parent_agent=p_agent,
                             override_provider=orig_provider,
+                            override_reasoning_effort=res_effort,
+                            override_service_tier=res_svc_tier,
+                            disabled_toolsets=disallowed_res or None,
                             role=orig_role,
                             subagent_id=saved_sid or None,
                             session_id=tip_sid,
@@ -2217,8 +2356,9 @@ def wake_teammate(
         _reopen_closing_scope(c, m_scope_id)
 
     sub_id_ref = str(member.get("subagent_id") or "")
-    is_live, _live_ag = _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
-    if state in ("active", "spawning") or is_live:
+    runner_exiting = _is_runner_exiting(m_scope_id, canon_sid)
+    is_live, _live_ag = (False, None) if runner_exiting else _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
+    if not runner_exiting and (state in ("active", "spawning") or is_live):
         steered = steer_or_wake_active_runner(
             m_scope_id,
             canon_sid,
@@ -2249,7 +2389,7 @@ def wake_teammate(
                     steered = bool(ctx.subagent_lifecycle.steer(pkt["_handle"], wakeup_text))
                 except Exception as exc:
                     logger.debug("subagent_lifecycle.steer fallback failed (%s): %s", canon_sid, exc)
-        if is_live and state not in ("active", "spawning", "retired"):
+        if (steered or queued_stashed) and is_live and not _is_runner_exiting(m_scope_id, canon_sid) and state not in ("active", "spawning", "retired"):
             try:
                 _db_write(
                     c,
@@ -2269,7 +2409,7 @@ def wake_teammate(
             "queued": not steered,
             "queued_stashed": queued_stashed,
             "live_registry_guard": bool(is_live and state not in ("active", "spawning")),
-            "state": "active" if is_live else state,
+            "state": "active" if (is_live and (steered or queued_stashed)) else state,
             "scope_id": m_scope_id,
             "child_session": canon_sid,
         }
@@ -2996,11 +3136,15 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     bound_claims.append(item)
 
     tier_name = str(overrides.get("model_tier") or packet.get("model_tier") or profile.default_model_tier)
-    model, provider = _resolve_model_tier(ctx, tier_name)
+    tier_spec = _resolve_model_tier_spec(ctx, tier_name)
+    model = tier_spec["model"]
+    provider = tier_spec["provider"]
     if overrides.get("model"):
         model = str(overrides["model"])
     if overrides.get("provider"):
         provider = str(overrides["provider"])
+    reasoning_effort = _resolve_reasoning_effort(ctx, profile, tier_spec, overrides=overrides, packet=packet)
+    service_tier = str(overrides.get("service_tier") or packet.get("service_tier") or tier_spec.get("service_tier") or "").strip() or None
 
     parent_enabled = _parent_enabled_toolsets(
         ctx,
@@ -3009,24 +3153,13 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     )
     explicit_ts = overrides["toolsets"] if ("toolsets" in overrides and overrides["toolsets"] is not None) else packet.get("toolsets")
     toolsets = resolve_child_toolsets(profile, parent_enabled, explicit_toolsets=explicit_ts)
+    disallowed_mcp = disallowed_parent_mcp_toolsets(parent_enabled, profile, explicit_toolsets=explicit_ts)
 
     work_packet = compile_work_packet(conn, scope_id, step)
     goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
     tag_prefix = f"[{scope_id}#{step_id}]"
     tagged_goal = goal_text if goal_text.startswith(tag_prefix) else f"{tag_prefix} {goal_text}"
     next_attempt = max(1, int(step.get("attempt") or 1))
-
-    durable_info: dict[str, Any] | None = None
-    if overrides.get("durable") or packet.get("durable"):
-        durable_info = _bridge_kanban(
-            scope_id=scope_id,
-            step_id=step_id,
-            title=f"[{scope_id}] {lane_key}: {goal_text}",
-            body=work_packet,
-            model=model,
-            provider=provider,
-            owner_session=scope.get("owner_session"),
-        )
 
     launch_spec = {
         "goal": tagged_goal,
@@ -3035,7 +3168,9 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         "role_profile": profile.name,
         "model": model,
         "provider": provider,
+        **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
         "allowed_toolsets": list(toolsets),
+        **({"disabled_toolsets": list(disallowed_mcp)} if disallowed_mcp else {}),
         "lane_key": lane_key,
         "scope_id": scope_id,
         "step_id": step_id,
@@ -3056,7 +3191,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             "allowed_toolsets": list(toolsets),
             "bound_claims": bound_claims,
             "launch_spec": launch_spec,
-            **({"kanban": durable_info} if durable_info else {}),
         }
 
     launch_errors: list[str] = []
@@ -3135,7 +3269,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             "role_profile": profile.name,
             "lane_key": lane_key,
             "wake": wres,
-            **({"kanban": durable_info} if durable_info else {}),
         }
 
     if existing_member is not None:
@@ -3258,7 +3391,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                             (lane_key, scope_id, int(step_id)),
                         ),
                     )
-                with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
+                with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False), _with_parent_disabled_toolsets(live_parent, disallowed_mcp):
                     child = build_fn(
                         **_build_child_kwargs(
                             goal=tagged_goal,
@@ -3267,6 +3400,9 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                             model=model,
                             parent_agent=live_parent,
                             override_provider=provider,
+                            override_reasoning_effort=reasoning_effort,
+                            override_service_tier=service_tier,
+                            disabled_toolsets=disallowed_mcp or None,
                             role=profile.hermes_role,
                         )
                     )
@@ -3352,7 +3488,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         "lane_key": lane_key,
                         "allowed_toolsets": list(toolsets),
                         "bound_claims": bound_claims,
-                        **({"kanban": durable_info} if durable_info else {}),
                     }
                 _rollback_path_a()
                 launch_errors.append(f"persistent_runner: {dispatch.get('error') or 'failed'}")
@@ -3410,7 +3545,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                             "role_profile": profile.name,
                             "lane_key": lane_key,
                             "launch_spec": launch_spec,
-                            **({"kanban": durable_info} if durable_info else {}),
                         }
                     handle = _do_launch()
             else:
@@ -3455,7 +3589,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "lane_key": lane_key,
                 "allowed_toolsets": list(toolsets),
                 "bound_claims": bound_claims,
-                **({"kanban": durable_info} if durable_info else {}),
             }
         except SubagentLifecycleError as exc:
             logger.debug("subagent_lifecycle.launch fallback (%s): %s", scope_id, exc)
@@ -3518,7 +3651,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     "allowed_toolsets": list(toolsets),
                     "bound_claims": bound_claims,
                     "delegate_result": parsed or raw,
-                    **({"kanban": durable_info} if durable_info else {}),
                 }
         except Exception as exc:
             launch_errors.append(f"delegate_task: {exc}")
@@ -3536,7 +3668,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         "role_profile": profile.name,
         "lane_key": lane_key,
         "launch_spec": launch_spec,
-        **({"kanban": durable_info} if durable_info else {}),
     }
 
 
@@ -4167,18 +4298,36 @@ def wake_member(
             "method": method,
         }
 
-    # retire
+    # retire (cooperative drain when post-submit closing turn is still finishing)
+    post_submit_draining = False
+    if canon_child:
+        child_steps = conn.execute(
+            "SELECT step_id, status FROM steps WHERE scope_id = ? AND child_session = ?",
+            (scope_id, canon_child),
+        ).fetchall()
+        has_active_step = any(str(r["status"] or "").lower() in ("active", "pending") for r in child_steps)
+        has_finished_step = any(str(r["status"] or "").lower() in ("done", "waiting") for r in child_steps)
+        is_live_rt, _ = _is_live_in_runtime(scope_id, canon_child, subagent_id)
+        post_submit_draining = bool(is_live_rt and has_finished_step and not has_active_step)
+
     if canon_child or tip_sid:
         mark_intentional_cancel(scope_id, canon_child, "retire", tip_session_id=tip_sid)
     if canon_child:
         _cancel_cooldown_timer(scope_id, canon_child)
-        cancel_active_runner(scope_id, canon_child, reason=message or "retired")
-    if lifecycle is not None and handle:
-        with contextlib.suppress(Exception):
-            _run_bound(lambda: lifecycle.cancel(handle, reason=message or "retired"))
-    elif ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
-        with contextlib.suppress(Exception):
-            _run_bound(lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id}))
+        if post_submit_draining:
+            with _RUNNERS_LOCK:
+                _QUEUED_WAKES.pop((scope_id, canon_child), None)
+                _QUEUED_WAKE_TEXTS.pop((scope_id, canon_child), None)
+            _schedule_retire_grace_cancel(scope_id, canon_child, reason=message or "retired", delay_s=3.0)
+        else:
+            cancel_active_runner(scope_id, canon_child, reason=message or "retired")
+    if not post_submit_draining:
+        if lifecycle is not None and handle:
+            with contextlib.suppress(Exception):
+                _run_bound(lambda: lifecycle.cancel(handle, reason=message or "retired"))
+        elif ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
+            with contextlib.suppress(Exception):
+                _run_bound(lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id}))
 
     if canon_child:
         _release_holder_claims(conn, scope_id, canon_child)
@@ -4260,11 +4409,14 @@ def _latest_verdict_for(conn: Any, scope_id: str, step_id: int, attempt: int) ->
 
 
 def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
-    done = sum(1 for s in steps if s.get("status") == "done")
-    total = len(steps)
-    failed = [s.get("name") or s.get("step_id") for s in steps if s.get("status") in ("failed", "blocked", "waiting")]
+    deliverables = [s for s in steps if not is_coordinator_role(str(s.get("role_profile") or ""))]
+    pool = deliverables if deliverables else steps
+    done = sum(1 for s in pool if s.get("status") == "done")
+    skipped = [s.get("name") or s.get("step_id") for s in pool if s.get("status") == "skipped"]
+    total = len(pool)
+    failed = [s.get("name") or s.get("step_id") for s in pool if s.get("status") in ("failed", "blocked", "waiting")]
     goal = _clip(str(_json_loads(scope.get("vision_anchor_json"), {}).get("goal") or ""), 600)
-    parts = [f"Completed {done}/{total} tasks."]
+    parts = [f"Completed {done}/{total} tasks" + (f" ({len(skipped)} skipped)." if skipped else ".")]
     if goal:
         parts.append(f"Goal: {goal}")
     if failed:
@@ -4280,14 +4432,30 @@ def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
                 pass_n = sum(1 for r in verdict_rows if "PASS" in str(_json_loads(r["meta_json"], {}).get("verdict") or "").upper())
                 parts.append(f"Verifications recorded: {pass_n}/{len(verdict_rows)} passed.")
             att_rows = conn.execute(
-                "SELECT name, type, uri, body FROM artifacts WHERE scope_id = ? "
+                "SELECT name, type, uri, sha256 FROM artifacts WHERE scope_id = ? "
                 "AND type IN ('image', 'screenshot', 'visual_diff', 'file', 'diff', 'report', 'log') "
-                "ORDER BY id DESC LIMIT 12",
+                "ORDER BY id DESC LIMIT 24",
                 (scope_id,),
             ).fetchall()
             if att_rows:
-                labels = [str(r["name"] or r["uri"] or r["type"]) for r in att_rows]
-                parts.append("Shared deliverables: " + ", ".join(labels))
+                seen_keys: set[str] = set()
+                labels: list[str] = []
+                for r in att_rows:
+                    raw_n = str(r["name"] or r["uri"] or r["type"] or "")
+                    clean_n = raw_n.split("#", 1)[0].strip() if "#" in raw_n else raw_n.strip()
+                    sha = str(r["sha256"] or "").strip().lower()
+                    stem = os.path.splitext(os.path.basename(clean_n))[0].lower()
+                    dedup_key = f"sha:{sha}:{stem}" if (sha and stem) else (f"name:{clean_n.lower()}" if clean_n else "")
+                    if dedup_key and dedup_key in seen_keys:
+                        continue
+                    if dedup_key:
+                        seen_keys.add(dedup_key)
+                    if clean_n:
+                        labels.append(clean_n)
+                    if len(labels) >= 12:
+                        break
+                if labels:
+                    parts.append("Shared deliverables: " + ", ".join(labels))
         except Exception:
             pass
     return _clip(" ".join(parts), SCOPE_DIGEST_MAX_CHARS)

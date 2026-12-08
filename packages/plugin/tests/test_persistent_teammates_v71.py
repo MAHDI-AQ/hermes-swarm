@@ -178,7 +178,8 @@ def test_scenario_a_persistent_lifecycle_find_or_spawn_and_concurrent_reserve(v7
     )
     assert sp_reuse["ok"] is True
     assert sp_reuse["reused"] is True
-    assert sp_reuse["child_session"] == "cli_sess"
+    assert "child_session" not in sp_reuse
+    assert sp_reuse["status"] == "reused"
     roster_cnt = c2.execute("SELECT COUNT(*) FROM roster WHERE scope_id=? AND lower(role_name)='cli'", (sid,)).fetchone()[0]
     assert roster_cnt == 1
     assert bus.member_row(c2, sid, "cli_sess")["wake_count"] == 1
@@ -232,7 +233,8 @@ def test_scenario_b_concurrent_mention_double_wake_and_all_broadcast_non_wake(v7
     # 2. @all broadcast queues unread in DB WITHOUT waking parked docs_s
     post_res = json.loads(tools.hive_post({"scope_id": sid, "body": "@all release freeze", "kind": "info"}, session_id="coord"))
     assert post_res["ok"] is True
-    assert post_res["wake_results"] == []
+    assert "wake_results" not in post_res and "to_sessions" not in post_res
+    assert post_res.get("woke", []) == []
     assert bus.member_row(c_chk, sid, "docs_s")["state"] == "waiting"
     assert bus.unread_mentions_for(c_chk, sid, "docs_s", include_broadcast=False) == []
     assert len(bus.unread_mentions_for(c_chk, sid, "docs_s", include_broadcast=True)) == 1
@@ -975,11 +977,13 @@ def test_wave_d1_bug_b_owner_only_scope_close_and_closed_scope_guards(v71_env):
     root_close = json.loads(tools.hive_scope({"action": "close", "scope_id": root, "force": True}, session_id="prim_b"))
     assert root_close["ok"] is True and bus.scope_get(conn, root)["state"] == "closed"
 
-    # 4. Closed-scope guards on hive_post and hive_scope(plan) return "already closed"
+    # 4. Closed-scope guards on hive_post and hive_spawn return closed errors; removed action='plan' rejects cleanly
     p_closed = json.loads(tools.hive_post({"scope_id": root, "body": "@verifier check", "to": "verifier"}, session_id="prim_b"))
     assert p_closed["ok"] is False and "already closed" in p_closed["error"].lower()
+    sp_closed = json.loads(tools.hive_spawn({"scope_id": root, "name": "late", "role": "coder", "brief": "Late work"}, session_id="prim_b"))
+    assert sp_closed["ok"] is False and "closed" in sp_closed["error"].lower()
     pl_closed = json.loads(tools.hive_scope({"action": "plan", "scope_id": root, "steps": [{"name": "late", "role_profile": "coder"}]}, session_id="prim_b"))
-    assert pl_closed["ok"] is False and "already closed" in pl_closed["error"].lower()
+    assert pl_closed["ok"] is False and "action must be one of" in pl_closed["error"].lower()
 
 
 def test_wave_d1_bug_c_rich_wait_payload_and_fast_error_wakeup(v71_env):

@@ -1,4 +1,4 @@
-"""Fail-safe JSON tool handlers for hermes-swarm v10.0 (5 flat hive_* tools).
+"""Fail-safe JSON tool handlers for hermes-swarm v12.0 (9 flat hive_* tools).
 
 Every handler follows ``handler(args: dict, **kwargs) -> str``, returns JSON,
 and never raises into the agent loop.
@@ -531,10 +531,8 @@ def _ingest_attachments(
         desc["hint"] = _attachment_inspect_hint(dkind)
         art_tv = dkind if dkind in art_types else ("delta" if dkind in ("diff", "file") else "evidence")
         art_name = str(desc.get("name") or f"{dkind}:{len(out) + 1}")[:128]
-        if desc.get("sha256"):
-            art_slug = f"{art_name[:96]}#{str(desc['sha256'])[:8]}"
-        else:
-            art_slug = art_name
+        art_slug = art_name.split("#", 1)[0].strip() if "#" in art_name else art_name
+        art_slug = art_slug[:128] or f"{dkind}:{len(out) + 1}"
         art_meta = {
             "kind": dkind,
             "path": str(desc.get("path") or ""),
@@ -582,21 +580,6 @@ def _record_attachments_message_link(conn: Any, attachments: list[dict[str, Any]
                 (int(message_id), *art_ids),
             ),
         )
-
-
-def _int_list(value: Any) -> list[int]:
-    if value is None:
-        return []
-    if isinstance(value, (list, tuple)):
-        out: list[int] = []
-        for item in value:
-            out.append(int(item))
-        return out
-    if isinstance(value, int):
-        return [value]
-    if isinstance(value, str) and value.strip():
-        return [int(x.strip()) for x in value.split(",") if x.strip()]
-    raise ValueError(f"expected list of integers, got {type(value).__name__}")
 
 
 def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: bool = False) -> str | None:
@@ -952,6 +935,10 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             evidence_refs = [str(a.get("path") or a.get("uri") or a.get("name") or "") for a in stored_atts if a.get("path") or a.get("uri") or a.get("name")]
 
         is_judge_role = bool(step_prof.can_judge or caller_is_judge)
+        coerced_pass_note = ""
+        if not is_judge_role and explicit_target <= 0 and not raw_verdict and raw_status in ("pass", "passed"):
+            raw_status = "done"
+            coerced_pass_note = "Coerced outcome='pass' to 'done' for non-reviewer submission."
         is_verifier = (
             is_judge_role
             or bool(raw_verdict)
@@ -1123,9 +1110,7 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 step_id=step_id,
                 target_step_id=target_step_id,
                 verdict=verdict_val,
-                verdict_result=vres,
                 **({"attachments": stored_atts} if stored_atts else {}),
-                **({"on_step_completed": comp_res} if isinstance(comp_res, dict) else {}),
                 next="End your turn cleanly now unless another task is active.",
             )
 
@@ -1227,7 +1212,7 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     str(gate.get("reason") or "missing valid exit=0 evidence"),
                     scope_id=scope_id,
                     step_id=step_id,
-                    submit=sres,
+                    next="Run verification checks after your latest edits and retry hive_submit.",
                 )
 
         _driver.signal_board_event()
@@ -1247,8 +1232,7 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             scope_id=scope_id,
             step_id=step_id,
             status=final_status,
-            git_tree_sha=tree_sha,
-            submit=sres,
+            **({"note": coerced_pass_note} if coerced_pass_note else {}),
             **({"attachments": stored_atts} if stored_atts else {}),
             next="End your turn now to wait for review or follow-up updates.",
         )
@@ -1657,8 +1641,10 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 for m in msgs:
                     if not isinstance(m, dict):
                         continue
+                    m.pop("attachments_json", None)
                     if not m.get("board_seq") and m.get("id"):
                         m["board_seq"] = _driver._board_seq_for(conn, int(m["id"]))
+                    m["seq"] = m.get("board_seq") or m.get("id")
                     atts = m.get("attachments")
                     if isinstance(atts, list):
                         for att in atts:
@@ -1669,7 +1655,8 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             root_id = str(sc.get("root_swarm_id") or scope_id)
             bhead = _driver._root_board_head(conn, root_id, scope_id, int(res.get("head_seq") or 0))
             if bhead:
-                res.setdefault("board_head_seq", bhead)
+                res["head_seq"] = bhead
+            res.pop("board_head_seq", None)
             return json.dumps({"ok": True, **res, "scope_id": scope_id})
         return _ok(scope_id=scope_id, messages=res)
     except ValueError as exc:
@@ -1965,7 +1952,8 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             ]
             att_wake_suffix = "\nAttachments: " + " ".join(att_notes)
 
-        wake_results: list[dict[str, Any]] = []
+        woke_names: list[str] = []
+        session_labels = _driver._scope_session_labels(conn, scope_id, scope)
         # Concrete non-None addressees wake automatically; @all (None) and self never wake
         for target_sess, (mid, bseq) in zip(targets, msg_refs):
             if not target_sess or target_sess in self_sids:
@@ -2005,17 +1993,18 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 board_seq=bseq,
                 by_session=canon_sender or sender_name,
             )
-            wake_results.append({"target": target_sess, "message_id": mid, "board_seq": bseq, **wres})
+            if wres.get("woke") or wres.get("steered") or wres.get("queued"):
+                lbl = (session_labels.get(target_sess) or target_sess[-8:]).lstrip("@")
+                handle = f"@{lbl}" if lbl else "@teammate"
+                if handle not in woke_names:
+                    woke_names.append(handle)
         _driver.signal_board_event()
         return _ok(
             scope_id=scope_id,
             message_id=msg_ids[0],
             board_seq=board_seqs[0],
-            message_ids=msg_ids,
-            board_seqs=board_seqs,
             channel=channel,
-            to_sessions=targets,
-            wake_results=wake_results,
+            woke=woke_names,
             **({"granted_paths": granted_paths} if granted_paths else {}),
             **({"attachments": stored_atts} if stored_atts else {}),
             **({"thread_id": thread_id} if thread_id else {}),
@@ -2276,7 +2265,18 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if action == "open":
             ctx = kwargs.get("ctx") or get_ctx()
             scope = _open_scope_impl(conn, args, session_id=session_id, ctx=ctx)
-            return json.dumps({"ok": True, **scope})
+            va = _driver._json_loads(scope.get("vision_anchor_json"), {})
+            lp = _driver._json_loads(scope.get("loop_spec_json"), {})
+            goal_str = str((va.get("goal") if isinstance(va, dict) else "") or "")
+            return _ok(
+                scope_id=scope.get("scope_id"),
+                state=scope.get("state") or "open",
+                domain=scope.get("domain_profile") or lp.get("domain_profile") or "auto",
+                goal=goal_str,
+                **({"parent_scope_id": scope["parent_scope_id"]} if scope.get("parent_scope_id") else {}),
+                **({"reused_existing": True} if scope.get("reused_existing") else {}),
+                next="Spawn teammates with hive_spawn(name, role, brief, paths).",
+            )
 
         scope_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
         if not scope_id:
@@ -2315,8 +2315,14 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                             mute_fn(conn, scope_id, True)
                 affected_scopes = list(c_res.get("scope_ids") or [scope_id])
                 affected_sids = list(c_res.get("session_ids") or [])
+                excl_callers = {s for s in (canon_caller, session_id) if s}
                 silence_res = _driver._silence_scope_runtime(
-                    scope_id, conn=conn, session_ids=affected_sids, scope_ids=affected_scopes
+                    scope_id,
+                    conn=conn,
+                    session_ids=affected_sids,
+                    scope_ids=affected_scopes,
+                    exclude_session=canon_caller or session_id,
+                    exclude_sessions=excl_callers,
                 )
                 for csid in affected_scopes:
                     _cleanup_scope_headless_tabs(csid)
@@ -2335,7 +2341,8 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     action="cancel",
                     cancelled=True,
                     silenced=True,
-                    **silence_res,
+                    runners_cancelled=int(silence_res.get("runners_cancelled") or 0),
+                    timers_cancelled=int(silence_res.get("timers_cancelled") or 0),
                 )
             res = _driver.wake_member(
                 ctx,
@@ -2349,84 +2356,6 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             if isinstance(res, dict) and res.get("ok"):
                 _driver.signal_board_event()
             return json.dumps(res)
-
-        if action == "plan":
-            raw_steps = args.get("steps")
-            if isinstance(raw_steps, str):
-                raw_steps = json.loads(raw_steps)
-            if not isinstance(raw_steps, list) or not raw_steps:
-                return _fail("steps must be a non-empty list of step specs")
-            scope_row = _bus.scope_get(conn, scope_id) or {}
-            if not scope_row:
-                return _fail(f"scope {scope_id!r} not found")
-            if scope_row.get("state") == "closed" or scope_row.get("closed_ts"):
-                return _fail(f"scope {scope_id!r} is already closed")
-            scope_tier = str(scope_row.get("tier") or "B").upper()
-            _driver.remember_scope_owner(str(scope_row.get("root_swarm_id") or scope_id))
-            created: list[dict[str, Any]] = []
-            name_to_id: dict[str, int] = {}
-            for idx, item in enumerate(raw_steps):
-                if not isinstance(item, dict):
-                    return _fail(f"steps[{idx}] must be an object")
-                sname = _text(item.get("name"), "name").strip() or f"step-{idx + 1}"
-                role_profile = _text(item.get("role_profile") or item.get("role"), "role_profile").strip() or "coder"
-                objective = _text(item.get("objective") or item.get("goal"), "objective").strip() or sname
-                allowed_paths = _str_list(item.get("allowed_paths"))
-                acceptance_cmd = _text(item.get("acceptance_cmd") or item.get("evidence_cmd"), "acceptance_cmd").strip()
-                raw_deps = item.get("depends_on") or []
-                deps: list[int] = []
-                for dep in raw_deps:
-                    if isinstance(dep, int):
-                        deps.append(dep)
-                    elif isinstance(dep, str) and dep in name_to_id:
-                        deps.append(name_to_id[dep])
-                    elif isinstance(dep, str) and dep.isdigit():
-                        deps.append(int(dep))
-                step_prof = _driver.get_role_profile(role_profile)
-                step_ro_raw = item.get("read_only")
-                step_ro: bool | None = bool(step_ro_raw) if step_ro_raw is not None else None
-                step_ws = _text(item.get("workstream") or args.get("workstream"), "workstream", limit=80).strip()
-                eff = _driver.resolve_effective_write_policy(step_prof, allowed_paths=allowed_paths, read_only=step_ro)
-                plan_allowed = list(allowed_paths) if eff.can_write else []
-                plan_review = list(eff.review_paths) if not eff.can_write else []
-                if step_prof.can_judge:
-                    req_verdict = False
-                elif "requires_verdict" in item and item["requires_verdict"] is not None:
-                    req_verdict = bool(item["requires_verdict"])
-                else:
-                    req_verdict = False
-                extra_pkt: dict[str, Any] = {}
-                if plan_review:
-                    extra_pkt["review_paths"] = plan_review
-                if step_ro is not None:
-                    extra_pkt["read_only"] = step_ro
-                if step_ws:
-                    extra_pkt["workstream"] = step_ws
-                sid = _driver._create_step(
-                    conn,
-                    scope_id,
-                    name=sname,
-                    role_profile=role_profile,
-                    objective=objective,
-                    allowed_paths=plan_allowed,
-                    acceptance_cmd=acceptance_cmd,
-                    depends_on=deps,
-                    requires_verdict=req_verdict,
-                    extra_packet=extra_pkt or None,
-                )
-                name_to_id[sname] = sid
-                created.append({"step_id": sid, "name": sname, "role_profile": role_profile, "depends_on": deps})
-
-            existing_plan = _driver._json_loads(scope_row.get("plan_json"), {})
-            existing_plan["steps"] = created
-            _driver._db_write(
-                conn,
-                lambda: conn.execute(
-                    "UPDATE scopes SET plan_json = ? WHERE scope_id = ?",
-                    (json.dumps(existing_plan), scope_id),
-                ),
-            )
-            return _ok(scope_id=scope_id, created_steps=created)
 
         if action == "status":
             scope = _bus.scope_get(conn, scope_id)
@@ -2641,12 +2570,15 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     if isinstance(mark_res, dict) and mark_res.get("ok") is False:
                         return json.dumps({**mark_res, "scope_id": scope_id})
             descendants = list(mark_res.get("descendants") or []) if isinstance(mark_res, dict) else []
+            excl_callers = {s for s in (canon_caller, session_id) if s}
             for target_sid in [*descendants, scope_id]:
                 _driver.cancel_scope_runners(
                     target_sid,
                     reason="scope_closed",
                     mark_intentional="retire",
                     drain_s=1.5,
+                    exclude_session=canon_caller or session_id,
+                    exclude_sessions=excl_callers,
                 )
 
             def _rollback_closing(target_list: list[str]) -> None:
@@ -2702,6 +2634,8 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 scope_id,
                 conn=conn,
                 scope_ids=[*descendants, scope_id],
+                exclude_session=canon_caller or session_id,
+                exclude_sessions=excl_callers,
             )
 
             # Ensure all roster rows in closed scope are marked retired
@@ -2813,7 +2747,13 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     {"summary": summary, "force": eff_force},
                 )
             _driver.signal_board_event()
-            out_res = {"ok": True, "scope_id": scope_id, **(res if isinstance(res, dict) else {"closed": True})}
+            out_res: dict[str, Any] = {
+                "ok": True,
+                "scope_id": scope_id,
+                "closed": True,
+                "verified": is_verified,
+                "summary": summary or str((res or {}).get("digest") or "")[:600],
+            }
             if rollup_res:
                 out_res["rollup"] = rollup_res
             if stored_atts:
@@ -2908,7 +2848,6 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     depends_on.append(resolved_dep)
         lane_name = _text(args.get("name"), "name", limit=128).strip() or profile.name
         model_tier = _text(args.get("model_tier"), "model_tier", limit=32).strip()
-        durable = bool(_parse_bool(args.get("durable"), False))
         ephemeral = bool(_parse_bool(args.get("ephemeral"), False))
         read_only: bool | None = _parse_bool(args.get("read_only"), None)
         workstream = _text(args.get("workstream"), "workstream", limit=128).strip()
@@ -2920,7 +2859,10 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if race_group and eff.can_write:
             return _fail("race_group is only allowed for read-only steps (set read_only=true or use a read-only role)")
         review_paths = list(eff.review_paths) if not eff.can_write else []
+        scratch_dir = _driver._lane_scratch_dir(scope_id, lane_name)
         spawn_allowed_paths = list(allowed_paths) if eff.can_write else []
+        if eff.can_write and spawn_allowed_paths and scratch_dir and scratch_dir not in spawn_allowed_paths:
+            spawn_allowed_paths.append(scratch_dir)
 
         scope_row = _bus.scope_get(conn, scope_id) or {}
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
@@ -3069,8 +3011,8 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 race_group=race_group,
                 extra_packet={
                     "model_tier": model_tier,
-                    "durable": durable,
                     "ephemeral": ephemeral,
+                    "scratch_dir": scratch_dir,
                     **({"read_only": read_only} if read_only is not None else {}),
                     **({"workstream": workstream} if workstream else {}),
                     **({"race_group": race_group} if race_group else {}),
@@ -3081,7 +3023,6 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         spawn_overrides: dict[str, Any] = {
             "role_profile": profile.name,
             "lane_key": lane_name,
-            "durable": durable,
             "ephemeral": ephemeral,
             "caller_session": session_id,
             **({"queue_if_unmet": True} if created_here else {"explicit_step_id": True}),
@@ -3128,9 +3069,8 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     slim["waiting_on"] = res["waiting_on"]
             if race_group:
                 slim["race_group"] = race_group
-            for opt_k in ("child_session", "subagent_id", "mode", "reused", "bound_claims"):
-                if res.get(opt_k) is not None and res.get(opt_k) != []:
-                    slim[opt_k] = res[opt_k]
+            if res.get("reused"):
+                slim["reused"] = True
             if auto_opened_scope:
                 slim["auto_opened_scope"] = True
             return json.dumps(slim)
@@ -3201,10 +3141,858 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         return _fail(f"internal error: {exc}")
 
 
+def _parse_anchor(raw: Any) -> dict[str, Any]:
+    """Normalize a line range, bbox string, or JSON anchor into a dict."""
+    if isinstance(raw, dict):
+        return dict(raw)
+    txt = str(raw or "").strip()
+    if not txt:
+        return {}
+    if txt.startswith("{"):
+        try:
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    m_lines = re.match(r"^[Ll]?(\d+)\s*[-:]\s*[Ll]?(\d+)$", txt)
+    if m_lines:
+        return {"line_range": [int(m_lines.group(1)), int(m_lines.group(2))]}
+    m_box = re.match(r"^bbox\s*:\s*([0-9.,\s-]+)$", txt, re.IGNORECASE)
+    if m_box:
+        nums: list[float] = []
+        for part in m_box.group(1).split(","):
+            part_s = part.strip()
+            if part_s:
+                try:
+                    nums.append(float(part_s))
+                except ValueError:
+                    pass
+        if nums:
+            return {"bbox": nums[:4]}
+    return {"ref": txt[:256]}
+
+
+def _read_artifact_text(conn: Any, row: dict[str, Any], *, max_bytes: int = 262144) -> str:
+    """Resolve UTF-8 text body for an artifact row (CAS blob URI, workspace path, or inline body)."""
+    meta = _driver._json_loads(row.get("meta_json"), {})
+    candidates = [str(row.get("uri") or "").strip(), str(meta.get("uri") or "").strip(), str(meta.get("path") or "").strip()]
+    resolve_fn = getattr(_bus, "blob_resolve", None)
+    for cand in candidates:
+        if not cand:
+            continue
+        p: Path | None = None
+        if cand.startswith("sha256:") and callable(resolve_fn):
+            with contextlib.suppress(Exception):
+                p = Path(str(resolve_fn(cand.split(":", 1)[1], db_path=Path(_db_path()))))
+        else:
+            p = Path(cand)
+        if p is not None and p.is_file():
+            try:
+                raw_bytes = p.read_bytes()[:max_bytes]
+                if b"\x00" in raw_bytes[:1024]:
+                    return ""
+                return raw_bytes.decode("utf-8", errors="replace")
+            except Exception:
+                continue
+    return str(row.get("body") or "")
+
+
+def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args = _unwrap_args(args)
+    try:
+        conn = _connect()
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        action = _text(args.get("action"), "action", limit=32).strip().lower()
+        if not action:
+            return _fail("action is required", next="Pass action='put'|'query'|'verify'|'retract'.")
+        project_key = _text(args.get("project_key"), "project_key", limit=160).strip()
+        scope_id = _resolve_scope_id(conn, args, session_id)
+        if not scope_id:
+            if action == "query" and project_key:
+                scope_id = ""
+            else:
+                return _fail(
+                    "no active scope for this session",
+                    next="Open or join a swarm first, or pass project_key with action='query'.",
+                )
+        canon_caller = _canonical_session(conn, scope_id, session_id) if (scope_id and session_id) else (session_id or "")
+        caller_name = _caller_name(conn, scope_id, session_id) if scope_id else (session_id or "owner")
+
+        if action == "put":
+            key = _text(args.get("key"), "key", limit=160).strip()
+            raw_val = args.get("value")
+            if not key or raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                return _fail(
+                    "key and non-empty value are required for action='put'",
+                    next="Pass key='...' and value='...' with an optional evidence_ref.",
+                )
+            val: Any = raw_val
+            if isinstance(raw_val, str) and raw_val.strip().startswith(("{", "[")):
+                with contextlib.suppress(Exception):
+                    val = json.loads(raw_val)
+            kind = _text(args.get("kind"), "kind", limit=48).strip().lower() or "env"
+            namespace = _text(args.get("namespace"), "namespace", limit=64).strip().lower() or "workspace"
+            raw_conf = args.get("confidence")
+            try:
+                confidence = max(0.0, min(1.0, float(0.8 if raw_conf is None else raw_conf)))
+            except (TypeError, ValueError):
+                confidence = 0.8
+            evidence_ref = _text(args.get("evidence_ref"), "evidence_ref", limit=512).strip()
+            supersedes_id = _int(args.get("fact_id"), 0, low=0)
+            res = _bus.fact_put(
+                conn,
+                scope_id,
+                key,
+                val,
+                kind=kind,
+                namespace=namespace,
+                confidence=confidence,
+                author_session=canon_caller or session_id,
+                author_name=caller_name,
+                evidence_ref=evidence_ref,
+                project_key=project_key,
+                supersedes_id=supersedes_id,
+            )
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                fact_id=res["id"],
+                key=res["key"],
+                value=res["value"],
+                kind=res["kind"],
+                namespace=res["namespace"],
+                confidence=res["confidence"],
+                status=res["status"],
+            )
+
+        if action == "query":
+            namespace = _text(args.get("namespace"), "namespace", limit=64).strip().lower() or None
+            kind = _text(args.get("kind"), "kind", limit=48).strip().lower() or None
+            since_id = _int(args.get("since_id"), 0, low=0)
+            raw_min = args.get("min_confidence") if args.get("min_confidence") is not None else args.get("confidence")
+            try:
+                min_conf = max(0.0, min(1.0, float(0.0 if raw_min is None else raw_min)))
+            except (TypeError, ValueError):
+                min_conf = 0.0
+            limit = _int(args.get("limit"), 50, low=1, high=100)
+            res = _bus.fact_query(
+                conn,
+                scope_id,
+                namespace=namespace,
+                kind=kind,
+                since_id=since_id,
+                min_confidence=min_conf,
+                include_project_key=project_key,
+                limit=limit,
+            )
+            calm_facts = [
+                {
+                    "fact_id": f["id"],
+                    "key": f["key"],
+                    "value": f["value"],
+                    "kind": f["kind"],
+                    "namespace": f["namespace"],
+                    "confidence": f["confidence"],
+                    "status": f["status"],
+                    "author": f.get("author_name") or "",
+                    **({"evidence_ref": f["evidence_ref"]} if f.get("evidence_ref") else {}),
+                }
+                for f in (res.get("facts") or [])
+            ]
+            return _ok(
+                **({"scope_id": scope_id} if scope_id else {}),
+                facts=calm_facts,
+                count=len(calm_facts),
+                has_more=bool(res.get("has_more")),
+                last_id=int(res.get("last_id") or since_id),
+            )
+
+        if action == "verify":
+            fact_id = _int(args.get("fact_id"), 0, low=0)
+            if fact_id <= 0:
+                return _fail("fact_id is required for action='verify'", next="Pass fact_id from hive_memory(action='query').")
+            verdict = _text(args.get("verdict"), "verdict", limit=32).strip().lower() or "confirmed"
+            evidence_ref = _text(args.get("evidence_ref"), "evidence_ref", limit=512).strip()
+            res = _bus.fact_verify(
+                conn,
+                scope_id,
+                fact_id,
+                verdict=verdict,
+                evidence_ref=evidence_ref,
+                author_session=canon_caller or session_id,
+                author_name=caller_name,
+            )
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                fact_id=res["id"],
+                key=res["key"],
+                status=res["status"],
+                confidence=res["confidence"],
+            )
+
+        if action == "retract":
+            fact_id = _int(args.get("fact_id"), 0, low=0)
+            if fact_id <= 0:
+                return _fail("fact_id is required for action='retract'", next="Pass fact_id from hive_memory(action='query').")
+            reason = _text(args.get("reason") or args.get("body"), "reason", limit=512).strip()
+            res = _bus.fact_retract(conn, scope_id, fact_id, reason=reason, author_session=canon_caller or session_id)
+            _driver.signal_board_event()
+            return _ok(scope_id=scope_id, fact_id=res["id"], key=res["key"], status=res["status"])
+
+        return _fail("action must be one of: put, query, verify, retract")
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_memory failed: %s", exc)
+        return _fail(f"internal error: {exc}")
+
+
+def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args = _unwrap_args(args)
+    try:
+        conn = _connect()
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        scope_id = _resolve_scope_id(conn, args, session_id)
+        if not scope_id:
+            return _fail("no active scope for this session")
+        action = _text(args.get("action"), "action", limit=32).strip().lower()
+        if not action:
+            return _fail("action is required", next="Pass action='publish'|'list'|'fetch'|'slice'|'annotate'.")
+        scope_row = _bus.scope_get(conn, scope_id) or {}
+        canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+        caller_name = _caller_name(conn, scope_id, session_id)
+        ctx = kwargs.get("ctx") or get_ctx()
+        labels = _driver._scope_session_labels(conn, scope_id, scope_row)
+
+        if action == "publish":
+            kind = _text(args.get("kind"), "kind", limit=32).strip().lower() or "file"
+            name = _text(args.get("name"), "name", limit=128).strip()
+            path_s = _text(args.get("path"), "path", limit=1024).strip()
+            content = _text(args.get("content"), "content", limit=262144)
+            body_note = _text(args.get("body"), "body", limit=4000).strip()
+            if not path_s and not content:
+                return _fail(
+                    "path or content is required for action='publish'",
+                    next="Pass a workspace/scratch file path or inline text content.",
+                )
+            item: dict[str, Any] = {"kind": kind}
+            if path_s:
+                item["path"] = path_s
+            else:
+                item["text"] = content
+            if name:
+                item["name"] = name
+            if body_note:
+                item["caption"] = body_note
+            caller_step = _active_step_for_session(conn, scope_id, session_id)
+            stored_atts = _ingest_attachments(
+                conn,
+                scope_row,
+                scope_id,
+                [item],
+                producer_session=canon_caller or session_id or "worker",
+                step_id=int((caller_step or {}).get("step_id") or 0),
+                attempt=max(1, int((caller_step or {}).get("attempt") or 1)),
+                ctx=ctx,
+            )
+            desc = stored_atts[0]
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                artifact_id=desc.get("artifact_id"),
+                name=desc.get("name"),
+                kind=desc.get("kind"),
+                mime=desc.get("mime") or "",
+                bytes=int(desc.get("bytes") or 0),
+                sha256=desc.get("sha256") or "",
+                path=desc.get("path") or "",
+                uri=desc.get("uri") or "",
+                preview=body_note or _driver._clip(content, 240),
+            )
+
+        if action == "list":
+            kind_filter = _text(args.get("kind"), "kind", limit=32).strip().lower()
+            limit = _int(args.get("limit"), 30, low=1, high=100)
+            rows = _bus.artifact_list(conn, scope_id, limit=min(200, limit * 3 if kind_filter else limit))
+            ann_counts: dict[int, int] = {}
+            with contextlib.suppress(Exception):
+                for ac in conn.execute(
+                    "SELECT artifact_id, COUNT(*) AS cnt FROM artifact_annotations WHERE scope_id = ? GROUP BY artifact_id",
+                    (scope_id,),
+                ).fetchall():
+                    ann_counts[int(ac["artifact_id"])] = int(ac["cnt"] or 0)
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                meta = _driver._json_loads(r.get("meta_json"), {})
+                rk = str(meta.get("kind") or r.get("type") or "file").lower()
+                if kind_filter and kind_filter not in (rk, str(r.get("type") or "").lower()):
+                    continue
+                aid = int(r["id"])
+                prod = str(r.get("producer_session") or "")
+                pname = labels.get(prod) or (prod[-8:] if len(prod) > 8 else prod)
+                items.append(
+                    {
+                        "artifact_id": aid,
+                        "name": str(r.get("name") or f"artifact-{aid}"),
+                        "kind": rk,
+                        "mime": str(r.get("mime_type") or meta.get("mime") or ""),
+                        "bytes": int(r.get("byte_size") or meta.get("bytes") or 0),
+                        "version": int(r.get("version") or 1),
+                        "step_id": int(r.get("step_id") or 0),
+                        "producer": pname,
+                        "annotations_count": ann_counts.get(aid, 0),
+                        "uri": str(r.get("uri") or meta.get("uri") or meta.get("path") or ""),
+                        "preview": _driver._clip(str(r.get("body") or ""), 200),
+                    }
+                )
+                if len(items) >= limit:
+                    break
+            return _ok(scope_id=scope_id, artifacts=items, count=len(items))
+
+        if action in ("fetch", "slice"):
+            artifact_id = _int(args.get("artifact_id"), 0, low=0)
+            if artifact_id <= 0:
+                return _fail("artifact_id is required", next="Call hive_artifact(action='list') to look up artifact_id.")
+            row = conn.execute("SELECT * FROM artifacts WHERE scope_id = ? AND id = ?", (scope_id, artifact_id)).fetchone()
+            if row is None:
+                return _fail(f"artifact #{artifact_id} not found", next="Call hive_artifact(action='list') to verify IDs.")
+            rd = dict(row)
+            meta = _driver._json_loads(rd.get("meta_json"), {})
+            rk = str(meta.get("kind") or rd.get("type") or "file").lower()
+            mime = str(rd.get("mime_type") or meta.get("mime") or "")
+            is_image = mime.startswith("image/") or rk in ("image", "screenshot", "visual_diff")
+            annotations = _bus.artifact_annotations_list(conn, scope_id, artifact_id)
+
+            if action == "slice":
+                if is_image:
+                    return _fail(
+                        "Cannot line-slice an image artifact.",
+                        next="Inspect image artifacts with vision_analyze on path/uri.",
+                    )
+                txt = _read_artifact_text(conn, rd)
+                lines = txt.splitlines()
+                total_lines = len(lines)
+                start_line = _int(args.get("start_line"), 1, low=1)
+                default_end = min(total_lines, start_line + 199) if total_lines else start_line
+                end_line = _int(args.get("end_line"), default_end, low=start_line)
+                if end_line - start_line + 1 > 400:
+                    end_line = start_line + 399
+                sliced = lines[start_line - 1 : end_line]
+                return _ok(
+                    scope_id=scope_id,
+                    artifact_id=artifact_id,
+                    name=str(rd.get("name") or f"artifact-{artifact_id}"),
+                    start_line=start_line,
+                    end_line=min(end_line, total_lines) if total_lines else start_line,
+                    total_lines=total_lines,
+                    truncated=end_line < total_lines,
+                    text="\n".join(sliced),
+                )
+
+            prod = str(rd.get("producer_session") or "")
+            out: dict[str, Any] = {
+                "artifact_id": artifact_id,
+                "name": str(rd.get("name") or f"artifact-{artifact_id}"),
+                "kind": rk,
+                "mime": mime,
+                "bytes": int(rd.get("byte_size") or meta.get("bytes") or 0),
+                "version": int(rd.get("version") or 1),
+                "sha256": str(rd.get("sha256") or meta.get("sha256") or ""),
+                "path": str(meta.get("path") or rd.get("uri") or ""),
+                "uri": str(rd.get("uri") or meta.get("uri") or ""),
+                "producer": labels.get(prod) or (prod[-8:] if len(prod) > 8 else prod),
+                "annotations": annotations,
+            }
+            if is_image:
+                out["hint"] = "Image artifact — inspect visually using vision_analyze(image_path=path)."
+            else:
+                txt = _read_artifact_text(conn, rd, max_bytes=32768)
+                lines = txt.splitlines()
+                out["line_count"] = len(lines)
+                out["content"] = _driver._clip(txt, 16000)
+                out["truncated"] = len(txt) > 16000
+            return _ok(scope_id=scope_id, **out)
+
+        if action == "annotate":
+            artifact_id = _int(args.get("artifact_id"), 0, low=0)
+            body = _text(args.get("body"), "body", limit=16000).strip()
+            if artifact_id <= 0 or not body:
+                return _fail("artifact_id and non-empty body are required for action='annotate'")
+            severity = _text(args.get("severity"), "severity", limit=32).strip().lower() or "nit"
+            anchor = _parse_anchor(args.get("anchor"))
+            res = _bus.artifact_annotate(
+                conn,
+                scope_id,
+                artifact_id,
+                body=body,
+                severity=severity,
+                anchor=anchor,
+                author_session=canon_caller or session_id,
+                author_name=caller_name,
+            )
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                annotation_id=res["id"],
+                artifact_id=res["artifact_id"],
+                severity=res["severity"],
+                anchor=res["anchor"],
+                body=res["body"],
+            )
+
+        return _fail("action must be one of: publish, list, fetch, slice, annotate")
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_artifact failed: %s", exc)
+        return _fail(f"internal error: {exc}")
+
+
+def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args = _unwrap_args(args)
+    try:
+        conn = _connect()
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        scope_id = _resolve_scope_id(conn, args, session_id)
+        if not scope_id:
+            return _fail("no active scope for this session")
+        action = _text(args.get("action"), "action", limit=32).strip().lower()
+        if not action:
+            return _fail("action is required", next="Pass action='dag'|'claim'|'split'|'lease'|'checkpoint'.")
+        scope_row = _bus.scope_get(conn, scope_id) or {}
+        canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+        caller_name = _caller_name(conn, scope_id, session_id)
+        labels = _driver._scope_session_labels(conn, scope_id, scope_row)
+
+        if action == "dag":
+            flt = _text(args.get("filter"), "filter", limit=24).strip().lower() or "all"
+            if flt not in ("ready", "mine", "all"):
+                return _fail("filter must be one of: ready, mine, all")
+            limit = _int(args.get("limit"), 50, low=1, high=100)
+            steps = _driver._steps_in_scope(conn, scope_id)
+            smap = {int(s["step_id"]): str(s.get("status") or "pending").lower() for s in steps}
+            name_by_id = {int(s["step_id"]): str(s.get("lane_key") or s.get("name") or s["step_id"]) for s in steps}
+            nodes: list[dict[str, Any]] = []
+            for s in steps:
+                sid_i = int(s["step_id"])
+                st_val = smap[sid_i]
+                cs = str(s.get("child_session") or "")
+                dep_expr = _driver._load_depends_on_expr(s.get("depends_on_json"))
+                dep_ids = _driver._dep_step_ids(dep_expr)
+                is_ready = bool(st_val == "pending" and not cs and _driver._deps_satisfied_compat(s, smap))
+                is_mine = bool(canon_caller and cs == canon_caller)
+                if flt == "ready" and not is_ready:
+                    continue
+                if flt == "mine" and not is_mine:
+                    continue
+                pkt = _driver._json_loads(s.get("work_packet_json"), {})
+                blocked_by = [f"@{name_by_id[d]}" if d in name_by_id else f"#{d}" for d in dep_ids if smap.get(d) not in ("done", "skipped")]
+                nodes.append(
+                    {
+                        "step_id": sid_i,
+                        "name": name_by_id[sid_i],
+                        "role": str(s.get("role_profile") or ""),
+                        "status": st_val,
+                        "ready": is_ready,
+                        "blocked_by": blocked_by,
+                        "paths": list(pkt.get("allowed_paths") or []),
+                        "owner": labels.get(cs) if cs else None,
+                    }
+                )
+                if len(nodes) >= limit:
+                    break
+            return _ok(scope_id=scope_id, filter=flt, nodes=nodes, count=len(nodes))
+
+        if action == "claim":
+            task_ref = args.get("task")
+            target_sid = _resolve_step_id_ref(conn, scope_id, task_ref) if task_ref is not None and str(task_ref).strip() else 0
+            if task_ref is not None and str(task_ref).strip() and target_sid <= 0:
+                return _fail(
+                    f"task {task_ref!r} not found in scope {scope_id!r}",
+                    next="Call hive_task(action='dag', filter='ready') to find claimable tasks.",
+                )
+            role_filter = _text(args.get("role"), "role", limit=64).strip()
+            extra_paths = _str_list(args.get("paths"))
+            claimer = canon_caller or session_id or "worker"
+            res = _bus.step_claim_ready(conn, scope_id, claimer, step_id=target_sid, role_profile=role_filter)
+            if not res.get("claimed"):
+                return _fail(
+                    str(res.get("error") or "no matching ready unassigned task"),
+                    scope_id=scope_id,
+                    next="Call hive_task(action='dag', filter='ready') to inspect available tasks.",
+                )
+            claimed_step = res.get("step") or _driver._step_fetch(conn, scope_id, int(res["step_id"])) or {}
+            c_sid = int(claimed_step.get("step_id") or res["step_id"])
+            c_pkt = _driver._json_loads(claimed_step.get("work_packet_json"), {})
+            c_prof = _driver.get_role_profile(str(claimed_step.get("role_profile") or "coder"))
+            merged_paths = list(dict.fromkeys([*(str(x) for x in (c_pkt.get("allowed_paths") or []) if x), *extra_paths]))
+            eff = _driver.resolve_effective_write_policy(c_prof, allowed_paths=merged_paths or None, read_only=c_pkt.get("read_only"))
+            bound_paths: list[str] = []
+            if eff.can_write and merged_paths:
+                bound, c_notes = _driver._prebind_member_claims(conn, scope_id, claimer, merged_paths)
+                if c_notes and not bound:
+                    logger.debug("claim prebind note on hive_task(claim): %s", c_notes)
+                bound_paths = merged_paths
+                if merged_paths != list(c_pkt.get("allowed_paths") or []):
+                    _driver._update_step_packet(conn, scope_id, c_sid, {"allowed_paths": merged_paths})
+                if _bus.member_row(conn, scope_id, claimer) is not None:
+                    with contextlib.suppress(Exception):
+                        _driver._db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE roster SET allowed_paths_json = ? WHERE scope_id = ? AND child_session = ?",
+                                (json.dumps(merged_paths), scope_id, claimer),
+                            ),
+                        )
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                claimed=True,
+                step_id=c_sid,
+                name=str(claimed_step.get("lane_key") or claimed_step.get("name") or f"task-{c_sid}"),
+                role=str(claimed_step.get("role_profile") or ""),
+                status="active",
+                paths=bound_paths,
+            )
+
+        if action == "split":
+            task_ref = args.get("task")
+            parent_sid = (
+                _resolve_step_id_ref(conn, scope_id, task_ref)
+                if task_ref is not None and str(task_ref).strip()
+                else int((_active_step_for_session(conn, scope_id, session_id) or {}).get("step_id") or 0)
+            )
+            if parent_sid <= 0:
+                return _fail("task (@name or ID) is required to split", next="Call hive_task(action='dag') to inspect task IDs.")
+            raw_subs = args.get("subtasks")
+            if isinstance(raw_subs, str):
+                with contextlib.suppress(Exception):
+                    raw_subs = json.loads(raw_subs)
+            if not isinstance(raw_subs, list) or not raw_subs:
+                return _fail("subtasks must be a non-empty list for action='split'")
+            sub_idx_by_name: dict[str, int] = {}
+            for idx, item in enumerate(raw_subs):
+                if isinstance(item, dict) and item.get("name"):
+                    sub_idx_by_name[str(item["name"]).strip().lstrip("@").lower()] = idx
+            norm_subs: list[dict[str, Any]] = []
+            for idx, raw_item in enumerate(raw_subs):
+                if not isinstance(raw_item, dict):
+                    return _fail(f"subtasks[{idx}] must be an object")
+                sname = _text(raw_item.get("name"), "name", limit=128).strip() or f"sub-{idx + 1}"
+                sobj = _text(raw_item.get("objective"), "objective", limit=16000).strip() or sname
+                srole_raw = _text(raw_item.get("role"), "role", limit=64).strip()
+                spaths = _str_list(raw_item.get("paths"))
+                pkt: dict[str, Any] = {"objective": sobj}
+                if spaths:
+                    pkt["allowed_paths"] = spaths
+                dep_indices: list[int] = []
+                ext_deps: list[int] = []
+                for dep in _str_list(raw_item.get("depends_on")):
+                    dclean = dep.strip().lstrip("@").lower()
+                    if dclean in sub_idx_by_name and sub_idx_by_name[dclean] < idx:
+                        dep_indices.append(sub_idx_by_name[dclean])
+                    else:
+                        did = _resolve_step_id_ref(conn, scope_id, dep)
+                        if did <= 0:
+                            return _fail(f"subtask dependency {dep!r} not found", next="Pass earlier subtask names or live @names.")
+                        ext_deps.append(did)
+                entry: dict[str, Any] = {"name": sname, "objective": sobj, "work_packet": pkt}
+                if srole_raw:
+                    entry["role_profile"] = _driver.get_role_profile(srole_raw, strict=True).name
+                if dep_indices and not ext_deps:
+                    entry["depends_on_indices"] = dep_indices
+                elif ext_deps:
+                    entry["depends_on"] = ext_deps
+                norm_subs.append(entry)
+            res = _bus.step_split(conn, scope_id, parent_sid, norm_subs, actor_session=canon_caller or session_id)
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                parent_step_id=parent_sid,
+                created_steps=[
+                    {"step_id": int(s["step_id"]), "name": str(s["name"]), "role": str(s["role_profile"])}
+                    for s in (res.get("steps") or [])
+                ],
+                rewired_steps=list(res.get("rewired_steps") or []),
+            )
+
+        if action == "lease":
+            op = _text(args.get("op"), "op", limit=24).strip().lower()
+            paths = _str_list(args.get("paths"))
+            if op not in ("renew", "release", "transfer"):
+                return _fail("op must be one of: renew, release, transfer")
+            if not paths:
+                return _fail("paths is required for action='lease'")
+            ttl_s = _int(args.get("ttl_s"), 600, low=30, high=3600)
+            holder = canon_caller or session_id or caller_name
+            if op == "renew":
+                renewed: list[str] = []
+                conflicts: list[Any] = []
+                for p in paths:
+                    r = _bus.claim_upsert(conn, scope_id, p, holder, ttl=ttl_s)
+                    if r.get("ok", True):
+                        renewed.append(p)
+                    else:
+                        conflicts.append(r)
+                _driver.signal_board_event()
+                if conflicts and not renewed:
+                    return _fail(f"lease conflict on {paths[0]!r}", conflicts=conflicts)
+                return _ok(scope_id=scope_id, op="renew", renewed=renewed, **({"conflicts": conflicts} if conflicts else {}))
+            if op == "release":
+                for p in paths:
+                    _bus.claim_release(conn, scope_id, p, holder)
+                _driver.signal_board_event()
+                return _ok(scope_id=scope_id, op="release", released=paths)
+            to_ref = _text(args.get("to"), "to", limit=128).strip()
+            if not to_ref:
+                return _fail("to (@name) is required for op='transfer'")
+            to_member = _bus.resolve_member(conn, scope_id, to_ref.lstrip("@"))
+            if not to_member or str(to_member.get("state") or "") == "retired":
+                return _fail(f"recipient {to_ref!r} not found or retired in scope {scope_id!r}")
+            to_sess = str(to_member["child_session"])
+            res = _bus.claim_transfer(conn, scope_id, holder, to_sess, paths, ttl_s=ttl_s)
+            _driver.signal_board_event()
+            t_lbl = f"@{to_member.get('role_name') or to_ref.lstrip('@')}"
+            if isinstance(res, dict):
+                return _ok(
+                    scope_id=scope_id,
+                    op="transfer",
+                    to=t_lbl,
+                    transferred=res.get("transferred") or [],
+                    **({"conflicts": res["conflicts"]} if res.get("conflicts") else {}),
+                )
+            return _ok(scope_id=scope_id, op="transfer", to=t_lbl, transferred=res)
+
+        if action == "checkpoint":
+            task_ref = args.get("task")
+            st = (
+                _driver._step_fetch(conn, scope_id, _resolve_step_id_ref(conn, scope_id, task_ref))
+                if (task_ref is not None and str(task_ref).strip())
+                else _active_step_for_session(conn, scope_id, session_id)
+            )
+            if not st:
+                return _fail("no matching task found for checkpoint", next="Claim or check your task via hive_task(action='dag').")
+            summary = _text(args.get("summary"), "summary", limit=8000).strip()
+            if not summary:
+                return _fail("summary is required for action='checkpoint'")
+            files_l = _str_list(args.get("files"))
+            st_id = int(st["step_id"])
+            att = max(1, int(st.get("attempt") or 1))
+            art = _bus.artifact_add(
+                conn,
+                scope_id,
+                canon_caller or session_id or caller_name,
+                f"checkpoint-{st_id}",
+                type_value="delta" if files_l else "report",
+                body=summary,
+                meta={"kind": "checkpoint", "files": files_l},
+                step_id=st_id,
+                attempt=att,
+            )
+            _driver._update_step_packet(conn, scope_id, st_id, {"checkpoint": summary[:1000]})
+            _driver.signal_board_event()
+            return _ok(scope_id=scope_id, step_id=st_id, checkpointed=True, artifact_id=art.get("id"))
+
+        return _fail("action must be one of: dag, claim, split, lease, checkpoint")
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_task failed: %s", exc)
+        return _fail(f"internal error: {exc}")
+
+
+def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args = _unwrap_args(args)
+    try:
+        conn = _connect()
+    except Exception as exc:
+        return _fail(f"bus unavailable: {exc}")
+    try:
+        scope_id = _resolve_scope_id(conn, args, session_id)
+        if not scope_id:
+            return _fail("no active scope for this session")
+        action = _text(args.get("action"), "action", limit=32).strip().lower()
+        if not action:
+            return _fail("action is required", next="Pass action='open'|'critique'|'vote'|'resolve'|'status'.")
+        scope_row = _bus.scope_get(conn, scope_id) or {}
+        root_id = str(scope_row.get("root_swarm_id") or scope_id)
+        canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+        caller_name = _caller_name(conn, scope_id, session_id)
+        ctx = kwargs.get("ctx") or get_ctx()
+        labels = _driver._scope_session_labels(conn, scope_id, scope_row)
+
+        if action == "open":
+            art_ref = _text(args.get("artifact_ref"), "artifact_ref", limit=256).strip()
+            if not art_ref:
+                return _fail("artifact_ref is required for action='open'")
+            reviewers = _str_list(args.get("reviewers"))
+            rubric = _str_list(args.get("rubric"))
+            q_mode = _text(args.get("quorum_mode"), "quorum_mode", limit=24).strip().lower() or "majority"
+            min_v = _int(args.get("min_votes"), 0, low=0, high=16)
+            of_n = max(1, min_v, len(reviewers))
+            if min_v > 0:
+                need_app = min_v
+            elif q_mode == "unanimous":
+                need_app = of_n
+            elif q_mode == "super":
+                need_app = max(1, (2 * of_n + 2) // 3)
+            else:
+                need_app = (of_n // 2) + 1 if of_n > 1 else 1
+            blind = bool(_parse_bool(args.get("blind"), True))
+            max_rounds = _int(args.get("max_rounds"), 2, low=1, high=5)
+            res = _bus.review_open(
+                conn,
+                scope_id,
+                art_ref,
+                author_session=canon_caller or session_id,
+                author_name=caller_name,
+                rubric=rubric,
+                reviewers=reviewers,
+                quorum={"approve": need_app, "of": of_n},
+                blind=blind,
+                max_rounds=max_rounds,
+            )
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                review_id=res["review_id"],
+                artifact_ref=res["artifact_ref"],
+                state=res["state"],
+                round=res["round"],
+                max_rounds=res["max_rounds"],
+                quorum=res["quorum"],
+                blind=res["blind"],
+                reviewers=[f"@{labels.get(r, r)}" if r in labels else r for r in (res.get("reviewers") or [])],
+            )
+
+        if action == "critique":
+            review_id = _int(args.get("review_id"), 0, low=0)
+            body = _text(args.get("body"), "body", limit=4000).strip()
+            if review_id <= 0 or not body:
+                return _fail("review_id and non-empty body are required for action='critique'")
+            severity = _text(args.get("severity"), "severity", limit=24).strip().lower() or "nit"
+            target_s = _text(args.get("target"), "target", limit=256).strip()
+            findings = [{"target": target_s, "severity": severity, "summary": body}] if target_s else []
+            anchor = _parse_anchor(target_s) if target_s else {}
+            res = _bus.review_critique(
+                conn,
+                scope_id,
+                review_id,
+                reviewer_session=canon_caller or session_id or caller_name,
+                reviewer_name=caller_name,
+                summary=body,
+                findings=findings,
+                severity=severity,
+                anchor=anchor,
+            )
+            _driver.signal_board_event()
+            return _ok(
+                scope_id=scope_id,
+                review_id=res["review_id"],
+                state=res["state"],
+                round=res["round"],
+                change_requests_count=len(res.get("change_requests") or []),
+            )
+
+        if action == "vote":
+            review_id = _int(args.get("review_id"), 0, low=0)
+            decision = _text(args.get("decision"), "decision", limit=32).strip().lower()
+            if review_id <= 0 or not decision:
+                return _fail("review_id and decision are required for action='vote'")
+            body = _text(args.get("body"), "body", limit=4000).strip()
+            res = _bus.review_vote(
+                conn,
+                scope_id,
+                review_id,
+                reviewer_session=canon_caller or session_id or caller_name,
+                reviewer_name=caller_name,
+                decision=decision,
+                rationale=body,
+            )
+            _driver.signal_board_event()
+            r_state = str(res.get("state") or "")
+            author_sid = str(res.get("author_session") or "")
+            if r_state in ("changes_requested", "escalated", "converged") and author_sid and author_sid not in {canon_caller, session_id}:
+                with contextlib.suppress(Exception):
+                    _driver.notify_owner_or_wake(
+                        conn,
+                        root_id,
+                        scope_id,
+                        author_sid,
+                        f"Review #{res['review_id']} ({res['artifact_ref']}) reached state='{r_state}'.",
+                        ctx=ctx,
+                        by_session=canon_caller or caller_name,
+                    )
+            return _ok(
+                scope_id=scope_id,
+                review_id=res["review_id"],
+                state=r_state,
+                round=res["round"],
+                votes_cast_count=res["votes_cast_count"],
+                votes_expected=res["votes_expected"],
+                sealed=res["sealed"],
+                quorum=res["quorum"],
+            )
+
+        if action == "resolve":
+            review_id = _int(args.get("review_id"), 0, low=0)
+            if review_id <= 0:
+                return _fail("review_id is required for action='resolve'")
+            body = _text(args.get("body") or args.get("target"), "body", limit=2000).strip()
+            res = _bus.review_resolve(
+                conn,
+                scope_id,
+                review_id,
+                actor_session=canon_caller or session_id,
+                resolution=body,
+                next_round=True,
+            )
+            _driver.signal_board_event()
+            open_crs = sum(1 for c in (res.get("change_requests") or []) if isinstance(c, dict) and not c.get("resolved"))
+            return _ok(
+                scope_id=scope_id,
+                review_id=res["review_id"],
+                state=res["state"],
+                round=res["round"],
+                open_change_requests=open_crs,
+            )
+
+        if action == "status":
+            review_id = _int(args.get("review_id"), 0, low=0)
+            art_ref = _text(args.get("artifact_ref"), "artifact_ref", limit=256).strip()
+            res = _bus.review_status(
+                conn,
+                scope_id,
+                review_id,
+                artifact_ref=art_ref,
+                viewer_session=canon_caller or session_id,
+            )
+            return json.dumps(res)
+
+        return _fail("action must be one of: open, critique, vote, resolve, status")
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        logger.warning("hive_review failed: %s", exc)
+        return _fail(f"internal error: {exc}")
+
+
 TOOL_HANDLERS = {
     "hive_submit": hive_submit,
     "hive_post": hive_post,
     "hive_inbox": hive_inbox,
+    "hive_memory": hive_memory,
+    "hive_artifact": hive_artifact,
+    "hive_task": hive_task,
+    "hive_review": hive_review,
     "hive_scope": hive_scope,
     "hive_spawn": hive_spawn,
 }

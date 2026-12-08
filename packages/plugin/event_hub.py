@@ -1219,6 +1219,3 @@ def stream_rekey_tool(session_id: str, old_tid: str, new_tid: str) -> dict[str, 
 def stream_begin_iteration(session_id: str) -> None:
     EVENT_HUB.stream_begin_iteration(session_id)
 
-
-def stream_snapshots_for_sessions(sids: Any) -> dict[str, dict[str, Any]]:
-    return LIVE_MEMBER_STREAM.snapshots_for_sessions(sids)

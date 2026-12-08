@@ -1,4 +1,4 @@
-"""Tool schemas for hermes-swarm v11.0 — 5 calm hive_* tools across 3 toolsets."""
+"""Tool schemas for hermes-swarm v12.0 — 9 orthogonal hive_* tools across 3 toolsets."""
 
 from __future__ import annotations
 
@@ -47,7 +47,10 @@ HIVE_SUBMIT = {
             "outcome": {
                 "type": "string",
                 "enum": ["done", "pass", "fail", "blocked", "needs_info"],
-                "description": "Builders use 'done' or 'blocked'; reviewers (verifier/auditor/breaker) use 'pass', 'fail', or 'needs_info'.",
+                "description": (
+                    "Builders, writers, and researchers use 'done' or 'blocked'; "
+                    "reviewers (verifier, auditor, breaker, critic) use 'pass', 'fail', or 'needs_info'."
+                ),
             },
             "summary": {
                 "type": "string",
@@ -178,10 +181,325 @@ HIVE_INBOX = {
     },
 }
 
+HIVE_MEMORY = {
+    "name": "hive_memory",
+    "description": (
+        "Read, record, verify, or retract verified project facts on the shared blackboard "
+        "(paths, ports, schemas, contracts, test commands, conventions) to avoid duplicate discovery."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["put", "query", "verify", "retract"],
+                "description": "put -> key+value; query -> read facts; verify -> confirm/dispute fact_id; retract -> retire fact_id.",
+            },
+            "key": {
+                "type": "string",
+                "description": "Short fact key for 'put' (e.g. 'test_cmd', 'api_port', 'schema_v12').",
+            },
+            "value": {
+                "type": "string",
+                "description": "Verified fact value (plain text or JSON string) for 'put'.",
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention"],
+                "description": "Fact category.",
+            },
+            "namespace": {
+                "type": "string",
+                "description": "Optional namespace (default 'workspace').",
+            },
+            "confidence": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0,
+                "description": "Fact confidence 0.0-1.0 for 'put' (default 0.8).",
+            },
+            "min_confidence": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0,
+                "description": "Minimum confidence filter on 'query'.",
+            },
+            "evidence_ref": {
+                "type": "string",
+                "description": "Command, path, artifact ID, or seq backing this fact.",
+            },
+            "project_key": {
+                "type": "string",
+                "description": "Optional cross-swarm project identifier for recall or persistence.",
+            },
+            "fact_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Fact ID for 'verify', 'retract', or superseding on 'put'.",
+            },
+            "verdict": {
+                "type": "string",
+                "enum": ["confirmed", "disputed"],
+                "description": "Verification outcome for action='verify'.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Reason when retracting a stale fact.",
+            },
+            "since_id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Fetch facts newer than this ID on 'query'.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Maximum facts to return on 'query' (default 50).",
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+}
+
+HIVE_ARTIFACT = {
+    "name": "hive_artifact",
+    "description": (
+        "Publish, list, fetch, line-slice, or annotate versioned diffs, screenshots, reports, tables, and logs "
+        "by compact handle instead of pasting large raw payloads in messages."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["publish", "list", "fetch", "slice", "annotate"],
+                "description": "publish -> path/content; list -> browse handles; fetch -> metadata/content; slice -> line range; annotate -> review note.",
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["diff", "screenshot", "image", "visual_diff", "report", "table", "log", "file", "data"],
+                "description": "Artifact kind for 'publish' or filter on 'list'.",
+            },
+            "name": {
+                "type": "string",
+                "description": "Clean artifact filename or label (no hashes).",
+            },
+            "path": {
+                "type": "string",
+                "description": "Workspace or scratch path to publish.",
+            },
+            "content": {
+                "type": "string",
+                "description": "Inline text, diff, CSV, or report body for 'publish' when no path is given.",
+            },
+            "artifact_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Artifact ID for 'fetch', 'slice', or 'annotate'.",
+            },
+            "start_line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based start line for action='slice'.",
+            },
+            "end_line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Inclusive end line for action='slice'.",
+            },
+            "severity": {
+                "type": "string",
+                "enum": ["blocker", "nit"],
+                "description": "Annotation severity for action='annotate'.",
+            },
+            "anchor": {
+                "type": "string",
+                "description": "Optional location anchor for 'annotate' (e.g. 'L42-L58' or 'bbox:10,20,300,120').",
+            },
+            "body": {
+                "type": "string",
+                "description": "One-line summary for 'publish' or review comment for 'annotate'.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Maximum artifacts to return on 'list' (default 30).",
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+}
+
+HIVE_TASK = {
+    "name": "hive_task",
+    "description": (
+        "Inspect the task DAG, self-claim an unblocked task, split a task into subtasks, "
+        "transfer or release file leases, or record a non-terminal progress checkpoint."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["dag", "claim", "split", "lease", "checkpoint"],
+                "description": "dag -> list tasks; claim -> take ready task; split -> add subtasks; lease -> transfer/release/renew paths; checkpoint -> save progress.",
+            },
+            "filter": {
+                "type": "string",
+                "enum": ["ready", "mine", "all"],
+                "description": "Filter for action='dag' (default 'all').",
+            },
+            "task": {
+                "type": "string",
+                "description": "Target task @name or ID for 'claim', 'split', or 'checkpoint' (defaults to your current task).",
+            },
+            "role": {
+                "type": "string",
+                "description": "Optional role filter when claiming the next ready task.",
+            },
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "File paths or globs for 'claim' or 'lease'.",
+            },
+            "subtasks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Short unique subtask handle."},
+                        "objective": {"type": "string", "description": "Self-contained subtask brief."},
+                        "role": {"type": "string", "description": "Optional specialist role."},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "depends_on": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name", "objective"],
+                    "additionalProperties": False,
+                },
+                "description": "Subtasks to append under the parent task for action='split'.",
+            },
+            "op": {
+                "type": "string",
+                "enum": ["renew", "release", "transfer"],
+                "description": "Lease operation for action='lease'.",
+            },
+            "to": {
+                "type": "string",
+                "description": "Recipient teammate @name for lease op='transfer'.",
+            },
+            "ttl_s": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 3600,
+                "description": "Lease duration in seconds (30-3600).",
+            },
+            "summary": {
+                "type": "string",
+                "description": "Checkpoint progress summary.",
+            },
+            "files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Files touched so far for 'checkpoint'.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Maximum DAG nodes to return on 'dag'.",
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+}
+
+HIVE_REVIEW = {
+    "name": "hive_review",
+    "description": (
+        "Run structured peer reviews with blinded voting, change requests, and quorum convergence "
+        "(open, critique, vote, resolve, or check status)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["open", "critique", "vote", "resolve", "status"],
+                "description": "open -> start review; critique -> raise blocker/nit CR; vote -> cast decision; resolve -> close CRs; status -> inspect state.",
+            },
+            "review_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Review ID for 'critique', 'vote', 'resolve', or 'status'.",
+            },
+            "artifact_ref": {
+                "type": "string",
+                "description": "Artifact handle, path, or @name under review on 'open'.",
+            },
+            "reviewers": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Reviewer @names or role tags on 'open'.",
+            },
+            "rubric": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Short evaluation criteria lines on 'open'.",
+            },
+            "quorum_mode": {
+                "type": "string",
+                "enum": ["majority", "super", "unanimous"],
+                "description": "Quorum rule on 'open' (default 'majority').",
+            },
+            "min_votes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "description": "Minimum votes required before converging on 'open'.",
+            },
+            "blind": {
+                "type": "boolean",
+                "description": "Seal peer votes until quorum submits (default true).",
+            },
+            "max_rounds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5,
+                "description": "Maximum critique rounds before escalating deadlocks (default 2).",
+            },
+            "decision": {
+                "type": "string",
+                "enum": ["approve", "request_changes", "abstain"],
+                "description": "Vote decision for action='vote'.",
+            },
+            "severity": {
+                "type": "string",
+                "enum": ["blocker", "nit"],
+                "description": "Change request severity for action='critique'.",
+            },
+            "target": {
+                "type": "string",
+                "description": "Target file/section for 'critique' or CR ref for 'resolve'.",
+            },
+            "body": {
+                "type": "string",
+                "description": "Critique finding, vote rationale, or resolution summary.",
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+}
+
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Manage the swarm lifecycle: check status, retire/cancel a teammate, open a nested sub-swarm, or close cleanly. "
+        "Manage the swarm lifecycle: check status, retire or cancel a teammate, open a sub-swarm, or close cleanly. "
         "Do NOT call status in a loop to poll — end your turn to wait for updates."
     ),
     "parameters": {
@@ -194,7 +512,7 @@ HIVE_SCOPE = {
             },
             "target": {
                 "type": ["string", "null"],
-                "description": "Teammate @name for 'retire'/'cancel'; omit or '*' on 'cancel' to cancel the whole swarm.",
+                "description": "Teammate @name for 'retire'/'cancel'; omit or '*' on 'cancel' to stop the whole swarm.",
             },
             "force": {
                 "type": "boolean",
@@ -220,12 +538,12 @@ HIVE_SCOPE = {
             "attachments": _ATTACHMENTS_PROP,
             "parent_scope_id": {
                 "type": "string",
-                "description": "Optional parent scope id when opening a nested sub-swarm.",
+                "description": "Optional parent swarm id when opening a nested sub-swarm.",
             },
             "parent_step_id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Optional parent task index when delegating a nested sub-swarm.",
+                "description": "Optional parent task id when delegating a nested sub-swarm.",
             },
         },
         "required": ["action"],
@@ -244,44 +562,53 @@ HIVE_SPAWN = {
         "properties": {
             "name": {
                 "type": "string",
-                "description": "Short unique teammate handle (e.g. 'api', 'ui', 'verifier', 'breaker').",
+                "description": "Short unique teammate handle (e.g. 'api', 'ui', 'verifier', 'debugger').",
             },
             "role": {
                 "type": "string",
                 "enum": [
-                    "coordinator",
-                    "lead",
-                    "architect",
-                    "strategist",
-                    "planner",
-                    "librarian",
                     "coder",
+                    "architect",
+                    "debugger",
+                    "security",
+                    "perf",
+                    "devops",
+                    "refinery",
+                    "verifier",
+                    "auditor",
+                    "breaker",
+                    "critic",
+                    "researcher",
+                    "librarian",
+                    "briefer",
+                    "analyst",
+                    "strategist",
+                    "synthesizer",
                     "designer",
                     "documenter",
-                    "auditor",
-                    "verifier",
-                    "breaker",
-                    "refinery",
-                    "researcher",
-                    "briefer",
+                    "editor",
+                    "coordinator",
+                    "lead",
+                    "planner",
                     "secretary",
                     "chore",
-                    "analyst",
                 ],
                 "description": (
-                    "Capability profile — builders (edit owned paths): coder, designer, documenter, refinery; "
-                    "QA (read-only/blinded): verifier, auditor, breaker; research/analysis: researcher, librarian, briefer, analyst; "
-                    "coordination/support: coordinator, lead, architect, strategist, planner, secretary, chore."
+                    "Capability profile — engineering: coder, architect, debugger, security, perf, devops, refinery (integrator); "
+                    "QA/review: verifier, auditor, breaker, critic; "
+                    "research/strategy: researcher, librarian, briefer, analyst, strategist, synthesizer; "
+                    "design/writing: designer, documenter, editor; "
+                    "coordination/support: coordinator, lead, planner, secretary, chore."
                 ),
             },
             "step_id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Optional existing step_id to retry, resume, or reassign cleanly.",
+                "description": "Optional existing task ID to retry, resume, or reassign cleanly.",
             },
             "brief": {
                 "type": "string",
-                "description": "Self-contained assignment, verification commands to run, and acceptance criteria.",
+                "description": "Self-contained assignment, verification checks to run, and acceptance criteria.",
             },
             "paths": {
                 "type": "array",
@@ -312,7 +639,7 @@ HIVE_SPAWN = {
 }
 
 LEAF_SCHEMAS = (HIVE_SUBMIT,)
-COLLAB_SCHEMAS = (HIVE_POST, HIVE_INBOX)
+COLLAB_SCHEMAS = (HIVE_POST, HIVE_INBOX, HIVE_MEMORY, HIVE_ARTIFACT, HIVE_TASK, HIVE_REVIEW)
 MANAGE_SCHEMAS = (HIVE_SCOPE, HIVE_SPAWN)
 ALL_SCHEMAS = (*LEAF_SCHEMAS, *COLLAB_SCHEMAS, *MANAGE_SCHEMAS)
 PUBLIC_SCHEMAS = ALL_SCHEMAS

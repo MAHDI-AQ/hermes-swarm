@@ -99,7 +99,7 @@ const MIN_H = 180
 const DEFAULT_H = 440
 const MAX_FRACTION = 0.72
 
-const TABS = ['overview', 'board', 'members', 'graph']
+const TABS = ['overview', 'board', 'members', 'files', 'graph']
 
 const createMiniStore = initial => {
   let current = initial
@@ -259,6 +259,12 @@ const reconcileStateData = (prev, next) => {
   }
   if (prevRevs.graph && prevRevs.graph === nextRevs.graph && prev.graph) {
     out.graph = prev.graph
+  }
+  if (prevRevs.files && prevRevs.files === nextRevs.files && prev.files) {
+    out.files = prev.files
+  }
+  if (prevRevs.blackboard && prevRevs.blackboard === nextRevs.blackboard && prev.blackboard) {
+    out.blackboard = prev.blackboard
   }
   return out
 }
@@ -831,8 +837,43 @@ function StateDot({ m, state, className = '', title = '' }) {
 
 const cleanHandle = v => String(v || '').trim().replace(/^@+/, '')
 
+const stripSwarmMarkers = s =>
+  String(s || '')
+    .replace(/<!--\s*swarm\b[\s\S]*?-->/gi, '')
+    .replace(/^\s*\[(?:Watchdog\s*Pause|NEEDS_INFO|DECISION)\]\s*/gim, '')
+    .replace(/\s*\((?:id|seq|scope)=[a-z0-9_.:-]+\)/gi, '')
+    .trim()
+
+const cleanUiText = s => stripSwarmMarkers(s).replace(/\s+/g, ' ').trim()
+
+const ACRONYMS = new Set(['ui', 'ux', 'qa', 'ci', 'cd', 'sre', 'api', 'db', 'pr', 'ws', 'sse'])
+
+const friendlyRoleLabel = raw => {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  return s
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .filter(Boolean)
+    .map(w => (ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(' ')
+}
+
+const friendlyArtifactType = (t, raw) => {
+  const k = String(raw || 'file').toLowerCase().trim()
+  if (k === 'diff' || k === 'patch') return t('files.typeDiff')
+  if (k === 'summary') return t('files.typeSummary')
+  if (k === 'notes' || k === 'note') return t('files.typeNotes')
+  if (k === 'image' || k === 'screenshot') return t('attachments.image')
+  if (k === 'evidence' || k === 'check' || k === 'test') return t('files.typeCheck')
+  if (k === 'log' || k === 'stdout' || k === 'stderr') return t('files.typeLog')
+  if (k === 'file' || k === 'artifact') return t('attachments.file')
+  return friendlyRoleLabel(k)
+}
+
 const clipText = (s, max = 52) => {
-  const txt = String(s || '').replace(/\s+/g, ' ').trim()
+  const txt = cleanUiText(s)
   if (!txt || txt.length <= max) return txt
   return `${txt.slice(0, max - 1).trimEnd()}…`
 }
@@ -877,8 +918,9 @@ const stateWord = (t, m) => {
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()
 
-// Pixel-Art Hermes Mascot Sprite System (32x32 crispEdges SVG, pure rgb()/rgba(), zero hex)
-const MASCOT_VIEWBOX = '0 0 32 32'
+// Pixel-Art Hermes Mascot Sprite System (40x40 crispEdges SVG, pure rgb()/rgba(), zero hex)
+const MASCOT_VIEWBOX = '0 0 40 40'
+const _C = '0123456789abcdefghijklmnopqrstuvwxyzABCD'
 const _u = s => {
   const n = parseInt(s, 36)
   return [((n >> 10) & 31) * 8.226, ((n >> 5) & 31) * 8.226, (n & 31) * 8.226]
@@ -894,9 +936,9 @@ const _px = (s, y = -1) => {
   if (!s) return o
   for (const l of s.split('/')) {
     const n = !p && l[1] === '*' ? +l[0] : 1
-    const x0 = p ? parseInt(l[1], 36) : 0
+    const x0 = p ? _C.indexOf(l[1]) : 0
     const row = (p ? l.slice(2) : n > 1 ? l.slice(2) : l).replace(/(\d+)(.)/g, (_, k, c) => c.repeat(+k))
-    if (p) y = parseInt(l[0], 36)
+    if (p) y = _C.indexOf(l[0])
     for (let k = 0; k < n; k++, y++) {
       for (let j = 0, e; j < row.length; j = e) {
         const c = row[j]
@@ -922,21 +964,21 @@ const _e = (s, f) =>
   )
 const PX_L = {
   body: _px(
-    '11.n7on/9.no3kbBBbbkon/8.okkh3kbBBbkkon/7.okkhHhhkkbBBkkhon/6.okkhHHhHHhkbBbkkhon/6.o3khhkhh3kbBd3kon/6.o6kK5kbd3khon/6.oK5kK5kbd3khon/6.oK4kqK4kKkd3khon/6.oK3qPPq3PqqKK3khon/3*6.oK10pqKK4khon/5.noK10pqK5khon/4.nokKprpPq3prrqK5khon/..nohhkKqpP7pqK6khon/.nohhkKKoqppLr3pqKK6khon/..nhhk3Koq5pqKK6khhon/3.nnok3Koq3pqKK6khhon/4.nookKKo4QoKK6khko/6.4o.QppQo7khko/11.oWWpWWo4khko/10.ocWbbWWcoUUkko/10.oUUbdW3U3uo/10.o3UuuUU4uvon/11.oUU8uvvon/3*11.oU9u3von',
-    3
+    '20.n9on/18.no4kbBB3bkon/17.okkh4kbBBbbkkon/16.okkhHhh3kbBBbkkhon/16.okkhHHhHHhkkbBbkkhon/16.o3khhkhh4kbBd3kon/16.o7kK5kbd3khon/16.oK6kK5kbd4khon/16.oK5kqK4kKkd4khon/16.oK4qPPq4PqqKK4khon/16.oK12pqKK4khon/2*16.oK12pqKK3khHon/16.oK12pqKK4khon/16.oK3pP8pqKK4khon/15.okKprP5prrpqKK5khon/15.okKKq9pqKK5khon/14.okhKKoqppLr4pqKK4khhon/14.nhkKKoq3pP3pqKK4khhon/15.okKKoq6pqqKK4khko/16.ookKo5QoKK5khko/18.3o.Q3pQoKK4khko/22.oWWpWWoK3khko/21.ocWbbWWcoUUkko/20.o3UbdW3U4uo/19.o3U4uUU5uvon/18.o3U12uvvon/17.o3U13u3von',
+    4
   ),
   ..._e(
-    'desk:m0zSSz/n0zZmmz/o0zZ3mz/p0zZ3mz/q1zZ3mz/r1zZ3mz/s1z4Zz/t1zZZSZSZSZz/u1z9Zz/v0z10Zz|pa:d9een..n3eo/e9weE..Eween/f9ieW..WieIW/g9II3.pIIip/s7qpq/t6pq|pb:d9een..n3eo/e9weE..Eween/f9ieW..WieIW/g9II3.pIIip/r6pq/s7qp/t8g|pk:d93p..5p/e93p..5p/f9eep..p3en/g93p..5p|glow:m4a/n2MgAa/o2gMMa/p2MMga/q3gMAa/r3MMaa/s6aa|face:b8f/c8f/e8f/f8f/g8F/h7Ff/i7Ff/j8Ff/k9Ff/laf/r6Ff/s6Ff|sparkle:1sB/2rACA/3qB3CB/4rACA/5sB/6pA|alert:1q3A/2pAACAA/3pAACAA/4p5A/5pAACAA/6q3B|check:1q4A/2p4ACA/3pACACAA/4pAAC3A/5p6A/6q4B',
+    'desk:b1z5Sz/c0zS5m7Sz/d0zZ11mZz/e0zZ11mZz/f0zZ11mZz/g0zZ11mZz/h0zZ11mZz/i0zZ11mZz/j0zZ11mZz/k0zZ11mZz/l0zZ11mZz/m0zZ11mZz/n0zZ11mZz/o0zZ11mZz/p0zZ10mZgz/q1z5ZSS4Zz/r4zZssz/s4zZssz/t2zZ6Ssz/u1z10Zz/v040D/w07Dz22Sz9D/x06DzZgZsSzsSzsSzsSzsSzsSzsMZzDDzSSzDD/y06DzZZzSszSszSszSszSszSszSZZzDzZgZzDD/z06DzZMsZsSzsSzsSzsSzsSzsSzsMZzZssZzDD/A06DzZZSzszSsz9SzszSzSZz4ZzDD/B06Dz3Z20MZZzD3z3D/C07Dz22Zz9D/D040z|pa:fieen..n3eo/giweE..Eween/hiieW..WieIW/iiII3.pIIip/tpocUWo/ueoUUco3.opPPoo/vdoUWco3.oqppPPo/waooPPpo6.oQpQo/x9oPPppqo/y9opQpQpo/zagMg|pb:fieen..n3eo/giweE..Eween/hiieW..WieIW/iiII3.pIIip/tdoUWco/uaooPPpo9.ocUUo/v9oPPppqo8.ocWUo/waoQpQo7.opPPoo/xloqppPPo/ylopQpQpo/zmgMg|pk:fi3p..5p/gi3p..5p/hieep..p3en/ii3p..5p|glow:c2gt.MM/d2gM.4M..gM/e2A..ggMMtM/f2A3.MMggMt..A/g2a11.A/h2A..tMM.ggM..Aa/i2A3.ggMMtM..Aa/j2A..MMt.MMg..Aa/k2a11.Aa/l2A..gg4Mt..A/m2A3.MMtMMg..A/o2gM.t4Mgg|face:cgf/dgFf/egFf/fgFf/ggFf/hgFf/igFFf/jgFFf/kgFFf/lhFf/mhFf/nif/vaFf10.f/w9FFf9.Ff/x9Ff|sparkle:1AB/2zACA/3yB3CB/4zACA/5AB/6xA|alert:1y3A/2xAACAA/3xAACAA/4x5A/5xAACAA/6y3B|check:1y4A/2x4ACA/3xACACAA/4xAAC3A/5x6A/6y4B',
     v => _px(v)
   )
 }
 const PX_BASE = {
   ...Object.fromEntries(
-    'o1msn4wbK2g6k42xh87mPp99pp7eqmokQhrlro7pLkvje1mtwpa7WogvEit8cjloz2g5Z5qjSbh0'
+    'o1msn4wbK2g6k42xh87nPp99pp7eqmolQhrlro7pLkvke1mtwpa7WogvEit8cisbz1msZ43ts6kuSd3qD2g5'
       .match(/.{4}/g)
       .map(e => [e[0], _r(_u(e.slice(1)))])
   ),
-  G: _r([226, 244, 255], 0.34)
+  G: _r([226, 244, 255], 0.36)
 }
 const PX_SP = _e('sparkle:p66p82pa3|alert:nyhgpyp98|check:5e83m3ohq', (v, k) => ({
   A: _r(_u(v.slice(0, 3))),
@@ -946,30 +988,37 @@ const PX_SP = _e('sparkle:p66p82pa3|alert:nyhgpyp98|check:5e83m3ohq', (v, k) => 
 const PX_R = {}
 const PX_RE = []
 const _pc = new Map()
-const PX_SRC = `coordinator;jd1p4ap2fp48nxq;0eoXo/1boXoXoXo/2boxXjxXo/3coy3xyo/4d3y;orchestrator
-primary;bawmprikfp4aclb;0fj/1dX.X.X/2boXxjxXo/3coyxxyo;owner|authority
-lead;54oe4f9b3m2np64;3jX/4iXjX/5jy/qiXj;supervisor|sub-coordinator
-architect;5tjdzzasfgf2p59;ecxx5.x/g8x..x..x3.x/h9yy4.3y/qijX;manager|cto
-strategist;9p2jgfg73oayexr;2foXo/3eoXjXo/4dy.y.y;strategy
-coder;3lj8lb5en7paf0f;6kXj/cloXXo/dloXjo/eloxjo/floxyo/gloyyo/hkyy/ijj;
-designer;ks2p0aouwn6bp75;0eoy/1ao6Xo/28oXX5xXo/37oX8xo/48oy8xo/5ao7yo;design|ui|ux|pixel|artist
-verifier;4fia7q70z8lwohm;5koXXo/6koXjo/7koxjo/8koyyo/9loy/pejX;verify|tester|qa|review
-auditor;7dfgced3zjmmp3f;d8x8.x/ecxx5.x/g8x..x..x3.x/h9yy4.3y;audit|forensics|inspector|skeptic
-breaker;j3cotroq3n2hp3f;08oX9.Xo/18oxX7.Xxo/29oxX5.Xxo/3aoxy5.yxo/4aoy7.yo;fuzzer|red-?team|adversarial
-researcher;4epb0b7tnexnp74;5jXj/ecxx4.jx/g8x..x..x3.x/h9yy4.3y;research|investigator|scout|explorer
-librarian;ehdmmylrtmoep84;7loXxo/8loxjo/ecxx5.x/g8y..y..y3.y/h9xx4.3x;curator|archivist
-briefer;5xzewvawvghrp67;dloXxo/eloxjo/floyyo/gkj/qhXj;brief
-documenter;c52l3zhunofuha7;0pXXo/1oXXxo/2nXXxo/3mXxxo/4lxxyo/5kxyo/6kyo;docs?|readme|writer
-secretary;j81p15o54o39p87;6loX.Xo/7loxjxo/8loy.yo/pejj;scribe|minutes
-chore;6steydaz6e5wp8x;4jj/5iXjX/6jy/7kx;janitor|hygiene|cleanup|steward
-planner;loop2noyzox6p8y;47oX.Xo/57oxjxo/67oy.yo;plan|roadmap|pm
-analyst;4d2cin8jjdbzp64;df3Xj/ef3G.x/gex3.x/hf3y;analytics|data|metrics
-refinery;j9hp1noxznd4bsv;4bo3Xo.o3Xo/5aoxjGxooxjGxo/6bo3yo.o3yo;merge|integrat`
+const PX_SRC = `coordinator;jd1p4ap2fp48nxq;0ooXo/1loXoXoXo/2loxXjxXo/3moy3xyo/4n3y;orchestrator
+primary;bawmprikfp4aclb;0pj/1mX.XjX.X/2loXxjxXo/3moyxxyo;owner|authority
+lead;54oe4f9b3m2np64;4tX/5sXjX/6ty/ssXj;supervisor|sub coordinator
+architect;5tjdzzasfgf2p59;5toj/6sojXo/7tyo/glxx5.x/ihx..x..x3.x/jiyy4.3y/ssjX;(?<!release )manager
+strategist;9p2jgfg73oayexr;2ooXo/3noXjXo/4my.y.y;strategy
+planner;loop2noyzox6p8y;5foXX.XXo/6foxxjxxo/7foyy.yyo;plan|roadmap|pm
+coder;3lj8lb5en7paf0f;7uXj/dvoXXo/evoXjo/fvoxjo/gvoxyo/hvoyyo/iuyy/jtj;
+designer;ks2p0aouwn6bp75;0ooy/1jo7Xo/2hoXX6xXo/3goX9xo/4hoy9xo/5jo8yo;design\\w*|ui|ux(?! critic)|pixel|artist
+documenter;c52l3zhunofuha7;0yXXo/1xXXxo/2wXXxo/3vXxxo/4uxxyo/5txyo/6tyo;docs?|readme|writer
+verifier;4fia7q70z8lwohm;6uoXXo/7uoXjo/8uoxjo/9uoyyo/avoy/rojX;verify|tester|qa|review|fact checker
+auditor;7dfgced3zjmmp3f;fhx8.x/glxx5.x/ihx..x..x3.x/jiyy4.3y;audit|forensics|inspector|skeptic|a11y
+breaker;j3cotroq3n2hp3f;0hoX9.Xo/1hoxX7.Xxo/2ioxX5.Xxo/3joxy5.yxo/4joy7.yo;fuzzer|red team|adversarial
+debugger;9z9i4sey1jppp3d;3so3Xo/4roxwGxo/5roxGGxo/6so3yo/7vojo/8woyo/rojX;debug\\w*|triage|bisect|bug
+security;5v4chn8hmlkcp58;1no3Xo/2moXXjXXo/3moxXjXxo/4noyxyo/5ooyo/roxX/soyj;sec|infosec|appsec|secops|guard
+perf;k83p6yp5zp6xbtr;1foXXo10.oXXo/2goxjXo6.oXjxo/3foXXyo6.oyXXo/4hoyXo4.oXyo/5ioyo4.oyo;performance|bench\\w*|profil\\w*|optim\\w*
+devops;3ioa3e6wpo4np81;1ko6Xo/2ioXXxxjxxXo/3hoX8xo/4foXX9yo/5eo9yo;sre|infra|ci|cd|deploy\\w*|release
+researcher;4epb0b7tnexnp74;6tXj/glxx4.jx/ihx..x..x3.x/jiyy4.3y;research|investigator|scout|explorer
+librarian;ehdmmylrtmoep84;8voXxo/9voxjo/glxx5.x/ihy..y..y3.y/jixx4.3x;curator|archivist
+briefer;5xzewvawvghrp67;evoXxo/fvoxjo/gvoyyo/huj/srXj;brief
+analyst;4d2cin8jjdbzp64;fo3Xj/go3G.x/inx3.x/jo3y;analytics|data|metrics
+secretary;j81p15o54o39p87;7voX.Xo/8voxjxo/9voy.yo/rojj;scribe|minutes
+chore;6steydaz6e5wp8x;5tj/6sXjX/7ty/8ux;janitor|hygiene|cleanup|steward
+editor;f70nclmgip4bn66;2xojj/3woXXo/4voXxo/5uoXxo/6toxxo/7soyyo/8syo;edit\\w*|copywriter|copy|proofread\\w*
+critic;kqyoybotrnofp3f;egXj10.jX/fhX10.X/glxx5.x/ihx..x..x3.x/jiyy4.3y;critique|ux critic
+synthesizer;egoltrjbzb0dp84;0ooXo/1kX..oXjXo..X/2jXjX.oyyo.XjX/3ky8.y;synth\\w*|distill\\w*|summar\\w*
+refinery;j9hp1noxznd4bsv;5ko3Xo.o3Xo/6joxjGxooxjGxo/7ko3yo.o3yo;merge|integrat\\w*`
 PX_SRC.split('\n').forEach(l => {
   const [r, p, a, al] = l.split(';')
   PX_R[r] = p
   PX_L[r] = _px(a)
-  if (al) PX_RE.push([r, new RegExp(`\\b(${r}|${al})\\b`)])
+  if (al) PX_RE.push([r, new RegExp(`\\b(${r === 'coordinator' ? '(?<!sub )coordinator' : r}|${al})\\b`)])
 })
 const getAvatarPalette = role => {
   if (_pc.has(role)) return _pc.get(role)
@@ -991,7 +1040,8 @@ const getAvatarPalette = role => {
     A: _r(m, 0.32),
     f: _r(m, 0.19),
     F: _r(_m(m, [255, 252, 240], 0.48), 0.36),
-    j: _r(jw)
+    j: _r(jw),
+    t: _r(_m(m, jw, 0.56))
   }
   for (const [k, K, d, v, hi, lo] of [
     ['b', 'B', 'd', h, 0.44, 0.4],
@@ -1005,9 +1055,12 @@ const getAvatarPalette = role => {
   return _pc.set(role, { bg: _r(m, 0.14), bd: _r(m, 0.36), aura: _r(m, 0.28), fg: _r(h), c }).get(role)
 }
 const normalizeAvatarRole = (explicit, roleProfile, name) => {
-  const r = String(explicit || '').toLowerCase().trim()
+  const r = String(explicit || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[_-]+/g, ' ')
   if (PX_R[r]) return r
-  const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase()
+  const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase().replace(/[_-]+/g, ' ')
   for (const [k, re] of PX_RE) if (re.test(combined)) return k
   return 'coder'
 }
@@ -1770,12 +1823,14 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
     loading: false,
     error: '',
     text: inlineText,
-    blobUrl: ''
+    blobUrl: '',
+    annotations: Array.isArray(att && att.annotations) ? att.annotations : []
   }))
 
   useEffect(() => {
     let cancelled = false
     let activeBlobUrl = ''
+    const initAnnotations = Array.isArray(att && att.annotations) ? att.annotations : []
 
     const commitBlob = b64 => {
       const url = decodeBase64ToBlobUrl(b64, attMime)
@@ -1790,7 +1845,7 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
 
     if (inlineB64 && isImage) {
       const url = commitBlob(inlineB64)
-      setState({ loading: false, error: url ? '' : 'decode_failed', text: '', blobUrl: url })
+      setState({ loading: false, error: url ? '' : 'decode_failed', text: '', blobUrl: url, annotations: initAnnotations })
       return () => {
         cancelled = true
         if (activeBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
@@ -1799,13 +1854,13 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
       }
     }
 
-    if (!isImage && inlineText) {
-      setState({ loading: false, error: '', text: inlineText, blobUrl: '' })
+    if (!isImage && inlineText && (!artId || !shouldLoad || initAnnotations.length > 0)) {
+      setState({ loading: false, error: '', text: inlineText, blobUrl: '', annotations: initAnnotations })
       return undefined
     }
 
     if (!shouldLoad || (!sha && !artId) || !restFn) {
-      setState({ loading: false, error: '', text: inlineText, blobUrl: '' })
+      setState({ loading: false, error: '', text: inlineText, blobUrl: '', annotations: initAnnotations })
       return undefined
     }
 
@@ -1819,20 +1874,33 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
       .then(res => {
         if (cancelled) return
         if (!res || res.ok === false) {
-          setState({ loading: false, error: String((res && res.error) || 'unavailable'), text: '', blobUrl: '' })
+          setState({
+            loading: false,
+            error: inlineText ? '' : String((res && res.error) || 'unavailable'),
+            text: inlineText,
+            blobUrl: '',
+            annotations: initAnnotations
+          })
           return
         }
-        const rawText = typeof res.text === 'string' ? res.text : typeof res.body === 'string' ? res.body : ''
+        const rawText = typeof res.text === 'string' ? res.text : typeof res.body === 'string' ? res.body : inlineText
+        const nextAnnotations = Array.isArray(res.annotations) ? res.annotations : initAnnotations
         if (isImage && res.data_b64) {
           const url = commitBlob(res.data_b64)
-          setState({ loading: false, error: url ? '' : 'decode_failed', text: rawText, blobUrl: url })
+          setState({ loading: false, error: url ? '' : 'decode_failed', text: rawText, blobUrl: url, annotations: nextAnnotations })
           return
         }
-        setState({ loading: false, error: '', text: rawText, blobUrl: '' })
+        setState({ loading: false, error: '', text: rawText, blobUrl: '', annotations: nextAnnotations })
       })
       .catch(err => {
         if (cancelled) return
-        setState({ loading: false, error: String((err && err.message) || 'unavailable'), text: '', blobUrl: '' })
+        setState({
+          loading: false,
+          error: inlineText ? '' : String((err && err.message) || 'unavailable'),
+          text: inlineText,
+          blobUrl: '',
+          annotations: initAnnotations
+        })
       })
 
     return () => {
@@ -1841,7 +1909,7 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
         URL.revokeObjectURL(activeBlobUrl)
       }
     }
-  }, [shouldLoad, isImage, inlineText, inlineB64, sha, artId, attName, attMime, scopeId, restFn])
+  }, [shouldLoad, isImage, inlineText, inlineB64, sha, artId, attName, attMime, scopeId, restFn, att])
 
   return state
 }
@@ -1943,6 +2011,32 @@ const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, scopeId, att
         },
         'hd'
       ),
+      content.annotations && content.annotations.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-annotations',
+              children: [
+                jsx('span', { className: 'hsw-section-label-inline', children: t('files.annotations') }, 'lbl'),
+                ...content.annotations.map((ann, idx) =>
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-ann-row',
+                      children: [
+                        ann && ann.line != null ? jsx('span', { className: 'hsw-chip hsw-mono', children: `L${ann.line}` }, 'ln') : null,
+                        ann && ann.author ? jsx('span', { className: 'hsw-muted hsw-mono', children: `@${cleanHandle(ann.author)}` }, 'au') : null,
+                        jsx('span', { children: cleanUiText(typeof ann === 'string' ? ann : (ann && (ann.note || ann.text || ann.message)) || '') }, 'tx')
+                      ]
+                    },
+                    `ann-${idx}`
+                  )
+                )
+              ]
+            },
+            'ann'
+          )
+        : null,
       content.loading
         ? jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.loading') }, 'ld')
         : content.error
@@ -3477,8 +3571,10 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
     let closed = false
     let wsOpened = false
     let wsFrameSeen = false
+    let wsFailCount = 0
     let roomReady = false
     let fallbackProbe = null
+    let fallbackPollTimer = null
     let stream = null
     let fallbackTimer = null
 
@@ -3486,6 +3582,10 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
       if (fallbackProbe) {
         clearTimeout(fallbackProbe)
         fallbackProbe = null
+      }
+      if (fallbackPollTimer) {
+        clearInterval(fallbackPollTimer)
+        fallbackPollTimer = null
       }
       if (stream) {
         try {
@@ -3497,11 +3597,22 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
       }
     }
 
+    const startHttpPollFallback = () => {
+      if (closed || fallbackPollTimer || wsFrameSeen) return
+      fallbackPollTimer = setInterval(() => {
+        if (!closed && !wsFrameSeen && onHintRef.current) onHintRef.current(null)
+      }, 3500)
+    }
+
     const isHttpOrigin = () =>
       typeof window !== 'undefined' && /^https?:$/i.test(String((window.location && window.location.protocol) || ''))
 
     const startFallbackSse = () => {
-      if (closed || stream || typeof EventSource === 'undefined' || !isHttpOrigin()) return
+      if (closed || stream) return
+      if (typeof EventSource === 'undefined' || !isHttpOrigin()) {
+        startHttpPollFallback()
+        return
+      }
       try {
         stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}`)
         const bump = ev => {
@@ -3530,12 +3641,14 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
           if (!closed && !wsFrameSeen) {
             setLive(false)
             setTransport('poll')
+            startHttpPollFallback()
           }
         }
       } catch {
         if (!wsFrameSeen) {
           setLive(false)
           setTransport('poll')
+          startHttpPollFallback()
         }
       }
     }
@@ -3572,12 +3685,25 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
       try {
         dispose = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}`, msg => {
           if (closed || !msg || typeof msg !== 'object') return
-          if (msg.type === 'error') {
+          if (msg.type === 'error' || msg.type === 'close') {
+            wsFailCount += 1
             roomReady = false
             setLive(false)
-            if (!wsOpened) startFallbackSse()
+            if (!wsOpened || wsFailCount >= 5) {
+              wsFrameSeen = false
+              startFallbackSse()
+            }
+            if (wsFailCount >= 5 && typeof dispose === 'function') {
+              try {
+                dispose()
+              } catch {
+                /* already closed */
+              }
+              dispose = null
+            }
             return
           }
+          wsFailCount = 0
           wsOpened = true
           wsFrameSeen = true
           closeFallbackSse()
@@ -3974,7 +4100,7 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
 
 // ── panel chrome & scope selector ──────────────────────────────────────────
 
-const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null }) {
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
@@ -3990,12 +4116,21 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
 
   const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
   const membersCnt = Number(counts.members) || (data.members || []).length || 0
+  const filesCnt = useMemo(() => {
+    const f = data.files
+    if (f && Number.isFinite(Number((f.counts || {}).all))) return Number(f.counts.all)
+    if (f && Array.isArray(f.items)) return f.items.length
+    if (f && Array.isArray(f.all)) return f.all.length
+    return normalizeFilesData(data).all.length
+  }, [data])
   const boardOrigin = useZeroOrigin(boardCnt)
   const membersOrigin = useZeroOrigin(membersCnt)
+  const filesOrigin = useZeroOrigin(filesCnt)
 
   const tabCount = name => {
     if (name === 'board') return boardCnt
     if (name === 'members') return membersCnt
+    if (name === 'files') return filesCnt
     return 0
   }
 
@@ -4023,6 +4158,37 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
               },
               'live'
             ),
+            onOpenPalette
+              ? jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-head-btn hsw-head-tool-btn',
+                    onClick: onOpenPalette,
+                    title: t('panel.paletteHint'),
+                    'aria-label': t('panel.paletteHint'),
+                    children: [
+                      jsx('span', { className: 'hsw-head-tool-lbl', children: t('panel.paletteBtn') }, 'lbl'),
+                      jsx('kbd', { className: 'hsw-kbd', children: '⌘K' }, 'kbd')
+                    ]
+                  },
+                  'palette'
+                )
+              : null,
+            onExportBundle
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-head-btn hsw-head-tool-btn hsw-export-btn',
+                    onClick: onExportBundle,
+                    title: t('panel.exportHint'),
+                    'aria-label': t('panel.exportHint'),
+                    children: t('panel.exportBtn')
+                  },
+                  'export'
+                )
+              : null,
             jsx(
               'button',
               {
@@ -4060,7 +4226,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose }) {
           'aria-label': t('panel.tabs'),
           children: TABS.map(name => {
             const cnt = tabCount(name)
-            const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : null
+            const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
             return jsx(
               'button',
               {
@@ -4188,7 +4354,7 @@ function Breadcrumbs({ t, data, onSelectScope }) {
                           'span',
                           {
                             className: 'hsw-crumb-iter',
-                            children: `[iter ${Number(s.attempt) || 1}/${Number(s.max_attempts) || 1}]`
+                            children: t('scope.tryCount', Number(s.attempt) || 1, Number(s.max_attempts) || 1)
                           },
                           'iter'
                         )
@@ -4529,12 +4695,103 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
   })
 })
 
-function WorkstreamDetail({ t, ctx, scopeId, data, workstream, onBack, onSelectScope, onFilterBoard = null, onFilterMembers = null }) {
+function WorkstreamDetail({
+  t,
+  ctx,
+  scopeId,
+  data,
+  workstream,
+  onBack,
+  onSelectScope,
+  onFilterBoard = null,
+  onFilterMembers = null,
+  onSelectMember = null,
+  onOpenFiles = null
+}) {
   const [showRawEvidence, setShowRawEvidence] = useState(false)
   const [showAllDeliv, setShowAllDeliv] = useState(false)
   const [showAllEv, setShowAllEv] = useState(false)
+  const [openArtKey, setOpenArtKey] = useState('')
   const allSteps = data.steps || []
+  const members = data.members || []
   const stepIdSet = new Set((workstream.step_ids || []).map(Number))
+  const resolveProducerSession = art => {
+    if (!art) return ''
+    if (art.producer_session) return String(art.producer_session)
+    const target = cleanHandle(art.producer_label || '').toLowerCase()
+    if (!target) return ''
+    const hit = members.find(m => cleanHandle(m.name || m.role || '').toLowerCase() === target)
+    return hit && hit.session ? String(hit.session) : ''
+  }
+  const renderArtifactRow = (a, idx, prefix) => {
+    const key = `${prefix}-${a.id || a.artifact_id || a.sha256 || a.name || idx}`
+    const att = { ...a, artifact_id: a.artifact_id || a.id, kind: a.kind || a.type }
+    const artScope = a.scope_id || workstream.scope_id || (scopeId === 'all' ? '' : scopeId || '')
+    const canPreview = Boolean(att.sha256 || att.data_b64 || att.text || att.body || att.mime || att.mime_type || att.artifact_id)
+    const isOpen = openArtKey === key
+    const prodSession = resolveProducerSession(a)
+    return jsxs(
+      'div',
+      {
+        className: 'hsw-deliv-row',
+        children: [
+          jsxs(
+            'div',
+            {
+              className: 'hsw-task-row',
+              children: [
+                jsx('span', { className: 'hsw-chip', children: friendlyArtifactType(t, a.type || a.kind) }, 'tp'),
+                isRasterImageAttachment(att)
+                  ? jsx(AttachmentThumb, { t, ctx, scopeId: artScope, att }, 'th')
+                  : jsx(
+                      FileChip,
+                      {
+                        t,
+                        ctx,
+                        scopeId: artScope,
+                        att,
+                        expanded: isOpen,
+                        onToggle: canPreview ? () => setOpenArtKey(cur => (cur === key ? '' : key)) : undefined
+                      },
+                      'fc'
+                    ),
+                jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                a.producer_label
+                  ? prodSession && onSelectMember
+                    ? jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-link hsw-mono',
+                          onClick: () => onSelectMember(prodSession),
+                          children: `@${cleanHandle(a.producer_label)}`
+                        },
+                        'pr'
+                      )
+                    : jsx('span', { className: 'hsw-muted', children: `@${cleanHandle(a.producer_label)}` }, 'pr')
+                  : null
+              ]
+            },
+            'top'
+          ),
+          isOpen && canPreview
+            ? jsx(
+                FilePreviewDrawer,
+                {
+                  t,
+                  ctx,
+                  scopeId: artScope,
+                  att,
+                  onClose: () => setOpenArtKey('')
+                },
+                'prev'
+              )
+            : null
+        ]
+      },
+      key
+    )
+  }
   const scopedSteps = stepIdSet.size
     ? allSteps.filter(s => stepIdSet.has(Number(s.id || s.step_id)))
     : workstream.scope_id
@@ -4719,7 +4976,7 @@ function WorkstreamDetail({ t, ctx, scopeId, data, workstream, onBack, onSelectS
                       children: [
                         jsx(StateDot, { m: s }, 'dot'),
                         jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }, 'nm'),
-                        s.role_profile ? jsx('span', { className: 'hsw-chip', children: s.role_profile }, 'rp') : null,
+                        s.role_profile ? jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(s.role_profile) }, 'rp') : null,
                         s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }, 'att') : null,
                         sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }, 'frz') : null,
                         jsx('span', { className: 'hsw-spacer' }, 'sp'),
@@ -4759,25 +5016,32 @@ function WorkstreamDetail({ t, ctx, scopeId, data, workstream, onBack, onSelectS
                           metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:deliv`
                         },
                         'cnt'
-                      )
+                      ),
+                      onOpenFiles
+                        ? jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-link hsw-ws-files-link',
+                              onClick: onOpenFiles,
+                              children: t('overview.openFiles')
+                            },
+                            'files-jmp'
+                          )
+                        : null
                     ]
                   },
                   'lbl'
                 ),
-                ...(showAllDeliv ? deliverables : deliverables.slice(0, 12)).map(a =>
-                  jsxs(
-                    'div',
-                    {
-                      className: 'hsw-task-row',
-                      children: [
-                        jsx('span', { className: 'hsw-chip', children: String(a.type || 'artifact') }, 'tp'),
-                        jsx('span', { className: 'hsw-task-name', children: String(a.name || '') }, 'nm'),
-                        jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                        a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }, 'pr') : null
-                      ]
-                    },
-                    `art-${a.id || a.name}`
-                  )
+                jsx(
+                  'div',
+                  {
+                    className: 'hsw-deliv-list',
+                    children: (showAllDeliv ? deliverables : deliverables.slice(0, 12)).map((a, idx) =>
+                      renderArtifactRow(a, idx, 'art')
+                    )
+                  },
+                  'list'
                 ),
                 deliverables.length > 12
                   ? jsx(
@@ -4789,23 +5053,6 @@ function WorkstreamDetail({ t, ctx, scopeId, data, workstream, onBack, onSelectS
                         children: showAllDeliv ? t('lane.collapse') : t('attachments.showAll', deliverables.length)
                       },
                       'more-deliv'
-                    )
-                  : null,
-                deliverables.some(a => a && (a.sha256 || a.data_b64 || a.text || a.body || a.mime || a.mime_type || a.id))
-                  ? jsx(
-                      AttachmentStrip,
-                      {
-                        t,
-                        ctx,
-                        scopeId: workstream.scope_id || (scopeId === 'all' ? '' : scopeId || ''),
-                        attachments: (showAllDeliv ? deliverables : deliverables.slice(0, 12)).map(a => ({
-                          ...a,
-                          artifact_id: a.artifact_id || a.id,
-                          kind: a.kind || a.type
-                        })),
-                        maxInitial: deliverables.length + 1
-                      },
-                      'deliv-strip'
                     )
                   : null
               ]
@@ -4854,19 +5101,15 @@ function WorkstreamDetail({ t, ctx, scopeId, data, workstream, onBack, onSelectS
                       {
                         className: 'hsw-accordion-body',
                         children: [
-                          ...(showAllEv ? rawEvidence : rawEvidence.slice(0, 20)).map(a =>
-                            jsxs(
-                              'div',
-                              {
-                                className: 'hsw-task-row',
-                                children: [
-                                  jsx('span', { className: 'hsw-mono hsw-muted', children: a.name }, 'nm'),
-                                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                                  a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }, 'pr') : null
-                                ]
-                              },
-                              `ev-${a.id || a.name}`
-                            )
+                          jsx(
+                            'div',
+                            {
+                              className: 'hsw-deliv-list',
+                              children: (showAllEv ? rawEvidence : rawEvidence.slice(0, 20)).map((a, idx) =>
+                                renderArtifactRow(a, idx, 'ev')
+                              )
+                            },
+                            'list'
                           ),
                           rawEvidence.length > 20
                             ? jsx(
@@ -4878,23 +5121,6 @@ function WorkstreamDetail({ t, ctx, scopeId, data, workstream, onBack, onSelectS
                                   children: showAllEv ? t('lane.collapse') : t('attachments.showAll', rawEvidence.length)
                                 },
                                 'more-ev'
-                              )
-                            : null,
-                          rawEvidence.some(a => a && (a.sha256 || a.data_b64 || a.text || a.body || a.mime || a.mime_type || a.id))
-                            ? jsx(
-                                AttachmentStrip,
-                                {
-                                  t,
-                                  ctx,
-                                  scopeId: workstream.scope_id || (scopeId === 'all' ? '' : scopeId || ''),
-                                  attachments: (showAllEv ? rawEvidence : rawEvidence.slice(0, 20)).map(a => ({
-                                    ...a,
-                                    artifact_id: a.artifact_id || a.id,
-                                    kind: a.kind || a.type
-                                  })),
-                                  maxInitial: rawEvidence.length + 1
-                                },
-                                'ev-strip'
                               )
                             : null
                         ]
@@ -5204,7 +5430,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
         RoleAvatar,
         {
           role: normalizeAvatarRole(tm.avatar_role, tm.role_profile, name),
-          size: 32,
+          size: 46,
           retired,
           state: tm.display_state || tm.state || '',
           activityKind: (tm.live_activity && tm.live_activity.kind) || '',
@@ -5225,7 +5451,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
                   jsx('span', { className: 'hsw-team-name', children: name }, 'name'),
                   tm.state || tm.display_state ? jsx(StateDot, { m: tm }, 'dot') : null,
                   parked && !liveAct
-                    ? jsx('span', { className: 'hsw-parked-chip', title: t('members.parkedHint'), children: t('overview.parkedZero') }, 'pk')
+                    ? jsx('span', { className: 'hsw-parked-chip', title: t('members.parkedHint'), children: t('members.parkedBadge') }, 'pk')
                     : null,
                   waitClean
                     ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', waitClean) }, 'wo')
@@ -5296,6 +5522,573 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
   })
 })
 
+const isWatchdogEscalation = esc =>
+  Boolean(
+    esc &&
+      (/watchdog\s*pause/i.test(String(esc.summary || '')) ||
+        /watchdog\s*pause/i.test(String(esc.body || '')) ||
+        String(esc.kind || '').toLowerCase() === 'watchdog_pause' ||
+        esc.is_watchdog)
+  )
+
+const isCheckFileEntry = item => {
+  const kind = String((item && item.kind) || '').toLowerCase()
+  const type = String((item && item.type) || '').toLowerCase()
+  const name = String((item && (item.name || item.path)) || '').toLowerCase()
+  if (
+    type === 'evidence' ||
+    kind === 'evidence' ||
+    kind === 'verdict' ||
+    kind === 'check' ||
+    kind === 'test' ||
+    kind === 'log' ||
+    kind === 'stdout' ||
+    kind === 'stderr'
+  ) {
+    return true
+  }
+  return /\.(log)$/i.test(name)
+}
+
+function normalizeFilesData(data) {
+  const d = data || {}
+  const serverFiles = d.files && typeof d.files === 'object' ? d.files : null
+  const overview = d.overview || {}
+  const claimsSummary = overview.claims_summary || {}
+  const rawPool = []
+  const serverList = serverFiles
+    ? Array.isArray(serverFiles.items)
+      ? serverFiles.items
+      : Array.isArray(serverFiles.all)
+        ? serverFiles.all
+        : null
+    : null
+  if (serverList) {
+    rawPool.push(...serverList)
+  } else {
+    if (Array.isArray(d.artifacts)) rawPool.push(...d.artifacts)
+    if (Array.isArray(claimsSummary.deliverables)) rawPool.push(...claimsSummary.deliverables)
+    for (const m of Array.isArray(d.messages) ? d.messages : []) {
+      if (!m || !Array.isArray(m.attachments)) continue
+      for (const att of m.attachments) {
+        if (!att || typeof att !== 'object') continue
+        rawPool.push({
+          ...att,
+          board_seq: m.board_seq ?? m.seq,
+          producer_label: att.producer_label || m.sender_label || m.sender_name || '',
+          producer_session: att.producer_session || m.sender_session || '',
+          scope_id: att.scope_id || m.scope_id || '',
+          scope_label: att.scope_label || m.scope_label || ''
+        })
+      }
+    }
+  }
+
+  const byKey = new Map()
+  for (const item of rawPool) {
+    if (!item || typeof item !== 'object') continue
+    const attId = item.artifact_id || item.id || ''
+    const sha = String(item.sha256 || '').trim()
+    const nm = String(item.name || item.path || attId || '').trim()
+    if (!nm && !sha && !attId) continue
+    const key = sha ? `sha:${sha}` : attId ? `id:${attId}` : `nm:${nm}:${item.producer_session || item.producer_label || ''}`
+    const prev = byKey.get(key)
+    byKey.set(key, prev ? { ...prev, ...item } : item)
+  }
+
+  const all = [...byKey.values()].map(item => ({
+    ...item,
+    artifact_id: item.artifact_id || item.id,
+    kind: item.kind || item.type || (isRasterImageAttachment(item) ? 'image' : 'file')
+  }))
+  const images = (serverFiles && Array.isArray(serverFiles.images) ? serverFiles.images : null) || all.filter(isRasterImageAttachment)
+  const checks = (serverFiles && Array.isArray(serverFiles.checks) ? serverFiles.checks : null) || all.filter(it => !isRasterImageAttachment(it) && isCheckFileEntry(it))
+  const diffs = (serverFiles && Array.isArray(serverFiles.diffs) ? serverFiles.diffs : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it))
+  const locks = (serverFiles && Array.isArray(serverFiles.locks) ? serverFiles.locks : null) || (claimsSummary.active || d.claims || [])
+  return { all, images, diffs, checks, locks }
+}
+
+function normalizeBlackboardData(data) {
+  const d = data || {}
+  const bb = d.blackboard && typeof d.blackboard === 'object' ? d.blackboard : null
+  const awaiting = d.awaiting || {}
+  const overview = d.overview || {}
+  const closed = Boolean((d.status || {}).closed)
+
+  const rawOpen = bb && Array.isArray(bb.open_decisions)
+    ? bb.open_decisions
+    : closed
+      ? []
+      : [
+          ...(Array.isArray(awaiting.human_escalations) ? awaiting.human_escalations : []),
+          ...(Array.isArray(awaiting.internal_escalations) ? awaiting.internal_escalations : [])
+        ]
+  const rawResolved = bb && Array.isArray(bb.resolved_decisions)
+    ? bb.resolved_decisions
+    : (Array.isArray(awaiting.escalations_resolved) ? awaiting.escalations_resolved.filter(e => e && e.resolved) : [])
+
+  const dedup = list => {
+    const seen = new Set()
+    const out = []
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      const k = String(item.seq ?? item.id ?? item.key ?? JSON.stringify(item))
+      if (seen.has(k)) continue
+      seen.add(k)
+      out.push(item)
+    }
+    return out
+  }
+
+  const anchor = overview.vision_anchor || (d.active_scope || {}).vision_anchor
+  const fallbackFacts = []
+  if (anchor && (anchor.title || anchor.anchor)) {
+    fallbackFacts.push({
+      id: 'vision-anchor',
+      title: anchor.title || anchor.anchor,
+      body: anchor.summary || anchor.body || '',
+      kind: 'contract',
+      owner_label: anchor.owner_label || 'coordinator'
+    })
+  }
+  const fallbackReviews = []
+  for (const m of Array.isArray(d.messages) ? d.messages : []) {
+    if (!m) continue
+    const kind = String(m.kind || '').toLowerCase()
+    if (kind === 'verdict' || kind === 'verdict_pass' || kind === 'verdict_fail') {
+      fallbackReviews.push({
+        seq: m.board_seq ?? m.seq,
+        kind,
+        sender_label: m.sender_label || m.sender_name || '',
+        summary: clipText(m.body || '', 120)
+      })
+    } else if (kind === 'fact' || kind === 'contract') {
+      fallbackFacts.push({
+        seq: m.board_seq ?? m.seq,
+        kind,
+        sender_label: m.sender_label || m.sender_name || '',
+        summary: clipText(m.body || '', 120)
+      })
+    }
+  }
+
+  const rawBbChecks = bb
+    ? Array.isArray(bb.checks)
+      ? bb.checks
+      : bb.checks && Array.isArray(bb.checks.items)
+        ? bb.checks.items
+        : []
+    : []
+  const rawBbReviews = bb && Array.isArray(bb.reviews)
+    ? bb.reviews.map(rv => ({
+        ...rv,
+        kind: rv.kind || 'review',
+        title: rv.title || (rv.artifact_ref ? `Review: ${shortPath(rv.artifact_ref)}` : `Review #${rv.id || ''}`.trim()),
+        summary:
+          rv.summary ||
+          `${rv.state || 'open'} · round ${rv.round || 1}/${rv.max_rounds || 2} · ${Number(rv.votes_count) || 0} votes${rv.blind && rv.state === 'open' ? ' (sealed)' : ''}`
+      }))
+    : []
+
+  const facts = dedup([
+    ...(bb && Array.isArray(bb.facts) ? bb.facts : []),
+    ...(bb && Array.isArray(bb.contracts) ? bb.contracts : []),
+    ...(bb ? [] : fallbackFacts)
+  ])
+  const checks = dedup([
+    ...rawBbChecks,
+    ...rawBbReviews,
+    ...(bb
+      ? []
+      : [
+          ...fallbackReviews,
+          ...((d.artifacts || []).filter(isCheckFileEntry).map(a => ({
+            id: a.id || a.artifact_id || a.name,
+            name: a.name,
+            summary: a.summary || '',
+            sender_label: a.producer_label || '',
+            kind: a.type || a.kind || 'check'
+          })))
+        ])
+  ])
+
+  return {
+    open: dedup(rawOpen),
+    resolved: dedup(rawResolved),
+    facts,
+    checks
+  }
+}
+
+function exportSwarmBundle(data, telemetry) {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof document === 'undefined') {
+    return false
+  }
+  const d = data || {}
+  const swarm = d.root_swarm || d.swarm || {}
+  const payload = {
+    version: '12.0.0',
+    exported_at: new Date().toISOString(),
+    swarm,
+    active_scope: d.active_scope || null,
+    status: d.status || null,
+    overview: d.overview || null,
+    members: d.members || [],
+    steps: d.steps || [],
+    files: d.files || normalizeFilesData(d),
+    blackboard: d.blackboard || normalizeBlackboardData(d),
+    messages: d.messages || [],
+    telemetry: telemetry || null
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  try {
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `hermes-swarm-${String(swarm.short || 'bundle').replace(/[^a-z0-9_-]+/gi, '-')}.json`
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+  return true
+}
+
+const BlackboardPanel = memo(function BlackboardPanel({
+  t,
+  ctx,
+  data,
+  escHandled = {},
+  escSending = null,
+  escReplySeq = null,
+  escReplyDraft = '',
+  onSetReplySeq,
+  onSetReplyDraft,
+  onSubmitDecision,
+  onSubmitWatchdog,
+  onOpenBoardSeq,
+  onSelectMember,
+  onOpenBoardDecisions
+}) {
+  const bb = useMemo(() => normalizeBlackboardData(data), [data])
+  const totalCount = bb.open.length + bb.resolved.length + bb.facts.length + bb.checks.length
+  const [section, setSection] = useState(() => (bb.open.length ? 'open' : bb.facts.length ? 'facts' : bb.checks.length ? 'checks' : 'resolved'))
+  const [showAll, setShowAll] = useState(false)
+
+  useEffect(() => {
+    const counts = { open: bb.open.length, resolved: bb.resolved.length, facts: bb.facts.length, checks: bb.checks.length }
+    if ((counts[section] || 0) === 0 && totalCount > 0) {
+      const next = ['open', 'facts', 'checks', 'resolved'].find(k => counts[k] > 0)
+      if (next) setSection(next)
+    }
+  }, [bb.open.length, bb.resolved.length, bb.facts.length, bb.checks.length, totalCount, section])
+
+  const openOrigin = useZeroOrigin(bb.open.length)
+
+  if (totalCount === 0) return null
+
+  const items = bb[section] || []
+  const shown = showAll ? items : items.slice(0, 6)
+  const members = data.members || []
+
+  const jumpToSender = row => {
+    if (!onSelectMember || !row) return
+    if (row.sender_session || row.author_session) {
+      onSelectMember(row.sender_session || row.author_session)
+      return
+    }
+    const target = cleanHandle(row.sender_label || row.author_label || row.owner_label || row.producer_label || '').toLowerCase()
+    if (!target) return
+    const hit = members.find(m => cleanHandle(m.name || m.role || '').toLowerCase() === target)
+    if (hit && hit.session) onSelectMember(hit.session)
+  }
+
+  return jsxs('section', {
+    className: 'hsw-card hsw-bb-card',
+    'aria-label': t('blackboard.title'),
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-bb-head',
+          children: [
+            jsx('span', { className: 'hsw-section-label-inline', children: t('blackboard.title') }, 'lbl'),
+            bb.open.length > 0
+              ? jsx(
+                  AbsorbMetric,
+                  {
+                    rawValue: bb.open.length,
+                    format: v => String(Math.round(v)),
+                    deltaFormat: d => Math.round(d),
+                    tone: 'wait',
+                    gainTone: 'attention',
+                    dropTone: 'activated',
+                    bidirectional: true,
+                    placement: 'compact',
+                    animateFrom: openOrigin,
+                    metricKey: scopeMetricKey(data, 'bb-open'),
+                    className: 'hsw-pill'
+                  },
+                  'cnt'
+                )
+              : null,
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            onOpenBoardDecisions
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link',
+                    onClick: onOpenBoardDecisions,
+                    children: t('blackboard.viewAll')
+                  },
+                  'all'
+                )
+              : null
+          ]
+        },
+        'hd'
+      ),
+      jsx(
+        'div',
+        {
+          className: 'hsw-seg hsw-bb-tabs',
+          role: 'tablist',
+          'aria-label': t('blackboard.title'),
+          children: [
+            { id: 'open', label: t('blackboard.tabOpen'), count: bb.open.length },
+            { id: 'resolved', label: t('blackboard.tabResolved'), count: bb.resolved.length },
+            { id: 'facts', label: t('blackboard.tabFacts'), count: bb.facts.length },
+            { id: 'checks', label: t('blackboard.tabChecks'), count: bb.checks.length }
+          ].map(tb =>
+            jsxs(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                'aria-selected': section === tb.id,
+                className: cn('hsw-seg-btn', section === tb.id && 'is-on'),
+                onClick: () => {
+                  setSection(tb.id)
+                  setShowAll(false)
+                },
+                children: [
+                  jsx('span', { children: tb.label }, 't'),
+                  tb.count > 0 ? jsx('span', { className: 'hsw-mono hsw-dim', children: ` ${tb.count}` }, 'c') : null
+                ]
+              },
+              tb.id
+            )
+          )
+        },
+        'tabs'
+      ),
+      shown.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-bb-list',
+              children: [
+                ...shown.map((item, idx) => {
+                  const seq = Number(item.seq || item.evidence_ref || item.board_seq || 0)
+                  const handled = seq ? escHandled[seq] : ''
+                  const sending = seq && escSending === seq
+                  const replyOpen = seq && escReplySeq === seq
+                  const who = cleanHandle(item.sender_label || item.author_label || item.owner_label || item.producer_label || item.author || '')
+                  const headTitle = cleanUiText(item.title || item.key || item.name || '')
+                  const rawVal =
+                    item.summary ??
+                    item.statement ??
+                    (item.value !== undefined && item.value !== null
+                      ? typeof item.value === 'object'
+                        ? JSON.stringify(item.value)
+                        : String(item.value)
+                      : null) ??
+                    item.body ??
+                    item.cmd ??
+                    ''
+                  const detailTxt = cleanUiText(rawVal)
+                  const showTitle = Boolean(headTitle && headTitle !== detailTxt)
+                  const body = detailTxt || headTitle
+                  const stLower = String(item.status || item.state || '').toLowerCase()
+                  const isVerified = Boolean(item.verified || stLower === 'verified' || stLower === 'passed' || stLower === 'converged')
+                  const showActions = section === 'open' && seq > 0 && ctx
+                  return jsxs(
+                    'div',
+                    {
+                      className: 'hsw-bb-row',
+                      children: [
+                        jsxs(
+                          'div',
+                          {
+                            className: 'hsw-bb-row-top',
+                            children: [
+                              seq > 0
+                                ? jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-esc-chip hsw-mono',
+                                      onClick: () => onOpenBoardSeq && onOpenBoardSeq(seq),
+                                      children: `#${seq}`
+                                    },
+                                    'seq'
+                                  )
+                                : null,
+                              item.kind
+                                ? jsx('span', { className: 'hsw-chip', children: friendlyArtifactType(t, item.kind) }, 'kd')
+                                : null,
+                              isVerified
+                                ? jsx('span', { className: 'hsw-chip is-kind-verdict', 'aria-label': 'Verified', children: '✓' }, 'ver')
+                                : null,
+                              who
+                                ? jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-link hsw-mono',
+                                      onClick: () => jumpToSender(item),
+                                      children: `@${who}`
+                                    },
+                                    'who'
+                                  )
+                                : null,
+                              showTitle ? jsx('strong', { className: 'hsw-bb-title', children: headTitle }, 'ttl') : null,
+                              body ? jsx('span', { className: 'hsw-bb-text', children: body }, 'txt') : null
+                            ]
+                          },
+                          'top'
+                        ),
+                        showActions
+                          ? jsxs(
+                              'div',
+                              {
+                                className: 'hsw-esc-actions',
+                                children: [
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
+                                      disabled: Boolean(handled || sending),
+                                      onClick: () => onSubmitDecision(item, t('overview.approveBody', seq), 'approved'),
+                                      children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
+                                    },
+                                    'app'
+                                  ),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn', replyOpen && 'is-open', handled === 'replied' && 'is-done'),
+                                      disabled: Boolean(handled || sending),
+                                      onClick: () => {
+                                        onSetReplySeq(cur => (cur === seq ? null : seq))
+                                        onSetReplyDraft('')
+                                      },
+                                      children: handled === 'replied' ? t('overview.replied') : t('feed.reply')
+                                    },
+                                    'rep'
+                                  ),
+                                  isWatchdogEscalation(item)
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: cn('hsw-esc-btn is-dismiss', handled === 'dismissed' && 'is-done'),
+                                          disabled: Boolean(handled || sending),
+                                          onClick: () => onSubmitWatchdog(item, 'dismiss_watchdog', 'dismissed'),
+                                          children: handled === 'dismissed' ? t('overview.dismissed') : t('overview.dismissWatchdog')
+                                        },
+                                        'wd-dismiss'
+                                      )
+                                    : null,
+                                  isWatchdogEscalation(item)
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: cn('hsw-esc-btn is-cancel', handled === 'cancelled' && 'is-done'),
+                                          disabled: Boolean(handled || sending),
+                                          onClick: () => onSubmitWatchdog(item, 'cancel_scope', 'cancelled'),
+                                          children: handled === 'cancelled' ? t('overview.cancelled') : t('overview.cancelSwarm')
+                                        },
+                                        'wd-cancel'
+                                      )
+                                    : null
+                                ]
+                              },
+                              'acts'
+                            )
+                          : null,
+                        showActions && replyOpen && !handled
+                          ? jsxs(
+                              'div',
+                              {
+                                className: 'hsw-esc-reply-row',
+                                children: [
+                                  jsx(
+                                    'input',
+                                    {
+                                      type: 'text',
+                                      className: 'hsw-say-input',
+                                      value: escReplyDraft,
+                                      placeholder: t('overview.replyPlaceholder', seq),
+                                      'aria-label': t('overview.replyPlaceholder', seq),
+                                      onChange: ev => onSetReplyDraft(ev.target.value),
+                                      onKeyDown: ev => {
+                                        if (ev.key === 'Enter' && escReplyDraft.trim()) {
+                                          ev.preventDefault()
+                                          onSubmitDecision(item, escReplyDraft, 'replied')
+                                        }
+                                      }
+                                    },
+                                    'inp'
+                                  ),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-say-send',
+                                      disabled: Boolean(sending || !escReplyDraft.trim()),
+                                      onClick: () => onSubmitDecision(item, escReplyDraft, 'replied'),
+                                      children: t('say.send')
+                                    },
+                                    'snd'
+                                  )
+                                ]
+                              },
+                              'rrow'
+                            )
+                          : null
+                      ]
+                    },
+                    `bb-${section}-${item.seq || item.id || idx}`
+                  )
+                }),
+                items.length > 6
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-link',
+                        onClick: () => setShowAll(v => !v),
+                        children: showAll ? t('lane.collapse') : t('attachments.showAll', items.length)
+                      },
+                      'more'
+                    )
+                  : null
+              ]
+            },
+            'list'
+          )
+        : jsx('div', { className: 'hsw-bb-empty hsw-dim', children: t('blackboard.empty') }, 'emp')
+    ]
+  })
+})
+
 const Overview = memo(function Overview({
   t,
   ctx,
@@ -5310,6 +6103,7 @@ const Overview = memo(function Overview({
   onOpenBoardSeq,
   onFilterBoard = null,
   onFilterMembers = null,
+  onOpenFiles = null,
   onMutate
 }) {
   const [tasksOpen, setTasksOpen] = useState(false)
@@ -5380,18 +6174,11 @@ const Overview = memo(function Overview({
       onBack: () => onSelectWorkstream(null),
       onSelectScope,
       onFilterBoard,
-      onFilterMembers
+      onFilterMembers,
+      onSelectMember,
+      onOpenFiles
     })
   }
-
-  const isWatchdogEscalation = esc =>
-    Boolean(
-      esc &&
-        (/watchdog\s*pause/i.test(String(esc.summary || '')) ||
-          /watchdog\s*pause/i.test(String(esc.body || '')) ||
-          String(esc.kind || '').toLowerCase() === 'watchdog_pause' ||
-          esc.is_watchdog)
-    )
 
   const submitWatchdogAction = async (esc, action, statusTag) => {
     if (!ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
@@ -5507,8 +6294,10 @@ const Overview = memo(function Overview({
                                                 onClick: () => onOpenBoardSeq(esc.seq),
                                                 children: [
                                                   jsx('span', { className: 'hsw-mono', children: `#${esc.seq}` }, 'seq'),
-                                                  jsx('span', { children: `@${esc.sender_label || 'primary'}` }, 'snd'),
-                                                  esc.summary ? jsx('span', { className: 'hsw-muted', children: `· ${esc.summary}` }, 'sum') : null
+                                                  jsx('span', { children: `@${esc.sender_label || t('common.assistant')}` }, 'snd'),
+                                                  cleanUiText(esc.summary)
+                                                    ? jsx('span', { className: 'hsw-muted', children: `· ${cleanUiText(esc.summary)}` }, 'sum')
+                                                    : null
                                                 ]
                                               },
                                               'chip'
@@ -5717,7 +6506,7 @@ const Overview = memo(function Overview({
                     {
                       type: 'button',
                       className: 'hsw-handoff-chip',
-                      title: esc.summary || labelText,
+                      title: cleanUiText(esc.summary) || labelText,
                       onClick: () => onOpenBoardSeq(esc.seq),
                       children: [
                         jsx('span', { className: 'hsw-handoff-txt', children: labelText }, 'wo'),
@@ -5829,7 +6618,7 @@ const Overview = memo(function Overview({
                                 children: [
                                   jsx(StateDot, { m: s }, 'dot'),
                                   jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }, 'nm'),
-                                  s.role_profile ? jsx('span', { className: 'hsw-chip', children: s.role_profile }, 'rp') : null,
+                                  s.role_profile ? jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(s.role_profile) }, 'rp') : null,
                                   s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }, 'att') : null,
                                   sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }, 'frz') : null,
                                   jsx('span', { className: 'hsw-spacer' }, 'sp'),
@@ -5903,6 +6692,27 @@ const Overview = memo(function Overview({
           )
         : null,
 
+      jsx(
+        BlackboardPanel,
+        {
+          t,
+          ctx,
+          data,
+          escHandled,
+          escSending,
+          escReplySeq,
+          escReplyDraft,
+          onSetReplySeq: setEscReplySeq,
+          onSetReplyDraft: setEscReplyDraft,
+          onSubmitDecision: submitEscalationDecision,
+          onSubmitWatchdog: submitWatchdogAction,
+          onOpenBoardSeq,
+          onSelectMember,
+          onOpenBoardDecisions: () => onOpenBoardSeq(humanEscalations[0] ? humanEscalations[0].seq : null)
+        },
+        'blackboard'
+      ),
+
       teamPreview.length
         ? jsxs(
             'section',
@@ -5974,7 +6784,7 @@ const BoardCard = memo(function BoardCard({
   onClearHighlight
 }) {
   const boardSeq = m.board_seq ?? m.seq
-  const bodyText = String(m.body || '')
+  const bodyText = stripSwarmMarkers(m.body)
   const isLong = bodyText.length > 560 || bodyText.split('\n').length > 10
   const shownBody =
     isLong && !isExpanded
@@ -5987,7 +6797,7 @@ const BoardCard = memo(function BoardCard({
     className: cn('hsw-board-card', `is-${kind}`, isHighlighted && 'is-highlighted'),
     onClick: isHighlighted && onClearHighlight ? onClearHighlight : undefined,
     children: [
-      jsx(RoleAvatar, { role: avatarRole, size: 28, retired, animated: false }, 'av'),
+      jsx(RoleAvatar, { role: avatarRole, size: 34, retired, animated: false }, 'av'),
       jsxs(
         'div',
         {
@@ -6180,6 +6990,7 @@ const Board = memo(function Board({
     setExpandedSeqs(prev => ({ ...prev, [seq]: !prev[seq] }))
   }, [])
 
+  const bbOpenCount = useMemo(() => normalizeBlackboardData(data).open.length, [data])
   const q = query.trim().toLowerCase()
   const rows = useMemo(() => {
     return messages.filter(m => {
@@ -6379,6 +7190,21 @@ const Board = memo(function Board({
               },
               'search'
             ),
+            bbOpenCount > 0
+              ? jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: cn('hsw-filter-pill hsw-bb-board-pill', kindFilter === 'need_decision' && 'is-on'),
+                    onClick: () => setKindFilter(k => (k === 'need_decision' ? 'all' : 'need_decision')),
+                    children: [
+                      jsx('span', { children: t('blackboard.filterChip') }, 'lbl'),
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: ` ${bbOpenCount}` }, 'cnt')
+                    ]
+                  },
+                  'bb-dec'
+                )
+              : null,
             jsxs(
               'button',
               {
@@ -6666,6 +7492,40 @@ const shortPath = p => {
   return parts.length <= 2 ? norm : parts.slice(-2).join('/')
 }
 
+const stripDiffArgKeys = args => {
+  if (!args || typeof args !== 'object') return null
+  const omit = new Set([
+    'diff',
+    'patch',
+    'old_string',
+    'old_text',
+    'OldString',
+    'Target',
+    'target',
+    'new_string',
+    'new_text',
+    'NewString',
+    'Replacement',
+    'replacement',
+    'edits',
+    'Edits',
+    'content',
+    'Content',
+    'text',
+    'path',
+    'Path',
+    'target_file',
+    'TargetFile',
+    'file',
+    'file_path'
+  ])
+  const rest = {}
+  for (const [k, v] of Object.entries(args)) {
+    if (!omit.has(k) && v !== undefined) rest[k] = v
+  }
+  return Object.keys(rest).length ? rest : null
+}
+
 const buildToolDiffMeta = (kind, parsedArgs) => {
   if (!parsedArgs || typeof parsedArgs !== 'object') return { diffText: '', writeLines: 0, compactArgs: parsedArgs }
   const targetPath = shortPath(
@@ -6679,7 +7539,7 @@ const buildToolDiffMeta = (kind, parsedArgs) => {
         : typeof parsedArgs.patch === 'string' && parsedArgs.patch.trim()
           ? parsedArgs.patch.trim()
           : ''
-    if (rawDiff) return { diffText: rawDiff, writeLines: 0, compactArgs: parsedArgs }
+    if (rawDiff) return { diffText: rawDiff, writeLines: 0, compactArgs: stripDiffArgKeys(parsedArgs) }
     const editsList = Array.isArray(parsedArgs.Edits)
       ? parsedArgs.Edits
       : Array.isArray(parsedArgs.edits)
@@ -6721,7 +7581,7 @@ const buildToolDiffMeta = (kind, parsedArgs) => {
           break
         }
       }
-      return { diffText: out.join('\n'), writeLines: 0, compactArgs: parsedArgs }
+      return { diffText: out.join('\n'), writeLines: 0, compactArgs: stripDiffArgKeys(parsedArgs) }
     }
   }
   if (kind === 'write') {
@@ -6733,12 +7593,7 @@ const buildToolDiffMeta = (kind, parsedArgs) => {
       const shown = lines.slice(0, cap).map(ln => `+${ln}`)
       if (lines.length > cap) shown.push(`@@ +${lines.length - cap} more lines @@`)
       const diffText = [`--- /dev/null`, `+++ ${fileLbl}`, `@@ -0,0 +1,${writeLines} @@`, ...shown].join('\n')
-      const rest = { ...parsedArgs }
-      delete rest.content
-      delete rest.Content
-      delete rest.text
-      const compactArgs = Object.keys(rest).length ? rest : null
-      return { diffText, writeLines, compactArgs }
+      return { diffText, writeLines, compactArgs: stripDiffArgKeys(parsedArgs) }
     }
   }
   return { diffText: '', writeLines: 0, compactArgs: parsedArgs }
@@ -6779,15 +7634,27 @@ const describeToolCall = (rawName, rawArgs, labelObj = null) => {
   } else if (/hive_post/.test(low)) {
     kind = 'post'
     title = 'Post'
+  } else if (/hive_inbox/.test(low)) {
+    kind = 'read'
+    title = 'Inbox'
   } else if (/hive_spawn|hive_scope/.test(low)) {
     kind = 'spawn'
     title = low.includes('scope') ? 'Scope' : 'Spawn'
   } else if (/hive_submit/.test(low)) {
     kind = 'submit'
     title = 'Submit'
-  } else if (/hive_escalate/.test(low)) {
-    kind = 'escalate'
-    title = 'Escalate'
+  } else if (/hive_memory/.test(low)) {
+    kind = 'read'
+    title = 'Memory'
+  } else if (/hive_artifact/.test(low)) {
+    kind = 'write'
+    title = 'Artifact'
+  } else if (/hive_task/.test(low)) {
+    kind = 'post'
+    title = 'Task'
+  } else if (/hive_review/.test(low)) {
+    kind = 'submit'
+    title = 'Review'
   } else if (/hive_/.test(low)) {
     kind = 'post'
     title = name
@@ -8156,7 +9023,7 @@ export function LaneDetail({
               RoleAvatar,
               {
                 role: avatarRole,
-                size: 28,
+                size: 58,
                 retired,
                 state: member.display_state || member.state || '',
                 phase: (liveStream && liveStream.phase) || '',
@@ -8874,7 +9741,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
         RoleAvatar,
         {
           role: avatarRole,
-          size: 32,
+          size: compact ? 38 : 46,
           retired,
           state: m.display_state || m.state || '',
           phase: (m.live_stream && m.live_stream.phase) || '',
@@ -9099,9 +9966,11 @@ const Members = memo(function Members({
   const navRows = useMemo(() => (showRetired ? [...teamRows, ...retiredRows] : teamRows), [teamRows, retiredRows, showRetired])
 
   useEffect(() => {
+    const splitOpen = Boolean(selected && isWide)
     const onKey = event => {
-      if (selected) return
-      const inField = event.target && /INPUT|TEXTAREA/.test(event.target.tagName || '')
+      if (event.defaultPrevented) return
+      if (selected && !isWide) return
+      const inField = event.target && /INPUT|TEXTAREA|SELECT/.test(event.target.tagName || '')
       if (event.key === '/' && !inField) {
         const input = searchWrapRef.current && searchWrapRef.current.querySelector('input')
         if (input) {
@@ -9114,7 +9983,7 @@ const Members = memo(function Members({
       if (event.key !== 'j' && event.key !== 'k' && event.key !== 'Enter') return
       if (!navRows.length) return
       if (event.key === 'Enter') {
-        const hit = navRows.find(m => m.session === cursorSession) || navRows[0]
+        const hit = navRows.find(m => m.session === (cursorSession || selected)) || navRows[0]
         if (hit) {
           event.preventDefault()
           onSelect(hit)
@@ -9122,16 +9991,19 @@ const Members = memo(function Members({
         return
       }
       event.preventDefault()
-      const idx = navRows.findIndex(m => m.session === cursorSession)
-      const next = event.key === 'j' ? Math.min(navRows.length - 1, idx + 1) : Math.max(0, idx - 1)
-      if (navRows[next]) setCursorSession(navRows[next].session)
+      const idx = navRows.findIndex(m => m.session === (cursorSession || selected))
+      const next = idx < 0 ? 0 : event.key === 'j' ? Math.min(navRows.length - 1, idx + 1) : Math.max(0, idx - 1)
+      if (navRows[next]) {
+        setCursorSession(navRows[next].session)
+        if (splitOpen) onSelect(navRows[next])
+      }
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onKey)
       return () => window.removeEventListener('keydown', onKey)
     }
     return undefined
-  }, [navRows, cursorSession, selected, onSelect])
+  }, [navRows, cursorSession, selected, isWide, onSelect])
 
   const selectedMember = selected
     ? members.find(m => m.session === selected) ||
@@ -9691,27 +10563,27 @@ function useGraphStageWidth(ref, initialWidth = 0) {
 }
 
 function computeHiveLayout(clusterCount) {
-  const R = 94
+  const R = 112
   const H = R * Math.sqrt(3)
-  const gap = 12
+  const gap = 14
   const dxDiag = 1.5 * R + gap * 0.866
   const dyDiag = H / 2 + gap * 0.5
   const dyVert = H + gap
 
   if (clusterCount <= 4) {
-    const cx = 310
-    const cy = 192
+    const cx = 360
+    const cy = 230
     const slots = [
       [cx - dxDiag, cy - dyDiag],
       [cx + dxDiag, cy - dyDiag],
       [cx - dxDiag, cy + dyDiag],
       [cx + dxDiag, cy + dyDiag]
     ]
-    return { viewW: 620, viewH: 384, cx, cy, R, slots }
+    return { viewW: 720, viewH: 460, cx, cy, R, slots }
   }
   if (clusterCount <= 6) {
-    const cx = 310
-    const cy = 276
+    const cx = 360
+    const cy = 330
     const slots = [
       [cx, cy - dyVert],
       [cx + dxDiag, cy - dyDiag],
@@ -9720,18 +10592,18 @@ function computeHiveLayout(clusterCount) {
       [cx - dxDiag, cy + dyDiag],
       [cx - dxDiag, cy - dyDiag]
     ]
-    return { viewW: 620, viewH: 552, cx, cy, R, slots }
+    return { viewW: 720, viewH: 660, cx, cy, R, slots }
   }
-  const smallR = 82
-  const cx = 340
-  const cy = 300
-  const orbit = 228
+  const smallR = 100
+  const cx = 400
+  const cy = 390
+  const orbit = 276
   const slots = []
   for (let i = 0; i < 8; i++) {
     const theta = -Math.PI / 2 + (i * Math.PI) / 4
     slots.push([cx + orbit * Math.cos(theta), cy + orbit * Math.sin(theta)])
   }
-  return { viewW: 680, viewH: 600, cx, cy, R: smallR, slots }
+  return { viewW: 800, viewH: 780, cx, cy, R: smallR, slots }
 }
 
 function computeZoomedViewBox(viewW, viewH, zoom, focusX, focusY) {
@@ -9772,7 +10644,7 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
               RoleAvatar,
               {
                 role: node.avatar_role || 'coder',
-                size: 18,
+                size: 26,
                 retired: Boolean(node.replayRetired),
                 state: node.replayState || (liveMeta && (liveMeta.display_state || liveMeta.state)) || node.state || '',
                 phase: (liveMeta && liveMeta.live_stream && liveMeta.live_stream.phase) || '',
@@ -9822,7 +10694,7 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
       liveAct
         ? jsx(LiveActivityPill, { activity: liveAct, working: true }, 'act')
         : parked
-          ? jsx('span', { className: 'hsw-parked-chip', children: t('overview.parkedZero') }, 'pk')
+          ? jsx('span', { className: 'hsw-parked-chip', children: t('members.parkedBadge') }, 'pk')
           : null
     ]
   })
@@ -9902,10 +10774,10 @@ const HiveCanvas = memo(function HiveCanvas({
   const staticGeo = useMemo(() => {
     const layout = computeHiveLayout(clusters.length)
     const { viewW, viewH, cx, cy, R, slots } = layout
-    const boxW = Math.round(R * 1.56)
-    const boxH = Math.round(R * 1.46)
-    const cBoxW = Math.round(R * 1.48)
-    const cBoxH = Math.round(R * 1.36)
+    const boxW = Math.round(R * 1.58)
+    const boxH = Math.round(R * 1.50)
+    const cBoxW = Math.round(R * 1.50)
+    const cBoxH = Math.round(R * 1.40)
     const centerPath = hexPath(cx, cy, R, 7)
     const clusterGeos = clusters.map((c, idx) => {
       const pos = slots[idx]
@@ -9965,7 +10837,7 @@ const HiveCanvas = memo(function HiveCanvas({
                 RoleAvatar,
                 {
                   role: graph.center.avatar_role || 'coordinator',
-                  size: 28,
+                  size: 40,
                   retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                   state: replay.centerState || graph.center.state || '',
                   seed: graph.center.session || graph.center.id || 'coordinator'
@@ -10098,7 +10970,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                           RoleAvatar,
                                           {
                                             role: n.avatar_role,
-                                            size: 22,
+                                            size: 30,
                                             retired: n.replayRetired,
                                             state: n.replayState || n.state || '',
                                             seed: n.session || n.id || n.label
@@ -10321,7 +11193,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                                   RoleAvatar,
                                                   {
                                                     role: n.avatar_role,
-                                                    size: 24,
+                                                    size: 34,
                                                     retired: n.replayRetired,
                                                     state: n.replayState || n.state || '',
                                                     seed: n.session || n.id || n.label
@@ -10417,7 +11289,7 @@ const HiveCanvas = memo(function HiveCanvas({
                             RoleAvatar,
                             {
                               role: graph.center.avatar_role || 'coordinator',
-                              size: 36,
+                              size: 48,
                               retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                               state: replay.centerState || graph.center.state || '',
                               seed: graph.center.session || graph.center.id || 'coordinator'
@@ -10594,18 +11466,18 @@ const MentionsCanvas = memo(function MentionsCanvas({
       .slice(0, 36)
 
     const dense = ringNodes.length > 16
-    const vW = dense ? 680 : 620
-    const vH = dense ? (hasAuth ? 452 : 424) : 384
+    const vW = dense ? 740 : 680
+    const vH = dense ? (hasAuth ? 496 : 464) : 420
     const cx = vW / 2
-    const rCy = dense ? (hasAuth ? 256 : 216) : hasAuth ? 218 : vH / 2 - 4
+    const rCy = dense ? (hasAuth ? 280 : 238) : hasAuth ? 236 : vH / 2 - 4
 
     pos.set(graph.center.id, { x: cx, y: rCy, isCenter: true, isAuthority: false, data: graph.center })
 
     if (hasAuth) {
-      const span = Math.min(200, (auth.length - 1) * 110)
+      const span = Math.min(240, (auth.length - 1) * 124)
       auth.forEach((an, idx) => {
         const ax = auth.length === 1 ? cx : cx - span / 2 + (idx * span) / (auth.length - 1)
-        pos.set(an.id, { x: ax, y: 40, isCenter: false, isAuthority: true, data: an })
+        pos.set(an.id, { x: ax, y: 44, isCenter: false, isAuthority: true, data: an })
       })
     }
 
@@ -10614,10 +11486,10 @@ const MentionsCanvas = memo(function MentionsCanvas({
       const innerCount = Math.min(14, ringNodes.length)
       const innerNodes = ringNodes.slice(0, innerCount)
       const outerNodes = ringNodes.slice(innerCount)
-      const rx1 = 154
-      const ry1 = hasAuth ? 86 : 98
-      const rx2 = 276
-      const ry2 = hasAuth ? 150 : 168
+      const rx1 = 168
+      const ry1 = hasAuth ? 96 : 108
+      const rx2 = 304
+      const ry2 = hasAuth ? 168 : 186
       guides.push({ rx: rx1, ry: ry1 }, { rx: rx2, ry: ry2 })
       innerNodes.forEach((n, idx) => {
         const theta = -Math.PI / 2 + (idx * 2 * Math.PI) / Math.max(1, innerNodes.length)
@@ -10641,8 +11513,8 @@ const MentionsCanvas = memo(function MentionsCanvas({
         })
       })
     } else {
-      const rRx = 228
-      const rRy = hasAuth ? 118 : 140
+      const rRx = 250
+      const rRy = hasAuth ? 130 : 154
       guides.push({ rx: rRx, ry: rRy })
       const count = Math.max(1, ringNodes.length)
       ringNodes.forEach((n, idx) => {
@@ -10836,7 +11708,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                   RoleAvatar,
                   {
                     role: n.avatar_role || 'coder',
-                    size: isCenter ? 20 : 18,
+                    size: isCenter ? 28 : 26,
                     retired: Boolean(n.replayRetired),
                     state: n.replayState || n.state || '',
                     seed: n.session || n.id || n.label
@@ -11039,10 +11911,10 @@ const MentionsCanvas = memo(function MentionsCanvas({
             jsx(
               'foreignObject',
               {
-                x: stageCx - 54,
-                y: ringCy - 26,
-                width: 108,
-                height: 52,
+                x: stageCx - 61,
+                y: ringCy - 30,
+                width: 122,
+                height: 60,
                 className: 'hsw-hex-fo',
                 children: jsxs('button', {
                   type: 'button',
@@ -11059,7 +11931,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                       RoleAvatar,
                       {
                         role: graph.center.avatar_role || 'coordinator',
-                        size: 22,
+                        size: 30,
                         retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                         state: replay.centerState || graph.center.state || '',
                         seed: graph.center.session || graph.center.id || 'coordinator'
@@ -11083,8 +11955,8 @@ const MentionsCanvas = memo(function MentionsCanvas({
                 ? t('overview.waitingOn', n.waiting_on)
                 : stateWord(t, { state: n.replayState, display_state: n.replayState })
               const wakeTxt = wakeCount > 1 ? ` · ${t('members.wakeCount', wakeCount)}` : ''
-              const foW = isDenseRing && !p.isAuthority ? 82 : 96
-              const foH = isDenseRing && !p.isAuthority ? 34 : 40
+              const foW = isDenseRing && !p.isAuthority ? 94 : 110
+              const foH = isDenseRing && !p.isAuthority ? 40 : 48
               return jsx(
                 'foreignObject',
                 {
@@ -11120,7 +11992,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                               RoleAvatar,
                               {
                                 role: n.avatar_role,
-                                size: 18,
+                                size: 26,
                                 retired: n.replayRetired,
                                 state: n.replayState || n.state || '',
                                 seed: n.session || n.id || n.label
@@ -11232,6 +12104,354 @@ function ScrubberTrack({ events, cursor, onScrub }) {
   })
 }
 
+function buildTimelineModel(graph, state, replay, criticalOnly, t) {
+  const d = state || {}
+  const g = graph || {}
+  const tl = (g && g.timeline) || {}
+  const atLiveHead = Boolean(!replay || replay.activeEvent == null || (Array.isArray(tl.events) && tl.events.length && replay.activeEvent === tl.events[tl.events.length - 1]))
+  const cutoffTs = !atLiveHead && replay && replay.activeEvent && Number(replay.activeEvent.ts) > 0 ? Number(replay.activeEvent.ts) : Infinity
+
+  const criticalSteps = new Set(Array.isArray(tl.critical_path_steps) ? tl.critical_path_steps.map(s => String(s)) : [])
+  const rawLanes = Array.isArray(tl.lanes) && tl.lanes.length ? tl.lanes : null
+  const nodeById = new Map()
+  for (const n of (replay && replay.nodes) || g.nodes || []) {
+    if (n && n.id) nodeById.set(String(n.id), n)
+  }
+
+  let lanes = []
+  if (rawLanes) {
+    lanes = rawLanes.map((ln, idx) => {
+      const spans = Array.isArray(ln.spans) ? ln.spans : []
+      const handoffs = Array.isArray(ln.handoffs) ? ln.handoffs : []
+      const nodeMatch = nodeById.get(String(ln.id || ln.session || ln.label)) || null
+      const normSpans = spans
+        .map((sp, sIdx) => ({
+          id: String(sp.id || `${sp.step_id || idx}-${sIdx}`),
+          step_id: sp.step_id != null ? String(sp.step_id) : '',
+          start_ts: Number(sp.start_ts ?? sp.started_ts ?? 0),
+          end_ts: Number(sp.end_ts ?? sp.ended_ts ?? sp.finished_ts ?? sp.start_ts ?? 0),
+          state: String(sp.state || sp.status || sp.kind || ln.display_state || ln.state || 'done').toLowerCase(),
+          label: String(sp.label || sp.title || ln.role_profile || ''),
+          handoff_seq: Number(sp.handoff_seq || 0),
+          critical: Boolean(sp.critical || (sp.step_id != null && criticalSteps.has(String(sp.step_id))))
+        }))
+        .filter(sp => sp.start_ts <= cutoffTs)
+      const mergedHandoffs = []
+      const seenHandoffSeq = new Set()
+      for (const hf of handoffs) {
+        const seq = Number(hf.seq || hf.board_seq || 0)
+        const ts = Number(hf.ts || 0)
+        if (!seq || ts > cutoffTs || seenHandoffSeq.has(seq)) continue
+        seenHandoffSeq.add(seq)
+        mergedHandoffs.push({
+          seq,
+          ts,
+          to_label: cleanHandle(hf.to_label || hf.to_id || ''),
+          summary: cleanUiText(hf.summary || '')
+        })
+      }
+      for (const sp of normSpans) {
+        if (!sp.handoff_seq || sp.end_ts > cutoffTs || seenHandoffSeq.has(sp.handoff_seq)) continue
+        seenHandoffSeq.add(sp.handoff_seq)
+        mergedHandoffs.push({
+          seq: sp.handoff_seq,
+          ts: sp.end_ts,
+          to_label: '',
+          summary: cleanUiText(sp.label || '')
+        })
+      }
+      return {
+        id: String(ln.id || ln.session || ln.label || `lane-${idx}`),
+        label: cleanHandle(ln.label || ln.name || (nodeMatch && nodeMatch.label) || `agent-${idx + 1}`),
+        avatar_role: ln.avatar_role || (nodeMatch && nodeMatch.avatar_role) || normalizeAvatarRole('', ln.role_profile || '', ln.label),
+        role_profile: friendlyRoleLabel(ln.role_profile || (nodeMatch && nodeMatch.role_profile) || ''),
+        session: ln.session || (nodeMatch && nodeMatch.session) || '',
+        state: ln.display_state || ln.state || (nodeMatch && (nodeMatch.replayState || nodeMatch.state)) || 'idle',
+        spans: normSpans,
+        handoffs: mergedHandoffs
+      }
+    })
+  } else {
+    const events = Array.isArray(tl.events) ? tl.events.filter(ev => (Number(ev.ts) || 0) <= cutoffTs) : []
+    const actorIds = []
+    const actorMeta = new Map()
+    const pushActor = (id, meta) => {
+      if (!id) return
+      const key = String(id)
+      if (!actorMeta.has(key)) {
+        actorIds.push(key)
+        actorMeta.set(key, meta)
+      }
+    }
+    if (g.center && g.center.id) {
+      pushActor(g.center.id, {
+        id: g.center.id,
+        label: g.center.label || 'coordinator',
+        avatar_role: g.center.avatar_role || 'coordinator',
+        role_profile: 'Coordinator',
+        session: g.center.session || '',
+        state: (replay && replay.centerState) || g.center.state || 'active',
+        started_ts: g.center.started_ts || 0
+      })
+    }
+    for (const n of (replay && replay.nodes) || g.nodes || []) {
+      pushActor(n.id, {
+        id: n.id,
+        label: n.label,
+        avatar_role: n.avatar_role || 'coder',
+        role_profile: friendlyRoleLabel(n.role_profile || ''),
+        session: n.session || '',
+        state: n.replayState || n.state || 'idle',
+        started_ts: n.started_ts || 0
+      })
+    }
+    const baseMaxTs = events.reduce((mx, ev) => Math.max(mx, Number(ev.ts) || 0), 0) || Math.round(Date.now() / 1000)
+    const baseMinTs = events.reduce((mn, ev) => (Number(ev.ts) > 0 ? Math.min(mn, Number(ev.ts)) : mn), Infinity)
+    const fallbackStart = Number.isFinite(baseMinTs) ? baseMinTs : baseMaxTs - 60
+
+    lanes = actorIds.map((id, idx) => {
+      const m = actorMeta.get(id)
+      const myEvents = events.filter(ev => String(ev.from_id || '') === id || (Array.isArray(ev.targets) && ev.targets.map(String).includes(id)))
+      const firstTs = Number(m.started_ts) > 0 ? Number(m.started_ts) : myEvents.length ? Number(myEvents[0].ts) || fallbackStart : fallbackStart + idx * 4
+      const lastTs = myEvents.length ? Number(myEvents[myEvents.length - 1].ts) || baseMaxTs : firstTs + (isWorkingState(m.state) ? 18 : 8)
+      const stLower = String(m.state || '').toLowerCase()
+      const crit = criticalSteps.has(id) || isWorkingState(stLower) || stLower === 'blocked' || stLower === 'error'
+      return {
+        id,
+        label: cleanHandle(m.label || id),
+        avatar_role: m.avatar_role || 'coder',
+        role_profile: m.role_profile || '',
+        session: m.session || '',
+        state: stLower,
+        spans: [
+          {
+            id: `${id}-span`,
+            step_id: '',
+            start_ts: firstTs,
+            end_ts: Math.max(firstTs + 2, lastTs),
+            state: stLower,
+            label: m.role_profile || stateWord(typeof t === 'function' ? t : k => k, { state: stLower }),
+            critical: crit
+          }
+        ],
+        handoffs: myEvents
+          .filter(ev => String(ev.from_id || '') === id)
+          .map(ev => ({
+            seq: Number(ev.seq || 0),
+            ts: Number(ev.ts) || firstTs,
+            to_label: cleanHandle((Array.isArray(ev.to_labels) && ev.to_labels[0]) || ev.to_label || (ev.targets && ev.targets[0]) || ''),
+            summary: cleanUiText(ev.summary || '')
+          }))
+      }
+    })
+  }
+
+  let minTs = Infinity
+  let maxTs = -Infinity
+  for (const ln of lanes) {
+    for (const sp of ln.spans) {
+      if (sp.start_ts > 0) minTs = Math.min(minTs, sp.start_ts)
+      if (sp.end_ts > 0) maxTs = Math.max(maxTs, sp.end_ts)
+      if (sp.end_ts > 0) minTs = Math.min(minTs, sp.end_ts)
+    }
+    for (const hf of ln.handoffs) {
+      if (hf.ts > 0) {
+        minTs = Math.min(minTs, hf.ts)
+        maxTs = Math.max(maxTs, hf.ts)
+      }
+    }
+  }
+  if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
+    minTs = 0
+    maxTs = Math.max(10, lanes.length * 10)
+    lanes.forEach((ln, idx) => {
+      if (!ln.spans.length) {
+        ln.spans.push({
+          id: `${ln.id}-default`,
+          step_id: '',
+          start_ts: idx * 6,
+          end_ts: idx * 6 + 8,
+          state: ln.state || 'idle',
+          label: ln.role_profile || '',
+          critical: criticalOnly ? false : true
+        })
+      }
+    })
+  }
+  const totalSpan = Math.max(1, maxTs - minTs)
+  const hasAnyCritical = lanes.some(ln => ln.spans.some(sp => sp.critical))
+  return { lanes, minTs, maxTs, totalSpan, hasAnyCritical }
+}
+
+const TimelineCanvas = memo(function TimelineCanvas({
+  graph,
+  state,
+  replay,
+  criticalOnly = false,
+  onSelectMember,
+  onOpenBoardSeq,
+  onHoverNode,
+  t
+}) {
+  const model = useMemo(() => buildTimelineModel(graph, state, replay, criticalOnly, t), [graph, state, replay, criticalOnly, t])
+  const { lanes, minTs, totalSpan, hasAnyCritical } = model
+
+  if (!lanes.length) {
+    return jsx(
+      'div',
+      {
+        className: 'hsw-graph-stage hsw-timeline-stage',
+        children: jsx(PanelEmpty, { icon: 'graph', title: t('graph.timeline'), description: t('timeline.empty') }, 'empty')
+      },
+      'tl-empty'
+    )
+  }
+
+  return jsxs('div', {
+    className: 'hsw-graph-stage hsw-timeline-stage',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-tl-axis hsw-mono',
+          children: [
+            jsx('span', { children: '0s' }, 's'),
+            jsx('span', { children: t('timeline.duration', Math.max(1, Math.round(totalSpan))) }, 'e')
+          ]
+        },
+        'axis'
+      ),
+      jsx(
+        'div',
+        {
+          className: 'hsw-tl-list',
+          children: lanes.map(ln => {
+            const st = String(ln.state || 'idle').toLowerCase()
+            const stCls = isWorkingState(st)
+              ? 'is-working'
+              : st === 'blocked' || st === 'error' || st === 'failed'
+                ? 'is-blocked'
+                : st === 'done' || st === 'retired'
+                  ? 'is-done'
+                  : 'is-waiting'
+            const laneCrit = ln.spans.some(sp => sp.critical)
+            const laneDimmed = Boolean(criticalOnly && hasAnyCritical && !laneCrit)
+            return jsxs(
+              'div',
+              {
+                className: cn('hsw-tl-row', laneDimmed && 'is-dimmed'),
+                children: [
+                  jsxs(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-tl-actor',
+                      disabled: !ln.session,
+                      title: ln.session ? t('graph.openMember', ln.label) : ln.label,
+                      onMouseEnter: () => onHoverNode && onHoverNode(ln.id),
+                      onMouseLeave: () => onHoverNode && onHoverNode(null),
+                      onClick: () => ln.session && onSelectMember && onSelectMember(ln.session),
+                      children: [
+                        jsx(
+                          RoleAvatar,
+                          {
+                            role: ln.avatar_role || 'coder',
+                            size: 28,
+                            retired: st === 'retired',
+                            state: ln.state || '',
+                            seed: ln.session || ln.id || ln.label
+                          },
+                          'av'
+                        ),
+                        jsxs(
+                          'span',
+                          {
+                            className: 'hsw-tl-actor-meta',
+                            children: [
+                              jsx('span', { className: 'hsw-tl-name', children: `@${ln.label}` }, 'nm'),
+                              ln.role_profile ? jsx('span', { className: 'hsw-tl-role', children: ln.role_profile }, 'rl') : null
+                            ]
+                          },
+                          'meta'
+                        )
+                      ]
+                    },
+                    'actor'
+                  ),
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-tl-track',
+                      children: [
+                        ...(ln.spans.length
+                          ? ln.spans.map((sp, i) => {
+                              const leftPct = Math.max(0, Math.min(96, ((sp.start_ts - minTs) / totalSpan) * 100))
+                              const endTs = Math.max(sp.start_ts, sp.end_ts)
+                              const rawW = ((endTs - sp.start_ts) / totalSpan) * 100
+                              const widthPct = Math.max(3.5, Math.min(100 - leftPct, rawW))
+                              const spState = String(sp.state || st).toLowerCase()
+                              const spCls = isWorkingState(spState)
+                                ? 'is-working'
+                                : spState === 'blocked' || spState === 'error' || spState === 'failed'
+                                  ? 'is-blocked'
+                                  : spState === 'done' || spState === 'retired'
+                                    ? 'is-done'
+                                    : stCls
+                              const dimBar = Boolean(criticalOnly && hasAnyCritical && !sp.critical)
+                              const durSec = Math.max(1, Math.round(endTs - sp.start_ts))
+                              return jsx(
+                                'span',
+                                {
+                                  className: cn('hsw-tl-bar', spCls, sp.critical && 'is-critical', dimBar && 'is-dimmed'),
+                                  style: { left: `${leftPct.toFixed(2)}%`, width: `${widthPct.toFixed(2)}%` },
+                                  title: `${sp.label || ln.label} · ${t('timeline.duration', durSec)}`,
+                                  children: widthPct >= 14 && sp.label ? jsx('span', { className: 'hsw-tl-bar-lbl', children: sp.label }, 'l') : null
+                                },
+                                sp.id || `sp-${i}`
+                              )
+                            })
+                          : [
+                              jsx(
+                                'span',
+                                {
+                                  className: cn('hsw-tl-bar', stCls),
+                                  style: { left: '0%', width: '12%' }
+                                },
+                                'empty-bar'
+                              )
+                            ]),
+                        ...ln.handoffs.map((hf, hi) => {
+                          if (!hf.seq) return null
+                          const dotPct = Math.max(1.5, Math.min(97.5, ((hf.ts - minTs) / totalSpan) * 100))
+                          return jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-tl-dot hsw-mono',
+                              style: { left: `${dotPct.toFixed(2)}%` },
+                              title: `${t('graph.openPost', hf.seq)}${hf.summary ? ` — ${hf.summary}` : ''}`,
+                              onClick: () => onOpenBoardSeq && onOpenBoardSeq(hf.seq),
+                              children: t('timeline.handoff', hf.seq)
+                            },
+                            `hf-${hf.seq}-${hi}`
+                          )
+                        })
+                      ]
+                    },
+                    'track'
+                  )
+                ]
+              },
+              ln.id
+            )
+          })
+        },
+        'list'
+      )
+    ]
+  })
+})
+
 export const GraphTab = memo(function GraphTab({
   state,
   onSelectMember,
@@ -11239,6 +12459,7 @@ export const GraphTab = memo(function GraphTab({
   onSelectWorkstream,
   t,
   initialMode = 'hive',
+  modeNonce = 0,
   initialWidth = 0
 }) {
   const hasGraphSliceRev = Boolean(state && state.slice_revs && state.slice_revs.graph)
@@ -11264,6 +12485,7 @@ export const GraphTab = memo(function GraphTab({
   const isNarrow = stageWidth > 0 && stageWidth < 460
 
   const [mode, setMode] = useState(initialMode)
+  const [criticalPath, setCriticalPath] = useState(false)
   const [isLive, setIsLive] = useState(true)
   const [cursorSeq, setCursorSeq] = useState(null)
   const [playing, setPlaying] = useState(false)
@@ -11272,6 +12494,10 @@ export const GraphTab = memo(function GraphTab({
   const [selectedClusterId, setSelectedClusterId] = useState(null)
   const [hoverId, setHoverId] = useState(null)
   const [zoom, setZoom] = useState(1)
+
+  useEffect(() => {
+    if (modeNonce > 0 && initialMode) setMode(initialMode)
+  }, [modeNonce, initialMode])
 
   useEffect(() => {
     if (isNarrow && zoom !== 1) setZoom(1)
@@ -11650,7 +12876,7 @@ export const GraphTab = memo(function GraphTab({
                     {
                       className: 'hsw-seg',
                       role: 'group',
-                      'aria-label': 'Graph view mode',
+                      'aria-label': t('graph.viewMode'),
                       children: [
                         jsx(
                           'button',
@@ -11673,16 +12899,39 @@ export const GraphTab = memo(function GraphTab({
                             children: t('graph.mentions')
                           },
                           'mentions'
+                        ),
+                        jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: cn('hsw-seg-btn', mode === 'timeline' && 'is-on'),
+                            'aria-pressed': mode === 'timeline',
+                            onClick: () => setMode('timeline'),
+                            children: t('graph.timeline')
+                          },
+                          'timeline'
                         )
                       ]
                     },
                     'seg'
                   ),
-                  !isNarrow
-                    ? jsxs(
-                        'div',
+                  mode === 'timeline'
+                    ? jsx(
+                        'button',
                         {
-                          className: 'hsw-zoom-group',
+                          type: 'button',
+                          className: cn('hsw-graph-pill', criticalPath && 'is-on'),
+                          'aria-pressed': criticalPath,
+                          onClick: () => setCriticalPath(v => !v),
+                          children: t('timeline.criticalPath')
+                        },
+                        'crit'
+                      )
+                    : !isNarrow
+                      ? jsxs(
+                          'div',
+                          {
+                            className: 'hsw-zoom-group',
                           role: 'group',
                           'aria-label': t('graph.zoomLabel'),
                           children: [
@@ -11863,23 +13112,38 @@ export const GraphTab = memo(function GraphTab({
                   },
                   'hive-canvas'
                 )
-              : jsx(
-                  MentionsCanvas,
-                  {
-                    graph,
-                    replay,
-                    selectedClusterId,
-                    onSelectCluster: handleSelectCluster,
-                    onSelectMember,
-                    onOpenBoardSeq,
-                    hoverId,
-                    onHoverNode: setHoverId,
-                    zoom,
-                    isNarrow,
-                    t
-                  },
-                  'mentions-canvas'
-                ),
+              : mode === 'timeline'
+                ? jsx(
+                    TimelineCanvas,
+                    {
+                      graph,
+                      state,
+                      replay,
+                      criticalOnly: criticalPath,
+                      onSelectMember,
+                      onOpenBoardSeq,
+                      onHoverNode: setHoverId,
+                      t
+                    },
+                    'timeline-canvas'
+                  )
+                : jsx(
+                    MentionsCanvas,
+                    {
+                      graph,
+                      replay,
+                      selectedClusterId,
+                      onSelectCluster: handleSelectCluster,
+                      onSelectMember,
+                      onOpenBoardSeq,
+                      hoverId,
+                      onHoverNode: setHoverId,
+                      zoom,
+                      isNarrow,
+                      t
+                    },
+                    'mentions-canvas'
+                  ),
             hoveredNode
               ? jsx(
                   GraphHoverInspector,
@@ -11935,6 +13199,538 @@ export const GraphTab = memo(function GraphTab({
 })
 // ── GRAPH_TAB_END ─────────────────────────────────────────────────────────
 
+// ── files cockpit & command palette ──────────────────────────────────────
+
+const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
+  const [filter, setFilter] = useState('all')
+  const [query, setQuery] = useState('')
+  const [openKey, setOpenKey] = useState('')
+
+  const files = useMemo(() => normalizeFilesData(data), [data])
+  const members = data.members || []
+  const isAllView = (data.scopes_tree || []).length > 1
+  const q = query.trim().toLowerCase()
+
+  const resolveProducerSession = item => {
+    if (!item) return ''
+    if (item.producer_session) return String(item.producer_session)
+    const target = cleanHandle(item.producer_label || '').toLowerCase()
+    if (!target) return ''
+    const hit = members.find(m => cleanHandle(m.name || m.role || '').toLowerCase() === target)
+    return hit && hit.session ? String(hit.session) : ''
+  }
+
+  const matchesQuery = item => {
+    if (!q) return true
+    return [item.name, item.path, item.producer_label, item.type, item.kind, item.summary, item.scope_label]
+      .some(v => String(v || '').toLowerCase().includes(q))
+  }
+
+  const filteredImages = useMemo(() => {
+    if (filter !== 'all' && filter !== 'images') return []
+    return files.images.filter(matchesQuery)
+  }, [files.images, filter, q])
+
+  const filteredList = useMemo(() => {
+    const src = filter === 'images' ? [] : filter === 'diffs' ? files.diffs : filter === 'checks' ? files.checks : [...files.diffs, ...files.checks]
+    return src.filter(matchesQuery)
+  }, [files.diffs, files.checks, filter, q])
+
+  if (!files.all.length && !files.locks.length) {
+    return jsx(PanelEmpty, {
+      icon: 'file',
+      title: t('files.empty'),
+      description: t('files.emptyHint')
+    })
+  }
+
+  const filterOptions = [
+    { id: 'all', label: t('files.filterAll'), count: files.all.length },
+    { id: 'images', label: t('files.filterImages'), count: files.images.length },
+    { id: 'diffs', label: t('files.filterDiffs'), count: files.diffs.length },
+    { id: 'checks', label: t('files.filterChecks'), count: files.checks.length }
+  ]
+
+  const shownAny = filteredImages.length > 0 || filteredList.length > 0 || (filter === 'all' && files.locks.length > 0 && !q)
+
+  return jsxs('div', {
+    className: 'hsw-files',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-toolbar',
+          children: [
+            jsx(
+              'div',
+              {
+                className: 'hsw-search-wrap',
+                children: jsx(SearchField, {
+                  value: query,
+                  onChange: setQuery,
+                  variant: 'box',
+                  placeholder: t('files.search'),
+                  'aria-label': t('files.search'),
+                  containerClassName: 'hsw-search'
+                })
+              },
+              'search'
+            ),
+            jsx(
+              'div',
+              {
+                className: 'hsw-triage-bar',
+                role: 'tablist',
+                'aria-label': t('files.title'),
+                children: filterOptions.map(opt =>
+                  jsxs(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'tab',
+                      'aria-selected': filter === opt.id,
+                      className: cn('hsw-filter-pill', filter === opt.id && 'is-on'),
+                      onClick: () => setFilter(opt.id),
+                      children: [
+                        jsx('span', { children: opt.label }, 'l'),
+                        opt.count > 0 ? jsx('span', { className: 'hsw-mono hsw-dim', children: ` ${opt.count}` }, 'c') : null
+                      ]
+                    },
+                    opt.id
+                  )
+                )
+              },
+              'filters'
+            )
+          ]
+        },
+        'bar'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-files-scroll',
+          children: [
+            files.locks.length > 0 && filter === 'all' && !q
+              ? jsxs(
+                  'div',
+                  {
+                    className: 'hsw-locks-strip hsw-card',
+                    children: [
+                      jsx('span', { className: 'hsw-section-label-inline', children: t('files.locksTitle', files.locks.length) }, 'lbl'),
+                      ...files.locks.map((lk, idx) => {
+                        const holder = cleanHandle(lk.holder_label || lk.owner_label || '')
+                        const sid = resolveProducerSession({ producer_session: lk.holder_session, producer_label: holder })
+                        return jsxs(
+                          'span',
+                          {
+                            className: 'hsw-lock-pill',
+                            children: [
+                              jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
+                              jsx('span', { className: 'hsw-mono', children: shortPath(lk.item || lk.path || '') }, 'it'),
+                              holder
+                                ? sid && onSelectMember
+                                  ? jsx(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        className: 'hsw-link hsw-mono',
+                                        onClick: () => onSelectMember(sid),
+                                        children: `@${holder}`
+                                      },
+                                      'hl'
+                                    )
+                                  : jsx('span', { className: 'hsw-muted', children: `@${holder}` }, 'hl')
+                                : null
+                            ]
+                          },
+                          `lk-${lk.item || idx}`
+                        )
+                      })
+                    ]
+                  },
+                  'locks'
+                )
+              : null,
+            filteredImages.length > 0
+              ? jsxs(
+                  'section',
+                  {
+                    className: 'hsw-section',
+                    children: [
+                      jsx('div', { className: 'hsw-section-label', children: t('files.filterImages') }, 'lbl'),
+                      jsx(
+                        'div',
+                        {
+                          className: 'hsw-files-gallery',
+                          children: filteredImages.map((img, idx) => {
+                            const key = String(img.sha256 || img.artifact_id || img.id || img.name || idx)
+                            const artScope = img.scope_id || (scopeId === 'all' ? '' : scopeId || '')
+                            const sid = resolveProducerSession(img)
+                            return jsxs(
+                              'div',
+                              {
+                                className: 'hsw-card hsw-file-thumb-card',
+                                children: [
+                                  jsx(AttachmentThumb, { t, ctx, scopeId: artScope, att: img }, 'th'),
+                                  jsxs(
+                                    'div',
+                                    {
+                                      className: 'hsw-file-thumb-meta',
+                                      children: [
+                                        jsx('span', { className: 'hsw-file-thumb-name hsw-mono', title: img.name || '', children: shortPath(img.name || img.caption || t('attachments.image')) }, 'nm'),
+                                        img.producer_label
+                                          ? sid && onSelectMember
+                                            ? jsx(
+                                                'button',
+                                                {
+                                                  type: 'button',
+                                                  className: 'hsw-link hsw-mono',
+                                                  onClick: () => onSelectMember(sid),
+                                                  children: `@${cleanHandle(img.producer_label)}`
+                                                },
+                                                'pr'
+                                              )
+                                            : jsx('span', { className: 'hsw-muted hsw-mono', children: `@${cleanHandle(img.producer_label)}` }, 'pr')
+                                          : null
+                                      ]
+                                    },
+                                    'mt'
+                                  )
+                                ]
+                              },
+                              `img-${key}`
+                            )
+                          })
+                        },
+                        'gal'
+                      )
+                    ]
+                  },
+                  'img-sec'
+                )
+              : null,
+            filteredList.length > 0
+              ? jsx(
+                  'div',
+                  {
+                    className: 'hsw-files-list',
+                    children: filteredList.map((item, idx) => {
+                      const key = String(item.sha256 || item.artifact_id || item.id || `${item.name || 'f'}-${idx}`)
+                      const artScope = item.scope_id || (scopeId === 'all' ? '' : scopeId || '')
+                      const canOpen = Boolean(item.sha256 || item.artifact_id || item.id || item.text || item.body)
+                      const isOpen = openKey === key
+                      const sid = resolveProducerSession(item)
+                      return jsxs(
+                        'div',
+                        {
+                          className: 'hsw-card hsw-file-card',
+                          children: [
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-file-card-top',
+                                children: [
+                                  jsx('span', { className: 'hsw-chip', children: item.friendly_kind || friendlyArtifactType(t, item.type || item.kind) }, 'tp'),
+                                  jsx(
+                                    FileChip,
+                                    {
+                                      t,
+                                      ctx,
+                                      scopeId: artScope,
+                                      att: item,
+                                      expanded: isOpen,
+                                      onToggle: canOpen ? () => setOpenKey(cur => (cur === key ? '' : key)) : undefined
+                                    },
+                                    'fc'
+                                  ),
+                                  item.lock_holder
+                                    ? jsx('span', { className: 'hsw-chip', title: `Locked by @${cleanHandle(item.lock_holder)}`, children: `🔒 @${cleanHandle(item.lock_holder)}` }, 'lk')
+                                    : null,
+                                  Number(item.annotations_count) > 0
+                                    ? jsx('span', { className: 'hsw-chip hsw-mono', title: t('files.annotations'), children: `💬 ${Number(item.annotations_count)}` }, 'ac')
+                                    : null,
+                                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                  isAllView && item.scope_label && item.scope_id && onSelectScope
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'hsw-chip hsw-scope-chip',
+                                          onClick: () => onSelectScope(item.scope_id),
+                                          children: item.scope_label
+                                        },
+                                        'sc'
+                                      )
+                                    : null,
+                                  item.board_seq && onOpenBoardSeq
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'hsw-esc-chip hsw-mono',
+                                          onClick: () => onOpenBoardSeq(item.board_seq),
+                                          children: `#${item.board_seq}`
+                                        },
+                                        'seq'
+                                      )
+                                    : null,
+                                  item.producer_label
+                                    ? sid && onSelectMember
+                                      ? jsx(
+                                          'button',
+                                          {
+                                            type: 'button',
+                                            className: 'hsw-link hsw-mono',
+                                            onClick: () => onSelectMember(sid),
+                                            children: `@${cleanHandle(item.producer_label)}`
+                                          },
+                                          'pr'
+                                        )
+                                      : jsx('span', { className: 'hsw-muted hsw-mono', children: `@${cleanHandle(item.producer_label)}` }, 'pr')
+                                    : null
+                                ]
+                              },
+                              'top'
+                            ),
+                            isOpen && canOpen
+                              ? jsx(
+                                  FilePreviewDrawer,
+                                  {
+                                    t,
+                                    ctx,
+                                    scopeId: artScope,
+                                    att: item,
+                                    onClose: () => setOpenKey('')
+                                  },
+                                  'pv'
+                                )
+                              : null
+                          ]
+                        },
+                        `fl-${key}`
+                      )
+                    })
+                  },
+                  'list-sec'
+                )
+              : null,
+            !shownAny
+              ? jsx(PanelEmpty, {
+                  icon: 'search',
+                  title: t('files.noMatch'),
+                  description: t('files.emptyHint')
+                }, 'nomatch')
+              : null
+          ]
+        },
+        'scroll'
+      )
+    ]
+  })
+})
+
+const CommandPalette = memo(function CommandPalette({
+  t,
+  open,
+  data,
+  onClose,
+  onSelectTab,
+  onSelectGraphMode,
+  onSelectMember,
+  onSelectWorkstream,
+  onToggleFx,
+  onExportBundle
+}) {
+  const [query, setQuery] = useState('')
+  const [activeIdx, setActiveIdx] = useState(0)
+  const inputRef = useRef(null)
+
+  const allItems = useMemo(() => {
+    const d = data || {}
+    const out = []
+    for (const tb of TABS) {
+      out.push({
+        id: `tab:${tb}`,
+        section: t('palette.sectionNav'),
+        label: t(`tab.${tb}`),
+        meta: tb === 'graph' ? t('graph.hive') : '',
+        run: () => onSelectTab(tb)
+      })
+    }
+    out.push({
+      id: 'graph:mentions',
+      section: t('palette.sectionNav'),
+      label: `${t('tab.graph')} · ${t('graph.mentions')}`,
+      meta: '',
+      run: () => onSelectGraphMode('mentions')
+    })
+    out.push({
+      id: 'graph:timeline',
+      section: t('palette.sectionNav'),
+      label: `${t('tab.graph')} · ${t('graph.timeline')}`,
+      meta: '',
+      run: () => onSelectGraphMode('timeline')
+    })
+    out.push({
+      id: 'act:fx',
+      section: t('palette.sectionActions'),
+      label: t('palette.actionMotion'),
+      meta: '',
+      run: onToggleFx
+    })
+    out.push({
+      id: 'act:export',
+      section: t('palette.sectionActions'),
+      label: t('palette.actionExport'),
+      meta: 'JSON',
+      run: onExportBundle
+    })
+    for (const ws of deriveWorkstreamsFallback(d)) {
+      out.push({
+        id: `ws:${ws.id}`,
+        section: t('palette.sectionThreads'),
+        label: String(ws.title || ws.id),
+        meta: stateWord(t, { state: (ws.status || (ws.disp && ws.disp.state) || '') }),
+        run: () => onSelectWorkstream(ws.id)
+      })
+    }
+    for (const m of d.members || []) {
+      const nm = cleanHandle(label(m))
+      if (!nm || !m.session) continue
+      out.push({
+        id: `mem:${m.session}`,
+        section: t('palette.sectionMembers'),
+        label: `@${nm}`,
+        meta: friendlyRoleLabel(m.role_profile || m.kind || ''),
+        run: () => onSelectMember(m.session)
+      })
+    }
+    return out
+  }, [data, t, onSelectTab, onSelectGraphMode, onSelectMember, onSelectWorkstream, onToggleFx, onExportBundle])
+
+  const q = query.trim().toLowerCase()
+  const filtered = useMemo(() => {
+    if (!q) return allItems
+    return allItems.filter(it => `${it.section} ${it.label} ${it.meta}`.toLowerCase().includes(q))
+  }, [allItems, q])
+
+  useEffect(() => {
+    if (!open) return undefined
+    setQuery('')
+    setActiveIdx(0)
+    const id = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => inputRef.current && inputRef.current.focus()) : null
+    return () => {
+      if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (activeIdx >= filtered.length) setActiveIdx(Math.max(0, filtered.length - 1))
+  }, [filtered.length, activeIdx])
+
+  if (!open) return null
+
+  const runItem = item => {
+    if (!item) return
+    onClose()
+    item.run()
+  }
+
+  return jsx('div', {
+    className: 'hsw-palette-backdrop',
+    role: 'presentation',
+    onClick: e => {
+      if (e.target === e.currentTarget) onClose()
+    },
+    children: jsxs('div', {
+      className: 'hsw-palette-dialog',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': t('palette.label'),
+      onKeyDown: ev => {
+        if (ev.key === 'Escape') {
+          ev.stopPropagation()
+          onClose()
+          return
+        }
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault()
+          if (filtered.length) setActiveIdx(i => (i + 1) % filtered.length)
+          return
+        }
+        if (ev.key === 'ArrowUp') {
+          ev.preventDefault()
+          if (filtered.length) setActiveIdx(i => (i - 1 + filtered.length) % filtered.length)
+          return
+        }
+        if (ev.key === 'Enter' && filtered[activeIdx]) {
+          ev.preventDefault()
+          runItem(filtered[activeIdx])
+        }
+      },
+      children: [
+        jsxs(
+          'div',
+          {
+            className: 'hsw-palette-input-wrap',
+            children: [
+              jsx('span', { className: 'hsw-dim hsw-mono', 'aria-hidden': 'true', children: '⌘K' }, 'ico'),
+              jsx(
+                'input',
+                {
+                  ref: inputRef,
+                  type: 'text',
+                  className: 'hsw-palette-input',
+                  value: query,
+                  placeholder: t('palette.placeholder'),
+                  'aria-label': t('palette.placeholder'),
+                  onChange: ev => {
+                    setQuery(ev.target.value)
+                    setActiveIdx(0)
+                  }
+                },
+                'inp'
+              )
+            ]
+          },
+          'top'
+        ),
+        jsx(
+          'div',
+          {
+            className: 'hsw-palette-list',
+            role: 'listbox',
+            children: filtered.length
+              ? filtered.map((it, idx) =>
+                  jsxs(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': idx === activeIdx,
+                      className: cn('hsw-palette-item', idx === activeIdx && 'is-active'),
+                      onMouseEnter: () => setActiveIdx(idx),
+                      onClick: () => runItem(it),
+                      children: [
+                        jsx('span', { className: 'hsw-palette-sec', children: it.section }, 'sc'),
+                        jsx('span', { className: 'hsw-palette-lbl', children: it.label }, 'lb'),
+                        it.meta ? jsx('span', { className: 'hsw-palette-meta hsw-mono', children: it.meta }, 'mt') : null
+                      ]
+                    },
+                    it.id
+                  )
+                )
+              : jsx('div', { className: 'hsw-palette-empty hsw-dim', children: t('palette.empty') }, 'emp')
+          },
+          'list'
+        ),
+        jsx('div', { className: 'hsw-palette-foot hsw-dim', children: t('palette.hint') }, 'foot')
+      ]
+    })
+  })
+})
+
 // ── the panel ─────────────────────────────────────────────────────────────
 
 const Panel = memo(function Panel({
@@ -11962,6 +13758,8 @@ const Panel = memo(function Panel({
   const [activeWorkstreamId, setActiveWorkstreamId] = useState(null)
   const [workstreamFilter, setWorkstreamFilter] = useState('all')
   const [highlightSeq, setHighlightSeq] = useState(null)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
   const ref = useRef(null)
   const dragRef = useRef(null)
@@ -11980,8 +13778,34 @@ const Panel = memo(function Panel({
   }, [tab, onSelectMember])
 
   useEffect(() => {
+    const onGlobalKey = event => {
+      if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k') {
+        event.preventDefault()
+        event.stopPropagation()
+        setPaletteOpen(v => !v)
+        return
+      }
+      if (event.key === 'Escape' && paletteOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        setPaletteOpen(false)
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', onGlobalKey)
+      return () => window.removeEventListener('keydown', onGlobalKey)
+    }
+    return undefined
+  }, [paletteOpen])
+
+  useEffect(() => {
     const onKey = event => {
       if (event.key !== 'Escape') return
+      if (paletteOpen) {
+        event.stopPropagation()
+        setPaletteOpen(false)
+        return
+      }
       if ($lightbox.get()) {
         event.stopPropagation()
         closeLightbox()
@@ -12003,7 +13827,7 @@ const Panel = memo(function Panel({
     if (!node) return undefined
     node.addEventListener('keydown', onKey)
     return () => node.removeEventListener('keydown', onKey)
-  }, [selectedMember, activeWorkstreamId, onClose, onSelectMember])
+  }, [paletteOpen, selectedMember, activeWorkstreamId, onClose, onSelectMember])
 
   const onPointerDown = useCallback(
     event => {
@@ -12060,6 +13884,22 @@ const Panel = memo(function Panel({
     [onTab, onSelectMember]
   )
 
+  const handleToggleFx = useCallback(() => {
+    setFxMode($fxMode.get() === 'lite' ? 'full' : 'lite')
+  }, [])
+
+  const handleExportBundle = useCallback(() => {
+    exportSwarmBundle(data, telemetry)
+  }, [data, telemetry])
+
+  const handleSelectGraphMode = useCallback(
+    modeName => {
+      setGraphLaunch(prev => ({ mode: modeName || 'hive', nonce: prev.nonce + 1 }))
+      onTab('graph')
+    },
+    [onTab]
+  )
+
   const body =
     tab === 'overview'
       ? jsx(Overview, {
@@ -12076,6 +13916,7 @@ const Panel = memo(function Panel({
           onOpenBoardSeq: openBoardSeq,
           onFilterBoard: wsId => filterWorkstreamTab(wsId, 'board'),
           onFilterMembers: wsId => filterWorkstreamTab(wsId, 'members'),
+          onOpenFiles: () => onTab('files'),
           onMutate
         })
       : tab === 'board'
@@ -12110,13 +13951,25 @@ const Panel = memo(function Panel({
               workstreamFilter,
               onWorkstreamFilter: setWorkstreamFilter
             })
-          : jsx(GraphTab, {
-              state: data,
-              onSelectMember: openMemberDrawer,
-              onOpenBoardSeq: openBoardSeq,
-              onSelectWorkstream: openWorkstream,
-              t
-            })
+          : tab === 'files'
+            ? jsx(FilesTab, {
+                t,
+                ctx,
+                scopeId,
+                data,
+                onSelectMember: openMemberDrawer,
+                onOpenBoardSeq: openBoardSeq,
+                onSelectScope
+              })
+            : jsx(GraphTab, {
+                state: data,
+                onSelectMember: openMemberDrawer,
+                onOpenBoardSeq: openBoardSeq,
+                onSelectWorkstream: openWorkstream,
+                initialMode: graphLaunch.mode,
+                modeNonce: graphLaunch.nonce,
+                t
+              })
 
   const swarmShort = ((data.root_swarm || data.swarm || {}).short) || 'room'
   const panelHeight = height ? `${height}px` : `${DEFAULT_H}px`
@@ -12140,11 +13993,39 @@ const Panel = memo(function Panel({
         },
         'resize'
       ),
-      jsx(Head, { t, data, tab, onTab, onClose }, 'head'),
+      jsx(
+        Head,
+        {
+          t,
+          data,
+          tab,
+          onTab,
+          onClose,
+          onOpenPalette: () => setPaletteOpen(true),
+          onExportBundle: handleExportBundle
+        },
+        'head'
+      ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
       jsx('div', { className: 'hsw-body', children: body }, 'body'),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
-      jsx(MediaLightbox, { t, ctx }, 'lightbox')
+      jsx(MediaLightbox, { t, ctx }, 'lightbox'),
+      jsx(
+        CommandPalette,
+        {
+          t,
+          open: paletteOpen,
+          data,
+          onClose: () => setPaletteOpen(false),
+          onSelectTab: onTab,
+          onSelectGraphMode: handleSelectGraphMode,
+          onSelectMember: openMemberDrawer,
+          onSelectWorkstream: openWorkstream,
+          onToggleFx: handleToggleFx,
+          onExportBundle: handleExportBundle
+        },
+        'palette'
+      )
     ]
   })
 })
@@ -12590,10 +14471,10 @@ const CSS = `
 .hsw-band-m{font-size:.64rem;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
 .hsw-band-caret{margin-left:auto;color:var(--ui-text-quaternary);font-size:.8rem}
-.hsw-fx-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;height:18px;padding:0 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;font-weight:650;letter-spacing:.02em;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
-.hsw-fx-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-fx-btn,.hsw-head-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;height:18px;padding:0 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;font-weight:650;letter-spacing:.02em;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
+.hsw-fx-btn:hover,.hsw-head-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-fx-btn.is-on{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 42%,transparent);background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 12%,transparent)}
-.hsw-fx-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-fx-btn:focus-visible,.hsw-head-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-fx-layer{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;pointer-events:none;overflow:visible;z-index:2147483000}
 .hsw-fx-layer:popover-open{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;overflow:visible}
 .hsw-fx-ring{position:fixed;left:0;top:0;border-radius:999px;border:1.5px solid transparent;background:transparent;pointer-events:none;z-index:2147483000;will-change:transform,opacity}
@@ -12762,7 +14643,7 @@ const CSS = `
 .hsw-avatar-svg{position:relative;z-index:2;width:100%;height:100%;display:block;overflow:visible;image-rendering:pixelated}
 .hsw-av-aura{position:absolute;inset:-2px;z-index:1;pointer-events:none;border-radius:inherit;opacity:0;background:radial-gradient(circle at 58% 62%,color-mix(in srgb,currentColor 38%,transparent) 0%,transparent 72%)}
 .hsw-avatar[data-av-live="1"] .hsw-av-aura,.hsw-avatar[data-av-live="1"] [data-px-layer="body-rig"],.hsw-avatar[data-av-live="1"] [data-px-layer="screen-glow"]{will-change:transform,opacity}
-.hsw-avatar [data-px-layer="body-rig"]{transform-box:view-box;transform-origin:16px 26px}
+.hsw-avatar [data-px-layer="body-rig"]{transform-box:view-box;transform-origin:24px 31px}
 .hsw-avatar [data-px-layer="fx-sparkle"],.hsw-avatar [data-px-layer="fx-alert"],.hsw-avatar [data-px-layer="fx-check"]{transform-box:fill-box;transform-origin:center center;opacity:0}
 .hsw-avatar [data-px-layer="pose-b"],.hsw-avatar [data-px-layer="pose-blink"]{opacity:0}
 .hsw-avatar[data-av-state="working"] [data-px-layer="screen-glow"]{opacity:.88}
@@ -13017,17 +14898,10 @@ const CSS = `
 .hsw-dither-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ui-accent);animation:hsw-pulse 1.2s ease-in-out infinite;vertical-align:middle}
 .hsw-dither-dot.is-inline{margin-left:5px}
 
-.hsw-item{display:flex;flex-direction:column;border-bottom:1px solid var(--ui-stroke-tertiary)}
-.hsw-item-head{display:flex;align-items:flex-start;gap:6px;width:100%;padding:5px 6px;border:0;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:.74rem;text-align:left;border-radius:6px;cursor:default}
-.hsw-item.is-collapsible .hsw-item-head{cursor:pointer}
-.hsw-item.is-collapsible .hsw-item-head:hover{background:var(--ui-row-hover-background)}
-.hsw-item.is-tool{color:var(--ui-text-tertiary)}
-.hsw-item.is-user{color:var(--ui-text-primary)}
-.hsw-item-glyph{flex:none;width:12px;text-align:center;opacity:.7}
-.hsw-item-text{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hsw-item.is-json .hsw-item-text{font-family:var(--dt-font-mono,monospace);font-size:.71rem}
 .hsw-item-caret{flex:none;opacity:.5}
-.hsw-item-body{margin:0 6px 6px;padding:6px 8px;max-height:280px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:var(--dt-font-mono,monospace);font-size:.71rem;color:var(--ui-text-secondary);background:rgba(11,11,12,.55);border-radius:6px}
+.hsw-deliv-list{display:flex;flex-direction:column;gap:4px}
+.hsw-deliv-row{display:flex;flex-direction:column;gap:4px}
+.hsw-ws-files-link{margin-left:auto}
 
 .hsw-freeze-badge{padding:1px 6px;border-radius:4px;background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-size:.6rem;font-weight:700;text-transform:uppercase}
 
@@ -13133,7 +15007,7 @@ const CSS = `
 .hsw-mflow-lane-head{border:0;background:transparent;padding:0;text-align:left;font-size:.68rem;font-weight:650;color:var(--ui-text-secondary);cursor:pointer}
 .hsw-mflow-lane-head:hover{color:var(--ui-text-primary)}
 .hsw-mflow-lane-nodes{display:flex;flex-wrap:wrap;gap:5px}
-.hsw-mflow-pill{width:auto;height:auto;min-height:24px;padding:2px 8px 2px 5px;font-size:10px}
+.hsw-mflow-pill{width:auto;height:auto;min-height:30px;padding:2px 8px 2px 5px;font-size:10px}
 .hsw-mflow-cnt{font-size:.6rem}
 
 .hsw-graph-inspector{position:absolute;left:8px;bottom:8px;z-index:20;pointer-events:none;display:flex;flex-direction:column;gap:3px;max-width:calc(100% - 16px);padding:6px 9px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:color-mix(in srgb,var(--ui-bg-elevated) 94%,#0b0b0c);box-shadow:0 8px 22px rgba(0,0,0,.48)}
@@ -13150,7 +15024,7 @@ const CSS = `
 .hsw-hex-title{font-size:10px;line-height:1.18;font-weight:600;color:var(--ui-text-primary);text-align:center;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:126px}
 .hsw-hex-count{font-size:9px;font-family:var(--dt-font-mono,monospace);color:var(--ui-text-tertiary)}
 .hsw-hex-members{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:4px 5px;width:100%;margin:auto 0}
-.hsw-hex-member{display:flex;flex-direction:column;align-items:center;gap:2px;width:42px;padding:2px 1px;border:0;border-radius:6px;background:transparent;cursor:pointer;color:var(--ui-text-secondary)}
+.hsw-hex-member{display:flex;flex-direction:column;align-items:center;gap:2px;width:48px;padding:2px 1px;border:0;border-radius:6px;background:transparent;cursor:pointer;color:var(--ui-text-secondary)}
 .hsw-hex-member:hover:not(:disabled){background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-hex-member:disabled{cursor:default}
 .hsw-hex-member.is-retired{opacity:.42}
@@ -13164,7 +15038,7 @@ const CSS = `
 .hsw-hex-dot.is-wait{background:var(--ui-yellow,#d9a441)}
 .hsw-hex-dot.is-retired{background:var(--ui-text-quaternary)}
 .hsw-hex-wake{position:absolute;bottom:-3px;right:-5px;padding:0 3px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:7px;line-height:1.25;font-family:var(--dt-font-mono,monospace);color:var(--ui-text-secondary)}
-.hsw-hex-mname{font-size:8.2px;line-height:1.1;max-width:41px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary)}
+.hsw-hex-mname{font-size:8.2px;line-height:1.1;max-width:46px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary)}
 .hsw-hex-more{padding:1px 5px;border-radius:999px;background:var(--ui-bg-tertiary);font-size:8.5px;color:var(--ui-text-tertiary)}
 
 .hsw-hex-center-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;width:100%;height:100%;border:0;background:transparent;color:var(--ui-text-primary);cursor:pointer;padding:4px}
@@ -13187,8 +15061,8 @@ const CSS = `
 .hsw-arr.is-hot{fill:var(--ui-blue,var(--ui-accent))}
 .hsw-arr.is-dep{fill:rgba(148,163,184,.58)}
 .hsw-hex-members.is-dense{gap:2px 3px}
-.hsw-hex-members.is-dense .hsw-hex-member{width:34px;padding:1px}
-.hsw-hex-members.is-dense .hsw-hex-mname{max-width:33px;font-size:7.6px}
+.hsw-hex-members.is-dense .hsw-hex-member{width:40px;padding:1px}
+.hsw-hex-members.is-dense .hsw-hex-mname{max-width:38px;font-size:7.6px}
 .hsw-mnode.is-dense{padding:0 5px;font-size:8.4px}
 
 .hsw-mnode{display:flex;align-items:center;justify-content:center;gap:5px;width:100%;height:100%;padding:0 7px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:var(--ui-bg-secondary);color:var(--ui-text-primary);font-size:9.5px;font-weight:550;cursor:pointer;box-sizing:border-box}
@@ -13325,6 +15199,68 @@ const CSS = `
   .hsw-prog-track{width:34px}
 }
 
+.hsw-head-tool-btn{display:inline-flex;align-items:center;gap:4px}
+.hsw-kbd{font-family:var(--dt-font-mono,monospace);font-size:.58rem;opacity:.75;padding:0 3px;border-radius:3px;border:1px solid var(--ui-stroke-tertiary)}
+.hsw-bb-card{display:flex;flex-direction:column;gap:8px}
+.hsw-bb-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hsw-bb-tabs{align-self:flex-start;max-width:100%;overflow-x:auto}
+.hsw-bb-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;overscroll-behavior:contain}
+.hsw-bb-row{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.38)}
+.hsw-bb-row-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.hsw-bb-text{font-size:.73rem;color:var(--ui-text-secondary);min-width:0;word-break:break-word}
+.hsw-bb-empty{font-size:.72rem;padding:6px 2px}
+.hsw-bb-board-pill{flex:none}
+.hsw-files{display:flex;flex-direction:column;min-width:0;min-height:0;flex:1}
+.hsw-files-scroll{display:flex;flex-direction:column;gap:10px;padding:4px 14px 12px;overflow-y:auto;overscroll-behavior:contain;min-height:0;flex:1}
+.hsw-files-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(132px,100%),1fr));gap:8px}
+.hsw-file-thumb-card{display:flex;flex-direction:column;gap:5px;padding:6px}
+.hsw-file-thumb-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.hsw-file-thumb-name{font-size:.66rem;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-files-list{display:flex;flex-direction:column;gap:6px}
+.hsw-file-card{display:flex;flex-direction:column;gap:6px;padding:7px 9px}
+.hsw-file-card-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.hsw-annotations{display:flex;flex-direction:column;gap:4px;padding:6px 8px;margin-bottom:6px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:color-mix(in srgb,var(--ui-accent) 8%,transparent)}
+.hsw-ann-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.69rem;color:var(--ui-text-secondary)}
+.hsw-timeline-stage{display:flex;flex-direction:column;gap:6px;padding:8px 10px;overflow-y:auto;overscroll-behavior:contain;align-items:stretch;justify-content:flex-start}
+.hsw-tl-axis{display:flex;align-items:center;justify-content:space-between;font-size:.6rem;color:var(--ui-text-tertiary);padding:0 4px 2px;border-bottom:1px solid var(--ui-stroke-tertiary)}
+.hsw-tl-list{display:flex;flex-direction:column;gap:6px}
+.hsw-tl-row{display:flex;align-items:center;gap:10px;min-width:0;padding:4px 6px;border-radius:7px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.34)}
+.hsw-tl-row.is-dimmed{opacity:.36}
+.hsw-tl-actor{display:flex;align-items:center;gap:7px;flex:0 0 132px;min-width:0;border:0;background:transparent;padding:0;text-align:left;cursor:pointer;color:var(--ui-text-primary)}
+.hsw-tl-actor:disabled{cursor:default}
+.hsw-tl-actor-meta{display:flex;flex-direction:column;min-width:0;gap:1px}
+.hsw-tl-name{font-size:.69rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-tl-role{font-size:.59rem;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-tl-track{position:relative;flex:1;min-width:0;height:22px;border-radius:5px;background:var(--ui-bg-secondary);overflow:visible}
+.hsw-tl-bar{position:absolute;top:4px;height:14px;border-radius:4px;display:inline-flex;align-items:center;padding:0 5px;box-sizing:border-box;font-size:.58rem;font-weight:600;color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 34%,var(--ui-bg-tertiary));border:1px solid color-mix(in srgb,var(--ui-accent) 52%,transparent);overflow:hidden;white-space:nowrap}
+.hsw-tl-bar.is-working{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 34%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,transparent)}
+.hsw-tl-bar.is-done{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 22%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 45%,transparent)}
+.hsw-tl-bar.is-blocked{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 30%,var(--ui-bg-tertiary));border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 60%,transparent)}
+.hsw-tl-bar.is-waiting{background:var(--ui-bg-tertiary);border-color:var(--ui-stroke-tertiary);color:var(--ui-text-tertiary)}
+.hsw-tl-bar.is-critical{box-shadow:0 0 0 1px var(--ui-accent),0 0 10px color-mix(in srgb,var(--ui-accent) 45%,transparent)}
+.hsw-tl-bar.is-dimmed{opacity:.3}
+.hsw-tl-bar-lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-tl-dot{position:absolute;top:-3px;transform:translateX(-50%);z-index:3;padding:0 4px;height:14px;border-radius:999px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-elevated);color:var(--ui-text-secondary);font-size:.55rem;line-height:12px;cursor:pointer}
+.hsw-tl-dot:hover{border-color:var(--ui-accent);color:var(--ui-text-primary)}
+.hsw-palette-backdrop{position:fixed;inset:0;z-index:2147482900;display:flex;align-items:flex-start;justify-content:center;padding:64px 10px 16px;background:rgba(0,0,0,.55);backdrop-filter:blur(4px)}
+.hsw-palette-dialog{display:flex;flex-direction:column;width:100%;max-width:560px;max-height:min(420px,calc(100vh - 96px));border:1px solid var(--ui-stroke-primary);border-radius:11px;background:var(--ui-bg-elevated);box-shadow:0 18px 42px rgba(0,0,0,.62);overflow:hidden}
+.hsw-palette-input-wrap{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--ui-stroke-tertiary)}
+.hsw-palette-input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--ui-text-primary);font:inherit;font-size:.82rem}
+.hsw-palette-list{display:flex;flex-direction:column;gap:2px;padding:6px;overflow-y:auto;overscroll-behavior:contain;max-height:300px}
+.hsw-palette-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border:0;border-radius:7px;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:.75rem;text-align:left;cursor:pointer}
+.hsw-palette-item.is-active,.hsw-palette-item:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-palette-sec{font-size:.63rem;text-transform:uppercase;letter-spacing:.04em;color:var(--ui-text-tertiary);min-width:64px;flex:none}
+.hsw-palette-lbl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550}
+.hsw-palette-meta{font-size:.66rem;color:var(--ui-text-tertiary);flex:none}
+.hsw-palette-empty{padding:18px 12px;text-align:center;font-size:.75rem}
+.hsw-palette-foot{padding:6px 12px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.63rem}
+
+@container hsw-panel (max-width: 559px){
+  .hsw-tl-row{flex-direction:column;align-items:stretch;gap:5px}
+  .hsw-tl-actor{flex:none;width:100%}
+  .hsw-files-scroll{padding:4px 10px 10px}
+}
+
 @container hsw-panel (max-width: 540px){
   .hsw-head{padding:6px 8px 2px 10px;gap:6px}
   .hsw-tabs{gap:10px;padding:0 10px}
@@ -13348,12 +15284,11 @@ const CSS = `
 
 @container hsw-panel (max-width: 380px){
   .hsw-head-title{font-size:.78rem}
-  .hsw-live-label{display:none}
+  .hsw-live-label,.hsw-export-btn,.hsw-head-tool-lbl{display:none}
   .hsw-tabs{gap:8px}
   .hsw-tab{font-size:.72rem}
   .hsw-tab-n{display:none}
   .hsw-prog-track{width:36px}
-  .hsw-board-card .hsw-avatar,.hsw-member-card .hsw-avatar,.hsw-team-card .hsw-avatar{width:26px!important;height:26px!important;min-width:26px!important}
   .hsw-foot-now-wrap,.hsw-foot-sep-now,.hsw-foot-updated{display:none}
 }
 
@@ -13370,10 +15305,14 @@ const CSS = `
 }
 
 @container hsw-panel (max-width: 340px){
+  .hsw-head{gap:4px;padding:5px 6px 2px 8px}
+  .hsw-live-badge{margin-right:0}
+  .hsw-tabs{flex-wrap:wrap;gap:0 8px;padding:0 10px}
+  .hsw-tab{height:26px;font-size:.7rem}
   .hsw-hive-compact-grid{grid-template-columns:minmax(0,1fr)}
 }
 
-@container hsw-drawer (max-width: 680px){
+@container hsw-drawer (max-width: 780px){
   .hsw-drawer-head{flex-wrap:wrap;align-items:flex-start;gap:6px 8px;padding:7px 10px}
   .hsw-drawer-head>.hsw-back-btn{order:0}
   .hsw-drawer-head>.hsw-avatar{order:1}
@@ -13381,12 +15320,16 @@ const CSS = `
   .hsw-drawer-actions{order:3;margin-left:auto}
   .hsw-drawer-head>.hsw-spacer{display:none}
   .hsw-drawer-meta{order:4;flex:1 1 100%;padding-left:0;justify-content:flex-start}
+}
+
+@container hsw-drawer (max-width: 680px){
   .hsw-lane-bar{flex-wrap:wrap;padding:5px 10px;gap:6px}
   .hsw-say{flex-wrap:wrap;padding:6px 10px;gap:6px}
   .hsw-say-input{flex:1 1 180px}
 }
 
 @container hsw-drawer (max-width: 360px){
+  .hsw-drawer-head>.hsw-avatar{width:44px!important;height:44px!important;min-width:44px!important}
   .hsw-drawer-ident{flex:1 1 80px}
   .hsw-drawer-meta{gap:6px}
   .hsw-lane-toggles{flex-wrap:wrap}
@@ -13427,6 +15370,9 @@ const EN = {
     unread: n => `${n} unread`,
     offline: 'offline'
   },
+  common: {
+    assistant: 'assistant'
+  },
   panel: {
     title: 'Swarm',
     label: 'Swarm panel for this session',
@@ -13436,19 +15382,24 @@ const EN = {
     countsTitle: 'Active teammates out of total team members',
     calls: n => (String(n) === '1' ? '1 tool run' : `${n} tool runs`),
     callsTitle: 'Total tool actions run by teammates',
-    callsCompact: n => `${n} tools`,
-    tokensCompact: n => `${n} tok`,
-    fxFull: 'FX',
-    fxLite: 'FX Lite',
-    fxTitle: 'Toggle full arcade telemetry effects vs reduced non-spatial flash',
+    callsCompact: n => (String(n) === '1' ? '1 call' : `${n} calls`),
+    tokensCompact: n => `${n} tokens`,
+    fxFull: 'Motion',
+    fxLite: 'Minimal',
+    fxTitle: 'Toggle full animations or minimal motion',
+    paletteBtn: 'Palette',
+    paletteHint: 'Command palette (Ctrl+K)',
+    exportBtn: 'Export',
+    exportHint: 'Export swarm bundle (JSON)',
     close: 'Close the swarm panel',
     resize: 'Resize the swarm panel'
   },
-  tab: { overview: 'Overview', board: 'Board', members: 'Members', graph: 'Graph' },
+  tab: { overview: 'Overview', board: 'Board', members: 'Members', files: 'Files', graph: 'Graph' },
   scope: {
-    all: 'All Scopes',
-    breadcrumbs: 'Scope hierarchy',
-    open: 'Open scope ↗'
+    all: 'All teams',
+    breadcrumbs: 'Team hierarchy',
+    open: 'Open team ↗',
+    tryCount: (attempt, max) => `Try ${attempt}/${max}`
   },
   overview: {
     empty: 'No goal or active workstreams in this scope yet.',
@@ -13458,6 +15409,7 @@ const EN = {
     team: 'The team',
     back: 'Back to Overview',
     deliverables: 'Deliverables',
+    openFiles: 'Open in Files →',
     tasksDone: (done, total) => `${done} of ${total} tasks done`,
     tasksSkipped: n => `· ${n} skipped`,
     locksBadge: n => (n === 1 ? '1 file lock' : `${n} file locks`),
@@ -13468,11 +15420,11 @@ const EN = {
     internalHandoffs: 'Pending handoffs',
     waitingOn: name => `Waiting on @${cleanHandle(name)}`,
     viewBoard: 'View in Board →',
-    parkedZero: 'Standby · $0',
+    parkedZero: 'Standby',
     approve: 'Approve',
     approved: '✓ Approved',
     replied: '✓ Replied',
-    dismissWatchdog: 'Dismiss Watchdog',
+    dismissWatchdog: 'Dismiss alert',
     dismissed: '✓ Dismissed',
     cancelSwarm: 'Cancel Swarm',
     cancelled: '✓ Cancelled',
@@ -13513,12 +15465,13 @@ const EN = {
     team: 'TEAM',
     retired: 'Completed & Archived',
     back: 'Back to Members',
-    parkedHint: 'On standby using $0 tokens — wakes automatically on @mention or message',
+    parkedBadge: 'Standby',
+    parkedHint: 'Paused at zero token usage — wakes automatically when tagged or messaged',
     noPostsYet: 'No board posts yet',
     tasksShort: 'tasks',
     wakeCount: n => `Woke ${n}×`,
     tasksLabel: (done, total) => `Tasks (${done}/${total})`,
-    triageLabel: 'Filter by triage tier',
+    triageLabel: 'Filter by status',
     triageAttention: 'Attention',
     triageActive: 'Active',
     triageStandby: 'Standby'
@@ -13537,11 +15490,11 @@ const EN = {
   lane: {
     back: 'Back to Members',
     loading: 'Loading conversation…',
-    empty: 'Nothing on this lane yet',
+    empty: 'No activity from this teammate yet',
     emptyHint: 'This member has not written a message yet.',
-    error: 'This lane could not be read',
+    error: 'Could not load this conversation',
     errorHint: 'The transcript is read from the session store; try again in a moment.',
-    ask: 'Ask this member (puts @name in the composer)',
+    ask: 'Mention @name in chat',
     open: 'Open this member as its own session',
     retire: 'Retire',
     retireHint: 'Retire this teammate (stops future wakes)',
@@ -13570,7 +15523,7 @@ const EN = {
     commandArgs: 'Command',
     arguments: 'Arguments',
     diff: 'Diff',
-    writtenFile: 'Written',
+    writtenFile: 'New file',
     writeLines: n => `+${n} lines`,
     loadOlder: 'Load older',
     loadingOlder: 'Loading older…',
@@ -13625,6 +15578,8 @@ const EN = {
     empty: 'No graph data in this scope yet.',
     hive: 'Clusters',
     mentions: 'Message flow',
+    timeline: 'Timeline',
+    viewMode: 'Graph view mode',
     live: 'Live',
     paused: 'History',
     evenPacing: 'Step-by-step',
@@ -13646,13 +15601,63 @@ const EN = {
     zoomOut: 'Zoom out',
     zoomFit: 'Fit',
     zoomCluster: 'Zoom',
-    otherLane: 'Other',
+    otherLane: 'General',
     openMember: name => `Open @${name} conversation`,
     openPost: n => `Open Post #${n} in Board`,
     openOverview: 'Open in Overview →',
     coordinator: 'Coordinator',
     primary: 'Primary',
-    noEvents: 'No board messages recorded yet — showing current topology.'
+    noEvents: 'No board messages yet — showing current team layout.'
+  },
+  files: {
+    title: 'Files & Outputs',
+    search: 'Search files, patches, images, checks…',
+    filterAll: 'All',
+    filterImages: 'Images',
+    filterDiffs: 'Diffs & Files',
+    filterChecks: 'Checks',
+    locksTitle: n => (n === 1 ? '1 active file lock' : `${n} active file locks`),
+    typeDiff: 'Changes',
+    typeSummary: 'Summary',
+    typeNotes: 'Notes',
+    typeCheck: 'Check',
+    typeLog: 'Log',
+    annotations: 'Annotations',
+    empty: 'No files or outputs yet',
+    emptyHint: 'Screenshots, patches, reports, and verification checks appear here.',
+    noMatch: 'No files match this filter'
+  },
+  blackboard: {
+    title: 'Blackboard',
+    tabOpen: 'Open',
+    tabResolved: 'Resolved',
+    tabFacts: 'Facts & Contracts',
+    tabChecks: 'Checks',
+    empty: 'No items in this view yet.',
+    viewAll: 'Open in Board →',
+    filterChip: 'Open decisions'
+  },
+  timeline: {
+    criticalPath: 'Critical path',
+    empty: 'No timeline spans yet.',
+    duration: s => `${s}s`,
+    handoff: n => `#${n}`,
+    statusActive: 'Active',
+    statusBlocked: 'Blocked',
+    statusWaiting: 'Standby',
+    statusDone: 'Done'
+  },
+  palette: {
+    placeholder: 'Jump to view, teammate, workstream, or action…',
+    label: 'Command palette',
+    empty: 'No matching commands',
+    sectionNav: 'Views',
+    sectionMembers: 'Teammates',
+    sectionThreads: 'Workstreams',
+    sectionActions: 'Actions',
+    actionMotion: 'Toggle motion mode (Full / Minimal)',
+    actionExport: 'Export swarm bundle (JSON)',
+    hint: '↑↓ navigate · Enter select · Esc close'
   },
   foot: {
     head: n => (Number(n) === 1 ? '1 post' : `${n} posts`),
@@ -13692,6 +15697,9 @@ const AR = {
     unread: n => `${n} غير مقروء`,
     offline: 'غير متصل'
   },
+  common: {
+    assistant: 'المساعد'
+  },
   panel: {
     title: 'السرب',
     label: 'لوحة السرب لهذه الجلسة',
@@ -13701,19 +15709,24 @@ const AR = {
     countsTitle: 'الوكلاء النشطون من إجمالي الفريق',
     calls: n => `${n} أداة`,
     callsTitle: 'إجمالي تنفيذات الأدوات بواسطة الفريق',
-    callsCompact: n => `${n} أداة`,
+    callsCompact: n => `${n} استدعاء`,
     tokensCompact: n => `${n} رمز`,
-    fxFull: 'مؤثرات',
-    fxLite: 'مؤثرات خفيفة',
-    fxTitle: 'تبديل التأثيرات الحركية الكاملة مقابل الوميض الهادئ',
+    fxFull: 'حركة',
+    fxLite: 'هادئ',
+    fxTitle: 'تبديل الرسوم المتحركة الكاملة أو الحركة البسيطة',
+    paletteBtn: 'الأوامر',
+    paletteHint: 'لوحة الأوامر (Ctrl+K)',
+    exportBtn: 'تصدير',
+    exportHint: 'تصدير حزمة السرب (JSON)',
     close: 'إغلاق لوحة السرب',
     resize: 'تغيير ارتفاع لوحة السرب'
   },
-  tab: { overview: 'نظرة عامة', board: 'اللوحة', members: 'الأعضاء', graph: 'الرسم' },
+  tab: { overview: 'نظرة عامة', board: 'اللوحة', members: 'الأعضاء', files: 'الملفات', graph: 'الرسم' },
   scope: {
-    all: 'كل النطاقات',
-    breadcrumbs: 'تسلسل النطاقات',
-    open: 'فتح النطاق ↗'
+    all: 'كل الفرق',
+    breadcrumbs: 'تسلسل الفرق',
+    open: 'فتح الفريق ↗',
+    tryCount: (attempt, max) => `محاولة ${attempt}/${max}`
   },
   overview: {
     empty: 'لا أهداف أو مسارات عمل في هذا النطاق بعد.',
@@ -13723,6 +15736,7 @@ const AR = {
     team: 'الفريق',
     back: 'رجوع إلى النظرة العامة',
     deliverables: 'المخرجات',
+    openFiles: 'فتح في الملفات ←',
     tasksDone: (done, total) => `أُنجزت ${done} من ${total} مهمة`,
     tasksSkipped: n => `· تخطّى ${n}`,
     locksBadge: n => (n === 1 ? 'ملف محجوز واحد' : `${n} ملفات محجوزة`),
@@ -13733,11 +15747,11 @@ const AR = {
     internalHandoffs: 'تسليمات معلقة',
     waitingOn: name => `بانتظار @${cleanHandle(name)}`,
     viewBoard: 'عرض في اللوحة ←',
-    parkedZero: 'استعداد · $0',
+    parkedZero: 'استعداد',
     approve: 'موافقة',
     approved: '✓ تمت الموافقة',
     replied: '✓ تم الرد',
-    dismissWatchdog: 'تجاهل المراقب',
+    dismissWatchdog: 'تجاهل التنبيه',
     dismissed: '✓ تم التجاهل',
     cancelSwarm: 'إلغاء السرب',
     cancelled: '✓ تم الإلغاء',
@@ -13778,12 +15792,13 @@ const AR = {
     team: 'الفريق',
     retired: 'مكتمل ومؤرشف',
     back: 'رجوع إلى الأعضاء',
-    parkedHint: 'في وضع الاستعداد عند $0 — يستيقظ تلقائياً عند الإشارة أو الإرسال',
+    parkedBadge: 'استعداد',
+    parkedHint: 'متوقف مؤقتاً دون استهلاك للرموز — يستيقظ تلقائياً عند الإشارة أو الإرسال',
     noPostsYet: 'لا توجد منشورات على اللوحة بعد',
     tasksShort: 'مهام',
     wakeCount: n => `إيقاظ ${n}×`,
     tasksLabel: (done, total) => `المهام (${done}/${total})`,
-    triageLabel: 'تصفية حسب الأولوية',
+    triageLabel: 'تصفية حسب الحالة',
     triageAttention: 'انتباه',
     triageActive: 'نشط',
     triageStandby: 'استعداد'
@@ -13802,11 +15817,11 @@ const AR = {
   lane: {
     back: 'رجوع إلى الأعضاء',
     loading: 'جارٍ تحميل المحادثة…',
-    empty: 'لا شيء في هذا المسار بعد',
+    empty: 'لا يوجد نشاط من هذا العضو بعد',
     emptyHint: 'لم يكتب هذا العضو أي رسالة بعد.',
-    error: 'تعذّرت قراءة هذا المسار',
+    error: 'تعذّر تحميل هذه المحادثة',
     errorHint: 'يُقرأ النص من مخزن الجلسات؛ حاول بعد لحظة.',
-    ask: 'سؤال هذا العضو (يضع @الاسم في المحرر)',
+    ask: 'اذكر @الاسم في المحادثة',
     open: 'فتح هذا العضو كجلسة مستقلة',
     retire: 'تقاعد',
     retireHint: 'تقاعد هذا العضو (إيقاف الإيقاظات القادمة)',
@@ -13835,7 +15850,7 @@ const AR = {
     commandArgs: 'الأمر',
     arguments: 'المعطيات',
     diff: 'الفروقات',
-    writtenFile: 'محتوى الملف',
+    writtenFile: 'ملف جديد',
     writeLines: n => `+${n} سطر`,
     loadOlder: 'تحميل الأقدم',
     loadingOlder: 'جارٍ تحميل الأقدم…',
@@ -13890,6 +15905,8 @@ const AR = {
     empty: 'لا توجد بيانات رسم بياني في هذا النطاق بعد.',
     hive: 'المجموعات',
     mentions: 'تدفق الرسائل',
+    timeline: 'الجدول الزمني',
+    viewMode: 'وضع عرض الرسم',
     live: 'مباشر',
     paused: 'سجل',
     evenPacing: 'خطوة بخطوة',
@@ -13911,13 +15928,63 @@ const AR = {
     zoomOut: 'تصغير',
     zoomFit: 'ملاءمة',
     zoomCluster: 'تكبير',
-    otherLane: 'أخرى',
+    otherLane: 'عام',
     openMember: name => `فتح محادثة @${name}`,
     openPost: n => `فتح المنشور #${n} في اللوحة`,
     openOverview: 'فتح في النظرة العامة ←',
     coordinator: 'المنسق',
     primary: 'الرئيسي',
-    noEvents: 'لا توجد رسائل بعد — عرض البنية الحالية.'
+    noEvents: 'لا توجد رسائل بعد — عرض تخطيط الفريق الحالي.'
+  },
+  files: {
+    title: 'الملفات والمخرجات',
+    search: 'تصفية الملفات، الفروقات، الصور، الفحوصات…',
+    filterAll: 'الكل',
+    filterImages: 'الصور',
+    filterDiffs: 'الفروقات والملفات',
+    filterChecks: 'الفحوصات',
+    locksTitle: n => (n === 1 ? 'قفل ملف نشط واحد' : `${n} أقفال ملفات نشطة`),
+    typeDiff: 'تغييرات',
+    typeSummary: 'ملخص',
+    typeNotes: 'ملاحظات',
+    typeCheck: 'فحص',
+    typeLog: 'سجل',
+    annotations: 'التعليقات التوضيحية',
+    empty: 'لا ملفات أو مخرجات بعد',
+    emptyHint: 'تظهر هنا اللقطات والتعديلات والتقارير وفحوصات التحقق أثناء عمل السرب.',
+    noMatch: 'لا توجد ملفات مطابقة'
+  },
+  blackboard: {
+    title: 'السبورة المشتركة',
+    tabOpen: 'مفتوحة',
+    tabResolved: 'محسومة',
+    tabFacts: 'الحقائق والعقود',
+    tabChecks: 'الفحوصات',
+    empty: 'لا توجد عناصر في هذا العرض بعد.',
+    viewAll: 'فتح في اللوحة ←',
+    filterChip: 'قرارات مفتوحة'
+  },
+  timeline: {
+    criticalPath: 'المسار الحرج',
+    empty: 'لا توجد فترات زمنية مسجلة بعد.',
+    duration: s => `${s}ث`,
+    handoff: n => `#${n}`,
+    statusActive: 'نشط',
+    statusBlocked: 'معلّق',
+    statusWaiting: 'استعداد',
+    statusDone: 'انتهى'
+  },
+  palette: {
+    placeholder: 'انتقل إلى عرض، عضو، مسار عمل، أو إجراء…',
+    label: 'لوحة الأوامر',
+    empty: 'لا توجد أوامر مطابقة',
+    sectionNav: 'العروض',
+    sectionMembers: 'الأعضاء',
+    sectionThreads: 'مسارات العمل',
+    sectionActions: 'إجراءات',
+    actionMotion: 'تبديل وضع الحركة (كامل / هادئ)',
+    actionExport: 'تصدير حزمة السرب (JSON)',
+    hint: '↑↓ للتنقل · Enter للاختيار · Esc للإغلاق'
   },
   foot: {
     head: n => `${n} منشوراً`,

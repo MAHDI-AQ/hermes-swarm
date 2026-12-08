@@ -76,9 +76,41 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         UNIQUE (scope_id, producer_session, step_id, name, attempt, version)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_step ON artifacts(scope_id, step_id, attempt, id DESC)",
+    """CREATE TABLE IF NOT EXISTS facts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+        project_key TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT 'workspace',
+        key TEXT NOT NULL, value_json TEXT NOT NULL DEFAULT '{}',
+        kind TEXT NOT NULL DEFAULT 'env', confidence REAL NOT NULL DEFAULT 0.8,
+        status TEXT NOT NULL DEFAULT 'active', author_session TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '', evidence_ref TEXT NOT NULL DEFAULT '',
+        supersedes_id INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope_id, status, namespace, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_key, status, id DESC)",
+    """CREATE TABLE IF NOT EXISTS artifact_annotations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+        artifact_id INTEGER NOT NULL, author_session TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT 'nit',
+        anchor_json TEXT NOT NULL DEFAULT '{}', body TEXT NOT NULL DEFAULT '',
+        resolved INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_art_ann_scope ON artifact_annotations(scope_id, artifact_id, id ASC)",
+    """CREATE TABLE IF NOT EXISTS reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+        artifact_ref TEXT NOT NULL, author_session TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '', rubric_json TEXT NOT NULL DEFAULT '[]',
+        reviewers_json TEXT NOT NULL DEFAULT '[]', quorum_json TEXT NOT NULL DEFAULT '{}',
+        blind INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1,
+        max_rounds INTEGER NOT NULL DEFAULT 2, state TEXT NOT NULL DEFAULT 'open',
+        votes_json TEXT NOT NULL DEFAULT '[]', crs_json TEXT NOT NULL DEFAULT '[]',
+        created_ts REAL NOT NULL, updated_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
 )
 SCHEMA_V7 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "artifacts")
+V12_TABLES = ("facts", "artifact_annotations", "reviews")
+ALL_TABLES = V7_TABLES + V12_TABLES
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "events", "threads", "notes", "escalations", "slots", "swarms", "members")
 _STEP_STATUSES = frozenset({"pending", "active", "waiting", "done", "failed", "blocked", "skipped"})
@@ -433,6 +465,45 @@ def ensure_v11_columns(conn: sqlite3.Connection) -> None:
         for col, ddl in specs:
             if col not in existing:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+    ensure_v12_schema(conn)
+
+
+def ensure_v12_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure v12.0 ADE tables (facts, artifact_annotations, reviews) and indexes exist."""
+    for stmt in (
+        "CREATE INDEX IF NOT EXISTS idx_artifacts_sha ON artifacts(scope_id, sha256)",
+        """CREATE TABLE IF NOT EXISTS facts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+            project_key TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT 'workspace',
+            key TEXT NOT NULL, value_json TEXT NOT NULL DEFAULT '{}',
+            kind TEXT NOT NULL DEFAULT 'env', confidence REAL NOT NULL DEFAULT 0.8,
+            status TEXT NOT NULL DEFAULT 'active', author_session TEXT NOT NULL DEFAULT '',
+            author_name TEXT NOT NULL DEFAULT '', evidence_ref TEXT NOT NULL DEFAULT '',
+            supersedes_id INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope_id, status, namespace, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_key, status, id DESC)",
+        """CREATE TABLE IF NOT EXISTS artifact_annotations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+            artifact_id INTEGER NOT NULL, author_session TEXT NOT NULL DEFAULT '',
+            author_name TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT 'nit',
+            anchor_json TEXT NOT NULL DEFAULT '{}', body TEXT NOT NULL DEFAULT '',
+            resolved INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_art_ann_scope ON artifact_annotations(scope_id, artifact_id, id ASC)",
+        """CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+            artifact_ref TEXT NOT NULL, author_session TEXT NOT NULL DEFAULT '',
+            author_name TEXT NOT NULL DEFAULT '', rubric_json TEXT NOT NULL DEFAULT '[]',
+            reviewers_json TEXT NOT NULL DEFAULT '[]', quorum_json TEXT NOT NULL DEFAULT '{}',
+            blind INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1,
+            max_rounds INTEGER NOT NULL DEFAULT 2, state TEXT NOT NULL DEFAULT 'open',
+            votes_json TEXT NOT NULL DEFAULT '[]', crs_json TEXT NOT NULL DEFAULT '[]',
+            created_ts REAL NOT NULL, updated_ts REAL NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
+    ):
+        conn.execute(stmt)
 
 
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
