@@ -129,7 +129,10 @@ def _broadcast_desktop(event_type: str, payload: dict[str, Any]) -> None:
         ).strip()
         emit_fn = getattr(pe, "emit_plugin_session_event", None)
         bcast_fn = getattr(pe, "broadcast_plugin_event", None)
-        in_gateway = "tui_gateway.server" in sys.modules
+        in_gateway = (
+            ("tui_gateway.server" in sys.modules)
+            or (getattr(sys.modules.get("gateway.run_api"), "_ACTIVE_RUNNER", None) is not None)
+        )
         is_bcast_mock = callable(bcast_fn) and getattr(bcast_fn, "__module__", "") != "hermes_cli.plugin_events"
 
         if owner_sess and callable(emit_fn):

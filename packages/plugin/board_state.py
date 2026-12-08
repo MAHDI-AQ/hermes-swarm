@@ -1486,6 +1486,70 @@ def _step_is_superseded(step: dict[str, Any]) -> bool:
     return bool(isinstance(wp, dict) and wp.get("superseded_by"))
 
 
+_SCOPE_CANCEL_SUMMARY_RE = re.compile(
+    r"\b(?:cancel(?:led|ed)?|halted|aborted|user halted|stopped by user|killed)\b",
+    re.IGNORECASE,
+)
+_EVIDENCE_SLUG_RE = re.compile(r"^(?:evidence|check|verdict|auto)[-_:/][0-9a-f]{4,}$", re.IGNORECASE)
+_SHELL_CD_PREFIX_RE = re.compile(
+    r"^(?:(?:cd|set-location|pushd)\s+(?:\"[^\"]+\"|'[^']+'|[^&;\n]+?)\s*(?:&&|;)\s*)+",
+    re.IGNORECASE,
+)
+
+
+def _is_scope_cancelled(scope_row: dict[str, Any] | None) -> bool:
+    """Return True when a scope was explicitly cancelled/halted rather than completed."""
+    if not isinstance(scope_row, dict):
+        return False
+    cb = str(scope_row.get("closed_by") or "").strip().lower()
+    if cb in ("cancelled", "canceled", "user_cancel", "aborted"):
+        return True
+    is_closed = str(scope_row.get("state") or "").strip().lower() == "closed" or scope_row.get("closed_ts") is not None
+    if is_closed and _SCOPE_CANCEL_SUMMARY_RE.search(str(scope_row.get("summary") or "")):
+        return True
+    return False
+
+
+def _step_counts_honest(step_rows: list[dict[str, Any]]) -> tuple[int, int, int]:
+    """Return ``(done_count, cancelled_count, total_count)`` counting only true ``done`` steps."""
+    done_n = sum(1 for x in step_rows if str(x.get("status") or "").lower() == "done")
+    cancelled_n = sum(
+        1
+        for x in step_rows
+        if str(x.get("status") or "").lower() in ("skipped", "cancelled", "canceled") and not _step_is_superseded(x)
+    )
+    live_n = sum(1 for x in step_rows if not _step_is_superseded(x))
+    return done_n, cancelled_n, (live_n if live_n > 0 else len(step_rows))
+
+
+def _extract_check_command(meta_dict: dict[str, Any], body_prefix: str) -> str:
+    """Extract clean shell command from check metadata or ``$ <cmd>`` body header."""
+    cmd = str(meta_dict.get("cmd") or meta_dict.get("command") or "").strip()
+    if cmd:
+        return re.sub(r"\s+", " ", cmd)[:400]
+    for ln in str(body_prefix or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("$ "):
+            return re.sub(r"\s+", " ", s[2:].strip())[:400]
+        break
+    return ""
+
+
+def _humanize_check_name(art_name: str, cmd: str, stype: str) -> str:
+    """Replace raw ``evidence:<hex>`` machine slugs with a clean human-readable command label."""
+    raw = str(art_name or "").strip()
+    is_slug = not raw or raw.lower().startswith("evidence:") or bool(_EVIDENCE_SLUG_RE.match(raw))
+    if not is_slug:
+        return raw
+    c = str(cmd or "").strip()
+    if c:
+        stripped = _SHELL_CD_PREFIX_RE.sub("", c).strip() or c
+        return _clean_preview(stripped, 88)
+    return "Verdict" if stype == "verdict" else "Verification check"
+
+
 def _step_is_frozen(step: dict[str, Any]) -> bool:
     if _step_is_superseded(step):
         return False
@@ -1544,7 +1608,7 @@ def _summarize_ws_state(
     mapped = [_step_to_overview_state(s) for s in live_steps]
     any_step_raw_active = any(str(s.get("status") or "").lower() == "active" for s in live_steps)
 
-    # Honest live-first precedence: active > review > blocked > waiting > done > queued
+    # Honest live-first precedence: active > review > blocked > waiting > cancelled > done > queued
     if has_active_member or "active" in mapped or (ws_members is not None and any_step_raw_active):
         return "active", has_issues, issue_count
     if "review" in mapped:
@@ -1553,6 +1617,8 @@ def _summarize_ws_state(
         return "blocked", has_issues, issue_count
     if "waiting" in mapped or has_waiting_member:
         return "waiting", has_issues, issue_count
+    if live_steps and any(st == "cancelled" for st in mapped) and all(st in ("done", "cancelled") for st in mapped):
+        return "cancelled", has_issues, issue_count
     if not live_steps or all(st == "done" for st in mapped):
         return "done", has_issues, issue_count
     return "queued", has_issues, issue_count
@@ -1636,8 +1702,10 @@ def _step_to_overview_state(step: dict[str, Any], has_evidence: bool = False) ->
     if _step_is_superseded(step):
         return "done"
     raw = str(step.get("status") or "pending").lower()
-    if raw in ("done", "skipped"):
+    if raw == "done":
         return "done"
+    if raw in ("skipped", "cancelled", "canceled"):
+        return "cancelled"
     if raw == "blocked" or _step_is_frozen(step):
         return "blocked"
     if raw == "failed":
@@ -1776,8 +1844,10 @@ def _redact_sealed_review_data(
 
 def _normalize_thread_state(raw: str) -> str:
     s = str(raw or "").strip().lower()
-    if s in ("done", "closed", "completed", "skipped"):
+    if s in ("done", "closed", "completed"):
         return "done"
+    if s in ("skipped", "cancelled", "canceled"):
+        return "cancelled"
     if s in ("blocked", "failed", "frozen", "error"):
         return "blocked"
     if s in ("waiting", "paused", "idle", "sleeping", "waiting_escalation"):
@@ -1871,14 +1941,26 @@ def state_payload(
         step_by_id[sid_int] = d
         step_names_by_id[sid_int] = str(d.get("name") or f"step-{sid_int}")
 
-    # Resolve explicit + pre-v11 historical lane supersession so older failed/blocked steps never lock active/completed workstreams
+    # Resolve explicit + pre-v11 historical lane supersession & won race-group losers
     non_failed_by_scope: dict[str, list[dict[str, Any]]] = {}
+    won_race_by_scope: dict[tuple[str, str], int] = {}
     for d in all_steps_dicts:
-        if str(d.get("status") or "").lower() in ("pending", "active", "waiting", "done"):
+        st_l = str(d.get("status") or "").lower()
+        if st_l in ("pending", "active", "waiting", "done"):
             non_failed_by_scope.setdefault(str(d["scope_id"]), []).append(d)
+        rg_k = str(d.get("race_group") or "").strip().lower()
+        if rg_k and st_l == "done":
+            won_race_by_scope.setdefault((str(d["scope_id"]), rg_k), int(d["step_id"]))
     for d in all_steps_dicts:
         sup_id = int(d["work_packet"].get("superseded_by") or 0)
-        if not sup_id and str(d.get("status") or "").lower() in ("failed", "blocked"):
+        d_st_l = str(d.get("status") or "").lower()
+        if not sup_id and d_st_l == "skipped":
+            rg_k = str(d.get("race_group") or "").strip().lower()
+            if rg_k:
+                win_id = won_race_by_scope.get((str(d["scope_id"]), rg_k), 0)
+                if win_id and win_id != int(d["step_id"]):
+                    sup_id = win_id
+        if not sup_id and d_st_l in ("failed", "blocked"):
             sid_int = int(d["step_id"])
             sc_id = str(d["scope_id"])
             d_lk = str(d.get("lane_key") or "").strip().lower()
@@ -2001,12 +2083,14 @@ def state_payload(
                 "claim_count": claim_counts_by_scope.get(sid, 0),
                 "artifact_count": artifact_counts_by_scope.get(sid, 0),
                 "step_counts": {
-                    "total": len(sc_steps),
-                    "done": sum(1 for x in sc_steps if x["status"] in ("done", "skipped") or x.get("superseded")),
+                    "total": _step_counts_honest(sc_steps)[2],
+                    "done": _step_counts_honest(sc_steps)[0],
+                    "cancelled": _step_counts_honest(sc_steps)[1],
                     "active": sum(1 for x in sc_steps if x["status"] == "active"),
                     "waiting": sum(1 for x in sc_steps if x["status"] == "waiting"),
                     "failed": sum(1 for x in sc_steps if x["status"] in ("failed", "blocked") and not x.get("superseded")),
                 },
+                "scope_cancelled": _is_scope_cancelled(sc),
             }
         )
 
@@ -2051,6 +2135,9 @@ def state_payload(
         cur = scope_map.get(str(psid)) if psid else None
     breadcrumbs.reverse()
 
+    root_cancelled = _is_scope_cancelled(root_scope)
+    scope_cancelled = _is_scope_cancelled(active_row) or (is_all_scopes and root_cancelled)
+
     active_scope = {
         "scope_id": active_scope_id,
         "root_swarm_id": str(active_row["root_swarm_id"]),
@@ -2062,6 +2149,7 @@ def state_payload(
         "owner_session": active_row.get("owner_session") or "",
         "tier": active_row.get("tier") or "B",
         "state": active_row.get("state") or "open",
+        "scope_cancelled": scope_cancelled,
         "vision_anchor": active_row["vision_anchor"],
         "plan": active_row["plan"],
         "loop_spec": active_row["loop_spec"],
@@ -2085,7 +2173,7 @@ def state_payload(
         )
     )
     raw_root_owner = str(root_scope.get("owner_session") or "").strip()
-    root_label = "primary" if has_distinct_coord else "coordinator"
+    root_label = "primary"
 
     role_label_by_session: dict[str, str] = {}
     role_profile_by_session: dict[str, str] = {}
@@ -2155,7 +2243,7 @@ def state_payload(
         if int(sc.get("depth") or 0) == 0:
             for alias in root_owner_aliases:
                 role_label_by_session[alias] = root_label
-                role_profile_by_session.setdefault(alias, "coordinator")
+                role_profile_by_session.setdefault(alias, "primary")
             continue
         if not ow:
             continue
@@ -2404,8 +2492,7 @@ def state_payload(
             ).fetchone()[0]
         )
         m_steps = member_steps_map.get(sid, [])
-        tasks_total = len(m_steps)
-        tasks_done = sum(1 for x in m_steps if str(x.get("status") or "") in ("done", "skipped") or x.get("superseded"))
+        tasks_done, _, tasks_total = _step_counts_honest(m_steps)
         wake_count = int(d.get("wake_count") or 0)
         turns_count = max(wake_count + (1 if d.get("started_ts") else 0), tasks_done)
         task_history = [
@@ -2567,7 +2654,8 @@ def state_payload(
     evidence_steps: set[int] = set()
     verdict_steps: set[int] = set()
     check_items_raw: list[dict[str, Any]] = []
-    dedup_art_idx: dict[tuple[str, str], tuple[int, tuple[int, int, int, int, int]]] = {}
+    seen_check_keys: set[tuple[str, str, str]] = set()
+    dedup_art_idx: dict[tuple[Any, ...], tuple[int, tuple[int, int, int, int, int]]] = {}
     ev_included = 0
     for ar in artifact_rows:
         ad = dict(ar)
@@ -2622,7 +2710,7 @@ def state_payload(
         if isinstance(parsed_meta, dict):
             meta_val: Any = {}
             for k, v in parsed_meta.items():
-                if len(meta_val) >= 8 and k not in ("cmd", "command", "exit_code", "verdict", "git_tree_sha", "summary"):
+                if len(meta_val) >= 8 and k not in ("cmd", "command", "exit_code", "returncode", "verdict", "git_tree_sha", "summary"):
                     meta_val["truncated"] = True
                     continue
                 if isinstance(v, str) and len(v) > meta_str_limit:
@@ -2634,28 +2722,6 @@ def state_payload(
                     meta_val[k] = v
         else:
             meta_val = parsed_meta if not isinstance(parsed_meta, str) or len(parsed_meta) <= meta_str_limit else parsed_meta[:meta_str_limit]
-
-        if stype in ("evidence", "verdict"):
-            exit_c = meta_dict.get("exit_code")
-            vrd_s = str(meta_dict.get("verdict") or "").strip().upper()
-            if stype == "evidence":
-                chk_status = "passed" if str(exit_c) == "0" else ("failed" if exit_c is not None else "unknown")
-            else:
-                chk_status = "passed" if (vrd_s == "PASS" or body_prefix.lstrip().upper().startswith("PASS")) else "failed"
-            check_items_raw.append(
-                {
-                    "id": art_id,
-                    "step_id": st_id,
-                    "scope_id": ad_scope_id,
-                    "name": art_name,
-                    "kind": stype,
-                    "status": chk_status,
-                    "cmd": str(meta_dict.get("cmd") or meta_dict.get("command") or "")[:140],
-                    "exit_code": exit_c,
-                    "producer_label": prod_label,
-                    "created_ts": ad.get("created_ts"),
-                }
-            )
 
         lock_h = _lookup_lock_holder(path_val, uri_val, art_name)
         ann_cnt = int(ann_counts_by_art.get(art_id, 0))
@@ -2693,36 +2759,75 @@ def state_payload(
         }
 
         dedup_desc = desc
+        chk_cmd_pre = _extract_check_command(meta_dict, body_prefix) if stype in ("evidence", "verdict") else ""
         if sha_val and norm_stem:
-            dkey = (sha_val.lower(), norm_stem)
-            rank_score = (
-                1 if stype != "evidence" else 0,
-                1 if "." in os.path.basename(art_name) else 0,
-                1 if not _HASH_SUFFIX_RE.search(raw_art_name) else 0,
-                ver_val,
-                art_id,
+            dkey: tuple[Any, ...] = ("sha", sha_val.lower(), norm_stem)
+        elif stype == "evidence":
+            norm_ev_key = re.sub(r"\s+", " ", (chk_cmd_pre or body_prefix.strip())).lower()[:300]
+            dkey = ("ev", ad_scope_id, raw_art_name.strip().lower(), norm_ev_key)
+        else:
+            norm_body_key = re.sub(r"\s+", " ", body_prefix.strip())[:300]
+            dkey = ("inline", ad_scope_id, stype, raw_art_name.strip().lower(), norm_body_key)
+        rank_score = (
+            1 if stype != "evidence" else 0,
+            1 if "." in os.path.basename(art_name) else 0,
+            1 if not _HASH_SUFFIX_RE.search(raw_art_name) else 0,
+            ver_val,
+            art_id,
+        )
+        if dkey in dedup_art_idx:
+            prev_idx, prev_rank = dedup_art_idx[dkey]
+            prev_entry = artifacts[prev_idx]
+            if rank_score > prev_rank:
+                for keep_fld in ("path", "uri", "caption", "lock_holder"):
+                    if not entry.get(keep_fld) and prev_entry.get(keep_fld):
+                        entry[keep_fld] = prev_entry[keep_fld]
+                entry["annotations_count"] = max(ann_cnt, int(prev_entry.get("annotations_count") or 0))
+                artifacts[prev_idx] = entry
+                dedup_art_idx[dkey] = (prev_idx, rank_score)
+                dedup_desc = entry.get("attachment")
+            else:
+                for keep_fld in ("path", "uri", "caption", "lock_holder"):
+                    if not prev_entry.get(keep_fld) and entry.get(keep_fld):
+                        prev_entry[keep_fld] = entry[keep_fld]
+                prev_entry["annotations_count"] = max(ann_cnt, int(prev_entry.get("annotations_count") or 0))
+                dedup_desc = prev_entry.get("attachment")
+            if msg_id_val > 0 and dedup_desc is not None and stype != "evidence":
+                artifacts_by_message_id.setdefault(msg_id_val, []).append(dedup_desc)
+            continue
+        dedup_art_idx[dkey] = (len(artifacts), rank_score)
+
+        if stype in ("evidence", "verdict"):
+            exit_c = meta_dict.get("exit_code") if meta_dict.get("exit_code") is not None else meta_dict.get("returncode")
+            vrd_s = str(meta_dict.get("verdict") or "").strip().upper()
+            if stype == "evidence":
+                chk_status = "passed" if str(exit_c) == "0" else ("failed" if exit_c is not None else "unknown")
+            else:
+                chk_status = "passed" if (vrd_s == "PASS" or body_prefix.lstrip().upper().startswith("PASS")) else "failed"
+            chk_cmd = chk_cmd_pre
+            chk_cmd_display = (_SHELL_CD_PREFIX_RE.sub("", chk_cmd).strip() or chk_cmd)[:140]
+            chk_label = _humanize_check_name(art_name, chk_cmd, stype)
+            chk_dedup_key = (
+                ad_scope_id,
+                stype,
+                re.sub(r"\s+", " ", (chk_cmd or chk_label).strip().lower()),
             )
-            if dkey in dedup_art_idx:
-                prev_idx, prev_rank = dedup_art_idx[dkey]
-                prev_entry = artifacts[prev_idx]
-                if rank_score > prev_rank:
-                    for keep_fld in ("path", "uri", "caption", "lock_holder"):
-                        if not entry.get(keep_fld) and prev_entry.get(keep_fld):
-                            entry[keep_fld] = prev_entry[keep_fld]
-                    entry["annotations_count"] = max(ann_cnt, int(prev_entry.get("annotations_count") or 0))
-                    artifacts[prev_idx] = entry
-                    dedup_art_idx[dkey] = (prev_idx, rank_score)
-                    dedup_desc = entry.get("attachment")
-                else:
-                    for keep_fld in ("path", "uri", "caption", "lock_holder"):
-                        if not prev_entry.get(keep_fld) and entry.get(keep_fld):
-                            prev_entry[keep_fld] = entry[keep_fld]
-                    prev_entry["annotations_count"] = max(ann_cnt, int(prev_entry.get("annotations_count") or 0))
-                    dedup_desc = prev_entry.get("attachment")
-                if msg_id_val > 0 and dedup_desc is not None and stype != "evidence":
-                    artifacts_by_message_id.setdefault(msg_id_val, []).append(dedup_desc)
-                continue
-            dedup_art_idx[dkey] = (len(artifacts), rank_score)
+            if chk_dedup_key not in seen_check_keys:
+                seen_check_keys.add(chk_dedup_key)
+                check_items_raw.append(
+                    {
+                        "id": art_id,
+                        "step_id": st_id,
+                        "scope_id": ad_scope_id,
+                        "name": chk_label,
+                        "kind": stype,
+                        "status": chk_status,
+                        "cmd": chk_cmd_display,
+                        "exit_code": exit_c,
+                        "producer_label": prod_label,
+                        "created_ts": ad.get("created_ts"),
+                    }
+                )
 
         if msg_id_val > 0 and dedup_desc is not None and stype != "evidence":
             artifacts_by_message_id.setdefault(msg_id_val, []).append(dedup_desc)
@@ -2752,8 +2857,7 @@ def state_payload(
         if child_sc is not None:
             cs_id = str(child_sc["scope_id"])
             cs_steps = steps_by_scope.get(cs_id, [])
-            cs_done = sum(1 for x in cs_steps if x["status"] in ("done", "skipped") or x.get("superseded"))
-            cs_total = len(cs_steps)
+            cs_done, cs_cancelled, cs_total = _step_counts_honest(cs_steps)
             cs_attempt = int(st.get("attempt") or 1)
             cs_max = int(st.get("max_attempts") or 2)
             parent_closed = bool(st_scope.get("state") == "closed" or st_scope.get("closed_ts") is not None)
@@ -2769,10 +2873,12 @@ def state_payload(
             )
             sub_progress = {
                 "done": cs_done,
+                "cancelled": cs_cancelled,
                 "total": cs_total,
                 "attempt": cs_attempt,
                 "max_attempts": cs_max,
                 "frozen": cs_frozen,
+                "scope_cancelled": _is_scope_cancelled(child_sc),
                 "cost_usd": _subtree_cost(cs_id),
             }
             for x in cs_steps:
@@ -3107,7 +3213,12 @@ def state_payload(
                 continue
             cs_steps = steps_by_scope.get(cs_id, [])
             cs_mems = [m for m in members if m.get("scope_id") == cs_id]
-            t_state = "done" if cs["state"] == "closed" else _aggregate_ws_state(cs_steps, cs_mems)
+            cs_done_t, cs_canc_t, cs_tot_t = _step_counts_honest(cs_steps)
+            cs_is_canc = _is_scope_cancelled(cs)
+            if cs["state"] == "closed":
+                t_state = "cancelled" if (cs_is_canc or (cs_canc_t > 0 and cs_done_t < cs_tot_t)) else "done"
+            else:
+                t_state = _aggregate_ws_state(cs_steps, cs_mems)
             overview_threads.append(
                 {
                     "id": cs_id,
@@ -3115,8 +3226,9 @@ def state_payload(
                     "state": t_state,
                     "owner": str(cs.get("owner_session") or ""),
                     "scope_id": cs_id,
-                    "done": sum(1 for x in cs_steps if x["status"] in ("done", "skipped") or x.get("superseded")),
-                    "total": len(cs_steps),
+                    "done": cs_done_t,
+                    "cancelled": cs_canc_t,
+                    "total": cs_tot_t,
                 }
             )
         if not overview_threads or is_all_scopes:
@@ -3404,16 +3516,22 @@ def state_payload(
         1 for t in overview_tasks
         if (t.get("raw_status") == "done" or (not t.get("raw_status") and t["state"] == "done"))
     )
+    cancelled_cnt = sum(
+        1 for t in overview_tasks
+        if (t.get("raw_status") in ("skipped", "cancelled", "canceled") or t["state"] == "cancelled") and not t.get("superseded")
+    )
     skipped_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "skipped" or t.get("superseded"))
     failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") in ("failed", "blocked") and not t.get("superseded"))
     active_total_cnt = max(0, len(overview_tasks) - skipped_cnt)
     summary_progress = {
         "done": done_only_cnt,
         "done_only": done_only_cnt,
+        "cancelled": cancelled_cnt,
         "skipped": skipped_cnt,
         "failed": failed_cnt,
         "active_total": active_total_cnt,
         "total": len(overview_tasks),
+        "scope_cancelled": scope_cancelled,
         "active": sum(1 for t in overview_tasks if t["state"] == "active"),
         "review": sum(1 for t in overview_tasks if t["state"] == "review"),
         "waiting": sum(1 for t in overview_tasks if t["state"] == "waiting"),
@@ -3521,8 +3639,7 @@ def state_payload(
                 }
                 for x in steps_by_scope.get(cs_id, [])
             ]
-            done_n = sum(1 for x in cs_steps if x["status"] in ("done", "skipped") or x.get("superseded"))
-            tot_n = len(cs_steps)
+            done_n, cancelled_n, tot_n = _step_counts_honest(cs_steps)
             s_ids = [int(x["id"]) for x in cs_steps]
             m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
                 cs_steps,
@@ -3536,8 +3653,10 @@ def state_payload(
                 ),
             )
             ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
+            cs_is_cancelled = _is_scope_cancelled(cs)
             if cs.get("state") == "closed":
-                ws_state, ws_has_issues, ws_issue_cnt = "done", False, 0
+                ws_state = "cancelled" if (cs_is_cancelled or (cancelled_n > 0 and done_n < tot_n)) else "done"
+                ws_has_issues, ws_issue_cnt = False, 0
             else:
                 ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(cs_steps, ws_raw_members)
             workstreams.append(
@@ -3549,7 +3668,9 @@ def state_payload(
                     "has_issues": ws_has_issues,
                     "issue_count": ws_issue_cnt,
                     "done": done_n,
+                    "cancelled": cancelled_n,
                     "total": tot_n,
+                    "scope_cancelled": cs_is_cancelled,
                     "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
                     "scope_id": cs_id,
                     "is_child_scope": True,
@@ -3568,6 +3689,7 @@ def state_payload(
         cs = scope_map.get(cs_id) or root_scope
         sub = st0.get("sub_progress") or {}
         done_n = int(sub.get("done") or 0)
+        cancelled_n = int(sub.get("cancelled") or 0)
         tot_n = int(sub.get("total") or 0)
         cs_steps = steps_by_scope.get(cs_id, [])
         s_ids = [int(x["step_id"]) for x in cs_steps]
@@ -3583,8 +3705,11 @@ def state_payload(
             ),
         )
         ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
-        if st0["status"] in ("done", "skipped") or st0.get("superseded"):
-            ws_state, ws_has_issues, ws_issue_cnt = "done", False, 0
+        cs_is_cancelled = _is_scope_cancelled(cs) or str(st0.get("status") or "").lower() in ("skipped", "cancelled", "canceled")
+        if str(st0.get("status") or "").lower() == "done" or st0.get("superseded"):
+            ws_state, ws_has_issues, ws_issue_cnt = ("cancelled" if (cs_is_cancelled or (cancelled_n > 0 and done_n < tot_n)) else "done"), False, 0
+        elif cs_is_cancelled:
+            ws_state, ws_has_issues, ws_issue_cnt = "cancelled", False, 0
         else:
             ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(cs_steps or steps, ws_raw_members)
         workstreams.append(
@@ -3596,7 +3721,9 @@ def state_payload(
                 "has_issues": ws_has_issues,
                 "issue_count": ws_issue_cnt,
                 "done": done_n,
+                "cancelled": cancelled_n,
                 "total": tot_n,
+                "scope_cancelled": cs_is_cancelled,
                 "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
                 "scope_id": cs_id,
                 "is_child_scope": True,
@@ -3642,8 +3769,7 @@ def state_payload(
         for bid in ordered_ids:
             b = buckets[bid]
             b_steps = b["steps"]
-            done_n = sum(1 for x in b_steps if x["status"] in ("done", "skipped") or x.get("superseded"))
-            tot_n = len(b_steps)
+            done_n, cancelled_n, tot_n = _step_counts_honest(b_steps)
             s_ids = [int(x["id"]) for x in b_steps]
             m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
                 b_steps,
@@ -3653,6 +3779,7 @@ def state_payload(
             ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(b_steps, ws_raw_members)
             names_preview = ", ".join(x["name"] for x in b_steps[:4] if x.get("name"))
             ws_scope_id = b_steps[0]["scope_id"] if b_steps else active_scope_id
+            ws_sc_row = scope_map.get(ws_scope_id) or active_row
             workstreams.append(
                 {
                     "id": bid,
@@ -3662,7 +3789,9 @@ def state_payload(
                     "has_issues": ws_has_issues,
                     "issue_count": ws_issue_cnt,
                     "done": done_n,
+                    "cancelled": cancelled_n,
                     "total": tot_n,
+                    "scope_cancelled": _is_scope_cancelled(ws_sc_row) or scope_cancelled,
                     "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
                     "scope_id": ws_scope_id,
                     "is_child_scope": False,
@@ -3743,11 +3872,12 @@ def state_payload(
             elif any(m["state"] == "waiting" for m in bmems):
                 fb_state = "waiting"
             elif bmems and all(m["group"] == "retired" for m in bmems):
-                fb_state = "done"
+                fb_state = "cancelled" if scope_cancelled else "done"
             else:
                 fb_state = "queued"
-            done_m = sum(1 for m in bmems if m["group"] == "retired")
             tot_m = len(bmems)
+            done_m = 0 if scope_cancelled else sum(1 for m in bmems if m["group"] == "retired")
+            cancelled_m = sum(1 for m in bmems if m["group"] == "retired") if scope_cancelled else 0
             workstreams.append(
                 {
                     "id": bid,
@@ -3757,7 +3887,9 @@ def state_payload(
                     "has_issues": fb_issues > 0,
                     "issue_count": fb_issues,
                     "done": done_m,
+                    "cancelled": cancelled_m,
                     "total": tot_m,
+                    "scope_cancelled": scope_cancelled,
                     "progress": round(done_m / tot_m, 3) if tot_m else 0.0,
                     "scope_id": bmems[0].get("scope_id") or active_scope_id,
                     "is_child_scope": False,
@@ -3878,8 +4010,12 @@ def state_payload(
     seen_file_sha_stem: set[tuple[str, str]] = set()
     seen_file_ref: set[tuple[str, str, str]] = set()
     for a in artifacts:
-        sha_k = str(a.get("sha256") or "").strip().lower()
+        a_type_l = str(a.get("type") or "").strip().lower()
         name_k = str(a.get("name") or "")
+        # Exclude internal context_pack (brief:*) and raw auto-captured shell evidence from Files tab
+        if a_type_l in ("context_pack", "evidence") or name_k.strip().lower().startswith("brief:"):
+            continue
+        sha_k = str(a.get("sha256") or "").strip().lower()
         path_k = str(a.get("path") or "")
         uri_k = str(a.get("uri") or "")
         stem_k = _normalized_artifact_stem(name_k, path_k)
@@ -3920,6 +4056,15 @@ def state_payload(
             path_k = str(att.get("path") or "").strip()
             uri_k = str(att.get("uri") or "").strip()
             name_k = _clean_artifact_name(str(att.get("name") or ""), path_k)
+            a_kind = _infer_attachment_kind(
+                mime=str(att.get("mime") or ""),
+                raw_kind=str(att.get("kind") or ""),
+                name=name_k,
+                uri=uri_k,
+                path=path_k,
+            )
+            if a_kind in ("context_pack", "evidence") or name_k.strip().lower().startswith("brief:"):
+                continue
             stem_k = _normalized_artifact_stem(name_k, path_k)
             if sha_k and stem_k and (sha_k, stem_k) in seen_file_sha_stem:
                 continue
@@ -3929,13 +4074,6 @@ def state_payload(
             if sha_k and stem_k:
                 seen_file_sha_stem.add((sha_k, stem_k))
             seen_file_ref.add(ref_k)
-            a_kind = _infer_attachment_kind(
-                mime=str(att.get("mime") or ""),
-                raw_kind=str(att.get("kind") or ""),
-                name=name_k,
-                uri=uri_k,
-                path=path_k,
-            )
             art_ref_id = int(att.get("artifact_id") or 0)
             file_items.append(
                 {
@@ -4208,6 +4346,7 @@ def state_payload(
         "goal_title": goal_title,
         "goal_subtitle": goal_subtitle,
         "vision_anchor": va or root_va,
+        "scope_cancelled": scope_cancelled,
         "summary_progress": summary_progress,
         "workstreams": workstreams,
         "team_preview": team_preview,
@@ -4242,13 +4381,16 @@ def state_payload(
 
     members_active = sum(1 for m in members if m["state"] == "active")
     members_pending = sum(1 for s in steps if s["status"] == "pending")
+    steps_done_cnt, steps_cancelled_cnt, steps_live_total = _step_counts_honest(steps)
     if closed:
-        run_status = "closed"
+        run_status = "cancelled" if scope_cancelled else "closed"
     elif not members and not steps:
         run_status = "empty"
     elif members_active > 0 or any(s["status"] == "active" for s in steps):
         run_status = "running"
-    elif steps and all(s["status"] in ("done", "skipped") for s in steps):
+    elif steps and steps_cancelled_cnt > 0 and (steps_done_cnt + steps_cancelled_cnt) >= steps_live_total:
+        run_status = "cancelled"
+    elif steps and steps_done_cnt >= steps_live_total and steps_live_total > 0:
         run_status = "done"
     else:
         run_status = "idle"
@@ -4262,7 +4404,8 @@ def state_payload(
     metrics = {
         "steps": {
             "total": len(steps),
-            "done": sum(1 for s in steps if s["status"] in ("done", "skipped") or s.get("superseded")),
+            "done": steps_done_cnt,
+            "cancelled": steps_cancelled_cnt,
             "active": sum(1 for s in steps if s["status"] == "active"),
             "waiting": waiting_steps,
             "failed": sum(1 for s in steps if s["status"] in ("failed", "blocked") and not s.get("superseded")),
@@ -4279,13 +4422,13 @@ def state_payload(
         center_session = coord_member["session"]
         center_label = coord_member["name"]
         center_avatar = "coordinator"
-        center_state = coord_member["state"]
+        center_state = "cancelled" if (closed and scope_cancelled) else coord_member["state"]
     else:
         center_id = root_owner or "primary"
         center_session = root_owner
         center_label = root_label
         center_avatar = "primary"
-        center_state = "done" if closed else "active"
+        center_state = "cancelled" if (closed and scope_cancelled) else ("done" if closed else "active")
 
     graph_clusters = [
         {
@@ -4293,7 +4436,9 @@ def state_payload(
             "title": w["title"],
             "state": w["state"],
             "done": w["done"],
+            "cancelled": int(w.get("cancelled") or 0),
             "total": w["total"],
+            "scope_cancelled": bool(w.get("scope_cancelled")),
             "scope_id": w["scope_id"],
             "member_ids": [ms for ms in w["member_sessions"] if ms != center_id],
             "step_ids": list(w["step_ids"]),
@@ -4322,7 +4467,7 @@ def state_payload(
                 "cluster_id": "__authority__",
                 "state": "retired" if root_closed else "active",
                 "display_state": "retired" if root_closed else "working",
-                "final_step_state": "done" if root_closed else "active",
+                "final_step_state": ("cancelled" if (root_closed and root_cancelled) else ("done" if root_closed else "active")),
                 "retired": root_closed,
                 "retired_ts": root_scope.get("closed_ts"),
                 "wake_count": 0,
@@ -4358,7 +4503,11 @@ def state_payload(
                 "cluster_id": cluster_for_member.get(m["session"], default_cluster_id),
                 "state": m["state"],
                 "display_state": m["display_state"],
-                "final_step_state": step_state_by_child.get(m["session"], m["state"]),
+                "final_step_state": (
+                    "cancelled"
+                    if step_state_by_child.get(m["session"]) == "skipped"
+                    else step_state_by_child.get(m["session"], m["state"])
+                ),
                 "retired": is_ret,
                 "retired_ts": ret_ts,
                 "wake_count": m["wake_count"],
@@ -4665,8 +4814,12 @@ def state_payload(
     all_tl_ts = [*ev_timestamps, *span_timestamps]
     start_ts = min(all_tl_ts) if all_tl_ts else base_start_ts
     end_ts = max(all_tl_ts) if all_tl_ts else base_end_ts
-    worker_tasks = [t for t in overview_tasks if not (coord_member and str(t.get("role_profile") or "").lower() == "coordinator")]
+    worker_tasks = [
+        t for t in overview_tasks
+        if not t.get("superseded") and not (coord_member and str(t.get("role_profile") or "").lower() == "coordinator")
+    ]
     center_done = sum(1 for t in worker_tasks if t["state"] == "done") if worker_tasks else summary_progress["done"]
+    center_cancelled = sum(1 for t in worker_tasks if t["state"] == "cancelled") if worker_tasks else cancelled_cnt
     center_total = len(worker_tasks) if worker_tasks else summary_progress["total"]
     center_tele = (
         dict(coord_member["telemetry"])
@@ -4674,13 +4827,22 @@ def state_payload(
         else dict(session_tele.get(root_owner) or {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0})
     )
     graph_payload = {
+        "scope_cancelled": scope_cancelled,
+        "summary": {
+            "done": center_done,
+            "cancelled": center_cancelled,
+            "total": center_total,
+            "scope_cancelled": scope_cancelled,
+        },
         "center": {
             "id": center_id,
             "session": center_session,
             "label": center_label,
             "avatar_role": center_avatar,
             "done": center_done,
+            "cancelled": center_cancelled,
             "total": center_total,
+            "scope_cancelled": scope_cancelled,
             "state": center_state,
             "telemetry": center_tele,
         },
@@ -4717,6 +4879,7 @@ def state_payload(
             c.get("title"),
             c.get("state"),
             c.get("done"),
+            c.get("cancelled"),
             c.get("total"),
             tuple(c.get("member_ids") or ()),
             tuple(c.get("step_ids") or ()),
@@ -4843,6 +5006,7 @@ def state_payload(
             "message_count": total_messages,
             "run_status": run_status,
             "closed": closed,
+            "scope_cancelled": scope_cancelled,
             "closed_at": active_row.get("closed_ts"),
             "closed_by": active_row.get("closed_by"),
             "stalled": [m["session"] for m in members if m["stalled"]],
