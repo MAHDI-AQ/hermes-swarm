@@ -6062,7 +6062,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '13.1.0',
+    version: '13.2.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
