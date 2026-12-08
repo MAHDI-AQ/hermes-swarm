@@ -581,7 +581,9 @@ def _finalize_tele_entry(entry: dict[str, Any]) -> dict[str, Any]:
     entry["cost_usd"] = entry["cost"]
     span = max(0.0, float(entry.get("last") or 0) - float(entry.get("first") or 0))
     denom = int(entry["pure"]) + int(entry["cached"])
-    entry["cacheHitRate"] = (int(entry["cached"]) / denom) if denom else 0.0
+    rate = (int(entry["cached"]) / denom) if denom else 0.0
+    entry["cacheHitRate"] = rate
+    entry["cache_hit_pct"] = round(rate * 100.0, 1) if (denom > 0 and int(entry["cached"]) > 0) else 0.0
     entry["tpsMean"] = (int(entry["out"]) / span) if span > 0 else 0.0
     entry["spanSeconds"] = span
     return entry
@@ -678,6 +680,7 @@ def _empty_totals() -> dict[str, Any]:
         "cost_usd": 0.0,
         "rateLimitErrors": 0,
         "cacheHitRate": 0.0,
+        "cache_hit_pct": 0.0,
     }
 
 
@@ -690,7 +693,9 @@ def _add_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
     dst["cost"] = round(float(dst.get("cost", 0.0) or 0.0) + float(src_cost or 0.0), 6)
     dst["cost_usd"] = dst["cost"]
     denom = int(dst["pure"]) + int(dst["cached"])
-    dst["cacheHitRate"] = (int(dst["cached"]) / denom) if denom else 0.0
+    rate = (int(dst["cached"]) / denom) if denom else 0.0
+    dst["cacheHitRate"] = rate
+    dst["cache_hit_pct"] = round(rate * 100.0, 1) if (denom > 0 and int(dst["cached"]) > 0) else 0.0
 
 
 def _read_live_telemetry(root_id: str = "") -> dict[str, Any]:
@@ -1048,7 +1053,7 @@ def _event_hub(board: Any):
 
 
 def _live_stream_for_member(board: Any, session_ids: tuple[str, ...], life: str = "") -> dict[str, Any] | None:
-    if str(life or "").lower() == "retired":
+    if str(life or "").lower() in ("retired", "dormant"):
         return None
     _, stream_store = _event_hub(board)
     if stream_store is None:
@@ -1410,6 +1415,8 @@ def _ws_compute_bundle(
                 sig = (
                     json.dumps(live_stream, sort_keys=True, default=str) if live_stream else "",
                     json.dumps(activity, sort_keys=True, default=str) if activity else "",
+                    str((matched_member or {}).get("state") or ""),
+                    str((matched_member or {}).get("activity_kind") or ""),
                     tx_head,
                 )
                 lane = {

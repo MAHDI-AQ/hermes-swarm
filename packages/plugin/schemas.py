@@ -495,9 +495,8 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Manage the swarm lifecycle: check status, retire or cancel a teammate, open a nested @lead sub-swarm via "
-        "parent_scope_id, close cleanly, or reopen a closed root swarm for Primary pushback. "
-        "Do NOT call status in a loop to poll — end your turn to wait for updates."
+        "Manage the swarm lifecycle: check status, retire settled teammates, cancel, open a nested @lead sub-swarm via "
+        "parent_scope_id, close cleanly, or reopen a closed root swarm. Do not poll status in a loop."
     ),
     "parameters": {
         "type": "object",
@@ -506,48 +505,53 @@ HIVE_SCOPE = {
                 "type": "string",
                 "enum": ["status", "retire", "cancel", "open", "close", "reopen"],
                 "description": (
-                    "status; retire/cancel -> target; open -> goal (parent_scope_id for @coordinator nested @lead sub-swarms); "
-                    "close -> summary; reopen -> reopen closed root scope for Primary pushback."
+                    "status; retire/cancel -> target/targets; open -> goal (parent_scope_id for sub-swarms); "
+                    "close -> summary; reopen -> closed root."
                 ),
             },
             "target": {
                 "type": ["string", "null"],
-                "description": "Teammate @name for 'retire'/'cancel'; omit or '*' on 'cancel' to stop the whole swarm.",
+                "description": "Teammate @name or 'all_settled' for 'retire'; omit or '*' on 'cancel' to stop the swarm.",
+            },
+            "targets": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Teammate @names for batch 'retire'.",
             },
             "force": {
                 "type": "boolean",
-                "description": "Optional on 'close'/'cancel': force shutdown skipping open or failed tasks.",
+                "description": "Optional on 'close'/'cancel': force shutdown.",
             },
             "domain": {
                 "type": "string",
                 "enum": ["auto", "software", "research", "planning", "design", "writing", "ops"],
-                "description": "Optional domain preset on 'open' (auto-detected if omitted).",
+                "description": "Optional domain preset on 'open'.",
             },
             "goal": {
                 "type": "string",
-                "description": "Goal statement when action is 'open'.",
+                "description": "Goal statement on 'open'.",
             },
             "constraints": {
                 "type": "string",
-                "description": "Key constraints or acceptance criteria when action is 'open'.",
+                "description": "Constraints or acceptance criteria on 'open'.",
             },
             "summary": {
                 "type": "string",
-                "description": "Verified executive summary when action is 'close' (or reason when retiring or reopening).",
+                "description": "Verified summary on 'close' or reason on 'retire'/'reopen'.",
             },
             "attachments": _ATTACHMENTS_PROP,
             "parent_scope_id": {
                 "type": "string",
-                "description": "Parent swarm id for @coordinator delegating nested @lead sub-swarms.",
+                "description": "Parent swarm id for nested @lead sub-swarms.",
             },
             "parent_step_id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Optional parent task id when delegating a nested sub-swarm.",
+                "description": "Optional parent task id for nested sub-swarm.",
             },
             "scope_id": {
                 "type": "string",
-                "description": "Optional swarm id to act on (e.g. a nested sub-swarm); defaults to your current swarm.",
+                "description": "Optional swarm id; defaults to current swarm.",
             },
         },
         "required": ["action"],

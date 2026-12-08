@@ -3,13 +3,36 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = PLUGIN_DIR.parent.parent
 PKG = "swarm_bus_test_pkg"
 _loaded: dict[str, object] = {}
+
+
+def find_hermes_agent_dir() -> Path | None:
+    """Locate a local hermes-agent checkout portably without hardcoded user paths."""
+    env_dir = (os.environ.get("HERMES_AGENT_DIR") or "").strip()
+    local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+    hermes_home = (os.environ.get("HERMES_HOME") or "").strip()
+    candidates = [
+        Path(env_dir) if env_dir else None,
+        (Path(hermes_home).parent / "hermes-agent") if hermes_home else None,
+        (Path(local_app) / "hermes" / "hermes-agent") if local_app else None,
+        Path.home() / "AppData" / "Local" / "hermes" / "hermes-agent",
+        Path.home() / ".local" / "share" / "hermes" / "hermes-agent",
+        Path.home() / ".hermes" / "hermes-agent",
+        REPO_ROOT.parent / "hermes-agent",
+        REPO_ROOT.parent.parent / "hermes-agent",
+    ]
+    for cand in candidates:
+        if cand is not None and (cand / "tools" / "deferral.py").is_file():
+            return cand
+    return None
 
 
 def load(name: str):

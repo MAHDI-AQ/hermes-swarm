@@ -1020,6 +1020,29 @@ def _has_symlink_component(abs_cand: Path, lex_root: Path) -> bool:
     return False
 
 
+def _normalize_msys_path(raw_path: str) -> str:
+    """Normalize MSYS/Git-Bash '/c/...' drive paths on Windows before Path confinement checks."""
+    s = str(raw_path or "").strip()
+    if os.name == "nt" and s.startswith("/") and not s.startswith("//"):
+        m = re.match(r"^/([a-zA-Z])(?:/(.*))?$", s)
+        if m:
+            drive = m.group(1).lower()
+            rest = m.group(2) or ""
+            return f"{drive}:/{rest}"
+    return s
+
+
+def _is_disallowed_attachment_file(p: Path) -> bool:
+    """Block internal DB/SQLite runtime files from ever being attached as artifacts."""
+    low_name = p.name.lower()
+    low_suf = p.suffix.lower()
+    if low_suf in (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm"):
+        return True
+    if low_name.endswith(("-wal", "-shm", "-journal")) and (".db" in low_name or ".sqlite" in low_name):
+        return True
+    return False
+
+
 def _allowed_attachment_roots(
     conn: Any,
     scope: dict[str, Any],
@@ -1075,10 +1098,23 @@ def _allowed_attachment_roots(
     scratch_candidates: list[str] = []
     step_ws_candidates: list[str] = []
     step_granted_files: list[str] = []
+    caller_canon = ""
+    caller_lane = ""
+    caller_is_owner_or_coord = not bool(producer_session)
     if conn is not None and scope_id:
+        part_own_dir = _partition_owner_for_scope(conn, scope)
         if producer_session:
             canon = _canonical_session(conn, scope_id, producer_session) or producer_session
+            caller_canon = canon
+            scope_own = str((scope or {}).get("owner_session") or "")
             m_row = _bus.member_row(conn, scope_id, canon)
+            if m_row is None and hasattr(_bus, "resolve_member"):
+                with contextlib.suppress(Exception):
+                    m_row = _bus.resolve_member(conn, scope_id, producer_session)
+            if canon == scope_own or (
+                m_row is not None and _driver.is_coordinator_role(str(m_row.get("role_profile") or ""))
+            ):
+                caller_is_owner_or_coord = True
             if isinstance(m_row, dict):
                 wt = str(m_row.get("worktree_path") or "").strip()
                 if wt:
@@ -1087,9 +1123,10 @@ def _allowed_attachment_roots(
                     if isinstance(ap, str) and ap.strip():
                         step_granted_files.append(ap.strip())
                 rname = str(m_row.get("role_name") or "").strip()
+                if rname:
+                    caller_lane = rname
                 if rname and hasattr(_driver, "_lane_scratch_dir"):
                     with contextlib.suppress(Exception):
-                        part_own_dir = _partition_owner_for_scope(conn, scope)
                         lsd = str(
                             _driver._lane_scratch_dir(
                                 scope_id,
@@ -1113,25 +1150,29 @@ def _allowed_attachment_roots(
             st = _driver._step_fetch(conn, scope_id, int(step_id))
             if isinstance(st, dict):
                 pkt = _driver._json_loads(st.get("work_packet_json"), {})
+                st_owner = str(st.get("child_session") or "").strip()
+                is_own_step = caller_is_owner_or_coord or not caller_canon or not st_owner or st_owner == caller_canon
                 if isinstance(pkt, dict):
-                    sd = str(pkt.get("scratch_dir") or "").strip()
-                    if sd:
-                        scratch_candidates.append(sd)
-                    s_lane = str(pkt.get("lane_key") or st.get("lane_key") or "").strip()
-                    if s_lane and hasattr(_driver, "_lane_scratch_dir"):
-                        with contextlib.suppress(Exception):
-                            part_own_st = _partition_owner_for_scope(conn, scope)
-                            lsd_st = str(
-                                _driver._lane_scratch_dir(
-                                    scope_id,
-                                    s_lane,
-                                    root_owner_session=part_own_st,
-                                    db_path=db_file,
-                                )
-                                or ""
-                            ).strip()
-                            if lsd_st and lsd_st not in scratch_candidates:
-                                scratch_candidates.append(lsd_st)
+                    if is_own_step:
+                        sd = str(pkt.get("scratch_dir") or "").strip()
+                        if sd:
+                            scratch_candidates.append(sd)
+                        s_lane = str(pkt.get("lane_key") or st.get("lane_key") or "").strip()
+                        if s_lane and not caller_lane:
+                            caller_lane = s_lane
+                        if s_lane and hasattr(_driver, "_lane_scratch_dir"):
+                            with contextlib.suppress(Exception):
+                                lsd_st = str(
+                                    _driver._lane_scratch_dir(
+                                        scope_id,
+                                        s_lane,
+                                        root_owner_session=part_own_dir,
+                                        db_path=db_file,
+                                    )
+                                    or ""
+                                ).strip()
+                                if lsd_st and lsd_st not in scratch_candidates:
+                                    scratch_candidates.append(lsd_st)
                     wt = str(pkt.get("worktree_path") or "").strip()
                     if wt:
                         wt_candidates.append(wt)
@@ -1249,13 +1290,66 @@ def _allowed_attachment_roots(
     return roots, rel_bases
 
 
+def _foreign_lane_scratch_roots(
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    *,
+    producer_session: str = "",
+    db_file: str = "",
+) -> list[Path]:
+    """Return sibling lane scratch directories to exclude for non-coordinator specialist attachments."""
+    if conn is None or not scope_id or not producer_session:
+        return []
+    canon = _canonical_session(conn, scope_id, producer_session) or producer_session
+    scope_own = str((scope or {}).get("owner_session") or "")
+    if canon == scope_own:
+        return []
+    m_self = _bus.member_row(conn, scope_id, canon)
+    if m_self is not None and _driver.is_coordinator_role(str(m_self.get("role_profile") or "")):
+        return []
+    self_lane = str((m_self or {}).get("role_name") or "").strip().lower()
+    part_owner = _partition_owner_for_scope(conn, scope)
+    excluded: list[Path] = []
+    seen_norms: set[str] = set()
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT child_session, role_name FROM roster WHERE scope_id = ?",
+            (scope_id,),
+        ).fetchall():
+            cs = str(r["child_session"] or "").strip()
+            rname = str(r["role_name"] or "").strip()
+            if not rname or cs == canon or (self_lane and rname.lower() == self_lane):
+                continue
+            if hasattr(_driver, "_lane_scratch_dir"):
+                raw_d = str(
+                    _driver._lane_scratch_dir(
+                        scope_id,
+                        rname,
+                        root_owner_session=part_owner,
+                        db_path=db_file,
+                    )
+                    or ""
+                ).strip()
+                if raw_d:
+                    res = Path(os.path.realpath(os.path.abspath(os.path.expanduser(raw_d))))
+                    nk = os.path.normcase(str(res))
+                    if nk not in seen_norms:
+                        seen_norms.add(nk)
+                        excluded.append(res)
+    return excluded
+
+
 def _resolve_confined_attachment_path(
     raw_path: str,
     allowed_roots: list[tuple[Path, Path]],
     rel_bases: list[Path],
+    *,
+    excluded_roots: list[Path] | None = None,
 ) -> Path:
-    """Resolve raw_path strictly within allowed_roots, rejecting symlinks, junctions, and escapes."""
-    raw_expanded = Path(os.path.expanduser(raw_path))
+    """Resolve raw_path strictly within allowed_roots, rejecting symlinks, junctions, DBs, and foreign scratch."""
+    norm_raw = _normalize_msys_path(raw_path)
+    raw_expanded = Path(os.path.expanduser(norm_raw))
     if _is_symlink_or_reparse_point(raw_expanded):
         raise ValueError(_OUTSIDE_PATH_ERR)
     has_dotdot = ".." in raw_expanded.parts
@@ -1280,6 +1374,10 @@ def _resolve_confined_attachment_path(
             res_cand = Path(os.path.realpath(abs_cand))
         except Exception as exc:
             raise ValueError(_OUTSIDE_PATH_ERR) from exc
+        if _is_disallowed_attachment_file(res_cand):
+            raise ValueError(_OUTSIDE_PATH_ERR)
+        if excluded_roots and any(_is_path_under_root(res_cand, ex_r) for ex_r in excluded_roots):
+            raise ValueError(_OUTSIDE_PATH_ERR)
         if has_dotdot and base_p is not None:
             try:
                 base_res = Path(os.path.realpath(base_p))
@@ -1298,7 +1396,9 @@ def _resolve_confined_attachment_path(
 
     if chosen_abs is None or chosen_res is None:
         raise ValueError(_OUTSIDE_PATH_ERR)
-    if _is_symlink_or_reparse_point(chosen_res):
+    if _is_symlink_or_reparse_point(chosen_res) or _is_disallowed_attachment_file(chosen_res):
+        raise ValueError(_OUTSIDE_PATH_ERR)
+    if excluded_roots and any(_is_path_under_root(chosen_res, ex_r) for ex_r in excluded_roots):
         raise ValueError(_OUTSIDE_PATH_ERR)
     if not chosen_res.is_file():
         raise ValueError(f"attachment file not found: {raw_path!r}")
@@ -1346,6 +1446,13 @@ def _ingest_attachments(
         producer_session=producer_session,
         step_id=step_id,
         ctx=ctx,
+        db_file=db_file,
+    )
+    excluded_roots = _foreign_lane_scratch_roots(
+        conn,
+        scope or {},
+        scope_id,
+        producer_session=producer_session,
         db_file=db_file,
     )
 
@@ -1416,7 +1523,9 @@ def _ingest_attachments(
                     "sha256": "",
                 }
             else:
-                cand = _resolve_confined_attachment_path(raw_path, allowed_roots, rel_bases)
+                cand = _resolve_confined_attachment_path(
+                    raw_path, allowed_roots, rel_bases, excluded_roots=excluded_roots
+                )
                 inferred_kind = kind or _guess_attachment_kind(cand)
                 if callable(store_file_fn):
                     sf_kw: dict[str, Any] = {
@@ -1528,75 +1637,21 @@ def _record_attachments_message_link(conn: Any, attachments: list[dict[str, Any]
 
 
 def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id: str) -> bool:
-    """Return True if session_id is authorized (member, owner, or ancestor owner/coordinator) for target_scope_id."""
+    """Delegate scope authorization to canonical bus.is_session_authorized_for_scope."""
+    auth_fn = getattr(_bus, "is_session_authorized_for_scope", None)
+    if callable(auth_fn):
+        return bool(auth_fn(conn, target_scope_id, session_id))
     sess = str(session_id or "").strip()
-    if not sess:
+    if not sess or not target_scope_id or conn is None:
         return False
     sc = _bus.scope_get(conn, target_scope_id)
     if not isinstance(sc, dict):
         return False
-
-    def _has_roster_lineage(sid_check: str) -> bool:
-        return (
-            conn.execute(
-                "SELECT 1 FROM roster WHERE scope_id = ? "
-                "AND (parent_session = ? OR root_parent_session_id = ?) LIMIT 1",
-                (sid_check, sess, sess),
-            ).fetchone()
-            is not None
-        )
-
     if sess == str(sc.get("owner_session") or ""):
         return True
-    if _bus.member_row(conn, target_scope_id, sess) is not None:
-        return True
     canon = _canonical_session(conn, target_scope_id, sess)
-    if canon and _bus.member_row(conn, target_scope_id, canon) is not None:
+    if _bus.member_row(conn, target_scope_id, canon or sess) is not None:
         return True
-    if (
-        conn.execute(
-            "SELECT 1 FROM roster WHERE scope_id = ? "
-            "AND (child_session = ? OR tip_session_id = ? OR subagent_id = ? "
-            "OR parent_session = ? OR root_parent_session_id = ?) LIMIT 1",
-            (target_scope_id, sess, sess, sess, sess, sess),
-        ).fetchone()
-        is not None
-    ):
-        return True
-
-    def _is_ancestor_supervisor(anc_sc: dict[str, Any]) -> bool:
-        anc_id = str(anc_sc.get("scope_id") or "")
-        if not anc_id:
-            return False
-        if sess == str(anc_sc.get("owner_session") or ""):
-            return True
-        if _has_roster_lineage(anc_id):
-            return True
-        anc_canon = _canonical_session(conn, anc_id, sess)
-        anc_m = _bus.member_row(conn, anc_id, anc_canon or sess)
-        if anc_m is not None and str(anc_m.get("state") or "") != "retired":
-            if _driver.is_coordinator_role(str(anc_m.get("role_profile") or "")):
-                return True
-            if str(anc_m.get("child_session") or "") == str(anc_sc.get("owner_session") or ""):
-                return True
-        return False
-
-    seen = {target_scope_id}
-    p_id = str(sc.get("parent_scope_id") or "").strip()
-    while p_id and p_id not in seen and len(seen) <= 32:
-        seen.add(p_id)
-        anc = _bus.scope_get(conn, p_id)
-        if not isinstance(anc, dict):
-            break
-        if _is_ancestor_supervisor(anc):
-            return True
-        p_id = str(anc.get("parent_scope_id") or "").strip()
-
-    root_id = str(sc.get("root_swarm_id") or "").strip()
-    if root_id and root_id not in seen:
-        root_sc = _bus.scope_get(conn, root_id)
-        if isinstance(root_sc, dict) and _is_ancestor_supervisor(root_sc):
-            return True
     return False
 
 
@@ -1862,6 +1917,84 @@ def _resolve_step_id_ref(conn: Any, scope_id: str, ref: Any) -> int:
     return 0
 
 
+_BLIND_VISION_RE = re.compile(
+    r"\b(?:"
+    r"no\s+vision(?:\s+tool|\s+access)?|"
+    r"no\s+vision_analyze|"
+    r"without\s+vision(?:\s+inspection)?|"
+    r"vision\s+(?:is\s+)?unavailable|"
+    r"lacking\s+vision|"
+    r"blind\s+(?:pass|verdict)|"
+    r"(?:cannot|can['’]?t|unable\s+to|could\s+not|couldn['’]?t|did\s+not|didn['’]?t|haven['’]?t|not\s+able\s+to)\s+"
+    r"(?:view|see|inspect|read|open|analyze)\s+(?:the\s+|any\s+)?(?:screenshot|screenshots|image|images|visual|visuals|png|ui\s+frame)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _summary_admits_blind_vision(summary: str) -> bool:
+    return bool(summary and _BLIND_VISION_RE.search(summary))
+
+
+def _scope_has_visual_artifacts(conn: Any, scope_id: str, *, stored_atts: list[dict[str, Any]] | None = None) -> bool:
+    for att in stored_atts or ():
+        if isinstance(att, dict) and str(att.get("kind") or "").lower() in ("screenshot", "image", "visual_diff"):
+            return True
+    if conn is None or not scope_id:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM artifacts WHERE scope_id = ? "
+            "AND (LOWER(type) IN ('screenshot', 'image', 'visual_diff') OR LOWER(mime_type) LIKE 'image/%') "
+            "LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _retired_addressee_hint(conn: Any, scope_id: str, target_ref: str) -> str:
+    """Return active same-role and live teammate suggestions when addressing a retired teammate."""
+    if conn is None or not scope_id:
+        return ""
+    clean = str(target_ref or "").strip().lstrip("@").strip().lower()
+    retired_role = ""
+    if clean:
+        with contextlib.suppress(Exception):
+            r_row = conn.execute(
+                "SELECT role_profile FROM roster WHERE scope_id = ? AND state = 'retired' "
+                "AND (LOWER(role_name) = ? OR child_session = ?) ORDER BY stopped_ts DESC LIMIT 1",
+                (scope_id, clean, target_ref),
+            ).fetchone()
+            if r_row is not None:
+                retired_role = str(r_row["role_profile"] or "").strip().lower()
+    active_rows = conn.execute(
+        "SELECT role_name, role_profile FROM roster WHERE scope_id = ? AND state != 'retired' ORDER BY started_ts ASC",
+        (scope_id,),
+    ).fetchall()
+    same_role: list[str] = []
+    live_all: list[str] = []
+    for row in active_rows:
+        rn = str(row["role_name"] or "").strip()
+        rp = str(row["role_profile"] or "").strip().lower()
+        if not rn:
+            continue
+        handle = f"@{rn}"
+        if handle not in live_all:
+            live_all.append(handle)
+        if retired_role and rp == retired_role and handle not in same_role:
+            same_role.append(handle)
+    parts: list[str] = []
+    if same_role:
+        parts.append(f"Active {retired_role}: {', '.join(same_role)}.")
+    if live_all:
+        parts.append(f"Live addressees: {', '.join(live_all)} (or @all).")
+    elif not parts:
+        parts.append("No other live teammates in scope; use @all or ask @coordinator.")
+    return " ".join(parts)
+
+
 def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
     conn = None
@@ -2033,6 +2166,30 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             target_attempt = int(packet.get("verify_of_attempt") or target_step.get("attempt") or 1)
             judge = canon_caller or session_id or str(step.get("child_session") or "verifier")
 
+            if verdict_val == "PASS":
+                eff_judge_role = (caller_role or step_role or "").strip().lower()
+                tgt_lbl_low = str(target_step.get("lane_key") or target_step.get("name") or "").strip().lower()
+                own_lbl_low = str(step.get("lane_key") or step.get("name") or "").strip().lower()
+                is_visual_reviewer = (
+                    eff_judge_role in ("critic", "verifier")
+                    or (
+                        is_judge_role
+                        and any(tok in (tgt_lbl_low + " " + own_lbl_low) for tok in ("ui", "visual", "critic", "design"))
+                    )
+                )
+                if (
+                    is_visual_reviewer
+                    and _summary_admits_blind_vision(summary)
+                    and _scope_has_visual_artifacts(conn, scope_id, stored_atts=stored_atts)
+                ):
+                    return _fail(
+                        "Cannot submit verdict='PASS' without inspecting existing UI screenshot/image artifacts.",
+                        error_code="blind_visual_verdict",
+                        scope_id=scope_id,
+                        step_id=step_id,
+                        next="Inspect the screenshot artifacts with vision_analyze first, or submit outcome='needs_info' / 'blocked'.",
+                    )
+
             if verdict_val == "NEEDS_INFO":
                 _driver._db_write(
                     conn,
@@ -2116,26 +2273,33 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             all_targets = explicit_targets if explicit_targets else [target_step_id]
             vres: dict[str, Any] | Any = None
             sup_fn = getattr(_bus, "step_supersede_lane_failures", None)
-            for tid_i in all_targets:
-                t_row = _driver._step_fetch(conn, scope_id, tid_i) or target_step
-                t_att = int(packet.get("verify_of_attempt") or (t_row or {}).get("attempt") or 1)
-                if step_id != tid_i and len(all_targets) == 1 and int(packet.get("verify_of_step") or 0) != tid_i:
-                    with contextlib.suppress(Exception):
-                        _driver._update_step_packet(
-                            conn,
-                            scope_id,
-                            step_id,
-                            {"verify_of_step": int(tid_i), "target_step_id": int(tid_i), "verify_of_attempt": int(t_att)},
-                        )
+            if len(all_targets) > 1:
+                resolved_rows: list[tuple[int, dict[str, Any], int]] = []
+                for tid_i in all_targets:
+                    t_row = _driver._step_fetch(conn, scope_id, tid_i) or (target_step if tid_i == target_step_id else None)
+                    if t_row is None:
+                        return _fail(f"no matching target step {tid_i} in scope {scope_id!r}")
+                    t_att = int(packet.get("verify_of_attempt") or t_row.get("attempt") or 1)
+                    t_role = str(t_row.get("role_profile") or "").strip().lower()
+                    t_sa = bool(standalone and _driver.resolve_role_profile(t_role).can_judge) if t_role else False
+                    if judge == str(scope_row.get("owner_session") or "") or (not t_sa and judge == str(t_row.get("child_session") or "")):
+                        raise ValueError("judge cannot be step author or scope owner_session")
+                    resolved_rows.append((int(tid_i), t_row, t_att))
+                targets_tag = ", ".join(
+                    f"@{str((t_row.get('lane_key') or t_row.get('name') or tid_i)).lstrip('@')} (#{tid_i})"
+                    for tid_i, t_row, _ in resolved_rows
+                )
+                first_tid, first_row, first_att = resolved_rows[0]
+                coalesced_summary = f"{summary}\n[Verified targets: {targets_tag}]"
                 try:
                     cur_v = _bus.verdict_record(
                         conn,
                         scope_id,
-                        tid_i,
-                        t_att,
+                        first_tid,
+                        first_att,
                         judge,
                         verdict_val,
-                        summary,
+                        coalesced_summary,
                         evidence_refs,
                         **vr_kwargs,
                     )
@@ -2150,12 +2314,87 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 if isinstance(cur_v, dict) and cur_v.get("ok") is False:
                     return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
                 vres = cur_v
-                if verdict_val == "PASS" and callable(sup_fn) and tid_i > 0:
-                    t_lane = str((t_row or {}).get("lane_key") or (t_row or {}).get("name") or "")
-                    t_cs = str((t_row or {}).get("child_session") or "")
-                    if t_lane or t_cs:
+                for tid_i, t_row, t_att in resolved_rows[1:]:
+                    _bus.artifact_add(
+                        conn,
+                        scope_id,
+                        judge,
+                        "verdict",
+                        type_value="verdict",
+                        body=(f"{verdict_val}: {summary}")[: int(getattr(_bus, "MAX_ARTIFACT_BODY", 16000) or 16000)],
+                        meta={
+                            "verdict": verdict_val,
+                            "evidence_refs": list(evidence_refs or []),
+                            "coalesced_targets": [t[0] for t in resolved_rows],
+                        },
+                        step_id=int(tid_i),
+                        attempt=int(t_att),
+                    )
+                    if verdict_val == "PASS" and str(t_row.get("status") or "") in ("active", "waiting"):
+                        _driver._db_write(
+                            conn,
+                            lambda _tid=int(tid_i): conn.execute(
+                                "UPDATE steps SET status = 'done', ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
+                                (time.time(), scope_id, _tid),
+                            ),
+                        )
+                    elif verdict_val == "FAIL" and str(t_row.get("status") or "") in ("done", "waiting"):
+                        _driver._db_write(
+                            conn,
+                            lambda _tid=int(tid_i): conn.execute(
+                                "UPDATE steps SET status = 'failed', ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
+                                (time.time(), scope_id, _tid),
+                            ),
+                        )
+                if verdict_val == "PASS" and callable(sup_fn):
+                    for tid_i, t_row, _ in resolved_rows:
+                        if tid_i > 0:
+                            t_lane = str((t_row or {}).get("lane_key") or (t_row or {}).get("name") or "")
+                            t_cs = str((t_row or {}).get("child_session") or "")
+                            if t_lane or t_cs:
+                                with contextlib.suppress(Exception):
+                                    sup_fn(conn, scope_id, t_lane, int(tid_i), child_session=t_cs)
+            else:
+                for tid_i in all_targets:
+                    t_row = _driver._step_fetch(conn, scope_id, tid_i) or target_step
+                    t_att = int(packet.get("verify_of_attempt") or (t_row or {}).get("attempt") or 1)
+                    if step_id != tid_i and int(packet.get("verify_of_step") or 0) != tid_i:
                         with contextlib.suppress(Exception):
-                            sup_fn(conn, scope_id, t_lane, int(tid_i), child_session=t_cs)
+                            _driver._update_step_packet(
+                                conn,
+                                scope_id,
+                                step_id,
+                                {"verify_of_step": int(tid_i), "target_step_id": int(tid_i), "verify_of_attempt": int(t_att)},
+                            )
+                    try:
+                        cur_v = _bus.verdict_record(
+                            conn,
+                            scope_id,
+                            tid_i,
+                            t_att,
+                            judge,
+                            verdict_val,
+                            summary,
+                            evidence_refs,
+                            **vr_kwargs,
+                        )
+                    except ValueError as exc:
+                        msg_e = str(exc)
+                        if "cannot judge" in msg_e.lower():
+                            return _fail(
+                                f"Your role '{caller_role or step_role}' cannot issue verdicts; "
+                                "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
+                            )
+                        raise
+                    if isinstance(cur_v, dict) and cur_v.get("ok") is False:
+                        return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
+                    vres = cur_v
+                    if verdict_val == "PASS" and callable(sup_fn) and tid_i > 0:
+                        t_lane = str((t_row or {}).get("lane_key") or (t_row or {}).get("name") or "")
+                        t_cs = str((t_row or {}).get("child_session") or "")
+                        if t_lane or t_cs:
+                            with contextlib.suppress(Exception):
+                                sup_fn(conn, scope_id, t_lane, int(tid_i), child_session=t_cs)
 
             # Mark judge step itself done directly without writing a delta artifact
             # (never mark the target builder's step done if judge has no own step row)
@@ -2322,6 +2561,27 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     step_id=step_id,
                     next="Run verification checks after your latest edits and retry hive_submit.",
                 )
+
+        if status_norm == "done":
+            rel_member_fn = getattr(_bus, "claim_release_for_member", None)
+            caller_lbl = _caller_name(conn, scope_id, session_id)
+            if callable(rel_member_fn):
+                with contextlib.suppress(Exception):
+                    rel_member_fn(
+                        conn,
+                        scope_id,
+                        caller_lbl or str(step.get("lane_key") or ""),
+                        session_id=canon_caller or session_id,
+                    )
+                if step_owner and step_owner not in {canon_caller, session_id}:
+                    with contextlib.suppress(Exception):
+                        rel_member_fn(conn, scope_id, str(step.get("lane_key") or ""), session_id=step_owner)
+                with contextlib.suppress(Exception):
+                    rel_member_fn(conn, scope_id, f"step:{step_id}", session_id=f"step:{step_id}")
+            elif hasattr(_bus, "claim_release_all"):
+                for sid_rel in {x for x in (canon_caller, session_id, step_owner, f"step:{step_id}") if x}:
+                    with contextlib.suppress(Exception):
+                        _bus.claim_release_all(conn, scope_id, sid_rel)
 
         _driver.signal_board_event()
         _wake_coordinator_on_leaf_submit(
@@ -2996,7 +3256,10 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 hit = resolver(conn, scope_id, explicit_clean) if callable(resolver) else None
                 if isinstance(hit, dict) and hit.get("child_session"):
                     if str(hit.get("state") or "").lower() == "retired":
-                        return _fail(f"addressee {explicit_to!r} is retired in scope {scope_id!r}")
+                        hint = _retired_addressee_hint(conn, scope_id, explicit_clean)
+                        return _fail(
+                            f"addressee {explicit_to!r} is retired in scope {scope_id!r}. {hint}".strip()
+                        )
                     targets = [str(hit["child_session"])]
                 else:
                     matched = [
@@ -3019,7 +3282,10 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             else:
                 retired_tok = _retired_mention_match(conn, scope_id, body)
                 if retired_tok:
-                    return _fail(f"addressee @{retired_tok} is retired in scope {scope_id!r}")
+                    hint = _retired_addressee_hint(conn, scope_id, retired_tok)
+                    return _fail(
+                        f"addressee @{retired_tok} is retired in scope {scope_id!r}. {hint}".strip()
+                    )
                 unknown_tok = _leading_unknown_mention(body, names)
                 if unknown_tok:
                     live_refs = ", ".join(f"@{k}" for k in sorted(names)) or "(none)"
@@ -3638,6 +3904,49 @@ def _all_steps_done_and_verified(conn: Any, scope_id: str) -> bool:
     return True
 
 
+def _settled_non_coord_targets(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Return (retirable_names, skipped_info) for non-coordinator settled teammates in scope_id."""
+    scope_own = str((scope_row or {}).get("owner_session") or "")
+    steps = _driver._steps_in_scope(conn, scope_id)
+    by_sess: dict[str, list[dict[str, Any]]] = {}
+    by_lane: dict[str, list[dict[str, Any]]] = {}
+    for st in steps:
+        cs = str(st.get("child_session") or "").strip()
+        lk = str(st.get("lane_key") or st.get("name") or "").strip().lower()
+        if cs:
+            by_sess.setdefault(cs, []).append(st)
+        if lk:
+            by_lane.setdefault(lk, []).append(st)
+    ready_names: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    terminal_sts = {"done", "skipped", "cancelled"}
+    for r in _bus.roster_list(conn, scope_id):
+        cs = str(r.get("child_session") or "").strip()
+        rname = str(r.get("role_name") or "").strip()
+        rprof = str(r.get("role_profile") or "").strip().lower()
+        rstate = str(r.get("state") or "").strip().lower()
+        if not cs or rstate == "retired":
+            continue
+        if cs == scope_own or _driver.is_coordinator_role(rprof):
+            continue
+        if rstate in ("active", "spawning"):
+            skipped.append({"target": rname or cs, "reason": f"member is {rstate}"})
+            continue
+        owned = by_sess.get(cs) or (by_lane.get(rname.lower(), []) if rname else [])
+        if not owned:
+            continue
+        open_owned = [st for st in owned if str(st.get("status") or "").lower() not in terminal_sts]
+        if open_owned:
+            skipped.append({"target": rname or cs, "reason": "has non-terminal steps"})
+            continue
+        ready_names.append(rname or cs)
+    return ready_names, skipped
+
+
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
     action = _text(args.get("action"), "action").strip().lower()
@@ -3702,10 +4011,12 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
 
         if action in ("retire", "cancel"):
             raw_target = _text(args.get("target") or args.get("member"), "target").strip()
+            raw_targets = _str_list(args.get("targets"))
             target_clean = raw_target.lstrip("@").strip().lower()
+            is_all_settled = action == "retire" and target_clean == "all_settled" and not raw_targets
             is_scope_cancel = action == "cancel" and (not target_clean or target_clean in ("*", "scope", "all"))
-            if action == "retire" and not raw_target:
-                return _fail("target (@name) is required for action='retire'")
+            if action == "retire" and not raw_target and not raw_targets:
+                return _fail("target (@name or 'all_settled') or targets=[...] is required for action='retire'")
             scope_row = _bus.scope_get(conn, scope_id) or {}
             canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
             if session_id:
@@ -3720,6 +4031,53 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     return _fail(f"only the scope owner or coordinator may {action} teammates")
             reason = _text(args.get("summary") or args.get("message") or args.get("reason"), "summary", limit=8000).strip() or "cancelled"
             ctx = kwargs.get("ctx") or get_ctx()
+            if action == "retire" and (is_all_settled or bool(raw_targets)):
+                batch_list: list[str] = []
+                skipped_batch: list[dict[str, Any]] = []
+                if is_all_settled:
+                    batch_list, skipped_batch = _settled_non_coord_targets(conn, scope_id, scope_row)
+                else:
+                    combined = [*raw_targets]
+                    if raw_target and raw_target not in combined and target_clean != "all_settled":
+                        combined.insert(0, raw_target)
+                    seen_t: set[str] = set()
+                    for item in combined:
+                        k = item.lstrip("@").strip().lower()
+                        if k and k not in seen_t:
+                            seen_t.add(k)
+                            batch_list.append(item)
+                retired_ok: list[str] = []
+                already_ret: list[str] = []
+                batch_errs: list[dict[str, Any]] = []
+                for t_item in batch_list:
+                    r_sub = _driver.wake_member(
+                        ctx,
+                        conn,
+                        scope_id,
+                        t_item,
+                        "retire",
+                        message=reason,
+                        by_session=session_id,
+                    )
+                    lbl = t_item.lstrip("@").strip()
+                    if isinstance(r_sub, dict) and r_sub.get("ok"):
+                        retired_ok.append(str(r_sub.get("target") or lbl))
+                    elif isinstance(r_sub, dict) and "retired" in str(r_sub.get("error") or "").lower():
+                        already_ret.append(lbl)
+                    else:
+                        batch_errs.append({"target": lbl, "error": str((r_sub or {}).get("error") or "retire failed")})
+                if retired_ok:
+                    _driver.signal_board_event()
+                return _ok(
+                    scope_id=scope_id,
+                    action="retire",
+                    **({"target": "all_settled"} if is_all_settled else {}),
+                    retired=retired_ok,
+                    count=len(retired_ok),
+                    **({"already_retired": already_ret} if already_ret else {}),
+                    **({"skipped": skipped_batch} if skipped_batch else {}),
+                    **({"errors": batch_errs} if batch_errs else {}),
+                )
             if is_scope_cancel:
                 cancel_fn = getattr(_bus, "scope_cancel", None)
                 c_res: dict[str, Any] = {}
@@ -3947,6 +4305,28 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                         "Only the swarm owner or coordinator may close this swarm; call hive_submit(outcome='done') instead."
                     )
 
+            if not force:
+                unsub_fn = getattr(_bus, "scope_active_unsubmitted_with_work", None)
+                if callable(unsub_fn):
+                    active_work = unsub_fn(conn, scope_id)
+                    if active_work:
+                        def _fmt_unsub(w: dict[str, Any]) -> str:
+                            arts = [
+                                (str(a.get("name") or a.get("type") or a.get("id") or "") if isinstance(a, dict) else str(a))
+                                for a in (w.get("artifacts") or [])
+                            ]
+                            art_txt = ", ".join(x for x in arts if x)[:80] or "artifact"
+                            lbl = str(w.get("member_name") or w.get("lane_key") or w.get("step_id") or "").lstrip("@")
+                            return f"@{lbl} (step #{w.get('step_id')}: {art_txt})"
+
+                        labels = ", ".join(_fmt_unsub(w) for w in active_work[:8])
+                        return _fail(
+                            f"Active teammates have unsubmitted work/artifacts in {scope_id!r}: {labels}. "
+                            "Wait for them to call hive_submit or nudge via hive_post (use force=True only to discard).",
+                            error_code="active_unsubmitted_work",
+                            scope_id=scope_id,
+                            active_work=active_work,
+                        )
             if not force and not scope.get("parent_scope_id"):
                 vsum_fn = getattr(_bus, "scope_verification_summary", None)
                 if callable(vsum_fn):
@@ -4074,14 +4454,19 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 exclude_sessions=excl_callers,
             )
 
-            # Ensure all roster rows in closed scope are marked retired
+            # Preserve dormant state set by bus.scope_close; only fallback non-dormant open states if needed.
             with contextlib.suppress(Exception):
+                fallback_state = (
+                    "retired"
+                    if str((res or {}).get("closed_by") or "").strip().lower() == "cancelled"
+                    else str(getattr(_bus, "STATE_DORMANT", "retired") or "retired")
+                )
                 _driver._db_write(
                     conn,
                     lambda: conn.execute(
-                        "UPDATE roster SET state = 'retired', stopped_ts = COALESCE(stopped_ts, ?) "
-                        "WHERE scope_id = ? AND state != 'retired'",
-                        (time.time(), scope_id),
+                        "UPDATE roster SET state = ?, stopped_ts = COALESCE(stopped_ts, ?) "
+                        "WHERE scope_id = ? AND state NOT IN ('retired', 'dormant')",
+                        (fallback_state, time.time(), scope_id),
                     ),
                 )
 
@@ -4479,6 +4864,179 @@ def _order_batch_by_deps(
     return [entries[p] for p in ordered], []
 
 
+def _launch_warm_reassignment(
+    conn: Any,
+    *,
+    scope_id: str,
+    root_id: str,
+    lane_name: str,
+    profile: Any,
+    objective: str,
+    spawn_allowed_paths: list[str],
+    eff: Any,
+    scratch_dir: str,
+    lp_proj: str,
+    lp_cwd: str,
+    acceptance_cmd: str,
+    model_tier: str,
+    ephemeral: bool,
+    read_only: bool | None,
+    workstream: str,
+    review_paths: list[str],
+    depends_on: list[int],
+    caller_session: str,
+    ctx: Any,
+    auto_opened_scope: bool = False,
+) -> str:
+    """Create a fresh follow-up step for a warm done/dormant teammate and wake her session."""
+    reassign_fn = getattr(_bus, "step_reassign_warm", None)
+    if not callable(reassign_fn):
+        return _fail("warm reassignment unavailable")
+    ws_root = lp_proj or lp_cwd or _scope_project_root(conn, scope_id)
+    r_res = reassign_fn(
+        conn,
+        scope_id,
+        lane_name,
+        objective,
+        paths=spawn_allowed_paths or None,
+        workstream=workstream,
+        depends_on=depends_on,
+        created_by=caller_session,
+        role_profile=profile.name,
+        requires_verdict=False,
+        git_base_sha=_git_tree_sha(ws_root),
+    )
+    if not (isinstance(r_res, dict) and r_res.get("ok")):
+        return _fail(str((r_res or {}).get("error") or f"could not reassign @{lane_name}"))
+    new_step_id = int(r_res["step_id"])
+    cs = str(r_res["child_session"])
+    pkt_extra: dict[str, Any] = {
+        "model_tier": model_tier,
+        "ephemeral": ephemeral,
+        "scratch_dir": scratch_dir,
+        "lane_key": lane_name,
+    }
+    if lp_proj:
+        pkt_extra["project_root"] = lp_proj
+    if lp_cwd:
+        pkt_extra["cwd"] = lp_cwd
+    if read_only is not None:
+        pkt_extra["read_only"] = read_only
+    if review_paths:
+        pkt_extra["review_paths"] = review_paths
+    if acceptance_cmd:
+        pkt_extra["acceptance_cmd"] = acceptance_cmd
+    with contextlib.suppress(Exception):
+        _driver._update_step_packet(conn, scope_id, new_step_id, pkt_extra)
+    if acceptance_cmd:
+        with contextlib.suppress(Exception):
+            _driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE steps SET evidence_cmd = ? WHERE scope_id = ? AND step_id = ?",
+                    (acceptance_cmd, scope_id, new_step_id),
+                ),
+            )
+    if eff.can_write and not _driver.is_coordinator_role(profile.name) and spawn_allowed_paths:
+        with contextlib.suppress(Exception):
+            _driver._prebind_member_claims(conn, scope_id, cs, spawn_allowed_paths)
+    unmet = [
+        d
+        for d in depends_on
+        if str((_driver._step_fetch(conn, scope_id, d) or {}).get("status") or "").lower() not in ("done", "skipped")
+    ]
+    if unmet:
+        with contextlib.suppress(Exception):
+            _driver._db_write(
+                conn,
+                lambda: (
+                    conn.execute(
+                        "UPDATE steps SET status = 'pending', started_ts = NULL WHERE scope_id = ? AND step_id = ?",
+                        (scope_id, new_step_id),
+                    ),
+                    conn.execute(
+                        "UPDATE roster SET state = 'waiting' WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                        (scope_id, cs),
+                    ),
+                ),
+            )
+        _driver.signal_board_event()
+        out_q: dict[str, Any] = {
+            "ok": True,
+            "scope_id": scope_id,
+            "step_id": new_step_id,
+            "name": lane_name,
+            "role": profile.name,
+            "status": "queued",
+            "queued": True,
+            "launched": False,
+            "reused": True,
+            "warm_reassigned": True,
+            "attempt": int(r_res.get("attempt") or 1),
+            "waiting_on": unmet,
+            "next": "End your turn cleanly; this warm teammate will wake automatically once dependencies finish.",
+        }
+        if auto_opened_scope:
+            out_q["auto_opened_scope"] = True
+            out_q["orchestration_guidance"] = _DYNAMIC_ORCHESTRATION_GUIDANCE
+        return json.dumps(out_q)
+
+    sub_id = str((r_res.get("roster") or {}).get("subagent_id") or "")
+    is_live, _ = _driver._is_live_in_runtime(scope_id, cs, sub_id)
+    if not is_live and not _driver._is_runner_exiting(scope_id, cs):
+        with contextlib.suppress(Exception):
+            _driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE roster SET state = 'waiting' WHERE scope_id = ? AND child_session = ? AND state = 'active'",
+                    (scope_id, cs),
+                ),
+            )
+    scope_note = (
+        f"Editable paths: {', '.join(str(p) for p in spawn_allowed_paths[:16])}"
+        if (eff.can_write and spawn_allowed_paths)
+        else ("Write permissions: read-only (do not modify files)" if not eff.can_write else "Editable paths: workspace defaults")
+    )
+    ws_note = f" | workstream: {workstream}" if workstream else ""
+    wake_prompt = (
+        f"Follow-up task #{new_step_id} (@{lane_name}, {profile.name}{ws_note}):\n"
+        f"{objective}\n"
+        f"{scope_note}"
+        + (f"\nScratch directory: {scratch_dir}" if scratch_dir else "")
+        + (f"\nChecks: {acceptance_cmd}" if acceptance_cmd else "")
+    )
+    wres = _driver.wake_teammate(
+        root_id,
+        scope_id,
+        cs,
+        wake_prompt,
+        ctx=ctx,
+        conn=conn,
+        by_session=caller_session,
+        reason="reassigned",
+        step_id=new_step_id,
+        bypass_breaker=True,
+    )
+    _driver.signal_board_event()
+    out: dict[str, Any] = {
+        "ok": bool(wres.get("ok", True)),
+        "scope_id": scope_id,
+        "step_id": new_step_id,
+        "name": lane_name,
+        "role": profile.name,
+        "status": "reused",
+        "launched": bool(wres.get("woke") or wres.get("steered") or wres.get("queued")),
+        "reused": True,
+        "warm_reassigned": True,
+        "attempt": int(r_res.get("attempt") or 1),
+        "next": "End your turn cleanly to let teammates work; you will wake when updates arrive.",
+    }
+    if auto_opened_scope:
+        out["auto_opened_scope"] = True
+        out["orchestration_guidance"] = _DYNAMIC_ORCHESTRATION_GUIDANCE
+    return json.dumps(out)
+
+
 def _hive_spawn_batch(
     args: dict[str, Any],
     raw_items: list[Any],
@@ -4857,7 +5415,44 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             ex_role = str(existing_step.get("role_profile") or "").strip().lower()
             ex_cs = str(existing_step.get("child_session") or "").strip()
             ex_m = _bus.member_row(conn, scope_id, ex_cs) if ex_cs else None
-            ex_live = bool(ex_cs and ex_m is not None and str(ex_m.get("state") or "") != "retired")
+            ex_state = str((ex_m or {}).get("state") or "").strip().lower()
+            ex_live = bool(ex_cs and ex_m is not None and ex_state != "retired")
+            ex_lane_lbl = str((ex_m or {}).get("role_name") or existing_step.get("lane_key") or existing_step.get("name") or "").strip().lower()
+            role_compat = not ex_role or (
+                _driver.is_coordinator_role(ex_role) == _driver.is_coordinator_role(profile.name)
+                and _driver.resolve_role_profile(ex_role).can_judge == profile.can_judge
+            )
+            if (
+                ex_status == "done"
+                and ex_live
+                and not ex_cs.startswith("spawning:")
+                and ex_lane_lbl == lane_name.lower()
+                and role_compat
+                and callable(getattr(_bus, "step_reassign_warm", None))
+            ):
+                return _launch_warm_reassignment(
+                    conn,
+                    scope_id=scope_id,
+                    root_id=root_id,
+                    lane_name=lane_name,
+                    profile=profile,
+                    objective=objective,
+                    spawn_allowed_paths=spawn_allowed_paths,
+                    eff=eff,
+                    scratch_dir=scratch_dir,
+                    lp_proj=lp_proj,
+                    lp_cwd=lp_cwd,
+                    acceptance_cmd=acceptance_cmd,
+                    model_tier=model_tier,
+                    ephemeral=ephemeral,
+                    read_only=read_only,
+                    workstream=workstream,
+                    review_paths=review_paths,
+                    depends_on=depends_on,
+                    caller_session=canon_caller or session_id or root_owner or "owner",
+                    ctx=ctx,
+                    auto_opened_scope=auto_opened_scope,
+                )
             if ex_status in ("done", "skipped"):
                 return _fail(
                     f"Task @{lane_name} has already finished ({ex_status}); choose a distinct teammate name for new work."
@@ -4927,6 +5522,54 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                         ),
                     }
                 )
+            row_wm = conn.execute(
+                "SELECT * FROM roster WHERE scope_id = ? AND state != 'retired' "
+                "AND (LOWER(TRIM(COALESCE(role_name, ''))) = LOWER(?) OR child_session = ?) "
+                "ORDER BY started_ts DESC LIMIT 1",
+                (scope_id, lane_name, lane_name),
+            ).fetchone()
+            if row_wm is not None:
+                wm_cs = str(row_wm["child_session"] or "").strip()
+                wm_state = str(row_wm["state"] or "").strip().lower()
+                wm_role = str(row_wm["role_profile"] or "").strip().lower()
+                if (
+                    wm_cs
+                    and not wm_cs.startswith("spawning:")
+                    and wm_state not in ("retired", "spawning")
+                    and callable(getattr(_bus, "step_reassign_warm", None))
+                ):
+                    if wm_role and (
+                        _driver.is_coordinator_role(wm_role) != _driver.is_coordinator_role(profile.name)
+                        or _driver.resolve_role_profile(wm_role).can_judge != profile.can_judge
+                    ):
+                        return _fail(
+                            f"@{lane_name} already exists with role {wm_role!r}, incompatible with {profile.name!r}; "
+                            "choose a distinct name.",
+                            error_code="conflict",
+                        )
+                    return _launch_warm_reassignment(
+                        conn,
+                        scope_id=scope_id,
+                        root_id=root_id,
+                        lane_name=lane_name,
+                        profile=profile,
+                        objective=objective,
+                        spawn_allowed_paths=spawn_allowed_paths,
+                        eff=eff,
+                        scratch_dir=scratch_dir,
+                        lp_proj=lp_proj,
+                        lp_cwd=lp_cwd,
+                        acceptance_cmd=acceptance_cmd,
+                        model_tier=model_tier,
+                        ephemeral=ephemeral,
+                        read_only=read_only,
+                        workstream=workstream,
+                        review_paths=review_paths,
+                        depends_on=depends_on,
+                        caller_session=canon_caller or session_id or root_owner or "owner",
+                        ctx=ctx,
+                        auto_opened_scope=auto_opened_scope,
+                    )
         if created_here:
             if profile.can_judge:
                 req_verdict = False
