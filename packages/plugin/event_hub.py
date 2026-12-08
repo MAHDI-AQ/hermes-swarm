@@ -14,13 +14,15 @@ from typing import Any
 _SHARED_MOD_KEY = "_hermes_swarm_shared_event_hub_v8"
 _EVENT_SEG_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
 _COALESCE_EVENTS = frozenset({"stream.delta", "reasoning.delta", "thinking.delta"})
-_SLOW_COALESCE_EVENTS = frozenset({"telemetry.delta", "activity.update"})
+_ACTIVITY_COALESCE_EVENTS = frozenset({"activity.update"})
+_SLOW_COALESCE_EVENTS = frozenset({"telemetry.delta"})
 _STREAM_OR_TOOL_EVENTS = _COALESCE_EVENTS | frozenset(
     {"tool.start", "tool.complete", "stream.settled", "stream.clear"}
 )
 _CRITICAL_EVENT_PREFIXES = ("scope.", "board.", "lifecycle.", "step.", "escalation.")
-_LOW_PRIO_EVENTS = _COALESCE_EVENTS | frozenset({"telemetry.delta", "activity.update"})
+_LOW_PRIO_EVENTS = _COALESCE_EVENTS | _ACTIVITY_COALESCE_EVENTS | _SLOW_COALESCE_EVENTS
 _COALESCE_INTERVAL_S = 0.10
+_ACTIVITY_COALESCE_INTERVAL_S = 0.12
 _SLOW_COALESCE_INTERVAL_S = 0.40
 _BRIDGE_QUEUE_MAX = 1024
 _MAX_STREAM_SESSIONS = 128
@@ -49,7 +51,7 @@ def _bridge_priority(event_type: str) -> int:
         return 0
     if event_type in _COALESCE_EVENTS:
         return 2
-    if event_type in _SLOW_COALESCE_EVENTS:
+    if event_type in _SLOW_COALESCE_EVENTS or event_type in _ACTIVITY_COALESCE_EVENTS:
         return 3
     return 1
 
@@ -346,11 +348,14 @@ class EventHub:
     ) -> None:
         now_m = time.monotonic() if now_mono is None else now_mono
         prio = _bridge_priority(event_type)
-        delay = (
-            _COALESCE_INTERVAL_S
-            if event_type in _COALESCE_EVENTS
-            else (_SLOW_COALESCE_INTERVAL_S if event_type in _SLOW_COALESCE_EVENTS else 0.0)
-        )
+        if event_type in _COALESCE_EVENTS:
+            delay = _COALESCE_INTERVAL_S
+        elif event_type in _ACTIVITY_COALESCE_EVENTS:
+            delay = _ACTIVITY_COALESCE_INTERVAL_S
+        elif event_type in _SLOW_COALESCE_EVENTS:
+            delay = _SLOW_COALESCE_INTERVAL_S
+        else:
+            delay = 0.0
         ckey = _bridge_coalesce_key(event_type, session_id, root_swarm_id)
         notify_needed = False
 
@@ -731,6 +736,10 @@ class LiveMemberStreamStore:
                 "thinking_started_ts": 0.0,
                 "assistant_draft": "",
                 "active_tools": {},
+                "active_tool_name": "",
+                "active_tool_kind": "",
+                "activity_kind": "",
+                "activity_detail": "",
                 "recent_tools": [],
                 "turn_started_ts": now,
                 "settled_ts": 0.0,
@@ -766,6 +775,10 @@ class LiveMemberStreamStore:
             "thinking_started_ts": float(entry.get("thinking_started_ts") or 0.0),
             "assistant_draft": entry["assistant_draft"],
             "active_tools": {k: dict(v) for k, v in entry["active_tools"].items()},
+            "active_tool_name": str(entry.get("active_tool_name") or ""),
+            "active_tool_kind": str(entry.get("active_tool_kind") or ""),
+            "activity_kind": str(entry.get("activity_kind") or ""),
+            "activity_detail": str(entry.get("activity_detail") or ""),
             "recent_tools": [dict(t) for t in entry["recent_tools"]],
             "turn_started_ts": float(entry.get("turn_started_ts") or 0.0),
             "settled_ts": float(entry.get("settled_ts") or 0.0),
@@ -798,6 +811,10 @@ class LiveMemberStreamStore:
                 e["thinking_started_ts"] = now
             if not e["active_tools"]:
                 e["phase"] = "thinking"
+                e["active_tool_name"] = ""
+                e["active_tool_kind"] = ""
+                e["activity_kind"] = "thinking"
+                e["activity_detail"] = ""
             return self._copy_entry(e)
 
     def set_text(
@@ -821,6 +838,38 @@ class LiveMemberStreamStore:
             e["assistant_draft"] = _tail_cap((e["assistant_draft"] + txt) if append else txt)
             if not e["active_tools"]:
                 e["phase"] = "streaming"
+                if not e.get("active_tool_kind"):
+                    e["activity_kind"] = "writing"
+            return self._copy_entry(e)
+
+    def set_generating(
+        self,
+        session_id: str,
+        tool_name: str,
+        activity_kind: str = "writing",
+        detail: str = "",
+        *,
+        root_swarm_id: str = "",
+        scope_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Record early tool-call argument streaming before tool execution begins."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        now = time.time()
+        t_name = str(tool_name or "")[:120]
+        a_kind = str(activity_kind or "writing")[:48]
+        a_detail = str(detail or "")[:240]
+        with self._lock:
+            e = self._ensure_entry_locked(
+                sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=True
+            )
+            e["active_tool_name"] = t_name
+            e["active_tool_kind"] = a_kind
+            e["activity_kind"] = a_kind
+            e["activity_detail"] = a_detail
+            if not e["active_tools"]:
+                e["phase"] = "streaming"
             return self._copy_entry(e)
 
     def tool_start(
@@ -832,6 +881,7 @@ class LiveMemberStreamStore:
         emoji: str = "",
         label: str = "",
         args_preview: str = "",
+        activity_kind: str = "",
         root_swarm_id: str = "",
         scope_id: str = "",
     ) -> dict[str, Any] | None:
@@ -840,18 +890,26 @@ class LiveMemberStreamStore:
             return None
         tid = str(tool_call_id or "").strip() or uuid.uuid4().hex[:10]
         now = time.time()
+        t_name = str(tool_name or "")[:120]
+        t_label = str(label or tool_name or "Running tool")
+        t_kind = str(activity_kind or "")[:48]
         with self._lock:
             e = self._ensure_entry_locked(
                 sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=True
             )
             e["active_tools"][tid] = {
                 "tool_call_id": tid,
-                "tool_name": str(tool_name or ""),
+                "tool_name": t_name,
                 "emoji": str(emoji or ""),
-                "label": str(label or tool_name or "Running tool"),
+                "label": t_label,
                 "args_preview": str(args_preview or "")[:512],
+                "activity_kind": t_kind,
                 "started_ts": now,
             }
+            e["active_tool_name"] = t_name
+            e["active_tool_kind"] = t_kind
+            e["activity_kind"] = t_kind or str(e.get("activity_kind") or "")
+            e["activity_detail"] = t_label[:240]
             e["phase"] = "tool_running"
             return self._copy_entry(e)
 
@@ -895,7 +953,19 @@ class LiveMemberStreamStore:
                 )
                 if len(e["recent_tools"]) > _MAX_RECENT_TOOLS:
                     e["recent_tools"] = e["recent_tools"][-_MAX_RECENT_TOOLS:]
-            e["phase"] = "tool_running" if e["active_tools"] else "awaiting_tool"
+            if e["active_tools"]:
+                last_rem = next(reversed(e["active_tools"].values()))
+                e["active_tool_name"] = str(last_rem.get("tool_name") or "")[:120]
+                e["active_tool_kind"] = str(last_rem.get("activity_kind") or "")[:48]
+                e["activity_kind"] = e["active_tool_kind"]
+                e["activity_detail"] = str(last_rem.get("label") or last_rem.get("tool_name") or "")[:240]
+                e["phase"] = "tool_running"
+            else:
+                e["active_tool_name"] = ""
+                e["active_tool_kind"] = ""
+                e["activity_kind"] = ""
+                e["activity_detail"] = ""
+                e["phase"] = "awaiting_tool"
             return self._copy_entry(e)
 
     def rekey_active_tool(self, session_id: str, old_tid: str, new_tid: str) -> dict[str, Any] | None:
@@ -959,6 +1029,11 @@ class LiveMemberStreamStore:
             e["thinking_started_ts"] = 0.0
             e["iter_seq"] = int(e.get("iter_seq") or 0) + 1
             e["phase"] = "tool_running" if active else "thinking"
+            if not active:
+                e["active_tool_name"] = ""
+                e["active_tool_kind"] = ""
+                e["activity_kind"] = "thinking"
+                e["activity_detail"] = ""
             gen, seq = self._alloc_cursor(sid, start_new=False)
             e["stream_gen"] = gen
             e["seq"] = seq
@@ -981,6 +1056,10 @@ class LiveMemberStreamStore:
                 return None
             self._entries.move_to_end(sid)
             e["active_tools"] = {}
+            e["active_tool_name"] = ""
+            e["active_tool_kind"] = ""
+            e["activity_kind"] = ""
+            e["activity_detail"] = ""
             e["phase"] = "settled"
             e["settled_ts"] = now
             e["updated_ts"] = now

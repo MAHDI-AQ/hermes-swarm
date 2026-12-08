@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "14.0.0"
-description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (with lead/planner/secretary helpers, independent verification, and automatic post-completion reopen) across 9 static hive_* tools."
+version: "15.0.0"
+description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (batch worker launch, lead/planner/secretary helpers, independent QA, live mascot telemetry, and automatic post-completion reopen) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone

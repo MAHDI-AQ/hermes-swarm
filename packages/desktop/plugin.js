@@ -8,7 +8,7 @@
  */
 
 import * as SdkNs from '@hermes/plugin-sdk'
-import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -126,10 +126,14 @@ const createMiniStore = initial => {
 
 const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {} })
 const $liveStreams = createMiniStore({})
+const $liveActivities = createMiniStore({})
 const $swarmStatus = createMiniStore({})
 const $lightbox = createMiniStore(null)
 const openLightbox = item => $lightbox.set(item || null)
 const closeLightbox = () => $lightbox.set(null)
+const $mascotInspector = createMiniStore(null)
+const openMascotInspector = item => $mascotInspector.set(item || null)
+const closeMascotInspector = () => $mascotInspector.set(null)
 const FX_MODE_KEY = 'hsw:fxMode'
 const readStoredFxMode = () => {
   try {
@@ -310,6 +314,38 @@ const pruneLiveStreamsToMounted = () => {
     }
   }
   if (changed) $liveStreams.set(next)
+  pruneLiveActivitiesToMounted(allowedSessions, allowedRoots)
+}
+
+const pruneLiveActivitiesToMounted = (allowedSessionsArg, allowedRootsArg) => {
+  const cur = $liveActivities.get()
+  const keys = Object.keys(cur)
+  if (!keys.length) return
+  let allowedSessions = allowedSessionsArg
+  let allowedRoots = allowedRootsArg
+  if (!allowedSessions || !allowedRoots) {
+    allowedSessions = new Set()
+    allowedRoots = new Set()
+    for (const b of mountedSessions.values()) {
+      if (!b) continue
+      if (b.viewer) allowedSessions.add(b.viewer)
+      if (b.storedSessionId) allowedSessions.add(b.storedSessionId)
+      if (b.rootSwarmId) allowedRoots.add(b.rootSwarmId)
+      if (b.memberSessions) {
+        for (const sid of b.memberSessions) allowedSessions.add(sid)
+      }
+    }
+  }
+  let changed = false
+  const next = {}
+  for (const sid of keys) {
+    const entry = cur[sid]
+    const entryRoot = String((entry && entry.root_swarm_id) || '').trim()
+    const keep = allowedSessions.has(sid) || (entryRoot && allowedRoots.has(entryRoot))
+    if (keep) next[sid] = entry
+    else changed = true
+  }
+  if (changed) $liveActivities.set(next)
 }
 
 function useSafeAtomValue(maybeAtom) {
@@ -698,6 +734,29 @@ const syncLiveStreamsFromMembers = members => {
     }
   }
   if (next) $liveStreams.set(pruneMapObj(next, STREAM_MAX_SESSIONS))
+  syncLiveActivitiesFromMembers(members)
+}
+
+const syncLiveActivitiesFromMembers = members => {
+  if (!Array.isArray(members) || !members.length) return
+  const cur = $liveActivities.get()
+  let next = null
+  const nowSec = Date.now() / 1000
+  for (const m of members) {
+    if (!m || !m.session) continue
+    const sid = String(m.session)
+    const prev = (next || cur)[sid]
+    if (!prev) continue
+    const retired = isRetiredMember(m)
+    const st = String(m.display_state || m.state || '').toLowerCase()
+    const parked = !retired && isParkedState(st)
+    const age = prev._clientTs ? nowSec - prev._clientTs : Infinity
+    if (retired || (parked && age > 1.8 && (!m.activity_kind || m.activity_kind === 'standby'))) {
+      if (!next) next = { ...cur }
+      delete next[sid]
+    }
+  }
+  if (next) $liveActivities.set(next)
 }
 
 const pruneMapObj = (obj, maxEntries) => {
@@ -966,6 +1025,251 @@ function useMemberLiveStream(sessionId, tipSessionId, fallbackSnap) {
   return pick || validFallback || null
 }
 
+const normalizeActivityKind = raw => {
+  const k = String(raw || '').toLowerCase().trim()
+  if (!k) return ''
+  if (k === 'think' || k === 'thinking' || k === 'reasoning') return 'thinking'
+  if (k === 'edit' || k === 'write' || k === 'writing' || k === 'coding' || k === 'patch') return 'writing'
+  if (k === 'read' || k === 'reading' || k === 'inspect') return 'reading'
+  if (k === 'search' || k === 'searching' || k === 'grep' || k === 'find' || k === 'browser' || k === 'web') return 'searching'
+  if (k === 'run' || k === 'running' || k === 'exec' || k === 'terminal' || k === 'tool' || k === 'shell') return 'running'
+  if (k === 'wait' || k === 'waiting_tool' || k === 'awaiting_tool' || k === 'monitoring') return 'waiting_tool'
+  if (k === 'coord' || k === 'coordinate' || k === 'coordinating' || k === 'post' || k === 'spawn' || k === 'delegate' || k === 'message') return 'coordinating'
+  if (k === 'review' || k === 'reviewing' || k === 'verify' || k === 'audit') return 'reviewing'
+  if (k === 'done' || k === 'submit' || k === 'completed' || k === 'passed' || k === 'shipped') return 'done'
+  if (k === 'blocked' || k === 'escalate' || k === 'failed' || k === 'error') return 'blocked'
+  if (k === 'standby' || k === 'idle' || k === 'parked' || k === 'waiting') return 'standby'
+  return ''
+}
+
+const inferActivityKindFromTool = toolName => {
+  const n = String(toolName || '').toLowerCase().trim()
+  if (!n) return 'running'
+  if (/read_file|view_file|cat|head|tail|inspect|list_dir|stat/.test(n)) return 'reading'
+  if (/search|grep|find|ripgrep|glob|web_search|fetch|browser|crawl/.test(n)) return 'searching'
+  if (/write_file|edit_file|patch|replace|apply_diff|create_file|multi_replace/.test(n)) return 'writing'
+  if (/swarm_post|swarm_say|swarm_spawn|swarm_wake|swarm_delegate|send_message|post_message|handoff|assign/.test(n)) return 'coordinating'
+  if (/review|verdict|verify|audit|lint|check/.test(n)) return 'reviewing'
+  if (/wait|sleep|poll|watch/.test(n)) return 'waiting_tool'
+  if (/submit|complete|finish|close/.test(n)) return 'done'
+  return 'running'
+}
+
+const applyLiveActivityEvent = (evtName, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const nowSec = Number(p.ts) || Date.now() / 1000
+  const cur = $liveActivities.get()
+  if (evtName === 'scope.closed' || evtName === 'scope_closed') {
+    const scopeId = String(p.scope_id || '').trim()
+    const rootId = String(p.root_swarm_id || p.root_id || '').trim()
+    let changed = false
+    const next = {}
+    for (const [k, v] of Object.entries(cur)) {
+      const hitScope = scopeId && v && v.scope_id === scopeId
+      const hitRoot = rootId && v && v.root_swarm_id === rootId
+      if (hitScope || hitRoot) changed = true
+      else next[k] = v
+    }
+    if (changed) $liveActivities.set(next)
+    return
+  }
+  const sid = String(p.session_id || p.member_session || p.tip_session_id || '').trim()
+  if (!sid) return
+  if (evtName === 'activity.clear' || evtName === 'stream.clear') {
+    if (!cur[sid]) return
+    const next = { ...cur }
+    delete next[sid]
+    $liveActivities.set(next)
+    return
+  }
+  const prev = cur[sid] || {}
+  let kind = ''
+  let detail = ''
+  let toolName = String(p.tool_name || prev.tool_name || '')
+  let phase = String(p.phase || prev.phase || '')
+  let state = String(p.state || prev.state || '')
+  if (evtName === 'activity.update') {
+    kind = normalizeActivityKind(p.activity_kind || p.kind || (p.tool_name ? inferActivityKindFromTool(p.tool_name) : ''))
+    detail = cleanUiText(p.activity_detail || p.detail || p.label || '')
+    toolName = String(p.tool_name || '')
+    phase = String(p.phase || '')
+    state = String(p.state || '')
+  } else if (evtName === 'tool.generating') {
+    kind = normalizeActivityKind(p.activity_kind || p.kind) || 'thinking'
+    detail = cleanUiText(p.activity_detail || p.detail || p.label || (p.tool_name ? `Preparing ${p.tool_name}` : ''))
+    toolName = String(p.tool_name || '')
+    phase = 'thinking'
+  } else if (evtName === 'tool.start') {
+    kind = normalizeActivityKind(p.activity_kind || p.kind) || inferActivityKindFromTool(p.tool_name || p.label)
+    detail = cleanUiText(p.activity_detail || p.label || p.args_preview || p.tool_name || '')
+    toolName = String(p.tool_name || '')
+    phase = 'tool_running'
+  } else if (evtName === 'tool.complete') {
+    kind = normalizeActivityKind(p.activity_kind) || 'thinking'
+    detail = cleanUiText(p.activity_detail || '')
+    toolName = ''
+    phase = 'thinking'
+  } else if (evtName === 'reasoning.delta' || evtName === 'thinking.delta') {
+    kind = 'thinking'
+    detail = prev.activity_kind === 'thinking' ? prev.activity_detail || '' : ''
+    phase = 'thinking'
+  } else if (evtName === 'stream.delta') {
+    kind = 'writing'
+    detail = prev.activity_kind === 'writing' ? prev.activity_detail || '' : ''
+    phase = 'streaming'
+  } else if (evtName === 'stream.settled') {
+    if (cur[sid]) {
+      const next = { ...cur }
+      delete next[sid]
+      $liveActivities.set(next)
+    }
+    return
+  } else if (evtName.startsWith('step.')) {
+    const sub = evtName.slice(5).toLowerCase()
+    if (sub === 'done' || sub === 'completed' || sub === 'passed') {
+      kind = 'done'
+      detail = cleanUiText(p.summary || p.step_name || '')
+    } else if (sub === 'failed' || sub === 'blocked' || sub === 'error') {
+      kind = 'blocked'
+      detail = cleanUiText(p.summary || p.error || p.step_name || '')
+    } else if (sub === 'started' || sub === 'running' || sub === 'active') {
+      kind = 'writing'
+      detail = cleanUiText(p.step_name || p.label || '')
+    } else {
+      return
+    }
+  } else {
+    return
+  }
+  const nextEntry = {
+    session_id: sid,
+    root_swarm_id: String(p.root_swarm_id || p.root_id || prev.root_swarm_id || ''),
+    scope_id: String(p.scope_id || prev.scope_id || ''),
+    activity_kind: kind,
+    activity_detail: detail,
+    tool_name: toolName,
+    phase,
+    state,
+    since_ts: kind && kind === prev.activity_kind && prev.since_ts ? prev.since_ts : nowSec,
+    updated_ts: nowSec,
+    _clientTs: Date.now() / 1000
+  }
+  $liveActivities.set(pruneMapObj({ ...cur, [sid]: nextEntry }, STREAM_MAX_SESSIONS))
+}
+
+function useMemberLiveActivity(m, fallbackStream = null) {
+  const activities = useSyncExternalStore($liveActivities.subscribe, $liveActivities.get, $liveActivities.get)
+  const streams = useSyncExternalStore($liveStreams.subscribe, $liveStreams.get, $liveStreams.get)
+  const sid = String((m && m.session) || '')
+  const tip = String((m && m.tip_session_id) || '')
+  const actA = sid ? activities[sid] : null
+  const actB = tip && tip !== sid ? activities[tip] : null
+  const liveEv = actA && actB ? ((Number(actB.updated_ts) || 0) > (Number(actA.updated_ts) || 0) ? actB : actA) : actA || actB || null
+  const stA = sid ? streams[sid] : null
+  const stB = tip && tip !== sid ? streams[tip] : null
+  const liveStr = stA && stB ? ((Number(stB.updated_ts) || 0) > (Number(stA.updated_ts) || 0) ? stB : stA) : stA || stB || fallbackStream || (m && m.live_stream) || null
+
+  const retired = isRetiredMember(m)
+  const rawState = String((m && (m.display_state || m.state)) || '').toLowerCase()
+  const waitingOnWorkers = Array.isArray(m && m.waiting_on_workers) ? m.waiting_on_workers.filter(Boolean) : []
+  const streamActiveTools = liveStr && liveStr.active_tools && typeof liveStr.active_tools === 'object' ? Object.values(liveStr.active_tools) : []
+  const streamHasLiveActivity = Boolean(
+    liveStr &&
+      String(liveStr.phase || '').toLowerCase() !== 'settled' &&
+      (streamActiveTools.length > 0 || String(liveStr.phase || '').toLowerCase() === 'thinking' || String(liveStr.phase || '').toLowerCase() === 'streaming')
+  )
+  const working = !retired && (isWorkingState(rawState) || streamHasLiveActivity || Boolean(liveEv && liveEv.activity_kind && !['standby', 'done', 'blocked'].includes(liveEv.activity_kind)))
+
+  const evKind = liveEv ? normalizeActivityKind(liveEv.activity_kind) : ''
+  const strTool = streamActiveTools[0] || null
+  const strKind = liveStr
+    ? normalizeActivityKind(liveStr.active_tool_kind || liveStr.activity_kind) ||
+      (strTool ? inferActivityKindFromTool(strTool.tool_name || strTool.label) : '') ||
+      normalizeActivityKind(liveStr.phase === 'thinking' ? 'thinking' : liveStr.phase === 'streaming' ? 'writing' : '')
+    : ''
+  const memKind = normalizeActivityKind((m && m.activity_kind) || (m && m.live_activity && m.live_activity.kind) || '')
+
+  let activityKind = ''
+  if (retired) activityKind = 'done'
+  else if (evKind) activityKind = evKind
+  else if (strKind && (working || streamHasLiveActivity)) activityKind = strKind
+  else if (memKind && (working || memKind === 'waiting_tool' || memKind === 'blocked' || memKind === 'done')) activityKind = memKind
+  else if (waitingOnWorkers.length > 0) activityKind = 'waiting_tool'
+
+  const phase = String((liveEv && liveEv.phase) || (liveStr && liveStr.phase) || '')
+  const animState = retired
+    ? 'done'
+    : waitingOnWorkers.length > 0 && !working && !evKind
+      ? 'waiting_tool'
+      : resolveAvatarAnimState({ state: rawState, phase, activityKind, retired })
+
+  const isStandby =
+    !retired &&
+    !working &&
+    animState === 'standby' &&
+    waitingOnWorkers.length === 0 &&
+    !isCancelledState(rawState)
+
+  const activityDetail = cleanUiText(
+    (liveEv && liveEv.activity_detail) ||
+      (liveStr && liveStr.activity_detail) ||
+      (m && m.activity_detail) ||
+      (m && m.live_activity && (m.live_activity.detail || m.live_activity.label)) ||
+      (waitingOnWorkers.length > 0 ? `Monitoring ${waitingOnWorkers.length} active` : '')
+  )
+
+  const toolName = String((liveEv && liveEv.tool_name) || (strTool && strTool.tool_name) || (liveStr && liveStr.active_tool_name) || (m && m.tool_name) || '')
+  const sinceTs = Number(
+    (liveEv && liveEv.since_ts) ||
+      (strTool && strTool.started_ts) ||
+      (m && m.thinking_since_ts) ||
+      (m && m.live_activity && m.live_activity.since_ts) ||
+      0
+  )
+
+  const baseLiveAct = m && m.live_activity && m.live_activity.label ? m.live_activity : null
+  const pillKindMap = {
+    thinking: 'think',
+    writing: 'edit',
+    reading: 'read',
+    searching: 'search',
+    running: 'run',
+    waiting_tool: 'wait',
+    coordinating: 'post',
+    reviewing: 'read',
+    done: 'submit',
+    blocked: 'escalate'
+  }
+  const liveAct =
+    !retired && (working || animState === 'waiting_tool')
+      ? baseLiveAct && (!liveEv || !liveEv.activity_detail)
+        ? { ...baseLiveAct, kind: pillKindMap[animState] || baseLiveAct.kind || 'think', detail: activityDetail || baseLiveAct.detail || baseLiveAct.label }
+        : activityDetail
+          ? {
+              kind: pillKindMap[animState] || 'think',
+              label: activityDetail,
+              detail: activityDetail,
+              since_ts: sinceTs
+            }
+          : null
+      : null
+
+  return {
+    activityKind,
+    activityDetail,
+    toolName,
+    phase,
+    animState,
+    working,
+    retired,
+    isStandby,
+    waitingOnWorkers,
+    liveAct,
+    liveStr,
+    sinceTs
+  }
+}
+
 // Older persisted blobs may predate a key; read through defaults, never index raw.
 const uiAt = (ui, key, field) => (ui && ui[field] && ui[field][key]) || undefined
 
@@ -1208,10 +1512,19 @@ const friendlyRoleLabel = raw => {
     .join(' ')
 }
 
-const friendlyArtifactType = (t, raw) => {
+const friendlyArtifactType = (t, raw, item = null) => {
+  if (item && isNoteFileEntry(item)) {
+    const nm = String(item.name || item.path || '').toLowerCase().trim()
+    const tp = String(item.type || item.kind || '').toLowerCase().trim()
+    const fk = String(item.friendly_kind || '').toLowerCase().trim()
+    if (fk === 'report' || nm === 'submit' || nm === 'report' || tp === 'report') return t('files.typeReport')
+    if (fk === 'summary' || tp === 'summary' || nm === 'summary') return t('files.typeSummary')
+    return t('files.typeNotes')
+  }
   const k = String(raw || 'file').toLowerCase().trim()
   if (k === 'diff' || k === 'patch') return t('files.typeDiff')
   if (k === 'summary') return t('files.typeSummary')
+  if (k === 'report' || k === 'submit') return t('files.typeReport')
   if (k === 'notes' || k === 'note') return t('files.typeNotes')
   if (k === 'image' || k === 'screenshot') return t('attachments.image')
   if (k === 'evidence' || k === 'check' || k === 'test') return t('files.typeCheck')
@@ -1275,151 +1588,1563 @@ const stateWord = (t, m) => {
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()
 
-// Pixel-Art Hermes Mascot Sprite System (40x40 crispEdges SVG, pure rgb()/rgba(), zero hex)
-const MASCOT_VIEWBOX = '0 0 40 40'
-const _C = '0123456789abcdefghijklmnopqrstuvwxyzABCD'
-const _u = s => {
-  const n = parseInt(s, 36)
-  return [((n >> 10) & 31) * 8.226, ((n >> 5) & 31) * 8.226, (n & 31) * 8.226]
+// ── High-Definition 128x128 Cel-Shaded Anime Living Mascot System ──────────
+/**
+ * hermes-swarm v15.0.0 — High-Definition 128x128 Cel-Shaded Anime Living Mascot System
+ *
+ * Pure JS, zero #hex literals (100% rgb()/rgba()/var(--ui-*)), zero forbidden identifiers,
+ * zero plugin_validate_desktop hazards, React 19 useId()-scoped <defs>, 3-tier Detail LOD
+ * (micro < 36, card 36..119, studio >= 120), 26/26 unique (hairstyle, wardrobe) personas,
+ * 7-layer luminous anime eyes, silky curved Bezier hair locks, 11 canonical activity states
+ * + 3 cozy alive standby vignettes (coffee / phone / music).
+ */
+
+export const MASCOT_VIEWBOX = '0 0 128 128'
+
+export const MASCOT_STATES = [
+  'thinking',
+  'writing',
+  'reading',
+  'searching',
+  'running',
+  'waiting_tool',
+  'coordinating',
+  'reviewing',
+  'standby',
+  'done',
+  'blocked'
+]
+
+export const IDLE_VARIANTS = ['coffee', 'phone', 'music']
+
+// ── Pure rgb()/rgba() color math (zero #hex literals anywhere) ──────────────
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+const rgb = (c, a) =>
+  a != null
+    ? `rgba(${clamp(Math.round(c[0]), 0, 255)},${clamp(Math.round(c[1]), 0, 255)},${clamp(Math.round(c[2]), 0, 255)},${a})`
+    : `rgb(${clamp(Math.round(c[0]), 0, 255)},${clamp(Math.round(c[1]), 0, 255)},${clamp(Math.round(c[2]), 0, 255)})`
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+const hi = (c, t, a) => rgb(mix(c, [255, 252, 244], t), a)
+const lo = (c, t, a) => rgb(mix(c, [30, 18, 52], t), a)
+
+// Shared studio anime skin, warm plum ink & workstation palette
+const INK = 'rgb(32,20,48)'
+const INK_SOFT = 'rgba(54,36,78,0.58)'
+const SKIN_BASE = 'rgb(255,239,228)'
+const SKIN_LIGHT = 'rgb(255,248,242)'
+const SKIN_SHADE = 'rgb(242,202,190)'
+const SKIN_DEEP = 'rgb(214,154,152)'
+const BLUSH_SOFT = 'rgba(250,136,158,0.34)'
+const BLUSH_WARM = 'rgba(250,118,146,0.54)'
+const SCLERA = 'rgb(253,251,255)'
+const SCLERA_SHADE = 'rgba(130,136,186,0.28)'
+const PUPIL_INK = 'rgb(26,18,46)'
+const WHITE = 'rgb(255,255,255)'
+const WHITE_WARM = 'rgba(255,252,242,0.92)'
+const MOUTH_INNER = 'rgb(216,96,122)'
+const MOUTH_TONGUE = 'rgb(246,144,164)'
+const MOUTH_LINE = 'rgb(154,72,94)'
+const DESK_TOP = 'rgb(22,25,40)'
+const DESK_EDGE = 'rgb(14,16,28)'
+const DESK_MAT = 'rgb(30,34,54)'
+const BEZEL_DARK = 'rgb(32,37,58)'
+const BEZEL_MID = 'rgb(56,64,94)'
+const BEZEL_RIM = 'rgb(126,140,178)'
+const KEY_BODY = 'rgb(36,42,64)'
+const KEY_CAP = 'rgb(74,84,118)'
+const KEY_CAP_HI = 'rgb(112,126,166)'
+const SHIRT_WHITE = 'rgb(247,249,255)'
+const SHIRT_SHADE = 'rgb(214,220,240)'
+const GOLD_BRIGHT = 'rgb(255,218,106)'
+const GOLD_SHADE = 'rgb(206,148,46)'
+const EMERALD = 'rgb(64,226,156)'
+const AMBER = 'rgb(250,176,56)'
+const CORAL = 'rgb(246,88,108)'
+const CYAN_SOFT = 'rgb(114,230,255)'
+
+// ── 26 Unique Role Personas (10 Hairstyles x 10 Wardrobes = 26/26 distinct!) ─
+
+const ROLE_SPECS = {
+  coordinator: ['hime_cut', 'coord_blazer', 'crown', [248, 200, 96], [198, 126, 46], [255, 194, 66], [244, 78, 118], 'orchestrator'],
+  primary: ['half_up_ribbon', 'coord_blazer', 'star_halo', [212, 186, 250], [116, 78, 196], [186, 128, 255], [116, 236, 255], 'owner|authority'],
+  lead: ['high_ponytail', 'rolled_vest_shirt', 'captain_star', [118, 198, 252], [52, 118, 196], [88, 194, 255], [255, 220, 98], 'supervisor|sub coordinator'],
+  architect: ['shoulder_waves', 'rolled_vest_shirt', 'thin_glasses', [124, 160, 240], [58, 86, 178], [104, 164, 255], [255, 212, 108], '(?<!release )manager'],
+  strategist: ['side_braid', 'tactical_trench', 'chess_pin', [168, 124, 238], [92, 62, 168], [164, 120, 252], [252, 206, 94], 'strategy'],
+  planner: ['wavy_bob', 'cozy_cardigan', 'dual_clips', [252, 176, 120], [218, 112, 72], [255, 152, 92], [255, 238, 142], 'plan|roadmap|pm'],
+  coder: ['twin_tails', 'cyber_hoodie', 'code_clip', [76, 212, 248], [38, 134, 192], [52, 214, 255], [164, 255, 250], ''],
+  designer: ['studio_bun', 'knit_beret_sweater', 'beret_stylus', [250, 148, 200], [212, 76, 146], [255, 118, 196], [255, 226, 132], 'design\\w*|ui|ux(?! critic)|pixel|artist'],
+  documenter: ['side_braid', 'cozy_cardigan', 'quill_pin', [198, 164, 246], [122, 92, 182], [182, 146, 252], [248, 234, 196], 'docs?|readme|writer'],
+  verifier: ['wavy_bob', 'rolled_vest_shirt', 'check_glasses', [96, 226, 172], [42, 150, 112], [68, 228, 156], [244, 255, 206], 'verify|tester|qa|review|fact checker'],
+  auditor: ['wavy_bob', 'tactical_trench', 'rect_glasses', [156, 168, 226], [74, 84, 148], [134, 150, 252], [252, 196, 94], 'audit|forensics|inspector|skeptic|a11y'],
+  breaker: ['wolf_cut', 'street_bomber', 'cyber_horns', [248, 98, 122], [188, 42, 68], [255, 76, 98], [255, 196, 86], 'fuzzer|red team|adversarial'],
+  debugger: ['pixie_ahoge', 'ops_tech_vest', 'loupe_clip', [168, 234, 96], [96, 158, 46], [148, 236, 74], [255, 204, 82], 'debug\\w*|triage|bisect|bug'],
+  security: ['wolf_cut', 'tactical_trench', 'visor_shield', [92, 190, 208], [48, 96, 122], [82, 196, 220], [238, 78, 104], 'sec|infosec|appsec|secops|guard'],
+  perf: ['pixie_ahoge', 'street_bomber', 'bolt_pins', [252, 218, 86], [202, 148, 28], [255, 220, 62], [116, 246, 255], 'performance|bench\\w*|profil\\w*|optim\\w*'],
+  devops: ['studio_bun', 'ops_tech_vest', 'aviator_goggles', [92, 186, 206], [42, 114, 134], [68, 192, 212], [248, 146, 62], 'sre|infra|ci|cd|deploy\\w*|release'],
+  researcher: ['half_up_ribbon', 'lab_turtleneck', 'scholar_glasses', [100, 228, 216], [44, 144, 138], [76, 230, 220], [255, 226, 128], 'research|investigator|scout|explorer'],
+  librarian: ['studio_bun', 'cozy_cardigan', 'round_glasses', [218, 146, 198], [142, 78, 134], [218, 134, 202], [244, 214, 132], 'curator|archivist'],
+  briefer: ['wavy_bob', 'coord_blazer', 'comms_ear', [144, 210, 250], [58, 126, 188], [104, 204, 255], [255, 220, 124], 'brief'],
+  analyst: ['shoulder_waves', 'lab_turtleneck', 'hud_glasses', [112, 194, 248], [46, 122, 176], [86, 204, 255], [255, 218, 96], 'analytics|data|metrics'],
+  secretary: ['half_up_ribbon', 'cozy_cardigan', 'satin_bow', [250, 158, 198], [192, 82, 138], [248, 138, 196], [255, 236, 188], 'scribe|minutes'],
+  chore: ['pixie_ahoge', 'studio_tee_phones', 'leaf_pin', [136, 228, 166], [62, 152, 102], [106, 228, 148], [255, 242, 138], 'janitor|hygiene|cleanup|steward'],
+  editor: ['shoulder_waves', 'knit_beret_sweater', 'pen_accent', [230, 124, 166], [156, 56, 98], [232, 106, 152], [255, 206, 94], 'edit\\w*|copywriter|copy|proofread\\w*'],
+  critic: ['hime_cut', 'tactical_trench', 'cat_glasses', [238, 118, 138], [178, 52, 74], [248, 104, 124], [236, 244, 255], 'critique|ux critic'],
+  synthesizer: ['twin_tails', 'studio_tee_phones', 'prism_rings', [206, 138, 250], [138, 74, 194], [196, 118, 255], [108, 238, 242], 'synth\\w*|distill\\w*|summar\\w*'],
+  refinery: ['high_ponytail', 'ops_tech_vest', 'foundry_goggles', [248, 166, 88], [192, 98, 44], [255, 148, 62], [116, 238, 255], 'merge|integrat\\w*']
 }
-const _r = (v, a) =>
-  a != null ? `rgba(${v[0] | 0},${v[1] | 0},${v[2] | 0},${a})` : `rgb(${v[0] | 0},${v[1] | 0},${v[2] | 0})`
-const _m = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t)
-const _hi = (v, t) => _r(_m(v, [255, 252, 236], t))
-const _lo = (v, t) => _r(_m(v, [24, 16, 52], t))
-const _px = (s, y = -1) => {
-  const o = []
-  const p = y < 0
-  if (!s) return o
-  for (const l of s.split('/')) {
-    const n = !p && l[1] === '*' ? +l[0] : 1
-    const x0 = p ? _C.indexOf(l[1]) : 0
-    const row = (p ? l.slice(2) : n > 1 ? l.slice(2) : l).replace(/(\d+)(.)/g, (_, k, c) => c.repeat(+k))
-    if (p) y = _C.indexOf(l[0])
-    for (let k = 0; k < n; k++, y++) {
-      for (let j = 0, e; j < row.length; j = e) {
-        const c = row[j]
-        e = j + 1
-        if (c === '.') continue
-        while (e < row.length && row[e] === c) e++
-        const x = x0 + j
-        const w = e - j
-        const u = o.find(r => r[0] === x && r[2] === w && r[4] === c && r[1] + r[3] === y)
-        if (u) u[3]++
-        else o.push([x, y, w, 1, c])
-      }
-    }
-  }
-  return o
-}
-const _e = (s, f) =>
-  Object.fromEntries(
-    s.split('|').map(x => {
-      const i = x.indexOf(':')
-      return [x.slice(0, i), f(x.slice(i + 1), x.slice(0, i))]
-    })
-  )
-const PX_L = {
-  body: _px(
-    '20.n9on/18.no4kbBB3bkon/17.okkh4kbBBbbkkon/16.okkhHhh3kbBBbkkhon/16.okkhHHhHHhkkbBbkkhon/16.o3khhkhh4kbBd3kon/16.o7kK5kbd3khon/16.oK6kK5kbd4khon/16.oK5kqK4kKkd4khon/16.oK4qPPq4PqqKK4khon/16.oK12pqKK4khon/2*16.oK12pqKK3khHon/16.oK12pqKK4khon/16.oK3pP8pqKK4khon/15.okKprP5prrpqKK5khon/15.okKKq9pqKK5khon/14.okhKKoqppLr4pqKK4khhon/14.nhkKKoq3pP3pqKK4khhon/15.okKKoq6pqqKK4khko/16.ookKo5QoKK5khko/18.3o.Q3pQoKK4khko/22.oWWpWWoK3khko/21.ocWbbWWcoUUkko/20.o3UbdW3U4uo/19.o3U4uUU5uvon/18.o3U12uvvon/17.o3U13u3von',
-    4
-  ),
-  ..._e(
-    'desk:b1z5Sz/c0zS5m7Sz/d0zZ11mZz/e0zZ11mZz/f0zZ11mZz/g0zZ11mZz/h0zZ11mZz/i0zZ11mZz/j0zZ11mZz/k0zZ11mZz/l0zZ11mZz/m0zZ11mZz/n0zZ11mZz/o0zZ11mZz/p0zZ10mZgz/q1z5ZSS4Zz/r4zZssz/s4zZssz/t2zZ6Ssz/u1z10Zz/v040D/w07Dz22Sz9D/x06DzZgZsSzsSzsSzsSzsSzsSzsMZzDDzSSzDD/y06DzZZzSszSszSszSszSszSszSZZzDzZgZzDD/z06DzZMsZsSzsSzsSzsSzsSzsSzsMZzZssZzDD/A06DzZZSzszSsz9SzszSzSZz4ZzDD/B06Dz3Z20MZZzD3z3D/C07Dz22Zz9D/D040z|pa:fieen..n3eo/giweE..Eween/hiieW..WieIW/iiII3.pIIip/tpocUWo/ueoUUco3.opPPoo/vdoUWco3.oqppPPo/waooPPpo6.oQpQo/x9oPPppqo/y9opQpQpo/zagMg|pb:fieen..n3eo/giweE..Eween/hiieW..WieIW/iiII3.pIIip/tdoUWco/uaooPPpo9.ocUUo/v9oPPppqo8.ocWUo/waoQpQo7.opPPoo/xloqppPPo/ylopQpQpo/zmgMg|pk:fi3p..5p/gi3p..5p/hieep..p3en/ii3p..5p|glow:c2gt.MM/d2gM.4M..gM/e2A..ggMMtM/f2A3.MMggMt..A/g2a11.A/h2A..tMM.ggM..Aa/i2A3.ggMMtM..Aa/j2A..MMt.MMg..Aa/k2a11.Aa/l2A..gg4Mt..A/m2A3.MMtMMg..A/o2gM.t4Mgg|face:cgf/dgFf/egFf/fgFf/ggFf/hgFf/igFFf/jgFFf/kgFFf/lhFf/mhFf/nif/vaFf10.f/w9FFf9.Ff/x9Ff|sparkle:1AB/2zACA/3yB3CB/4zACA/5AB/6xA|alert:1y3A/2xAACAA/3xAACAA/4x5A/5xAACAA/6y3B|check:1y4A/2x4ACA/3xACACAA/4xAAC3A/5x6A/6y4B',
-    v => _px(v)
-  )
-}
-const PX_BASE = {
-  ...Object.fromEntries(
-    'o1msn4wbK2g6k42xh87nPp99pp7eqmolQhrlro7pLkvke1mtwpa7WogvEit8cisbz1msZ43ts6kuSd3qD2g5'
-      .match(/.{4}/g)
-      .map(e => [e[0], _r(_u(e.slice(1)))])
-  ),
-  G: _r([226, 244, 255], 0.36)
-}
-const PX_SP = _e('sparkle:p66p82pa3|alert:nyhgpyp98|check:5e83m3ohq', (v, k) => ({
-  A: _r(_u(v.slice(0, 3))),
-  B: _r(_u(v.slice(3, 6)), k === 'sparkle' ? 0.72 : null),
-  C: _r(_u(v.slice(6, 9)))
-}))
-const PX_R = {}
-const PX_RE = []
-const _pc = new Map()
-const PX_SRC = `coordinator;jd1p4ap2fp48nxq;0ooXo/1loXoXoXo/2loxXjxXo/3moy3xyo/4n3y;orchestrator
-primary;bawmprikfp4aclb;0pj/1mX.XjX.X/2loXxjxXo/3moyxxyo;owner|authority
-lead;54oe4f9b3m2np64;4tX/5sXjX/6ty/ssXj;supervisor|sub coordinator
-architect;5tjdzzasfgf2p59;5toj/6sojXo/7tyo/glxx5.x/ihx..x..x3.x/jiyy4.3y/ssjX;(?<!release )manager
-strategist;9p2jgfg73oayexr;2ooXo/3noXjXo/4my.y.y;strategy
-planner;loop2noyzox6p8y;5foXX.XXo/6foxxjxxo/7foyy.yyo;plan|roadmap|pm
-coder;3lj8lb5en7paf0f;7uXj/dvoXXo/evoXjo/fvoxjo/gvoxyo/hvoyyo/iuyy/jtj;
-designer;ks2p0aouwn6bp75;0ooy/1jo7Xo/2hoXX6xXo/3goX9xo/4hoy9xo/5jo8yo;design\\w*|ui|ux(?! critic)|pixel|artist
-documenter;c52l3zhunofuha7;0yXXo/1xXXxo/2wXXxo/3vXxxo/4uxxyo/5txyo/6tyo;docs?|readme|writer
-verifier;4fia7q70z8lwohm;6uoXXo/7uoXjo/8uoxjo/9uoyyo/avoy/rojX;verify|tester|qa|review|fact checker
-auditor;7dfgced3zjmmp3f;fhx8.x/glxx5.x/ihx..x..x3.x/jiyy4.3y;audit|forensics|inspector|skeptic|a11y
-breaker;j3cotroq3n2hp3f;0hoX9.Xo/1hoxX7.Xxo/2ioxX5.Xxo/3joxy5.yxo/4joy7.yo;fuzzer|red team|adversarial
-debugger;9z9i4sey1jppp3d;3so3Xo/4roxwGxo/5roxGGxo/6so3yo/7vojo/8woyo/rojX;debug\\w*|triage|bisect|bug
-security;5v4chn8hmlkcp58;1no3Xo/2moXXjXXo/3moxXjXxo/4noyxyo/5ooyo/roxX/soyj;sec|infosec|appsec|secops|guard
-perf;k83p6yp5zp6xbtr;1foXXo10.oXXo/2goxjXo6.oXjxo/3foXXyo6.oyXXo/4hoyXo4.oXyo/5ioyo4.oyo;performance|bench\\w*|profil\\w*|optim\\w*
-devops;3ioa3e6wpo4np81;1ko6Xo/2ioXXxxjxxXo/3hoX8xo/4foXX9yo/5eo9yo;sre|infra|ci|cd|deploy\\w*|release
-researcher;4epb0b7tnexnp74;6tXj/glxx4.jx/ihx..x..x3.x/jiyy4.3y;research|investigator|scout|explorer
-librarian;ehdmmylrtmoep84;8voXxo/9voxjo/glxx5.x/ihy..y..y3.y/jixx4.3x;curator|archivist
-briefer;5xzewvawvghrp67;evoXxo/fvoxjo/gvoyyo/huj/srXj;brief
-analyst;4d2cin8jjdbzp64;fo3Xj/go3G.x/inx3.x/jo3y;analytics|data|metrics
-secretary;j81p15o54o39p87;7voX.Xo/8voxjxo/9voy.yo/rojj;scribe|minutes
-chore;6steydaz6e5wp8x;5tj/6sXjX/7ty/8ux;janitor|hygiene|cleanup|steward
-editor;f70nclmgip4bn66;2xojj/3woXXo/4voXxo/5uoXxo/6toxxo/7soyyo/8syo;edit\\w*|copywriter|copy|proofread\\w*
-critic;kqyoybotrnofp3f;egXj10.jX/fhX10.X/glxx5.x/ihx..x..x3.x/jiyy4.3y;critique|ux critic
-synthesizer;egoltrjbzb0dp84;0ooXo/1kX..oXjXo..X/2jXjX.oyyo.XjX/3ky8.y;synth\\w*|distill\\w*|summar\\w*
-refinery;j9hp1noxznd4bsv;5ko3Xo.o3Xo/6joxjGxooxjGxo/7ko3yo.o3yo;merge|integrat\\w*`
-PX_SRC.split('\n').forEach(l => {
-  const [r, p, a, al] = l.split(';')
-  PX_R[r] = p
-  PX_L[r] = _px(a)
-  if (al) PX_RE.push([r, new RegExp(`\\b(${r === 'coordinator' ? '(?<!sub )coordinator' : r}|${al})\\b`)])
-})
-const getAvatarPalette = role => {
-  if (_pc.has(role)) return _pc.get(role)
-  const s = PX_R[role] || PX_R.coder
-  const w = _u(s.slice(0, 3))
-  const h = _u(s.slice(3, 6))
-  const m = _u(s.slice(6, 9))
-  const ac = s.length > 9 ? _u(s.slice(9, 12)) : h
-  const jw = s.length > 12 ? _u(s.slice(12, 15)) : [255, 232, 148]
-  const c = {
-    ...PX_BASE,
-    H: _r(_m([154, 174, 232], m, 0.24)),
-    i: _lo(m, 0.42),
-    I: _hi(m, 0.14),
-    m: _r(_m([16, 22, 40], m, 0.28)),
-    M: _r(m),
-    g: _hi(m, 0.68),
-    a: _r(m, 0.14),
-    A: _r(m, 0.32),
-    f: _r(m, 0.19),
-    F: _r(_m(m, [255, 252, 240], 0.48), 0.36),
-    j: _r(jw),
-    t: _r(_m(m, jw, 0.56))
-  }
-  for (const [k, K, d, v, hi, lo] of [
-    ['b', 'B', 'd', h, 0.44, 0.4],
-    ['u', 'U', 'v', w, 0.34, 0.38],
-    ['x', 'X', 'y', ac, 0.42, 0.42]
-  ]) {
-    c[k] = _r(v)
-    c[K] = _hi(v, hi)
-    c[d] = _lo(v, lo)
-  }
-  return _pc.set(role, { bg: _r(m, 0.14), bd: _r(m, 0.36), aura: _r(m, 0.28), fg: _r(h), c }).get(role)
-}
-const normalizeAvatarRole = (explicit, roleProfile, name) => {
+
+export const MASCOT_ROLES = Object.keys(ROLE_SPECS)
+
+const ROLE_MATCHERS = MASCOT_ROLES.filter(r => ROLE_SPECS[r][7]).map(r => [
+  r,
+  new RegExp(`\\b(${r === 'coordinator' ? '(?<!sub )coordinator' : r}|${ROLE_SPECS[r][7]})\\b`)
+])
+
+const _palCache = new Map()
+
+export function normalizeAvatarRole(explicit, roleProfile, name) {
   const r = String(explicit || '')
     .toLowerCase()
     .trim()
     .replace(/[_-]+/g, ' ')
-  if (PX_R[r]) return r
+  if (ROLE_SPECS[r]) return r
   const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase().replace(/[_-]+/g, ' ')
-  for (const [k, re] of PX_RE) if (re.test(combined)) return k
+  for (const [k, re] of ROLE_MATCHERS) {
+    if (re.test(combined)) return k
+  }
   return 'coder'
+}
+
+export function getPersonaMeta(role) {
+  const norm = normalizeAvatarRole(role)
+  const sp = ROLE_SPECS[norm] || ROLE_SPECS.coder
+  return { role: norm, hairstyle: sp[0], wardrobe: sp[1], accessory: sp[2] }
+}
+
+export function getAvatarPalette(role) {
+  const norm = normalizeAvatarRole(role)
+  if (_palCache.has(norm)) return _palCache.get(norm)
+  const [, , , hair, outfit, accent, jewel] = ROLE_SPECS[norm] || ROLE_SPECS.coder
+  const pal = {
+    bg: rgb(accent, 0.14),
+    bd: rgb(accent, 0.40),
+    aura: rgb(accent, 0.30),
+    fg: rgb(hair),
+    hair: rgb(hair),
+    hairHi: hi(hair, 0.40),
+    hairShine: hi(hair, 0.78, 0.80),
+    hairLo: lo(hair, 0.34),
+    hairDeep: lo(hair, 0.56),
+    outfit: rgb(outfit),
+    outfitHi: hi(outfit, 0.32),
+    outfitLo: lo(outfit, 0.38),
+    outfitDeep: lo(outfit, 0.56),
+    accent: rgb(accent),
+    accentHi: hi(accent, 0.50),
+    accentSoft: rgb(accent, 0.22),
+    accentGlow: rgb(accent, 0.44),
+    accentLo: lo(accent, 0.34),
+    eyeTop: lo(accent, 0.52),
+    eyeMid: rgb(accent),
+    eyeBot: hi(accent, 0.66),
+    eyeRim: lo(accent, 0.68),
+    jewel: rgb(jewel),
+    jewelHi: hi(jewel, 0.56),
+    jewelLo: lo(jewel, 0.35),
+    scrBg: rgb(mix([13, 17, 32], accent, 0.16)),
+    scrBg2: rgb(mix([20, 26, 48], accent, 0.28)),
+    tileTop: rgb(mix([20, 22, 36], accent, 0.15)),
+    tileBot: rgb(mix([11, 13, 24], outfit, 0.16))
+  }
+  _palCache.set(norm, pal)
+  return pal
+}
+
+const hashSeed = str => {
+  const s = String(str || 'hermes')
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
+export function resolveIdleVariant(seed = '', role = 'coder', explicit = '') {
+  const ex = String(explicit || '').toLowerCase().trim()
+  if (IDLE_VARIANTS.includes(ex)) return ex
+  return IDLE_VARIANTS[hashSeed(`${role}:${seed}`) % IDLE_VARIANTS.length]
+}
+
+export function resolveAvatarAnimState({ state = '', phase = '', activityKind = '', retired = false } = {}) {
+  if (retired) return 'done'
+  const st = String(state || '').toLowerCase().trim()
+  const ph = String(phase || '').toLowerCase().trim()
+  const ak = String(activityKind || '').toLowerCase().trim()
+  if (['done', 'retired', 'departed', 'closed', 'shipped'].includes(st) || ak === 'done') return 'done'
+  if (['blocked', 'failed', 'error', 'waiting_escalation', 'attention'].includes(st) || ak === 'blocked') return 'blocked'
+  if (MASCOT_STATES.includes(ak)) return ak
+  if (ak === 'think' || ph === 'thinking' || ph === 'reasoning') return 'thinking'
+  if (ak === 'edit' || ak === 'write' || ph === 'streaming') return 'writing'
+  if (ak === 'read') return 'reading'
+  if (ak === 'search') return 'searching'
+  if (ak === 'run' || ak === 'tool' || ph === 'tool_running') return 'running'
+  if (ak === 'coord' || ak === 'coordinate') return 'coordinating'
+  if (ak === 'review' || st === 'review') return 'reviewing'
+  if (ak === 'wait' || ph === 'awaiting_tool') return 'waiting_tool'
+  if (['active', 'working'].includes(st)) return 'writing'
+  if (['idle', 'waiting', 'parked', 'standby', 'queued', 'pending'].includes(st)) return 'standby'
+  return 'standby'
+}
+
+// ── State -> Expression / Gaze / Pose / Screen Mapping ──────────────────────
+
+const STATE_VISUAL = {
+  thinking: { eyes: 'open', gaze: [1.1, -0.8], brow: 'curious', mouth: 'curious', blush: 'soft' },
+  writing: { eyes: 'open', gaze: [-1.1, 0.1], brow: 'focused', mouth: 'focused', blush: 'soft' },
+  reading: { eyes: 'open', gaze: [-1.2, -0.2], brow: 'curious', mouth: 'focused', blush: 'soft' },
+  searching: { eyes: 'open', gaze: [-1.0, -0.4], brow: 'focused', mouth: 'curious', blush: 'soft' },
+  running: { eyes: 'open', gaze: [-1.0, 0.0], brow: 'focused', mouth: 'cheerful', blush: 'soft' },
+  waiting_tool: { eyes: 'open', gaze: [-0.6, 0.4], brow: 'cheerful', mouth: 'sipping', blush: 'soft' },
+  coordinating: { eyes: 'open', gaze: [0.3, -0.1], brow: 'cheerful', mouth: 'cheerful', blush: 'warm' },
+  reviewing: { eyes: 'squint', gaze: [-1.0, 0.1], brow: 'skeptical', mouth: 'reviewing', blush: 'soft' },
+  standby: { eyes: 'open', gaze: [-0.3, 0.3], brow: 'cheerful', mouth: 'cheerful', blush: 'soft' },
+  done: { eyes: 'happy', gaze: [0.0, 0.0], brow: 'triumphant', mouth: 'triumphant', blush: 'warm' },
+  blocked: { eyes: 'wide', gaze: [-0.7, 0.0], brow: 'alert', mouth: 'surprised', blush: 'soft' }
+}
+
+// Precomputed compact keycap row paths (3 paths instead of 33 <rect> nodes!)
+const makeKeyRowPath = (y, x0, n, w, gap, skipIdx = -1) => {
+  let d = ''
+  for (let i = 0; i < n; i++) {
+    if (i === skipIdx) continue
+    const x = +(x0 + i * (w + gap)).toFixed(1)
+    d += `M${x},${y}h${w}v3.2h-${w}z`
+  }
+  return d
+}
+const KEY_ROW1_D = makeKeyRowPath(99.6, 19.5, 11, 4.9, 1.2, 0)
+const KEY_ROW2_D = makeKeyRowPath(104.2, 18.0, 11, 5.2, 1.2, 10)
+const KEY_ROW3_D = makeKeyRowPath(108.8, 16.5, 11, 5.4, 1.2, -1)
+
+// ── VNode Builder (React jsx/jsxs + Standalone HTML/DOM Dual Compatible) ────
+
+function makeBuilder(h) {
+  const g = (props, children, key) => h('g', props, children, key)
+  const path = (d, props = {}, key) => h('path', { d, ...props }, null, key)
+  const rect = (x, y, width, height, props = {}, key) => h('rect', { x, y, width, height, ...props }, null, key)
+  const circle = (cx, cy, r, props = {}, key) => h('circle', { cx, cy, r, ...props }, null, key)
+  const ellipse = (cx, cy, rx, ry, props = {}, key) => h('ellipse', { cx, cy, rx, ry, ...props }, null, key)
+  const line = (x1, y1, x2, y2, props = {}, key) => h('line', { x1, y1, x2, y2, ...props }, null, key)
+  const polygon = (points, props = {}, key) => h('polygon', { points, ...props }, null, key)
+  const stop = (offset, stopColor, stopOpacity, key) =>
+    h('stop', stopOpacity != null ? { offset, stopColor, stopOpacity } : { offset, stopColor }, null, key)
+
+  // ── 10 Silky Curved Anime Hairstyles (hair-back + hair-front) ───────────
+
+  const renderHairBack = (style, p, ids) => {
+    const f = `url(#${ids.hair})`
+    const st = { stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round', strokeLinecap: 'round' }
+    switch (style) {
+      case 'hime_cut':
+        return [
+          path('M 52,32 C 47,50 47,76 50,96 L 106,96 C 109,74 107,48 101,32 C 94,17 60,17 52,32 Z', { fill: f, ...st }, 'hb0'),
+          path('M 54,68 Q 78,72 103,68 L 105,95 L 52,95 Z', { fill: p.hairDeep, opacity: 0.34 }, 'hb1')
+        ]
+      case 'half_up_ribbon':
+        return [
+          path('M 51,38 C 46,56 49,78 52,95 C 62,92 68,94 78,94 C 89,94 98,92 106,95 C 110,78 109,54 102,36 C 95,18 58,18 51,38 Z', { fill: f, ...st }, 'hb0'),
+          path('M 53,68 Q 57,80 55,92 M 103,68 Q 99,80 102,92', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.4, opacity: 0.45 }, 'hb1'),
+          path('M 91,23 C 101,15 111,22 103,31 C 98,35 93,31 91,27 Z', { fill: p.accent, stroke: INK, strokeWidth: 1.6 }, 'hb2'),
+          path('M 96,29 C 105,34 111,44 105,51 C 101,47 97,38 94,32 Z', { fill: p.accentLo, stroke: INK, strokeWidth: 1.5 }, 'hb3')
+        ]
+      case 'high_ponytail':
+        return [
+          path('M 94,25 C 112,18 124,35 120,62 C 118,76 111,88 102,94 C 104,80 107,64 103,48 C 100,38 94,34 91,33 Z', { fill: f, ...st }, 'hb0'),
+          path('M 103,32 C 113,42 114,62 107,82', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.8, strokeLinecap: 'round', opacity: 0.72 }, 'hb1'),
+          path('M 54,36 C 50,52 53,68 58,74 L 96,74 C 101,64 103,44 98,32 C 91,18 61,18 54,36 Z', { fill: f, ...st }, 'hb2'),
+          ellipse(96.5, 28, 4.4, 5.8, { fill: p.accent, stroke: INK, strokeWidth: 1.7, transform: 'rotate(-24 96.5 28)' }, 'hb3')
+        ]
+      case 'twin_tails':
+        return [
+          path('M 55,34 C 46,38 43,54 45,74 C 46,84 49,92 54,95 C 53,82 54,66 56,50 Z', { fill: f, ...st }, 'hb0'),
+          path('M 98,32 C 114,34 123,54 119,80 C 117,90 112,96 105,98 C 107,84 107,66 101,48 Z', { fill: f, ...st }, 'hb1'),
+          path('M 106,44 C 114,56 114,74 109,89', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.8, strokeLinecap: 'round', opacity: 0.72 }, 'hb2'),
+          path('M 54,35 C 51,50 54,66 60,74 L 95,74 C 101,64 102,46 98,33 C 91,18 61,18 54,35 Z', { fill: f, ...st }, 'hb3'),
+          circle(52, 34, 4.2, { fill: p.accent, stroke: INK, strokeWidth: 1.6 }, 'hb4'),
+          circle(100, 33, 4.8, { fill: p.accent, stroke: INK, strokeWidth: 1.6 }, 'hb5'),
+          circle(100, 33, 1.8, { fill: p.jewel }, 'hb6')
+        ]
+      case 'wavy_bob':
+        return [
+          path('M 52,36 C 46,52 46,72 56,79 C 61,81 66,78 72,77 L 85,77 C 93,79 101,80 105,73 C 109,62 106,44 100,32 C 92,18 59,18 52,36 Z', { fill: f, ...st }, 'hb0'),
+          path('M 51,66 Q 55,75 63,75 M 95,75 Q 103,72 104,63', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.4, opacity: 0.45 }, 'hb1')
+        ]
+      case 'studio_bun':
+        return [
+          path('M 83,16 C 86,5 106,6 107,19 C 108,27 100,33 91,31 C 85,30 82,22 83,16 Z', { fill: f, ...st }, 'hb0'),
+          path('M 89,14 Q 97,11 102,18', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.7, strokeLinecap: 'round', opacity: 0.78 }, 'hb1'),
+          line(79, 25, 113, 10, { stroke: p.jewel, strokeWidth: 2.7, strokeLinecap: 'round' }, 'hb2'),
+          circle(113, 10, 2.5, { fill: p.accent, stroke: INK, strokeWidth: 1.3 }, 'hb4'),
+          path('M 54,36 C 50,52 53,68 58,76 C 60,72 64,74 70,75 L 88,75 C 94,76 99,79 102,74 C 104,64 103,44 98,32 C 91,18 61,18 54,36 Z', { fill: f, ...st }, 'hb5')
+        ]
+      case 'side_braid':
+        return [
+          path('M 52,36 C 48,54 51,74 56,82 L 98,84 C 104,72 106,48 100,32 C 92,18 59,18 52,36 Z', { fill: f, ...st }, 'hb0'),
+          path('M 93,60 C 104,64 107,75 102,83 C 107,89 106,98 99,103 C 94,100 91,92 94,85 C 89,78 90,67 93,60 Z', { fill: f, ...st }, 'hb1'),
+          path('M 94,69 Q 99,73 103,71 M 93,79 Q 98,83 103,81 M 94,89 Q 99,93 103,91', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.5, strokeLinecap: 'round' }, 'hb2'),
+          ellipse(99, 101, 4.4, 2.6, { fill: p.accent, stroke: INK, strokeWidth: 1.4, transform: 'rotate(-16 99 101)' }, 'hb3')
+        ]
+      case 'wolf_cut':
+        return [
+          path('M 52,36 C 47,48 45,62 49,73 Q 45,78 46,81 Q 51,83 54,82 Q 52,88 54,90 Q 60,87 63,84 L 91,86 Q 97,91 100,91 Q 102,86 102,83 Q 108,84 111,81 Q 108,75 105,72 C 110,60 108,42 100,30 C 92,16 58,17 52,36 Z', { fill: f, ...st }, 'hb0'),
+          path('M 53,68 Q 50,74 49,78 M 102,68 Q 106,74 107,78', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.4, strokeLinecap: 'round' }, 'hb1')
+        ]
+      case 'shoulder_waves':
+        return [
+          path('M 51,36 C 45,54 46,74 52,88 C 56,92 63,91 68,88 L 88,88 C 96,92 105,91 108,82 C 111,68 108,48 101,32 C 93,17 59,17 51,36 Z', { fill: f, ...st }, 'hb0'),
+          path('M 51,58 Q 47,70 53,82 M 104,56 Q 109,68 103,82', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.6, strokeLinecap: 'round', opacity: 0.65 }, 'hb1')
+        ]
+      case 'pixie_ahoge':
+      default:
+        return [
+          path('M 54,36 C 50,48 51,62 56,69 L 95,69 C 102,62 104,46 99,32 C 92,18 61,18 54,36 Z', { fill: f, ...st }, 'hb0'),
+          path('M 74,21 C 71,9 84,5 91,11 C 84,11 79,15 78,22 Z', { fill: p.hairHi, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'hb1')
+        ]
+    }
+  }
+
+  // Silky curved Bezier anime bangs (NO sharp zigzag L teeth!) + face-hugging side-locks
+  const renderHairFront = (style, p, ids, lod) => {
+    const f = `url(#${ids.hair})`
+    const st = { stroke: INK, strokeWidth: 1.85, strokeLinejoin: 'round', strokeLinecap: 'round' }
+    const elems = [
+      // Soft delicate forehead bangs cast shadow
+      path('M 57,36 Q 75,42 93,36 L 92,41 Q 75,45 57,41 Z', { fill: SKIN_SHADE, opacity: 0.55 }, 'hf-sh')
+    ]
+
+    if (style === 'hime_cut') {
+      // Silky gently parted princess bangs + graceful face-hugging squared hime sidelocks
+      elems.push(
+        path(
+          'M 53,42 C 53,23 68,17 82,18 C 96,19 102,30 100,44 C 96,42 93,39 90,34 C 88,39 85,42 81,42 C 80,38 78,35 76,32 C 74,37 71,42 66,42 C 64,38 62,36 60,34 C 58,38 56,41 53,42 Z',
+          { fill: f, ...st },
+          'hf0'
+        ),
+        path('M 53,36 C 51,50 51.5,64 53.5,72 L 58.2,72 C 56.8,62 56.5,50 57.5,38 Z', { fill: f, ...st }, 'hf1'),
+        path('M 91.5,38 C 93.2,51 92.8,64 90.8,73.5 L 97.2,73.5 C 99.5,63 99.8,49 97.8,36 Z', { fill: f, ...st }, 'hf2')
+      )
+    } else if (style === 'wolf_cut') {
+      // Airy feathered curved wolf-bangs + wispy inward cheek flicks
+      elems.push(
+        path(
+          'M 52,43 C 52,23 67,17 82,18 C 96,19 103,31 100,45 C 96,42 93,38 91,34 C 90,39 88,43 85,44 C 84,39 82,35 79,32 C 78,38 75,43 71,44 C 70,39 68,36 65,33 C 64,38 61,42 57,42 C 56,39 54,38 52,43 Z',
+          { fill: f, ...st },
+          'hf0'
+        ),
+        path('M 53.5,38 C 50,51 51,63 56.5,70 C 55.2,60 55.2,50 57.5,40 Z', { fill: f, ...st }, 'hf1'),
+        path('M 92,39 C 94.5,51 92.5,64 87.5,72.5 C 95.5,67.5 99.5,55 98,38 Z', { fill: f, ...st }, 'hf2')
+      )
+    } else if (style === 'wavy_bob' || style === 'shoulder_waves') {
+      // Light, airy side-parted curved swoop bangs (never heavy/helmet-like!)
+      elems.push(
+        path(
+          'M 53,41 C 53,23 67,17 82,18 C 96,19 103,30 100,44 C 95,38 90,33 83,32 C 80,37 76,41 70,42 C 69,38 68,35 66,33 C 63,37 59,41 53,41 Z',
+          { fill: f, ...st },
+          'hf0'
+        ),
+        path('M 53.5,38 C 50.5,51 51.5,64 57.0,71.5 C 55.8,61 55.5,50 57.5,40 Z', { fill: f, ...st }, 'hf1'),
+        path('M 91.5,38 C 93.8,51 92.2,64 87.0,72.5 C 95.2,67.5 99.2,55 98,38 Z', { fill: f, ...st }, 'hf2')
+      )
+    } else if (style === 'pixie_ahoge') {
+      // Sporty curved feathered pixie bangs
+      elems.push(
+        path(
+          'M 53,41 C 54,23 68,17 82,18 C 96,19 102,30 99,43 C 95,39 91,35 87,33 C 85,38 82,41 78,42 C 77,37 75,34 72,32 C 70,37 66,41 61,41 C 59,38 56,37 53,41 Z',
+          { fill: f, ...st },
+          'hf0'
+        ),
+        path('M 92,39 C 94,48 93,57 90,63 C 96,59 99,50 98,39 Z', { fill: f, ...st }, 'hf1')
+      )
+    } else {
+      // Classic lush anime curved locks + gentle center wisp + soft face-hugging side-locks
+      elems.push(
+        path(
+          'M 53,42 C 53,23 68,17 82,18 C 96,19 103,30 100,45 C 96,40 93,36 89,33 C 88,38 85,42 81,43 C 80,38 78,35 75,32 C 74,38 71,43 66,43 C 65,38 63,36 60,34 C 58,38 56,41 53,42 Z',
+          { fill: f, ...st },
+          'hf0'
+        ),
+        path('M 53.5,38 C 50.5,51 51.5,64 57.0,72 C 56.0,61 55.8,50 57.8,40 Z', { fill: f, ...st }, 'hf1'),
+        path('M 91.5,38 C 93.8,52 92.2,65 87.2,73 C 95.5,68 99.5,55 98,38 Z', { fill: f, ...st }, 'hf2')
+      )
+    }
+
+    // Lush Angel-Ring Cel Hair-Shine Halo across crown!
+    elems.push(
+      path('M 60,28 Q 70,23.5 78,26.8 Q 70,28.8 61,30.8 Z', { fill: p.hairShine }, 'hf-sh1'),
+      path('M 81,26.8 Q 89,25.5 95,29.8 Q 88,30.8 82,29.6 Z', { fill: p.hairShine, opacity: 0.85 }, 'hf-sh2')
+    )
+    if (lod === 'studio') {
+      elems.push(
+        path('M 66,23.5 Q 77,20.5 88,23.8', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.1, strokeLinecap: 'round', opacity: 0.62 }, 'hf-sh3'),
+        path('M 67,33 Q 66,37 66,41 M 80,33 Q 81,37 81,41', { fill: 'none', stroke: p.hairDeep, strokeWidth: 0.8, opacity: 0.42 }, 'hf-st1')
+      )
+    }
+    return elems
+  }
+
+  // ── 10 Distinct Stylish Studio Wardrobes (x: 50..104, y: 74..100) ────────
+
+  const renderWardrobe = (wardrobe, p, lod) => {
+    const st = { stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round', strokeLinecap: 'round' }
+    const baseTorso = 'M 52,99 C 52,85 57,78 67,75 L 86,75 C 96,78 102,86 103,99 Z'
+    switch (wardrobe) {
+      case 'coord_blazer':
+        return [
+          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
+          path('M 68,75 L 75,93 L 84,75 Z', { fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.4 }, 'w1'),
+          path('M 67,75 L 61,83 L 66,85 L 74,95 L 68,75 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.4 }, 'w2'),
+          path('M 85,75 L 92,83 L 86,85 L 76,95 L 85,75 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.4 }, 'w3'),
+          path('M 73,77 L 78,77 L 77,81 L 79,92 L 75,95 L 72,92 L 74,81 Z', { fill: p.accent, stroke: INK, strokeWidth: 1.3 }, 'w4'),
+          circle(88, 86, 2.0, { fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'w5')
+        ]
+      case 'cyber_hoodie':
+        return [
+          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
+          path('M 61,76 C 64,71 89,71 93,76 C 95,82 87,86 76,86 C 65,86 58,82 61,76 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.7 }, 'w1'),
+          path('M 66,77 Q 76,82 86,77', { fill: 'none', stroke: p.outfitDeep, strokeWidth: 1.5, strokeLinecap: 'round' }, 'w2'),
+          path('M 58,84 L 56,98 M 96,84 L 98,98', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.7, strokeLinecap: 'round' }, 'w3'),
+          path('M 71,84 L 70,94 M 81,84 L 82,94', { fill: 'none', stroke: SHIRT_WHITE, strokeWidth: 1.6, strokeLinecap: 'round' }, 'w4'),
+          circle(70, 94.5, 1.4, { fill: p.accent }, 'w5'),
+          circle(82, 94.5, 1.4, { fill: p.accent }, 'w6')
+        ]
+      case 'cozy_cardigan':
+        return [
+          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
+          path('M 67,75 L 75,97 L 85,75 Z', { fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.4 }, 'w1'),
+          path('M 65,75 L 71,82 L 75,78 L 80,82 L 86,75 Z', { fill: SHIRT_SHADE, stroke: INK, strokeWidth: 1.2 }, 'w2'),
+          path('M 71,82 L 75,85 L 79,82 L 78,87 L 75,85 L 72,87 Z', { fill: p.accent, stroke: INK, strokeWidth: 1.1 }, 'w3'),
+          circle(75, 84, 1.8, { fill: p.jewel, stroke: INK, strokeWidth: 0.9 }, 'w4'),
+          ...(lod !== 'micro'
+            ? [path('M 64,78 L 72,97 M 87,78 L 79,97', { fill: 'none', stroke: p.outfitLo, strokeWidth: 2.0 }, 'w5')]
+            : [])
+        ]
+      case 'street_bomber':
+        return [
+          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
+          path('M 52,99 C 52,85 57,78 65,76 L 62,99 Z', { fill: p.outfitDeep, stroke: INK, strokeWidth: 1.6 }, 'w1'),
+          path('M 103,99 C 102,86 96,78 88,76 L 92,99 Z', { fill: p.outfitDeep, stroke: INK, strokeWidth: 1.6 }, 'w2'),
+          path('M 65,75 Q 76,82 87,75 L 87,80 Q 76,86 65,80 Z', { fill: p.outfitLo, stroke: INK, strokeWidth: 1.5 }, 'w3'),
+          path('M 67,77 Q 76,82 85,77', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.3 }, 'w4'),
+          line(76, 82, 76, 98, { stroke: p.jewel, strokeWidth: 1.8 }, 'w5')
+        ]
+      case 'lab_turtleneck':
+        return [
+          path(baseTorso, { fill: SHIRT_WHITE, ...st }, 'w0'),
+          path('M 68,73 L 84,73 L 85,98 L 67,98 Z', { fill: p.outfitDeep, stroke: INK, strokeWidth: 1.5 }, 'w1'),
+          path('M 67,75 L 60,84 L 66,87 L 69,98 L 68,75 Z', { fill: SHIRT_SHADE, stroke: INK, strokeWidth: 1.4 }, 'w2'),
+          path('M 85,75 L 92,84 L 86,87 L 84,98 L 85,75 Z', { fill: SHIRT_SHADE, stroke: INK, strokeWidth: 1.4 }, 'w3'),
+          rect(86, 89, 8, 6, { rx: 1, fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.1 }, 'w4'),
+          line(89, 87, 89, 92, { stroke: p.accent, strokeWidth: 2.0, strokeLinecap: 'round' }, 'w5')
+        ]
+      case 'knit_beret_sweater':
+        return [
+          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
+          path('M 64,76 Q 76,84 88,76 C 91,82 85,87 76,87 C 67,87 61,82 64,76 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.5 }, 'w1'),
+          path('M 66,85 Q 76,89 86,85', { fill: 'none', stroke: p.jewel, strokeWidth: 1.8, strokeLinecap: 'round' }, 'w2'),
+          ...(lod !== 'micro'
+            ? [path('M 62,91 Q 76,95 92,91', { fill: 'none', stroke: p.outfitLo, strokeWidth: 1.4, strokeDasharray: '3 3' }, 'w3')]
+            : [])
+        ]
+      case 'ops_tech_vest':
+        return [
+          path(baseTorso, { fill: p.accent, ...st }, 'w0'),
+          path('M 62,76 L 92,76 L 94,99 L 60,99 Z', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.8 }, 'w1'),
+          path('M 67,76 L 67,98 M 87,76 L 87,98', { fill: 'none', stroke: p.outfitHi, strokeWidth: 2.2 }, 'w2'),
+          rect(64.5, 84, 5, 4, { rx: 1, fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'w3'),
+          rect(84.5, 84, 5, 4, { rx: 1, fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'w4'),
+          line(77, 78, 77, 98, { stroke: BEZEL_RIM, strokeWidth: 1.2 }, 'w5')
+        ]
+      case 'studio_tee_phones':
+        return [
+          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
+          path('M 68,75 Q 76,82 84,75', { fill: SKIN_SHADE, stroke: INK, strokeWidth: 1.5 }, 'w1'),
+          rect(66, 89, 20, 4, { rx: 2, fill: p.accent, opacity: 0.85 }, 'w2'),
+          path('M 64,77 C 64,87 88,87 88,77', { fill: 'none', stroke: BEZEL_DARK, strokeWidth: 3.4, strokeLinecap: 'round' }, 'w3'),
+          ellipse(63.5, 82.5, 4.2, 5.2, { fill: p.accent, stroke: INK, strokeWidth: 1.5, transform: 'rotate(-16 63.5 82.5)' }, 'w4'),
+          ellipse(88.5, 82.5, 4.2, 5.2, { fill: p.accent, stroke: INK, strokeWidth: 1.5, transform: 'rotate(16 88.5 82.5)' }, 'w5'),
+          circle(63.5, 82.5, 1.8, { fill: p.jewel }, 'w6'),
+          circle(88.5, 82.5, 1.8, { fill: p.jewel }, 'w7')
+        ]
+      case 'rolled_vest_shirt':
+        return [
+          path(baseTorso, { fill: SHIRT_WHITE, ...st }, 'w0'),
+          path('M 63,76 L 91,76 L 93,99 L 61,99 Z', { fill: p.outfit, stroke: INK, strokeWidth: 1.7 }, 'w1'),
+          path('M 68,75 L 76,88 L 84,75 Z', { fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.4 }, 'w2'),
+          circle(76, 91, 1.5, { fill: p.jewel, stroke: INK, strokeWidth: 0.8 }, 'w3'),
+          circle(76, 96, 1.5, { fill: p.jewel, stroke: INK, strokeWidth: 0.8 }, 'w4'),
+          path('M 64,77 L 76,88 L 88,77', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.3 }, 'w5')
+        ]
+      case 'tactical_trench':
+      default:
+        return [
+          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
+          path('M 69,74 L 83,74 L 83,84 L 69,84 Z', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.4 }, 'w1'),
+          path('M 60,79 L 67,72 L 73,86 L 61,88 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.6 }, 'w2'),
+          path('M 94,79 L 85,72 L 80,86 L 93,88 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.6 }, 'w3'),
+          line(56, 81, 63, 78, { stroke: p.jewel, strokeWidth: 2.2, strokeLinecap: 'round' }, 'w4'),
+          line(98, 81, 90, 78, { stroke: p.jewel, strokeWidth: 2.2, strokeLinecap: 'round' }, 'w5'),
+          circle(72, 92, 1.6, { fill: p.jewel, stroke: INK, strokeWidth: 0.9 }, 'w6'),
+          circle(81, 92, 1.6, { fill: p.jewel, stroke: INK, strokeWidth: 0.9 }, 'w7')
+        ]
+    }
+  }
+
+  // ── 26 Role Signature Accessories (refined delicate glasses & props) ────
+
+  const renderAccessory = (acc, p) => {
+    const st = { stroke: INK, strokeWidth: 1.5, strokeLinejoin: 'round', strokeLinecap: 'round' }
+    const glassesFrames = (shape = 'thin') => {
+      if (shape === 'round') {
+        return [
+          circle(61.5, 50.2, 6.4, { fill: 'rgba(220,246,255,0.12)', stroke: p.jewel, strokeWidth: 1.25 }, 'ga0'),
+          circle(80.0, 50.2, 7.0, { fill: 'rgba(220,246,255,0.12)', stroke: p.jewel, strokeWidth: 1.25 }, 'ga1'),
+          line(67.9, 49.6, 73.0, 49.6, { stroke: p.jewel, strokeWidth: 1.25 }, 'ga2'),
+          line(87.0, 49.0, 93.2, 48.0, { stroke: p.jewel, strokeWidth: 1.1 }, 'ga3'),
+          path('M 76.2,46.0 L 78.6,44.8', { stroke: WHITE, strokeWidth: 0.9, opacity: 0.55, strokeLinecap: 'round' }, 'ga4')
+        ]
+      }
+      if (shape === 'cat') {
+        return [
+          path('M 54.4,45.8 L 67.0,47.0 L 66.0,54.6 Q 60.5,56.5 55.4,54.0 Z', { fill: 'rgba(255,214,228,0.12)', stroke: p.accent, strokeWidth: 1.45 }, 'ga0'),
+          path('M 73.4,47.0 L 88.4,45.2 L 86.4,54.6 Q 80.2,56.8 74.2,54.4 Z', { fill: 'rgba(255,214,228,0.12)', stroke: p.accent, strokeWidth: 1.45 }, 'ga1'),
+          line(67.0, 48.4, 73.4, 48.4, { stroke: p.accent, strokeWidth: 1.4 }, 'ga2')
+        ]
+      }
+      if (shape === 'half') {
+        return [
+          path('M 55.2,45.6 L 67.0,45.6 M 73.2,45.6 L 87.0,45.6', { fill: 'none', stroke: INK, strokeWidth: 1.55, strokeLinecap: 'round' }, 'ga0'),
+          path('M 55.8,46.2 L 56.2,54.4 Q 61.2,56.2 66.2,54.2 L 66.6,46.2', { fill: 'rgba(180,255,226,0.10)', stroke: p.accentHi, strokeWidth: 1.0 }, 'ga1'),
+          path('M 73.8,46.2 L 74.2,54.6 Q 80.0,56.6 86.0,54.4 L 86.4,46.2', { fill: 'rgba(180,255,226,0.10)', stroke: p.accentHi, strokeWidth: 1.0 }, 'ga2'),
+          line(67.0, 46.2, 73.2, 46.2, { stroke: INK, strokeWidth: 1.2 }, 'ga3')
+        ]
+      }
+      const col = shape === 'hud' ? CYAN_SOFT : shape === 'rect' ? BEZEL_RIM : p.accentHi
+      return [
+        rect(55.2, 45.2, 11.8, 9.8, { rx: 2.2, fill: 'rgba(196,232,255,0.11)', stroke: col, strokeWidth: 1.3 }, 'ga0'),
+        rect(73.2, 45.0, 13.8, 10.2, { rx: 2.2, fill: 'rgba(196,232,255,0.11)', stroke: col, strokeWidth: 1.3 }, 'ga1'),
+        line(67.0, 48.8, 73.2, 48.8, { stroke: col, strokeWidth: 1.25 }, 'ga2'),
+        ...(shape === 'hud' ? [line(75.5, 47.4, 81.2, 47.4, { stroke: GOLD_BRIGHT, strokeWidth: 0.9, opacity: 0.8 }, 'ga3')] : [])
+      ]
+    }
+
+    switch (acc) {
+      case 'crown':
+        return [
+          path('M 64,21 L 67,11 L 73,16 L 78,8 L 83,16 L 89,11 L 91,21 Z', { fill: GOLD_BRIGHT, ...st }, 'ac0'),
+          circle(78, 16, 2.2, { fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'ac1'),
+          circle(70, 17.5, 1.4, { fill: WHITE_WARM }, 'ac2'),
+          circle(86, 17.5, 1.4, { fill: WHITE_WARM }, 'ac3')
+        ]
+      case 'star_halo':
+        return [
+          path('M 77,8 L 79,13.5 L 85,15 L 79,16.5 L 77,22 L 75,16.5 L 69,15 L 75,13.5 Z', { fill: p.jewel, ...st }, 'ac0'),
+          path('M 60,20 Q 77,15 94,20', { fill: 'none', stroke: GOLD_BRIGHT, strokeWidth: 1.5, strokeLinecap: 'round', opacity: 0.8 }, 'ac1')
+        ]
+      case 'captain_star':
+        return [
+          path('M 84,23 L 86,27 L 91,27.5 L 87,30.5 L 88.2,35 L 84,32.6 L 79.8,35 L 81,30.5 L 77,27.5 L 82,27 Z', { fill: p.jewel, ...st }, 'ac0')
+        ]
+      case 'thin_glasses':
+        return glassesFrames('thin')
+      case 'chess_pin':
+        return [
+          path('M 83,24 L 85,18 L 88,21 L 91,17 L 93,24 Z', { fill: p.jewel, ...st }, 'ac0'),
+          rect(82.5, 24, 11, 2.6, { rx: 1, fill: p.accent, stroke: INK, strokeWidth: 1.2 }, 'ac1')
+        ]
+      case 'dual_clips':
+        return [
+          rect(82, 28, 10, 2.8, { rx: 1.4, fill: p.accent, stroke: INK, strokeWidth: 1.2, transform: 'rotate(16 87 29.4)' }, 'ac0'),
+          rect(83, 33, 9, 2.6, { rx: 1.3, fill: p.jewel, stroke: INK, strokeWidth: 1.2, transform: 'rotate(16 87.5 34.3)' }, 'ac1')
+        ]
+      case 'code_clip':
+        return [
+          rect(81, 27.5, 12, 4.4, { rx: 2, fill: BEZEL_DARK, stroke: p.accentHi, strokeWidth: 1.3, transform: 'rotate(14 87 29.7)' }, 'ac0'),
+          path('M 84,29 L 86,30 L 84,31 M 90,29 L 88,30 L 90,31', { fill: 'none', stroke: p.jewel, strokeWidth: 1.2, strokeLinecap: 'round', transform: 'rotate(14 87 29.7)' }, 'ac1')
+        ]
+      case 'beret_stylus':
+        return [
+          // Chic artist beret angled cleanly to left crown so fluffy top-bun shines on right!
+          path('M 49,29 C 47,15 64,9 81,14 C 89,16.5 91,23 86,26.5 C 75,24 61,25 49,29 Z', { fill: p.accent, ...st }, 'ac0'),
+          path('M 64,12.5 L 66.5,7.5', { stroke: INK, strokeWidth: 2.1, strokeLinecap: 'round' }, 'ac1'),
+          path('M 54,23 Q 66,16 80,19', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.6, strokeLinecap: 'round', opacity: 0.72 }, 'ac2')
+        ]
+      case 'quill_pin':
+        return [
+          path('M 84,31 C 88,21 97,13 105,11 C 102,20 96,28 87,33 Z', { fill: p.jewel, ...st }, 'ac0'),
+          line(83, 33, 102, 14, { stroke: p.accentLo, strokeWidth: 1.2 }, 'ac1')
+        ]
+      case 'check_glasses':
+        return [
+          ...glassesFrames('half'),
+          circle(88, 29, 3.6, { fill: EMERALD, stroke: INK, strokeWidth: 1.3 }, 'ac-chk0'),
+          path('M 86.2,29 L 87.5,30.4 L 90.0,27.6', { fill: 'none', stroke: WHITE, strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'ac-chk1')
+        ]
+      case 'rect_glasses':
+        return glassesFrames('rect')
+      case 'cyber_horns':
+        return [
+          path('M 60,24 C 55,15 58,9 64,12 C 63,16 65,20 67,22 Z', { fill: p.accent, ...st }, 'ac0'),
+          path('M 92,24 C 98,15 95,9 88,12 C 89,16 87,20 85,22 Z', { fill: p.accent, ...st }, 'ac1'),
+          circle(61, 16, 1.3, { fill: p.jewel }, 'ac2'),
+          circle(91, 16, 1.3, { fill: p.jewel }, 'ac3')
+        ]
+      case 'loupe_clip':
+        return [
+          circle(84, 30.5, 4.6, { fill: 'rgba(182,255,134,0.28)', stroke: p.jewel, strokeWidth: 1.6 }, 'ac0'),
+          circle(84, 30.5, 2.0, { fill: 'none', stroke: WHITE_WARM, strokeWidth: 0.9 }, 'ac1'),
+          line(88.4, 31, 95, 33.5, { stroke: BEZEL_RIM, strokeWidth: 1.7, strokeLinecap: 'round' }, 'ac2')
+        ]
+      case 'visor_shield':
+        return [
+          path('M 56,31 Q 77,26 97,31 L 96,35 Q 77,31 57,35 Z', { fill: 'rgba(82,208,236,0.34)', stroke: p.accentHi, strokeWidth: 1.3 }, 'ac0'),
+          path('M 89,29 L 94,29 L 94,34 L 91.5,36 L 89,34 Z', { fill: p.jewel, stroke: INK, strokeWidth: 1.1 }, 'ac1')
+        ]
+      case 'bolt_pins':
+        return [
+          path('M 85,24 L 80,31 L 84,31 L 81,37 L 89,29 L 85,29 Z', { fill: p.jewel, ...st }, 'ac0'),
+          path('M 60,24 L 56,30 L 59,30 L 57,35 L 63,28 L 60,28 Z', { fill: p.accentHi, ...st }, 'ac1')
+        ]
+      case 'aviator_goggles':
+      case 'foundry_goggles':
+        return [
+          path('M 55,27 Q 76,22 98,27', { fill: 'none', stroke: BEZEL_DARK, strokeWidth: 3.4, strokeLinecap: 'round' }, 'ac0'),
+          ellipse(67, 26, 7.2, 5.2, { fill: p.jewel, stroke: INK, strokeWidth: 1.7 }, 'ac1'),
+          ellipse(84, 26, 7.2, 5.2, { fill: p.jewel, stroke: INK, strokeWidth: 1.7 }, 'ac2'),
+          ellipse(65, 24.5, 2.8, 1.5, { fill: WHITE_WARM, opacity: 0.78 }, 'ac3'),
+          ellipse(82, 24.5, 2.8, 1.5, { fill: WHITE_WARM, opacity: 0.78 }, 'ac4'),
+          line(74.2, 26, 76.8, 26, { stroke: INK, strokeWidth: 2.0 }, 'ac5')
+        ]
+      case 'scholar_glasses':
+        return [
+          ...glassesFrames('round'),
+          circle(88, 28, 2.6, { fill: p.jewel, stroke: INK, strokeWidth: 1.1 }, 'ac-st')
+        ]
+      case 'round_glasses':
+        return glassesFrames('round')
+      case 'comms_ear':
+        return [
+          ellipse(95, 53, 3.2, 4.4, { fill: BEZEL_DARK, stroke: p.accentHi, strokeWidth: 1.4 }, 'ac0'),
+          path('M 94,56 Q 89,61 81,61', { fill: 'none', stroke: BEZEL_RIM, strokeWidth: 1.5, strokeLinecap: 'round' }, 'ac1'),
+          circle(80.5, 61, 1.6, { fill: p.jewel }, 'ac2')
+        ]
+      case 'hud_glasses':
+        return glassesFrames('hud')
+      case 'satin_bow':
+        return [
+          path('M 82,25 C 88,19 95,23 90,29 L 85,28 Z', { fill: p.accent, ...st }, 'ac0'),
+          path('M 88,28 C 95,29 97,35 90,36 L 86,31 Z', { fill: p.accentHi, ...st }, 'ac1'),
+          circle(86, 28.5, 2.3, { fill: p.jewel, stroke: INK, strokeWidth: 1.1 }, 'ac2')
+        ]
+      case 'leaf_pin':
+        return [
+          path('M 83,31 C 84,24 91,22 94,26 C 91,31 86,32 83,31 Z', { fill: p.accentHi, ...st }, 'ac0'),
+          circle(83, 31, 1.8, { fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'ac1')
+        ]
+      case 'pen_accent':
+        return [
+          line(84, 34, 102, 20, { stroke: p.jewel, strokeWidth: 3.0, strokeLinecap: 'round' }, 'ac0'),
+          path('M 82,35.5 L 85,33 L 86,35 Z', { fill: INK }, 'ac2')
+        ]
+      case 'cat_glasses':
+        return glassesFrames('cat')
+      case 'prism_rings':
+        return [
+          polygon('86,23 90,27 86,31 82,27', { fill: p.jewel, stroke: INK, strokeWidth: 1.3 }, 'ac0'),
+          polygon('60,25 63,28 60,31 57,28', { fill: p.accentHi, stroke: INK, strokeWidth: 1.2 }, 'ac1')
+        ]
+      default:
+        return []
+    }
+  }
+
+  // ── 7-Layer Luminous Studio-Anime Eyes (Larger, Deeper, Soulful!) ───────
+
+  const renderEyesRig = (vis, p, ids, lod, animState) => {
+    const [gx, gy] = vis.gaze || [0, 0]
+    const eyeFill = `url(#${ids.iris})`
+    const mode = vis.eyes || 'open'
+    const isWide = mode === 'wide'
+    const isSquint = mode === 'squint'
+    const pupilScale = isWide ? 0.72 : 1.0
+
+    const scleraL = isWide
+      ? 'M 56.2,47.8 Q 61.5,42.2 66.8,47.6 Q 67.0,55.8 61.5,56.2 Q 56.2,55.6 56.2,47.8 Z'
+      : 'M 56.6,48.2 Q 61.5,43.0 66.5,48.0 Q 66.8,55.2 61.5,55.6 Q 56.6,55.2 56.6,48.2 Z'
+    const scleraR = isWide
+      ? 'M 73.2,47.8 Q 80.0,41.6 86.8,48.0 Q 86.4,56.6 80.0,56.8 Q 73.4,56.4 73.2,47.8 Z'
+      : 'M 73.6,48.2 Q 80.0,42.4 86.6,48.4 Q 86.2,55.8 80.0,56.2 Q 73.8,55.6 73.6,48.2 Z'
+
+    const openEye = g(
+      { 'data-ms-layer': 'eyes-open', style: mode === 'happy' ? { opacity: 0 } : undefined },
+      [
+        // 1. Luminous Warm-White Sclera + Soft Upper Lash Shadow Band
+        g(
+          { 'data-ms-layer': 'sclera' },
+          [
+            path(scleraL, { fill: SCLERA }, 'scL'),
+            path(scleraR, { fill: SCLERA }, 'scR'),
+            path('M 56.6,48.2 Q 61.5,43.2 66.5,48.0 L 66.5,49.8 Q 61.5,46.4 56.6,49.8 Z', { fill: SCLERA_SHADE }, 'scShL'),
+            path('M 73.6,48.2 Q 80.0,42.6 86.6,48.4 L 86.6,50.2 Q 80.0,46.4 73.6,50.2 Z', { fill: SCLERA_SHADE }, 'scShR')
+          ],
+          'sclera'
+        ),
+        // 2-5. Fuller Jewel Iris + Deep Pupil + Lower Luminous Crescent + Dual Specular Catchlights
+        g(
+          { clipPath: `url(#${ids.eyeClip})` },
+          [
+            g(
+              { 'data-ms-layer': 'iris-group', transform: `translate(${gx},${gy})` },
+              [
+                // Left Eye Jewel Iris (fuller, taller anime proportions!)
+                ellipse(61.8, 50.2, 4.2, 5.2, { fill: p.eyeRim }, 'irRimL'),
+                ellipse(61.8, 50.2, 3.75, 4.75, { fill: eyeFill }, 'irFillL'),
+                ellipse(61.8, 53.0, 2.75, 1.75, { fill: p.eyeBot, opacity: 0.92 }, 'irGlowL'),
+                ellipse(61.7, 50.0, 1.85 * pupilScale, 2.4 * pupilScale, { fill: PUPIL_INK }, 'puL'),
+                ellipse(59.9, 47.7, 1.55, 1.75, { fill: WHITE, transform: 'rotate(-16 59.9 47.7)' }, 'clL1'),
+                circle(63.6, 52.7, 0.82, { fill: WHITE_WARM }, 'clL2'),
+                ...(lod === 'studio'
+                  ? [path('M 60.0,52.8 Q 61.8,54.2 63.6,52.8', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 0.72, opacity: 0.88 }, 'stL')]
+                  : []),
+
+                // Right Eye Jewel Iris (rich KyoAni depth!)
+                ellipse(79.8, 50.2, 5.15, 5.45, { fill: p.eyeRim }, 'irRimR'),
+                ellipse(79.8, 50.2, 4.65, 4.95, { fill: eyeFill }, 'irFillR'),
+                ellipse(79.8, 53.2, 3.55, 1.95, { fill: p.eyeBot, opacity: 0.94 }, 'irGlowR'),
+                ellipse(79.7, 50.0, 2.2 * pupilScale, 2.65 * pupilScale, { fill: PUPIL_INK }, 'puR'),
+                ellipse(77.3, 47.5, 1.85, 2.05, { fill: WHITE, transform: 'rotate(-16 77.3 47.5)' }, 'clR1'),
+                circle(82.2, 53.0, 0.95, { fill: WHITE_WARM }, 'clR2'),
+                ...(lod === 'studio'
+                  ? [
+                      path('M 77.3,53.2 Q 79.8,54.8 82.3,53.2', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 0.82, opacity: 0.90 }, 'stR'),
+                      circle(79.8, 46.8, 0.55, { fill: p.jewelHi, opacity: 0.85 }, 'stR2')
+                    ]
+                  : [])
+              ],
+              'iris-group'
+            ),
+            // Graceful curved half-lid veil for sharp analytical `reviewing` pose
+            ...(isSquint
+              ? [
+                  g(
+                    { 'data-ms-layer': 'eyes-squint' },
+                    [
+                      path('M 55,42 L 68,42 L 68,47.8 Q 61.5,46.0 55,48.2 Z', { fill: SKIN_BASE }, 'sqL'),
+                      path('M 72,42 L 88,42 L 88,48.0 Q 80.0,45.8 72,48.0 Z', { fill: SKIN_BASE }, 'sqR')
+                    ],
+                    'eyes-squint'
+                  )
+                ]
+              : [])
+          ],
+          'eye-clip-wrap'
+        ),
+        // 6. Lush Sculpted Winged Upper Eyelashes + Delicate Eyelid Crease + Subtle Outer Corner Accent
+        g(
+          { 'data-ms-layer': 'eyelashes' },
+          [
+            path(
+              isSquint
+                ? 'M 54.8,48.0 Q 61.2,45.4 67.0,47.8 Q 66.8,49.1 65.6,49.0 Q 61.2,47.0 56.0,49.2 Z'
+                : 'M 54.8,48.0 Q 60.8,41.6 67.0,47.2 Q 67.2,48.6 65.8,48.6 Q 61.0,44.4 56.4,49.1 Z',
+              { fill: INK },
+              'laL'
+            ),
+            path(
+              isSquint
+                ? 'M 73.0,47.8 Q 80.0,45.2 88.2,47.6 Q 87.6,49.2 86.0,48.9 Q 80.0,46.8 73.8,49.2 Z'
+                : 'M 73.0,47.2 Q 80.0,40.8 88.6,47.6 Q 87.2,49.4 85.6,48.8 Q 79.8,43.8 74.0,48.7 Z',
+              { fill: INK },
+              'laR'
+            ),
+            // Tiny dainty secondary outer lash flick on right eye
+            path('M 86.4,47.0 L 89.0,45.8', { fill: 'none', stroke: INK, strokeWidth: 1.3, strokeLinecap: 'round' }, 'laF'),
+            // Delicate upper eyelid creases
+            path('M 57.6,43.4 Q 61.6,41.0 65.8,44.0', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.85, strokeLinecap: 'round' }, 'crL'),
+            path('M 74.6,43.0 Q 80.2,40.2 85.8,43.8', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.85, strokeLinecap: 'round' }, 'crR'),
+            // Fresh youthful micro outer-lower corner lash dots (never heavy under-eye bags!)
+            path('M 56.4,54.4 Q 58.2,55.2 60.2,55.3', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.85, strokeLinecap: 'round' }, 'llL'),
+            path('M 82.4,55.8 Q 84.6,55.4 86.2,54.2', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.9, strokeLinecap: 'round' }, 'llR')
+          ],
+          'eyelashes'
+        ),
+        ...(isWide ? [g({ 'data-ms-layer': 'eyes-wide' }, [], 'eyes-wide')] : [])
+      ],
+      'eyes-open'
+    )
+
+    // 7a. Smooth Natural Blink Eyelids
+    const blinkEye = g(
+      { 'data-ms-layer': 'eyes-blink', 'data-px-layer': 'pose-blink', style: { opacity: 0 } },
+      [
+        ellipse(61.5, 49.8, 6.4, 6.4, { fill: SKIN_BASE }, 'bkCoverL'),
+        ellipse(80.0, 49.8, 7.8, 6.8, { fill: SKIN_BASE }, 'bkCoverR'),
+        path('M 55.4,50.8 Q 61.5,53.8 66.6,50.6', { fill: 'none', stroke: INK, strokeWidth: 2.2, strokeLinecap: 'round' }, 'bkL'),
+        path('M 73.6,50.6 Q 80.0,54.2 87.6,50.4', { fill: 'none', stroke: INK, strokeWidth: 2.3, strokeLinecap: 'round' }, 'bkR'),
+        path('M 56.6,51.2 L 55.0,49.8 M 86.4,51.0 L 88.4,49.4', { fill: 'none', stroke: INK, strokeWidth: 1.5, strokeLinecap: 'round' }, 'bkWing')
+      ],
+      'eyes-blink'
+    )
+
+    // 7b. Joyful ^_^ Happy Crescent Eyes
+    const happyEye = g(
+      { 'data-ms-layer': 'eyes-happy', style: mode === 'happy' ? { opacity: 1 } : { opacity: 0 } },
+      [
+        path('M 56.0,51.6 Q 61.5,45.2 66.6,51.6', { fill: 'none', stroke: INK, strokeWidth: 2.5, strokeLinecap: 'round' }, 'hpL'),
+        path('M 73.6,51.6 Q 80.0,44.6 87.0,51.6', { fill: 'none', stroke: INK, strokeWidth: 2.6, strokeLinecap: 'round' }, 'hpR'),
+        path('M 55.8,50.4 L 54.2,49.0 M 87.0,50.2 L 89.0,48.6', { fill: 'none', stroke: INK, strokeWidth: 1.6, strokeLinecap: 'round' }, 'hpW'),
+        ...(animState === 'done'
+          ? [path('M 89.8,44.6 L 90.7,47.0 L 93.0,47.9 L 90.7,48.8 L 89.8,51.2 L 88.9,48.8 L 86.6,47.9 L 88.9,47.0 Z', { fill: GOLD_BRIGHT }, 'hpSp')]
+          : [])
+      ],
+      'eyes-happy'
+    )
+
+    return g({ 'data-ms-layer': 'eyes-rig' }, [openEye, blinkEye, happyEye], 'eyes-rig')
+  }
+
+  // ── 6 Reactive Eyebrows ─────────────────────────────────────────────────
+
+  const renderEyebrows = (kind, p) => {
+    const props = { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.8, strokeLinecap: 'round' }
+    let dL = 'M 57.0,40.0 Q 61.5,38.4 66.0,40.2'
+    let dR = 'M 74.4,40.2 Q 80.0,38.2 85.8,40.0'
+    if (kind === 'focused') {
+      dL = 'M 57.2,39.2 Q 61.8,39.0 66.2,41.2'
+      dR = 'M 73.8,41.2 Q 79.6,38.8 86.0,39.2'
+    } else if (kind === 'curious') {
+      dL = 'M 57.0,38.8 Q 61.5,36.8 66.0,39.0'
+      dR = 'M 74.4,40.4 Q 80.0,39.0 85.8,39.8'
+    } else if (kind === 'triumphant') {
+      dL = 'M 56.8,38.8 Q 61.5,36.2 66.0,38.8'
+      dR = 'M 74.2,38.8 Q 80.0,35.8 86.2,38.8'
+    } else if (kind === 'skeptical') {
+      dL = 'M 57.0,40.8 Q 61.5,40.2 66.2,41.4'
+      dR = 'M 74.0,41.0 Q 79.8,37.8 86.2,38.2'
+    } else if (kind === 'alert') {
+      dL = 'M 57.0,40.8 Q 61.5,39.4 66.0,37.0'
+      dR = 'M 74.2,37.0 Q 79.8,39.4 86.0,40.8'
+    }
+    return g({ 'data-ms-layer': 'eyebrows' }, [path(dL, props, 'brL'), path(dR, props, 'brR')], 'eyebrows')
+  }
+
+  // ── 7 Reactive Mouths ───────────────────────────────────────────────────
+
+  const renderMouth = kind => {
+    let nodes
+    switch (kind) {
+      case 'triumphant':
+        nodes = [
+          path('M 65.4,60.2 Q 70.2,61.6 75.4,60.0 Q 74.8,66.0 70.2,66.2 Q 66.0,66.0 65.4,60.2 Z', { fill: MOUTH_INNER, stroke: MOUTH_LINE, strokeWidth: 1.2, strokeLinejoin: 'round' }, 'm0'),
+          path('M 67.2,64.0 Q 70.2,62.6 73.2,64.0 Q 71.8,65.8 70.2,65.8 Q 68.6,65.8 67.2,64.0 Z', { fill: MOUTH_TONGUE }, 'm1'),
+          path('M 66.4,60.8 Q 70.2,61.8 74.2,60.7', { fill: 'none', stroke: WHITE, strokeWidth: 1.35, strokeLinecap: 'round' }, 'm2')
+        ]
+        break
+      case 'cheerful':
+        nodes = [path('M 66.6,60.8 Q 70.2,64.2 74.2,60.8', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.65, strokeLinecap: 'round' }, 'm0')]
+        break
+      case 'curious':
+        nodes = [path('M 67.6,61.4 Q 69.8,60.8 71.6,61.8 Q 73.0,62.4 74.0,61.2', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.5, strokeLinecap: 'round' }, 'm0')]
+        break
+      case 'sipping':
+        nodes = [ellipse(70.2, 61.8, 1.9, 1.6, { fill: MOUTH_TONGUE, stroke: MOUTH_LINE, strokeWidth: 1.2 }, 'm0')]
+        break
+      case 'surprised':
+        nodes = [
+          ellipse(70.2, 62.0, 2.2, 2.8, { fill: MOUTH_INNER, stroke: MOUTH_LINE, strokeWidth: 1.3 }, 'm0'),
+          ellipse(70.2, 63.2, 1.2, 1.0, { fill: MOUTH_TONGUE }, 'm1')
+        ]
+        break
+      case 'reviewing':
+        nodes = [path('M 67.0,61.8 Q 70.8,62.4 74.4,60.4', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.55, strokeLinecap: 'round' }, 'm0')]
+        break
+      case 'focused':
+      default:
+        nodes = [path('M 67.4,61.4 Q 70.2,62.8 73.2,61.2', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.5, strokeLinecap: 'round' }, 'm0')]
+        break
+    }
+    return g({ 'data-ms-layer': 'mouth' }, nodes, 'mouth')
+  }
+
+  // ── 10 Dynamic Monitor Screen Activity Scenes ───────────────────────────
+
+  const renderScreenScene = (animState, p) => {
+    const lineS = (x1, y1, x2, y2, stroke, w = 2.0, k) =>
+      line(x1, y1, x2, y2, { stroke, strokeWidth: w, strokeLinecap: 'round' }, k)
+    switch (animState) {
+      case 'writing':
+        return [
+          lineS(11, 40, 26, 38.4, p.accentHi, 2.2, 's0'),
+          lineS(13, 45.5, 34, 43.3, CYAN_SOFT, 2.0, 's1'),
+          lineS(15, 51, 29, 49.5, EMERALD, 2.0, 's2'),
+          lineS(13, 56.5, 36, 54.1, p.jewel, 2.0, 's3'),
+          lineS(15, 62, 31, 60.4, p.accentHi, 2.0, 's4'),
+          lineS(11, 67.5, 22, 66.3, SHIRT_SHADE, 2.0, 's5'),
+          rect(24, 64.5, 3.2, 3.2, { fill: WHITE, opacity: 0.92 }, 's-cur')
+        ]
+      case 'running':
+        return [
+          path('M 11,40 L 15,41.8 L 11.4,44.2', { fill: 'none', stroke: EMERALD, strokeWidth: 2.0, strokeLinecap: 'round', strokeLinejoin: 'round' }, 's0'),
+          lineS(17, 43.2, 23, 42.5, EMERALD, 2.0, 's1'),
+          rect(12, 51, 3, 11, { rx: 1, fill: p.accentHi }, 'sb0'),
+          rect(17, 47, 3, 15, { rx: 1, fill: CYAN_SOFT }, 'sb1'),
+          rect(22, 53, 3, 9, { rx: 1, fill: EMERALD }, 'sb2'),
+          rect(27, 45, 3, 17, { rx: 1, fill: p.jewel }, 'sb3'),
+          rect(32, 49, 3, 13, { rx: 1, fill: p.accentHi }, 'sb4'),
+          rect(11, 66, 26, 4.2, { rx: 2, fill: 'rgba(255,255,255,0.16)' }, 'spbg'),
+          rect(11, 66, 19, 4.2, { rx: 2, fill: EMERALD }, 'spfg')
+        ]
+      case 'reading':
+        return [
+          lineS(11, 41, 35, 38.6, SHIRT_WHITE, 2.0, 's0'),
+          lineS(11, 46.5, 32, 44.4, SHIRT_SHADE, 1.8, 's1'),
+          lineS(11, 52, 35, 49.6, SHIRT_WHITE, 2.0, 's2'),
+          lineS(11, 57.5, 29, 55.6, SHIRT_SHADE, 1.8, 's3'),
+          lineS(11, 63, 34, 60.7, SHIRT_WHITE, 1.8, 's4'),
+          path('M 9,49 L 40,46 L 40,54 L 9,57 Z', { fill: p.accent, opacity: 0.36 }, 's-band')
+        ]
+      case 'searching':
+        return [
+          circle(24, 53, 11.5, { fill: 'none', stroke: p.accentHi, strokeWidth: 1.3, opacity: 0.45 }, 'sr0'),
+          circle(24, 53, 6.5, { fill: 'rgba(114,228,255,0.18)', stroke: CYAN_SOFT, strokeWidth: 1.8 }, 'sr1'),
+          lineS(29, 58, 35, 64, CYAN_SOFT, 2.6, 'sr2'),
+          circle(21, 51, 1.8, { fill: GOLD_BRIGHT }, 'sr3'),
+          lineS(12, 42, 22, 41, p.accentHi, 1.6, 'sr4')
+        ]
+      case 'thinking':
+        return [
+          lineS(15, 46, 25, 42, p.accentHi, 1.3, 'st0'),
+          lineS(25, 42, 34, 52, p.accentHi, 1.3, 'st1'),
+          lineS(15, 46, 20, 62, p.accentHi, 1.3, 'st2'),
+          lineS(20, 62, 34, 52, p.accentHi, 1.3, 'st3'),
+          lineS(25, 42, 20, 62, p.jewel, 1.2, 'st4'),
+          circle(15, 46, 2.8, { fill: CYAN_SOFT }, 'sn0'),
+          circle(25, 42, 3.3, { fill: p.jewel }, 'sn1'),
+          circle(34, 52, 2.8, { fill: p.accentHi }, 'sn2'),
+          circle(20, 62, 3.0, { fill: EMERALD }, 'sn3')
+        ]
+      case 'waiting_tool':
+        return [
+          circle(24, 53, 10, { fill: 'none', stroke: p.accentHi, strokeWidth: 1.8, strokeDasharray: '14 8', opacity: 0.85 }, 'sw0'),
+          path('M 19,46 L 29,46 L 24,53 L 29,60 L 19,60 L 24,53 Z', { fill: p.jewel, opacity: 0.88, stroke: WHITE_WARM, strokeWidth: 1.0, strokeLinejoin: 'round' }, 'sw1')
+        ]
+      case 'coordinating':
+        return [
+          path('M 13,56 Q 17,44 26,42', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.5, opacity: 0.65 }, 'sc0'),
+          path('M 16,61 Q 21,50 30,48', { fill: 'none', stroke: CYAN_SOFT, strokeWidth: 1.5, opacity: 0.65 }, 'sc1'),
+          polygon('15,52 35,44 27,61 24,54', { fill: p.jewel, stroke: WHITE, strokeWidth: 1.0, strokeLinejoin: 'round' }, 'sc2')
+        ]
+      case 'reviewing':
+        return [
+          path('M 12,43 L 14.5,45.5 L 18.5,40.5', { fill: 'none', stroke: EMERALD, strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sv0'),
+          lineS(22, 43, 35, 41.8, SHIRT_WHITE, 2.0, 'sv1'),
+          path('M 12,53 L 14.5,55.5 L 18.5,50.5', { fill: 'none', stroke: EMERALD, strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sv2'),
+          lineS(22, 53, 33, 52.0, SHIRT_WHITE, 2.0, 'sv3'),
+          path('M 12,63 L 14.5,65.5 L 18.5,60.5', { fill: 'none', stroke: GOLD_BRIGHT, strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sv4'),
+          lineS(22, 63, 35, 61.8, p.accentHi, 2.0, 'sv5')
+        ]
+      case 'done':
+        return [
+          circle(24, 53, 10.5, { fill: 'rgba(64,224,154,0.24)', stroke: EMERALD, strokeWidth: 2.0 }, 'sd0'),
+          path('M 18.5,53.2 L 22.5,57.2 L 30.2,48.6', { fill: 'none', stroke: WHITE, strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sd1'),
+          circle(14, 41, 1.6, { fill: GOLD_BRIGHT }, 'sd2'),
+          circle(35, 64, 1.6, { fill: GOLD_BRIGHT }, 'sd3')
+        ]
+      case 'blocked':
+        return [
+          polygon('24,41 35,62 13,62', { fill: 'rgba(250,176,56,0.28)', stroke: AMBER, strokeWidth: 2.2, strokeLinejoin: 'round' }, 'sk0'),
+          lineS(24, 48, 24, 55, WHITE, 2.4, 'sk1'),
+          circle(24, 58.6, 1.5, { fill: WHITE }, 'sk2')
+        ]
+      case 'standby':
+      default:
+        return [
+          path('M 8,59 Q 17,47 26,54 T 42,48 L 42,74 L 8,77 Z', { fill: p.accent, opacity: 0.28 }, 'si0'),
+          path('M 8,54 Q 18,44 27,51 T 42,45', { fill: 'none', stroke: p.accentHi, strokeWidth: 2.0, opacity: 0.72, strokeLinecap: 'round' }, 'si1'),
+          circle(16, 44, 2.2, { fill: p.jewel, opacity: 0.75 }, 'si2'),
+          circle(32, 41, 1.5, { fill: WHITE_WARM, opacity: 0.7 }, 'si3')
+        ]
+    }
+  }
+
+  // ── Grounded Sleeved Arms + Expressive Hands + 3 Cozy Standby Vignettes ──
+
+  const renderHandsRig = (animState, idleVariant, p, wardrobe) => {
+    const st = { stroke: INK, strokeWidth: 1.85, strokeLinejoin: 'round', strokeLinecap: 'round' }
+    const sleeve = wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt' ? SHIRT_WHITE : wardrobe === 'ops_tech_vest' ? p.accent : p.outfit
+    const cuff = wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt' ? SHIRT_SHADE : p.outfitHi
+
+    const poseA = g(
+      { 'data-ms-layer': 'pose-a', 'data-px-layer': 'pose-a', style: animState === 'writing' ? { opacity: 1 } : { opacity: 0 } },
+      [
+        path('M 56,90 Q 47,95 42,102 L 49,106 Q 55,100 61,95 Z', { fill: sleeve, ...st }, 'pa0'),
+        ellipse(41.5, 105.5, 6.2, 4.4, { fill: SKIN_BASE, ...st, transform: 'rotate(-10 41.5 105.5)' }, 'pa1'),
+        path('M 37.5,106.5 L 36.5,109.2 M 41.0,107.0 L 40.5,109.8', { fill: 'none', stroke: INK, strokeWidth: 1.25, strokeLinecap: 'round' }, 'pa2'),
+        path('M 92,90 Q 84,96 76,99 L 79,105 Q 88,101 97,95 Z', { fill: sleeve, ...st }, 'pa3'),
+        ellipse(72.5, 102.0, 6.4, 4.5, { fill: SKIN_BASE, ...st, transform: 'rotate(8 72.5 102.0)' }, 'pa4'),
+        path('M 68.5,103.0 L 67.5,105.5 M 72.2,103.4 L 71.8,106.0', { fill: 'none', stroke: INK, strokeWidth: 1.25, strokeLinecap: 'round' }, 'pa5')
+      ],
+      'pose-a'
+    )
+
+    const poseB = g(
+      { 'data-ms-layer': 'pose-b', 'data-px-layer': 'pose-b', style: { opacity: 0 } },
+      [
+        path('M 56,89 Q 47,94 40,99 L 47,104 Q 54,99 61,94 Z', { fill: sleeve, ...st }, 'pb0'),
+        ellipse(39.5, 102.0, 6.2, 4.4, { fill: SKIN_BASE, ...st, transform: 'rotate(-14 39.5 102.0)' }, 'pb1'),
+        path('M 92,91 Q 84,98 77,103 L 81,108 Q 90,103 98,96 Z', { fill: sleeve, ...st }, 'pb2'),
+        ellipse(74.5, 106.5, 6.4, 4.5, { fill: SKIN_BASE, ...st, transform: 'rotate(10 74.5 106.5)' }, 'pb3'),
+        path('M 71.0,107.5 L 70.5,110.2 M 74.8,107.8 L 74.6,110.5', { fill: 'none', stroke: INK, strokeWidth: 1.25, strokeLinecap: 'round' }, 'pb4')
+      ],
+      'pose-b'
+    )
+
+    let actionNodes = []
+    if (animState === 'thinking') {
+      // Grounded left sleeve+hand on desk + classic anime pondering finger-on-chin!
+      actionNodes = [
+        path('M 56,91 Q 50,96 47,101 L 53,105 Q 57,100 62,96 Z', { fill: sleeve, ...st }, 'acLA'),
+        ellipse(46.5, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'acLH'),
+        path('M 96,92 C 99,83 94,75 84,71 L 80,77 C 87,80 89,85 87,93 Z', { fill: sleeve, ...st }, 'acRArm'),
+        path('M 82,70.5 L 85,75.5 L 81,77.5 L 78,72.5 Z', { fill: cuff, stroke: INK, strokeWidth: 1.3 }, 'acCuff'),
+        // Sculpted anime hand with delicate index finger gently resting against chin!
+        path('M 66.5,67.5 C 65.5,65.5 68.5,64.8 70.5,66.8 L 74.5,67.6 C 78.8,67.8 81.2,70.5 79.8,73.2 C 78.2,75.6 72.5,75.2 69.2,73.0 C 67.2,71.6 67.4,69.2 66.5,67.5 Z', { fill: SKIN_BASE, ...st }, 'acRH'),
+        path('M 71.8,69.4 L 71.4,72.4 M 75.0,69.6 L 74.8,72.6', { fill: 'none', stroke: SKIN_DEEP, strokeWidth: 1.0, strokeLinecap: 'round' }, 'acRF')
+      ]
+    } else if (animState === 'reading' || animState === 'searching') {
+      actionNodes = [
+        path('M 56,91 Q 48,96 44,101 L 50,105 Q 55,100 61,95 Z', { fill: sleeve, ...st }, 'arL'),
+        ellipse(44, 104.0, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'arLH'),
+        path('M 92,91 Q 84,96 78,100 L 82,105 Q 90,101 97,95 Z', { fill: sleeve, ...st }, 'arR'),
+        ellipse(76, 103.0, 6.0, 4.2, { fill: SKIN_BASE, ...st }, 'arRH'),
+        line(74, 102.5, 62, 92.5, { stroke: p.accentHi, strokeWidth: 2.6, strokeLinecap: 'round' }, 'arPen'),
+        circle(62, 92.5, 1.8, { fill: p.jewel }, 'arTip')
+      ]
+    } else if (animState === 'running') {
+      actionNodes = [
+        path('M 55,90 Q 47,95 42,100 L 48,104 Q 54,99 60,94 Z', { fill: sleeve, ...st }, 'arnL'),
+        ellipse(42, 103.0, 6.0, 4.2, { fill: SKIN_BASE, ...st }, 'arnLH'),
+        path('M 92,90 Q 84,95 77,100 L 82,104 Q 89,100 97,94 Z', { fill: sleeve, ...st }, 'arnR'),
+        ellipse(75, 103.0, 6.0, 4.2, { fill: SKIN_BASE, ...st }, 'arnRH')
+      ]
+    } else if (animState === 'waiting_tool' || (animState === 'standby' && idleVariant === 'coffee')) {
+      // Cozy Steaming Ceramic Mug with grounded forearm sleeves!
+      actionNodes = [
+        path('M 54,91 L 47,94 L 50,100 L 57,97 Z', { fill: sleeve, ...st }, 'mgLA'),
+        path('M 92,91 L 73,93 L 74,99 L 94,97 Z', { fill: sleeve, ...st }, 'mgRA'),
+        path('M 67,89 C 73,89 73,99 67,99', { fill: 'none', stroke: SHIRT_WHITE, strokeWidth: 3.0, strokeLinecap: 'round' }, 'mgHdl0'),
+        path('M 67,89 C 73,89 73,99 67,99', { fill: 'none', stroke: INK, strokeWidth: 1.4, strokeLinecap: 'round' }, 'mgHdl1'),
+        path('M 51,86 L 68,86 L 67,101 C 66.5,104.5 52.5,104.5 52,101 Z', { fill: SHIRT_WHITE, ...st }, 'mgBody'),
+        path('M 51.6,92 L 67.4,92 L 67.1,96.5 L 51.9,96.5 Z', { fill: p.accent, opacity: 0.9 }, 'mgBand'),
+        ellipse(59.5, 86, 8.5, 2.7, { fill: 'rgb(104,64,46)', stroke: INK, strokeWidth: 1.5 }, 'mgTop'),
+        ellipse(58.0, 86.2, 4.2, 1.1, { fill: 'rgba(230,186,148,0.45)' }, 'mgFoam'),
+        ellipse(50.5, 95.5, 5.0, 4.1, { fill: SKIN_BASE, ...st, transform: 'rotate(-12 50.5 95.5)' }, 'mgLH'),
+        ellipse(69.2, 95.5, 5.0, 4.1, { fill: SKIN_BASE, ...st, transform: 'rotate(12 69.2 95.5)' }, 'mgRH'),
+        path('M 55.5,81 Q 53.5,76.5 56.5,72.5', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.7, strokeLinecap: 'round', opacity: 0.72 }, 'mgSt1'),
+        path('M 60.5,80 Q 62.8,74.8 59.8,70.0', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.9, strokeLinecap: 'round', opacity: 0.82 }, 'mgSt2'),
+        path('M 64.8,81.5 Q 66.5,77.5 64.2,74.0', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.5, strokeLinecap: 'round', opacity: 0.62 }, 'mgSt3')
+      ]
+    } else if (animState === 'standby' && idleVariant === 'phone') {
+      // Cozy Pastel Smartphone Vignette with grounded cardigan/hoodie sleeves + soft face glow!
+      actionNodes = [
+        path('M 58,83 L 49,54 L 84,54 L 73,83 Z', { fill: p.accentGlow, opacity: 0.36 }, 'phGlow'),
+        path('M 56,90 L 49,94 L 52,100 L 60,96 Z', { fill: sleeve, ...st }, 'phLA'),
+        path('M 94,90 L 76,92 L 77,98 L 96,96 Z', { fill: sleeve, ...st }, 'phRA'),
+        rect(56, 81, 17, 25, { rx: 3.6, fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.9, transform: 'rotate(-6 64.5 93.5)' }, 'phCase'),
+        rect(58.2, 83.4, 12.6, 20.2, { rx: 2.0, fill: p.accentHi, opacity: 0.92, transform: 'rotate(-6 64.5 93.5)' }, 'phScr'),
+        rect(60, 86, 8.5, 3.2, { rx: 1.4, fill: WHITE, opacity: 0.88, transform: 'rotate(-6 64.5 93.5)' }, 'phM1'),
+        rect(61, 91, 7.5, 3.2, { rx: 1.4, fill: p.jewelHi, opacity: 0.9, transform: 'rotate(-6 64.5 93.5)' }, 'phM2'),
+        rect(60, 96, 9.0, 4.4, { rx: 1.4, fill: WHITE, opacity: 0.72, transform: 'rotate(-6 64.5 93.5)' }, 'phM3'),
+        ellipse(54.5, 95.5, 4.8, 4.0, { fill: SKIN_BASE, ...st, transform: 'rotate(-16 54.5 95.5)' }, 'phLH'),
+        ellipse(74.2, 94.5, 5.0, 4.0, { fill: SKIN_BASE, ...st, transform: 'rotate(14 74.2 94.5)' }, 'phRH'),
+        ellipse(69.8, 94.5, 2.8, 2.0, { fill: SKIN_LIGHT, stroke: INK, strokeWidth: 1.3, transform: 'rotate(-18 69.8 94.5)' }, 'phThumb')
+      ]
+    } else if (animState === 'standby' && idleVariant === 'music') {
+      // Cozy Studio Headphones Groove Vignette with grounded sleeves!
+      actionNodes = [
+        path('M 56,91 Q 50,96 47,101 L 53,105 Q 57,100 62,95 Z', { fill: sleeve, ...st }, 'muLA'),
+        ellipse(46.5, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'muLH'),
+        path('M 94,88 C 103,80 105,68 100,60 L 94,63 C 97,70 95,78 88,85 Z', { fill: sleeve, ...st }, 'muArm'),
+        ellipse(97.5, 59.5, 4.8, 4.6, { fill: SKIN_BASE, ...st }, 'muRH')
+      ]
+    } else if (animState === 'coordinating') {
+      // Grounded left sleeve + crisp tailored gesture sleeve/cuff + expressive open anime hand!
+      actionNodes = [
+        path('M 56,91 Q 50,96 47,101 L 53,105 Q 57,100 62,95 Z', { fill: sleeve, ...st }, 'coLA'),
+        ellipse(46.5, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'coLH'),
+        path('M 95,90 L 103,84 L 105,76 L 98,75 L 96,81 L 90,85 Z', { fill: sleeve, ...st }, 'coArm'),
+        rect(97.5, 73.2, 8.0, 3.2, { rx: 1.2, fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.3, transform: 'rotate(8 101.5 74.8)' }, 'coCuff'),
+        // Expressive open welcoming hand with thumb!
+        path('M 98,72 C 97,66 100,63 102,65 L 103,63 C 105,62 107,64 106.5,67 L 108,68 C 109,70 107,73 104,74 L 99,74 Z', { fill: SKIN_BASE, ...st }, 'coRH'),
+        // Glowing comms headset boom-mic
+        path('M 94,55 Q 87,62 79,61', { fill: 'none', stroke: BEZEL_RIM, strokeWidth: 1.8, strokeLinecap: 'round' }, 'coMic'),
+        circle(78.2, 61, 2.0, { fill: CYAN_SOFT, stroke: INK, strokeWidth: 1.0 }, 'coLed')
+      ]
+    } else if (animState === 'reviewing') {
+      actionNodes = [
+        path('M 92,91 Q 84,96 78,100 L 82,105 Q 90,101 97,95 Z', { fill: sleeve, ...st }, 'rvRA'),
+        ellipse(76, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'rvRH'),
+        path('M 56,90 L 50,92 L 52,98 L 60,96 Z', { fill: sleeve, ...st }, 'rvLA'),
+        line(55, 81, 50, 96, { stroke: GOLD_SHADE, strokeWidth: 3.4, strokeLinecap: 'round' }, 'rvHdl'),
+        circle(56.5, 72.5, 8.2, { fill: 'rgba(130,240,255,0.26)', stroke: GOLD_BRIGHT, strokeWidth: 2.4 }, 'rvLens'),
+        circle(56.5, 72.5, 8.2, { fill: 'none', stroke: INK, strokeWidth: 1.0 }, 'rvRim'),
+        path('M 52.5,69.5 Q 55,67.5 58.5,68.5', { fill: 'none', stroke: WHITE, strokeWidth: 1.6, strokeLinecap: 'round', opacity: 0.9 }, 'rvGlint'),
+        ellipse(50.5, 94.5, 5.2, 4.2, { fill: SKIN_BASE, ...st }, 'rvLH')
+      ]
+    } else if (animState === 'done') {
+      actionNodes = [
+        path('M 55,90 Q 48,86 46,80 L 52,78 Q 55,83 60,86 Z', { fill: sleeve, ...st }, 'dnLA'),
+        circle(48, 77.5, 5.1, { fill: SKIN_BASE, ...st }, 'dnLH'),
+        path('M 93,88 Q 100,82 103,75 L 97,73 Q 95,79 88,84 Z', { fill: sleeve, ...st }, 'dnRA'),
+        path('M 100,72 L 97.5,61.5 C 97,59.5 100,59 101,61 L 103,69 L 106.5,61.5 C 107.5,59.5 110.2,60.5 109.2,62.8 L 106,73 Z', { fill: SKIN_BASE, ...st }, 'dnV'),
+        ellipse(102.5, 73.5, 5.0, 4.4, { fill: SKIN_BASE, ...st }, 'dnPalm'),
+        ellipse(102.5, 75.2, 3.4, 2.0, { fill: cuff, stroke: INK, strokeWidth: 1.2 }, 'dnCuff')
+      ]
+    } else if (animState === 'blocked') {
+      // Grounded startled hands!
+      actionNodes = [
+        path('M 55,91 L 47,90 L 48,96 L 57,96 Z', { fill: sleeve, ...st }, 'blLA'),
+        path('M 95,90 L 101,89 L 100,95 L 92,95 Z', { fill: sleeve, ...st }, 'blRA'),
+        path('M 44,94 C 42,88 45,84 47.5,87 L 49,85 C 51,85 52,88 51,92 L 49,96 Z', { fill: SKIN_BASE, ...st }, 'blLH'),
+        path('M 96,93 C 95,87 98,84 100,87 L 102,85 C 104,85 105,88 103,92 L 100,95 Z', { fill: SKIN_BASE, ...st }, 'blRH')
+      ]
+    }
+
+    return g(
+      { 'data-ms-layer': 'hands-rig' },
+      [poseA, poseB, g({ 'data-ms-layer': 'pose-action' }, actionNodes, 'pose-action')],
+      'hands-rig'
+    )
+  }
+
+  const renderMusicHeadphones = p =>
+    g(
+      { 'data-ms-layer': 'music-headphones' },
+      [
+        path('M 54,44 C 54,18 98,18 98,46', { fill: 'none', stroke: BEZEL_DARK, strokeWidth: 4.8, strokeLinecap: 'round' }, 'mh0'),
+        path('M 56,42 C 57,21 95,21 96,43', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.9, strokeLinecap: 'round' }, 'mh1'),
+        ellipse(53.2, 50, 3.4, 6.2, { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.6 }, 'mh2'),
+        ellipse(96.5, 51, 5.4, 8.2, { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.9, transform: 'rotate(8 96.5 51)' }, 'mh3'),
+        ellipse(97.2, 51, 3.3, 5.4, { fill: p.accent, stroke: p.jewelHi, strokeWidth: 1.3, transform: 'rotate(8 97.2 51)' }, 'mh4')
+      ],
+      'music-headphones'
+    )
+
+  const renderFxLayer = (animState, idleVariant, p) => {
+    const children = []
+    if (animState === 'thinking') {
+      children.push(
+        g(
+          { 'data-ms-layer': 'fx-sparkle', 'data-px-layer': 'fx-sparkle' },
+          [
+            circle(101, 34, 2.3, { fill: WHITE_WARM, stroke: p.accent, strokeWidth: 1.1 }, 'ft0'),
+            circle(106, 27, 3.2, { fill: WHITE_WARM, stroke: p.accent, strokeWidth: 1.2 }, 'ft1'),
+            path('M 114,8 L 116.2,14.2 L 122.5,16.5 L 116.2,18.8 L 114,25 L 111.8,18.8 L 105.5,16.5 L 111.8,14.2 Z', { fill: GOLD_BRIGHT, stroke: INK, strokeWidth: 1.2, strokeLinejoin: 'round' }, 'ft2'),
+            circle(104, 13, 1.8, { fill: CYAN_SOFT }, 'ft3')
+          ],
+          'fx-sparkle'
+        )
+      )
+    } else if (animState === 'coordinating') {
+      children.push(
+        g(
+          { 'data-ms-layer': 'fx-comms' },
+          [
+            path('M 98,32 Q 108,22 117,15', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.5, strokeDasharray: '3 3', strokeLinecap: 'round' }, 'fc0'),
+            polygon('107,18 123,10 116,24 114,19', { fill: CYAN_SOFT, stroke: INK, strokeWidth: 1.3, strokeLinejoin: 'round' }, 'fc1'),
+            circle(103, 14, 1.6, { fill: GOLD_BRIGHT }, 'fc2')
+          ],
+          'fx-comms'
+        )
+      )
+    } else if (animState === 'searching' || animState === 'reading') {
+      children.push(
+        g(
+          { 'data-ms-layer': 'fx-scan' },
+          [
+            circle(112, 18, 6.2, { fill: 'rgba(114,228,255,0.2)', stroke: CYAN_SOFT, strokeWidth: 1.7 }, 'fs0'),
+            line(116.5, 22.5, 121.5, 27.5, { stroke: CYAN_SOFT, strokeWidth: 2.5, strokeLinecap: 'round' }, 'fs1'),
+            circle(110.5, 16.5, 1.5, { fill: WHITE }, 'fs2')
+          ],
+          'fx-scan'
+        )
+      )
+    } else if (animState === 'standby' && idleVariant === 'music') {
+      children.push(
+        g(
+          { 'data-ms-layer': 'fx-music' },
+          [
+            path('M 107,28 L 107,15 L 118,12 L 118,24', { fill: 'none', stroke: p.accentHi, strokeWidth: 2.3, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'fm0'),
+            ellipse(104.5, 28.5, 3.2, 2.3, { fill: p.accentHi, stroke: INK, strokeWidth: 1.0, transform: 'rotate(-18 104.5 28.5)' }, 'fm1'),
+            ellipse(115.5, 24.5, 3.2, 2.3, { fill: p.jewel, stroke: INK, strokeWidth: 1.0, transform: 'rotate(-18 115.5 24.5)' }, 'fm2'),
+            circle(121, 9, 1.8, { fill: GOLD_BRIGHT, opacity: 0.85 }, 'fm3')
+          ],
+          'fx-music'
+        )
+      )
+    } else if (animState === 'done') {
+      children.push(
+        g(
+          { 'data-ms-layer': 'fx-check', 'data-px-layer': 'fx-check' },
+          [
+            circle(112, 18, 9.5, { fill: EMERALD, stroke: INK, strokeWidth: 1.6 }, 'fd0'),
+            path('M 107.2,18.2 L 110.6,21.6 L 117.4,14.4', { fill: 'none', stroke: WHITE, strokeWidth: 2.6, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'fd1'),
+            path('M 98,10 L 99.4,13.4 L 102.8,14.8 L 99.4,16.2 L 98,19.6 L 96.6,16.2 L 93.2,14.8 L 96.6,13.4 Z', { fill: GOLD_BRIGHT }, 'fd2'),
+            path('M 119,32 L 120.2,34.6 L 122.8,35.8 L 120.2,37.0 L 119,39.6 L 117.8,37.0 L 115.2,35.8 L 117.8,34.6 Z', { fill: p.jewelHi }, 'fd3')
+          ],
+          'fx-check'
+        )
+      )
+    } else if (animState === 'blocked') {
+      children.push(
+        g(
+          { 'data-ms-layer': 'fx-alert', 'data-px-layer': 'fx-alert' },
+          [
+            path('M 91,33 C 93.8,37.2 94.8,40.8 91,42.6 C 87.2,40.8 88.2,37.2 91,33 Z', { fill: CYAN_SOFT, stroke: INK, strokeWidth: 1.3 }, 'faSw'),
+            circle(90.0, 39.8, 0.95, { fill: WHITE }, 'faSwH'),
+            circle(113, 18, 9.2, { fill: AMBER, stroke: INK, strokeWidth: 1.6 }, 'fa0'),
+            line(113, 12.6, 113, 18.8, { stroke: INK, strokeWidth: 2.6, strokeLinecap: 'round' }, 'fa1'),
+            circle(113, 22.4, 1.5, { fill: INK }, 'fa2')
+          ],
+          'fx-alert'
+        )
+      )
+    }
+    return g({ 'data-ms-layer': 'fx-layer' }, children, 'fx-layer')
+  }
+
+  // ── Master 128x128 SVG Assembly ─────────────────────────────────────────
+
+  return function renderMascotSvg({
+    role = 'coder',
+    animState = 'standby',
+    idleVariant = '',
+    seed = '',
+    size = 46,
+    pal = null,
+    uid = 'm0',
+    svgRef = null,
+    className = 'hsw-avatar-svg'
+  }) {
+    const norm = normalizeAvatarRole(role)
+    const p = pal || getAvatarPalette(norm)
+    const meta = getPersonaMeta(norm)
+    const stateKey = MASCOT_STATES.includes(animState) ? animState : 'standby'
+    const iv = resolveIdleVariant(seed, norm, idleVariant)
+    const vis = STATE_VISUAL[stateKey] || STATE_VISUAL.standby
+    const lod = size >= 120 ? 'studio' : size >= 36 ? 'card' : 'micro'
+
+    const effectiveVis =
+      stateKey === 'standby' && iv === 'phone'
+        ? { ...vis, gaze: [-0.7, 1.1], blush: 'warm' }
+        : stateKey === 'standby' && iv === 'music'
+        ? { ...vis, eyes: 'happy', brow: 'cheerful', mouth: 'cheerful', blush: 'warm' }
+        : vis
+
+    const cleanUid = String(uid || 'm0').replace(/[^a-zA-Z0-9_-]/g, '') || 'm0'
+    const ids = {
+      bg: `hswm-${cleanUid}-bg`,
+      hair: `hswm-${cleanUid}-hr`,
+      iris: `hswm-${cleanUid}-ir`,
+      scr: `hswm-${cleanUid}-sc`,
+      glow: `hswm-${cleanUid}-gl`,
+      scrClip: `hswm-${cleanUid}-sclip`,
+      eyeClip: `hswm-${cleanUid}-eclip`
+    }
+
+    const isWide = effectiveVis.eyes === 'wide'
+    const showMusicPhones = stateKey === 'standby' && iv === 'music'
+
+    const defs = h(
+      'defs',
+      null,
+      [
+        h('linearGradient', { id: ids.bg, x1: '0', y1: '0', x2: '1', y2: '1' }, [stop('0%', p.tileTop), stop('100%', p.tileBot)], 'gbg'),
+        h('linearGradient', { id: ids.hair, x1: '0.2', y1: '0', x2: '0.8', y2: '1' }, [stop('0%', p.hairHi), stop('46%', p.hair), stop('100%', p.hairLo)], 'ghr'),
+        h('linearGradient', { id: ids.iris, x1: '0', y1: '0', x2: '0', y2: '1' }, [stop('0%', p.eyeTop), stop('50%', p.eyeMid), stop('100%', p.eyeBot)], 'gir'),
+        h('linearGradient', { id: ids.scr, x1: '0', y1: '0', x2: '1', y2: '1' }, [stop('0%', p.scrBg2), stop('100%', p.scrBg)], 'gsc'),
+        h('radialGradient', { id: ids.glow, cx: '0.22', cy: '0.45', r: '0.62' }, [stop('0%', p.accent, 0.36), stop('58%', p.accent, 0.12), stop('100%', p.accent, 0)], 'ggl'),
+        h('clipPath', { id: ids.scrClip }, [polygon('8,36 40,32 42.5,73 10.5,77', {}, 'scp')], 'sclip'),
+        h(
+          'clipPath',
+          { id: ids.eyeClip },
+          [
+            path(
+              isWide
+                ? 'M 56.2,47.8 Q 61.5,42.2 66.8,47.6 Q 67.0,55.8 61.5,56.2 Q 56.2,55.6 56.2,47.8 Z'
+                : 'M 56.6,48.2 Q 61.5,43.0 66.5,48.0 Q 66.8,55.2 61.5,55.6 Q 56.6,55.2 56.6,48.2 Z',
+              {},
+              'ecL'
+            ),
+            path(
+              isWide
+                ? 'M 73.2,47.8 Q 80.0,41.6 86.8,48.0 Q 86.4,56.6 80.0,56.8 Q 73.4,56.4 73.2,47.8 Z'
+                : 'M 73.6,48.2 Q 80.0,42.4 86.6,48.4 Q 86.2,55.8 80.0,56.2 Q 73.8,55.6 73.6,48.2 Z',
+              {},
+              'ecR'
+            )
+          ],
+          'eclip'
+        )
+      ],
+      'defs'
+    )
+
+    const backdrop = g(
+      { 'data-ms-layer': 'backdrop' },
+      [
+        rect(0, 0, 128, 128, { fill: `url(#${ids.bg})` }, 'bg0'),
+        circle(34, 54, 48, { fill: `url(#${ids.glow})` }, 'bg1'),
+        ...(lod === 'studio'
+          ? [
+              circle(108, 42, 1.5, { fill: p.accentHi, opacity: 0.45 }, 'bm0'),
+              circle(114, 62, 1.1, { fill: p.jewelHi, opacity: 0.40 }, 'bm1'),
+              circle(48, 22, 1.2, { fill: WHITE_WARM, opacity: 0.35 }, 'bm2')
+            ]
+          : [])
+      ],
+      'backdrop'
+    )
+
+    const monitorAndDesk = g(
+      { 'data-ms-layer': 'desk-bg', 'data-px-layer': 'desk-bg' },
+      [
+        path('M 22,78 L 28,77 L 31,93 L 21,93 Z', { fill: BEZEL_MID, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'mSt'),
+        path('M 11,93 L 39,93 L 41,97 L 9,97 Z', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'mBs'),
+        g(
+          { 'data-ms-layer': 'monitor' },
+          [
+            polygon('4,34 42,29 45.5,76 7.5,81', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round' }, 'mFrm'),
+            line(5, 34, 41.5, 29.4, { stroke: BEZEL_RIM, strokeWidth: 1.5, strokeLinecap: 'round' }, 'mRim'),
+            polygon('8,36 40,32 42.5,73 10.5,77', { fill: `url(#${ids.scr})`, stroke: INK, strokeWidth: 1.2, strokeLinejoin: 'round' }, 'mGls'),
+            g(
+              { 'data-ms-layer': 'screen-content', clipPath: `url(#${ids.scrClip})` },
+              [
+                ...renderScreenScene(stateKey, p),
+                polygon('8,36 22,34 14,76 10.5,77', { fill: 'rgba(255,255,255,0.06)' }, 'mGlr')
+              ],
+              'screen-content'
+            ),
+            circle(37, 74.5, 1.3, { fill: stateKey === 'blocked' ? CORAL : stateKey === 'standby' ? AMBER : EMERALD }, 'mLed')
+          ],
+          'monitor'
+        ),
+        g(
+          { 'data-ms-layer': 'desk-surface' },
+          [
+            rect(0, 94, 128, 34, { fill: DESK_TOP }, 'dk0'),
+            line(0, 94.5, 128, 94.5, { stroke: BEZEL_MID, strokeWidth: 1.4 }, 'dk1'),
+            rect(4, 96, 120, 29, { rx: 3, fill: DESK_MAT, opacity: 0.72 }, 'dk2'),
+            rect(0, 125, 128, 3, { fill: DESK_EDGE }, 'dk3')
+          ],
+          'desk-surface'
+        )
+      ],
+      'desk-bg'
+    )
+
+    const headRig = g(
+      { 'data-ms-layer': 'head-rig' },
+      [
+        // Graceful slender anime neck + teardrop chin shadow + right ear
+        g(
+          { 'data-ms-layer': 'ear-and-neck' },
+          [
+            path('M 71.5,66 L 80.5,66 L 81.5,78 Q 76,81 70.5,78 Z', { fill: SKIN_BASE, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'nk0'),
+            path('M 71.5,67 Q 76,73.5 80.5,67 L 80.5,72.5 Q 76,75.5 71.5,72.5 Z', { fill: SKIN_SHADE }, 'nk1'),
+            path('M 92,49.5 C 97.2,48.5 98.2,58.0 92.0,59.0 Z', { fill: SKIN_BASE, stroke: INK, strokeWidth: 1.65, strokeLinejoin: 'round' }, 'er0'),
+            path('M 93.2,52.5 Q 95.4,54.2 93.4,56.5', { fill: 'none', stroke: SKIN_DEEP, strokeWidth: 1.1, strokeLinecap: 'round' }, 'er1')
+          ],
+          'ear-and-neck'
+        ),
+        // Soft sculpted anime cheek & delicate rounded V-chin contour
+        g(
+          { 'data-ms-layer': 'face-base' },
+          [
+            path(
+              'M 55.5,39 C 54.4,48.5 54.8,56.5 58.6,62.4 C 61.8,67.0 66.4,69.6 69.8,69.8 C 75.8,70.0 84.2,66.4 89.6,59.8 C 93.8,54.8 95.0,47.2 94.5,39 C 93.2,26 57.2,26 55.5,39 Z',
+              { fill: SKIN_BASE, stroke: INK, strokeWidth: 1.9, strokeLinejoin: 'round' },
+              'fc0'
+            ),
+            path('M 83,65.2 C 88.5,61.6 92.6,55.2 93.4,47.5 C 91.0,56.2 87.0,62.0 80.5,66.2 Z', { fill: SKIN_SHADE, opacity: 0.65 }, 'fc1'),
+            path('M 68.5,53.8 Q 67.2,55.4 68.8,56.0', { fill: 'none', stroke: SKIN_DEEP, strokeWidth: 1.1, strokeLinecap: 'round' }, 'fc2')
+          ],
+          'face-base'
+        ),
+        g(
+          { 'data-ms-layer': 'cheek-blush' },
+          [
+            ellipse(58.8, 57.6, 3.8, 2.0, { fill: effectiveVis.blush === 'warm' ? BLUSH_WARM : BLUSH_SOFT }, 'blL'),
+            ellipse(83.2, 58.0, 4.6, 2.3, { fill: effectiveVis.blush === 'warm' ? BLUSH_WARM : BLUSH_SOFT }, 'blR'),
+            ...(lod === 'studio'
+              ? [
+                  line(57.2, 58.3, 58.2, 56.9, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH1'),
+                  line(59.4, 58.3, 60.4, 56.9, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH2'),
+                  line(81.4, 58.8, 82.6, 57.2, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH3'),
+                  line(83.8, 58.8, 85.0, 57.2, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH4')
+                ]
+              : [])
+          ],
+          'cheek-blush'
+        ),
+        renderEyesRig(effectiveVis, p, ids, lod, stateKey),
+        renderEyebrows(effectiveVis.brow, p),
+        renderMouth(effectiveVis.mouth),
+        g({ 'data-ms-layer': 'hair-front' }, renderHairFront(meta.hairstyle, p, ids, lod), 'hair-front'),
+        g({ 'data-ms-layer': 'role-accessory' }, renderAccessory(meta.accessory, p), 'role-accessory'),
+        ...(showMusicPhones ? [renderMusicHeadphones(p)] : []),
+        g(
+          { 'data-ms-layer': 'face-light', 'data-px-layer': 'face-light' },
+          [
+            path('M 54.8,40 C 53.8,50 54.8,59.5 59.5,65.2 C 57.4,58.8 56.8,49 57.4,40 Z', { fill: p.accentHi, opacity: 0.34 }, 'fl0'),
+            path('M 54,32 C 52,38 52,44 54,48', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.7, strokeLinecap: 'round', opacity: 0.42 }, 'fl1')
+          ],
+          'face-light'
+        )
+      ],
+      'head-rig'
+    )
+
+    const bodyRig = g(
+      { 'data-ms-layer': 'body-rig', 'data-px-layer': 'body-rig' },
+      [
+        g({ 'data-ms-layer': 'hair-back' }, renderHairBack(meta.hairstyle, p, ids), 'hair-back'),
+        g({ 'data-ms-layer': 'torso-wardrobe' }, renderWardrobe(meta.wardrobe, p, lod), 'torso-wardrobe'),
+        headRig
+      ],
+      'body-rig'
+    )
+
+    // Compact 3-path mechanical keyboard (saves 30 DOM nodes per avatar while staying razor-sharp!)
+    const keyStroke = lod === 'studio' ? { stroke: INK, strokeWidth: 0.55 } : {}
+    const keyboardFg = g(
+      { 'data-ms-layer': 'keyboard-fg' },
+      [
+        rect(14, 120.5, 80, 3.8, { rx: 1.9, fill: p.accent, opacity: 0.44 }, 'kbGlow'),
+        polygon('17,97 89,97 95,120 12,120', { fill: KEY_BODY, stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round' }, 'kbDeck'),
+        polygon('13,118.2 94,118.2 95,120.8 12,120.8', { fill: p.accentHi, opacity: 0.92 }, 'kbRgb'),
+        ...(lod === 'micro'
+          ? [
+              rect(20, 100.5, 66, 3.2, { rx: 1, fill: KEY_CAP }, 'km0'),
+              rect(18, 105.5, 70, 3.2, { rx: 1, fill: KEY_CAP_HI }, 'km1'),
+              rect(33, 111.0, 40, 3.8, { rx: 1, fill: KEY_CAP_HI }, 'km2')
+            ]
+          : [
+              path(KEY_ROW1_D, { fill: KEY_CAP, ...keyStroke }, 'kr1'),
+              rect(19.5, 99.6, 4.9, 3.2, { rx: 0.8, fill: p.accent, ...keyStroke }, 'kEsc'),
+              path(KEY_ROW2_D, { fill: KEY_CAP, ...keyStroke }, 'kr2'),
+              rect(82.0, 104.2, 5.2, 3.2, { rx: 0.8, fill: p.accent, ...keyStroke }, 'kEnt'),
+              path(KEY_ROW3_D, { fill: KEY_CAP, ...keyStroke }, 'kr3'),
+              rect(15.5, 113.4, 8.0, 3.5, { rx: 0.8, fill: KEY_CAP, ...keyStroke }, 'ksL1'),
+              rect(25.0, 113.4, 7.5, 3.5, { rx: 0.8, fill: KEY_CAP, ...keyStroke }, 'ksL2'),
+              rect(34.2, 113.4, 37.6, 3.6, { rx: 1.0, fill: KEY_CAP_HI, ...keyStroke }, 'ksSp'),
+              rect(73.4, 113.4, 7.5, 3.5, { rx: 0.8, fill: KEY_CAP, ...keyStroke }, 'ksR1'),
+              rect(82.4, 113.4, 8.5, 3.5, { rx: 0.8, fill: p.jewel, opacity: 0.9, ...keyStroke }, 'ksR2')
+            ]),
+        ellipse(108.5, 109.5, 7.5, 9.2, { fill: KEY_BODY, stroke: INK, strokeWidth: 1.9, transform: 'rotate(-8 108.5 109.5)' }, 'ms0'),
+        line(101.5, 107.5, 115.2, 106.2, { stroke: INK, strokeWidth: 1.2 }, 'ms1'),
+        rect(106.8, 102.5, 2.4, 4.2, { rx: 1.2, fill: p.accentHi, transform: 'rotate(-8 108.0 104.6)' }, 'ms2')
+      ],
+      'keyboard-fg'
+    )
+
+    const keySparks = g(
+      { 'data-ms-layer': 'key-sparks', style: stateKey === 'writing' ? { opacity: 0.92 } : { opacity: 0 } },
+      [
+        line(37, 98, 34, 94, { stroke: p.jewel, strokeWidth: 1.6, strokeLinecap: 'round' }, 'kp0'),
+        line(43, 97, 44, 93, { stroke: p.accentHi, strokeWidth: 1.6, strokeLinecap: 'round' }, 'kp1'),
+        line(72, 97, 74, 93, { stroke: p.jewel, strokeWidth: 1.6, strokeLinecap: 'round' }, 'kp2'),
+        circle(67, 95, 1.3, { fill: WHITE_WARM }, 'kp3')
+      ],
+      'key-sparks'
+    )
+
+    const screenGlow = g(
+      { 'data-ms-layer': 'screen-glow', 'data-px-layer': 'screen-glow' },
+      [
+        polygon('40,32 66,26 64,84 42.5,73', { fill: p.accentGlow, opacity: 0.24 }, 'sg0'),
+        polygon('8,36 40,32 42.5,73 10.5,77', { fill: p.accentHi, opacity: 0.08 }, 'sg1')
+      ],
+      'screen-glow'
+    )
+
+    return h(
+      'svg',
+      {
+        ref: svgRef || undefined,
+        viewBox: MASCOT_VIEWBOX,
+        width: '100%',
+        height: '100%',
+        shapeRendering: 'geometricPrecision',
+        className,
+        'data-ms-role': norm,
+        'data-ms-hair': meta.hairstyle,
+        'data-ms-wardrobe': meta.wardrobe,
+        'data-ms-acc': meta.accessory,
+        'data-ms-state': stateKey,
+        'data-ms-idle': stateKey === 'standby' ? iv : undefined,
+        'data-ms-lod': lod,
+        'aria-hidden': 'true'
+      },
+      [
+        defs,
+        backdrop,
+        monitorAndDesk,
+        bodyRig,
+        keyboardFg,
+        renderHandsRig(stateKey, iv, p, meta.wardrobe),
+        keySparks,
+        screenGlow,
+        renderFxLayer(stateKey, iv, p)
+      ],
+      'svg'
+    )
+  }
+}
+
+// ── React Adapter Factory (drop-in for packages/desktop/plugin.js!) ─────────
+
+export function createReactMascotGlyph({ jsx, jsxs, useId, memo }) {
+  const reactH = (tag, props, children, key) => {
+    const cleanProps = {}
+    if (props) {
+      for (const k in props) {
+        if (props[k] !== undefined) cleanProps[k] = props[k]
+      }
+    }
+    if (Array.isArray(children)) {
+      const flat = children.filter(Boolean)
+      if (flat.length > 1) return jsxs(tag, { ...cleanProps, children: flat }, key)
+      if (flat.length === 1) return jsx(tag, { ...cleanProps, children: flat[0] }, key)
+      return jsx(tag, cleanProps, key)
+    }
+    if (children != null) return jsx(tag, { ...cleanProps, children }, key)
+    return jsx(tag, cleanProps, key)
+  }
+  const renderSvg = makeBuilder(reactH)
+  return memo(function RoleAvatarGlyph({
+    role = 'coder',
+    svgRef = null,
+    animState = 'standby',
+    idleVariant = '',
+    seed = '',
+    size = 46,
+    pal = null
+  }) {
+    const uid = useId()
+    return renderSvg({ role, animState, idleVariant, seed, size, pal, uid, svgRef })
+  })
 }
 
 const isRetiredMember = m => {
@@ -1447,44 +3172,361 @@ const splitGoalFallback = goalText => {
   return { title: `${raw.slice(0, idx).trim()}…`, subtitle: raw.slice(idx).trim() }
 }
 
-// ── shared animated pixel-art Hermes mascot avatars ─────────────────────
+// ── shared animated 128x128 cel-shaded Hermes mascot avatars ────────────────
 
-const _pxR = (rs, c, kp = 'r') =>
-  rs.map((r, i) => jsx('rect', { x: r[0], y: r[1], width: r[2], height: r[3], fill: c[r[4]] }, `${kp}${i}`))
-const _pxG = (id, rs, c) => jsx('g', { 'data-px-layer': id, children: _pxR(rs, c, id) }, id)
-const RoleAvatarGlyph = memo(({ role, svgRef, animState = 'idle', pal }) => {
-  const p = pal || getAvatarPalette(role)
-  const st = { thinking: 'sparkle', blocked: 'alert', done: 'check' }[animState]
-  return jsxs('svg', {
-    ref: svgRef,
-    viewBox: MASCOT_VIEWBOX,
-    width: '100%',
-    height: '100%',
-    shapeRendering: 'crispEdges',
-    className: 'hsw-avatar-svg',
-    'aria-hidden': 'true',
-    children: [
-      _pxG('desk-bg', PX_L.desk, p.c),
-      jsxs(
-        'g',
-        {
-          'data-px-layer': 'body-rig',
-          children: [
-            ..._pxR(PX_L.body, p.c, 'b'),
-            _pxG('pose-a', PX_L.pa, p.c),
-            _pxG('pose-b', PX_L.pb, p.c),
-            _pxG('pose-blink', PX_L.pk, p.c),
-            ...(PX_L[role] ? _pxR(PX_L[role], p.c, 'a') : [])
-          ]
-        },
-        'body-rig'
-      ),
-      _pxG('screen-glow', PX_L.glow, p.c),
-      _pxG('face-light', PX_L.face, p.c),
-      st ? _pxG(`fx-${st}`, PX_L[st], PX_SP[st]) : null
-    ]
-  })
-})
+const RoleAvatarGlyph = createReactMascotGlyph({ jsx, jsxs, useId, memo })
+
+// ── Live WAAPI Rig Animator (11 states + 3 cozy standby vignettes!) ─────────
+
+const safeAnimate = (el, keyframes, opts) => {
+  if (!el || typeof el.animate !== 'function') return null
+  try {
+    return el.animate(keyframes, opts)
+  } catch {
+    return null
+  }
+}
+
+export function collectMascotWaapiAnims(svg, { animState = 'standby', idleVariant = 'coffee', seed = '', size = 46 } = {}) {
+  if (!svg || typeof svg.querySelector !== 'function') return []
+  const layer = name => svg.querySelector(`[data-ms-layer="${name}"]`)
+  const body = layer('body-rig')
+  const head = layer('head-rig')
+  const hairBack = layer('hair-back')
+  const iris = layer('iris-group')
+  const blink = layer('eyes-blink')
+  const poseA = layer('pose-a')
+  const poseB = layer('pose-b')
+  const poseAct = layer('pose-action')
+  const glow = layer('screen-glow')
+  const faceLight = layer('face-light')
+  const sparks = layer('key-sparks')
+  const fx = layer('fx-layer')
+  const h = hashSeed(seed || animState)
+  const allowMotion = size >= 22
+  const anims = []
+  const push = a => {
+    if (a) anims.push(a)
+  }
+
+  const hasOpenEyes = animState !== 'done' && !(animState === 'standby' && idleVariant === 'music')
+  if (hasOpenEyes && blink) {
+    const dBlink = -(h % 4400)
+    push(
+      safeAnimate(
+        blink,
+        [
+          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.91, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.945, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.968, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.992, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 1 }
+        ],
+        { duration: 4400, iterations: Infinity, delay: dBlink }
+      )
+    )
+  }
+
+  if (allowMotion && hairBack) {
+    const dur = animState === 'writing' || animState === 'done' ? 1400 : 3200
+    const amp = animState === 'writing' ? 1.8 : animState === 'standby' && idleVariant === 'music' ? 2.8 : 1.1
+    push(
+      safeAnimate(
+        hairBack,
+        [
+          { transform: 'rotate(0deg)', offset: 0, easing: 'ease-in-out' },
+          { transform: `rotate(${amp}deg)`, offset: 0.5, easing: 'ease-in-out' },
+          { transform: 'rotate(0deg)', offset: 1 }
+        ],
+        { duration: dur, iterations: Infinity, delay: -(h % dur) }
+      )
+    )
+  }
+
+  if (animState === 'writing') {
+    const d2 = -(h % 340)
+    push(
+      safeAnimate(
+        poseA,
+        [
+          { opacity: 1, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.5, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 1 }
+        ],
+        { duration: 340, iterations: Infinity, delay: d2 }
+      )
+    )
+    push(
+      safeAnimate(
+        poseB,
+        [
+          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.5, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 1 }
+        ],
+        { duration: 340, iterations: Infinity, delay: d2 }
+      )
+    )
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          body,
+          [
+            { transform: 'translate3d(0,0,0)', offset: 0, easing: 'ease-out' },
+            { transform: 'translate3d(0,1.2px,0)', offset: 0.25, easing: 'ease-in-out' },
+            { transform: 'translate3d(0,-0.6px,0)', offset: 0.5, easing: 'ease-out' },
+            { transform: 'translate3d(0,1.0px,0)', offset: 0.75, easing: 'ease-in-out' },
+            { transform: 'translate3d(0,0,0)', offset: 1 }
+          ],
+          { duration: 680, iterations: Infinity, delay: -(h % 680) }
+        )
+      )
+      push(
+        safeAnimate(
+          sparks,
+          [
+            { opacity: 0.2, transform: 'translate3d(0,1.5px,0) scale(0.85)', offset: 0 },
+            { opacity: 1.0, transform: 'translate3d(0,-2px,0) scale(1.08)', offset: 0.45 },
+            { opacity: 0.15, transform: 'translate3d(0,1px,0) scale(0.8)', offset: 1 }
+          ],
+          { duration: 520, iterations: Infinity, delay: -(h % 520) }
+        )
+      )
+    }
+    push(
+      safeAnimate(
+        glow,
+        [{ opacity: 0.72 }, { opacity: 1.0 }, { opacity: 0.78 }, { opacity: 0.96 }, { opacity: 0.72 }],
+        { duration: 1100, iterations: Infinity }
+      )
+    )
+  } else if (animState === 'thinking') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          head,
+          [
+            { transform: 'rotate(0deg) translate3d(0,0,0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'rotate(2.4deg) translate3d(0.6px,-0.9px,0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'rotate(0deg) translate3d(0,0,0)', offset: 1 }
+          ],
+          { duration: 2400, iterations: Infinity, delay: -(h % 2400) }
+        )
+      )
+      push(
+        safeAnimate(
+          fx,
+          [
+            { opacity: 0.5, transform: 'translate3d(0,1.5px,0) scale(0.88)', offset: 0, easing: 'ease-in-out' },
+            { opacity: 1.0, transform: 'translate3d(0,-2.5px,0) scale(1.08)', offset: 0.5, easing: 'ease-in-out' },
+            { opacity: 0.5, transform: 'translate3d(0,1.5px,0) scale(0.88)', offset: 1 }
+          ],
+          { duration: 1600, iterations: Infinity }
+        )
+      )
+    }
+  } else if (animState === 'reading' || animState === 'searching') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          iris,
+          [
+            { transform: 'translate(-1.5px,-0.4px)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate(-0.3px,-0.4px)', offset: 0.45, easing: 'ease-in-out' },
+            { transform: 'translate(-1.5px,0.4px)', offset: 0.55, easing: 'ease-in-out' },
+            { transform: 'translate(-0.4px,0.4px)', offset: 0.92, easing: 'ease-in-out' },
+            { transform: 'translate(-1.5px,-0.4px)', offset: 1 }
+          ],
+          { duration: animState === 'searching' ? 1400 : 2100, iterations: Infinity }
+        )
+      )
+      push(
+        safeAnimate(
+          head,
+          [
+            { transform: 'translate3d(-1.0px,0.6px,0) rotate(-1.5deg)' },
+            { transform: 'translate3d(-1.8px,1.0px,0) rotate(-2.2deg)' },
+            { transform: 'translate3d(-1.0px,0.6px,0) rotate(-1.5deg)' }
+          ],
+          { duration: 2200, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  } else if (animState === 'running') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          head,
+          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,1.0px,0) rotate(-1.2deg)' }, { transform: 'translate3d(0,0,0)' }],
+          { duration: 1300, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+    push(safeAnimate(glow, [{ opacity: 0.65 }, { opacity: 1 }, { opacity: 0.65 }], { duration: 900, iterations: Infinity }))
+  } else if (animState === 'waiting_tool' || (animState === 'standby' && idleVariant === 'coffee')) {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          body,
+          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,-1.1px,0)' }, { transform: 'translate3d(0,0,0)' }],
+          { duration: 3600, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+      push(
+        safeAnimate(
+          poseAct,
+          [
+            { transform: 'translate3d(0,0,0)', offset: 0 },
+            { transform: 'translate3d(0,-2.4px,0) rotate(-1.8deg)', offset: 0.32 },
+            { transform: 'translate3d(0,-2.4px,0) rotate(-1.8deg)', offset: 0.50 },
+            { transform: 'translate3d(0,0,0)', offset: 0.78 },
+            { transform: 'translate3d(0,0,0)', offset: 1 }
+          ],
+          { duration: 4200, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  } else if (animState === 'standby' && idleVariant === 'phone') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          body,
+          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,-0.9px,0)' }, { transform: 'translate3d(0,0,0)' }],
+          { duration: 3800, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+      push(
+        safeAnimate(
+          head,
+          [{ transform: 'rotate(-1.2deg)' }, { transform: 'rotate(0.6deg)' }, { transform: 'rotate(-1.2deg)' }],
+          { duration: 3200, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  } else if (animState === 'standby' && idleVariant === 'music') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          head,
+          [
+            { transform: 'rotate(-2.4deg) translate3d(0,0,0)' },
+            { transform: 'rotate(2.4deg) translate3d(0,1.6px,0)' },
+            { transform: 'rotate(-2.4deg) translate3d(0,0,0)' }
+          ],
+          { duration: 1120, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+      push(
+        safeAnimate(
+          fx,
+          [
+            { opacity: 0.65, transform: 'translate3d(0,2px,0)' },
+            { opacity: 1.0, transform: 'translate3d(1.5px,-3.5px,0)' },
+            { opacity: 0.65, transform: 'translate3d(0,2px,0)' }
+          ],
+          { duration: 1500, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  } else if (animState === 'coordinating') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          poseAct,
+          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(1.2px,-1.8px,0)' }, { transform: 'translate3d(0,0,0)' }],
+          { duration: 1200, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+      push(
+        safeAnimate(
+          fx,
+          [
+            { opacity: 0.35, transform: 'translate3d(-3px,3px,0) scale(0.86)' },
+            { opacity: 1.0, transform: 'translate3d(2px,-2px,0) scale(1.06)' },
+            { opacity: 0.35, transform: 'translate3d(-3px,3px,0) scale(0.86)' }
+          ],
+          { duration: 1400, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  } else if (animState === 'reviewing') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          poseAct,
+          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(-1.4px,-1.8px,0)' }, { transform: 'translate3d(0,0,0)' }],
+          { duration: 2100, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  } else if (animState === 'done') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          body,
+          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,-1.8px,0)' }, { transform: 'translate3d(0,0,0)' }],
+          { duration: 1900, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+      push(
+        safeAnimate(
+          fx,
+          [{ opacity: 0.78, transform: 'scale(0.94)' }, { opacity: 1.0, transform: 'scale(1.08)' }, { opacity: 0.78, transform: 'scale(0.94)' }],
+          { duration: 1800, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  } else if (animState === 'blocked') {
+    if (allowMotion) {
+      push(
+        safeAnimate(
+          body,
+          [
+            { transform: 'translate3d(0,0,0)', offset: 0 },
+            { transform: 'translate3d(-1.4px,0,0)', offset: 0.08 },
+            { transform: 'translate3d(1.4px,0,0)', offset: 0.16 },
+            { transform: 'translate3d(0,0,0)', offset: 0.24 },
+            { transform: 'translate3d(0,0,0)', offset: 1 }
+          ],
+          { duration: 2200, iterations: Infinity }
+        )
+      )
+      push(
+        safeAnimate(
+          fx,
+          [{ opacity: 0.55, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1.1)' }, { opacity: 0.55, transform: 'scale(0.92)' }],
+          { duration: 1300, iterations: Infinity, easing: 'ease-in-out' }
+        )
+      )
+    }
+  }
+
+  if (faceLight) {
+    push(
+      safeAnimate(
+        faceLight,
+        [{ opacity: 0.55 }, { opacity: 0.95 }, { opacity: 0.55 }],
+        { duration: animState === 'writing' ? 950 : 2800, iterations: Infinity, easing: 'ease-in-out' }
+      )
+    )
+  }
+
+  return anims
+}
+
+export function attachMascotWaapi(svg, opts = {}) {
+  const anims = collectMascotWaapiAnims(svg, opts)
+  return () => {
+    for (const a of anims) {
+      try {
+        a.cancel()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 
 const _avTracked = new Map()
 let _avIo = null
@@ -1553,352 +3595,63 @@ const disposeAvatarFx = () => {
   }
 }
 
-const hashAvSeed = str => {
-  const s = String(str || 'hermes')
-  let h = 2166136261
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i)
-    h = Math.imul(h, 16777619)
-  }
-  return h >>> 0
-}
-
-const resolveAvatarAnimState = ({ state = '', phase = '', activityKind = '', retired = false } = {}) => {
-  if (retired) return 'done'
-  const st = String(state || '').toLowerCase()
-  const ph = String(phase || '').toLowerCase()
-  const ak = String(activityKind || '').toLowerCase()
-  if (['done', 'retired', 'departed', 'closed'].includes(st)) return 'done'
-  if (['blocked', 'failed', 'error', 'waiting_escalation', 'attention'].includes(st)) return 'blocked'
-  if (ph === 'thinking' || ph === 'reasoning' || ak === 'think' || st === 'review') return 'thinking'
-  if (
-    ['tool_running', 'streaming', 'awaiting_tool'].includes(ph) ||
-    ['active', 'working'].includes(st) ||
-    Boolean(ak)
-  ) {
-    return 'working'
-  }
-  return 'idle'
-}
-
-const safeWaapi = (el, keyframes, opts) => {
-  if (!el || typeof el.animate !== 'function') return null
-  try {
-    return el.animate(keyframes, opts)
-  } catch {
-    return null
-  }
-}
-
-function usePixelAvatarWaapi(wrapRef, svgRef, auraRef, { animState, size = 28, animated = true, seed = '' }) {
+function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant, size = 46, animated = true, seed = '' }) {
   const fxMode = useFxMode()
-  const prevStateRef = useRef(animState)
 
   useEffect(() => {
-    const prevState = prevStateRef.current
-    prevStateRef.current = animState
     const wrap = wrapRef.current
     const svg = svgRef.current
     const aura = auraRef.current
-    if (!wrap || !svg || !animated || fxMode === 'lite' || typeof window === 'undefined') return undefined
-
-    const layer = name => svg.querySelector(`[data-px-layer="${name}"]`)
-    const body = layer('body-rig')
-    const poseA = layer('pose-a')
-    const poseB = layer('pose-b')
-    const blink = layer('pose-blink')
-    const glow = layer('screen-glow')
-    const face = layer('face-light')
-    const sparkle = layer('fx-sparkle')
-    const alertFx = layer('fx-alert')
-    const checkFx = layer('fx-check')
-
-    const anims = []
-    const push = a => {
-      if (a) anims.push(a)
+    if (!wrap || !svg || !animated || fxMode === 'lite' || typeof window === 'undefined') {
+      return undefined
     }
-    const h = hashAvSeed(seed)
-    const allowMotion = size >= 22
 
-    if (animState === 'working') {
-      const d2 = -(h % 380)
-      const d4 = -(h % 760)
-      const dGlow = -(h % 1140)
-      push(
-        safeWaapi(
-          poseA,
-          [
-            { opacity: 1, offset: 0, easing: 'steps(1, end)' },
-            { opacity: 0, offset: 0.5, easing: 'steps(1, end)' },
-            { opacity: 1, offset: 1 }
-          ],
-          { duration: 380, iterations: Infinity, delay: d2 }
-        )
-      )
-      push(
-        safeWaapi(
-          poseB,
-          [
-            { opacity: 0, offset: 0, easing: 'steps(1, end)' },
-            { opacity: 1, offset: 0.5, easing: 'steps(1, end)' },
-            { opacity: 0, offset: 1 }
-          ],
-          { duration: 380, iterations: Infinity, delay: d2 }
-        )
-      )
-      if (allowMotion) {
-        push(
-          safeWaapi(
-            body,
-            [
-              { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-out' },
-              { transform: 'translate3d(0, 0.55px, 0)', offset: 0.22, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, -0.25px, 0)', offset: 0.5, easing: 'ease-out' },
-              { transform: 'translate3d(0, 0.45px, 0)', offset: 0.74, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, 0, 0)', offset: 1 }
-            ],
-            { duration: 760, iterations: Infinity, delay: d4 }
-          )
-        )
-      }
-      push(
-        safeWaapi(
-          glow,
-          [
-            { opacity: 0.76, offset: 0, easing: 'ease-in-out' },
-            { opacity: 1.0, offset: 0.17, easing: 'ease-in-out' },
-            { opacity: 0.8, offset: 0.36, easing: 'ease-in-out' },
-            { opacity: 0.97, offset: 0.54, easing: 'ease-in-out' },
-            { opacity: 0.74, offset: 0.71, easing: 'ease-in-out' },
-            { opacity: 0.94, offset: 0.86, easing: 'ease-in-out' },
-            { opacity: 0.76, offset: 1 }
-          ],
-          { duration: 1140, iterations: Infinity, delay: dGlow }
-        )
-      )
-      push(
-        safeWaapi(
-          face,
-          [
-            { opacity: 0.48, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.88, offset: 0.19, easing: 'ease-in-out' },
-            { opacity: 0.56, offset: 0.39, easing: 'ease-in-out' },
-            { opacity: 0.84, offset: 0.56, easing: 'ease-in-out' },
-            { opacity: 0.44, offset: 0.73, easing: 'ease-in-out' },
-            { opacity: 0.78, offset: 0.88, easing: 'ease-in-out' },
-            { opacity: 0.48, offset: 1 }
-          ],
-          { duration: 1140, iterations: Infinity, delay: dGlow }
-        )
-      )
-      push(
-        safeWaapi(
+    const anims = collectMascotWaapiAnims(svg, { animState, idleVariant, seed, size })
+    const h = hashSeed(seed || animState)
+    if (aura) {
+      let auraAnim = null
+      if (animState === 'writing' || animState === 'running' || animState === 'coordinating') {
+        auraAnim = safeAnimate(
           aura,
           [
-            { opacity: 0.42, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.74, offset: 0.25, easing: 'ease-in-out' },
-            { opacity: 0.5, offset: 0.55, easing: 'ease-in-out' },
-            { opacity: 0.78, offset: 0.8, easing: 'ease-in-out' },
-            { opacity: 0.42, offset: 1 }
+            { opacity: 0.44, offset: 0, easing: 'ease-in-out' },
+            { opacity: 0.78, offset: 0.5, easing: 'ease-in-out' },
+            { opacity: 0.44, offset: 1 }
           ],
-          { duration: 1140, iterations: Infinity, delay: dGlow }
+          { duration: 1200, iterations: Infinity, delay: -(h % 1200) }
         )
-      )
-    } else if (animState === 'thinking') {
-      const dT = -(h % 1800)
-      const dS = -(h % 1450)
-      if (allowMotion) {
-        push(
-          safeWaapi(
-            body,
-            [
-              { transform: 'translate3d(0, 0, 0) scale(1)', offset: 0, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, -0.45px, 0) scale(1.018)', offset: 0.5, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, 0, 0) scale(1)', offset: 1 }
-            ],
-            { duration: 1800, iterations: Infinity, delay: dT }
-          )
-        )
-      }
-      push(
-        safeWaapi(
-          glow,
-          [
-            { opacity: 0.45, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.92, offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.45, offset: 1 }
-          ],
-          { duration: 1800, iterations: Infinity, delay: dT }
-        )
-      )
-      push(
-        safeWaapi(
-          face,
-          [
-            { opacity: 0.28, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.72, offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.28, offset: 1 }
-          ],
-          { duration: 1800, iterations: Infinity, delay: dT }
-        )
-      )
-      push(
-        safeWaapi(
-          sparkle,
-          [
-            { opacity: 0.22, transform: 'translate3d(0, 0.4px, 0) scale(0.78)', offset: 0, easing: 'ease-out' },
-            { opacity: 1.0, transform: 'translate3d(0, -0.6px, 0) scale(1.12)', offset: 0.38, easing: 'ease-in-out' },
-            { opacity: 0.45, transform: 'translate3d(0, -0.2px, 0) scale(0.9)', offset: 0.68, easing: 'ease-in-out' },
-            { opacity: 0.92, transform: 'translate3d(0, -0.5px, 0) scale(1.06)', offset: 0.84, easing: 'ease-in' },
-            { opacity: 0.22, transform: 'translate3d(0, 0.4px, 0) scale(0.78)', offset: 1 }
-          ],
-          { duration: 1450, iterations: Infinity, delay: dS }
-        )
-      )
-      push(
-        safeWaapi(
+      } else if (animState === 'thinking' || animState === 'reading' || animState === 'searching' || animState === 'reviewing') {
+        auraAnim = safeAnimate(
           aura,
           [
-            { opacity: 0.3, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.68, offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.3, offset: 1 }
+            { opacity: 0.30, offset: 0, easing: 'ease-in-out' },
+            { opacity: 0.66, offset: 0.5, easing: 'ease-in-out' },
+            { opacity: 0.30, offset: 1 }
           ],
-          { duration: 1800, iterations: Infinity, delay: dT }
+          { duration: 1850, iterations: Infinity, delay: -(h % 1850) }
         )
-      )
-    } else if (animState === 'idle') {
-      const dB = -(h % 3600)
-      const dBlink = -(h % 4600)
-      if (allowMotion) {
-        push(
-          safeWaapi(
-            body,
-            [
-              { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, -0.45px, 0)', offset: 0.5, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, 0, 0)', offset: 1 }
-            ],
-            { duration: 3600, iterations: Infinity, delay: dB }
-          )
-        )
-      }
-      push(
-        safeWaapi(
-          blink,
-          [
-            { opacity: 0, offset: 0, easing: 'steps(1, end)' },
-            { opacity: 1, offset: 0.93, easing: 'steps(1, end)' },
-            { opacity: 0, offset: 0.965, easing: 'steps(1, end)' },
-            { opacity: 0, offset: 1 }
-          ],
-          { duration: 4600, iterations: Infinity, delay: dBlink }
-        )
-      )
-      push(
-        safeWaapi(
-          glow,
-          [
-            { opacity: 0.24, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.38, offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.24, offset: 1 }
-          ],
-          { duration: 3600, iterations: Infinity, delay: dB }
-        )
-      )
-      push(
-        safeWaapi(
-          face,
-          [
-            { opacity: 0.12, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.22, offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.12, offset: 1 }
-          ],
-          { duration: 3600, iterations: Infinity, delay: dB }
-        )
-      )
-      push(
-        safeWaapi(
+      } else if (animState === 'blocked') {
+        auraAnim = safeAnimate(
           aura,
           [
-            { opacity: 0.12, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.22, offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.12, offset: 1 }
+            { opacity: 0.34, transform: 'scale(0.96)', offset: 0, easing: 'ease-in-out' },
+            { opacity: 0.88, transform: 'scale(1.04)', offset: 0.48, easing: 'ease-in-out' },
+            { opacity: 0.34, transform: 'scale(0.96)', offset: 1 }
           ],
-          { duration: 3600, iterations: Infinity, delay: dB }
+          { duration: 1300, iterations: Infinity, delay: -(h % 1300) }
         )
-      )
-    } else if (animState === 'blocked') {
-      const dA = -(h % 1350)
-      if (allowMotion) {
-        push(
-          safeWaapi(
-            body,
-            [
-              { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
-              { transform: 'translate3d(-0.45px, 0, 0)', offset: 0.06, easing: 'ease-in-out' },
-              { transform: 'translate3d(0.45px, 0, 0)', offset: 0.12, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, 0, 0)', offset: 0.18 },
-              { transform: 'translate3d(0, 0, 0)', offset: 1 }
-            ],
-            { duration: 2200, iterations: Infinity, delay: -(h % 2200) }
-          )
-        )
-      }
-      push(
-        safeWaapi(
-          glow,
-          [
-            { opacity: 0.32, offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.54, offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.32, offset: 1 }
-          ],
-          { duration: 1350, iterations: Infinity, delay: dA }
-        )
-      )
-      push(
-        safeWaapi(
-          alertFx,
-          [
-            { opacity: 0.45, transform: 'scale(0.9)', offset: 0, easing: 'ease-in-out' },
-            { opacity: 1.0, transform: 'scale(1.1)', offset: 0.45, easing: 'ease-in-out' },
-            { opacity: 0.45, transform: 'scale(0.9)', offset: 1 }
-          ],
-          { duration: 1350, iterations: Infinity, delay: dA }
-        )
-      )
-      push(
-        safeWaapi(
+      } else if (animState === 'standby' || animState === 'waiting_tool') {
+        auraAnim = safeAnimate(
           aura,
           [
-            { opacity: 0.3, transform: 'scale(0.96)', offset: 0, easing: 'ease-in-out' },
-            { opacity: 0.88, transform: 'scale(1.04)', offset: 0.45, easing: 'ease-in-out' },
-            { opacity: 0.3, transform: 'scale(0.96)', offset: 1 }
+            { opacity: 0.14, offset: 0, easing: 'ease-in-out' },
+            { opacity: 0.28, offset: 0.5, easing: 'ease-in-out' },
+            { opacity: 0.14, offset: 1 }
           ],
-          { duration: 1350, iterations: Infinity, delay: dA }
+          { duration: 3600, iterations: Infinity, delay: -(h % 3600) }
         )
-      )
-    } else if (animState === 'done' && prevState !== 'done') {
-      push(
-        safeWaapi(
-          checkFx,
-          [
-            { opacity: 0, transform: 'scale(0.68)', offset: 0, easing: 'cubic-bezier(0.22, 1.28, 0.36, 1)' },
-            { opacity: 1, transform: 'scale(1.06)', offset: 0.65, easing: 'ease-out' },
-            { opacity: 0.9, transform: 'scale(1)', offset: 1 }
-          ],
-          { duration: 480, iterations: 1, fill: 'forwards' }
-        )
-      )
-      push(
-        safeWaapi(
-          glow,
-          [
-            { opacity: 0.62, offset: 0 },
-            { opacity: 0.22, offset: 1 }
-          ],
-          { duration: 420, iterations: 1, easing: 'ease-out', fill: 'forwards' }
-        )
-      )
+      }
+      if (auraAnim) anims.push(auraAnim)
     }
 
     if (!anims.length) return undefined
@@ -1925,7 +3678,7 @@ function usePixelAvatarWaapi(wrapRef, svgRef, auraRef, { animState, size = 28, a
         }
       }
     }
-  }, [animState, size, animated, fxMode, seed, wrapRef, svgRef, auraRef])
+  }, [animState, idleVariant, size, animated, fxMode, seed, wrapRef, svgRef, auraRef])
 }
 
 export const RoleAvatar = memo(function RoleAvatar({
@@ -1935,30 +3688,72 @@ export const RoleAvatar = memo(function RoleAvatar({
   state = '',
   phase = '',
   activityKind = '',
+  idleVariant = '',
   seed = '',
   animated,
-  className = ''
+  className = '',
+  inspectData = null,
+  onInspect = null,
+  inspectLabel = ''
 }) {
   const norm = normalizeAvatarRole(role)
   const pal = getAvatarPalette(norm)
   const animState = resolveAvatarAnimState({ state, phase, activityKind, retired })
+  const resolvedSeed = seed || `${norm}:${size}`
+  const resolvedIdle = resolveIdleVariant(resolvedSeed, norm, idleVariant)
   const fxMode = useFxMode()
-  const isAnimated = animated !== undefined ? Boolean(animated) : Boolean(state || phase || activityKind || retired)
-  const isLive = isAnimated && fxMode !== 'lite' && animState !== 'done'
+  const isAnimated = animated !== undefined ? Boolean(animated) : true
+  const isLive = isAnimated && fxMode !== 'lite' && !retired
   const wrapRef = useRef(null)
   const svgRef = useRef(null)
   const auraRef = useRef(null)
-  usePixelAvatarWaapi(wrapRef, svgRef, auraRef, {
+  const interactive = Boolean(onInspect || inspectData)
+
+  useMascotAvatarWaapi(wrapRef, svgRef, auraRef, {
     animState,
+    idleVariant: resolvedIdle,
     size,
     animated: isAnimated,
-    seed: seed || `${norm}:${size}`
+    seed: resolvedSeed
   })
+
+  const triggerInspect = e => {
+    if (!interactive) return
+    e.stopPropagation()
+    if (typeof onInspect === 'function') {
+      onInspect()
+    } else if (inspectData) {
+      openMascotInspector({
+        ...inspectData,
+        role: norm,
+        seed: resolvedSeed,
+        idleVariant: resolvedIdle,
+        animState
+      })
+    }
+  }
+
   return jsxs('span', {
     ref: wrapRef,
-    className: cn('hsw-avatar', `is-${norm}`, retired && 'is-retired', className),
+    role: interactive ? 'button' : undefined,
+    tabIndex: interactive ? 0 : undefined,
+    className: cn('hsw-avatar', `is-${norm}`, retired && 'is-retired', interactive && 'is-inspectable', className),
+    'data-av-role': norm,
     'data-av-state': animState,
+    'data-av-idle': animState === 'standby' ? resolvedIdle : undefined,
     'data-av-live': isLive ? '1' : '0',
+    title: interactive ? inspectLabel || undefined : undefined,
+    'aria-label': interactive ? inspectLabel || `Inspect ${norm} mascot` : undefined,
+    'aria-hidden': interactive ? undefined : 'true',
+    onClick: interactive ? triggerInspect : undefined,
+    onKeyDown: interactive
+      ? e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            triggerInspect(e)
+          }
+        }
+      : undefined,
     style: {
       width: `${size}px`,
       height: `${size}px`,
@@ -1967,10 +3762,21 @@ export const RoleAvatar = memo(function RoleAvatar({
       backgroundColor: pal.bg,
       borderColor: animState === 'blocked' ? undefined : pal.bd
     },
-    'aria-hidden': 'true',
     children: [
       jsx('span', { ref: auraRef, className: 'hsw-av-aura' }, 'aura'),
-      jsx(RoleAvatarGlyph, { role: norm, svgRef, animState, pal }, 'glyph')
+      jsx(
+        RoleAvatarGlyph,
+        {
+          role: norm,
+          svgRef,
+          animState,
+          idleVariant: resolvedIdle,
+          seed: resolvedSeed,
+          size,
+          pal
+        },
+        'glyph'
+      )
     ]
   })
 })
@@ -2166,28 +3972,41 @@ const decodeBase64ToBlobUrl = (b64, mime) => {
   }
 }
 
-function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
+function resolveFallbackViewer(explicitViewer = '') {
+  const v = String(explicitViewer || '').trim()
+  if (v) return v
+  for (const b of mountedSessions.values()) {
+    if (b && b.viewer) return String(b.viewer)
+  }
+  return ''
+}
+
+function useAttachmentContent(ctx, scopeId, att, shouldLoad, viewer = '', storedSession = '') {
   const isImage = isRasterImageAttachment(att)
   const inlineText = typeof (att && (att.text ?? att.body)) === 'string' ? String(att.text ?? att.body) : ''
   const inlineB64 = att && typeof att.data_b64 === 'string' ? att.data_b64 : ''
   const sha = String((att && att.sha256) || '').trim()
   const artId = String((att && (att.artifact_id || att.id)) || '').trim()
-  const attName = String((att && (att.name || att.path)) || '')
   const attMime = String((att && (att.mime || att.mime_type)) || '')
+  const attTruncated = Boolean(att && att.truncated)
+  const effViewer = resolveFallbackViewer(viewer)
+  const effStored = resolveStoredSessionForViewer(effViewer, storedSession)
   const restFn = ctx && typeof ctx.rest === 'function' ? ctx.rest : null
+  const initAnnRef = useRef([])
+  initAnnRef.current = Array.isArray(att && att.annotations) ? att.annotations : []
 
   const [state, setState] = useState(() => ({
     loading: false,
     error: '',
     text: inlineText,
     blobUrl: '',
-    annotations: Array.isArray(att && att.annotations) ? att.annotations : []
+    annotations: initAnnRef.current
   }))
 
   useEffect(() => {
     let cancelled = false
     let activeBlobUrl = ''
-    const initAnnotations = Array.isArray(att && att.annotations) ? att.annotations : []
+    const initAnnotations = initAnnRef.current
 
     const commitBlob = b64 => {
       const url = decodeBase64ToBlobUrl(b64, attMime)
@@ -2211,7 +4030,7 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
       }
     }
 
-    if (!isImage && inlineText && (!artId || !shouldLoad || initAnnotations.length > 0)) {
+    if (!isImage && inlineText && !attTruncated && (!artId || !shouldLoad || initAnnotations.length > 0)) {
       setState({ loading: false, error: '', text: inlineText, blobUrl: '', annotations: initAnnotations })
       return undefined
     }
@@ -2221,11 +4040,13 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
       return undefined
     }
 
-    setState(prev => ({ ...prev, loading: true, error: '' }))
+    setState(prev => ({ ...prev, loading: true, error: '', blobUrl: '' }))
+    const qsViewer = effViewer ? `&viewer=${encodeURIComponent(effViewer)}` : ''
+    const qsStored = storedSessionQueryParam(effViewer, effStored)
     const qsScope = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
     const urlPath = sha
-      ? `/attachment?sha256=${encodeURIComponent(sha)}${qsScope}`
-      : `/artifact?id=${encodeURIComponent(artId)}${qsScope}`
+      ? `/attachment?sha256=${encodeURIComponent(sha)}${qsViewer}${qsStored}${qsScope}`
+      : `/artifact?id=${encodeURIComponent(artId)}${qsViewer}${qsStored}${qsScope}`
 
     Promise.resolve(restFn(urlPath))
       .then(res => {
@@ -2233,7 +4054,7 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
         if (!res || res.ok === false) {
           setState({
             loading: false,
-            error: inlineText ? '' : String((res && res.error) || 'unavailable'),
+            error: !inlineText || attTruncated ? String((res && res.error) || 'unavailable') : '',
             text: inlineText,
             blobUrl: '',
             annotations: initAnnotations
@@ -2253,7 +4074,7 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
         if (cancelled) return
         setState({
           loading: false,
-          error: inlineText ? '' : String((err && err.message) || 'unavailable'),
+          error: !inlineText || attTruncated ? String((err && err.message) || 'unavailable') : '',
           text: inlineText,
           blobUrl: '',
           annotations: initAnnotations
@@ -2266,22 +4087,22 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
         URL.revokeObjectURL(activeBlobUrl)
       }
     }
-  }, [shouldLoad, isImage, inlineText, inlineB64, sha, artId, attName, attMime, scopeId, restFn, att])
+  }, [shouldLoad, isImage, inlineText, inlineB64, sha, artId, attMime, attTruncated, scopeId, effViewer, effStored, restFn])
 
   return state
 }
 
-const AttachmentThumb = memo(function AttachmentThumb({ t, ctx, scopeId, att }) {
+const AttachmentThumb = memo(function AttachmentThumb({ t, ctx, viewer = '', scopeId, att }) {
   const name = String((att && (att.name || att.caption || att.path)) || t('attachments.image'))
   const bytesTxt = formatBytesShort(att && (att.bytes ?? att.byte_size))
-  const content = useAttachmentContent(ctx, scopeId, att, true)
+  const content = useAttachmentContent(ctx, scopeId, att, true, viewer)
 
   return jsxs('button', {
     type: 'button',
     className: cn('hsw-attach-thumb', content.loading && 'is-loading', content.error && 'is-err'),
     title: att && att.caption ? `${name} — ${att.caption}` : name,
     'aria-label': `${t('attachments.openMedia')}: ${name}`,
-    onClick: () => openLightbox({ att, scopeId }),
+    onClick: () => openLightbox({ att, scopeId, viewer }),
     children: [
       jsx(
         'div',
@@ -2338,12 +4159,13 @@ const FileChip = memo(function FileChip({ t, ctx, scopeId, att, expanded, onTogg
   })
 })
 
-const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, scopeId, att, onClose }) {
-  const content = useAttachmentContent(ctx, scopeId, att, true)
+const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, viewer = '', scopeId, att, onClose }) {
+  const content = useAttachmentContent(ctx, scopeId, att, true, viewer)
   const rawName = String((att && (att.name || att.path)) || t('attachments.file'))
   const name = EVIDENCE_SLUG_RE.test(rawName.trim()) ? humanizeCheckDisplay(att, t).title || rawName : rawName
   const bodyText = content.text || ''
   const isDiff = isDiffAttachment(att, bodyText)
+  const isNote = isNoteFileEntry(att)
 
   return jsxs('div', {
     className: 'hsw-file-preview',
@@ -2396,20 +4218,23 @@ const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, scopeId, att
             'ann'
           )
         : null,
+      content.error && bodyText
+        ? jsx('div', { className: 'hsw-file-preview-warn', role: 'status', children: t('attachments.truncatedWarn') }, 'twarn')
+        : null,
       content.loading
         ? jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.loading') }, 'ld')
-        : content.error
+        : content.error && !bodyText
           ? jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.unavailable') }, 'err')
           : bodyText
             ? isDiff
               ? jsx(InlineDiffBlock, { text: bodyText }, 'diff')
-              : jsx('pre', { className: 'hsw-attach-pre', children: bodyText }, 'pre')
+              : jsx('pre', { className: cn('hsw-attach-pre', isNote && 'is-note'), children: bodyText }, 'pre')
             : jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.emptyPreview') }, 'emp')
     ]
   })
 })
 
-const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, scopeId, attachments, maxInitial = 6 }) {
+const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, viewer = '', scopeId, attachments, maxInitial = 6 }) {
   const list = useMemo(() => (Array.isArray(attachments) ? attachments.filter(Boolean) : []), [attachments])
   const [openKey, setOpenKey] = useState('')
   const [showAll, setShowAll] = useState(false)
@@ -2429,7 +4254,7 @@ const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, scopeId, attachm
             ...shown.map((att, idx) => {
               const key = String(att.sha256 || att.artifact_id || att.id || att.name || idx)
               if (isRasterImageAttachment(att)) {
-                return jsx(AttachmentThumb, { t, ctx, scopeId: att.scope_id || scopeId, att }, key)
+                return jsx(AttachmentThumb, { t, ctx, viewer, scopeId: att.scope_id || scopeId, att }, key)
               }
               return jsx(
                 FileChip,
@@ -2477,6 +4302,7 @@ const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, scopeId, attachm
             {
               t,
               ctx,
+              viewer,
               scopeId: activeEntry.scope_id || scopeId,
               att: activeEntry,
               onClose: () => setOpenKey('')
@@ -2488,12 +4314,13 @@ const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, scopeId, attachm
   })
 })
 
-const MediaLightbox = memo(function MediaLightbox({ t, ctx, fxMode }) {
+const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode }) {
   const item = useSyncExternalStore($lightbox.subscribe, $lightbox.get, $lightbox.get)
   const cardRef = useRef(null)
   const att = item ? item.att : null
   const scopeId = item ? item.scopeId || '' : ''
-  const content = useAttachmentContent(ctx, scopeId, att, Boolean(att))
+  const itemViewer = (item && item.viewer) || viewer || ''
+  const content = useAttachmentContent(ctx, scopeId, att, Boolean(att), itemViewer)
 
   useEffect(() => {
     if (!att || typeof window === 'undefined') return undefined
@@ -2748,6 +4575,697 @@ const LiveElapsedTimer = memo(function LiveElapsedTimer({ startedTs, active = tr
   if (fixedDur <= 0 && startSec <= 0) return null
   return jsx('span', { className: cn('hsw-elapsed', className), children: formatElapsed(elapsed) })
 })
+
+function BadgeIcon({ id }) {
+  const k = String(id || '').toLowerCase()
+  const p = {
+    viewBox: '0 0 12 12',
+    width: 10,
+    height: 10,
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: '1.35',
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    className: 'hsw-badge-ico',
+    'aria-hidden': 'true'
+  }
+  if (k === 'clean_sweep' || k === 'verified_ship') {
+    return jsxs('svg', { ...p, children: [jsx('circle', { cx: '6', cy: '6', r: '4.5' }, 'c'), jsx('path', { d: 'M4 6.1l1.4 1.4 2.7-2.9' }, 'p')] })
+  }
+  if (k === 'zero_error') {
+    return jsxs('svg', { ...p, children: [jsx('path', { d: 'M6 1.5l3.8 1.6v3.2c0 2.1-1.6 3.7-3.8 4.2-2.2-.5-3.8-2.1-3.8-4.2V3.1L6 1.5z' }, 's'), jsx('path', { d: 'M4.4 6l1.1 1.1 2.2-2.2' }, 'k')] })
+  }
+  if (k === 'bug_hunter') {
+    return jsxs('svg', { ...p, children: [jsx('circle', { cx: '6', cy: '6.3', r: '2.6' }, 'b'), jsx('path', { d: 'M4.7 3.7L3.8 2.4M7.3 3.7l.9-1.3M2.2 6.3h1.2M8.6 6.3h1.2M2.7 8.4l1.1-.6M9.3 8.4l-1.1-.6' }, 'l')] })
+  }
+  if (k === 'fast_responder') {
+    return jsx('svg', { ...p, children: jsx('path', { d: 'M6.8 1.4L2.9 6.5h2.9L5.2 10.6 9.1 5.5H6.2l.6-4.1z' }, 'z') })
+  }
+  if (k === 'architect') {
+    return jsxs('svg', { ...p, children: [jsx('path', { d: 'M6 1.6L10.2 4v4L6 10.4 1.8 8V4L6 1.6z' }, 'h'), jsx('path', { d: 'M6 6v4.4M6 6L10.2 4M6 6L1.8 4' }, 'm')] })
+  }
+  if (k === 'deep_researcher') {
+    return jsxs('svg', { ...p, children: [jsx('circle', { cx: '5.2', cy: '5.2', r: '3.1' }, 'c'), jsx('path', { d: 'M7.5 7.5l2.7 2.7' }, 'h')] })
+  }
+  return jsx('svg', { ...p, children: jsx('path', { d: 'M6 1.6l1.3 2.7 3 .4-2.2 2.1.5 3-2.6-1.4-2.6 1.4.5-3-2.2-2.1 3-.4L6 1.6z' }, 'st') })
+}
+
+const BadgeRow = memo(function BadgeRow({ badges, max = 2, showProof = false, className = '' }) {
+  const list = Array.isArray(badges) ? badges.filter(b => b && (b.label || b.id)) : []
+  if (!list.length) return null
+  const shown = max > 0 ? list.slice(0, max) : list
+  const overflow = max > 0 && list.length > max ? list.slice(max) : []
+  return jsxs('div', {
+    className: cn('hsw-badge-row', showProof && 'is-detailed', className),
+    children: [
+      ...shown.map((b, idx) => {
+        const tone = String(b.tone || 'info').toLowerCase()
+        const lbl = String(b.label || friendlyRoleLabel(b.id))
+        const proof = cleanUiText(b.proof || '')
+        if (showProof) {
+          return jsxs(
+            'div',
+            {
+              className: cn('hsw-badge-card', `is-tone-${tone}`),
+              title: proof || lbl,
+              children: [
+                jsxs('span', { className: 'hsw-badge-card-head', children: [jsx(BadgeIcon, { id: b.id }, 'i'), jsx('span', { children: lbl }, 'l')] }, 'h'),
+                proof ? jsx('span', { className: 'hsw-badge-card-proof', children: proof }, 'p') : null
+              ]
+            },
+            `${b.id || idx}`
+          )
+        }
+        return jsxs(
+          'span',
+          {
+            className: cn('hsw-badge-chip', `is-tone-${tone}`),
+            title: proof ? `${lbl} — ${proof}` : lbl,
+            children: [jsx(BadgeIcon, { id: b.id }, 'i'), jsx('span', { className: 'hsw-badge-lbl', children: lbl }, 'l')]
+          },
+          `${b.id || idx}`
+        )
+      }),
+      overflow.length > 0
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-badge-chip is-tone-muted hsw-mono',
+              title: overflow.map(b => `${b.label || friendlyRoleLabel(b.id)}${b.proof ? `: ${b.proof}` : ''}`).join(' · '),
+              children: `+${overflow.length}`
+            },
+            'more'
+          )
+        : null
+    ]
+  })
+})
+
+const MascotActivityBubble = memo(function MascotActivityBubble({
+  t,
+  animState = 'standby',
+  detail = '',
+  toolName = '',
+  idleVariant = '',
+  showOnStandby = false,
+  className = ''
+}) {
+  if (!animState || (animState === 'standby' && !showOnStandby)) return null
+  const isStandby = animState === 'standby'
+  const isBusy = ['thinking', 'writing', 'reading', 'searching', 'running', 'waiting_tool', 'coordinating', 'reviewing'].includes(animState)
+  const fallbackLabel = isStandby
+    ? t(`mascot.idle.${idleVariant || 'coffee'}`)
+    : t(`mascot.state.${animState}`)
+  const text = clipText(detail || toolName || fallbackLabel, 44) || fallbackLabel
+  const glyph =
+    animState === 'done'
+      ? '✓'
+      : animState === 'blocked'
+        ? '!'
+        : isStandby
+          ? idleVariant === 'music'
+            ? '♪'
+            : idleVariant === 'phone'
+              ? '▢'
+              : '☕'
+          : null
+
+  return jsxs('span', {
+    className: cn('hsw-av-bubble', `is-st-${animState}`, className),
+    'data-av-bubble': animState,
+    title: detail || fallbackLabel,
+    children: [
+      glyph
+        ? jsx('span', { className: 'hsw-av-bubble-ico', 'aria-hidden': 'true', children: glyph }, 'g')
+        : isBusy
+          ? jsxs(
+              'span',
+              {
+                className: 'hsw-av-bubble-dots',
+                'aria-hidden': 'true',
+                children: [jsx('span', {}, 'd1'), jsx('span', {}, 'd2'), jsx('span', {}, 'd3')]
+              },
+              'dots'
+            )
+          : null,
+      jsx('span', { className: 'hsw-av-bubble-txt', children: text }, 'txt')
+    ]
+  })
+})
+
+const MISSION_PHASES = ['launch', 'plan', 'build', 'verify', 'shipped']
+
+const MissionPhaseHud = memo(function MissionPhaseHud({ t, data, className = '' }) {
+  const overview = (data && data.overview) || {}
+  const mp = overview.mission_phase && typeof overview.mission_phase === 'object' ? overview.mission_phase : null
+  const status = (data && data.status) || {}
+  const steps = Array.isArray(data && data.steps) ? data.steps : []
+  const swarmBadges = Array.isArray(overview.swarm_badges) ? overview.swarm_badges : []
+
+  const rawPhase = String(
+    (mp && (mp.phase || mp.current)) ||
+      (isSwarmCancelled(data)
+        ? 'cancelled'
+        : status.reopened || overview.reopened
+          ? 'reopened'
+          : status.closed
+            ? 'shipped'
+            : steps.some(s => String(s.status || s.state || '').toLowerCase() === 'review')
+              ? 'verify'
+              : steps.some(s => isWorkingState(s.status || s.state) || String(s.status || s.state || '').toLowerCase() === 'done')
+                ? 'build'
+                : steps.length > 0
+                  ? 'plan'
+                  : 'launch')
+  ).toLowerCase()
+
+  const isCancelled = rawPhase === 'cancelled' || rawPhase === 'canceled'
+  const isReopened = rawPhase === 'reopened'
+  const isShipped = rawPhase === 'shipped'
+  const activeIdx =
+    rawPhase === 'shipped'
+      ? 4
+      : rawPhase === 'verify'
+        ? 3
+        : rawPhase === 'build' || rawPhase === 'reopened'
+          ? 2
+          : rawPhase === 'plan'
+            ? 1
+            : isCancelled
+              ? steps.some(s => String(s.status || s.state || '').toLowerCase() === 'done')
+                ? 2
+                : steps.length > 0
+                  ? 1
+                  : 0
+              : 0
+
+  const velocity = Number(mp && mp.velocity_ppm) || 0
+  const checksPassed = Number(mp && mp.checks_passed) || 0
+  const checksFailed = Number(mp && mp.checks_failed) || 0
+  const checksTotal = Number(mp && (mp.checks_total ?? (checksPassed + checksFailed))) || 0
+
+  return jsxs('section', {
+    className: cn('hsw-card hsw-mission-hud', isShipped && 'is-shipped', isCancelled && 'is-cancelled', isReopened && 'is-reopened', className),
+    'data-mission-phase': rawPhase,
+    'aria-label': t('hud.label'),
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-mission-stepper',
+          role: 'list',
+          children: MISSION_PHASES.map((ph, idx) => {
+            const isDone = isShipped ? true : !isCancelled && idx < activeIdx
+            const isCurrent = !isShipped && idx === activeIdx
+            return jsxs(
+              'span',
+              {
+                role: 'listitem',
+                className: cn(
+                  'hsw-mission-step',
+                  isDone && 'is-done',
+                  isCurrent && (isCancelled ? 'is-cancelled' : 'is-current')
+                ),
+                'aria-current': isCurrent ? 'step' : undefined,
+                children: [
+                  jsx('span', { className: 'hsw-mission-dot', 'aria-hidden': 'true', children: isDone ? '✓' : isCurrent && isCancelled ? '■' : '' }, 'd'),
+                  jsx('span', { className: 'hsw-mission-lbl', children: t(`hud.phase.${ph}`) }, 'l'),
+                  idx < MISSION_PHASES.length - 1 ? jsx('span', { className: 'hsw-mission-conn', 'aria-hidden': 'true' }, 'c') : null
+                ]
+              },
+              ph
+            )
+          })
+        },
+        'steps'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-mission-meta',
+          children: [
+            isReopened ? jsx('span', { className: 'hsw-chip is-kind-woke', children: t('hud.reopened') }, 'ro') : null,
+            isCancelled ? jsx('span', { className: 'hsw-ws-state is-cancelled', children: t('state.cancelled') }, 'cn') : null,
+            velocity > 0 ? jsx('span', { className: 'hsw-mono hsw-mission-stat', title: t('hud.velocityTitle'), children: t('hud.velocity', velocity.toFixed(1)) }, 'vel') : null,
+            checksTotal > 0 ? jsx('span', { className: 'hsw-mono hsw-mission-stat', title: t('hud.checksTitle'), children: t('hud.checks', checksPassed, checksTotal) }, 'chk') : null,
+            swarmBadges.length > 0 ? jsx(BadgeRow, { badges: swarmBadges, max: 2 }, 'bdg') : null
+          ]
+        },
+        'meta'
+      )
+    ]
+  })
+})
+
+const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, onSelectMember, fxMode }) {
+  const item = useSyncExternalStore($mascotInspector.subscribe, $mascotInspector.get, $mascotInspector.get)
+  const cardRef = useRef(null)
+  const [previewState, setPreviewState] = useState('live')
+  const [previewIdle, setPreviewIdle] = useState('auto')
+
+  const itemSession = item ? String(item.session || '') : ''
+  const itemName = item ? String(item.name || item.role || '') : ''
+
+  useEffect(() => {
+    setPreviewState('live')
+    setPreviewIdle('auto')
+  }, [itemSession, itemName])
+
+  useEffect(() => {
+    if (!item || typeof window === 'undefined') return undefined
+    const onKey = ev => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation()
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
+        closeMascotInspector()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [item])
+
+  useEffect(() => {
+    const el = cardRef.current
+    if (!item || !el || fxMode === 'lite' || prefersReducedMotion() || typeof el.animate !== 'function') return undefined
+    try {
+      const anim = el.animate(
+        [
+          { opacity: 0, transform: 'scale(0.95) translate3d(0, 6px, 0)' },
+          { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)' }
+        ],
+        { duration: 190, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+      )
+      return () => {
+        try {
+          anim.cancel()
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      return undefined
+    }
+  }, [item, fxMode])
+
+  const liveMember = useMemo(() => {
+    if (!item) return null
+    const members = Array.isArray(data && data.members) ? data.members : []
+    const tp = Array.isArray(data && data.overview && data.overview.team_preview) ? data.overview.team_preview : []
+    if (item.session) {
+      const hit = members.find(m => m && m.session === item.session) || tp.find(m => m && m.session === item.session)
+      if (hit) return hit
+    }
+    return item.member || null
+  }, [item, data])
+
+  const memberObj = liveMember || (item && item.member) || {}
+  const liveInfo = useMemberLiveActivity(memberObj)
+
+  if (!item) return null
+
+  const name = cleanHandle(memberObj.name || item.name || memberObj.role || item.role || 'agent')
+  const role = normalizeAvatarRole(memberObj.avatar_role || item.role, memberObj.role_profile || memberObj.kind, name)
+  const persona = getPersonaMeta(role)
+  const seed = String(memberObj.session || item.seed || name)
+  const effectiveState = previewState === 'live' ? liveInfo.animState : previewState
+  const effectiveIdle = previewIdle === 'auto' ? resolveIdleVariant(seed, role, item.idleVariant || '') : previewIdle
+  const isStandbyShown = effectiveState === 'standby'
+
+  const telEntry =
+    memberObj.session && Array.isArray(telemetry && telemetry.members)
+      ? telemetry.members.find(e => e && e.session === memberObj.session)
+      : null
+  const mTel = (telEntry && telEntry.telemetry) || memberObj.telemetry || item.tel || {}
+  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const tokCount = Number(mTel.tokens || mTel.proc) || 0
+  const lastSeq = Number(memberObj.last_seq || item.last_seq) || 0
+  const modelName = shortModel(memberObj.model || item.model)
+  const badges = Array.isArray(memberObj.badges) ? memberObj.badges : Array.isArray(item.badges) ? item.badges : []
+  const bubbleDetail = previewState === 'live' ? liveInfo.activityDetail : ''
+
+  return jsx('div', {
+    className: 'hsw-lightbox hsw-studio-backdrop',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': t('mascot.studioTitle', name),
+    onClick: e => {
+      if (e.target === e.currentTarget) closeMascotInspector()
+    },
+    children: jsxs('div', {
+      ref: cardRef,
+      className: 'hsw-studio-card',
+      'data-studio-role': role,
+      'data-studio-state': effectiveState,
+      children: [
+        jsxs(
+          'div',
+          {
+            className: 'hsw-lightbox-head hsw-studio-head',
+            children: [
+              jsx('span', { className: 'hsw-studio-name', children: `@${name}` }, 'nm'),
+              jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(memberObj.role_profile || role) }, 'rl'),
+              jsx('span', { className: 'hsw-chip hsw-mono', children: t(`mascot.state.${effectiveState}`) }, 'st'),
+              jsx('span', { className: 'hsw-spacer' }, 'sp'),
+              memberObj.session && onSelectMember
+                ? jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-link-btn',
+                      onClick: () => {
+                        const sid = memberObj.session
+                        closeMascotInspector()
+                        onSelectMember(sid)
+                      },
+                      children: t('mascot.openSession')
+                    },
+                    'open'
+                  )
+                : null,
+              jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-retire-btn',
+                  onClick: closeMascotInspector,
+                  children: t('attachments.close')
+                },
+                'close'
+              )
+            ]
+          },
+          'hd'
+        ),
+        jsxs(
+          'div',
+          {
+            className: 'hsw-studio-body',
+            children: [
+              jsxs(
+                'div',
+                {
+                  className: 'hsw-studio-stage',
+                  children: [
+                    jsx(
+                      MascotActivityBubble,
+                      {
+                        t,
+                        animState: effectiveState,
+                        detail: bubbleDetail,
+                        toolName: previewState === 'live' ? liveInfo.toolName : '',
+                        idleVariant: effectiveIdle,
+                        showOnStandby: true,
+                        className: 'hsw-studio-bubble'
+                      },
+                      'bub'
+                    ),
+                    jsx(
+                      'div',
+                      {
+                        className: 'hsw-studio-frame',
+                        children: jsx(
+                          RoleAvatar,
+                          {
+                            role,
+                            size: 512,
+                            retired: false,
+                            state: effectiveState === 'done' ? 'done' : effectiveState === 'blocked' ? 'blocked' : effectiveState === 'standby' ? 'waiting' : 'active',
+                            activityKind: effectiveState,
+                            idleVariant: effectiveIdle,
+                            seed,
+                            animated: true,
+                            className: 'hsw-studio-avatar'
+                          },
+                          'av'
+                        )
+                      },
+                      'frame'
+                    )
+                  ]
+                },
+                'stage'
+              ),
+              jsxs(
+                'div',
+                {
+                  className: 'hsw-studio-sidebar',
+                  children: [
+                    jsxs(
+                      'div',
+                      {
+                        className: 'hsw-studio-sec',
+                        children: [
+                          jsx('span', { className: 'hsw-section-label-inline', children: t('mascot.previewStates') }, 'lbl'),
+                          jsxs(
+                            'div',
+                            {
+                              className: 'hsw-studio-pills',
+                              role: 'group',
+                              'aria-label': t('mascot.previewStates'),
+                              children: [
+                                jsx(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: cn('hsw-filter-pill', previewState === 'live' && 'is-on'),
+                                    'aria-pressed': previewState === 'live',
+                                    onClick: () => {
+                                      setPreviewState('live')
+                                      setPreviewIdle('auto')
+                                    },
+                                    children: t('mascot.liveMode')
+                                  },
+                                  'live'
+                                ),
+                                ...MASCOT_STATES.map(st =>
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-filter-pill', previewState === st && 'is-on'),
+                                      'aria-pressed': previewState === st,
+                                      onClick: () => setPreviewState(st),
+                                      children: t(`mascot.state.${st}`)
+                                    },
+                                    st
+                                  )
+                                )
+                              ]
+                            },
+                            'st-pills'
+                          )
+                        ]
+                      },
+                      'states'
+                    ),
+                    isStandbyShown
+                      ? jsxs(
+                          'div',
+                          {
+                            className: 'hsw-studio-sec',
+                            children: [
+                              jsx('span', { className: 'hsw-section-label-inline', children: t('mascot.idleVignette') }, 'lbl'),
+                              jsx(
+                                'div',
+                                {
+                                  className: 'hsw-studio-pills',
+                                  role: 'group',
+                                  'aria-label': t('mascot.idleVignette'),
+                                  children: IDLE_VARIANTS.map(v =>
+                                    jsx(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        className: cn('hsw-filter-pill', effectiveIdle === v && 'is-on'),
+                                        'aria-pressed': effectiveIdle === v,
+                                        onClick: () => setPreviewIdle(v),
+                                        children: t(`mascot.idle.${v}`)
+                                      },
+                                      v
+                                    )
+                                  )
+                                },
+                                'id-pills'
+                              )
+                            ]
+                          },
+                          'idle'
+                        )
+                      : null,
+                    jsxs(
+                      'div',
+                      {
+                        className: 'hsw-studio-sec',
+                        children: [
+                          jsx('span', { className: 'hsw-section-label-inline', children: t('mascot.persona') }, 'lbl'),
+                          jsxs(
+                            'div',
+                            {
+                              className: 'hsw-studio-meta-chips',
+                              children: [
+                                jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.hairstyle) }, 'hr'),
+                                jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.wardrobe) }, 'wd'),
+                                jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.accessory) }, 'ac')
+                              ]
+                            },
+                            'p-chips'
+                          )
+                        ]
+                      },
+                      'persona'
+                    ),
+                    modelName || callsCount > 0 || tokCount > 0 || lastSeq > 0
+                      ? jsxs(
+                          'div',
+                          {
+                            className: 'hsw-studio-sec',
+                            children: [
+                              jsx('span', { className: 'hsw-section-label-inline', children: t('mascot.telemetry') }, 'lbl'),
+                              jsxs(
+                                'div',
+                                {
+                                  className: 'hsw-studio-meta-chips hsw-mono',
+                                  children: [
+                                    modelName ? jsx('span', { className: 'hsw-chip', children: modelName }, 'md') : null,
+                                    callsCount > 0 ? jsx('span', { className: 'hsw-chip', children: t('panel.callsCompact', num(callsCount)) }, 'cl') : null,
+                                    tokCount > 0 ? jsx('span', { className: 'hsw-chip', children: t('panel.tokensCompact', num(tokCount)) }, 'tk') : null,
+                                    lastSeq > 0 ? jsx('span', { className: 'hsw-chip', children: `#${lastSeq}` }, 'sq') : null
+                                  ]
+                                },
+                                't-chips'
+                              )
+                            ]
+                          },
+                          'tele'
+                        )
+                      : null,
+                    badges.length > 0
+                      ? jsxs(
+                          'div',
+                          {
+                            className: 'hsw-studio-sec',
+                            children: [
+                              jsx('span', { className: 'hsw-section-label-inline', children: t('mascot.badges') }, 'lbl'),
+                              jsx(BadgeRow, { badges, max: 0, showProof: true }, 'bdg')
+                            ]
+                          },
+                          'badges'
+                        )
+                      : null
+                  ]
+                },
+                'side'
+              )
+            ]
+          },
+          'bd'
+        )
+      ]
+    })
+  })
+})
+
+function spawnCelebrationSparkles(anchorEl, tone = 'good', count = 8) {
+  if (typeof document === 'undefined' || !anchorEl || typeof anchorEl.getBoundingClientRect !== 'function') return
+  if (document.hidden || prefersReducedMotion()) return
+  const layer = getFxLayer()
+  if (!layer) return
+  const rect = anchorEl.getBoundingClientRect()
+  if (!rect || rect.width <= 0 || rect.height <= 0) return
+  trimFxLayer(layer)
+  const pal = TONE_PALETTE[tone] || TONE_PALETTE.activated
+  const cx = rect.left + rect.width * 0.5
+  const cy = rect.top + rect.height * 0.5
+  for (let i = 0; i < count; i++) {
+    const dot = document.createElement('span')
+    dot.className = 'hsw-fx-spark'
+    const angle = (Math.PI * 2 * i) / count + (i % 2 === 0 ? 0.18 : -0.14)
+    const dist = 16 + (i % 3) * 11
+    const dx = Math.cos(angle) * dist
+    const dy = Math.sin(angle) * dist - 8
+    dot.style.left = `${(cx + ((i % 5) - 2) * 14).toFixed(1)}px`
+    dot.style.top = `${cy.toFixed(1)}px`
+    dot.style.background = pal.fg
+    dot.style.boxShadow = `0 0 8px ${pal.glow}`
+    layer.appendChild(dot)
+    const clean = () => {
+      try {
+        dot.remove()
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof dot.animate === 'function') {
+      try {
+        const anim = dot.animate(
+          [
+            { opacity: 0, transform: 'translate3d(0, 0, 0) scale(0.4)' },
+            { opacity: 1, transform: `translate3d(${(dx * 0.55).toFixed(1)}px, ${(dy * 0.55).toFixed(1)}px, 0) scale(1.15)`, offset: 0.35 },
+            { opacity: 0, transform: `translate3d(${dx.toFixed(1)}px, ${(dy - 6).toFixed(1)}px, 0) scale(0.2)` }
+          ],
+          { duration: 640 + (i % 3) * 90, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' }
+        )
+        anim.onfinish = clean
+        anim.oncancel = clean
+        setTimeout(clean, 1000)
+      } catch {
+        setTimeout(clean, 450)
+      }
+    } else {
+      setTimeout(clean, 450)
+    }
+  }
+}
+
+function useCelebrationWatcher(panelRef, data, fxMode) {
+  const initRef = useRef(false)
+  const prevDoneRef = useRef(new Set())
+  const prevPhaseRef = useRef('')
+  const lastBurstRef = useRef(0)
+
+  useEffect(() => {
+    if (!data || typeof data !== 'object') return
+    const steps = Array.isArray(data.steps) ? data.steps : []
+    const curDone = new Set()
+    for (const s of steps) {
+      if (!s) continue
+      const st = String(s.status || s.state || '').toLowerCase()
+      if (st === 'done' || st === 'passed') curDone.add(String(s.id || s.step_id || s.name || ''))
+    }
+    const mp = data.overview && data.overview.mission_phase
+    const curPhase = String((mp && mp.phase) || '').toLowerCase()
+
+    if (!initRef.current) {
+      initRef.current = true
+      prevDoneRef.current = curDone
+      prevPhaseRef.current = curPhase
+      return
+    }
+
+    let newlyDone = false
+    for (const id of curDone) {
+      if (id && !prevDoneRef.current.has(id)) {
+        newlyDone = true
+        break
+      }
+    }
+    const newlyShipped = curPhase === 'shipped' && prevPhaseRef.current !== 'shipped'
+    prevDoneRef.current = curDone
+    prevPhaseRef.current = curPhase
+
+    if ((!newlyDone && !newlyShipped) || fxMode === 'lite' || prefersReducedMotion()) return
+    const now = Date.now()
+    if (now - lastBurstRef.current < 1200) return
+    lastBurstRef.current = now
+
+    const root = panelRef && panelRef.current
+    const anchor = (root && (root.querySelector('.hsw-mission-hud') || root.querySelector('.hsw-head'))) || root
+    if (anchor) {
+      spawnCelebrationSparkles(anchor, newlyShipped ? 'tokens' : 'activated', newlyShipped ? 10 : 6)
+    }
+  }, [panelRef, data, fxMode])
+}
 
 const LiveActivityPill = memo(function LiveActivityPill({ activity, working }) {
   if (!activity || !activity.label) return null
@@ -4110,6 +6628,12 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
             if (onPatchRef.current) onPatchRef.current(msg)
             return
           }
+          if (msg.type === 'activity.update' || msg.type === 'activity.clear') {
+            roomReady = true
+            setLive(true)
+            applyLiveActivityEvent(msg.type, msg.payload && typeof msg.payload === 'object' ? msg.payload : msg)
+            return
+          }
           if (msg.type === 'lane_delta') {
             roomReady = true
             setLive(true)
@@ -5136,6 +7660,7 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
 function WorkstreamDetail({
   t,
   ctx,
+  viewer = '',
   scopeId,
   data,
   workstream,
@@ -5178,9 +7703,9 @@ function WorkstreamDetail({
             {
               className: 'hsw-task-row',
               children: [
-                jsx('span', { className: 'hsw-chip', children: friendlyArtifactType(t, a.type || a.kind) }, 'tp'),
+                jsx('span', { className: 'hsw-chip', children: a.friendly_kind || friendlyArtifactType(t, a.type || a.kind, att) }, 'tp'),
                 isRasterImageAttachment(att)
-                  ? jsx(AttachmentThumb, { t, ctx, scopeId: artScope, att }, 'th')
+                  ? jsx(AttachmentThumb, { t, ctx, viewer, scopeId: artScope, att }, 'th')
                   : jsx(
                       FileChip,
                       {
@@ -5218,6 +7743,7 @@ function WorkstreamDetail({
                 {
                   t,
                   ctx,
+                  viewer,
                   scopeId: artScope,
                   att,
                   onClose: () => setOpenArtKey('')
@@ -5857,10 +8383,12 @@ const WorkstreamCard = memo(function WorkstreamCard({
 
 const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
   const name = String(tm.name || tm.role || 'Coordinator').trim()
-  const retired = isRetiredMember(tm)
-  const working = !retired && isWorkingState(tm.display_state || tm.state)
+  const actInfo = useMemberLiveActivity(tm)
+  const retired = actInfo.retired
+  const working = actInfo.working
+  const isStandby = actInfo.isStandby
   const parked = !retired && !working && isParkedState(tm.display_state || tm.state)
-  const liveAct = working && tm.live_activity && tm.live_activity.label ? tm.live_activity : null
+  const liveAct = actInfo.liveAct
   const preview = String(tm.last_message_preview || tm.objective || '').trim()
   const waitClean = cleanHandle(tm.waiting_on_label)
   const mTel = tel || tm.telemetry || {}
@@ -5870,21 +8398,34 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
   const callsOrigin = useZeroOrigin(callsCount)
   const tokOrigin = useZeroOrigin(tokCount)
   const seqOrigin = useZeroOrigin(lastSeq)
+  const badges = Array.isArray(tm.badges) ? tm.badges : []
+  const avatarRole = normalizeAvatarRole(tm.avatar_role, tm.role_profile, name)
 
   return jsxs('button', {
     type: 'button',
-    className: cn('hsw-card hsw-team-card', working && 'is-live'),
+    className: cn('hsw-card hsw-team-card', working && 'is-live', isStandby && 'is-standby'),
+    'data-standby': isStandby ? '1' : '0',
     onClick: () => tm.session && onSelectMember(tm.session),
     children: [
+      isStandby ? jsx('span', { className: 'hsw-standby-veil', 'aria-hidden': 'true' }, 'veil') : null,
       jsx(
         RoleAvatar,
         {
-          role: normalizeAvatarRole(tm.avatar_role, tm.role_profile, name),
+          role: avatarRole,
           size: 46,
           retired,
           state: tm.display_state || tm.state || '',
-          activityKind: (tm.live_activity && tm.live_activity.kind) || '',
-          seed: tm.session || name
+          phase: actInfo.phase,
+          activityKind: actInfo.activityKind,
+          seed: tm.session || name,
+          animated: true,
+          inspectLabel: t('mascot.inspectHint', name),
+          inspectData: {
+            session: tm.session || '',
+            name,
+            member: tm,
+            tel: mTel
+          }
         },
         'av'
       ),
@@ -5900,7 +8441,19 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
                 children: [
                   jsx('span', { className: 'hsw-team-name', children: name }, 'name'),
                   tm.state || tm.display_state ? jsx(StateDot, { m: tm }, 'dot') : null,
-                  parked && !liveAct
+                  !isStandby && !retired
+                    ? jsx(
+                        MascotActivityBubble,
+                        {
+                          t,
+                          animState: actInfo.animState,
+                          detail: liveAct ? '' : actInfo.activityDetail,
+                          toolName: liveAct ? '' : actInfo.toolName
+                        },
+                        'bub'
+                      )
+                    : null,
+                  parked && !liveAct && actInfo.waitingOnWorkers.length === 0
                     ? jsx('span', { className: 'hsw-parked-chip', title: t('members.parkedHint'), children: t('members.parkedBadge') }, 'pk')
                     : null,
                   waitClean
@@ -5962,7 +8515,8 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
               },
               'top'
             ),
-            liveAct ? jsx(LiveActivityPill, { activity: liveAct, working: true }, 'act') : null,
+            badges.length > 0 ? jsx(BadgeRow, { badges, max: 2 }, 'bdg') : null,
+            liveAct ? jsx(LiveActivityPill, { activity: liveAct, working: working || actInfo.animState === 'waiting_tool' }, 'act') : null,
             preview ? jsx('div', { className: 'hsw-team-preview', children: preview }, 'prev') : null
           ]
         },
@@ -5998,6 +8552,22 @@ const isCheckFileEntry = item => {
     return true
   }
   return /\.(log)$/i.test(name)
+}
+
+const isNoteFileEntry = item => {
+  if (!item || typeof item !== 'object') return false
+  if (isRasterImageAttachment(item) || isCheckFileEntry(item)) return false
+  const cat = String(item.category || '').toLowerCase().trim()
+  if (cat === 'note' || cat === 'notes' || cat === 'report' || cat === 'summary') return true
+  const fk = String(item.friendly_kind || '').toLowerCase().trim()
+  if (fk === 'note' || fk === 'notes' || fk === 'report' || fk === 'summary') return true
+  const tp = String(item.type || item.kind || '').toLowerCase().trim()
+  const nm = String(item.name || item.path || '').toLowerCase().trim()
+  if (tp === 'note' || tp === 'notes' || tp === 'summary' || tp === 'report') return true
+  if ((nm === 'submit' || nm === 'summary' || nm === 'report') && !isDiffAttachment(item, String(item.text || item.body || ''))) {
+    return true
+  }
+  return false
 }
 
 function normalizeFilesData(data) {
@@ -6061,9 +8631,11 @@ function normalizeFilesData(data) {
   }))
   const images = (serverFiles && Array.isArray(serverFiles.images) ? serverFiles.images : null) || all.filter(isRasterImageAttachment)
   const checks = (serverFiles && Array.isArray(serverFiles.checks) ? serverFiles.checks : null) || all.filter(it => !isRasterImageAttachment(it) && isCheckFileEntry(it))
-  const diffs = (serverFiles && Array.isArray(serverFiles.diffs) ? serverFiles.diffs : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it))
+  const notes = (serverFiles && Array.isArray(serverFiles.notes) ? serverFiles.notes : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && isNoteFileEntry(it))
+  const rawDiffs = (serverFiles && Array.isArray(serverFiles.diffs) ? serverFiles.diffs : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && !isNoteFileEntry(it))
+  const diffs = serverFiles && Array.isArray(serverFiles.notes) ? rawDiffs : rawDiffs.filter(it => !isNoteFileEntry(it))
   const locks = (serverFiles && Array.isArray(serverFiles.locks) ? serverFiles.locks : null) || (claimsSummary.active || d.claims || [])
-  return { all, images, diffs, checks, locks }
+  return { all, images, diffs, notes, checks, locks }
 }
 
 function normalizeBlackboardData(data) {
@@ -6203,7 +8775,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '14.0.0',
+    version: '15.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -6338,18 +8910,23 @@ const BlackboardPanel = memo(function BlackboardPanel({
             { id: 'resolved', label: t('blackboard.tabResolved'), count: bb.resolved.length },
             { id: 'facts', label: t('blackboard.tabFacts'), count: bb.facts.length },
             { id: 'checks', label: t('blackboard.tabChecks'), count: bb.checks.length }
-          ].map(tb =>
-            jsxs(
+          ].map(tb => {
+            const isEmpty = tb.count === 0
+            return jsxs(
               'button',
               {
                 type: 'button',
                 role: 'tab',
                 'aria-selected': section === tb.id,
-                className: cn('hsw-seg-btn', section === tb.id && 'is-on'),
-                onClick: () => {
-                  setSection(tb.id)
-                  setShowAll(false)
-                },
+                disabled: isEmpty,
+                'aria-disabled': isEmpty ? 'true' : undefined,
+                className: cn('hsw-seg-btn', section === tb.id && 'is-on', isEmpty && 'is-disabled'),
+                onClick: isEmpty
+                  ? undefined
+                  : () => {
+                      setSection(tb.id)
+                      setShowAll(false)
+                    },
                 children: [
                   jsx('span', { children: tb.label }, 't'),
                   tb.count > 0 ? jsx('span', { className: 'hsw-mono hsw-dim', children: ` ${tb.count}` }, 'c') : null
@@ -6357,7 +8934,7 @@ const BlackboardPanel = memo(function BlackboardPanel({
               },
               tb.id
             )
-          )
+          })
         },
         'tabs'
       ),
@@ -6689,6 +9266,7 @@ const Overview = memo(function Overview({
     return jsx(WorkstreamDetail, {
       t,
       ctx,
+      viewer,
       scopeId,
       data,
       workstream: selectedWs,
@@ -6774,6 +9352,7 @@ const Overview = memo(function Overview({
   return jsxs('div', {
     className: 'hsw-rows hsw-overview',
     children: [
+      jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
       needsYou
         ? jsxs(
             'div',
@@ -7145,20 +9724,23 @@ const Overview = memo(function Overview({
                                   className: 'hsw-locks-strip',
                                   children: [
                                     jsx('span', { className: 'hsw-section-label-inline', children: t('overview.locksBadge', claims.length) }, 'lbl'),
-                                    ...claims.map(c =>
-                                      jsxs(
+                                    ...claims.map(c => {
+                                      const rawItem = String(c.item || c.path || '')
+                                      const dispItem = c.display_path || shortPath(rawItem)
+                                      return jsxs(
                                         'span',
                                         {
                                           className: 'hsw-lock-pill',
+                                          title: rawItem || dispItem,
                                           children: [
                                             jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
-                                            jsx('span', { className: 'hsw-mono', children: c.item }, 'it'),
+                                            jsx('span', { className: 'hsw-mono', children: dispItem }, 'it'),
                                             c.holder_label ? jsx('span', { className: 'hsw-muted', children: `@${c.holder_label}` }, 'hl') : null
                                           ]
                                         },
-                                        String(c.item)
+                                        String(c.item || dispItem)
                                       )
-                                    )
+                                    })
                                   ]
                                 },
                                 'locks'
@@ -7279,6 +9861,7 @@ function resolveToLabel(m, memberBySession) {
 const BoardCard = memo(function BoardCard({
   t,
   ctx,
+  viewer = '',
   scopeId,
   m,
   senderLabel,
@@ -7358,6 +9941,7 @@ const BoardCard = memo(function BoardCard({
                   {
                     t,
                     ctx,
+                    viewer,
                     scopeId: m.scope_id || (scopeId === 'all' ? '' : scopeId || ''),
                     attachments: m.attachments
                   },
@@ -7406,6 +9990,7 @@ const BoardCard = memo(function BoardCard({
 const Board = memo(function Board({
   t,
   ctx,
+  viewer = '',
   scopeId,
   data,
   onAsk,
@@ -7501,6 +10086,17 @@ const Board = memo(function Board({
   }, [])
 
   const bbOpenCount = useMemo(() => normalizeBlackboardData(data).open.length, [data])
+  const kindCounts = useMemo(() => {
+    const counts = { all: messages.length, need_decision: 0, steer: 0, verdict: 0 }
+    for (const m of messages) {
+      if (!m) continue
+      const k = String(m.kind || 'info')
+      if (k === 'need_decision') counts.need_decision++
+      else if (k === 'steer') counts.steer++
+      else if (k === 'verdict' || k === 'verdict_pass' || k === 'verdict_fail') counts.verdict++
+    }
+    return counts
+  }, [messages])
   const q = query.trim().toLowerCase()
   const rows = useMemo(() => {
     return messages.filter(m => {
@@ -7748,18 +10344,21 @@ const Board = memo(function Board({
                     className: 'hsw-filter-group',
                     children: [
                       jsx('span', { className: 'hsw-filter-label', children: t('feed.kind') }, 'lbl'),
-                      ...KIND_FILTERS.map(kf =>
-                        jsx(
+                      ...KIND_FILTERS.map(kf => {
+                        const isEmpty = kf.id !== 'all' && (kindCounts[kf.id] || 0) === 0 && kindFilter !== kf.id
+                        return jsx(
                           'button',
                           {
                             type: 'button',
-                            className: cn('hsw-filter-pill', kindFilter === kf.id && 'is-on'),
-                            onClick: () => setKindFilter(kf.id),
+                            disabled: isEmpty,
+                            'aria-disabled': isEmpty ? 'true' : undefined,
+                            className: cn('hsw-filter-pill', kindFilter === kf.id && 'is-on', isEmpty && 'is-disabled'),
+                            onClick: isEmpty ? undefined : () => setKindFilter(kf.id),
                             children: t(kf.key)
                           },
                           kf.id
                         )
-                      )
+                      })
                     ]
                   },
                   'kind-grp'
@@ -7803,99 +10402,109 @@ const Board = memo(function Board({
             'filter-bar'
           )
         : null,
-      jsx(
+      jsxs(
         'div',
         {
-          ref: feedBodyRef,
-          className: 'hsw-feed-body',
-          onScroll: handleBoardScroll,
-          children: jsx(
-            'div',
-            {
-              ref: feedContentRef,
-              className: 'hsw-feed-content',
-              children: orderedRows.length
-                ? [
-                    canLazyOlder
-                      ? jsx(
-                          'div',
-                          {
-                            className: 'hsw-load-older-wrap',
-                            children: jsx(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'hsw-load-older',
-                                disabled: boardLoadingOlder,
-                                onClick: triggerLoadOlder,
-                                children: boardLoadingOlder ? t('lane.loadingOlder') : t('lane.loadOlder')
-                              },
-                              'btn'
+          className: 'hsw-feed-scroll-wrap',
+          children: [
+            jsx(
+              'div',
+              {
+                ref: feedBodyRef,
+                className: 'hsw-feed-body',
+                onScroll: handleBoardScroll,
+                children: jsx(
+                  'div',
+                  {
+                    ref: feedContentRef,
+                    className: 'hsw-feed-content',
+                    children: orderedRows.length
+                      ? [
+                          canLazyOlder
+                            ? jsx(
+                                'div',
+                                {
+                                  className: 'hsw-load-older-wrap',
+                                  children: jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-load-older',
+                                      disabled: boardLoadingOlder,
+                                      onClick: triggerLoadOlder,
+                                      children: boardLoadingOlder ? t('lane.loadingOlder') : t('lane.loadOlder')
+                                    },
+                                    'btn'
+                                  )
+                                },
+                                'older'
+                              )
+                            : null,
+                          ...orderedRows.map(m => {
+                            const senderLabel = resolveSenderLabel(m, memberBySession)
+                            const toLabel = resolveToLabel(m, memberBySession)
+                            const senderMem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
+                            const avatarRole = normalizeAvatarRole(
+                              senderMem && senderMem.avatar_role,
+                              senderMem && senderMem.role_profile,
+                              senderLabel
                             )
-                          },
-                          'older'
-                        )
-                      : null,
-                    ...orderedRows.map(m => {
-                      const senderLabel = resolveSenderLabel(m, memberBySession)
-                      const toLabel = resolveToLabel(m, memberBySession)
-                      const senderMem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
-                      const avatarRole = normalizeAvatarRole(
-                        senderMem && senderMem.avatar_role,
-                        senderMem && senderMem.role_profile,
-                        senderLabel
-                      )
-                      const seqNum = m.board_seq ?? m.seq
-                      return jsx(
-                        BoardCard,
-                        {
-                          t,
-                          ctx,
-                          scopeId,
-                          m,
-                          senderLabel,
-                          toLabel,
-                          avatarRole,
-                          retired: isRetiredMember(senderMem),
-                          isAllView,
-                          isHighlighted: Boolean(highlightSeq && Number(highlightSeq) === Number(seqNum)),
-                          isExpanded: Boolean(expandedSeqs[seqNum]),
-                          onSelectScope,
-                          onToggleExpand: toggleExpandSeq,
-                          onAsk,
-                          onClearHighlight
-                        },
-                        String(m.db_id || seqNum)
-                      )
-                    }),
-                    jsx('div', { ref: feedSentinelRef, className: 'hsw-lane-sentinel', 'aria-hidden': 'true' }, 'sentinel')
-                  ]
-                : jsx(PanelEmpty, { icon: 'comment', title: t('feed.empty'), description: t('feed.emptyHint') }, 'empty')
-            },
-            'content'
-          )
+                            const seqNum = m.board_seq ?? m.seq
+                            return jsx(
+                              BoardCard,
+                              {
+                                t,
+                                ctx,
+                                viewer,
+                                scopeId,
+                                m,
+                                senderLabel,
+                                toLabel,
+                                avatarRole,
+                                retired: isRetiredMember(senderMem),
+                                isAllView,
+                                isHighlighted: Boolean(highlightSeq && Number(highlightSeq) === Number(seqNum)),
+                                isExpanded: Boolean(expandedSeqs[seqNum]),
+                                onSelectScope,
+                                onToggleExpand: toggleExpandSeq,
+                                onAsk,
+                                onClearHighlight
+                              },
+                              String(m.db_id || seqNum)
+                            )
+                          }),
+                          jsx('div', { ref: feedSentinelRef, className: 'hsw-lane-sentinel', 'aria-hidden': 'true' }, 'sentinel')
+                        ]
+                      : jsx(PanelEmpty, { icon: 'comment', title: t('feed.empty'), description: t('feed.emptyHint') }, 'empty')
+                  },
+                  'content'
+                )
+              },
+              'feed-body'
+            ),
+            !pinnedBottom && orderedRows.length
+              ? jsx(
+                  'div',
+                  {
+                    className: 'hsw-lane-footer',
+                    children: jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-jump-latest',
+                        onClick: scrollToLatest,
+                        children: unseenCount > 0 ? t('lane.jumpLatestN', unseenCount) : t('lane.jumpLatest')
+                      },
+                      'jump'
+                    )
+                  },
+                  'footer'
+                )
+              : null
+          ]
         },
-        'feed-body'
+        'feed-wrap'
       ),
-      !pinnedBottom && orderedRows.length
-        ? jsx(
-            'div',
-            {
-              className: 'hsw-lane-footer',
-              children: jsx(
-                'button',
-                {
-                  type: 'button',
-                  className: 'hsw-jump-latest',
-                  onClick: scrollToLatest,
-                  children: unseenCount > 0 ? t('lane.jumpLatestN', unseenCount) : t('lane.jumpLatest')
-                },
-                'jump'
-              )
-            },
-            'footer'
-          )
-        : null,
       jsx('div', { className: 'hsw-sr', 'aria-live': 'polite', children: t('feed.live', orderedRows.length) }, 'sr')
     ]
   })
@@ -7995,11 +10604,13 @@ const parseJsonSafe = raw => {
 }
 
 const shortPath = p => {
-  const s = String(p || '').trim()
+  let s = String(p || '').trim()
   if (!s) return ''
-  const norm = s.replace(/\\/g, '/')
-  const parts = norm.split('/').filter(Boolean)
-  return parts.length <= 2 ? norm : parts.slice(-2).join('/')
+  s = s.replace(/\\/g, '/')
+  s = s.replace(/(?:^|\/)scratch\/sw-[a-z0-9_-]+\//gi, '/').replace(/^\/+/, '')
+  s = s.replace(/^sw-[a-z0-9_-]+\//i, '')
+  const parts = s.split('/').filter(Boolean)
+  return parts.length <= 2 ? parts.join('/') || s : parts.slice(-2).join('/')
 }
 
 const stripDiffArgKeys = args => {
@@ -9251,9 +11862,11 @@ export function LaneDetail({
   const retired = isRetiredMember(member)
   const rawStateLower = String(member.display_state || member.state || '').toLowerCase()
   const paused = !retired && (rawStateLower === 'paused' || rawStateLower === 'frozen')
-  const working = !retired && isWorkingState(member.display_state || member.state)
   const liveStream = useMemberLiveStream(member.session, tipSessionId, (q.data || {}).live_stream || member.live_stream)
-  const liveAct = working && member.live_activity && member.live_activity.label ? member.live_activity : null
+  const actInfo = useMemberLiveActivity(member, liveStream)
+  const working = actInfo.working
+  const liveAct = actInfo.liveAct
+  const memberBadges = Array.isArray(member.badges) ? member.badges : []
   const claims = member.active_claims || []
   const modelName = shortModel(member.model)
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
@@ -9536,9 +12149,17 @@ export function LaneDetail({
                 size: 58,
                 retired,
                 state: member.display_state || member.state || '',
-                phase: (liveStream && liveStream.phase) || '',
-                activityKind: (liveAct && liveAct.kind) || '',
-                seed: member.session || name
+                phase: actInfo.phase || (liveStream && liveStream.phase) || '',
+                activityKind: actInfo.activityKind || (liveAct && liveAct.kind) || '',
+                seed: member.session || name,
+                animated: true,
+                inspectLabel: t('mascot.inspectHint', name),
+                inspectData: {
+                  session: member.session || '',
+                  name,
+                  member,
+                  tel
+                }
               },
               'av'
             ),
@@ -9555,6 +12176,18 @@ export function LaneDetail({
                         jsx('span', { className: 'hsw-lane-name', children: `@${name}` }, 'nm'),
                         jsx(StateDot, { m: member }, 'dot'),
                         jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }, 'st'),
+                        !actInfo.isStandby && !retired
+                          ? jsx(
+                              MascotActivityBubble,
+                              {
+                                t,
+                                animState: actInfo.animState,
+                                detail: liveAct ? '' : actInfo.activityDetail,
+                                toolName: liveAct ? '' : actInfo.toolName
+                              },
+                              'bub'
+                            )
+                          : null,
                         waitClean
                           ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', waitClean) }, 'wo')
                           : null
@@ -9562,8 +12195,9 @@ export function LaneDetail({
                     },
                     'trow'
                   ),
+                  memberBadges.length > 0 ? jsx(BadgeRow, { badges: memberBadges, max: 0 }, 'bdg') : null,
                   liveAct
-                    ? jsx(LiveActivityPill, { activity: liveAct, working: true }, 'act')
+                    ? jsx(LiveActivityPill, { activity: liveAct, working: working || actInfo.animState === 'waiting_tool' }, 'act')
                     : member.objective || (q.data || {}).goal
                       ? jsx('div', { className: 'hsw-drawer-obj', children: member.objective || (q.data || {}).goal }, 'obj')
                       : null
@@ -9868,19 +12502,22 @@ export function LaneDetail({
             'div',
             {
               className: 'hsw-drawer-claims',
-              children: claims.map(item =>
-                jsxs(
+              children: claims.map(item => {
+                const rawItem = typeof item === 'string' ? item : String((item && (item.item || item.path)) || '')
+                const dispItem = (item && typeof item === 'object' && item.display_path) || shortPath(rawItem)
+                return jsxs(
                   'span',
                   {
                     className: 'hsw-lock-pill',
+                    title: rawItem || dispItem,
                     children: [
                       jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
-                      jsx('span', { className: 'hsw-mono', children: item }, 'it')
+                      jsx('span', { className: 'hsw-mono', children: dispItem }, 'it')
                     ]
                   },
-                  item
+                  rawItem || dispItem
                 )
-              )
+              })
             },
             'claims'
           )
@@ -9908,131 +12545,134 @@ export function LaneDetail({
                   'tgl'
                 ),
                 artifactsOpen
-                  ? jsx(AttachmentStrip, { t, ctx, scopeId: effectiveScopeId, attachments: memberArtifacts, maxInitial: 8 }, 'strip')
+                  ? jsx(AttachmentStrip, { t, ctx, viewer, scopeId: effectiveScopeId, attachments: memberArtifacts, maxInitial: 8 }, 'strip')
                   : null
               ]
             },
             'artifacts'
           )
         : null,
-      jsx(
+      jsxs(
         'div',
         {
           className: 'hsw-lane-scroll-wrap',
-          children: jsx(
-            'div',
-            {
-              ref: laneBodyRef,
-              className: 'hsw-lane-body',
-              onScroll: viewMode === 'session' || viewMode === 'board' ? handleScroll : undefined,
-              children: jsx(
-                'div',
-                {
-                  ref: laneContentRef,
-                  className: 'hsw-lane-content',
-                  children:
-                    viewMode === 'board'
-                      ? memberBoardPosts.length
-                        ? [
-                            ...memberBoardPosts.map(m => {
-                              const senderLabel = resolveSenderLabel(m, memberBySession)
-                              const toLabel = resolveToLabel(m, memberBySession)
-                              const senderMem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
-                              const seqNum = m.board_seq ?? m.seq
-                              return jsx(
-                                BoardCard,
-                                {
-                                  t,
-                                  ctx,
-                                  scopeId: effectiveScopeId,
-                                  m,
-                                  senderLabel,
-                                  toLabel,
-                                  avatarRole: normalizeAvatarRole(
-                                    senderMem && senderMem.avatar_role,
-                                    senderMem && senderMem.role_profile,
-                                    senderLabel
-                                  ),
-                                  retired: isRetiredMember(senderMem),
-                                  isAllView: false,
-                                  isHighlighted: false,
-                                  isExpanded: Boolean(expandedBoardSeqs[seqNum]),
-                                  onSelectScope: onSelectScope || (() => {}),
-                                  onToggleExpand: seq => setExpandedBoardSeqs(p => ({ ...p, [seq]: !p[seq] })),
-                                  onAsk,
-                                  onClearHighlight: null
-                                },
-                                `mb-${m.db_id || seqNum}`
-                              )
-                            }),
-                            jsx('div', { ref: laneSentinelRef, className: 'hsw-lane-sentinel', 'aria-hidden': 'true' }, 'sentinel')
-                          ]
-                        : jsx(PanelEmpty, { icon: 'comment', title: t('lane.boardEmpty'), description: t('lane.boardEmptyHint') }, 'b-empty')
-                      : q.isLoading && !q.data && !liveStream
-                        ? jsx('div', { className: 'hsw-lane-loading', children: t('lane.loading') }, 'loading')
-                        : q.isError || apiError
-                          ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: apiError || t('lane.errorHint') }, 'err')
-                          : sessionEntries.length
-                            ? [
-                                hasMoreOlder
-                                  ? jsx(
-                                      'div',
-                                      {
-                                        className: 'hsw-load-older-wrap',
-                                        children: jsx(
-                                          'button',
-                                          {
-                                            type: 'button',
-                                            className: 'hsw-load-older',
-                                            disabled: loadingOlder,
-                                            onClick: triggerLoadOlder,
-                                            children: loadingOlder ? t('lane.loadingOlder') : t('lane.loadOlder')
-                                          },
-                                          'btn'
-                                        )
-                                      },
-                                      'older'
-                                    )
-                                  : null,
-                                ...sessionEntries.map(entry => {
-                                  if (entry.type === 'thinking') return jsx(ThinkingAccordion, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
-                                  if (entry.type === 'tool_run') return jsx(ToolRunGroup, { tools: entry.tools, t, onLayoutSnap: snapIfPinned }, entry.key)
-                                  if (entry.type === 'user') return jsx(TurnUserCard, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
-                                  if (entry.type === 'system') return jsx(TurnSystemCard, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
-                                  if (entry.type === 'commentary') return jsx(TurnCommentaryCard, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
-                                  return jsx(TurnProseCard, { entry, t }, entry.key)
-                                }),
-                                jsx('div', { ref: laneSentinelRef, className: 'hsw-lane-sentinel', 'aria-hidden': 'true' }, 'sentinel')
-                              ]
-                            : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') }, 'empty')
-                },
-                'content'
-              )
-            },
-            'body'
-          )
+          children: [
+            jsx(
+              'div',
+              {
+                ref: laneBodyRef,
+                className: 'hsw-lane-body',
+                onScroll: viewMode === 'session' || viewMode === 'board' ? handleScroll : undefined,
+                children: jsx(
+                  'div',
+                  {
+                    ref: laneContentRef,
+                    className: 'hsw-lane-content',
+                    children:
+                      viewMode === 'board'
+                        ? memberBoardPosts.length
+                          ? [
+                              ...memberBoardPosts.map(m => {
+                                const senderLabel = resolveSenderLabel(m, memberBySession)
+                                const toLabel = resolveToLabel(m, memberBySession)
+                                const senderMem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
+                                const seqNum = m.board_seq ?? m.seq
+                                return jsx(
+                                  BoardCard,
+                                  {
+                                    t,
+                                    ctx,
+                                    viewer,
+                                    scopeId: effectiveScopeId,
+                                    m,
+                                    senderLabel,
+                                    toLabel,
+                                    avatarRole: normalizeAvatarRole(
+                                      senderMem && senderMem.avatar_role,
+                                      senderMem && senderMem.role_profile,
+                                      senderLabel
+                                    ),
+                                    retired: isRetiredMember(senderMem),
+                                    isAllView: false,
+                                    isHighlighted: false,
+                                    isExpanded: Boolean(expandedBoardSeqs[seqNum]),
+                                    onSelectScope: onSelectScope || (() => {}),
+                                    onToggleExpand: seq => setExpandedBoardSeqs(p => ({ ...p, [seq]: !p[seq] })),
+                                    onAsk,
+                                    onClearHighlight: null
+                                  },
+                                  `mb-${m.db_id || seqNum}`
+                                )
+                              }),
+                              jsx('div', { ref: laneSentinelRef, className: 'hsw-lane-sentinel', 'aria-hidden': 'true' }, 'sentinel')
+                            ]
+                          : jsx(PanelEmpty, { icon: 'comment', title: t('lane.boardEmpty'), description: t('lane.boardEmptyHint') }, 'b-empty')
+                        : q.isLoading && !q.data && !liveStream
+                          ? jsx('div', { className: 'hsw-lane-loading', children: t('lane.loading') }, 'loading')
+                          : q.isError || apiError
+                            ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: apiError || t('lane.errorHint') }, 'err')
+                            : sessionEntries.length
+                              ? [
+                                  hasMoreOlder
+                                    ? jsx(
+                                        'div',
+                                        {
+                                          className: 'hsw-load-older-wrap',
+                                          children: jsx(
+                                            'button',
+                                            {
+                                              type: 'button',
+                                              className: 'hsw-load-older',
+                                              disabled: loadingOlder,
+                                              onClick: triggerLoadOlder,
+                                              children: loadingOlder ? t('lane.loadingOlder') : t('lane.loadOlder')
+                                            },
+                                            'btn'
+                                          )
+                                        },
+                                        'older'
+                                      )
+                                    : null,
+                                  ...sessionEntries.map(entry => {
+                                    if (entry.type === 'thinking') return jsx(ThinkingAccordion, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
+                                    if (entry.type === 'tool_run') return jsx(ToolRunGroup, { tools: entry.tools, t, onLayoutSnap: snapIfPinned }, entry.key)
+                                    if (entry.type === 'user') return jsx(TurnUserCard, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
+                                    if (entry.type === 'system') return jsx(TurnSystemCard, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
+                                    if (entry.type === 'commentary') return jsx(TurnCommentaryCard, { entry, t, onLayoutSnap: snapIfPinned }, entry.key)
+                                    return jsx(TurnProseCard, { entry, t }, entry.key)
+                                  }),
+                                  jsx('div', { ref: laneSentinelRef, className: 'hsw-lane-sentinel', 'aria-hidden': 'true' }, 'sentinel')
+                                ]
+                              : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') }, 'empty')
+                  },
+                  'content'
+                )
+              },
+              'body'
+            ),
+            (viewMode === 'session' || viewMode === 'board') && !pinnedBottom
+              ? jsx(
+                  'div',
+                  {
+                    className: 'hsw-lane-footer',
+                    children: jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-jump-latest',
+                        onClick: scrollToLatest,
+                        children: unseenCount > 0 ? t('lane.jumpLatestN', unseenCount) : t('lane.jumpLatest')
+                      },
+                      'jump'
+                    )
+                  },
+                  'footer'
+                )
+              : null
+          ]
         },
         'scroll'
       ),
-      (viewMode === 'session' || viewMode === 'board') && !pinnedBottom
-        ? jsx(
-            'div',
-            {
-              className: 'hsw-lane-footer',
-              children: jsx(
-                'button',
-                {
-                  type: 'button',
-                  className: 'hsw-jump-latest',
-                  onClick: scrollToLatest,
-                  children: unseenCount > 0 ? t('lane.jumpLatestN', unseenCount) : t('lane.jumpLatest')
-                },
-                'jump'
-              )
-            },
-            'footer'
-          )
-        : null,
       jsx(
         LaneSay,
         {
@@ -10117,7 +12757,8 @@ const MemberSparkline = memo(function MemberSparkline({ bins, tone = 'info' }) {
 
 const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, compact = false, onSelect, onSelectScope }) {
   const name = label(m)
-  const retired = isRetiredMember(m)
+  const actInfo = useMemberLiveActivity(m)
+  const retired = actInfo.retired
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
   const objective = String(m.objective || m.role_profile || m.kind || '').trim()
   const modelStr = shortModel(m.model)
@@ -10131,9 +12772,10 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
       : t('members.noPostsYet'))
   const activeClaims = m.active_claims || []
   const stateTone = toneOf(m)
-  const working = !retired && isWorkingState(m.display_state || m.state)
+  const working = actInfo.working
+  const isStandby = actInfo.isStandby
   const parked = !retired && !working && isParkedState(m.display_state || m.state)
-  const liveAct = working && m.live_activity && m.live_activity.label ? m.live_activity : null
+  const liveAct = actInfo.liveAct
   const wakeCount = Number(m.wake_count) || 0
   const tasksTotal = Number(m.tasks_total) || 0
   const tasksDone = Number(m.tasks_done) || 0
@@ -10142,6 +12784,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const unreadCnt = Number(m.unread) || 0
   const waitClean = cleanHandle(m.waiting_on_label)
+  const badges = Array.isArray(m.badges) ? m.badges : []
 
   const callsOrigin = useZeroOrigin(callsCount)
   const tokOrigin = useZeroOrigin(tokCount)
@@ -10244,9 +12887,18 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
 
   return jsxs('button', {
     type: 'button',
-    className: cn('hsw-member-card', compact && 'is-compact', retired && 'is-retired', working && 'is-live', active && 'is-selected'),
+    className: cn(
+      'hsw-member-card',
+      compact && 'is-compact',
+      retired && 'is-retired',
+      working && 'is-live',
+      isStandby && 'is-standby',
+      active && 'is-selected'
+    ),
+    'data-standby': isStandby ? '1' : '0',
     onClick: () => onSelect(m),
     children: [
+      isStandby ? jsx('span', { className: 'hsw-standby-veil', 'aria-hidden': 'true' }, 'veil') : null,
       jsx(
         RoleAvatar,
         {
@@ -10254,9 +12906,17 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
           size: compact ? 38 : 46,
           retired,
           state: m.display_state || m.state || '',
-          phase: (m.live_stream && m.live_stream.phase) || '',
-          activityKind: (m.live_activity && m.live_activity.kind) || '',
-          seed: m.session || name
+          phase: actInfo.phase || (m.live_stream && m.live_stream.phase) || '',
+          activityKind: actInfo.activityKind || (m.live_activity && m.live_activity.kind) || '',
+          seed: m.session || name,
+          animated: true,
+          inspectLabel: t('mascot.inspectHint', name),
+          inspectData: {
+            session: m.session || '',
+            name,
+            member: m,
+            tel: mTel
+          }
         },
         'av'
       ),
@@ -10289,6 +12949,18 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                     },
                     'state'
                   ),
+                  !isStandby && !retired
+                    ? jsx(
+                        MascotActivityBubble,
+                        {
+                          t,
+                          animState: actInfo.animState,
+                          detail: liveAct ? '' : actInfo.activityDetail,
+                          toolName: liveAct ? '' : actInfo.toolName
+                        },
+                        'bub'
+                      )
+                    : null,
                   objective ? jsx('span', { className: 'hsw-member-obj', title: objective, children: objective }, 'obj') : null,
                   isAllView && m.scope_label && m.scope_id
                     ? jsx(
@@ -10319,12 +12991,19 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                         'span',
                         {
                           className: 'hsw-lock-pill',
-                          title: activeClaims.join(', '),
+                          title: activeClaims.map(c => (typeof c === 'string' ? c : (c && (c.item || c.path)) || '')).join(', '),
                           children: [
                             jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
                             jsx(
                               'span',
-                              { className: 'hsw-mono', children: activeClaims.length === 1 ? activeClaims[0] : activeClaims.length },
+                              {
+                                className: 'hsw-mono',
+                                children:
+                                  activeClaims.length === 1
+                                    ? (typeof activeClaims[0] === 'object' && activeClaims[0].display_path) ||
+                                      shortPath(typeof activeClaims[0] === 'string' ? activeClaims[0] : (activeClaims[0] && (activeClaims[0].item || activeClaims[0].path)) || '')
+                                    : activeClaims.length
+                              },
                               'it'
                             )
                           ]
@@ -10368,7 +13047,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
               },
               'top'
             ),
-            liveAct ? jsx(LiveActivityPill, { activity: liveAct, working: true }, 'act') : null,
+            badges.length > 0 ? jsx(BadgeRow, { badges, max: 2 }, 'bdg') : null,
+            liveAct ? jsx(LiveActivityPill, { activity: liveAct, working: working || actInfo.animState === 'waiting_tool' }, 'act') : null,
             preview ? jsx('div', { className: 'hsw-member-preview', children: preview }, 'prev') : null
           ]
         },
@@ -10618,14 +13298,17 @@ const Members = memo(function Members({
                     gainTone: 'standby',
                     dropTone: 'activated'
                   }
-                ].map(tier =>
-                  jsxs(
+                ].map(tier => {
+                  const isEmpty = tier.count === 0 && triageFilter !== tier.id
+                  return jsxs(
                     'button',
                     {
                       type: 'button',
-                      className: cn('hsw-triage-pill', tier.cls, triageFilter === tier.id && 'is-on'),
+                      disabled: isEmpty,
+                      'aria-disabled': isEmpty ? 'true' : undefined,
+                      className: cn('hsw-triage-pill', tier.cls, triageFilter === tier.id && 'is-on', isEmpty && 'is-disabled'),
                       'aria-pressed': triageFilter === tier.id,
-                      onClick: () => setTriageFilter(cur => (cur === tier.id ? 'all' : tier.id)),
+                      onClick: isEmpty ? undefined : () => setTriageFilter(cur => (cur === tier.id ? 'all' : tier.id)),
                       children: [
                         jsx('span', { children: tier.label }, 'lbl'),
                         jsx(
@@ -10648,7 +13331,7 @@ const Members = memo(function Members({
                     },
                     tier.id
                   )
-                )
+                })
               },
               'triage'
             )
@@ -13795,7 +16478,7 @@ export const GraphTab = memo(function GraphTab({
 
 // ── files cockpit & command palette ──────────────────────────────────────
 
-const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
+const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
   const [filter, setFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [openKey, setOpenKey] = useState('')
@@ -13804,6 +16487,17 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
   const members = data.members || []
   const isAllView = (data.scopes_tree || []).length > 1
   const q = query.trim().toLowerCase()
+
+  useEffect(() => {
+    const counts = {
+      all: files.all.length + files.locks.length,
+      images: files.images.length,
+      diffs: files.diffs.length,
+      notes: files.notes.length,
+      checks: files.checks.length
+    }
+    if (filter !== 'all' && (counts[filter] || 0) === 0) setFilter('all')
+  }, [filter, files.all.length, files.locks.length, files.images.length, files.diffs.length, files.notes.length, files.checks.length])
 
   const resolveProducerSession = item => {
     if (!item) return ''
@@ -13816,7 +16510,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
 
   const matchesQuery = item => {
     if (!q) return true
-    return [item.name, item.path, item.producer_label, item.type, item.kind, item.summary, item.scope_label]
+    return [item.name, item.path, item.producer_label, item.type, item.kind, item.friendly_kind, item.summary, item.scope_label]
       .some(v => String(v || '').toLowerCase().includes(q))
   }
 
@@ -13826,9 +16520,18 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
   }, [files.images, filter, q])
 
   const filteredList = useMemo(() => {
-    const src = filter === 'images' ? [] : filter === 'diffs' ? files.diffs : filter === 'checks' ? files.checks : [...files.diffs, ...files.checks]
+    const src =
+      filter === 'images'
+        ? []
+        : filter === 'diffs'
+          ? files.diffs
+          : filter === 'notes'
+            ? files.notes
+            : filter === 'checks'
+              ? files.checks
+              : [...files.diffs, ...files.notes, ...files.checks]
     return src.filter(matchesQuery)
-  }, [files.diffs, files.checks, filter, q])
+  }, [files.diffs, files.notes, files.checks, filter, q])
 
   if (!files.all.length && !files.locks.length) {
     return jsx(PanelEmpty, {
@@ -13842,6 +16545,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
     { id: 'all', label: t('files.filterAll'), count: files.all.length },
     { id: 'images', label: t('files.filterImages'), count: files.images.length },
     { id: 'diffs', label: t('files.filterDiffs'), count: files.diffs.length },
+    { id: 'notes', label: t('files.filterNotes'), count: files.notes.length },
     { id: 'checks', label: t('files.filterChecks'), count: files.checks.length }
   ]
 
@@ -13876,15 +16580,18 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
                 className: 'hsw-triage-bar',
                 role: 'tablist',
                 'aria-label': t('files.title'),
-                children: filterOptions.map(opt =>
-                  jsxs(
+                children: filterOptions.map(opt => {
+                  const isEmpty = opt.id !== 'all' && opt.count === 0
+                  return jsxs(
                     'button',
                     {
                       type: 'button',
                       role: 'tab',
                       'aria-selected': filter === opt.id,
-                      className: cn('hsw-filter-pill', filter === opt.id && 'is-on'),
-                      onClick: () => setFilter(opt.id),
+                      disabled: isEmpty,
+                      'aria-disabled': isEmpty ? 'true' : undefined,
+                      className: cn('hsw-filter-pill', filter === opt.id && 'is-on', isEmpty && 'is-disabled'),
+                      onClick: isEmpty ? undefined : () => setFilter(opt.id),
                       children: [
                         jsx('span', { children: opt.label }, 'l'),
                         opt.count > 0 ? jsx('span', { className: 'hsw-mono hsw-dim', children: ` ${opt.count}` }, 'c') : null
@@ -13892,7 +16599,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
                     },
                     opt.id
                   )
-                )
+                })
               },
               'filters'
             )
@@ -13915,13 +16622,16 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
                       ...files.locks.map((lk, idx) => {
                         const holder = cleanHandle(lk.holder_label || lk.owner_label || '')
                         const sid = resolveProducerSession({ producer_session: lk.holder_session, producer_label: holder })
+                        const rawLockPath = String(lk.item || lk.path || '')
+                        const dispLockPath = lk.display_path || shortPath(rawLockPath)
                         return jsxs(
                           'span',
                           {
                             className: 'hsw-lock-pill',
+                            title: rawLockPath || dispLockPath,
                             children: [
                               jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
-                              jsx('span', { className: 'hsw-mono', children: shortPath(lk.item || lk.path || '') }, 'it'),
+                              jsx('span', { className: 'hsw-mono', children: dispLockPath }, 'it'),
                               holder
                                 ? sid && onSelectMember
                                   ? jsx(
@@ -13966,7 +16676,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
                               {
                                 className: 'hsw-card hsw-file-thumb-card',
                                 children: [
-                                  jsx(AttachmentThumb, { t, ctx, scopeId: artScope, att: img }, 'th'),
+                                  jsx(AttachmentThumb, { t, ctx, viewer, scopeId: artScope, att: img }, 'th'),
                                   jsxs(
                                     'div',
                                     {
@@ -14025,7 +16735,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
                               {
                                 className: 'hsw-file-card-top',
                                 children: [
-                                  jsx('span', { className: 'hsw-chip', children: item.friendly_kind || friendlyArtifactType(t, item.type || item.kind) }, 'tp'),
+                                  jsx('span', { className: cn('hsw-chip', isNoteFileEntry(item) && 'is-kind-note'), children: item.friendly_kind || friendlyArtifactType(t, item.type || item.kind, item) }, 'tp'),
                                   jsx(
                                     FileChip,
                                     {
@@ -14093,6 +16803,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, scopeId, data, onSelectMember,
                                   {
                                     t,
                                     ctx,
+                                    viewer,
                                     scopeId: artScope,
                                     att: item,
                                     onClose: () => setOpenKey('')
@@ -14355,8 +17066,10 @@ const Panel = memo(function Panel({
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
+  const fxMode = useFxMode()
   const ref = useRef(null)
   const dragRef = useRef(null)
+  useCelebrationWatcher(ref, data, fxMode)
 
   useEffect(() => {
     setWorkstreamFilter('all')
@@ -14405,6 +17118,11 @@ const Panel = memo(function Panel({
       if (paletteOpen) {
         event.stopPropagation()
         setPaletteOpen(false)
+        return
+      }
+      if ($mascotInspector.get()) {
+        event.stopPropagation()
+        closeMascotInspector()
         return
       }
       if ($lightbox.get()) {
@@ -14524,6 +17242,7 @@ const Panel = memo(function Panel({
         ? jsx(Board, {
             t,
             ctx,
+            viewer,
             scopeId,
             data,
             onAsk,
@@ -14556,6 +17275,7 @@ const Panel = memo(function Panel({
             ? jsx(FilesTab, {
                 t,
                 ctx,
+                viewer,
                 scopeId,
                 data,
                 onSelectMember: openMemberDrawer,
@@ -14610,7 +17330,8 @@ const Panel = memo(function Panel({
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
       jsx('div', { className: 'hsw-body', children: body }, 'body'),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
-      jsx(MediaLightbox, { t, ctx }, 'lightbox'),
+      jsx(MediaLightbox, { t, ctx, viewer, fxMode }, 'lightbox'),
+      jsx(MascotStudioModal, { t, data, telemetry, onSelectMember: openMemberDrawer, fxMode }, 'studio'),
       jsx(
         CommandPalette,
         {
@@ -15225,7 +17946,7 @@ const CSS = `
 .hsw-scope-chip:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 
 .hsw-body{display:flex;min-width:0;min-height:0;flex:1;overflow:visible}
-.hsw-rows{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:22px 14px 12px}
+.hsw-rows{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:22px 14px 12px}
 .hsw-overview{gap:10px}
 .hsw-section{display:flex;flex-direction:column;gap:6px;min-width:0}
 .hsw-ws-grid,.hsw-team-grid{display:flex;flex-direction:column;gap:6px;overflow:visible;min-width:0}
@@ -15248,7 +17969,7 @@ const CSS = `
 .hsw-goal-sub{font-size:.74rem;line-height:1.45;color:var(--ui-text-tertiary)}
 .hsw-inline-toggle{border:0;background:transparent;color:var(--ui-accent);font-size:.7rem;cursor:pointer;padding:0 0 0 6px}
 
-.hsw-tasks-bar{padding:0;overflow:visible}
+.hsw-tasks-bar{padding:0;overflow:visible;overflow-anchor:none}
 .hsw-tasks-bar>.hsw-accordion-btn{border-radius:10px}
 .hsw-accordion-btn{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border:0;background:transparent;color:var(--ui-text-primary);font-size:.76rem;text-align:left;cursor:pointer}
 .hsw-accordion-btn:hover{background:var(--ui-row-hover-background)}
@@ -15256,7 +17977,7 @@ const CSS = `
 .hsw-check-ring.is-done{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 20%,transparent);color:var(--ui-green,rgb(31,138,101))}
 .hsw-check-ring.is-cancelled{background:color-mix(in srgb,var(--ui-yellow,#d9a441) 18%,transparent);color:var(--ui-yellow,#d9a441)}
 .hsw-tasks-summary{font-weight:550}
-.hsw-accordion-body{display:flex;flex-direction:column;gap:4px;padding:6px 12px 10px;border-top:1px solid var(--ui-stroke-tertiary)}
+.hsw-accordion-body{display:flex;flex-direction:column;gap:4px;padding:6px 12px 10px;border-top:1px solid var(--ui-stroke-tertiary);overflow-anchor:none}
 .hsw-task-row{display:flex;align-items:center;gap:8px;min-height:24px;padding:2px 4px;border-radius:6px;font-size:.73rem;color:var(--ui-text-secondary)}
 .hsw-task-row:hover{background:var(--ui-row-hover-background)}
 .hsw-task-name{color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -15330,9 +18051,12 @@ const CSS = `
 .hsw-ws-filter-pill{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-width:0;padding:2px 7px;font-size:.66rem}
 .hsw-ws-filter-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 
-.hsw-team-card{display:flex;align-items:center;gap:10px;width:100%;min-width:0;max-width:100%;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .12s ease,border-color .12s ease}
+.hsw-team-card{position:relative;display:flex;align-items:center;gap:10px;width:100%;min-width:0;max-width:100%;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .12s ease,border-color .12s ease}
 .hsw-team-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-team-card.is-live,.hsw-member-card.is-live{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 28%,var(--ui-stroke-tertiary))}
+.hsw-standby-veil{position:absolute;inset:0;border-radius:inherit;pointer-events:none;z-index:2;background:rgba(148,163,184,.14);box-shadow:inset 0 0 0 1px rgba(148,163,184,.16);transition:opacity .22s ease}
+.hsw-team-card.is-standby .hsw-avatar,.hsw-member-card.is-standby .hsw-avatar{position:relative;z-index:3}
+.hsw-team-card.is-standby .hsw-team-info,.hsw-member-card.is-standby .hsw-member-body{opacity:.82;transition:opacity .22s ease}
 .hsw-team-info{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;overflow:visible}
 .hsw-team-top{display:flex;align-items:center;flex-wrap:wrap;row-gap:3px;gap:6px;min-width:0;overflow:visible}
 .hsw-team-name{font-size:.78rem;font-weight:600;color:var(--ui-text-primary);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -15349,30 +18073,25 @@ const CSS = `
 .hsw-eq-bar:nth-child(3){animation-delay:.4s}
 @keyframes hsw-eq{0%,100%{transform:scaleY(.32)}50%{transform:scaleY(1)}}
 
-.hsw-avatar{position:relative;display:inline-flex;align-items:center;justify-content:center;padding:0;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);overflow:hidden;flex:none;isolation:isolate}
-.hsw-avatar-svg{position:relative;z-index:2;width:100%;height:100%;display:block;overflow:visible;image-rendering:pixelated}
+.hsw-avatar{position:relative;display:inline-flex;align-items:center;justify-content:center;padding:0;border-radius:9px;border:1px solid var(--ui-stroke-tertiary);overflow:hidden;flex:none;isolation:isolate}
+.hsw-avatar.is-inspectable{cursor:pointer;transition:transform .14s ease,box-shadow .14s ease,border-color .14s ease}
+.hsw-avatar.is-inspectable:hover{transform:scale(1.04);box-shadow:0 0 0 1.5px var(--ui-accent),0 4px 12px rgba(0,0,0,.35)}
+.hsw-avatar.is-inspectable:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.hsw-avatar-svg{position:relative;z-index:2;width:100%;height:100%;display:block;overflow:visible}
 .hsw-av-aura{position:absolute;inset:-2px;z-index:1;pointer-events:none;border-radius:inherit;opacity:0;background:radial-gradient(circle at 58% 62%,color-mix(in srgb,currentColor 38%,transparent) 0%,transparent 72%)}
-.hsw-avatar[data-av-live="1"] .hsw-av-aura,.hsw-avatar[data-av-live="1"] [data-px-layer="body-rig"],.hsw-avatar[data-av-live="1"] [data-px-layer="screen-glow"]{will-change:transform,opacity}
-.hsw-avatar [data-px-layer="body-rig"]{transform-box:view-box;transform-origin:24px 31px}
-.hsw-avatar [data-px-layer="fx-sparkle"],.hsw-avatar [data-px-layer="fx-alert"],.hsw-avatar [data-px-layer="fx-check"]{transform-box:fill-box;transform-origin:center center;opacity:0}
-.hsw-avatar [data-px-layer="pose-b"],.hsw-avatar [data-px-layer="pose-blink"]{opacity:0}
-.hsw-avatar[data-av-state="working"] [data-px-layer="screen-glow"]{opacity:.88}
-.hsw-avatar[data-av-state="working"] .hsw-av-aura{opacity:.52}
-.hsw-avatar[data-av-state="thinking"] [data-px-layer="screen-glow"]{opacity:.72}
-.hsw-avatar[data-av-state="thinking"] [data-px-layer="fx-sparkle"]{opacity:.92}
-.hsw-avatar[data-av-state="thinking"] .hsw-av-aura{opacity:.42}
-.hsw-avatar[data-av-state="idle"] [data-px-layer="screen-glow"]{opacity:.30}
-.hsw-avatar[data-av-state="idle"] [data-px-layer="face-light"]{opacity:.15}
-.hsw-avatar[data-av-state="idle"] .hsw-av-aura{opacity:.16}
+.hsw-avatar[data-av-live="1"] .hsw-av-aura,.hsw-avatar[data-av-live="1"] [data-ms-layer="body-rig"],.hsw-avatar[data-av-live="1"] [data-ms-layer="head-rig"],.hsw-avatar[data-av-live="1"] [data-ms-layer="screen-glow"]{will-change:transform,opacity}
+.hsw-avatar [data-ms-layer="body-rig"]{transform-box:view-box;transform-origin:64px 98px}
+.hsw-avatar [data-ms-layer="head-rig"]{transform-box:view-box;transform-origin:64px 72px}
+.hsw-avatar [data-ms-layer="hair-back"]{transform-box:view-box;transform-origin:64px 36px}
+.hsw-avatar [data-ms-layer="pose-action"],.hsw-avatar [data-ms-layer="fx-layer"],.hsw-avatar [data-ms-layer="key-sparks"]{transform-box:fill-box;transform-origin:center center}
+.hsw-avatar [data-ms-layer="pose-b"],.hsw-avatar [data-ms-layer="eyes-blink"]{opacity:0}
+.hsw-avatar[data-av-state="writing"] .hsw-av-aura,.hsw-avatar[data-av-state="running"] .hsw-av-aura,.hsw-avatar[data-av-state="coordinating"] .hsw-av-aura{opacity:.52}
+.hsw-avatar[data-av-state="thinking"] .hsw-av-aura,.hsw-avatar[data-av-state="reading"] .hsw-av-aura,.hsw-avatar[data-av-state="searching"] .hsw-av-aura,.hsw-avatar[data-av-state="reviewing"] .hsw-av-aura{opacity:.42}
+.hsw-avatar[data-av-state="standby"] .hsw-av-aura,.hsw-avatar[data-av-state="waiting_tool"] .hsw-av-aura{opacity:.18}
 .hsw-avatar[data-av-state="blocked"]{border-color:rgba(249,115,22,.58)}
-.hsw-avatar[data-av-state="blocked"] [data-px-layer="screen-glow"]{opacity:.35}
-.hsw-avatar[data-av-state="blocked"] [data-px-layer="fx-alert"]{opacity:1}
 .hsw-avatar[data-av-state="blocked"] .hsw-av-aura{opacity:.68;background:radial-gradient(circle at 50% 50%,rgba(239,68,68,.42) 0%,rgba(245,158,11,.26) 46%,transparent 76%)}
-.hsw-avatar[data-av-state="done"] [data-px-layer="screen-glow"]{opacity:.22}
-.hsw-avatar[data-av-state="done"] [data-px-layer="face-light"]{opacity:.08}
-.hsw-avatar[data-av-state="done"] [data-px-layer="fx-check"]{opacity:.90}
-.hsw-avatar[data-av-state="done"] .hsw-av-aura{opacity:.14}
-.hsw-avatar.is-retired{opacity:.58;filter:saturate(.45)}
+.hsw-avatar[data-av-state="done"] .hsw-av-aura{opacity:.24}
+.hsw-avatar.is-retired{opacity:.62;filter:saturate(.5)}
 
 .hsw-feed,.hsw-members-root,.hsw-members-wrap{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column}
 .hsw-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:10px 14px 6px}
@@ -15385,11 +18104,13 @@ const CSS = `
 .hsw-filter-bar{display:flex;flex-direction:column;gap:6px;padding:6px 14px 8px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35)}
 .hsw-filter-group{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
 .hsw-filter-label{font-size:.64rem;text-transform:uppercase;letter-spacing:.05em;color:var(--ui-text-quaternary);margin-right:4px}
-.hsw-filter-pill{padding:2px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.68rem;cursor:pointer}
-.hsw-filter-pill:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-filter-pill{padding:2px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.68rem;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease,opacity .12s ease}
+.hsw-filter-pill:hover:not(:disabled){background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-filter-pill.is-on{background:var(--ui-accent);border-color:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-weight:600}
+.hsw-filter-pill:disabled,.hsw-filter-pill.is-disabled{opacity:.44;cursor:default;filter:saturate(.4)}
 
-.hsw-feed-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:10px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:8px 14px 12px}
+.hsw-feed-scroll-wrap{position:relative;display:flex;flex:1;min-height:0;flex-direction:column}
+.hsw-feed-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:10px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:8px 14px 48px}
 .hsw-feed-content{display:flex;flex-direction:column;gap:10px;min-width:0}
 .hsw-lane-content{display:flex;flex-direction:column;gap:8px;min-width:0}
 .hsw-load-older-wrap{display:flex;justify-content:center;padding:2px 0 4px}
@@ -15429,7 +18150,7 @@ const CSS = `
 .hsw-group-head{display:flex;align-items:center;gap:6px;padding:2px 2px 4px}
 .hsw-group-toggle{display:flex;align-items:center;gap:6px;width:100%;padding:4px 2px;border:0;background:transparent;cursor:pointer;text-align:left}
 .hsw-group-toggle:hover .hsw-section-label-inline{color:var(--ui-text-secondary)}
-.hsw-member-card{display:flex;align-items:flex-start;gap:10px;width:100%;min-width:0;max-width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:left;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,border-color .1s ease}
+.hsw-member-card{position:relative;display:flex;align-items:flex-start;gap:10px;width:100%;min-width:0;max-width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:left;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,border-color .1s ease}
 .hsw-member-card:hover,.hsw-member-card.is-selected{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-tertiary)}
 .hsw-member-card.is-retired{opacity:.78}
 .hsw-member-body{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;overflow:visible}
@@ -15475,12 +18196,12 @@ const CSS = `
 .hsw-say-send:disabled{opacity:.45;cursor:default}
 .hsw-say-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-lane-scroll-wrap{position:relative;display:flex;flex:1;min-height:0;flex-direction:column}
-.hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:10px 14px}
+.hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:10px 14px 48px}
 .hsw-lane-sentinel{height:1px;width:100%;flex:none;pointer-events:none}
 .hsw-lane-loading{padding:18px 12px;text-align:center;font-size:.73rem;color:var(--ui-text-tertiary)}
-.hsw-lane-footer{display:flex;justify-content:center;align-items:center;padding:5px 12px;border-top:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.38);flex:none}
-.hsw-jump-latest{height:24px;padding:0 12px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:color-mix(in srgb,var(--ui-bg-elevated) 92%,#0b0b0c);color:var(--ui-text-primary);font-size:.68rem;font-weight:600;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.35)}
-.hsw-jump-latest:hover{border-color:var(--ui-accent);color:var(--ui-accent)}
+.hsw-lane-footer{position:absolute;right:14px;bottom:10px;left:auto;z-index:8;display:flex;justify-content:flex-end;align-items:center;padding:0;border:0;background:transparent;pointer-events:none}
+.hsw-jump-latest{pointer-events:auto;height:26px;padding:0 11px;border:1px solid color-mix(in srgb,var(--ui-accent) 42%,var(--ui-stroke-secondary));border-radius:999px;background:color-mix(in srgb,var(--ui-bg-elevated) 92%,rgb(11,11,12));color:var(--ui-text-primary);font-size:.67rem;font-weight:600;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.42);transition:border-color .14s ease,color .14s ease,transform .14s ease}
+.hsw-jump-latest:hover{border-color:var(--ui-accent);color:var(--ui-accent);transform:translateY(-1px)}
 .hsw-commentary{display:flex;flex-direction:column;min-width:0;max-width:100%;border-left:2px solid var(--ui-stroke-tertiary);padding-left:8px;opacity:.78;transition:opacity .15s ease,border-color .15s ease}
 .hsw-commentary:hover,.hsw-commentary.is-open{opacity:1;border-left-color:var(--ui-stroke-secondary)}
 .hsw-commentary-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.7rem;text-align:left;cursor:pointer}
@@ -15498,8 +18219,9 @@ const CSS = `
 .hsw-unit-btn:disabled{opacity:.45;cursor:default}
 .hsw-unit-feedback{font-size:.64rem;color:var(--ui-accent);white-space:nowrap}
 .hsw-triage-bar{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;max-width:100%}
-.hsw-triage-pill{display:inline-flex;align-items:center;gap:4px;height:23px;padding:0 7px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:rgba(11,11,12,.42);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer;min-width:0}
-.hsw-triage-pill:hover{border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
+.hsw-triage-pill{display:inline-flex;align-items:center;gap:4px;height:23px;padding:0 7px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:rgba(11,11,12,.42);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer;min-width:0;transition:border-color .12s ease,color .12s ease,opacity .12s ease}
+.hsw-triage-pill:hover:not(:disabled){border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
+.hsw-triage-pill:disabled,.hsw-triage-pill.is-disabled{opacity:.44;cursor:default;filter:saturate(.4)}
 .hsw-triage-pill.is-on{border-color:var(--ui-accent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 12%,rgba(11,11,12,.5))}
 .hsw-triage-pill.is-attn.is-on{border-color:rgb(245,158,11);color:rgb(251,191,36)}
 .hsw-triage-pill.is-act.is-on{border-color:rgb(34,197,94);color:rgb(74,222,128)}
@@ -15645,9 +18367,10 @@ const CSS = `
 .hsw-graph-stats{font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-graph-controls{display:inline-flex;align-items:center;gap:6px;margin-left:auto}
 .hsw-seg{display:inline-flex;align-items:center;padding:2px;border-radius:7px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary)}
-.hsw-seg-btn{height:20px;padding:0 9px;border:0;border-radius:5px;background:transparent;color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer}
-.hsw-seg-btn:hover{color:var(--ui-text-secondary)}
+.hsw-seg-btn{height:20px;padding:0 9px;border:0;border-radius:5px;background:transparent;color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer;transition:color .12s ease,background-color .12s ease,opacity .12s ease}
+.hsw-seg-btn:hover:not(:disabled){color:var(--ui-text-secondary)}
 .hsw-seg-btn.is-on{background:var(--ui-bg-elevated);color:var(--ui-text-primary);box-shadow:0 1px 2px rgba(0,0,0,.22)}
+.hsw-seg-btn:disabled,.hsw-seg-btn.is-disabled{opacity:.44;cursor:default;filter:saturate(.4)}
 .hsw-graph-pill{height:24px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.66rem;cursor:pointer}
 .hsw-graph-pill:hover:not(:disabled){background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-graph-pill:disabled{opacity:.38;cursor:default}
@@ -15921,14 +18644,14 @@ const CSS = `
 .hsw-bb-tabs{align-self:flex-start;max-width:100%;overflow-x:auto}
 .hsw-bb-sub{font-size:.67rem;color:var(--ui-text-tertiary);line-height:1.35;padding:0 2px}
 .hsw-bb-title{font-size:.73rem;font-weight:600;color:var(--ui-text-primary);min-width:0;word-break:break-word}
-.hsw-bb-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;overscroll-behavior:contain}
+.hsw-bb-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none}
 .hsw-bb-row{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.38)}
 .hsw-bb-row-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .hsw-bb-text{font-size:.73rem;color:var(--ui-text-secondary);min-width:0;word-break:break-word}
 .hsw-bb-empty{font-size:.72rem;padding:6px 2px}
 .hsw-bb-board-pill{flex:none}
 .hsw-files{display:flex;flex-direction:column;min-width:0;min-height:0;flex:1}
-.hsw-files-scroll{display:flex;flex-direction:column;gap:10px;padding:4px 14px 12px;overflow-y:auto;overscroll-behavior:contain;min-height:0;flex:1}
+.hsw-files-scroll{display:flex;flex-direction:column;gap:10px;padding:4px 14px 12px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;min-height:0;flex:1}
 .hsw-files-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(132px,100%),1fr));gap:8px}
 .hsw-file-thumb-card{display:flex;flex-direction:column;gap:5px;padding:6px}
 .hsw-file-thumb-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
@@ -16061,7 +18784,76 @@ const CSS = `
   .hsw-members-split>.hsw-members-detail{display:flex;flex:1;min-width:0;min-height:0}
 }
 
-@media (prefers-reduced-motion: reduce){ .hsw-prog-fill{transition:none} .hsw-band,.hsw-ws-card,.hsw-ws-chip,.hsw-team-card,.hsw-member-card,.hsw-tab,.hsw-stat-wrap,.hsw-absorb-val,.hsw-thinking-block,.hsw-board-card,.hsw-handoff-chip,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user{transition:none;transform:none} .hsw-dot-pulse,.hsw-hex-dot.is-working,.hsw-ws-chip-dot.is-working,.hsw-eq-bar,.hsw-stat-delta,.hsw-absorb-chip,.hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val,.hsw-think-shimmer,.hsw-dither-dot,.hsw-hex-link.is-pulse,.hsw-edge.is-hot,.hsw-hex-pulse-ring{animation:none!important} }
+.hsw-chip.is-kind-note{color:rgb(167,139,250);border-color:rgba(167,139,250,.36);background:rgba(139,92,246,.12)}
+.hsw-file-preview-warn{font-size:.66rem;padding:4px 7px;border-radius:5px;border:1px solid rgba(245,158,11,.38);background:rgba(245,158,11,.10);color:rgb(251,191,36)}
+.hsw-attach-pre.is-note{max-height:320px;line-height:1.52;font-family:inherit;font-size:.73rem;color:var(--ui-text-primary)}
+
+.hsw-mission-hud{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;padding:7px 11px;border-color:var(--ui-stroke-tertiary);background:linear-gradient(90deg,color-mix(in srgb,var(--ui-bg-secondary) 84%,rgb(11,11,12)) 0%,color-mix(in srgb,var(--ui-bg-tertiary) 66%,rgb(11,11,12)) 100%)}
+.hsw-mission-hud.is-shipped{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 46%,var(--ui-stroke-tertiary));background:linear-gradient(90deg,color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 12%,var(--ui-bg-secondary)) 0%,color-mix(in srgb,var(--ui-bg-tertiary) 72%,rgb(11,11,12)) 100%)}
+.hsw-mission-hud.is-cancelled{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 42%,var(--ui-stroke-tertiary))}
+.hsw-mission-stepper{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;flex-wrap:nowrap;overflow:hidden}
+.hsw-mission-step{display:inline-flex;align-items:center;gap:4px;font-size:.64rem;font-weight:550;color:var(--ui-text-quaternary);white-space:nowrap;min-width:0}
+.hsw-mission-step.is-done{color:var(--ui-text-secondary)}
+.hsw-mission-step.is-current{color:var(--ui-text-primary);font-weight:650}
+.hsw-mission-step.is-cancelled{color:var(--ui-yellow,#d9a441);font-weight:650}
+.hsw-mission-dot{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border-radius:999px;border:1px solid var(--ui-stroke-secondary);background:rgba(11,11,12,.5);font-size:.54rem;font-weight:750;flex:none}
+.hsw-mission-step.is-done .hsw-mission-dot{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,transparent);background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 20%,transparent);color:var(--ui-green,rgb(31,138,101))}
+.hsw-mission-step.is-current .hsw-mission-dot{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 22%,transparent);box-shadow:0 0 0 2px color-mix(in srgb,var(--ui-accent) 22%,transparent)}
+.hsw-mission-step.is-cancelled .hsw-mission-dot{border-color:var(--ui-yellow,#d9a441);color:var(--ui-yellow,#d9a441);background:color-mix(in srgb,var(--ui-yellow,#d9a441) 16%,transparent)}
+.hsw-mission-conn{display:inline-block;width:12px;height:1px;background:var(--ui-stroke-tertiary);margin:0 1px;flex:none}
+.hsw-mission-step.is-done .hsw-mission-conn{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 55%,transparent)}
+.hsw-mission-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0;max-width:100%}
+.hsw-mission-stat{font-size:.63rem;color:var(--ui-text-tertiary);padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.42);white-space:nowrap}
+
+.hsw-badge-row{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;max-width:100%}
+.hsw-badge-row.is-detailed{display:flex;flex-direction:column;align-items:stretch;gap:5px;width:100%}
+.hsw-badge-chip{display:inline-flex;align-items:center;gap:3.5px;height:17px;padding:0 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.48);font-size:.58rem;font-weight:600;line-height:1;color:var(--ui-text-secondary);white-space:nowrap;max-width:100%;overflow:hidden}
+.hsw-badge-lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-badge-ico{flex:none}
+.hsw-badge-chip.is-tone-good,.hsw-badge-chip.is-tone-emerald,.hsw-badge-card.is-tone-good,.hsw-badge-card.is-tone-emerald{color:rgb(74,222,128);border-color:rgba(52,211,153,.38);background:rgba(16,185,129,.12)}
+.hsw-badge-chip.is-tone-info,.hsw-badge-chip.is-tone-cyan,.hsw-badge-card.is-tone-info,.hsw-badge-card.is-tone-cyan{color:rgb(56,218,255);border-color:rgba(56,218,255,.38);background:rgba(6,182,212,.12)}
+.hsw-badge-chip.is-tone-accent,.hsw-badge-chip.is-tone-violet,.hsw-badge-card.is-tone-accent,.hsw-badge-card.is-tone-violet{color:rgb(196,155,255);border-color:rgba(192,132,252,.38);background:rgba(168,85,247,.12)}
+.hsw-badge-chip.is-tone-warn,.hsw-badge-chip.is-tone-gold,.hsw-badge-card.is-tone-warn,.hsw-badge-card.is-tone-gold{color:rgb(252,211,77);border-color:rgba(251,191,36,.4);background:rgba(245,158,11,.12)}
+.hsw-badge-chip.is-tone-muted{color:var(--ui-text-tertiary);border-color:var(--ui-stroke-tertiary);background:rgba(11,11,12,.45)}
+.hsw-badge-card{display:flex;flex-direction:column;gap:2px;padding:5px 8px;border-radius:7px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.48)}
+.hsw-badge-card-head{display:inline-flex;align-items:center;gap:5px;font-size:.67rem;font-weight:650}
+.hsw-badge-card-proof{font-size:.63rem;color:var(--ui-text-secondary);line-height:1.35}
+
+.hsw-av-bubble{display:inline-flex;align-items:center;gap:4px;max-width:min(220px,100%);min-width:0;height:18px;padding:0 7px;border-radius:999px;border:1px solid color-mix(in srgb,var(--ui-accent) 34%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--ui-accent) 10%,rgba(11,11,12,.6));color:var(--ui-text-primary);font-size:.61rem;font-weight:550;line-height:1;overflow:hidden}
+.hsw-av-bubble.is-st-writing,.hsw-av-bubble.is-st-running{border-color:rgba(52,211,153,.38);background:rgba(16,185,129,.12);color:rgb(110,231,183)}
+.hsw-av-bubble.is-st-thinking,.hsw-av-bubble.is-st-reading,.hsw-av-bubble.is-st-searching{border-color:rgba(56,218,255,.38);background:rgba(6,182,212,.12);color:rgb(125,211,252)}
+.hsw-av-bubble.is-st-coordinating,.hsw-av-bubble.is-st-reviewing{border-color:rgba(192,132,252,.38);background:rgba(168,85,247,.12);color:rgb(216,180,254)}
+.hsw-av-bubble.is-st-waiting_tool{border-color:rgba(251,191,36,.36);background:rgba(245,158,11,.10);color:rgb(252,211,77)}
+.hsw-av-bubble.is-st-done{border-color:rgba(52,211,153,.42);background:rgba(16,185,129,.14);color:rgb(74,222,128)}
+.hsw-av-bubble.is-st-blocked{border-color:rgba(248,113,113,.48);background:rgba(239,68,68,.14);color:rgb(252,165,165)}
+.hsw-av-bubble.is-st-standby{border-color:var(--ui-stroke-tertiary);background:rgba(148,163,184,.14);color:var(--ui-text-secondary)}
+.hsw-av-bubble-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.hsw-av-bubble-ico{flex:none;font-size:.6rem;font-weight:700}
+.hsw-av-bubble-dots{display:inline-flex;align-items:center;gap:2px;flex:none}
+.hsw-av-bubble-dots>span{width:3px;height:3px;border-radius:50%;background:currentColor;opacity:.4;animation:hsw-bubble-dot 1.2s ease-in-out infinite}
+.hsw-av-bubble-dots>span:nth-child(2){animation-delay:.2s}
+.hsw-av-bubble-dots>span:nth-child(3){animation-delay:.4s}
+@keyframes hsw-bubble-dot{0%,100%{opacity:.3;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
+
+.hsw-studio-backdrop{z-index:10010}
+.hsw-studio-card{display:flex;flex-direction:column;width:min(94vw,820px);max-height:90vh;min-width:0;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:color-mix(in srgb,var(--ui-bg-elevated) 95%,rgb(11,11,12));overflow:hidden;box-shadow:0 20px 56px rgba(0,0,0,.72)}
+.hsw-studio-name{font-size:.82rem;font-weight:700;color:var(--ui-text-primary);white-space:nowrap}
+.hsw-studio-body{display:flex;flex-wrap:wrap;gap:14px;padding:14px;overflow-y:auto;overscroll-behavior:contain;align-items:flex-start}
+.hsw-studio-stage{display:flex;flex-direction:column;align-items:center;gap:8px;flex:1 1 300px;min-width:0;max-width:100%}
+.hsw-studio-frame{display:flex;align-items:center;justify-content:center;width:min(512px,56vh,84vw,100%);height:auto;max-width:100%;aspect-ratio:1/1;border-radius:14px;border:1px solid var(--ui-stroke-tertiary);background:radial-gradient(circle at 50% 42%,rgba(148,163,184,.12) 0%,rgba(11,11,12,.7) 75%);padding:6px;box-sizing:border-box}
+.hsw-studio-avatar{width:100%!important;height:100%!important;min-width:0!important;border-radius:10px}
+.hsw-studio-bubble{max-width:min(360px,92%)}
+.hsw-studio-sidebar{display:flex;flex-direction:column;gap:11px;flex:1 1 240px;min-width:0;max-width:100%}
+.hsw-studio-sec{display:flex;flex-direction:column;gap:5px;min-width:0}
+.hsw-studio-pills,.hsw-studio-meta-chips{display:flex;flex-wrap:wrap;gap:5px;min-width:0}
+.hsw-fx-spark{position:fixed;width:5px;height:5px;border-radius:999px;pointer-events:none;z-index:2147483002;will-change:transform,opacity}
+
+@container hsw-panel (max-width: 440px){
+  .hsw-mission-step:not(.is-current) .hsw-mission-lbl{display:none}
+  .hsw-mission-conn{width:8px}
+}
+
+@media (prefers-reduced-motion: reduce){ .hsw-prog-fill{transition:none} .hsw-band,.hsw-ws-card,.hsw-ws-chip,.hsw-team-card,.hsw-member-card,.hsw-tab,.hsw-stat-wrap,.hsw-absorb-val,.hsw-thinking-block,.hsw-board-card,.hsw-handoff-chip,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user,.hsw-standby-veil,.hsw-avatar.is-inspectable,.hsw-jump-latest{transition:none;transform:none} .hsw-dot-pulse,.hsw-hex-dot.is-working,.hsw-ws-chip-dot.is-working,.hsw-eq-bar,.hsw-stat-delta,.hsw-absorb-chip,.hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val,.hsw-think-shimmer,.hsw-dither-dot,.hsw-hex-link.is-pulse,.hsw-edge.is-hot,.hsw-hex-pulse-ring,.hsw-av-bubble-dots>span{animation:none!important} }
 `
 
 const STYLE_ID = 'hermes-swarm-surface'
@@ -16205,6 +18997,7 @@ const EN = {
     openMedia: 'Open media preview',
     loading: 'Loading preview…',
     unavailable: 'Preview unavailable',
+    truncatedWarn: 'Showing partial inline preview — full artifact could not be fetched.',
     emptyPreview: 'No inline preview content',
     showAll: n => `Show all (${n})`,
     close: 'Close',
@@ -16339,10 +19132,12 @@ const EN = {
     filterAll: 'All',
     filterImages: 'Images',
     filterDiffs: 'Diffs & Files',
+    filterNotes: 'Notes',
     filterChecks: 'Checks',
     locksTitle: n => (n === 1 ? '1 active file lock' : `${n} active file locks`),
     typeDiff: 'Changes',
     typeSummary: 'Summary',
+    typeReport: 'Report',
     typeNotes: 'Notes',
     typeCheck: 'Check',
     typeLog: 'Log',
@@ -16416,6 +19211,50 @@ const EN = {
   composer: {
     swarm: 'Swarm',
     swarmTitle: 'Start a persistent multi-agent swarm (/swarm)'
+  },
+  hud: {
+    label: 'Mission progress',
+    phase: {
+      launch: 'Launch',
+      plan: 'Plan',
+      build: 'Build',
+      verify: 'Verify',
+      shipped: 'Shipped'
+    },
+    reopened: 'Reopened',
+    velocity: v => `${v}/m`,
+    velocityTitle: 'Board activity rate (posts per minute)',
+    checks: (p, tot) => `✓ ${p}/${tot}`,
+    checksTitle: 'Verification checks passed'
+  },
+  mascot: {
+    inspectHint: name => `Inspect @${name} in HD Studio`,
+    studioTitle: name => `Mascot Studio — @${name}`,
+    openSession: 'Open Live Session',
+    previewStates: 'State Preview',
+    liveMode: 'Live',
+    idleVignette: 'Standby Mood',
+    persona: 'Persona',
+    telemetry: 'Telemetry',
+    badges: 'Earned Badges',
+    state: {
+      thinking: 'Thinking',
+      writing: 'Writing',
+      reading: 'Reading',
+      searching: 'Searching',
+      running: 'Running',
+      waiting_tool: 'Monitoring',
+      coordinating: 'Coordinating',
+      reviewing: 'Reviewing',
+      standby: 'Standby',
+      done: 'Done',
+      blocked: 'Blocked'
+    },
+    idle: {
+      coffee: 'Coffee break',
+      phone: 'Checking phone',
+      music: 'Lo-fi music'
+    }
   }
 }
 
@@ -16546,6 +19385,7 @@ const AR = {
     openMedia: 'فتح معاينة الوسائط',
     loading: 'جارٍ تحميل المعاينة…',
     unavailable: 'المعاينة غير متاحة',
+    truncatedWarn: 'يُعرض جزء من المعاينة المضمّنة — تعذّر جلب الملف الكامل.',
     emptyPreview: 'لا محتوى للمعاينة',
     showAll: n => `عرض الكل (${n})`,
     close: 'إغلاق',
@@ -16680,10 +19520,12 @@ const AR = {
     filterAll: 'الكل',
     filterImages: 'الصور',
     filterDiffs: 'الفروقات والملفات',
+    filterNotes: 'الملاحظات',
     filterChecks: 'الفحوصات',
     locksTitle: n => (n === 1 ? 'قفل ملف نشط واحد' : `${n} أقفال ملفات نشطة`),
     typeDiff: 'تغييرات',
     typeSummary: 'ملخص',
+    typeReport: 'تقرير',
     typeNotes: 'ملاحظات',
     typeCheck: 'فحص',
     typeLog: 'سجل',
@@ -16757,6 +19599,50 @@ const AR = {
   composer: {
     swarm: 'سرب',
     swarmTitle: 'ابدأ سرب وكلاء متواصلاً (/swarm)'
+  },
+  hud: {
+    label: 'تقدّم المهمة',
+    phase: {
+      launch: 'إطلاق',
+      plan: 'تخطيط',
+      build: 'بناء',
+      verify: 'تحقق',
+      shipped: 'مُسلّم'
+    },
+    reopened: 'أُعيد فتحه',
+    velocity: v => `${v}/د`,
+    velocityTitle: 'معدل نشاط اللوحة (منشورات في الدقيقة)',
+    checks: (p, tot) => `✓ ${p}/${tot}`,
+    checksTitle: 'فحوصات التحقق الناجحة'
+  },
+  mascot: {
+    inspectHint: name => `معاينة @${name} في الاستوديو`,
+    studioTitle: name => `استوديو الشخصية — @${name}`,
+    openSession: 'فتح الجلسة المباشرة',
+    previewStates: 'معاينة الحالات',
+    liveMode: 'مباشر',
+    idleVignette: 'وضع الاستعداد',
+    persona: 'الشخصية',
+    telemetry: 'القياسات',
+    badges: 'الشارات المكتسبة',
+    state: {
+      thinking: 'يفكّر',
+      writing: 'يكتب',
+      reading: 'يقرأ',
+      searching: 'يبحث',
+      running: 'ينفّذ',
+      waiting_tool: 'يراقب',
+      coordinating: 'ينسّق',
+      reviewing: 'يراجع',
+      standby: 'استعداد',
+      done: 'مكتمل',
+      blocked: 'معلّق'
+    },
+    idle: {
+      coffee: 'استراحة قهوة',
+      phone: 'يتفقد الهاتف',
+      music: 'موسيقى هادئة'
+    }
   }
 }
 
@@ -16788,6 +19674,15 @@ export default {
         const evtName = type.slice(prefix.length)
         const payload = ev && ev.payload && typeof ev.payload === 'object' ? ev.payload : ev || {}
         if (
+          evtName === 'activity.update' ||
+          evtName === 'activity.clear' ||
+          evtName === 'tool.generating'
+        ) {
+          if (!isStreamEventForMountedSurface(evtName, payload)) return
+          applyLiveActivityEvent(evtName, payload)
+          return
+        }
+        if (
           evtName === 'reasoning.delta' ||
           evtName === 'thinking.delta' ||
           evtName === 'stream.delta' ||
@@ -16798,13 +19693,20 @@ export default {
         ) {
           if (!isStreamEventForMountedSurface(evtName, payload)) return
           applyLiveStreamEvent(evtName, payload)
+          applyLiveActivityEvent(evtName, payload)
           return
+        }
+        if (evtName.startsWith('step.') || evtName === 'scope.closed' || evtName === 'scope_closed') {
+          if (isStreamEventForMountedSurface(evtName, payload)) {
+            applyLiveActivityEvent(evtName, payload)
+          }
         }
         if (
           evtName.startsWith('board.') ||
           evtName.startsWith('lifecycle.') ||
           evtName.startsWith('scope.') ||
           evtName.startsWith('scope_') ||
+          evtName.startsWith('step.') ||
           evtName.startsWith('telemetry.')
         ) {
           for (const fn of boardFallbackListeners) {

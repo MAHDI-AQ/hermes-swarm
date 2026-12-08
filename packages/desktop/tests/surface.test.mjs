@@ -181,7 +181,7 @@ writeFileSync(join(HERE, '.plugin-under-test.mjs'), source)
 
 const mod = await import(pathToFileURL(join(HERE, '.plugin-under-test.mjs')).href + '?t=' + Date.now())
 const plugin = mod.default
-const { RoleAvatar, LaneDetail, GraphTab } = mod
+const { RoleAvatar, LaneDetail, GraphTab, MASCOT_STATES, IDLE_VARIANTS, MASCOT_ROLES } = mod
 
 // ── assertions ──────────────────────────────────────────────────────────────
 let failures = 0
@@ -1259,14 +1259,19 @@ check('v10 LaneDetail renders docked hsw-lane-sentinel, Nudge/Pause/Resume contr
 )
 
 const jumpLatestCssRule = css.slice(css.indexOf('.hsw-jump-latest{'), css.indexOf('}', css.indexOf('.hsw-jump-latest{')) + 1)
-check('v10 Docked .hsw-lane-footer CSS eliminates position:absolute overlap on .hsw-jump-latest and disables scroll anchoring',
+const laneFooterCssRule = css.slice(css.indexOf('.hsw-lane-footer{'), css.indexOf('}', css.indexOf('.hsw-lane-footer{')) + 1)
+const laneBodyCssRule = css.slice(css.indexOf('.hsw-lane-body{'), css.indexOf('}', css.indexOf('.hsw-lane-body{')) + 1)
+check('v15 Floating bottom-right .hsw-lane-footer CSS eliminates solid bar clutter while keeping zero-anchor scrolling',
   css.includes('.hsw-lane-scroll-wrap{position:relative;display:flex;flex:1;min-height:0;flex-direction:column}') &&
-  css.includes('overflow-anchor:none') &&
+  laneBodyCssRule.includes('overflow-anchor:none') &&
+  laneBodyCssRule.includes('padding:10px 14px 48px') &&
   css.includes('.hsw-lane-sentinel{height:1px;width:100%;flex:none;pointer-events:none}') &&
-  css.includes('.hsw-lane-footer{display:flex;') &&
-  css.includes('flex:none}') &&
+  laneFooterCssRule.includes('position:absolute') &&
+  laneFooterCssRule.includes('background:transparent') &&
+  laneFooterCssRule.includes('pointer-events:none') &&
   jumpLatestCssRule.length > 0 &&
-  !jumpLatestCssRule.includes('position:absolute')
+  jumpLatestCssRule.includes('pointer-events:auto') &&
+  jumpLatestCssRule.includes('border-radius:999px')
 )
 
 // v10 Board attachments (PNG thumb, SVG FileChip inert security, .diff FileChip, inline ```diff block) + Overview Approve escalation_resolved + 16-agent Triage + Sparkline
@@ -1459,10 +1464,11 @@ const v11FgColors = new Set(v11AvatarHtmls.map(x => (x.html.match(/color:(rgb\([
 const v11ThinkAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'coder', size: 46, state: 'working', phase: 'thinking', animated: true }))
 const v11BlockedAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'breaker', size: 46, state: 'blocked', animated: true }))
 const v11DoneAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'verifier', size: 46, state: 'done', animated: false }))
-check('v12 RoleAvatar renders 40x40 crispEdges workstation mascot SVGs across all 26 roles with 10 layered WAAPI hooks',
+check('v15 RoleAvatar renders 128x128 geometricPrecision cel-shaded mascots across all 26 roles with px+ms WAAPI hooks',
+  MASCOT_ROLES.length === 26 &&
   v11AvatarHtmls.every(x =>
-    x.html.includes('viewBox="0 0 40 40"') &&
-    x.html.includes('shape-rendering="crispEdges"') &&
+    x.html.includes('viewBox="0 0 128 128"') &&
+    x.html.includes('shape-rendering="geometricPrecision"') &&
     x.html.includes('hsw-avatar-svg') &&
     x.html.includes('data-px-layer="desk-bg"') &&
     x.html.includes('data-px-layer="body-rig"') &&
@@ -1471,7 +1477,13 @@ check('v12 RoleAvatar renders 40x40 crispEdges workstation mascot SVGs across al
     x.html.includes('data-px-layer="pose-blink"') &&
     x.html.includes('data-px-layer="screen-glow"') &&
     x.html.includes('data-px-layer="face-light"') &&
-    x.html.includes('data-av-live="1"')
+    x.html.includes('data-ms-layer="head-rig"') &&
+    x.html.includes('data-ms-layer="eyes-rig"') &&
+    x.html.includes('data-ms-layer="hair-front"') &&
+    x.html.includes('data-ms-layer="torso-wardrobe"') &&
+    x.html.includes('data-ms-role="') &&
+    x.html.includes('data-av-live="1"') &&
+    !/#[0-9a-fA-F]{3,8}\b/.test(x.html)
   ) &&
   v11FgColors.size >= 18 &&
   v11ThinkAvHtml.includes('data-px-layer="fx-sparkle"') &&
@@ -1865,6 +1877,147 @@ check('v12 Timeline Waterfall mode inside Graph renders swimlanes, Critical path
 check('v12 SSR renders zero React warnings or duplicate-key console errors across 26 mascot roles & all 5 views',
   ssrReactErrors.length === 0,
   ssrReactErrors.slice(0, 3).join(' | ')
+)
+
+// 14. v15.0.0 Flagship Contracts (11 states, 3 cozy Standby vignettes + veil, MissionPhaseHud, real badges only, Notes tab, disabled 0-count pills, ?viewer= propagation, zero #hex / forbidden strings)
+const v15AllStatesOk = MASCOT_STATES.length === 11 && MASCOT_STATES.every(st => {
+  const html = renderToStaticMarkup(h(RoleAvatar, { role: 'designer', size: 46, state: 'active', activityKind: st, animated: true }))
+  return html.includes(`data-ms-state="${st}"`) && !/#[0-9a-fA-F]{3,8}\b/.test(html)
+})
+const v15IdleHtmls = IDLE_VARIANTS.map(iv => ({
+  iv,
+  html: renderToStaticMarkup(h(RoleAvatar, { role: 'researcher', size: 46, state: 'waiting', activityKind: 'standby', idleVariant: iv, animated: true }))
+}))
+const v15StudioHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'architect', size: 512, state: 'waiting', activityKind: 'standby', idleVariant: 'music', animated: true }))
+check('v15 Mascot renders all 11 canonical states, alive Standby vignettes (coffee/phone/music), studio LOD=512 & zero #hex',
+  v15AllStatesOk &&
+  IDLE_VARIANTS.join(',') === 'coffee,phone,music' &&
+  v15IdleHtmls.every(x => x.html.includes(`data-av-idle="${x.iv}"`) && x.html.includes('data-av-live="1"')) &&
+  v15StudioHtml.includes('data-ms-lod="studio"') &&
+  v15StudioHtml.includes('data-ms-layer="music-headphones"') &&
+  v15StudioHtml.includes('data-ms-layer="fx-music"') &&
+  !/#[0-9a-fA-F]{3,8}\b/.test(v15StudioHtml)
+)
+
+const v15StandbyMember = {
+  session: 'rt-v15-standby',
+  scope_id: 'local-abc',
+  name: 'standby-dev',
+  role: 'coder',
+  role_profile: 'coder',
+  avatar_role: 'coder',
+  state: 'waiting',
+  display_state: 'standby',
+  activity_kind: 'standby',
+  parked: true,
+  waiting_on_workers: [],
+  live_stream: null,
+  live_activity: null,
+  badges: [],
+  telemetry: { tool_calls: 0, tokens: 0 }
+}
+const v15ActiveMember = {
+  session: 'rt-v15-active',
+  scope_id: 'local-abc',
+  name: 'active-qa',
+  role: 'verifier',
+  role_profile: 'verifier',
+  avatar_role: 'verifier',
+  state: 'active',
+  display_state: 'working',
+  activity_kind: 'reviewing',
+  parked: false,
+  waiting_on_workers: [],
+  live_stream: null,
+  live_activity: null,
+  badges: [{ id: 'bug_hunter', label: 'Bug Hunter', tone: 'amber', proof: '1 issue(s) flagged' }],
+  telemetry: { tool_calls: 12, tokens: 1200 }
+}
+const v15ZeroState = {
+  ...v12State,
+  overview: {
+    ...v12State.overview,
+    mission_phase: { current: 'verify', velocity_ppm: 4.5, checks_passed: 2, checks_total: 3, reopened: true },
+    swarm_badges: [{ id: 'verified_ship', label: 'Verified Ship', tone: 'emerald', proof: '2 check(s) passed' }],
+    team_preview: [v15StandbyMember, v15ActiveMember]
+  },
+  members: [v15StandbyMember, v15ActiveMember],
+  files: {
+    locks: [],
+    items: [
+      { id: 951, name: 'handoff-summary.md', kind: 'note', category: 'note', friendly_kind: 'Report', producer_label: 'active-qa', producer_session: 'rt-v15-active', preview: 'Final verification summary', body: 'All checks verified cleanly.' }
+    ],
+    images: [],
+    diffs: [],
+    notes: [
+      { id: 951, name: 'handoff-summary.md', kind: 'note', category: 'note', friendly_kind: 'Report', producer_label: 'active-qa', producer_session: 'rt-v15-active', preview: 'Final verification summary', body: 'All checks verified cleanly.' }
+    ],
+    checks: []
+  }
+}
+const v15EmptyBadgesState = {
+  ...v15ZeroState,
+  overview: { ...v15ZeroState.overview, swarm_badges: [], team_preview: [{ ...v15StandbyMember, badges: [] }] },
+  members: [{ ...v15StandbyMember, badges: [] }]
+}
+const prevQh15 = queryHandler
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+  if (queryKey[1] === 'lane') return { data: v11LaneTranscript, isError: false }
+  return { data: v15ZeroState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const v15OverviewHtml = renderToStaticMarkup(h(surface, { ctx }))
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
+const v15MembersHtml = renderToStaticMarkup(h(surface, { ctx }))
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'files' }, scopeId: {}, openSteps: {} }
+const v15FilesHtml = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = ({ queryKey }) => (queryKey[1] === 'telemetry' ? { data: hiPrecTeleK, isError: false } : { data: v15EmptyBadgesState, isError: false })
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const v15NoBadgesHtml = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = prevQh15
+
+const forbiddenWordRe15 = new RegExp('\\b' + 'gi' + 'rl\\b|-' + 'gi' + 'rl\\b', 'i')
+check('v15 MissionPhaseHud, standby .hsw-standby-veil (0x $0), SQLite badges (empty when zero) & ?viewer= propagation',
+  v15OverviewHtml.includes('hsw-mission-hud') &&
+  v15OverviewHtml.includes('data-mission-phase="verify"') &&
+  v15OverviewHtml.includes('Verified Ship') &&
+  (v15OverviewHtml.match(/hsw-standby-veil/g) || []).length === 1 &&
+  (v15MembersHtml.match(/hsw-standby-veil/g) || []).length === 1 &&
+  !v15OverviewHtml.includes('$0') &&
+  !v15MembersHtml.includes('$0') &&
+  v15MembersHtml.includes('Bug Hunter') &&
+  !v15NoBadgesHtml.includes('hsw-badge-chip') &&
+  source.includes('const qsViewer = effViewer ?') &&
+  source.includes('/attachment?sha256=${encodeURIComponent(sha)}${qsViewer}') &&
+  source.includes('/artifact?id=${encodeURIComponent(artId)}${qsViewer}'),
+  JSON.stringify({
+    hud: v15OverviewHtml.includes('hsw-mission-hud'),
+    verify: v15OverviewHtml.includes('data-mission-phase="verify"'),
+    ship: v15OverviewHtml.includes('Verified Ship'),
+    ovVeil: (v15OverviewHtml.match(/hsw-standby-veil/g) || []).length,
+    memVeil: (v15MembersHtml.match(/hsw-standby-veil/g) || []).length,
+    noOvDollar0: !v15OverviewHtml.includes('$0'),
+    noMemDollar0: !v15MembersHtml.includes('$0'),
+    bugHunter: v15MembersHtml.includes('Bug Hunter'),
+    noFakeBadges: !v15NoBadgesHtml.includes('hsw-badge-chip')
+  })
+)
+
+check('v15 Files tab exposes Notes category pill & disables 0-count filter pills without layout shift',
+  v15FilesHtml.includes('Notes') &&
+  v15FilesHtml.includes('handoff-summary.md') &&
+  v15FilesHtml.includes('Report') &&
+  /<button[^>]*\bdisabled=""[^>]*\baria-disabled="true"[^>]*\bclass="hsw-filter-pill is-disabled"/.test(v15FilesHtml) &&
+  css.includes('.hsw-triage-pill:disabled,.hsw-triage-pill.is-disabled{opacity:.44;cursor:default;filter:saturate(.4)}') &&
+  !forbiddenWordRe15.test(source),
+  JSON.stringify({
+    notes: v15FilesHtml.includes('Notes'),
+    md: v15FilesHtml.includes('handoff-summary.md'),
+    rep: v15FilesHtml.includes('Report'),
+    disBtn: /<button[^>]*is-disabled[^>]*>/.exec(v15FilesHtml)?.[0] || '',
+    cssDis: css.includes('.hsw-triage-pill:disabled,.hsw-triage-pill.is-disabled')
+  })
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

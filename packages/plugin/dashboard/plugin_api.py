@@ -1297,7 +1297,7 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
             if k in st:
                 data[k] = st[k]
     if "members" in changed or "activity" in changed:
-        for k in ("members", "live_rev", "status", "counts"):
+        for k in ("members", "overview", "live_rev", "status", "counts"):
             if k in st:
                 data[k] = st[k]
     if "graph" in changed and "graph" in st:

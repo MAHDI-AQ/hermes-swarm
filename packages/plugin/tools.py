@@ -236,6 +236,11 @@ def _wake_coordinator_on_leaf_submit(
         return None
     root_id = str(scope_row.get("root_swarm_id") or scope_id)
     notice = f"@{dest_name} @{caller_label} submitted work: {_driver._clip(summary, 1000)}"
+    alloc_ticket = getattr(_driver, "allocate_wake_ticket", None)
+    wake_ticket = 0
+    if callable(alloc_ticket):
+        with contextlib.suppress(Exception):
+            wake_ticket = int(alloc_ticket())
     try:
         return _driver.notify_owner_or_wake(
             conn,
@@ -245,6 +250,7 @@ def _wake_coordinator_on_leaf_submit(
             notice,
             ctx=ctx,
             audience=audience,
+            ticket=wake_ticket,
             step_id=0,
             by_session=canon_caller,
         )
@@ -415,8 +421,59 @@ def _ok(**fields: Any) -> str:
     return json.dumps({"ok": True, **fields})
 
 
+_ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
+    ("not authorized", "unauthorized", False),
+    ("bus unavailable", "bus_unavailable", True),
+    ("database is locked", "bus_busy", True),
+    ("busy", "bus_busy", True),
+    ("timed out", "timeout", True),
+    ("timeout", "timeout", True),
+    ("internal error", "internal_error", True),
+    ("is required", "missing_param", False),
+    ("required", "missing_param", False),
+    ("must be one of", "invalid_param", False),
+    ("must be", "invalid_param", False),
+    ("invalid", "invalid_param", False),
+    ("unknown", "invalid_param", False),
+    ("not found", "not_found", False),
+    ("no matching", "not_found", False),
+    ("no active scope", "no_scope", False),
+    ("already closed", "scope_closed", False),
+    ("is closed", "scope_closed", False),
+    ("cancelled", "scope_closed", False),
+    ("spawn @coordinator first", "coordinator_required", False),
+    ("vision-only", "coordinator_required", False),
+    ("independent verification required", "verification_required", False),
+    ("run verification checks", "evidence_required", False),
+    ("already active", "conflict", False),
+    ("held by", "conflict", False),
+    ("conflict", "conflict", False),
+    ("budget", "budget_exceeded", False),
+)
+
+
+def _classify_error(error: str) -> tuple[str, bool]:
+    low = str(error or "").lower()
+    for needle, code, retryable in _ERROR_CODE_RULES:
+        if needle in low:
+            return code, retryable
+    return "rejected", False
+
+
 def _fail(error: str, **extra: Any) -> str:
-    return json.dumps({"ok": False, "error": _scrub(error), **extra})
+    """Uniform actionable error payload: {ok: False, error, error_code, retryable, hint, ...}."""
+    clean = _scrub(error)
+    payload: dict[str, Any] = {"ok": False, "error": clean, **extra}
+    code, retryable = _classify_error(clean)
+    payload.setdefault("error_code", code)
+    payload.setdefault("retryable", retryable)
+    if "hint" not in payload:
+        nxt = extra.get("next")
+        if isinstance(nxt, str) and nxt.strip():
+            payload["hint"] = nxt.strip()
+        elif retryable:
+            payload["hint"] = "Transient condition; retry the same call shortly."
+    return json.dumps(payload)
 
 
 def _unwrap_args(raw_args: Any) -> dict[str, Any]:
@@ -1538,6 +1595,18 @@ def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id
     return False
 
 
+def _scope_project_root(conn: Any, scope_id: str) -> str:
+    """Best-effort project root (loop_spec project_root/cwd) for path normalization."""
+    try:
+        sc = _bus.scope_get(conn, scope_id) or {}
+        lp = _driver._json_loads(sc.get("loop_spec_json"), {})
+        if not isinstance(lp, dict):
+            return ""
+        return str(lp.get("project_root") or lp.get("cwd") or "").strip()
+    except Exception:
+        return ""
+
+
 def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: bool = False) -> str | None:
     explicit = _text(args.get("scope_id"), "scope_id").strip()
     if explicit:
@@ -1874,7 +1943,13 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     f"Cannot submit work owned by @{step_label}; submit only your own work."
                 )
 
-        summary = _text(args.get("summary"), "summary", limit=16000).strip()
+        summary = _text(
+            args.get("summary")
+            if args.get("summary") is not None
+            else (args.get("message") if args.get("message") is not None else (args.get("body") or args.get("text"))),
+            "summary",
+            limit=16000,
+        ).strip()
         if not summary:
             return _fail("summary is required", next="Pass summary describing what you did, tested, or encountered.")
         files_raw = args.get("files") if args.get("files") is not None else args.get("files_changed")
@@ -1934,7 +2009,7 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 standalone = is_judge_role
             target_step = _driver._step_fetch(conn, scope_id, target_step_id) or step
             target_attempt = int(packet.get("verify_of_attempt") or target_step.get("attempt") or 1)
-            judge = session_id or str(step.get("child_session") or "verifier")
+            judge = canon_caller or session_id or str(step.get("child_session") or "verifier")
 
             if verdict_val == "NEEDS_INFO":
                 _driver._db_write(
@@ -1952,17 +2027,41 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 ).fetchone()
                 to_coord = str(coord_row["child_session"]) if coord_row is not None else (str(scope_row.get("owner_session") or "") or None)
                 target_label = str(target_step.get("lane_key") or target_step.get("name") or _caller_name(conn, scope_id, session_id))
-                msg_ref = _bus.post_msg(
-                    conn,
-                    scope_id,
-                    sender_session=canon_caller or judge,
-                    sender_name=_caller_name(conn, scope_id, session_id),
-                    kind="need_decision",
-                    body=f"Needs more info (@{target_label}): {summary}"[:2000],
-                    to_session=to_coord,
-                    audience="coordinator" if scope_row.get("parent_scope_id") or coord_row is not None else "primary",
-                )
-                msg_id, bseq = _driver._unpack_msg_ref(msg_ref)
+                ni_audience = "coordinator" if scope_row.get("parent_scope_id") or coord_row is not None else "primary"
+                ni_body = f"Needs more info (@{target_label}): {summary}"[:2000]
+                msg_id, bseq = 0, 0
+                esc_open_fn = getattr(_bus, "escalation_open", None)
+                esc_opened = False
+                if callable(esc_open_fn):
+                    try:
+                        esc_res = esc_open_fn(
+                            conn,
+                            scope_id,
+                            step_id=int(step_id),
+                            asked_by=canon_caller or judge,
+                            question=ni_body,
+                            tried=summary[:1000],
+                            audience=ni_audience,
+                            to_session=to_coord,
+                        )
+                        if isinstance(esc_res, dict) and int(esc_res.get("message_id") or 0) > 0:
+                            msg_id = int(esc_res.get("message_id") or 0)
+                            bseq = int(esc_res.get("board_seq") or 0)
+                            esc_opened = True
+                    except Exception as exc:
+                        logger.debug("NEEDS_INFO escalation_open failed (%s): %s", scope_id, exc)
+                if not esc_opened:
+                    msg_ref = _bus.post_msg(
+                        conn,
+                        scope_id,
+                        sender_session=canon_caller or judge,
+                        sender_name=_caller_name(conn, scope_id, session_id),
+                        kind="need_decision",
+                        body=ni_body,
+                        to_session=to_coord,
+                        audience=ni_audience,
+                    )
+                    msg_id, bseq = _driver._unpack_msg_ref(msg_ref)
                 _wake_coordinator_on_leaf_submit(
                     conn,
                     scope_id,
@@ -2135,9 +2234,34 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     has_valid_ev = True
                     break
                 if not has_valid_ev:
+                    ev_problems: list[str] = []
+                    for er in ev_rows[:5]:
+                        meta = _driver._json_loads(er["meta_json"], {})
+                        cmd_s = str(meta.get("command") or "").strip()[:160]
+                        if meta.get("stale") or meta.get("valid") is False:
+                            by_file = str(
+                                meta.get("invalidated_by_file")
+                                or meta.get("invalidated_by_path")
+                                or meta.get("invalidated_by")
+                                or ""
+                            ).strip()
+                            ev_problems.append(
+                                f"evidence {cmd_s or '(check)'} went stale after a later edit"
+                                + (f" to {by_file}" if by_file else "")
+                            )
+                        elif int(meta.get("returncode", -1)) != 0:
+                            ev_problems.append(f"evidence {cmd_s or '(check)'} exited {meta.get('returncode')}")
+                        elif need_cmd and not _cmd_satisfies_compat(need_cmd, cmd_s):
+                            ev_problems.append(f"evidence {cmd_s or '(check)'} does not match required {need_cmd!r}")
+                        elif tree_sha:
+                            ev_problems.append(f"evidence {cmd_s or '(check)'} ran on an older working tree")
+                    if not ev_rows:
+                        ev_problems.append("no passing verification run recorded for this attempt")
                     return _fail(
                         f"Run verification checks ({step.get('evidence_cmd') or 'tests/checks'}) after your latest edits "
-                        "before calling hive_submit(outcome='done')."
+                        "before calling hive_submit(outcome='done').",
+                        reason="; ".join(ev_problems)[:600],
+                        next="Re-run the verification command now (exit 0), then call hive_submit again.",
                     )
 
         submit_kwargs: dict[str, Any] = {}
@@ -2713,12 +2837,17 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         return _fail(f"bus unavailable: {exc}")
     try:
         scope_id = _resolve_scope_id(conn, args, session_id)
-        explicit_to = _text(args.get("to"), "to").strip()
+        explicit_to = _text(
+            args.get("to") if args.get("to") is not None else (args.get("recipient") or args.get("target")),
+            "to",
+        ).strip()
         raw_body = args.get("message")
         if raw_body is None:
             raw_body = args.get("body")
         if raw_body is None:
             raw_body = args.get("text")
+        if raw_body is None:
+            raw_body = args.get("content")
         pre_body = _text(raw_body, "message", limit=4000).strip()
         if not scope_id and session_id:
             cand_sid = _resolve_reopenable_root_scope_id(conn, session_id)
@@ -3460,7 +3589,13 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
     try:
         if action == "open":
             ctx = kwargs.get("ctx") or get_ctx()
-            scope = _open_scope_impl(conn, args, session_id=session_id, ctx=ctx)
+            scope = _open_scope_impl(
+                conn,
+                args,
+                session_id=session_id,
+                ctx=ctx,
+                auto_reuse_existing=not bool(_parse_bool(args.get("force_new"), False)),
+            )
             va = _driver._json_loads(scope.get("vision_anchor_json"), {})
             lp = _driver._json_loads(scope.get("loop_spec_json"), {})
             goal_str = str((va.get("goal") if isinstance(va, dict) else "") or "")
@@ -4143,8 +4278,236 @@ def _record_spawn_dispatch_msg(
         pass
 
 
+_SPAWN_BATCH_MAX = 16
+_SPAWN_BATCH_SHARED_KEYS = (
+    "scope_id",
+    "parent_scope_id",
+    "workstream",
+    "model_tier",
+    "ephemeral",
+    "acceptance_cmd",
+    "evidence_cmd",
+    "tier",
+    "domain",
+)
+_COORDINATOR_FIRST_MSG = (
+    "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "— Primary stays Vision-Only and never spawns specialists directly."
+)
+
+
+def _batch_primary_gate(args: dict[str, Any], session_id: str, profiles: list[Any]) -> str:
+    """Return a rejection message when root Primary tries to batch-spawn specialists (else '')."""
+    if all(_driver.is_coordinator_role(p.name) for p in profiles):
+        return ""
+    if _text(args.get("parent_scope_id"), "parent_scope_id").strip():
+        return ""
+    conn = None
+    close_conn = False
+    try:
+        conn, _, close_conn = _connect_for_session(args, session_id, create_for_owner=False)
+        if conn is None:
+            return _COORDINATOR_FIRST_MSG
+        sid = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
+        if not sid:
+            return _COORDINATOR_FIRST_MSG
+        sc = _bus.scope_get(conn, sid) or {}
+        if sc.get("parent_scope_id"):
+            return ""
+        root_owner = str(sc.get("owner_session") or "")
+        canon = _canonical_session(conn, sid, session_id) if session_id else ""
+        if not (canon and root_owner and canon == root_owner):
+            return ""
+        coord_row = conn.execute(
+            "SELECT role_name FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') "
+            "AND state != 'retired' AND child_session != ? ORDER BY started_ts ASC LIMIT 1",
+            (sid, root_owner),
+        ).fetchone()
+        if coord_row is None:
+            return _COORDINATOR_FIRST_MSG
+        cname = str(coord_row["role_name"] or "coordinator")
+        return (
+            f"@{cname} is leading this swarm. Primary stays Vision-Only — route tasks to @{cname} "
+            f"via hive_post(to='@{cname}', message=...) instead of batch-spawning specialists."
+        )
+    except Exception:
+        return ""
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _order_batch_by_deps(entries: list[tuple[int, dict[str, Any], Any]]) -> list[tuple[int, dict[str, Any], Any]]:
+    """Stable topological order so in-batch depends_on targets are spawned before dependents."""
+    by_name: dict[str, int] = {}
+    for pos, (_, item, _) in enumerate(entries):
+        nm = str(item.get("name") or "").strip().lstrip("@").lower()
+        if nm and nm not in by_name:
+            by_name[nm] = pos
+    deps: dict[int, set[int]] = {}
+    for pos, (_, item, _) in enumerate(entries):
+        raw = item.get("depends_on")
+        refs = raw if isinstance(raw, (list, tuple)) else ([x.strip() for x in str(raw).split(",")] if raw else [])
+        deps[pos] = {
+            by_name[str(r).strip().lstrip("@").lower()]
+            for r in refs
+            if str(r).strip().lstrip("@").lower() in by_name and by_name[str(r).strip().lstrip("@").lower()] != pos
+        }
+    ordered: list[int] = []
+    placed: set[int] = set()
+    while len(ordered) < len(entries):
+        progressed = False
+        for pos in range(len(entries)):
+            if pos not in placed and deps[pos] <= placed:
+                ordered.append(pos)
+                placed.add(pos)
+                progressed = True
+        if not progressed:
+            ordered.extend(p for p in range(len(entries)) if p not in placed)
+            break
+    return [entries[p] for p in ordered]
+
+
+def _hive_spawn_batch(
+    args: dict[str, Any],
+    raw_items: list[Any],
+    *,
+    session_id: str = "",
+    task_id: str = "",
+    **kwargs: Any,
+) -> str:
+    """Launch a whole wave in one hive_spawn call: {ok, spawned, skipped_existing, errors}."""
+    if len(raw_items) > _SPAWN_BATCH_MAX:
+        return _fail(
+            f"workers accepts at most {_SPAWN_BATCH_MAX} teammates per call (got {len(raw_items)})",
+            error_code="invalid_param",
+            next="Split the wave into smaller hive_spawn(workers=[...]) calls.",
+        )
+    entries: list[tuple[int, dict[str, Any], Any]] = []
+    errors: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            errors.append({"index": idx, "error": "each worker must be an object {name, role, brief}"})
+            continue
+        it = dict(item)
+        role_raw = _text(it.get("role") if it.get("role") is not None else it.get("role_profile"), "role").strip()
+        brief_raw = _text(it.get("brief") or it.get("objective") or it.get("goal"), "brief", limit=65536).strip()
+        nm = _text(it.get("name"), "name", limit=128).strip()
+        if not role_raw or not brief_raw:
+            errors.append(
+                {
+                    "index": idx,
+                    **({"name": nm} if nm else {}),
+                    "error": "each worker needs role and brief (and a short unique name)",
+                    "error_code": "missing_param",
+                }
+            )
+            continue
+        try:
+            prof = _driver.get_role_profile(role_raw, strict=True)
+        except ValueError as exc:
+            errors.append({"index": idx, **({"name": nm} if nm else {}), "error": str(exc), "error_code": "invalid_param"})
+            continue
+        if not nm:
+            it["name"] = prof.name
+        entries.append((idx, it, prof))
+    if not entries:
+        return _fail(
+            "workers must contain at least one valid {name, role, brief} entry",
+            errors=errors,
+            next="Pass workers=[{name:'api', role:'coder', brief:'...', paths:['src/api/']}, ...].",
+        )
+    seen_names: set[str] = set()
+    for idx, it, _ in entries:
+        low_nm = str(it.get("name") or "").strip().lstrip("@").lower()
+        if low_nm in seen_names:
+            return _fail(
+                f"duplicate teammate name {it.get('name')!r} in workers; names must be unique",
+                error_code="invalid_param",
+                index=idx,
+            )
+        seen_names.add(low_nm)
+
+    gate_msg = _batch_primary_gate(args, session_id, [p for _, _, p in entries])
+    if gate_msg:
+        return _fail(gate_msg, error_code="coordinator_required", **({"errors": errors} if errors else {}))
+
+    shared: dict[str, Any] = {
+        k: args[k] for k in _SPAWN_BATCH_SHARED_KEYS if args.get(k) is not None and args.get(k) != ""
+    }
+    spawned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    batch_scope = str(shared.get("scope_id") or "")
+    extra_fields: dict[str, Any] = {}
+    for idx, it, prof in _order_batch_by_deps(entries):
+        sub_args = {**shared, **{k: v for k, v in it.items() if k not in ("workers", "team")}}
+        try:
+            res = json.loads(hive_spawn(sub_args, session_id=session_id, task_id=task_id, **kwargs))
+        except Exception as exc:
+            res = {"ok": False, "error": f"internal error: {exc}"}
+        name_out = str(res.get("name") or it.get("name") or prof.name)
+        if res.get("ok"):
+            res_scope = str(res.get("scope_id") or "")
+            if res_scope and not shared.get("scope_id") and not shared.get("parent_scope_id"):
+                shared["scope_id"] = res_scope
+            batch_scope = batch_scope or res_scope
+            if res.get("auto_opened_scope"):
+                extra_fields["auto_opened_scope"] = True
+                if res.get("orchestration_guidance"):
+                    extra_fields["orchestration_guidance"] = res["orchestration_guidance"]
+            row = {
+                "name": name_out,
+                "role": str(res.get("role") or prof.name),
+                "step_id": int(res.get("step_id") or 0),
+                "status": str(res.get("status") or ""),
+            }
+            if res.get("waiting_on"):
+                row["waiting_on"] = res["waiting_on"]
+            (skipped if res.get("deduped") else spawned).append(row)
+        else:
+            errors.append(
+                {
+                    "index": idx,
+                    "name": name_out,
+                    "error": str(res.get("error") or "spawn failed"),
+                    **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+                }
+            )
+    ok = bool(spawned or skipped)
+    payload: dict[str, Any] = {
+        "ok": ok,
+        **({"scope_id": batch_scope} if batch_scope else {}),
+        "spawned": spawned,
+        "skipped_existing": skipped,
+        "errors": errors,
+        **extra_fields,
+    }
+    if ok:
+        payload["next"] = (
+            "Fix the failed entries and resend only those workers."
+            if errors
+            else "End your turn cleanly to let teammates work; you will wake when updates arrive."
+        )
+        return json.dumps(payload)
+    first_err = errors[0] if errors else {}
+    return _fail(
+        f"no teammates launched: {first_err.get('error') or 'all workers failed'}",
+        **{k: v for k, v in payload.items() if k != "ok"},
+        **({"error_code": first_err["error_code"]} if first_err.get("error_code") else {}),
+    )
+
+
 def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    raw_workers = args.get("workers") if args.get("workers") is not None else args.get("team")
+    if isinstance(raw_workers, str) and raw_workers.strip().startswith("["):
+        with contextlib.suppress(Exception):
+            raw_workers = json.loads(raw_workers)
+    if isinstance(raw_workers, dict):
+        raw_workers = [raw_workers]
+    if isinstance(raw_workers, (list, tuple)) and raw_workers:
+        return _hive_spawn_batch(args, list(raw_workers), session_id=session_id, task_id=task_id, **kwargs)
     conn = None
     db_file: Path | None = None
     close_conn = False
@@ -4393,6 +4756,38 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     f"@{lane_name} is already assigned to @{ex_m.get('role_name') or ex_cs}; "
                     "choose a distinct name."
                 )
+        if created_here and not race_group:
+            find_open = getattr(_bus, "find_existing_open_step_for_lane", None)
+            existing_open: dict[str, Any] | None = None
+            if callable(find_open):
+                with contextlib.suppress(Exception):
+                    existing_open = find_open(conn, scope_id, lane_name)
+            if existing_open:
+                ex_open_st = str(existing_open.get("status") or "").strip().lower()
+                ex_open_role = str(existing_open.get("role_profile") or "").strip().lower()
+                ex_open_id = int(existing_open.get("step_id") or 0)
+                if ex_open_role and ex_open_role != profile.name.lower():
+                    return _fail(
+                        f"@{lane_name} already has open task #{ex_open_id} with role {ex_open_role!r}; choose a distinct name.",
+                        error_code="conflict",
+                        step_id=ex_open_id,
+                    )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "deduped": True,
+                        "scope_id": scope_id,
+                        "step_id": ex_open_id,
+                        "name": lane_name,
+                        "role": ex_open_role or profile.name,
+                        "status": {"active": "already_active", "pending": "queued"}.get(ex_open_st, ex_open_st or "open"),
+                        "launched": ex_open_st == "active",
+                        "next": (
+                            f"@{lane_name} already has open task #{ex_open_id} ({ex_open_st}); "
+                            f"add work via hive_post(to='@{lane_name}', message=...) instead of spawning again."
+                        ),
+                    }
+                )
         if created_here:
             if profile.can_judge:
                 req_verdict = False
@@ -4606,6 +5001,28 @@ def _parse_anchor(raw: Any) -> dict[str, Any]:
 _FALLBACK_FACT_KINDS = ("env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention")
 
 
+_MEMORY_ACTION_ALIASES: dict[str, str] = {
+    "list": "query",
+    "get": "query",
+    "read": "query",
+    "search": "query",
+    "find": "query",
+    "lookup": "query",
+    "set": "put",
+    "add": "put",
+    "store": "put",
+    "write": "put",
+    "save": "put",
+    "record": "put",
+    "update": "put",
+    "confirm": "verify",
+    "dispute": "verify",
+    "delete": "retract",
+    "remove": "retract",
+    "forget": "retract",
+}
+
+
 def _memory_valid_kinds() -> tuple[str, ...]:
     schema_kinds = (
         getattr(_schemas, "HIVE_MEMORY", {})
@@ -4734,7 +5151,20 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
     try:
         action = _text(args.get("action"), "action", limit=32).strip().lower()
         if not action:
-            return _fail("action is required", next="Pass action='put'|'query'|'verify'|'retract'.")
+            # Default: key+value -> put; fact_id+verdict -> verify; otherwise read facts.
+            if _text(args.get("key"), "key", limit=160).strip() and args.get("value") is not None:
+                action = "put"
+            elif args.get("fact_id") is not None and args.get("verdict") is not None:
+                action = "verify"
+            else:
+                action = "query"
+        action = _MEMORY_ACTION_ALIASES.get(action, action)
+        if action not in ("put", "query", "verify", "retract"):
+            return _fail(
+                f"unknown action {action!r} for hive_memory",
+                valid_values=["query", "put", "verify", "retract"],
+                next="Use hive_memory(action='query') to read facts or action='put' with key+value to record one.",
+            )
         project_key = _text(args.get("project_key"), "project_key", limit=160).strip()
         scope_id = _resolve_scope_id(conn, args, session_id)
         if not scope_id:
@@ -4832,6 +5262,11 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 }
                 for f in (res.get("facts") or [])
             ]
+            key_filter = _text(args.get("key"), "key", limit=160).strip().lower()
+            if key_filter:
+                calm_facts = [
+                    f for f in calm_facts if str(f.get("key") or "").lower().startswith(key_filter)
+                ] or [f for f in calm_facts if key_filter in str(f.get("key") or "").lower()]
             return _ok(
                 **({"scope_id": scope_id} if scope_id else {}),
                 facts=calm_facts,
@@ -5077,6 +5512,11 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 out["line_count"] = len(lines)
                 out["content"] = _driver._clip(txt, 16000)
                 out["truncated"] = len(txt) > 16000
+                if out["truncated"]:
+                    out["next"] = (
+                        f"Use hive_artifact(action='slice', artifact_id={int(artifact_id or 0)}, "
+                        "start_line=..., end_line=...) to read the rest."
+                    )
             return _ok(scope_id=scope_id, **out)
 
         if action == "annotate":
@@ -5326,18 +5766,29 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 rel_holders = [h for h in dict.fromkeys((canon_caller, session_id)) if h]
                 if not rel_holders:
                     return _fail("caller session_id is required for op='release'")
+                rel_kw: dict[str, Any] = {}
+                with contextlib.suppress(Exception):
+                    if "project_root" in inspect.signature(_bus.claim_release).parameters:
+                        proj_root_rel = _scope_project_root(conn, scope_id)
+                        if proj_root_rel:
+                            rel_kw["project_root"] = proj_root_rel
                 released: list[str] = []
                 not_held: list[Any] = []
+                held_claims: list[Any] = []
                 for p in paths:
                     rel_ok = False
                     last_err = f"{p!r} is not held by you"
                     for rh in rel_holders:
-                        r = _bus.claim_release(conn, scope_id, p, rh)
+                        r = _bus.claim_release(conn, scope_id, p, rh, **rel_kw)
                         if isinstance(r, dict) and r.get("ok", True):
                             rel_ok = True
                             break
                         if isinstance(r, dict) and r.get("error"):
                             last_err = str(r["error"])
+                        if isinstance(r, dict) and isinstance(r.get("held_claims"), list):
+                            for hc in r["held_claims"]:
+                                if hc not in held_claims:
+                                    held_claims.append(hc)
                     if rel_ok:
                         released.append(p)
                     else:
@@ -5349,13 +5800,20 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                         op="release",
                         released=[],
                         not_held=not_held,
+                        held_claims=held_claims[:50],
+                        error_code="not_held",
+                        next=(
+                            "Release one of your held_claims exactly as listed."
+                            if held_claims
+                            else "You hold no leases in this swarm; nothing to release."
+                        ),
                     )
                 _driver.signal_board_event()
                 return _ok(
                     scope_id=scope_id,
                     op="release",
                     released=released,
-                    **({"not_held": not_held} if not_held else {}),
+                    **({"not_held": not_held, "held_claims": held_claims[:50]} if not_held else {}),
                 )
             caller_holder = canon_caller or session_id
             if not caller_holder:
