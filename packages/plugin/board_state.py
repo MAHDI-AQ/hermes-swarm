@@ -1614,6 +1614,100 @@ def _step_to_overview_state(step: dict[str, Any], has_evidence: bool = False) ->
     return "queued"
 
 
+def _scrub_sealed_reviewer_text(
+    text: str,
+    raw_sess: str,
+    raw_name: str,
+    extra_handles: tuple[str, ...] = (),
+) -> str:
+    """Scrub @handle and session tokens belonging to a blinded reviewer."""
+    s = str(text or "")
+    if not s:
+        return s
+    for handle in (raw_name, *extra_handles):
+        h = str(handle or "").strip().lstrip("@")
+        if h:
+            s = re.sub(rf"@{re.escape(h)}(?![A-Za-z0-9_.-])", "@blinded", s, flags=re.IGNORECASE)
+    sess = str(raw_sess or "").strip()
+    if len(sess) >= 4:
+        s = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(sess)}(?![A-Za-z0-9_.-])", "blinded", s)
+    return s
+
+
+def _redact_sealed_review_data(
+    raw_votes: list[Any],
+    raw_crs: list[Any],
+    *,
+    is_sealed: bool,
+    viewer_aliases: set[str],
+    review_author_session: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Enforce sealed-bid blinding on review votes and change requests while open."""
+    if not is_sealed:
+        return (
+            [dict(v) for v in raw_votes if isinstance(v, dict)],
+            [dict(c) for c in raw_crs if isinstance(c, dict)],
+        )
+    visible_votes = [
+        dict(v)
+        for v in raw_votes
+        if isinstance(v, dict) and str(v.get("reviewer_session") or "") in viewer_aliases
+    ]
+    visible_crs: list[dict[str, Any]] = []
+    for c in raw_crs:
+        if not isinstance(c, dict):
+            continue
+        cc = dict(c)
+        cr_sess = str(cc.get("reviewer_session") or "").strip()
+        if cr_sess and cr_sess in viewer_aliases:
+            visible_crs.append(cc)
+            continue
+        raw_name = str(cc.get("reviewer_name") or "").strip()
+        extra_h = tuple(
+            str(cc.get(k) or "").strip()
+            for k in ("reviewer_label", "reviewer", "author_name", "author_label", "by")
+            if cc.get(k)
+        )
+        cc["reviewer_session"] = ""
+        cc["reviewer_name"] = "blinded"
+        for sk in ("author_session",):
+            if sk in cc:
+                cc[sk] = ""
+        for nk in ("reviewer_label", "reviewer", "author_name", "author_label", "by"):
+            if nk in cc:
+                cc[nk] = "blinded"
+        if "resolved_by" in cc:
+            rb = str(cc.get("resolved_by") or "").strip()
+            cc["resolved_by"] = rb if (rb and rb == review_author_session and rb != cr_sess) else ""
+        for tf in ("summary", "resolution"):
+            if tf in cc and isinstance(cc[tf], str):
+                cc[tf] = _scrub_sealed_reviewer_text(cc[tf], cr_sess, raw_name, extra_h)
+        raw_findings = cc.get("findings")
+        if isinstance(raw_findings, list):
+            clean_findings: list[Any] = []
+            for f in raw_findings:
+                if isinstance(f, str):
+                    clean_findings.append(_scrub_sealed_reviewer_text(f, cr_sess, raw_name, extra_h))
+                elif isinstance(f, dict):
+                    fd = dict(f)
+                    if "reviewer_session" in fd and str(fd.get("reviewer_session") or "").strip() not in viewer_aliases:
+                        fd["reviewer_session"] = ""
+                        if "reviewer_name" in fd:
+                            fd["reviewer_name"] = "blinded"
+                    for tf in ("summary", "text", "note", "body", "message"):
+                        if tf in fd and isinstance(fd[tf], str):
+                            fd[tf] = _scrub_sealed_reviewer_text(fd[tf], cr_sess, raw_name, extra_h)
+                    for nk in ("author", "author_name", "reviewer_label", "reviewer"):
+                        if nk in fd:
+                            fd[nk] = "blinded"
+                    clean_findings.append(fd)
+                else:
+                    clean_findings.append(f)
+            cc["findings"] = clean_findings
+        visible_crs.append(cc)
+    return visible_votes, visible_crs
+
+
 def _normalize_thread_state(raw: str) -> str:
     s = str(raw or "").strip().lower()
     if s in ("done", "closed", "completed", "skipped"):
@@ -3847,6 +3941,21 @@ def state_payload(
 
     bb_reviews: list[dict[str, Any]] = []
     if "reviews" in existing_tables:
+        eff_viewer_rev = (viewer or "").strip() or root_owner
+        viewer_rev_aliases: set[str] = set()
+        if eff_viewer_rev:
+            viewer_rev_aliases.add(eff_viewer_rev)
+            canon_v = tip_to_canonical.get(eff_viewer_rev, "")
+            if canon_v:
+                viewer_rev_aliases.add(canon_v)
+            for rr_m in all_roster_rows:
+                cs_r = str(rr_m["child_session"] or "").strip()
+                tip_r = str(rr_m["tip_session_id"] or "").strip()
+                if eff_viewer_rev in (cs_r, tip_r) or (canon_v and cs_r == canon_v):
+                    if cs_r:
+                        viewer_rev_aliases.add(cs_r)
+                    if tip_r:
+                        viewer_rev_aliases.add(tip_r)
         for rr_v in conn.execute(
             f"SELECT id, scope_id, artifact_ref, author_session, author_name, rubric_json, reviewers_json, "
             f"quorum_json, blind, round, max_rounds, state, votes_json, crs_json, created_ts, updated_ts "
@@ -3862,8 +3971,18 @@ def state_payload(
             raw_crs = _json_load(rd.get("crs_json"), [])
             if not isinstance(raw_crs, list):
                 raw_crs = []
-            is_blind = bool(rd.get("blind"))
+            cur_round = int(rd.get("round") or 1)
+            cur_round_votes = [v for v in raw_votes if isinstance(v, dict) and int(v.get("round") or 1) == cur_round]
+            is_blind = bool(int(rd.get("blind") if rd.get("blind") is not None else 1))
             r_state = str(rd.get("state") or "open").lower()
+            is_sealed = is_blind and r_state == "open"
+            vis_votes, vis_crs = _redact_sealed_review_data(
+                raw_votes,
+                raw_crs,
+                is_sealed=is_sealed,
+                viewer_aliases=viewer_rev_aliases,
+                review_author_session=au_sess,
+            )
             bb_reviews.append(
                 {
                     "id": int(rd["id"]),
@@ -3875,12 +3994,13 @@ def state_payload(
                     "reviewers": _json_load(rd.get("reviewers_json"), []),
                     "quorum": _json_load(rd.get("quorum_json"), {}),
                     "blind": is_blind,
-                    "round": int(rd.get("round") or 1),
+                    "sealed": is_sealed,
+                    "round": cur_round,
                     "max_rounds": int(rd.get("max_rounds") or 2),
                     "state": r_state,
-                    "votes_count": len(raw_votes),
-                    "votes": [] if (is_blind and r_state == "open") else raw_votes,
-                    "change_requests": raw_crs,
+                    "votes_count": len(cur_round_votes),
+                    "votes": vis_votes,
+                    "change_requests": vis_crs,
                     "created_ts": rd.get("created_ts"),
                     "updated_ts": rd.get("updated_ts"),
                 }

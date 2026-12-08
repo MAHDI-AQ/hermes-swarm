@@ -119,7 +119,8 @@ def _reset_v10_runtime_locks() -> None:
 class _V10FakeCtx:
     """Thread-safe fake PluginContext capturing wakes, spawns, and registered handlers."""
 
-    def __init__(self, config: dict | None = None):
+    def __init__(self, cwd: Path | None = None, config: dict | None = None):
+        self._cwd = str(cwd) if cwd is not None else ""
         self.config = config or {"claims_enforce": "refuse"}
         self.tools: list[dict] = []
         self.hooks: dict[str, object] = {}
@@ -131,6 +132,9 @@ class _V10FakeCtx:
         self.injected: list[tuple[str, str]] = []
         self.dispatched: list[tuple[str, dict]] = []
         self._seq = 0
+
+    def session_cwd(self) -> str:
+        return self._cwd
 
     def register_tool(self, *, name, toolset, schema, handler):
         self.tools.append({"name": name, "toolset": toolset, "schema": schema, "handler": handler})
@@ -172,7 +176,9 @@ def v10_env(tmp_path, monkeypatch):
     _reset_v10_runtime_locks()
     watchdog.reset_state_for_tests()
     loop_driver.reset_runtime_for_start()
-    ctx = _V10FakeCtx()
+    ws_root = tmp_path / "workspace"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    ctx = _V10FakeCtx(cwd=ws_root)
     init.register(ctx)
     tools.set_ctx(ctx)
     watchdog.set_plugin_ctx(ctx)
@@ -434,7 +440,7 @@ def test_v10_bug3_gate_eval_coordinator_close_final1_and_guards(v10_env):
     bus.scope_close(conn, sub_sid, "coord_b3", force=True)
 
     # 4. @coordinator autonomously calls hive_scope(close, attachments=[...]) -> emits final=1 packet ONCE to Primary
-    report_file = tmp_path / "final_report.md"
+    report_file = tmp_path / "workspace" / "final_report.md"
     report_file.write_text("# Verified Result\nAll checks passed.\n", encoding="utf-8")
     ctx.injected.clear()
     close_out = json.loads(
@@ -545,7 +551,7 @@ def test_v10_multimodal_attachments_pit_of_success_vault_ro_and_media_endpoints(
     st_ui = bus.step_create(conn, sid, name="ui", role_profile="designer")
     bus.step_claim_cas(conn, sid, "ui_m", role_name="ui", step_id=st_ui)
 
-    ws = tmp_path / "work"
+    ws = tmp_path / "workspace" / "work"
     ws.mkdir(parents=True, exist_ok=True)
     png_bytes = _make_1x1_png()
     png_file = ws / "shot.png"

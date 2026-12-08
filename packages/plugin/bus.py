@@ -1,7 +1,7 @@
 """Swarm bus v7.0 storage: thread-local SQLite WAL pool, scopes, steps, gates, claims, and inbox."""
 from __future__ import annotations
 
-import ctypes, hashlib, importlib.util, json, logging, mimetypes, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time, uuid
+import ctypes, hashlib, importlib.util, json, logging, math, mimetypes, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -514,6 +514,8 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
         assert out is not None
         return out
     res = _run_immediate(conn, _op)
+    if not res.get("ok", True):
+        return res
     try:
         EVENT_HUB.publish(
             "scope.opened",
@@ -1571,6 +1573,8 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
             out.update({"message_id": msg_id, "board_seq": bseq})
         return out
     res = _run_immediate(conn, _op)
+    if not res.get("ok", True):
+        return res
     try:
         EVENT_HUB.publish(
             "step.submitted",
@@ -2633,30 +2637,36 @@ claim_release_all_for_session = claim_release_all
 def claim_transfer(
     conn: sqlite3.Connection,
     scope_id: str,
-    old_holder: str,
-    new_holder: str,
+    old_holder: str = "",
+    new_holder: str = "",
     paths: list[str] | None = None,
     *,
     ttl_s: int = DEFAULT_CLAIM_TTL,
+    from_session: str = "",
+    to_session: str = "",
 ) -> int | dict[str, Any]:
     """Transfer claims between holders: returns int count for whole-holder transfer, or dict summary when paths are specified."""
+    eff_from = (from_session or old_holder or "").strip()
+    eff_to = (to_session or new_holder or "").strip()
     if paths is None:
-        if not (scope_id and old_holder and new_holder) or old_holder == new_holder:
+        if not (scope_id and eff_from and eff_to) or eff_from == eff_to:
             return 0
-        return int(_run_immediate(conn, lambda: int(conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (new_holder, _now(), scope_id, old_holder)).rowcount or 0)))
-    if not (scope_id and new_holder):
-        raise ValueError("scope_id and to_session are required")
+        return int(_run_immediate(conn, lambda: int(conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (eff_to, _now(), scope_id, eff_from)).rowcount or 0)))
+    ttl_clamped = max(1, min(int(ttl_s or DEFAULT_CLAIM_TTL), MAX_CLAIM_TTL))
+    if not (scope_id and eff_from and eff_to):
+        return {"ok": False, "error": "scope_id, from_session, and to_session are required.", "transferred": [], "conflicts": [], "from": eff_from, "to": eff_to, "ttl": ttl_clamped}
     wanted = list(dict.fromkeys(normalize_claim_item(p) for p in (paths or []) if normalize_claim_item(p)))
     if not wanted:
-        return {"ok": True, "transferred": [], "conflicts": [], "from": old_holder, "to": new_holder, "ttl": int(ttl_s or DEFAULT_CLAIM_TTL)}
-    ttl_clamped = max(1, min(int(ttl_s or DEFAULT_CLAIM_TTL), MAX_CLAIM_TTL))
+        return {"ok": False, "error": "paths is required for claim_transfer", "transferred": [], "conflicts": [], "from": eff_from, "to": eff_to, "ttl": ttl_clamped}
     def _op() -> dict[str, Any]:
-        mf = member_row(conn, scope_id, old_holder) if old_holder else None
-        mt = member_row(conn, scope_id, new_holder)
-        from_canon = str(mf["child_session"]) if mf else str(old_holder or "")
-        to_canon = str(mt["child_session"]) if mt else str(new_holder)
-        from_ids = {x for x in (old_holder, from_canon, str(mf.get("tip_session_id") or "") if mf else "") if x}
-        to_ids = {x for x in (new_holder, to_canon, str(mt.get("tip_session_id") or "") if mt else "") if x}
+        mf = member_row(conn, scope_id, eff_from)
+        mt = member_row(conn, scope_id, eff_to)
+        from_canon = str(mf["child_session"]) if mf else eff_from
+        to_canon = str(mt["child_session"]) if mt else eff_to
+        from_ids = {x for x in (eff_from, from_canon, str(mf.get("tip_session_id") or "") if mf else "") if x}
+        to_ids = {x for x in (eff_to, to_canon, str(mt.get("tip_session_id") or "") if mt else "") if x}
+        if eff_from == eff_to or from_canon == to_canon or bool(from_ids & to_ids):
+            return {"ok": False, "error": "Cannot transfer lease to the same holder.", "transferred": [], "conflicts": [], "from": from_canon, "to": to_canon, "ttl": ttl_clamped}
         now = _now()
         expires = now + ttl_clamped
         _sweep_expired_claims(conn, scope_id, now)
@@ -2667,6 +2677,33 @@ def claim_transfer(
             (scope_id, now),
         ).fetchall()
         for norm_item in wanted:
+            existing = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
+            holder_now = str(existing["holder_session"] or "") if existing is not None else ""
+            is_active = bool(existing is not None and holder_now and float(existing["expires_ts"] or 0.0) > now)
+            if not is_active or holder_now not in from_ids:
+                if is_active and holder_now not in from_ids:
+                    conflicts.append({
+                        "item": norm_item, "held_by": holder_now, "conflict_item": str(existing["item"]),
+                        "lease_gen": int(existing["lease_gen"] or 1), "expires_in": max(0, int(float(existing["expires_ts"]) - now)),
+                        "reason": "held_by_other",
+                    })
+                else:
+                    overlap_other = next(
+                        (r for r in active_rows if _paths_overlap(norm_item, normalize_claim_item(str(r["item"]))) and str(r["holder_session"]) not in from_ids),
+                        None,
+                    )
+                    if overlap_other is not None:
+                        conflicts.append({
+                            "item": norm_item, "held_by": overlap_other["holder_session"], "conflict_item": overlap_other["item"],
+                            "lease_gen": int(overlap_other["lease_gen"] or 1), "expires_in": max(0, int(float(overlap_other["expires_ts"]) - now)),
+                            "reason": "held_by_other",
+                        })
+                    else:
+                        conflicts.append({
+                            "item": norm_item, "held_by": "", "conflict_item": "",
+                            "lease_gen": 0, "expires_in": 0, "reason": "not_held_by_sender",
+                        })
+                continue
             blockers = [
                 r for r in active_rows
                 if _paths_overlap(norm_item, normalize_claim_item(str(r["item"])))
@@ -2678,23 +2715,24 @@ def claim_transfer(
                 conflicts.append({
                     "item": norm_item, "held_by": b0["holder_session"], "conflict_item": b0["item"],
                     "lease_gen": int(b0["lease_gen"] or 1), "expires_in": max(0, int(float(b0["expires_ts"]) - now)),
+                    "reason": "overlap_conflict",
                 })
                 continue
-            existing = conn.execute("SELECT holder_session, lease_gen FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
-            if existing is None:
-                conn.execute(
-                    "INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts) VALUES(?, ?, ?, 1, ?, ?, ?)",
-                    (scope_id, norm_item, to_canon, expires, now, now),
-                )
-                transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": 1, "expires_in": ttl_clamped})
-            else:
-                nxt_gen = int(existing["lease_gen"] or 1) + 1
-                conn.execute(
-                    "UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
-                    (to_canon, nxt_gen, expires, now, now, scope_id, norm_item),
-                )
-                transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
-        return {"ok": len(conflicts) == 0, "transferred": transferred, "conflicts": conflicts, "from": from_canon, "to": to_canon, "ttl": ttl_clamped}
+            nxt_gen = int(existing["lease_gen"] or 1) + 1
+            conn.execute(
+                "UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
+                (to_canon, nxt_gen, expires, now, now, scope_id, norm_item),
+            )
+            transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
+        ok = len(transferred) > 0 and len(conflicts) == 0
+        out: dict[str, Any] = {"ok": ok, "transferred": transferred, "conflicts": conflicts, "from": from_canon, "to": to_canon, "ttl": ttl_clamped}
+        if not ok:
+            out["error"] = (
+                f"Cannot transfer claims not actively held by {from_canon}."
+                if not transferred
+                else f"Lease transfer encountered {len(conflicts)} conflict(s)."
+            )
+        return out
     return _run_immediate(conn, _op)
 
 def open_claims(conn: sqlite3.Connection, scope_id: str, *, sweep: bool = False) -> list[dict[str, Any]]:
@@ -3849,6 +3887,8 @@ def _format_fact(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "created_ts": float(d.get("created_ts") or 0.0),
     }
 
+FACT_KINDS = frozenset({"env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention"})
+
 def fact_put(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -3857,7 +3897,7 @@ def fact_put(
     *,
     kind: str = "env",
     namespace: str = "workspace",
-    confidence: float = 0.8,
+    confidence: Any = 0.8,
     author_session: str = "",
     author_name: str = "",
     evidence_ref: str = "",
@@ -3869,8 +3909,25 @@ def fact_put(
     if not scope_id or not clean_key:
         raise ValueError("scope_id and key are required")
     ns = (namespace or "workspace").strip().lower()[:64] or "workspace"
-    kd = (kind or "env").strip().lower()[:48] or "env"
-    conf = max(0.0, min(1.0, float(0.8 if confidence is None else confidence)))
+    if kind is None:
+        kd = "env"
+    elif not isinstance(kind, str):
+        return {"ok": False, "error": f"invalid fact kind {kind!r}; expected one of: {', '.join(sorted(FACT_KINDS))}"}
+    else:
+        kd = kind.strip().lower() or "env"
+    if kd not in FACT_KINDS:
+        return {"ok": False, "error": f"invalid fact kind {kind!r}; expected one of: {', '.join(sorted(FACT_KINDS))}"}
+    if confidence is None:
+        conf = 0.8
+    elif isinstance(confidence, bool):
+        return {"ok": False, "error": "confidence must be a finite number between 0.0 and 1.0"}
+    else:
+        try:
+            conf = float(confidence)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "confidence must be a finite number between 0.0 and 1.0"}
+        if math.isnan(conf) or math.isinf(conf) or conf < 0.0 or conf > 1.0:
+            return {"ok": False, "error": "confidence must be a finite number between 0.0 and 1.0"}
     pk = (project_key or "").strip()[:160]
     val_json = json.dumps(value, ensure_ascii=False)
     def _op() -> dict[str, Any]:
@@ -3904,6 +3961,8 @@ def fact_put(
         out["ok"] = True
         return out
     res = _run_immediate(conn, _op)
+    if not res.get("ok", True):
+        return res
     try:
         EVENT_HUB.publish(
             "fact.put",
@@ -4092,6 +4151,30 @@ def _rewire_dep_expr(expr: Any, old_id: int, new_ids: list[int]) -> Any:
         return nd
     return expr
 
+def _extract_dep_ids(expr: Any) -> set[int]:
+    out: set[int] = set()
+    if isinstance(expr, bool):
+        return out
+    if isinstance(expr, (int, str)):
+        try:
+            v = int(expr)
+            if v > 0:
+                out.add(v)
+        except (TypeError, ValueError):
+            pass
+        return out
+    if isinstance(expr, (list, tuple, set)):
+        for x in expr:
+            out |= _extract_dep_ids(x)
+        return out
+    if isinstance(expr, dict):
+        for k in ("all", "any", "on_fail"):
+            if k in expr:
+                out |= _extract_dep_ids(expr[k])
+        if isinstance(expr.get("quorum"), dict):
+            out |= _extract_dep_ids(expr["quorum"].get("of"))
+    return out
+
 def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, subtasks: list[dict[str, Any]], *, actor_session: str = "") -> dict[str, Any]:
     """Atomically split parent_step_id into ordered/DAG subtasks and rewire downstream depends_on references."""
     if not scope_id or int(parent_step_id or 0) <= 0:
@@ -4109,6 +4192,30 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
             orig_deps = json.loads(pstep.get("depends_on_json") or "[]")
         except Exception:
             orig_deps = []
+        # Pre-compute transitive downstream closure of pid and validate all subtasks atomically before writes.
+        dependents: dict[int, set[int]] = {}
+        for row_s in conn.execute("SELECT step_id, depends_on_json FROM steps WHERE scope_id=?", (scope_id,)).fetchall():
+            sid_s = int(row_s["step_id"])
+            for dep_id in _extract_dep_ids(_decode_json_val(row_s["depends_on_json"])):
+                dependents.setdefault(dep_id, set()).add(sid_s)
+        downstream_closure: set[int] = {pid}
+        queue = [pid]
+        while queue:
+            cur_id = queue.pop()
+            for nxt_id in dependents.get(cur_id, ()):
+                if nxt_id not in downstream_closure:
+                    downstream_closure.add(nxt_id)
+                    queue.append(nxt_id)
+        for idx, raw_sub in enumerate(subtasks):
+            sub = raw_sub if isinstance(raw_sub, dict) else {"name": str(raw_sub)}
+            idx_deps = sub.get("depends_on_indices")
+            if isinstance(idx_deps, list):
+                for i in idx_deps:
+                    if isinstance(i, bool) or not isinstance(i, int) or i < 0 or i >= idx:
+                        return {"ok": False, "error": "Cycle detected: split child depends_on_indices must reference earlier subtasks only."}
+            ext_check = _extract_dep_ids(_normalize_depends_on(sub.get("depends_on")))
+            if ext_check & downstream_closure:
+                return {"ok": False, "error": "Cycle detected: split child cannot depend on the parent step or any of its downstream dependents."}
         created_ids: list[int] = []
         for idx, raw_sub in enumerate(subtasks):
             sub = raw_sub if isinstance(raw_sub, dict) else {"name": str(raw_sub)}
@@ -4121,13 +4228,29 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
             pkt = {**pkt, "split_from_step": pid}
             raw_deps = sub.get("depends_on")
             idx_deps = sub.get("depends_on_indices")
-            if isinstance(idx_deps, list):
-                resolved_idx = [created_ids[int(i)] for i in idx_deps if isinstance(i, int) and 0 <= i < len(created_ids)]
-                eff_deps: Any = resolved_idx if raw_deps is None else raw_deps
-            elif raw_deps is None:
-                eff_deps = orig_deps
+            resolved_idx = (
+                [created_ids[int(i)] for i in idx_deps if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < idx]
+                if isinstance(idx_deps, list)
+                else []
+            )
+            if isinstance(idx_deps, list) or raw_deps is not None:
+                if raw_deps is None:
+                    eff_deps: Any = list(dict.fromkeys(resolved_idx))
+                elif not resolved_idx:
+                    eff_deps = _normalize_depends_on(raw_deps)
+                else:
+                    ext_norm = _normalize_depends_on(raw_deps)
+                    if isinstance(ext_norm, dict):
+                        merged = dict(ext_norm)
+                        cur_all = merged.get("all") if isinstance(merged.get("all"), list) else []
+                        merged["all"] = list(dict.fromkeys([*resolved_idx, *cur_all]))
+                        eff_deps = merged
+                    elif isinstance(ext_norm, list):
+                        eff_deps = list(dict.fromkeys([*resolved_idx, *ext_norm]))
+                    else:
+                        eff_deps = list(dict.fromkeys([*resolved_idx, ext_norm]))
             else:
-                eff_deps = raw_deps
+                eff_deps = orig_deps
             req_v = 1 if sub.get("requires_verdict", pstep.get("requires_verdict")) else 0
             ev_cmd = str(sub.get("evidence_cmd") or "").strip()
             lk = str(sub.get("lane_key") or sname).strip()[:128]
@@ -4169,6 +4292,8 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
             "created_step_ids": created_ids, "steps": [r for r in created_rows if r is not None], "rewired_steps": rewired,
         }
     res = _run_immediate(conn, _op)
+    if not res.get("ok", True):
+        return res
     try:
         EVENT_HUB.publish(
             "step.split",
@@ -4305,6 +4430,22 @@ def review_open(
         return _format_review(conn, row, viewer_session=a_canon)
     return _run_immediate(conn, _op)
 
+def _review_listed_aliases(conn: sqlite3.Connection, scope_id: str, raw_reviewers: Any) -> tuple[list[str], set[str]]:
+    rev_list = _decode_json_val(raw_reviewers) if isinstance(raw_reviewers, str) else raw_reviewers
+    if not isinstance(rev_list, list):
+        return [], set()
+    clean_list = [str(r).strip() for r in rev_list if str(r or "").strip()]
+    aliases: set[str] = set()
+    for r in clean_list:
+        aliases |= _review_viewer_aliases(conn, scope_id, r)
+        if r.startswith("@") or r not in aliases:
+            rm = resolve_member(conn, scope_id, r.lstrip("@"))
+            if rm is not None:
+                for k in ("child_session", "tip_session_id"):
+                    if rm.get(k):
+                        aliases.add(str(rm[k]))
+    return clean_list, aliases
+
 def review_critique(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -4328,8 +4469,12 @@ def review_critique(
             raise ValueError(f"review #{review_id} is {row['state']}")
         rm = member_row(conn, scope_id, reviewer_session)
         canon = str(rm["child_session"]) if rm else str(reviewer_session).strip()
-        if str(row["author_session"] or "") and canon in _review_viewer_aliases(conn, scope_id, str(row["author_session"])):
-            raise ValueError("author cannot critique own review")
+        caller_ids = _review_viewer_aliases(conn, scope_id, canon) | _review_viewer_aliases(conn, scope_id, reviewer_session)
+        if str(row["author_session"] or "") and (caller_ids & _review_viewer_aliases(conn, scope_id, str(row["author_session"]))):
+            return {"ok": False, "error": "Author cannot critique own review."}
+        rev_clean, rev_aliases = _review_listed_aliases(conn, scope_id, row["reviewers_json"])
+        if rev_clean and not (caller_ids & rev_aliases):
+            return {"ok": False, "error": "Only listed reviewers may critique this review."}
         rname = (reviewer_name or (str(rm.get("role_name") or "") if rm else "")).strip()[:128]
         crs = _decode_json_val(row["crs_json"])
         if not isinstance(crs, list):
@@ -4383,8 +4528,12 @@ def review_vote(
             raise ValueError(f"review #{review_id} is {row['state']} (resolve first for next round)" if row["state"] == "changes_requested" else f"review #{review_id} already {row['state']}")
         rm = member_row(conn, scope_id, reviewer_session)
         canon = str(rm["child_session"]) if rm else str(reviewer_session).strip()
-        if str(row["author_session"] or "") and canon in _review_viewer_aliases(conn, scope_id, str(row["author_session"])):
-            raise ValueError("author cannot vote on own review")
+        caller_ids = _review_viewer_aliases(conn, scope_id, canon) | _review_viewer_aliases(conn, scope_id, reviewer_session)
+        if str(row["author_session"] or "") and (caller_ids & _review_viewer_aliases(conn, scope_id, str(row["author_session"]))):
+            return {"ok": False, "error": "Author cannot vote on own review."}
+        rev_clean, rev_aliases = _review_listed_aliases(conn, scope_id, row["reviewers_json"])
+        if rev_clean and not (caller_ids & rev_aliases):
+            return {"ok": False, "error": "Only listed reviewers may vote on this review."}
         rname = (reviewer_name or (str(rm.get("role_name") or "") if rm else "")).strip()[:128]
         cur_round = int(row["round"] or 1)
         max_rounds = int(row["max_rounds"] or 2)
@@ -4424,6 +4573,38 @@ def review_vote(
         return _format_review(conn, updated, viewer_session=canon)
     return _run_immediate(conn, _op)
 
+def _review_can_resolve(conn: sqlite3.Connection, scope_id: str, row: sqlite3.Row, actor_session: str) -> bool:
+    clean_actor = (actor_session or "").strip()
+    if not clean_actor:
+        return False
+    caller_ids = _review_viewer_aliases(conn, scope_id, clean_actor)
+    if str(row["author_session"] or "").strip():
+        if caller_ids & _review_viewer_aliases(conn, scope_id, str(row["author_session"])):
+            return True
+    _, rev_aliases = _review_listed_aliases(conn, scope_id, row["reviewers_json"])
+    if caller_ids & rev_aliases:
+        return True
+    seen: set[str] = set()
+    cur_sid: str | None = scope_id
+    for _ in range(16):
+        if not cur_sid or cur_sid in seen:
+            break
+        seen.add(cur_sid)
+        sc = scope_get(conn, cur_sid)
+        if sc is None:
+            break
+        owner = str(sc.get("owner_session") or "").strip()
+        cur_ids = caller_ids | _review_viewer_aliases(conn, cur_sid, clean_actor)
+        if owner and (cur_ids & _review_viewer_aliases(conn, cur_sid, owner)):
+            return True
+        am = member_row(conn, cur_sid, clean_actor)
+        if am is not None:
+            rp = str(am.get("role_profile") or "")
+            if _policies.is_coordinator_role(rp) or _policies.resolve_role_profile(rp).can_manage:
+                return True
+        cur_sid = str(sc.get("parent_scope_id") or "").strip() or None
+    return False
+
 def review_resolve(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -4440,6 +4621,8 @@ def review_resolve(
         row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
         if row is None:
             raise ValueError(f"review #{review_id} not found in scope {scope_id!r}")
+        if not _review_can_resolve(conn, scope_id, row, actor_session):
+            return {"ok": False, "error": "Only the review author, a listed reviewer, or a coordinator may resolve this review."}
         cur_round = int(row["round"] or 1)
         max_rounds = int(row["max_rounds"] or 2)
         now = _now()

@@ -11,6 +11,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -23,6 +24,7 @@ from typing import Any
 
 from . import bus as _bus
 from . import loop_driver as _driver
+from . import schemas as _schemas
 
 logger = logging.getLogger(__name__)
 
@@ -395,6 +397,266 @@ def _attachment_inspect_hint(kind: str) -> str:
     return "inspect with vision_analyze" if (kind or "").lower() in ("image", "screenshot", "visual_diff") else "inspect with read_file"
 
 
+_OUTSIDE_PATH_ERR = "Path is outside the allowed workspace and scratch directories."
+_WS_ROOT_KEYS = (
+    "cwd",
+    "project_root",
+    "repo_root",
+    "workspace_root",
+    "workdir",
+    "work_dir",
+    "workspace",
+    "root_dir",
+)
+_REAL_SCOPE_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|/(?!sw-|sp-|scope))")
+
+
+def _hermes_home_path() -> Path:
+    """Resolve current HERMES_HOME directory cleanly."""
+    fn = getattr(_driver, "_hermes_home_root", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            raw = str(fn() or "").strip()
+            if raw:
+                return Path(raw).expanduser()
+    home = os.environ.get("HERMES_HOME", "").strip()
+    if not home and os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "").strip()
+        if local:
+            candidate = Path(local) / "hermes"
+            if candidate.exists():
+                return candidate
+    if home:
+        return Path(home).expanduser()
+    return Path.home() / ".hermes"
+
+
+def _add_confined_root(
+    roots: list[tuple[Path, Path]],
+    seen: set[str],
+    raw_dir: str,
+) -> None:
+    """Append (lexical_abs_path, resolved_path) pair for a valid root directory candidate."""
+    s = str(raw_dir or "").strip()
+    if not s or s in ("/", "\\"):
+        return
+    try:
+        lex = Path(os.path.abspath(os.path.expanduser(s)))
+        if lex.is_symlink():
+            return
+        res = lex.resolve()
+    except Exception:
+        return
+    key = os.path.normcase(str(res))
+    if key not in seen:
+        seen.add(key)
+        roots.append((lex, res))
+
+
+def _is_path_under_root(target: Path, root: Path) -> bool:
+    """Case-safe Windows/POSIX containment check for normalized Paths."""
+    try:
+        t_norm = os.path.normcase(str(target))
+        r_norm = os.path.normcase(str(root))
+        return os.path.commonpath([t_norm, r_norm]) == r_norm
+    except ValueError:
+        return False
+
+
+def _has_symlink_component(abs_cand: Path, lex_root: Path) -> bool:
+    """Return True if abs_cand or any path component beneath lex_root is a symlink."""
+    try:
+        rel = Path(os.path.normcase(str(abs_cand))).relative_to(Path(os.path.normcase(str(lex_root))))
+    except ValueError:
+        return True
+    cur = lex_root
+    if cur.is_symlink():
+        return True
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _allowed_attachment_roots(
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    root_id: str,
+    *,
+    producer_session: str = "",
+    step_id: int = 0,
+    ctx: Any = None,
+    db_file: str = "",
+) -> tuple[list[tuple[Path, Path]], list[Path]]:
+    """Return (allowed_root_pairs, rel_resolution_bases) for attachment ingestion."""
+    roots: list[tuple[Path, Path]] = []
+    seen: set[str] = set()
+    ws_candidates: list[str] = []
+
+    def _collect_scope_ws(sc_obj: dict[str, Any] | None) -> None:
+        if not isinstance(sc_obj, dict):
+            return
+        for k_obj, k_json in (("loop_spec", "loop_spec_json"), ("vision_anchor", "vision_anchor_json")):
+            obj = sc_obj.get(k_obj)
+            if not isinstance(obj, dict):
+                obj = _driver._json_loads(sc_obj.get(k_json), {})
+            if isinstance(obj, dict):
+                for wk in _WS_ROOT_KEYS:
+                    val = str(obj.get(wk) or "").strip()
+                    if val and val not in ("/", "\\"):
+                        ws_candidates.append(val)
+        sp = str(sc_obj.get("scope_path") or "").strip()
+        sc_sid = str(sc_obj.get("scope_id") or "")
+        if sp and sp not in ("/", "\\") and (not sc_sid or not sp.endswith(f"/{sc_sid}")):
+            if _REAL_SCOPE_PATH_RE.match(sp) and Path(sp).expanduser().is_dir():
+                ws_candidates.append(sp)
+
+    _collect_scope_ws(scope)
+    if not ws_candidates and conn is not None and isinstance(scope, dict):
+        cur_pid = str(scope.get("parent_scope_id") or "").strip()
+        visited = {scope_id}
+        while cur_pid and cur_pid not in visited and len(visited) <= 16:
+            visited.add(cur_pid)
+            anc = _bus.scope_get(conn, cur_pid)
+            if not anc:
+                break
+            _collect_scope_ws(anc)
+            if ws_candidates:
+                break
+            cur_pid = str(anc.get("parent_scope_id") or "").strip()
+
+    wt_candidates: list[str] = []
+    scratch_candidates: list[str] = []
+    step_ws_candidates: list[str] = []
+    if conn is not None and scope_id:
+        if producer_session:
+            canon = _canonical_session(conn, scope_id, producer_session) or producer_session
+            m_row = _bus.member_row(conn, scope_id, canon)
+            if isinstance(m_row, dict):
+                wt = str(m_row.get("worktree_path") or "").strip()
+                if wt:
+                    wt_candidates.append(wt)
+                rname = str(m_row.get("role_name") or "").strip()
+                if rname and hasattr(_driver, "_lane_scratch_dir"):
+                    with contextlib.suppress(Exception):
+                        lsd = str(_driver._lane_scratch_dir(scope_id, rname) or "").strip()
+                        if lsd:
+                            scratch_candidates.append(lsd)
+        with contextlib.suppress(Exception):
+            for r in conn.execute(
+                "SELECT worktree_path FROM roster WHERE scope_id = ? AND trim(worktree_path) != ''",
+                (scope_id,),
+            ).fetchall():
+                wt = str(r["worktree_path"] or "").strip()
+                if wt and wt not in wt_candidates:
+                    wt_candidates.append(wt)
+        if int(step_id or 0) > 0:
+            st = _driver._step_fetch(conn, scope_id, int(step_id))
+            if isinstance(st, dict):
+                pkt = _driver._json_loads(st.get("work_packet_json"), {})
+                if isinstance(pkt, dict):
+                    sd = str(pkt.get("scratch_dir") or "").strip()
+                    if sd:
+                        scratch_candidates.append(sd)
+                    wt = str(pkt.get("worktree_path") or "").strip()
+                    if wt:
+                        wt_candidates.append(wt)
+                    for wk in _WS_ROOT_KEYS:
+                        val = str(pkt.get(wk) or "").strip()
+                        if val and val not in ("/", "\\"):
+                            step_ws_candidates.append(val)
+
+    ctx_cwd = ""
+    if ctx is not None and hasattr(ctx, "session_cwd"):
+        with contextlib.suppress(Exception):
+            ctx_cwd = str(ctx.session_cwd() or "").strip()
+
+    eff_ws_candidates = list(ws_candidates)
+    if not eff_ws_candidates:
+        eff_ws_candidates = list(step_ws_candidates)
+    if not eff_ws_candidates:
+        fb = ctx_cwd or os.getcwd()
+        if fb:
+            eff_ws_candidates.append(fb)
+
+    rel_bases: list[Path] = []
+    rel_seen: set[str] = set()
+    for base_raw in (*wt_candidates, *eff_ws_candidates):
+        _add_confined_root(roots, seen, base_raw)
+        if base_raw:
+            with contextlib.suppress(Exception):
+                bp = Path(os.path.abspath(os.path.expanduser(base_raw)))
+                bk = os.path.normcase(str(bp))
+                if bk not in rel_seen:
+                    rel_seen.add(bk)
+                    rel_bases.append(bp)
+
+    hh = _hermes_home_path()
+    for sc_dir in (*scratch_candidates, str(hh / "scratch"), str(hh / "cache" / "scratch")):
+        _add_confined_root(roots, seen, sc_dir)
+
+    vault_dirs: list[str] = [str(hh / "blobs" / str(scope_id))]
+    if root_id and root_id != scope_id:
+        vault_dirs.append(str(hh / "blobs" / str(root_id)))
+    vault_fn = getattr(_bus, "blob_vault_dir", None)
+    if callable(vault_fn):
+        for target_id in dict.fromkeys(x for x in (scope_id, root_id) if x):
+            with contextlib.suppress(Exception):
+                vd = str(vault_fn(target_id, db_path=db_file) or "").strip()
+                if vd:
+                    vault_dirs.append(vd)
+    for vd in vault_dirs:
+        _add_confined_root(roots, seen, vd)
+
+    return roots, rel_bases
+
+
+def _resolve_confined_attachment_path(
+    raw_path: str,
+    allowed_roots: list[tuple[Path, Path]],
+    rel_bases: list[Path],
+) -> Path:
+    """Resolve raw_path strictly within allowed_roots, rejecting symlinks and escapes."""
+    raw_expanded = Path(os.path.expanduser(raw_path))
+    if raw_expanded.is_symlink():
+        raise ValueError(_OUTSIDE_PATH_ERR)
+    if raw_expanded.is_absolute():
+        abs_cands = [Path(os.path.abspath(str(raw_expanded)))]
+    elif rel_bases:
+        abs_cands = [Path(os.path.abspath(str(b / raw_expanded))) for b in rel_bases]
+    else:
+        abs_cands = [Path(os.path.abspath(str(raw_expanded)))]
+
+    chosen_abs: Path | None = None
+    chosen_res: Path | None = None
+    for abs_cand in abs_cands:
+        if abs_cand.is_symlink():
+            raise ValueError(_OUTSIDE_PATH_ERR)
+        lex_hits = [lex_r for lex_r, _ in allowed_roots if _is_path_under_root(abs_cand, lex_r)]
+        if lex_hits and any(_has_symlink_component(abs_cand, lr) for lr in lex_hits):
+            raise ValueError(_OUTSIDE_PATH_ERR)
+        try:
+            res_cand = abs_cand.resolve(strict=False)
+        except Exception as exc:
+            raise ValueError(_OUTSIDE_PATH_ERR) from exc
+        if any(_is_path_under_root(res_cand, res_r) for _, res_r in allowed_roots):
+            if chosen_abs is None:
+                chosen_abs, chosen_res = abs_cand, res_cand
+            if res_cand.exists():
+                chosen_abs, chosen_res = abs_cand, res_cand
+                break
+
+    if chosen_abs is None or chosen_res is None:
+        raise ValueError(_OUTSIDE_PATH_ERR)
+    if chosen_res.is_symlink():
+        raise ValueError(_OUTSIDE_PATH_ERR)
+    if not chosen_res.is_file():
+        raise ValueError(f"attachment file not found: {raw_path!r}")
+    return chosen_res
+
+
 def _ingest_attachments(
     conn: Any,
     scope: dict[str, Any],
@@ -427,10 +689,16 @@ def _ingest_attachments(
 
     root_id = str((scope or {}).get("root_swarm_id") or scope_id)
     db_file = _db_path()
-    cwd = ""
-    if ctx is not None and hasattr(ctx, "session_cwd"):
-        with contextlib.suppress(Exception):
-            cwd = str(ctx.session_cwd() or "")
+    allowed_roots, rel_bases = _allowed_attachment_roots(
+        conn,
+        scope or {},
+        scope_id,
+        root_id,
+        producer_session=producer_session,
+        step_id=step_id,
+        ctx=ctx,
+        db_file=db_file,
+    )
 
     store_file_fn = getattr(_bus, "blob_store_file", None)
     store_bytes_fn = getattr(_bus, "blob_store_bytes", None)
@@ -469,13 +737,7 @@ def _ingest_attachments(
                     "sha256": "",
                 }
             else:
-                cand = Path(raw_path)
-                if not cand.is_absolute() and cwd:
-                    rel_cand = Path(cwd) / cand
-                    if rel_cand.exists():
-                        cand = rel_cand
-                if not cand.is_file():
-                    raise ValueError(f"attachment file not found: {raw_path!r}")
+                cand = _resolve_confined_attachment_path(raw_path, allowed_roots, rel_bases)
                 inferred_kind = kind or _guess_attachment_kind(cand)
                 if callable(store_file_fn):
                     desc = dict(
@@ -582,9 +844,84 @@ def _record_attachments_message_link(conn: Any, attachments: list[dict[str, Any]
         )
 
 
+def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id: str) -> bool:
+    """Return True if session_id is authorized (member, owner, or ancestor owner/coordinator) for target_scope_id."""
+    sess = str(session_id or "").strip()
+    if not sess:
+        return True
+    sc = _bus.scope_get(conn, target_scope_id)
+    if not isinstance(sc, dict):
+        return False
+
+    def _has_roster_lineage(sid_check: str) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id = ? "
+                "AND (parent_session = ? OR root_parent_session_id = ?) LIMIT 1",
+                (sid_check, sess, sess),
+            ).fetchone()
+            is not None
+        )
+
+    if sess == str(sc.get("owner_session") or ""):
+        return True
+    if _bus.member_row(conn, target_scope_id, sess) is not None:
+        return True
+    canon = _canonical_session(conn, target_scope_id, sess)
+    if canon and _bus.member_row(conn, target_scope_id, canon) is not None:
+        return True
+    if (
+        conn.execute(
+            "SELECT 1 FROM roster WHERE scope_id = ? "
+            "AND (child_session = ? OR tip_session_id = ? OR subagent_id = ? "
+            "OR parent_session = ? OR root_parent_session_id = ?) LIMIT 1",
+            (target_scope_id, sess, sess, sess, sess, sess),
+        ).fetchone()
+        is not None
+    ):
+        return True
+
+    def _is_ancestor_supervisor(anc_sc: dict[str, Any]) -> bool:
+        anc_id = str(anc_sc.get("scope_id") or "")
+        if not anc_id:
+            return False
+        if sess == str(anc_sc.get("owner_session") or ""):
+            return True
+        if _has_roster_lineage(anc_id):
+            return True
+        anc_canon = _canonical_session(conn, anc_id, sess)
+        anc_m = _bus.member_row(conn, anc_id, anc_canon or sess)
+        if anc_m is not None and str(anc_m.get("state") or "") != "retired":
+            if _driver.is_coordinator_role(str(anc_m.get("role_profile") or "")):
+                return True
+            if str(anc_m.get("child_session") or "") == str(anc_sc.get("owner_session") or ""):
+                return True
+        return False
+
+    seen = {target_scope_id}
+    p_id = str(sc.get("parent_scope_id") or "").strip()
+    while p_id and p_id not in seen and len(seen) <= 32:
+        seen.add(p_id)
+        anc = _bus.scope_get(conn, p_id)
+        if not isinstance(anc, dict):
+            break
+        if _is_ancestor_supervisor(anc):
+            return True
+        p_id = str(anc.get("parent_scope_id") or "").strip()
+
+    root_id = str(sc.get("root_swarm_id") or "").strip()
+    if root_id and root_id not in seen:
+        root_sc = _bus.scope_get(conn, root_id)
+        if isinstance(root_sc, dict) and _is_ancestor_supervisor(root_sc):
+            return True
+    return False
+
+
 def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: bool = False) -> str | None:
     explicit = _text(args.get("scope_id"), "scope_id").strip()
     if explicit:
+        if session_id and not _is_session_authorized_for_scope(conn, explicit, session_id):
+            raise ValueError("Not authorized to access the requested scope.")
         return explicit
     if session_id:
         if prefer_owned:
@@ -2155,6 +2492,10 @@ def _open_scope_impl(
         "max_members": max_members,
     }
     explicit_scope_id = _text(args.get("scope_id"), "scope_id").strip()
+    if explicit_scope_id and session_id:
+        existing_sc = _bus.scope_get(conn, explicit_scope_id)
+        if existing_sc is not None and not _is_session_authorized_for_scope(conn, explicit_scope_id, session_id):
+            raise ValueError("Not authorized to access the requested scope.")
     sig = inspect.signature(_bus.scope_open)
     if explicit_scope_id and "scope_id" in sig.parameters:
         open_kwargs["scope_id"] = explicit_scope_id
@@ -3173,8 +3514,58 @@ def _parse_anchor(raw: Any) -> dict[str, Any]:
     return {"ref": txt[:256]}
 
 
-def _read_artifact_text(conn: Any, row: dict[str, Any], *, max_bytes: int = 262144) -> str:
-    """Resolve UTF-8 text body for an artifact row (CAS blob URI, workspace path, or inline body)."""
+_FALLBACK_FACT_KINDS = ("env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention")
+
+
+def _memory_valid_kinds() -> tuple[str, ...]:
+    schema_kinds = (
+        getattr(_schemas, "HIVE_MEMORY", {})
+        .get("parameters", {})
+        .get("properties", {})
+        .get("kind", {})
+        .get("enum")
+    )
+    if isinstance(schema_kinds, (list, tuple)) and schema_kinds:
+        return tuple(str(k).strip().lower() for k in schema_kinds if str(k).strip())
+    return _FALLBACK_FACT_KINDS
+
+
+def _parse_memory_confidence(raw_val: Any, *, default: float, field: str = "confidence") -> float:
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, bool):
+        raise ValueError(f"{field} must be a finite number between 0.0 and 1.0, not bool")
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a finite number between 0.0 and 1.0") from exc
+    if math.isnan(val) or math.isinf(val) or val < 0.0 or val > 1.0:
+        raise ValueError(f"{field} must be a finite number between 0.0 and 1.0")
+    return val
+
+
+def _is_binary_artifact_bytes(raw_bytes: bytes, *, mime: str = "", max_bytes: int = 262144) -> bool:
+    if b"\x00" in raw_bytes[:8192]:
+        return True
+    low_mime = (mime or "").strip().lower()
+    if low_mime.startswith(("image/", "audio/", "video/", "application/pdf", "application/zip", "application/x-", "font/")):
+        return True
+    try:
+        raw_bytes.decode("utf-8", errors="strict")
+        return False
+    except UnicodeDecodeError as exc:
+        # Allow a valid multi-byte UTF-8 sequence split cleanly at the read cap.
+        if len(raw_bytes) >= max_bytes and exc.start >= len(raw_bytes) - 3:
+            try:
+                raw_bytes[: exc.start].decode("utf-8", errors="strict")
+                return False
+            except UnicodeDecodeError:
+                return True
+        return True
+
+
+def _read_artifact_bytes(conn: Any, row: dict[str, Any], *, max_bytes: int = 262144) -> tuple[bytes | None, str]:
+    """Resolve raw artifact bytes (CAS blob URI or workspace path), else fall back to inline body."""
     meta = _driver._json_loads(row.get("meta_json"), {})
     candidates = [str(row.get("uri") or "").strip(), str(meta.get("uri") or "").strip(), str(meta.get("path") or "").strip()]
     resolve_fn = getattr(_bus, "blob_resolve", None)
@@ -3187,15 +3578,24 @@ def _read_artifact_text(conn: Any, row: dict[str, Any], *, max_bytes: int = 2621
                 p = Path(str(resolve_fn(cand.split(":", 1)[1], db_path=Path(_db_path()))))
         else:
             p = Path(cand)
-        if p is not None and p.is_file():
+        if p is not None and not p.is_symlink() and p.is_file():
             try:
-                raw_bytes = p.read_bytes()[:max_bytes]
-                if b"\x00" in raw_bytes[:1024]:
-                    return ""
-                return raw_bytes.decode("utf-8", errors="replace")
+                return p.read_bytes()[:max_bytes], ""
             except Exception:
                 continue
-    return str(row.get("body") or "")
+    return None, str(row.get("body") or "")
+
+
+def _read_artifact_text(conn: Any, row: dict[str, Any], *, max_bytes: int = 262144) -> str:
+    """Resolve UTF-8 text body for an artifact row (CAS blob URI, workspace path, or inline body)."""
+    raw_bytes, inline_body = _read_artifact_bytes(conn, row, max_bytes=max_bytes)
+    if raw_bytes is None:
+        return inline_body
+    meta = _driver._json_loads(row.get("meta_json"), {})
+    mime = str(row.get("mime_type") or meta.get("mime") or "")
+    if _is_binary_artifact_bytes(raw_bytes, mime=mime, max_bytes=max_bytes):
+        return ""
+    return raw_bytes.decode("utf-8", errors="replace")
 
 
 def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
@@ -3220,6 +3620,7 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 )
         canon_caller = _canonical_session(conn, scope_id, session_id) if (scope_id and session_id) else (session_id or "")
         caller_name = _caller_name(conn, scope_id, session_id) if scope_id else (session_id or "owner")
+        valid_kinds = _memory_valid_kinds()
 
         if action == "put":
             key = _text(args.get("key"), "key", limit=160).strip()
@@ -3233,13 +3634,14 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             if isinstance(raw_val, str) and raw_val.strip().startswith(("{", "[")):
                 with contextlib.suppress(Exception):
                     val = json.loads(raw_val)
-            kind = _text(args.get("kind"), "kind", limit=48).strip().lower() or "env"
+            raw_kind = args.get("kind")
+            if raw_kind is not None and not isinstance(raw_kind, str):
+                return _fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+            kind = _text(raw_kind, "kind", limit=48).strip().lower() or "env"
+            if kind not in valid_kinds:
+                return _fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
             namespace = _text(args.get("namespace"), "namespace", limit=64).strip().lower() or "workspace"
-            raw_conf = args.get("confidence")
-            try:
-                confidence = max(0.0, min(1.0, float(0.8 if raw_conf is None else raw_conf)))
-            except (TypeError, ValueError):
-                confidence = 0.8
+            confidence = _parse_memory_confidence(args.get("confidence"), default=0.8, field="confidence")
             evidence_ref = _text(args.get("evidence_ref"), "evidence_ref", limit=512).strip()
             supersedes_id = _int(args.get("fact_id"), 0, low=0)
             res = _bus.fact_put(
@@ -3256,6 +3658,8 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 project_key=project_key,
                 supersedes_id=supersedes_id,
             )
+            if isinstance(res, dict) and not res.get("ok", True):
+                return _fail(str(res.get("error") or "invalid fact"), scope_id=scope_id)
             _driver.signal_board_event()
             return _ok(
                 scope_id=scope_id,
@@ -3270,13 +3674,15 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
 
         if action == "query":
             namespace = _text(args.get("namespace"), "namespace", limit=64).strip().lower() or None
-            kind = _text(args.get("kind"), "kind", limit=48).strip().lower() or None
+            raw_kind = args.get("kind")
+            if raw_kind is not None and not isinstance(raw_kind, str):
+                return _fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+            kind = _text(raw_kind, "kind", limit=48).strip().lower() or None
+            if kind and kind not in valid_kinds:
+                return _fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
             since_id = _int(args.get("since_id"), 0, low=0)
             raw_min = args.get("min_confidence") if args.get("min_confidence") is not None else args.get("confidence")
-            try:
-                min_conf = max(0.0, min(1.0, float(0.0 if raw_min is None else raw_min)))
-            except (TypeError, ValueError):
-                min_conf = 0.0
+            min_conf = _parse_memory_confidence(raw_min, default=0.0, field="min_confidence")
             limit = _int(args.get("limit"), 50, low=1, high=100)
             res = _bus.fact_query(
                 conn,
@@ -3475,7 +3881,15 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         "Cannot line-slice an image artifact.",
                         next="Inspect image artifacts with vision_analyze on path/uri.",
                     )
-                txt = _read_artifact_text(conn, rd)
+                raw_bytes, inline_body = _read_artifact_bytes(conn, rd)
+                if raw_bytes is not None:
+                    if _is_binary_artifact_bytes(raw_bytes, mime=mime):
+                        return _fail("Cannot line-slice a binary artifact.")
+                    txt = raw_bytes.decode("utf-8", errors="replace")
+                else:
+                    if not inline_body and mime.strip().lower().startswith(("application/octet-stream", "audio/", "video/")):
+                        return _fail("Cannot line-slice a binary artifact.")
+                    txt = inline_body
                 lines = txt.splitlines()
                 total_lines = len(lines)
                 start_line = _int(args.get("start_line"), 1, low=1)
@@ -3697,8 +4111,14 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 ext_deps: list[int] = []
                 for dep in _str_list(raw_item.get("depends_on")):
                     dclean = dep.strip().lstrip("@").lower()
-                    if dclean in sub_idx_by_name and sub_idx_by_name[dclean] < idx:
-                        dep_indices.append(sub_idx_by_name[dclean])
+                    if dclean in sub_idx_by_name:
+                        if sub_idx_by_name[dclean] < idx:
+                            dep_indices.append(sub_idx_by_name[dclean])
+                        else:
+                            return _fail(
+                                f"subtask dependency {dep!r} creates a forward/self cycle within split",
+                                next="Subtask dependencies may only reference earlier subtasks or live steps.",
+                            )
                     else:
                         did = _resolve_step_id_ref(conn, scope_id, dep)
                         if did <= 0:
@@ -3707,12 +4127,14 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 entry: dict[str, Any] = {"name": sname, "objective": sobj, "work_packet": pkt}
                 if srole_raw:
                     entry["role_profile"] = _driver.get_role_profile(srole_raw, strict=True).name
-                if dep_indices and not ext_deps:
+                if dep_indices:
                     entry["depends_on_indices"] = dep_indices
-                elif ext_deps:
+                if ext_deps:
                     entry["depends_on"] = ext_deps
                 norm_subs.append(entry)
             res = _bus.step_split(conn, scope_id, parent_sid, norm_subs, actor_session=canon_caller or session_id)
+            if isinstance(res, dict) and not res.get("ok", True):
+                return _fail(str(res.get("error") or "step split failed"), scope_id=scope_id)
             _driver.signal_board_event()
             return _ok(
                 scope_id=scope_id,
@@ -3751,6 +4173,9 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     _bus.claim_release(conn, scope_id, p, holder)
                 _driver.signal_board_event()
                 return _ok(scope_id=scope_id, op="release", released=paths)
+            caller_holder = canon_caller or session_id
+            if not caller_holder:
+                return _fail("caller session_id is required for op='transfer'")
             to_ref = _text(args.get("to"), "to", limit=128).strip()
             if not to_ref:
                 return _fail("to (@name) is required for op='transfer'")
@@ -3758,17 +4183,40 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             if not to_member or str(to_member.get("state") or "") == "retired":
                 return _fail(f"recipient {to_ref!r} not found or retired in scope {scope_id!r}")
             to_sess = str(to_member["child_session"])
-            res = _bus.claim_transfer(conn, scope_id, holder, to_sess, paths, ttl_s=ttl_s)
-            _driver.signal_board_event()
+            res = _bus.claim_transfer(
+                conn,
+                scope_id,
+                caller_holder,
+                to_sess,
+                paths,
+                ttl_s=ttl_s,
+                from_session=caller_holder,
+                to_session=to_sess,
+            )
             t_lbl = f"@{to_member.get('role_name') or to_ref.lstrip('@')}"
             if isinstance(res, dict):
+                transferred = list(res.get("transferred") or [])
+                conflicts = list(res.get("conflicts") or [])
+                if not res.get("ok", True) or not transferred:
+                    return _fail(
+                        str(res.get("error") or f"lease transfer failed for {paths[0]!r}"),
+                        scope_id=scope_id,
+                        op="transfer",
+                        to=t_lbl,
+                        transferred=transferred,
+                        **({"conflicts": conflicts} if conflicts else {}),
+                    )
+                _driver.signal_board_event()
                 return _ok(
                     scope_id=scope_id,
                     op="transfer",
                     to=t_lbl,
-                    transferred=res.get("transferred") or [],
-                    **({"conflicts": res["conflicts"]} if res.get("conflicts") else {}),
+                    transferred=transferred,
+                    **({"conflicts": conflicts} if conflicts else {}),
                 )
+            if not res:
+                return _fail(f"lease transfer failed for {paths[0]!r}", scope_id=scope_id, op="transfer", to=t_lbl)
+            _driver.signal_board_event()
             return _ok(scope_id=scope_id, op="transfer", to=t_lbl, transferred=res)
 
         if action == "checkpoint":
@@ -3860,6 +4308,8 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 blind=blind,
                 max_rounds=max_rounds,
             )
+            if isinstance(res, dict) and not res.get("ok", True):
+                return _fail(str(res.get("error") or "review open failed"), scope_id=scope_id)
             _driver.signal_board_event()
             return _ok(
                 scope_id=scope_id,
@@ -3893,6 +4343,8 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 severity=severity,
                 anchor=anchor,
             )
+            if isinstance(res, dict) and not res.get("ok", True):
+                return _fail(str(res.get("error") or "review critique failed"), scope_id=scope_id)
             _driver.signal_board_event()
             return _ok(
                 scope_id=scope_id,
@@ -3917,6 +4369,8 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 decision=decision,
                 rationale=body,
             )
+            if isinstance(res, dict) and not res.get("ok", True):
+                return _fail(str(res.get("error") or "review vote failed"), scope_id=scope_id)
             _driver.signal_board_event()
             r_state = str(res.get("state") or "")
             author_sid = str(res.get("author_session") or "")
@@ -3955,6 +4409,8 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 resolution=body,
                 next_round=True,
             )
+            if isinstance(res, dict) and not res.get("ok", True):
+                return _fail(str(res.get("error") or "review resolve failed"), scope_id=scope_id)
             _driver.signal_board_event()
             open_crs = sum(1 for c in (res.get("change_requests") or []) if isinstance(c, dict) and not c.get("resolved"))
             return _ok(
