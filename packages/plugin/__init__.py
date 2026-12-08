@@ -235,7 +235,7 @@ _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 _PYTHON_INLINE_RE = re.compile(
-    r"(?:^|[\s;|&(])(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?\s+(?:-\S+\s+)*(?:-c|-(?=\s|$))",
+    r"(?:^|[\s;|&(/\\])(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?\s+(?:-\S+\s+)*(?:-c|-(?=\s|$))",
     re.IGNORECASE,
 )
 _NODE_INLINE_RE = re.compile(
@@ -1531,21 +1531,84 @@ def _publish_telemetry_delta(root_id: str, scope_id: str, step_id: int, session_
 def _unwrap_tool_call(tool_name: str, args: Any) -> tuple[str, dict[str, Any]]:
     payload = _args_dict(args)
     if tool_name == "tool_call":
-        calls = payload.get("calls")
-        if isinstance(calls, (list, tuple)) and calls and isinstance(calls[0], Mapping):
-            inner_name = str(calls[0].get("name") or "").strip()
-            raw_inner = calls[0].get("arguments")
-            if isinstance(raw_inner, str) and raw_inner.strip():
-                try:
-                    parsed = json.loads(raw_inner)
-                    inner_args = dict(parsed) if isinstance(parsed, Mapping) else {}
-                except Exception:
-                    inner_args = {}
-            else:
+        items = _iter_wrapped_tool_calls(tool_name, payload)
+        if items and items[0][0] != "tool_call":
+            return items[0]
+    return tool_name, payload
+
+
+def _iter_wrapped_tool_calls(tool_name: str, args: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Return every (inner_name, inner_args) pair for `tool_call` batches or direct calls."""
+    payload = _args_dict(args)
+    if tool_name != "tool_call":
+        return [(tool_name, payload)]
+    calls = payload.get("calls")
+    if isinstance(calls, str):
+        try:
+            calls = json.loads(calls)
+        except Exception:
+            calls = None
+    if isinstance(calls, Mapping):
+        calls = [calls]
+    out: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(calls, (list, tuple)):
+        for item in calls:
+            if not isinstance(item, Mapping):
+                continue
+            fn_obj = item.get("function")
+            inner_name = str(
+                item.get("name")
+                or item.get("tool")
+                or item.get("tool_name")
+                or (fn_obj.get("name") if isinstance(fn_obj, Mapping) else fn_obj)
+                or ""
+            ).strip()
+            raw_inner = (
+                item.get("arguments")
+                if "arguments" in item
+                else (
+                    item.get("args")
+                    if "args" in item
+                    else (
+                        item.get("params")
+                        if "params" in item
+                        else (fn_obj.get("arguments") if isinstance(fn_obj, Mapping) else None)
+                    )
+                )
+            )
+            inner_args = _parse_json_mapping(raw_inner)
+            if inner_args is None:
                 inner_args = _args_dict(raw_inner)
             if inner_name:
-                return inner_name, inner_args
-    return tool_name, payload
+                out.append((inner_name, dict(inner_args)))
+    elif payload:
+        fn_obj = payload.get("function")
+        flat_name = str(
+            payload.get("name")
+            or payload.get("tool")
+            or payload.get("tool_name")
+            or (fn_obj.get("name") if isinstance(fn_obj, Mapping) else fn_obj)
+            or ""
+        ).strip()
+        if flat_name:
+            raw_inner = (
+                payload.get("arguments")
+                if "arguments" in payload
+                else (
+                    payload.get("args")
+                    if "args" in payload
+                    else (
+                        payload.get("params")
+                        if "params" in payload
+                        else (fn_obj.get("arguments") if isinstance(fn_obj, Mapping) else None)
+                    )
+                )
+            )
+            inner_args = _parse_json_mapping(raw_inner)
+            if inner_args is None:
+                inner_args = _args_dict(raw_inner)
+            out.append((flat_name, dict(inner_args)))
+    return out or [("tool_call", payload)]
 
 
 def _short_activity_cmd(cmd: str) -> str:
@@ -3109,10 +3172,47 @@ def _mut_target_paths(
     return _terminal_target_paths(args, scratch_dir=scratch_dir)
 
 
+def _strip_win32_verbatim_prefix(raw: str) -> str:
+    """Strip Windows verbatim/device path prefixes (\\\\?\\, \\\\.\\, \\\\?\\UNC\\, //?/, //./) before normalization."""
+    s = str(raw or "").strip()
+    if len(s) >= 8 and s[:8].lower() in ("\\\\?\\unc\\", "//?/unc/"):
+        return "\\\\" + s[8:]
+    if len(s) >= 4 and s[:4] in ("\\\\?\\", "\\\\.\\", "//?/", "//./"):
+        return s[4:]
+    return s
+
+
+def _normalize_uri_or_path_str(raw: str) -> str:
+    s = _strip_win32_verbatim_prefix(str(raw or "").strip().strip("'\""))
+    low = s.lower()
+    if low.startswith("file://"):
+        body = urllib.parse.unquote(s[7:]).split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
+        if os.name == "nt":
+            body_l = body.lstrip("/")
+            if body_l.startswith(("?/", "./")):
+                body = body_l[2:]
+            elif len(body_l) >= 2 and body_l[1] == ":":
+                body = body_l
+        s = _strip_win32_verbatim_prefix(body)
+    elif low.startswith("file:"):
+        s = _strip_win32_verbatim_prefix(s[5:].split("?", 1)[0].split("#", 1)[0])
+    return s
+
+
+def _realpath_variants(path_obj: Path) -> tuple[Path, ...]:
+    """Return both resolve(strict=False) and os.path.realpath variants so NTFS junctions resolve accurately."""
+    p1 = path_obj.resolve(strict=False)
+    try:
+        p2 = Path(os.path.realpath(str(path_obj)))
+    except Exception:
+        p2 = p1
+    return (p1,) if p2 == p1 else (p1, p2)
+
+
 def _is_bus_db_write_targets(targets: list[str]) -> bool:
     """Detect WRITE_TOOLS targeting swarm_bus.db, session_lineage.db, partitioned swarm.db, or WAL/SHM sidecar files."""
     for raw in targets:
-        norm = str(raw or "").strip().replace("\\", "/").lower().rstrip("/")
+        norm = _normalize_uri_or_path_str(str(raw or "")).replace("\\", "/").lower().rstrip("/")
         base = norm.rsplit("/", 1)[-1]
         if base in (
             "swarm_bus.db",
@@ -3123,7 +3223,7 @@ def _is_bus_db_write_targets(targets: list[str]) -> bool:
             "session_lineage.db-shm",
         ):
             return True
-        if base in ("swarm.db", "swarm.db-wal", "swarm.db-shm") and ("/sessions/" in norm or "/swarm-bus/" in norm):
+        if base in ("swarm.db", "swarm.db-wal", "swarm.db-shm") and ("/sessions/" in norm or "/swarm-bus/" in norm or norm.startswith(("sessions/", "swarm-bus/"))):
             return True
     return False
 
@@ -3411,9 +3511,7 @@ def _is_active_vault_read(
             return False
         allowed_names = {d.name.lower() for d in vault_dirs}
         return segs[0].lower() in allowed_names
-    clean = raw
-    if low.startswith("file://"):
-        clean = _norm_file_url_path(raw)
+    clean = _normalize_uri_or_path_str(raw)
     if ".." in re.split(r"[\\/]+", clean):
         return False
     try:
@@ -3423,7 +3521,7 @@ def _is_active_vault_read(
     candidates: list[Path] = []
     p = Path(clean)
     if p.is_absolute():
-        candidates.append(p.resolve(strict=False))
+        candidates.extend(_realpath_variants(p))
     else:
         for base in dict.fromkeys(
             [
@@ -3433,7 +3531,7 @@ def _is_active_vault_read(
             ]
         ):
             if base is not None:
-                candidates.append((base / p).resolve(strict=False))
+                candidates.extend(_realpath_variants(base / p))
     for cand in candidates:
         for vdir in vault_dirs:
             try:
@@ -3478,6 +3576,12 @@ _READ_INSPECT_TOOLS = frozenset(
         "grep",
         "find_files",
         "list_dir",
+        "list_directory",
+        "glob",
+        "glob_files",
+        "dir",
+        "tree",
+        "read_many_files",
     }
 )
 _PATH_ARG_KEYS = (
@@ -3494,12 +3598,110 @@ _PATH_ARG_KEYS = (
     "dir",
     "folder",
     "root",
+    "search_path",
+    "base_path",
     "image_url",
     "image_path",
     "file",
     "filename",
 )
 _SHELL_TOKEN_SPLIT_RE = re.compile(r"""'([^']*)'|"([^"]*)"|(\S+)""")
+
+
+def _eval_ast_str_expr(node: ast.AST, env: Mapping[str, str], *, depth: int = 0) -> str | None:
+    """Safely constant-fold string expressions (+, f-strings, join, chr, fromhex, b64decode, path joins)."""
+    if depth > 16:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value[:16384]
+        if isinstance(node.value, (bytes, bytearray)):
+            return bytes(node.value).decode("utf-8", "ignore")[:16384]
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Subscript):
+        key_val = _eval_ast_str_expr(node.slice, env, depth=depth + 1)
+        if key_val and key_val.upper() in ("HERMES_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"):
+            return f"${key_val.upper()}"
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_ast_str_expr(node.left, env, depth=depth + 1)
+        right = _eval_ast_str_expr(node.right, env, depth=depth + 1)
+        if left is not None and right is not None:
+            if isinstance(node.op, ast.Add):
+                return (left + right)[:16384]
+            if isinstance(node.op, ast.Div):
+                return (left.rstrip("/\\") + "/" + right.lstrip("/\\"))[:16384]
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                fv = _eval_ast_str_expr(v.value, env, depth=depth + 1)
+                if fv is not None:
+                    parts.append(fv)
+        joined = "".join(parts)
+        return joined[:16384] if joined else None
+    if isinstance(node, ast.Call):
+        fn = node.func
+        fn_name = ""
+        attr_name = ""
+        if isinstance(fn, ast.Name):
+            fn_name = fn.id
+        elif isinstance(fn, ast.Attribute):
+            attr_name = fn.attr
+            fn_name = fn.attr
+        if fn_name == "chr" and len(node.args) == 1 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, int):
+            cp = int(node.args[0].value)
+            if 0 <= cp <= 0x10FFFF:
+                return chr(cp)
+        if attr_name == "join" and isinstance(fn, ast.Attribute) and len(node.args) == 1:
+            sep = _eval_ast_str_expr(fn.value, env, depth=depth + 1)
+            seq = node.args[0]
+            if sep is not None and isinstance(seq, (ast.List, ast.Tuple, ast.Set)):
+                items = [_eval_ast_str_expr(el, env, depth=depth + 1) for el in seq.elts]
+                if items and all(isinstance(it, str) for it in items):
+                    return sep.join(it for it in items if it is not None)[:16384]
+        if attr_name == "fromhex" and len(node.args) == 1:
+            hx = _eval_ast_str_expr(node.args[0], env, depth=depth + 1)
+            if isinstance(hx, str):
+                try:
+                    return bytes.fromhex(hx).decode("utf-8", "ignore")[:16384]
+                except Exception:
+                    return None
+        if fn_name == "b64decode" and len(node.args) == 1:
+            b64s = _eval_ast_str_expr(node.args[0], env, depth=depth + 1)
+            if isinstance(b64s, str):
+                try:
+                    import base64
+
+                    return base64.b64decode(b64s).decode("utf-8", "ignore")[:16384]
+                except Exception:
+                    return None
+        if attr_name == "decode" and isinstance(fn, ast.Attribute):
+            return _eval_ast_str_expr(fn.value, env, depth=depth + 1)
+        if fn_name in ("getenv", "get") and len(node.args) >= 1:
+            key_val = _eval_ast_str_expr(node.args[0], env, depth=depth + 1)
+            if key_val and key_val.upper() in ("HERMES_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"):
+                return f"${key_val.upper()}"
+        if attr_name in ("join", "joinpath") or fn_name in ("Path", "PurePath", "PurePosixPath", "PureWindowsPath"):
+            segs: list[str] = []
+            if attr_name == "joinpath" and isinstance(fn, ast.Attribute):
+                recv = _eval_ast_str_expr(fn.value, env, depth=depth + 1)
+                if recv:
+                    segs.append(recv)
+            for a in node.args:
+                sv = _eval_ast_str_expr(a, env, depth=depth + 1)
+                if sv:
+                    segs.append(sv)
+            if len(segs) >= 2:
+                return "/".join(s.rstrip("/\\") if i == 0 else s.strip("/\\") for i, s in enumerate(segs))[:16384]
+            if len(segs) == 1 and fn_name in ("Path", "PurePath", "PurePosixPath", "PureWindowsPath"):
+                return segs[0]
+    return None
 
 
 def _ast_all_strings(code: str) -> list[str]:
@@ -3510,22 +3712,23 @@ def _ast_all_strings(code: str) -> list[str]:
         tree = ast.parse(code)
     except Exception:
         return out
+    env: dict[str, str] = {}
+    for stmt in ast.walk(tree):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            val = _eval_ast_str_expr(stmt.value, env)
+            if val:
+                env[stmt.targets[0].id] = val
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
-            out.append(node.value)
-        elif isinstance(node, ast.JoinedStr):
-            joined = "".join(
-                str(v.value) for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
-            )
-            if joined:
-                out.append(joined)
-        elif isinstance(node, ast.Call):
-            parts = [
-                a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value
-            ]
-            if len(parts) >= 2:
-                out.append("/".join(parts))
-    return out
+        if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)):
+            folded = _eval_ast_str_expr(node, env)
+            if folded:
+                out.append(folded)
+        if isinstance(node, ast.Call):
+            parts = [_eval_ast_str_expr(a, env) for a in node.args]
+            clean_parts = [p for p in parts if isinstance(p, str) and p]
+            if len(clean_parts) >= 2:
+                out.append("/".join(clean_parts))
+    return list(dict.fromkeys(out))
 
 
 def _collect_read_or_write_paths(tool_name: str, args: Mapping[str, Any]) -> list[str]:
@@ -3533,34 +3736,62 @@ def _collect_read_or_write_paths(tool_name: str, args: Mapping[str, Any]) -> lis
     for k in _PATH_ARG_KEYS:
         v = args.get(k)
         if isinstance(v, str) and v.strip():
-            out.append(v.strip())
+            out.append(_strip_win32_verbatim_prefix(v.strip()))
+    if tool_name in ("glob", "glob_files", "find_files"):
+        for pk in ("pattern", "glob", "glob_pattern"):
+            pv = args.get(pk)
+            if isinstance(pv, str) and ("/" in pv or "\\" in pv):
+                clean_p = _strip_win32_verbatim_prefix(pv.strip())
+                prefix = re.split(r"[*?\[\{]", clean_p, maxsplit=1)[0].rstrip("/\\")
+                if prefix:
+                    out.append(prefix)
     raw_paths = args.get("paths")
     if isinstance(raw_paths, (list, tuple)):
         for item in raw_paths:
             if isinstance(item, str) and item.strip():
-                out.append(item.strip())
+                out.append(_strip_win32_verbatim_prefix(item.strip()))
     return list(dict.fromkeys(out))
 
 
 def _expand_home_and_env(raw: str, hermes_home: Path) -> str:
-    val = str(raw or "").strip().strip("'\"")
+    val = _strip_win32_verbatim_prefix(str(raw or "").strip().strip("'\""))
     if not val:
         return ""
     hh_str = str(hermes_home)
     val = re.sub(r"(?i)(?:\$env:HERMES_HOME|\$\{HERMES_HOME\}|\$HERMES_HOME|%HERMES_HOME%)", lambda _: hh_str, val)
     val = re.sub(r"(?i)(?:\$env:HOME|\$\{HOME\}|\$HOME|%USERPROFILE%)", lambda _: str(Path.home()), val)
+    val = re.sub(
+        r"(?i)(?:\$env:LOCALAPPDATA|\$\{LOCALAPPDATA\}|\$LOCALAPPDATA|%LOCALAPPDATA%)",
+        lambda _: os.environ.get("LOCALAPPDATA") or str(hh_str),
+        val,
+    )
     if val == "~" or val.startswith(("~/", "~\\")):
         val = str(Path.home() / val[2:].lstrip("\\/"))
-    return val
+    return _strip_win32_verbatim_prefix(val)
 
 
 def _extract_shell_raw_candidates(cmd: str, shell_args: Mapping[str, Any], hermes_home: Path) -> list[str]:
-    cands = list(_terminal_target_paths(shell_args))
-    cands.extend(_extract_shell_cd(cmd))
+    cands = [_strip_win32_verbatim_prefix(t) for t in _terminal_target_paths(shell_args)]
+    cands.extend(_strip_win32_verbatim_prefix(d) for d in _extract_shell_cd(cmd))
     for m in _SHELL_TOKEN_SPLIT_RE.finditer(cmd):
         tok = m.group(1) or m.group(2) or m.group(3) or ""
-        if tok and ("/" in tok or "\\" in tok or "swarm" in tok.lower() or "lineage" in tok.lower() or "scratch" in tok.lower()):
-            cands.append(tok)
+        low_t = tok.lower()
+        if tok and (
+            "/" in tok
+            or "\\" in tok
+            or "swarm" in low_t
+            or "lineage" in low_t
+            or "scratch" in low_t
+            or "plugin-data" in low_t
+            or "hermes_home" in low_t
+            or "localappdata" in low_t
+            or ".hermes" in low_t
+            or "audit.log" in low_t
+            or ".db" in low_t
+            or "blobs" in low_t
+            or "cache" in low_t
+        ):
+            cands.append(_strip_win32_verbatim_prefix(tok))
     analyzed = _analyze_shell(cmd)
     if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
         for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
@@ -3569,26 +3800,100 @@ def _extract_shell_raw_candidates(cmd: str, shell_args: Mapping[str, Any], herme
     return [c for c in dict.fromkeys(expanded) if c]
 
 
-def _guarded_storage_roots() -> tuple[Path, Path, bool, tuple[Path, ...]]:
-    """Return (bus_root, cache_scratch_root, full_bus_root_guarded, exact_db_files) with zero DB opens."""
-    hh = _hermes_home_dir().resolve(strict=False)
-    base_db = _explicit_db_override() or _db_path()
-    bus_root = Path(_bus.swarm_bus_root(base_db)).resolve(strict=False)
-    cache_scratch = (hh / "cache" / "scratch").resolve(strict=False)
-    full_bus = bus_root.name.lower() == "swarm-bus"
-    db_file = Path(base_db).resolve(strict=False)
-    exact_files: list[Path] = [
-        db_file,
-        Path(str(db_file) + "-wal"),
-        Path(str(db_file) + "-shm"),
-        (bus_root / "session_lineage.db").resolve(strict=False),
-        (bus_root / "session_lineage.db-wal").resolve(strict=False),
-        (bus_root / "session_lineage.db-shm").resolve(strict=False),
-        (bus_root / "audit.log").resolve(strict=False),
-        (bus_root / "sessions").resolve(strict=False),
-        (bus_root / "blobs").resolve(strict=False),
-    ]
-    return bus_root, cache_scratch, full_bus, tuple(exact_files)
+def _guarded_storage_roots() -> tuple[tuple[Path, ...], tuple[Path, ...], bool, tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    """Return (hh_variants, bus_root_variants, full_bus_root_guarded, cache_scratch_variants, exact_files, guarded_ancestors)."""
+    hh_raw = Path(_strip_win32_verbatim_prefix(str(_hermes_home_dir())))
+    hh_vars = _realpath_variants(hh_raw)
+    base_db = _strip_win32_verbatim_prefix(_explicit_db_override() or _db_path())
+    bus_raw = Path(_strip_win32_verbatim_prefix(str(_bus.swarm_bus_root(base_db))))
+    bus_vars = _realpath_variants(bus_raw)
+    cs_raw = hh_raw / "cache" / "scratch"
+    cs_vars = _realpath_variants(cs_raw)
+    full_bus = bus_raw.name.lower() == "swarm-bus"
+    db_file = Path(base_db)
+    db_vars = _realpath_variants(db_file)
+    exact_list: list[Path] = []
+    for dv in db_vars:
+        exact_list.extend([dv, Path(str(dv) + "-wal"), Path(str(dv) + "-shm")])
+    for bv in bus_vars:
+        for sub in ("session_lineage.db", "session_lineage.db-wal", "session_lineage.db-shm", "audit.log", "sessions", "blobs"):
+            exact_list.append(bv / sub)
+    anc_list: list[Path] = []
+    for hv in hh_vars:
+        anc_list.append(hv)
+    for root_v in (*bus_vars, *cs_vars):
+        cur = root_v.parent
+        for _ in range(6):
+            if cur == cur.parent:
+                break
+            in_hh = any(cur == hv or cur.is_relative_to(hv) for hv in hh_vars)
+            is_bus_parent = full_bus and any(cur == bv.parent for bv in bus_vars)
+            if in_hh or is_bus_parent:
+                if cur not in anc_list:
+                    anc_list.append(cur)
+                cur = cur.parent
+            else:
+                break
+    return (
+        hh_vars,
+        bus_vars,
+        full_bus,
+        cs_vars,
+        tuple(dict.fromkeys(exact_list)),
+        tuple(dict.fromkeys(anc_list)),
+    )
+
+
+def _is_obfuscated_store_probe(src_text: str, raw_cands: list[str], hh_vars: tuple[Path, ...]) -> bool:
+    """Detect obfuscated or dynamic enumeration/SQLite probes targeting HERMES_HOME/plugin-data/cache."""
+    low_src = str(src_text or "").replace("\\", "/").lower()
+    low_all = low_src + "\n" + "\n".join(str(rc).replace("\\", "/").lower() for rc in raw_cands)
+    touches_env_or_store = any(
+        tok in low_all
+        for tok in (
+            "hermes_home",
+            "localappdata",
+            ".hermes",
+            "plugin-data",
+            "swarm-bus",
+            "swarm_bus",
+            "session_lineage",
+            "cache/scratch",
+        )
+    )
+    touches_hh = touches_env_or_store or any(str(hv).replace("\\", "/").lower() in low_all for hv in hh_vars)
+    if not touches_hh:
+        return False
+    uses_enum_or_obf = any(
+        ind in low_src
+        for ind in (
+            "os.walk",
+            ".walk(",
+            "listdir",
+            "scandir",
+            "rglob",
+            "glob(",
+            ".glob(",
+            "chr(",
+            "fromhex",
+            "b64decode",
+            "codecs.decode",
+        )
+    )
+    if uses_enum_or_obf:
+        return True
+    if touches_env_or_store and "sqlite3" in low_src:
+        return True
+    has_glob_or_list_shell = bool(
+        re.search(
+            r"(?:^|[\s;|&])(?:rg|grep|find|findstr|select-string|get-childitem|gci|ls|dir|tree)\b",
+            low_src,
+            re.IGNORECASE,
+        )
+        or "-recurse" in low_src
+        or ("*" in low_src and any(k in low_all for k in ("plugin-data", "audit.log", ".db", "swarm", "scratch")))
+    )
+    return has_glob_or_list_shell
 
 
 def _swarm_storage_access_block_reason(
@@ -3601,28 +3906,31 @@ def _swarm_storage_access_block_reason(
     is_exec_code: bool,
     session_id: str,
 ) -> str | None:
-    """Block raw reads/writes to swarm-bus, lineage, or foreign session artifacts/scratch across ALL sessions (0 DB opens on cold paths)."""
+    """Block raw reads/writes to swarm-bus, lineage, guarded ancestors, or foreign scratch across ALL sessions."""
     is_read_tool = eff_tool in _READ_INSPECT_TOOLS
     if not (is_read_tool or is_write_tool or is_shell or is_exec_code):
         return None
-    hh = _hermes_home_dir().resolve(strict=False)
-    bus_root, cache_scratch, full_bus_dir, exact_files = _guarded_storage_roots()
+    hh_vars, bus_vars, full_bus_dir, cs_vars, exact_files, guarded_ancestors = _guarded_storage_roots()
+    hh = hh_vars[0]
 
     raw_cands: list[str] = []
     if is_read_tool or is_write_tool:
         raw_cands.extend(_collect_read_or_write_paths(eff_tool, eff_args))
-    if is_shell:
-        cmd = _terminal_command(shell_args)
-        raw_cands.extend(_extract_shell_raw_candidates(cmd, shell_args, hh))
-        norm_cmd = cmd.replace("\\", "/").lower()
-    elif is_exec_code:
+    if is_exec_code:
         code = _terminal_command(eff_args)
         raw_cands.extend(_ast_all_strings(code))
         norm_cmd = code.replace("\\", "/").lower()
+    elif is_shell:
+        cmd = _terminal_command(shell_args)
+        raw_cands.extend(_extract_shell_raw_candidates(cmd, shell_args, hh))
+        norm_cmd = cmd.replace("\\", "/").lower()
     else:
         norm_cmd = ""
 
-    # Quick zero-DB-open check for raw string indicators before any Path.resolve() or coords lookup
+    raw_cands = [_expand_home_and_env(rc, hh) for rc in raw_cands if rc]
+
+    # Quick zero-DB-open check for folded/raw string indicators before Path.resolve() or coords lookup
+    folded_blob = "\n".join(raw_cands).replace("\\", "/").lower()
     has_store_hint = False
     for rc in raw_cands:
         low_rc = rc.replace("\\", "/").lower()
@@ -3634,22 +3942,29 @@ def _swarm_storage_access_block_reason(
             or "swarm-blob://" in low_rc
             or "/sessions/" in low_rc
             or "/blobs/" in low_rc
+            or "audit.log" in low_rc
         ):
             has_store_hint = True
             break
-    if not has_store_hint and norm_cmd:
+    if not has_store_hint and (norm_cmd or folded_blob):
+        combined_norm = (norm_cmd + "\n" + folded_blob).strip()
         has_store_hint = bool(
-            _SWARM_STORE_FILES_RE.search(norm_cmd)
-            or "plugin-data/swarm-bus" in norm_cmd
-            or "swarm-bus/" in norm_cmd
-            or "cache/scratch" in norm_cmd
-            or "swarm-blob://" in norm_cmd
-            or ("swarm.db" in norm_cmd and ("sessions/" in norm_cmd or "sqlite" in norm_cmd))
+            _SWARM_STORE_FILES_RE.search(combined_norm)
+            or "plugin-data/swarm-bus" in combined_norm
+            or "swarm-bus/" in combined_norm
+            or "swarm-bus" in combined_norm
+            or "cache/scratch" in combined_norm
+            or "swarm-blob://" in combined_norm
+            or ("swarm.db" in combined_norm and ("sessions/" in combined_norm or "sqlite" in combined_norm))
         )
 
-    cwd_str = _session_or_process_cwd(eff_args) or os.getcwd()
+    cwd_str = _strip_win32_verbatim_prefix(_session_or_process_cwd(eff_args) or os.getcwd())
     cd_dirs = _extract_shell_cd(_terminal_command(shell_args)) if is_shell else []
-    search_bases = [Path(cwd_str)] + [Path(d) if os.path.isabs(d) else (Path(cwd_str) / d) for d in cd_dirs] + [hh]
+    rel_bases_no_hh = [Path(cwd_str)] + [
+        Path(_strip_win32_verbatim_prefix(d)) if os.path.isabs(_strip_win32_verbatim_prefix(d)) else (Path(cwd_str) / _strip_win32_verbatim_prefix(d))
+        for d in cd_dirs
+    ]
+    rel_bases_with_hh = rel_bases_no_hh + [hh, hh / "plugin-data", hh / "cache"]
 
     resolved_targets: list[tuple[str, Path]] = []
     for raw in raw_cands:
@@ -3659,37 +3974,51 @@ def _swarm_storage_access_block_reason(
         if low_r.startswith("swarm-blob://"):
             resolved_targets.append((raw, Path(raw)))
             continue
-        clean = _norm_file_url_path(raw) if low_r.startswith("file://") else raw
-        clean = clean.split("?", 1)[0]
-        if clean.lower().startswith("file:"):
-            clean = clean[5:]
-        p = Path(_expand_home_and_env(clean, hh))
+        clean = _expand_home_and_env(_normalize_uri_or_path_str(raw), hh)
+        if not clean:
+            continue
+        p = Path(clean)
         if p.is_absolute():
-            resolved_targets.append((raw, p.resolve(strict=False)))
+            for rv in _realpath_variants(p):
+                resolved_targets.append((raw, rv))
         else:
-            for base in search_bases:
-                resolved_targets.append((raw, (base / p).resolve(strict=False)))
+            bases = rel_bases_no_hh if clean.strip().replace("\\", "/") in (".", "./", "..", "../") else rel_bases_with_hh
+            for base in bases:
+                for rv in _realpath_variants(base / p):
+                    resolved_targets.append((raw, rv))
 
     def _is_inside_guarded(res_p: Path) -> bool:
-        if full_bus_dir and (res_p == bus_root or res_p.is_relative_to(bus_root)):
+        if full_bus_dir and any(res_p == bv or res_p.is_relative_to(bv) for bv in bus_vars):
             return True
-        if res_p == cache_scratch or res_p.is_relative_to(cache_scratch):
+        if any(res_p == cs or res_p.is_relative_to(cs) for cs in cs_vars):
             return True
-        return any(res_p == ef or res_p.is_relative_to(ef) for ef in exact_files)
+        if any(res_p == ef or res_p.is_relative_to(ef) for ef in exact_files):
+            return True
+        if any(res_p == anc for anc in guarded_ancestors):
+            return True
+        return False
 
     touched_guarded = [(raw, rp) for raw, rp in resolved_targets if raw.lower().startswith("swarm-blob://") or _is_inside_guarded(rp)]
-    if not touched_guarded and not has_store_hint:
+    obfuscated_probe = (is_shell or is_exec_code) and _is_obfuscated_store_probe(norm_cmd, raw_cands, hh_vars)
+    if not touched_guarded and not has_store_hint and not obfuscated_probe:
         return None
 
-    # Resolve caller coords ONLY when a store/scratch path was actually targeted ($0 on normal calls)
+    # Resolve caller coords ONLY when a store/scratch path or probe was actually detected ($0 on normal calls)
     coords = _resolve_swarm_coords(session_id) if session_id else None
     is_mut = is_write_tool or is_exec_code or (is_shell and _is_mutating_terminal(shell_args))
 
+    if obfuscated_probe and not (coords and any(d.name.lower() in (norm_cmd + folded_blob) for d in _session_scratch_dirs_for_coords(coords, session_id=session_id))):
+        return (
+            "[swarm] Direct enumeration or inspection of HERMES_HOME internal storage is "
+            "blocked for all sessions. Use `hive_*` tools instead."
+        )
+
     # Block raw DB / lineage / audit.log / parent-directory listings unconditionally across ALL sessions
-    if norm_cmd and (
-        _SWARM_STORE_FILES_RE.search(norm_cmd)
-        or "swarm-bus/audit.log" in norm_cmd
-        or ("swarm.db" in norm_cmd and ("sessions/" in norm_cmd or "swarm-bus" in norm_cmd))
+    combined_check = norm_cmd + "\n" + folded_blob
+    if combined_check and (
+        _SWARM_STORE_FILES_RE.search(combined_check)
+        or "swarm-bus/audit.log" in combined_check
+        or ("swarm.db" in combined_check and ("sessions/" in combined_check or "swarm-bus" in combined_check))
     ):
         return (
             "[swarm] Direct access to swarm_bus.db, session_lineage.db, or swarm session stores is "
@@ -3707,6 +4036,11 @@ def _swarm_storage_access_block_reason(
                 "[swarm] Direct access to swarm_bus.db, session_lineage.db, or internal store files is "
                 "blocked for all sessions. Use `hive_*` tools instead."
             )
+        if any(rp == anc for anc in guarded_ancestors):
+            return (
+                "[swarm] Listing or searching guarded HERMES_HOME storage roots (`plugin-data`, `cache`) is "
+                "blocked for all sessions. Inspect specific workspace files or use `hive_*` tools instead."
+            )
         if not coords:
             return "[swarm] Access to internal swarm-bus or session scratch storage is blocked outside an active owned swarm."
         allowed_blobs = _vault_dirs_for_coords(coords, session_id=session_id)
@@ -3720,17 +4054,20 @@ def _swarm_storage_access_block_reason(
             if eff_tool in ("execute_code",) or not (in_own_blob or in_own_scratch):
                 return "[swarm] Reading internal swarm-bus, other sessions' blobs, or other sessions' scratch directories is blocked."
 
-    if has_store_hint and not touched_guarded and norm_cmd:
+    if has_store_hint and not touched_guarded and combined_check:
         raw_lows = {rc.replace("\\", "/").lower() for rc in raw_cands}
-        if any(tok in norm_cmd for tok in ("plugin-data/swarm-bus", "swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db")):
-            return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
-        if ("swarm-bus" in raw_lows or "swarm_bus" in raw_lows or "session_lineage" in raw_lows) and any(
-            ind in norm_cmd for ind in ("plugin-data", "sessions", "blobs", "sqlite", "listdir", "glob", "walk", "open(", "joinpath", "join-path", "scandir")
+        if any(
+            tok in combined_check
+            for tok in ("plugin-data/swarm-bus", "swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db")
         ):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
-        if "cache/scratch" in norm_cmd or ("cache" in raw_lows and "scratch" in raw_lows and any(ind in norm_cmd for ind in ("join", "listdir", "glob", "walk", "open("))):
+        if ("swarm-bus" in raw_lows or "swarm_bus" in raw_lows or "session_lineage" in raw_lows) and any(
+            ind in combined_check for ind in ("plugin-data", "sessions", "blobs", "sqlite", "listdir", "glob", "walk", "open(", "joinpath", "join-path", "scandir", "swarm")
+        ):
+            return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
+        if "cache/scratch" in combined_check or ("cache" in raw_lows and "scratch" in raw_lows and any(ind in combined_check for ind in ("join", "listdir", "glob", "walk", "open("))):
             allowed_scratch = _session_scratch_dirs_for_coords(coords, session_id=session_id) if coords else []
-            if not allowed_scratch or not any(d.name.lower() in norm_cmd for d in allowed_scratch):
+            if not allowed_scratch or not any(d.name.lower() in combined_check for d in allowed_scratch):
                 return "[swarm] Access to other sessions' scratch storage is blocked."
     return None
 
@@ -6193,80 +6530,63 @@ def _on_pre_tool_call(
                     ),
                 )
 
-        # 2. Layer-3 Opt-In Gate for hive_scope(open) / hive_spawn (direct or tool_call-wrapped),
-        #    then return envelope repair if needed, then skip write/claim gates for ALL hive_* tools.
-        if u_name in ("hive_scope", "hive_spawn"):
-            act = str(u_args.get("action") or "").strip().lower()
-            if (u_name == "hive_scope" and act == "open") or u_name == "hive_spawn":
-                allowed, reason = is_swarm_opt_in_allowed(session_id, u_args)
-                if not allowed:
-                    return _block_pre_tool_call(session_id, coords, eff_tool, reason)
+        wrapped_calls = _iter_wrapped_tool_calls(tool_name, eff_args)
 
-        if repaired is not None:
-            return {"action": "modify", "args": repaired}
+        # 2. Layer-3 Opt-In Gate across ALL wrapped calls (hive_scope(open) / hive_spawn)
+        for w_name, w_args in wrapped_calls:
+            if w_name in ("hive_scope", "hive_spawn"):
+                act = str(w_args.get("action") or "").strip().lower()
+                if (w_name == "hive_scope" and act == "open") or w_name == "hive_spawn":
+                    allowed, reason = is_swarm_opt_in_allowed(session_id, w_args)
+                    if not allowed:
+                        return _block_pre_tool_call(session_id, coords, w_name, reason)
 
-        if tool_name == "tool_call" and (is_swarm or _is_opted_in_ram(session_id)) and _is_empty_tool_call_payload(eff_args):
-            return _block_pre_tool_call(
-                session_id,
-                coords,
-                eff_tool,
-                (
-                    "[swarm] Empty or incomplete `tool_call` arguments (likely truncated). "
-                    "Invoke the target tool directly by name or provide valid JSON like "
-                    "`{'calls': [{'name': 'hive_post', 'arguments': {'to': 'coordinator', 'message': '...'}}]}`."
-                ),
+        # 2b. Unconditional DB tamper + swarm-bus / session-store / guarded-ancestor protection across EVERY wrapped non-hive_* call!
+        saw_skill_prot = False
+        saw_installed_prot = False
+        for w_name, w_args in wrapped_calls:
+            if w_name.startswith("hive_") or w_name == "tool_call":
+                continue
+            w_write = w_name in WRITE_TOOLS
+            w_shell = w_name in _SHELL_TOOLS
+            w_exec = w_name == "execute_code"
+            w_cmd = _terminal_command(w_args) if w_shell else ""
+            w_targets = _write_targets(w_name, w_args) if w_write else []
+            if (w_shell and _is_bus_tamper(w_cmd, is_exec_code=w_exec)) or (w_write and _is_bus_db_write_targets(w_targets)):
+                return _block_pre_tool_call(
+                    session_id,
+                    coords,
+                    w_name,
+                    (
+                        "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
+                        "blocked for all sessions (including Primary). Use `hive_scope`, `hive_spawn`, "
+                        "`hive_post`, or `hive_submit` instead."
+                    ),
+                )
+            storage_err = _swarm_storage_access_block_reason(
+                w_name,
+                w_args,
+                w_args,
+                is_write_tool=w_write,
+                is_shell=w_shell,
+                is_exec_code=w_exec,
+                session_id=session_id,
             )
-
-        if tool_name.startswith("hive_") or tool_name == "tool_call":
-            return None
-
-        is_delegate = eff_tool == "delegate_task"
-        is_write_tool = eff_tool in WRITE_TOOLS
-        is_shell = eff_tool in _SHELL_TOOLS
-        is_exec_code = eff_tool == "execute_code"
-        cmd_str = _terminal_command(eff_u_args if is_shell else eff_args) if is_shell else ""
-        shell_args = eff_u_args if (eff_tool != tool_name and isinstance(eff_u_args, dict) and eff_u_args) else eff_args
-        write_targets = _write_targets(eff_tool, eff_u_args) if is_write_tool else []
-        is_tamper_call = (is_shell and _is_bus_tamper(cmd_str, is_exec_code=is_exec_code)) or (
-            is_write_tool and _is_bus_db_write_targets(write_targets)
-        )
-        is_installed_plugin_prot = (is_write_tool and _is_installed_plugin_targets(write_targets)) or (
-            is_shell and _is_installed_plugin_shell_tamper(cmd_str, shell_args, is_exec_code=is_exec_code)
-        )
-        is_skill_prot = (
-            _is_skill_manage_protected(eff_tool, eff_u_args)
-            or (is_write_tool and _is_swarm_skill_write_targets(write_targets))
-            or (is_shell and _is_swarm_skill_shell_tamper(cmd_str, shell_args, is_exec_code=is_exec_code))
-        )
-
-        # 2b. Unconditional DB tamper + swarm-bus / session-store / foreign scratch protection (ALL sessions, before fast-path).
-        if is_tamper_call:
-            return _block_pre_tool_call(
-                session_id,
-                coords,
-                eff_tool,
-                (
-                    "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
-                    "blocked for all sessions (including Primary). Use `hive_scope`, `hive_spawn`, "
-                    "`hive_post`, or `hive_submit` instead."
-                ),
-            )
-        storage_err = _swarm_storage_access_block_reason(
-            eff_tool,
-            eff_u_args,
-            shell_args,
-            is_write_tool=is_write_tool,
-            is_shell=is_shell,
-            is_exec_code=is_exec_code,
-            session_id=session_id,
-        )
-        if storage_err:
-            return _block_pre_tool_call(session_id, coords, eff_tool, storage_err)
+            if storage_err:
+                return _block_pre_tool_call(session_id, coords, w_name, storage_err)
+            if (w_write and _is_installed_plugin_targets(w_targets)) or (w_shell and _is_installed_plugin_shell_tamper(w_cmd, w_args, is_exec_code=w_exec)):
+                saw_installed_prot = True
+            if (
+                _is_skill_manage_protected(w_name, w_args)
+                or (w_write and _is_swarm_skill_write_targets(w_targets))
+                or (w_shell and _is_swarm_skill_shell_tamper(w_cmd, w_args, is_exec_code=w_exec))
+            ):
+                saw_skill_prot = True
 
         # 2b-skills. Protect installed plugin code & bundled swarm skills ONLY when THIS session has an active/recent swarm.
-        if is_skill_prot or is_installed_plugin_prot:
+        if saw_skill_prot or saw_installed_prot:
             if _has_open_or_recent_swarm_ro(session_id):
-                if is_installed_plugin_prot:
+                if saw_installed_prot:
                     return _block_pre_tool_call(
                         session_id,
                         coords,
@@ -6285,6 +6605,34 @@ def _on_pre_tool_call(
                         "while a swarm scope is active or recently closed."
                     ),
                 )
+
+        if repaired is not None:
+            return {"action": "modify", "args": repaired}
+
+        if tool_name == "tool_call" and (is_swarm or _is_opted_in_ram(session_id)) and _is_empty_tool_call_payload(eff_args):
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                eff_tool,
+                (
+                    "[swarm] Empty or incomplete `tool_call` arguments (likely truncated). "
+                    "Invoke the target tool directly by name or provide valid JSON like "
+                    "`{'calls': [{'name': 'hive_post', 'arguments': {'to': 'coordinator', 'message': '...'}}]}`."
+                ),
+            )
+
+        if all(wn.startswith("hive_") for wn, _ in wrapped_calls):
+            return None
+
+        if tool_name == "tool_call" and eff_tool == "tool_call":
+            return None
+
+        is_delegate = eff_tool == "delegate_task"
+        is_write_tool = eff_tool in WRITE_TOOLS
+        is_shell = eff_tool in _SHELL_TOOLS
+        is_exec_code = eff_tool == "execute_code"
+        cmd_str = _terminal_command(eff_u_args if is_shell else eff_args) if is_shell else ""
+        shell_args = eff_u_args if (eff_tool != tool_name and isinstance(eff_u_args, dict) and eff_u_args) else eff_args
 
         if not session_id or not is_swarm:
             return None
@@ -6660,12 +7008,12 @@ def _on_post_tool_call(
                             is_swarm = True
                     elif resolved_tool == "hive_scope" and act_arg == "cancel":
                         target_arg = str(_args_dict(eff_args).get("target") or "").strip().lstrip("@*")
-                        if not target_arg:
+                        if target_arg.lower() in ("", "scope", "all"):
                             mark_swarm_opt_out(session_id)
                         _mark_recent_swarm_session(session_id)
                     elif resolved_tool == "hive_scope" and act_arg == "close":
                         _mark_recent_swarm_session(session_id)
-            elif resolved_tool == "tool_call" and not _is_opted_out_ram(session_id):
+            elif (tool_name == "tool_call" or resolved_tool == "tool_call") and not _is_opted_out_ram(session_id):
                 if _result_is_error(resolved_tool, result, status, term_rc):
                     bad_role_raw, canon_role = _find_role_as_tool_name(
                         tool_name,
@@ -7364,12 +7712,14 @@ def _on_post_compaction(
     messages_removed: Any = None,
     **_: Any,
 ) -> None:
-    """Update tip_session_id aliasing and snapshot scope, vision anchor, plan, steps, and claims."""
+    """Update tip_session_id aliasing, session_lineage.db routing, sticky prompt invariance, and compaction rearm."""
     try:
         targets = [sid for sid in (session_id, old_session_id) if sid]
         if not targets:
             return None
-        conn, must_close = _open_unpooled(session_id or old_session_id)
+        conn, must_close = _open_unpooled(session_id)
+        if conn is None and old_session_id:
+            conn, must_close = _open_unpooled(old_session_id)
         if conn is None:
             return None
         try:
@@ -7381,6 +7731,14 @@ def _on_post_compaction(
                     except Exception as exc:
                         logger.debug("roster_update_tip on post_compaction skipped: %s", exc)
                 _tip_alias_set(session_id, _tip_alias_get(old_session_id) or old_session_id)
+                if _is_opted_in_ram(old_session_id):
+                    mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opted_in(old_session_id))
+                with _OPT_IN_LOCK:
+                    if old_session_id in _STICKY_PROMPT_MODE and session_id not in _STICKY_PROMPT_MODE:
+                        _STICKY_PROMPT_MODE[session_id] = _STICKY_PROMPT_MODE[old_session_id]
+                        _STICKY_PROMPT_MODE.move_to_end(session_id)
+                        while len(_STICKY_PROMPT_MODE) > _TELEMETRY_CAP:
+                            _STICKY_PROMPT_MODE.popitem(last=False)
 
             for sid in dict.fromkeys(targets):
                 scope_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
@@ -7394,6 +7752,43 @@ def _on_post_compaction(
                     continue
                 root_id = str(scope.get("root_swarm_id") or scope_id)
                 _session_coords_set(sid, root_id, scope_id)
+                if old_session_id and session_id and old_session_id != session_id:
+                    lin_reg = getattr(_bus, "lineage_register", None)
+                    if callable(lin_reg):
+                        override = _explicit_db_override()
+                        base_db = override or _db_path()
+                        root_owner = str(scope.get("owner_session") or old_session_id).strip()
+                        lin_res = getattr(_bus, "lineage_resolve", None)
+                        if callable(lin_res):
+                            for q_sid, q_sc in ((old_session_id, root_id), ("", root_id)):
+                                try:
+                                    prev_route = lin_res(q_sid, scope_id=q_sc, base_db_path=base_db)
+                                    if prev_route and prev_route.get("root_owner_session"):
+                                        root_owner = str(prev_route["root_owner_session"]).strip()
+                                        break
+                                except Exception:
+                                    pass
+                        try:
+                            lin_reg(
+                                session_id,
+                                root_owner_session=root_owner,
+                                root_swarm_id=root_id,
+                                scope_id=scope_id,
+                                tip_session_id=session_id,
+                                db_path=override,
+                                base_db_path=base_db,
+                            )
+                            lin_reg(
+                                old_session_id,
+                                root_owner_session=root_owner,
+                                root_swarm_id=root_id,
+                                scope_id=scope_id,
+                                tip_session_id=session_id,
+                                db_path=override,
+                                base_db_path=base_db,
+                            )
+                        except Exception as exc:
+                            logger.debug("lineage_register on post_compaction skipped: %s", exc)
                 parts: list[str] = [f"swarm ({scope.get('state', 'open')})"]
                 anchor_raw = scope.get("vision_anchor_json") or "{}"
                 try:

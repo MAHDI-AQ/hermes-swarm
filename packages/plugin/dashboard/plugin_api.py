@@ -81,6 +81,9 @@ def _data_dir() -> Path:
 
 
 def _bus_db() -> Path:
+    env_db = os.environ.get("HERMES_SWARM_DB_PATH", "").strip()
+    if env_db:
+        return Path(env_db)
     return _data_dir() / "swarm_bus.db"
 
 
@@ -304,74 +307,160 @@ def _query_param(request: Any, name: str) -> str:
         return ""
 
 
-def _verify_viewer_token(request: Any, effective_viewer: str) -> str:
-    """Validate optional ``X-Swarm-Viewer-Token`` / authenticated token against env or request state."""
+def _check_viewer_token(
+    request: Any,
+    effective_viewer: str,
+    stored_session: str = "",
+    stored_lineage_verified: bool = False,
+) -> tuple[str, bool, bool]:
+    """Validate optional ``X-Swarm-Viewer-Token`` / HMAC token; return ``(err, auth_active, stored_signed_together)``."""
     headers = getattr(request, "headers", None) if request is not None else None
     provided = _header_value(headers, "x-swarm-viewer-token") or _query_param(request, "viewer_token")
     state = getattr(request, "state", None) if request is not None else None
     expected_state = getattr(state, "swarm_viewer_token", None) if state is not None else None
     expected_env = os.environ.get("HERMES_SWARM_VIEWER_TOKEN", "").strip()
     secret = os.environ.get("HERMES_SWARM_VIEWER_SECRET", "").strip()
+    stored = str(stored_session or "").strip()
 
-    if isinstance(expected_state, str) and expected_state.strip():
-        if not provided or not hmac.compare_digest(provided, expected_state.strip()):
-            return "invalid viewer token"
-        return ""
-    if expected_env:
-        if not provided or not hmac.compare_digest(provided, expected_env):
-            return "invalid viewer token"
-        return ""
+    for expected in (expected_state.strip() if isinstance(expected_state, str) else "", expected_env):
+        if expected:
+            if not provided or not hmac.compare_digest(provided, expected):
+                return "invalid viewer token", True, False
+            if stored and stored != effective_viewer and not stored_lineage_verified:
+                return "stored_session failed lineage verification", True, False
+            return "", True, False
+
     if secret:
         if not provided:
-            return "viewer token is required"
-        expected_sig = hmac.new(
+            return "viewer token is required", True, False
+        eff_sig = hmac.new(
             secret.encode("utf-8"),
             effective_viewer.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
-        ok_sig = (
-            hmac.compare_digest(provided.lower(), expected_sig)
-            or hmac.compare_digest(provided, f"{effective_viewer}:{expected_sig}")
+        ok_eff = (
+            hmac.compare_digest(provided.lower(), eff_sig)
+            or hmac.compare_digest(provided, f"{effective_viewer}:{eff_sig}")
         )
-        return "" if ok_sig else "invalid viewer token"
+        if stored and stored != effective_viewer:
+            stored_signed_together = False
+            for sep in ("|", ":"):
+                pair_msg = f"{effective_viewer}{sep}{stored}"
+                pair_sig = hmac.new(secret.encode("utf-8"), pair_msg.encode("utf-8"), hashlib.sha256).hexdigest()
+                if (
+                    hmac.compare_digest(provided.lower(), pair_sig)
+                    or hmac.compare_digest(provided, f"{effective_viewer}:{pair_sig}")
+                    or hmac.compare_digest(provided, f"{pair_msg}:{pair_sig}")
+                ):
+                    stored_signed_together = True
+                    break
+            if stored_signed_together:
+                return "", True, True
+            if not ok_eff:
+                return "invalid viewer token", True, False
+            if not stored_lineage_verified:
+                return "stored_session requires verified lineage or combined viewer token", True, False
+            return "", True, False
+        return ("" if ok_eff else "invalid viewer token"), True, False
+
     if provided:
         if ":" in provided:
             tok_sess = provided.split(":", 1)[0].strip()
             if tok_sess and tok_sess != effective_viewer:
-                return "viewer token mismatch"
+                return "viewer token mismatch", False, False
         else:
-            return "invalid viewer token"
-    return ""
+            return "invalid viewer token", False, False
+    return "", False, False
 
 
-def _same_lineage_owner(sess_a: str, sess_b: str) -> bool:
+def _verify_viewer_token(
+    request: Any,
+    effective_viewer: str,
+    stored_session: str = "",
+    stored_lineage_verified: bool = False,
+) -> str:
+    return _check_viewer_token(request, effective_viewer, stored_session, stored_lineage_verified)[0]
+
+
+def _legacy_same_root_member(db_file: Path, eff_viewer: str, stored_owner: str) -> tuple[bool, bool]:
+    """Verify legacy DB membership: return ``(verified_member, stored_owns_other_root)``."""
+    if not eff_viewer or not stored_owner or not db_file.is_file():
+        return False, False
+    conn = None
+    try:
+        conn = _open_ro(db_file)
+        roots = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT root_swarm_id FROM scopes WHERE owner_session=? AND depth=0",
+                (stored_owner,),
+            ).fetchall()
+            if r[0]
+        ]
+        if not roots:
+            return False, False
+        roster_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(roster)").fetchall()}
+        marks = ",".join("?" * len(roots))
+        conds = ["r.child_session=?"]
+        params: list[Any] = [*roots, eff_viewer]
+        if "tip_session_id" in roster_cols:
+            conds.append("(r.tip_session_id!='' AND r.tip_session_id=?)")
+            params.append(eff_viewer)
+        row = conn.execute(
+            f"SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+            f"WHERE s.root_swarm_id IN ({marks}) AND ({' OR '.join(conds)}) LIMIT 1",
+            tuple(params),
+        ).fetchone()
+        if row is not None:
+            return True, False
+        return False, True
+    except sqlite3.Error:
+        return False, False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _lineage_status(sess_a: str, sess_b: str) -> tuple[bool, bool]:
+    """Return ``(same_verified_lineage, foreign_conflict)`` for ``(eff_viewer, stored_session)``."""
     if not sess_a or not sess_b:
-        return False
+        return False, False
     if sess_a == sess_b:
-        return True
+        return True, False
     try:
         bus_mod = _bus_module()
     except Exception:
-        return False
-    lin_fn = getattr(bus_mod, "lineage_resolve", None)
-    if not callable(lin_fn):
-        return False
+        bus_mod = None
+    lin_fn = getattr(bus_mod, "lineage_resolve", None) if bus_mod is not None else None
     configured = _bus_db()
-    ra = lin_fn(sess_a, base_db_path=configured)
-    rb = lin_fn(sess_b, base_db_path=configured)
-    if not isinstance(ra, dict) or not isinstance(rb, dict):
-        return False
-    oa = str(ra.get("root_owner_session") or "").strip()
-    ob = str(rb.get("root_owner_session") or "").strip()
-    return bool(oa and oa == ob)
+    ra = rb = None
+    if callable(lin_fn):
+        try:
+            ra = lin_fn(sess_a, base_db_path=configured)
+            rb = lin_fn(sess_b, base_db_path=configured)
+        except Exception:
+            ra = rb = None
+    if isinstance(ra, dict) and isinstance(rb, dict):
+        oa = str(ra.get("root_owner_session") or "").strip()
+        ob = str(rb.get("root_owner_session") or "").strip()
+        return ((True, False) if (oa and oa == ob) else (False, True))
+    if isinstance(rb, dict):
+        # stored_session is registered in session_lineage.db under an owner sess_a does not share
+        return False, True
+    if isinstance(ra, dict) and not _is_explicit_db_override():
+        return False, False
+    return _legacy_same_root_member(configured, sess_a, sess_b)
 
 
-def _resolve_viewer(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
-    """Return ``(effective_viewer, error_reason, is_mismatch)``.
+def _same_lineage_owner(sess_a: str, sess_b: str) -> bool:
+    return _lineage_status(sess_a, sess_b)[0]
 
-    Never trusts a spoofed ``?viewer=`` over an authenticated session from
-    Hermes request context/headers, and rejects empty/generic/malformed viewers.
-    """
+
+def _resolve_viewer_identity(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
+    """Resolve authenticated/claimed viewer identity before token & stored_session checks."""
     claimed = str(claimed_viewer or "").strip()
     auth_session = _authenticated_session(request)
 
@@ -390,6 +479,18 @@ def _resolve_viewer(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
         return "", "invalid viewer identifier", True
     if effective.lower() in _GENERIC_VIEWER_ALIASES:
         return "", "viewer must be a concrete session id", True
+    return effective, "", False
+
+
+def _resolve_viewer(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
+    """Return ``(effective_viewer, error_reason, is_mismatch)``.
+
+    Never trusts a spoofed ``?viewer=`` over an authenticated session from
+    Hermes request context/headers, and rejects empty/generic/malformed viewers.
+    """
+    effective, err, mismatch = _resolve_viewer_identity(request, claimed_viewer)
+    if err:
+        return "", err, mismatch
     tok_err = _verify_viewer_token(request, effective)
     if tok_err:
         return "", tok_err, True
@@ -401,19 +502,39 @@ def _resolve_viewer_and_aliases(
     claimed_viewer: str,
     stored_session: str = "",
 ) -> tuple[str, tuple[str, ...], str, bool]:
-    eff_viewer, err, mismatch = _resolve_viewer(request, claimed_viewer)
+    eff_viewer, err, mismatch = _resolve_viewer_identity(request, claimed_viewer)
     if err:
         return "", (), err, mismatch
     stored = str(stored_session or "").strip()
+    eff_stored = ""
     if stored:
         if len(stored) > _VIEWER_MAX_CHARS or any(ord(ch) < 32 for ch in stored):
             return "", (), "invalid stored_session identifier", True
         if stored.lower() in _GENERIC_VIEWER_ALIASES:
             return "", (), "stored_session must be a concrete session id", True
-        auth_session = _authenticated_session(request)
-        if auth_session and stored != auth_session and not _same_lineage_owner(auth_session, stored):
-            return "", (), "stored_session mismatch with authenticated session", True
-    aliases = tuple(dict.fromkeys(x for x in (eff_viewer, stored) if x))
+        if stored != eff_viewer:
+            same_lineage, foreign_conflict = _lineage_status(eff_viewer, stored)
+            auth_session = _authenticated_session(request)
+            if auth_session and not same_lineage:
+                return "", (), "stored_session mismatch with authenticated session", True
+            tok_err, _, stored_signed_together = _check_viewer_token(
+                request, eff_viewer, stored, same_lineage
+            )
+            if tok_err:
+                return "", (), tok_err, True
+            if foreign_conflict and not same_lineage and not stored_signed_together:
+                return "", (), "stored_session belongs to a different session", True
+            if same_lineage or stored_signed_together:
+                eff_stored = stored
+        else:
+            tok_err = _verify_viewer_token(request, eff_viewer)
+            if tok_err:
+                return "", (), tok_err, True
+    else:
+        tok_err = _verify_viewer_token(request, eff_viewer)
+        if tok_err:
+            return "", (), tok_err, True
+    aliases = tuple(dict.fromkeys(x for x in (eff_viewer, eff_stored) if x))
     return eff_viewer, aliases, "", False
 
 
@@ -795,10 +916,18 @@ def _telemetry_for_conn(
 
 
 @router.get("/telemetry")
-def telemetry(viewer: str = "", scope_id: str = "", stored_session: str = "", request: Request = None) -> dict[str, Any]:
+def telemetry(
+    viewer: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
     """Recursive per-``scope_id`` token & cost telemetry merging ``state.db`` and live hooks."""
-    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
+        if mismatch and response is not None:
+            response.status_code = 403
         return {"ok": False, "error": err}
 
     bus_path, _, _ = _resolve_viewer_db(aliases)
@@ -849,11 +978,14 @@ def state(
     board_limit: int = 100,
     stored_session: str = "",
     request: Request = None,
+    response: Response = None,
 ) -> dict[str, Any]:
     """Read-only v7.0 board payload for the authenticated viewer's swarm and scope."""
     board = _board_state()
     eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
+        if mismatch and response is not None:
+            response.status_code = 403
         return board.refused(err) if mismatch else board.no_room("")
     ref = (swarm or "").strip()
     bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
@@ -879,7 +1011,7 @@ def state(
             owner=(owner or "").strip().lower() in ("1", "true", "yes"),
             board_before=max(0, int(board_before or 0)),
             board_limit=max(1, min(int(board_limit or 100), 500)),
-            stored_session=stored_session,
+            stored_session="",
             viewer_aliases=aliases,
         )
         return payload
@@ -1020,8 +1152,15 @@ def _sse_poll_snapshot(
 @router.get("/events")
 async def events(viewer: str = "", swarm: str = "", stored_session: str = "", request: Request = None):
     """Non-blocking event-driven SSE stream using ``EVENT_HUB`` + ``asyncio.to_thread``."""
-    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
+        if mismatch:
+            try:
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse({"ok": False, "error": err}, status_code=403)
+            except Exception:
+                pass
         return {"ok": False, "error": err}
 
     try:
@@ -1260,6 +1399,7 @@ def _ws_compute_bundle(
                         after=max(0, int(last_tx_head or 0)),
                         include_tools=include_tools,
                         max_bytes=512_000,
+                        viewer_aliases=aliases,
                     )
                     if tr.get("ok"):
                         tx_head = int(tr.get("head") or 0)
@@ -1675,6 +1815,48 @@ def _rate_ok(viewer: str) -> bool:
         return False
     window.append(now)
     _SAY_SEEN[viewer] = window
+    return True
+
+
+def _viewer_is_authorized_root_owner(
+    bus: sqlite3.Connection,
+    root_id: str,
+    eff_viewer: str,
+    aliases: tuple[str, ...],
+    root_owner_aliases: set[str],
+) -> bool:
+    """Confirm ``aliases`` includes root owner without letting a worker escalate via ``stored_session``."""
+    alias_set = set(aliases or ((eff_viewer,) if eff_viewer else ()))
+    if not alias_set or not (alias_set & root_owner_aliases):
+        return False
+    if eff_viewer in root_owner_aliases:
+        return True
+    try:
+        roster_cols = {str(r[1]) for r in bus.execute("PRAGMA table_info(roster)").fetchall()}
+        conds = ["r.child_session=?"]
+        params: list[Any] = [root_id, eff_viewer]
+        if "tip_session_id" in roster_cols:
+            conds.append("(r.tip_session_id!='' AND r.tip_session_id=?)")
+            params.append(eff_viewer)
+        if (
+            bus.execute(
+                f"SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                f"WHERE s.root_swarm_id=? AND ({' OR '.join(conds)}) LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            is not None
+        ):
+            return False
+        if (
+            bus.execute(
+                "SELECT 1 FROM scopes WHERE root_swarm_id=? AND depth>0 AND owner_session=? LIMIT 1",
+                (root_id, eff_viewer),
+            ).fetchone()
+            is not None
+        ):
+            return False
+    except sqlite3.Error:
+        return False
     return True
 
 
@@ -2209,8 +2391,10 @@ def artifact(
     """Read a room-scoped artifact (full DB body or confined CAS blob) for the board UI."""
     if response is not None:
         response.headers["X-Content-Type-Options"] = "nosniff"
-    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
+        if mismatch and response is not None:
+            response.status_code = 403
         return {"ok": False, "error": err}
     ref = (swarm or "").strip()
     bus_path, resolved_owner, is_legacy = _resolve_viewer_db(aliases, swarm_ref=ref)
@@ -2264,8 +2448,10 @@ def attachment(
     """Read a room-authenticated attachment by ``artifact_id`` or CAS ``sha256``."""
     if response is not None:
         response.headers["X-Content-Type-Options"] = "nosniff"
-    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
+        if mismatch and response is not None:
+            response.status_code = 403
         return {"ok": False, "error": err}
     ref = (swarm or "").strip()
     bus_path, resolved_owner, is_legacy = _resolve_viewer_db(aliases, swarm_ref=ref)
@@ -2481,10 +2667,12 @@ def _resolve_say_attachments(
     return out
 
 
-def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
+def _write_say(payload: dict[str, Any], request: Any = None, response: Any = None) -> dict[str, Any]:
     stored_sess = str(payload.get("stored_session") or "").strip()
-    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, str(payload.get("viewer") or ""), stored_sess)
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, str(payload.get("viewer") or ""), stored_sess)
     if err:
+        if mismatch and response is not None:
+            response.status_code = 403
         return {"ok": False, "error": err}
     bus_path, resolved_owner, is_legacy = _resolve_viewer_db(aliases)
     if bus_path is None or not bus_path.exists():
@@ -2507,7 +2695,9 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             return {"ok": False, "error": "no swarm room for this viewer"}
 
         root_row, root_owner, root_owner_aliases = _effective_root_owner(conn, board, root_id)
-        if not aliases or not (set(aliases) & root_owner_aliases):
+        if not _viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
+            if response is not None:
+                response.status_code = 403
             return {"ok": False, "error": "only the root room's primary owner_session may post via /say"}
         say_actor = next((a for a in aliases if a in root_owner_aliases), eff_viewer)
 
@@ -2984,9 +3174,9 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
 
 
 @router.post("/say")
-def say(payload: dict, request: Request = None) -> dict[str, Any]:
+def say(payload: dict, request: Request = None, response: Response = None) -> dict[str, Any]:
     """Speak into the room as its root primary: strictly ``viewer == root_scope.owner_session``."""
-    return _write_say(payload or {}, request=request)
+    return _write_say(payload or {}, request=request, response=response)
 
 
 _TRANSCRIPT_FIELDS = (
@@ -3023,8 +3213,8 @@ def _transcript_for_conn(
     viewer_aliases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     _, _, root_owner_aliases = _effective_root_owner(bus, board, root_id)
-    alias_set = set(viewer_aliases or ((eff_viewer,) if eff_viewer else ()))
-    if not alias_set or not (alias_set & root_owner_aliases):
+    eff_aliases = viewer_aliases or ((eff_viewer,) if eff_viewer else ())
+    if not _viewer_is_authorized_root_owner(bus, root_id, eff_viewer, eff_aliases, root_owner_aliases):
         return {
             "ok": False,
             "error": (
@@ -3256,10 +3446,13 @@ def transcript(
     max_bytes: int = 512_000,
     stored_session: str = "",
     request: Request = None,
+    response: Response = None,
 ) -> dict[str, Any]:
     """One lane's conversation read-only from Hermes ``state.db`` — strictly root owner only."""
-    eff_viewer, aliases, err, _ = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
+        if mismatch and response is not None:
+            response.status_code = 403
         return {"ok": False, "error": err}
 
     bus_path, _, _ = _resolve_viewer_db(aliases)
@@ -3283,7 +3476,7 @@ def transcript(
         root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
         if not root_id:
             return {"ok": False, "error": "no swarm room for this viewer"}
-        return _transcript_for_conn(
+        out = _transcript_for_conn(
             bus,
             state,
             board,
@@ -3298,6 +3491,9 @@ def transcript(
             max_bytes=max_bytes,
             viewer_aliases=aliases,
         )
+        if not out.get("ok") and "owner only" in str(out.get("error") or "").lower() and response is not None:
+            response.status_code = 403
+        return out
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"transcript unavailable: {exc}"}
     finally:

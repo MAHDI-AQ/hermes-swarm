@@ -4994,6 +4994,46 @@ def no_room(viewer: str = "") -> dict:
     }
 
 
+def _stored_session_relation(conn: Any, viewer: str, stored_session: str) -> tuple[bool, bool]:
+    """Return ``(verified_same_lineage, foreign_conflict)`` for ``(viewer, stored_session)``."""
+    who_list = normalize_viewer_aliases(viewer)
+    stored_list = normalize_viewer_aliases(stored_session)
+    if not who_list or not stored_list:
+        return False, False
+    who = who_list[0]
+    stored = stored_list[0]
+    if stored == who:
+        return True, False
+
+    try:
+        db_rows = conn.execute("PRAGMA database_list").fetchall()
+        db_file = next((str(r[2] or "").strip() for r in db_rows if str(r[1] or "") == "main"), "")
+    except Exception:
+        db_file = ""
+    if db_file and db_file != ":memory:":
+        try:
+            bus_mod = _bus or load_bus()
+            lin_fn = getattr(bus_mod, "lineage_resolve", None)
+            if callable(lin_fn):
+                ra = lin_fn(who, base_db_path=db_file)
+                rb = lin_fn(stored, base_db_path=db_file)
+                if isinstance(ra, dict) and isinstance(rb, dict):
+                    oa = str(ra.get("root_owner_session") or "").strip()
+                    ob = str(rb.get("root_owner_session") or "").strip()
+                    return ((True, False) if (oa and oa == ob) else (False, True))
+                if isinstance(rb, dict):
+                    return False, True
+        except Exception:
+            pass
+
+    stored_room = resolve_room(conn, "", stored)
+    if not stored_room:
+        return False, False
+    if _viewer_belongs_to_root(conn, stored_room, who):
+        return True, False
+    return False, True
+
+
 def payload_for(
     conn: Any,
     swarm_ref: str = "",
@@ -5007,10 +5047,20 @@ def payload_for(
 ) -> tuple[dict, bool]:
     """``(payload, refused)`` for one read — strictly scoped to ``viewer``."""
     del owner  # ownership/membership is enforced directly by resolve_room
-    aliases = normalize_viewer_aliases(viewer, stored_session, *(viewer_aliases or ()))
-    if not aliases:
+    base_aliases = normalize_viewer_aliases(viewer, *(viewer_aliases or ()))
+    if not base_aliases:
         return no_room(""), False
-    who = aliases[0]
+    who = base_aliases[0]
+    verified_stored: list[str] = []
+    for st_cand in normalize_viewer_aliases(stored_session):
+        if st_cand in base_aliases:
+            continue
+        verified, conflict = _stored_session_relation(conn, who, st_cand)
+        if conflict and not verified:
+            return refused("stored_session belongs to another session"), True
+        if verified:
+            verified_stored.append(st_cand)
+    aliases = normalize_viewer_aliases(*base_aliases, *verified_stored)
     room = resolve_room(conn, swarm_ref=swarm_ref, viewer=who, viewer_aliases=aliases)
     if not room:
         return no_room(who), False
