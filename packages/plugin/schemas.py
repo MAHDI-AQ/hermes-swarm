@@ -76,7 +76,7 @@ HIVE_SUBMIT = {
             },
             "attachments": _ATTACHMENTS_PROP,
         },
-        "required": ["summary"],
+        "required": [],
     },
 }
 

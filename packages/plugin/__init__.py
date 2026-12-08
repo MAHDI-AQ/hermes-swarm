@@ -1888,9 +1888,16 @@ def _iter_wrapped_tool_calls(tool_name: str, args: Any) -> list[tuple[str, dict[
                     )
                 )
             )
-            inner_args = _parse_json_mapping(raw_inner)
-            if inner_args is None:
-                inner_args = _args_dict(raw_inner)
+            if raw_inner is None:
+                inner_args = {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params")
+                }
+            else:
+                inner_args = _parse_json_mapping(raw_inner)
+                if inner_args is None:
+                    inner_args = _args_dict(raw_inner)
             if inner_name:
                 out.append((inner_name, dict(inner_args)))
     elif payload:
@@ -1916,9 +1923,16 @@ def _iter_wrapped_tool_calls(tool_name: str, args: Any) -> list[tuple[str, dict[
                     )
                 )
             )
-            inner_args = _parse_json_mapping(raw_inner)
-            if inner_args is None:
-                inner_args = _args_dict(raw_inner)
+            if raw_inner is None:
+                inner_args = {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls")
+                }
+            else:
+                inner_args = _parse_json_mapping(raw_inner)
+                if inner_args is None:
+                    inner_args = _args_dict(raw_inner)
             out.append((flat_name, dict(inner_args)))
     return out or [("tool_call", payload)]
 
@@ -3034,10 +3048,9 @@ def _is_mutating_terminal_text(cmd: str) -> bool:
     return False
 
 
-def _is_mutating_terminal(args: Any) -> bool:
-    cmd = _terminal_command(args)
+def _shell_candidate_texts(cmd: str) -> list[str]:
     if not cmd:
-        return False
+        return []
     cands = [cmd]
     exp = _expand_shell_inline_vars(cmd)
     if exp != cmd:
@@ -3047,7 +3060,28 @@ def _is_mutating_terminal(args: Any) -> bool:
         ps_exp = _expand_shell_inline_vars(ps_cmd)
         if ps_exp != ps_cmd:
             cands.append(ps_exp)
-    return any(_is_mutating_terminal_text(c) for c in cands if c)
+    return [c for c in cands if c]
+
+
+def _shell_has_compound_mutation(args: Any) -> bool:
+    """True when shell command contains mutating verbs/inlines outside simple doc redirects."""
+    cmd = _terminal_command(args)
+    if not cmd:
+        return False
+    for cand in _shell_candidate_texts(cmd):
+        skel = _analyze_shell(cand)["skeleton"]
+        if any(pat.search(skel) for pat in _MUTATING_SHELL_PATTERNS):
+            return True
+        if _PYTHON_INLINE_RE.search(skel) or _NODE_INLINE_RE.search(skel):
+            return True
+    return False
+
+
+def _is_mutating_terminal(args: Any) -> bool:
+    cmd = _terminal_command(args)
+    if not cmd:
+        return False
+    return any(_is_mutating_terminal_text(c) for c in _shell_candidate_texts(cmd))
 
 
 _SHELL_ASSIGN_RE = re.compile(
@@ -4826,6 +4860,7 @@ def _is_obfuscated_store_probe(src_text: str, raw_cands: list[str], hh_vars: tup
         for tok in (
             "hermes_home",
             ".hermes",
+            "appdata/local/hermes",
             "plugin-data",
             "swarm-bus",
             "swarm_bus",
@@ -4843,6 +4878,8 @@ def _is_obfuscated_store_probe(src_text: str, raw_cands: list[str], hh_vars: tup
             ".walk(",
             "listdir",
             "scandir",
+            "iterdir",
+            "iglob",
             "rglob",
             "glob(",
             ".glob(",
@@ -4851,7 +4888,7 @@ def _is_obfuscated_store_probe(src_text: str, raw_cands: list[str], hh_vars: tup
             "b64decode",
             "codecs.decode",
         )
-    )
+    ) or bool(re.search(r"\b(?:iterdir|iglob|glob|rglob)\b", low_src))
     if uses_enum_or_obf:
         return True
     if touches_env_or_store and "sqlite3" in low_src:
@@ -4946,7 +4983,7 @@ def _swarm_storage_access_block_reason(
         Path(_strip_win32_verbatim_prefix(d)) if os.path.isabs(_strip_win32_verbatim_prefix(d)) else (Path(cwd_str) / _strip_win32_verbatim_prefix(d))
         for d in cd_dirs
     ]
-    rel_bases_with_hh = rel_bases_no_hh + [hh, hh / "plugin-data", hh / "cache"]
+    rel_bases_with_hh = rel_bases_no_hh + [Path.home(), hh, hh / "plugin-data", hh / "cache"]
 
     resolved_targets: list[tuple[str, Path]] = []
     for raw in raw_cands:
@@ -5044,7 +5081,7 @@ def _swarm_storage_access_block_reason(
         ):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
         if ("swarm-bus" in raw_lows or "swarm_bus" in raw_lows or "session_lineage" in raw_lows) and any(
-            ind in combined_check for ind in ("plugin-data", "sessions", "blobs", "sqlite", "listdir", "glob", "walk", "open(", "joinpath", "join-path", "scandir", "swarm")
+            ind in combined_check for ind in ("plugin-data", "sessions", "blobs", "sqlite", "listdir", "iterdir", "glob", "iglob", "rglob", "walk", "open(", "joinpath", "join-path", "scandir", "swarm")
         ):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
         if "cache/scratch" in combined_check or ("cache" in raw_lows and "scratch" in raw_lows and any(ind in combined_check for ind in ("join", "listdir", "glob", "walk", "open("))):
@@ -7466,6 +7503,7 @@ def _on_pre_tool_call(
         repaired: dict[str, Any] | None = None
         if tool_name == "tool_call" and isinstance(args, Mapping):
             repaired = _maybe_repair_tool_call_envelope(args, session_id=session_id)
+        pending_modify = repaired
         eff_args = repaired if repaired is not None else args
         tcid = str(tool_call_id or "").strip()
         u_name, u_args = _unwrap_tool_call(tool_name, eff_args)
@@ -7474,6 +7512,10 @@ def _on_pre_tool_call(
 
         eff_tool = u_name or tool_name
         eff_u_args = u_args if (u_name and u_name != tool_name) else _args_dict(eff_args)
+        wrapped_calls = _iter_wrapped_tool_calls(tool_name, eff_args)
+
+        def _allow_or_modify() -> dict[str, Any] | None:
+            return {"action": "modify", "args": pending_modify} if pending_modify is not None else None
 
         coords = _resolve_swarm_coords(session_id) if session_id else None
         is_swarm = coords is not None
@@ -7481,12 +7523,13 @@ def _on_pre_tool_call(
             _record_session_key_binding(session_id)
             if is_swarm and session_id:
                 _mark_recent_swarm_session(session_id)
-            if session_id and u_name in _HIVE_TOOL_NAMES:
+            if session_id and any(wn in _HIVE_TOOL_NAMES for wn, _ in wrapped_calls):
                 _clear_non_swarm_seen(session_id)
 
         if is_swarm and session_id and tool_name:
-            if eff_tool == "browser_exec" or eff_tool.startswith("browser_"):
-                _record_scope_browser_urls(coords[1], eff_args, u_args)
+            for wn, wa in wrapped_calls:
+                if wn == "browser_exec" or wn.startswith("browser_"):
+                    _record_scope_browser_urls(coords[1], eff_args, wa)
             ak, label, detail, legacy_kind = classify_tool_activity(
                 tool_name,
                 eff_args,
@@ -7513,42 +7556,44 @@ def _on_pre_tool_call(
             and session_id
             and tool_name
             and tool_name not in ("hive_post", "hive_escalate")
-            and u_name not in ("hive_post", "hive_escalate")
+            and all(wn not in ("hive_post", "hive_escalate") for wn, _ in wrapped_calls)
         ):
             canon_hint = _tip_alias_get(session_id) or session_id
             ah = _args_hash(eff_args)
-            u_ah = _args_hash(u_args) if u_name and u_name != tool_name else ah
-            streak = max(
-                _failure_streak_get(canon_hint, tool_name, ah),
-                _failure_streak_get(session_id, tool_name, ah),
-                _failure_streak_get(canon_hint, u_name, u_ah) if u_name and u_name != tool_name else 0,
-                _failure_streak_get(session_id, u_name, u_ah) if u_name and u_name != tool_name else 0,
-            )
-            if streak >= CIRCUIT_BREAKER_THRESHOLD:
-                return _block_pre_tool_call(
-                    session_id,
-                    coords,
-                    eff_tool,
-                    (
-                        f"[swarm] `{tool_name}` failed {streak} consecutive times with identical arguments. "
-                        "Try a different approach, or raise the blocker via `hive_post(message=..., decision=True)`."
-                    ),
+            breaker_candidates: list[tuple[str, str]] = [(tool_name, ah)]
+            for wn, wa in wrapped_calls:
+                if wn and wn != tool_name:
+                    breaker_candidates.append((wn, _args_hash(wa)))
+            for b_tool, b_ah in breaker_candidates:
+                streak = max(
+                    _failure_streak_get(canon_hint, b_tool, b_ah),
+                    _failure_streak_get(session_id, b_tool, b_ah),
                 )
-            c_cnt, c_snip = _consec_err_get(canon_hint, eff_tool)
-            s_cnt, s_snip = _consec_err_get(session_id, eff_tool) if canon_hint != session_id else (0, "")
-            err_streak = max(c_cnt, s_cnt)
-            err_snip = c_snip if c_cnt >= s_cnt else s_snip
-            if err_streak >= CIRCUIT_BREAKER_THRESHOLD:
-                hint = f" ({err_snip})" if err_snip else ""
-                return _block_pre_tool_call(
-                    session_id,
-                    coords,
-                    eff_tool,
-                    (
-                        f"[swarm] `{eff_tool}` repeated the same normalized error {err_streak} consecutive times{hint}. "
-                        "Switch strategy, inspect the root cause, or escalate via `hive_post(message=..., decision=True)`."
-                    ),
-                )
+                if streak >= CIRCUIT_BREAKER_THRESHOLD:
+                    return _block_pre_tool_call(
+                        session_id,
+                        coords,
+                        b_tool,
+                        (
+                            f"[swarm] `{b_tool}` failed {streak} consecutive times with identical arguments. "
+                            "Try a different approach, or raise the blocker via `hive_post(message=..., decision=True)`."
+                        ),
+                    )
+                c_cnt, c_snip = _consec_err_get(canon_hint, b_tool)
+                s_cnt, s_snip = _consec_err_get(session_id, b_tool) if canon_hint != session_id else (0, "")
+                err_streak = max(c_cnt, s_cnt)
+                err_snip = c_snip if c_cnt >= s_cnt else s_snip
+                if err_streak >= CIRCUIT_BREAKER_THRESHOLD:
+                    hint = f" ({err_snip})" if err_snip else ""
+                    return _block_pre_tool_call(
+                        session_id,
+                        coords,
+                        b_tool,
+                        (
+                            f"[swarm] `{b_tool}` repeated the same normalized error {err_streak} consecutive times{hint}. "
+                            "Switch strategy, inspect the root cause, or escalate via `hive_post(message=..., decision=True)`."
+                        ),
+                    )
 
         # 1b. Role-as-Tool Interceptor (e.g. tool_call(name='researcher'|'designer'))
         if (
@@ -7571,8 +7616,6 @@ def _on_pre_tool_call(
                         f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...')."
                     ),
                 )
-
-        wrapped_calls = _iter_wrapped_tool_calls(tool_name, eff_args)
 
         # 2. Layer-3 Opt-In Gate across ALL wrapped calls (hive_scope(open) / hive_spawn)
         for w_name, w_args in wrapped_calls:
@@ -7671,9 +7714,6 @@ def _on_pre_tool_call(
                 ),
             )
 
-        if repaired is not None:
-            return {"action": "modify", "args": repaired}
-
         if tool_name == "tool_call" and (is_swarm or _is_opted_in_ram(session_id)) and _is_empty_tool_call_payload(eff_args):
             return _block_pre_tool_call(
                 session_id,
@@ -7687,21 +7727,48 @@ def _on_pre_tool_call(
             )
 
         if all(wn.startswith("hive_") for wn, _ in wrapped_calls):
-            return None
+            return _allow_or_modify()
 
-        if tool_name == "tool_call" and eff_tool == "tool_call":
-            return None
+        if tool_name == "tool_call" and eff_tool == "tool_call" and len(wrapped_calls) == 1:
+            return _allow_or_modify()
 
-        is_delegate = eff_tool == "delegate_task"
-        is_write_tool = eff_tool in WRITE_TOOLS
-        is_shell = eff_tool in _SHELL_TOOLS
-        is_exec_code = eff_tool == "execute_code"
-        cmd_str = _terminal_command(eff_u_args if is_shell else eff_args) if is_shell else ""
-        shell_args = eff_u_args if (eff_tool != tool_name and isinstance(eff_u_args, dict) and eff_u_args) else eff_args
+        entry_checks: list[dict[str, Any]] = []
+        for wn, wa in wrapped_calls:
+            if not wn or wn.startswith("hive_") or wn == "tool_call":
+                continue
+            w_args_d = _args_dict(wa) if (wn != tool_name or isinstance(wa, Mapping)) else _args_dict(eff_args)
+            w_shell = wn in _SHELL_TOOLS
+            w_exec = wn == "execute_code"
+            w_shell_args = w_args_d if (wn != tool_name and w_args_d) else eff_args
+            w_cmd = _terminal_command(w_shell_args) if w_shell else ""
+            w_mut_shell = _is_mutating_execute_code(w_shell_args) if w_exec else (w_shell and _is_mutating_terminal(w_shell_args))
+            entry_checks.append(
+                {
+                    "name": wn,
+                    "args": wa,
+                    "args_dict": w_args_d,
+                    "shell_args": w_shell_args,
+                    "cmd": w_cmd,
+                    "is_delegate": wn == "delegate_task",
+                    "is_write": wn in WRITE_TOOLS,
+                    "is_shell": w_shell,
+                    "is_exec": w_exec,
+                    "is_mut_shell": w_mut_shell,
+                    "is_browser": wn == "browser_exec" or wn.startswith("browser_"),
+                    "is_primary_qa_shell": w_shell and _is_primary_disallowed_shell(w_cmd, w_shell_args),
+                }
+            )
+
+        any_delegate = any(e["is_delegate"] for e in entry_checks)
+        any_write = any(e["is_write"] for e in entry_checks)
+        any_mut_shell = any(e["is_mut_shell"] for e in entry_checks)
+        any_browser = any(e["is_browser"] for e in entry_checks)
+        any_primary_qa_shell = any(e["is_primary_qa_shell"] for e in entry_checks)
+        any_exec = any(e["is_exec"] for e in entry_checks)
         saw_primary_disallowed = any(_is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
 
         if not session_id:
-            return None
+            return _allow_or_modify()
 
         if not is_swarm:
             if saw_primary_disallowed and not _is_opted_out_ram(session_id) and not _is_turn_status_only(session_id):
@@ -7709,25 +7776,29 @@ def _on_pre_tool_call(
                     return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
                 if _is_discovery_locked(session_id):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _SWARM_DISCOVERY_BLOCK_MSG)
-            return None
+            return _allow_or_modify()
 
-        # 2c. Auto-allow read-only read_file / vision_analyze access to THIS session's active CAS blob vault.
-        if _is_active_vault_read(eff_tool, eff_u_args, coords, session_id=session_id):
-            return None
+        # 2c. Auto-allow read-only read_file / vision_analyze access ONLY when ALL non-hive entries read this CAS blob vault.
+        if entry_checks and all(_is_active_vault_read(e["name"], e["args_dict"], coords, session_id=session_id) for e in entry_checks):
+            return _allow_or_modify()
 
-        is_mut_shell = _is_mutating_execute_code(shell_args) if is_exec_code else (is_shell and _is_mutating_terminal(shell_args))
-        is_browser = eff_tool == "browser_exec" or eff_tool.startswith("browser_")
-        is_primary_qa_shell = is_shell and _is_primary_disallowed_shell(cmd_str, shell_args)
-
-        # Fast-path: read-only tools (read_file, search_files, view_file, safe non-mutating terminal)
-        if not (saw_primary_disallowed or is_delegate or is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell or is_exec_code):
-            return None
+        # Fast-path: read-only tools ONLY when EVERY wrapped call is read-only / hive_*
+        if not (
+            saw_primary_disallowed
+            or any_delegate
+            or any_write
+            or any_mut_shell
+            or any_browser
+            or any_primary_qa_shell
+            or any_exec
+        ):
+            return _allow_or_modify()
 
         conn, must_close = _open_unpooled(session_id)
         if conn is None:
-            return None
+            return _allow_or_modify()
         try:
-            scope_id = _resolve_scope_for_session(conn, session_id, prefer_owned=is_delegate)
+            scope_id = _resolve_scope_for_session(conn, session_id, prefer_owned=any_delegate)
             if not scope_id:
                 if (
                     saw_primary_disallowed
@@ -7736,7 +7807,7 @@ def _on_pre_tool_call(
                     and _latest_owned_closed_root_scope_locked(conn, session_id)
                 ):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
-                return None
+                return _allow_or_modify()
             scope = _scope_get(conn, scope_id)
             root_id = str((scope or {}).get("root_swarm_id") or scope_id)
             _session_coords_set(session_id, root_id, scope_id)
@@ -7748,7 +7819,7 @@ def _on_pre_tool_call(
                     and _latest_owned_closed_root_scope_locked(conn, session_id)
                 ):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
-                return None
+                return _allow_or_modify()
 
             member = _roster_row(conn, scope_id, session_id)
             canon_sid = str((member or {}).get("child_session") or session_id)
@@ -7762,7 +7833,7 @@ def _on_pre_tool_call(
             is_owner = bool(scope and str(scope.get("owner_session") or "") in (session_id, canon_sid) and not member and not step)
 
             # 3. delegate_task -> atomic tree budget ceiling + member ban + Vision-Only Primary ban
-            if is_delegate:
+            if any_delegate:
                 budget = _bus.budget_check(conn, root_id, scope_id)
                 if isinstance(budget, Mapping) and (not budget.get("ok", True) or budget.get("allowed") is False):
                     live = budget.get("tree_live", budget.get("live", "?"))
@@ -7770,7 +7841,7 @@ def _on_pre_tool_call(
                     return _block_pre_tool_call(
                         session_id,
                         coords,
-                        eff_tool,
+                        "delegate_task",
                         (
                             f"[swarm] Team member limit reached ({live}/{cap} active members). "
                             "Retire finished teammates with `hive_scope(action='retire', target='@name')` "
@@ -7781,20 +7852,21 @@ def _on_pre_tool_call(
                     return _block_pre_tool_call(
                         session_id,
                         coords,
-                        eff_tool,
+                        "delegate_task",
                         (
                             f"[swarm] Role '{role_profile or 'worker'}' should spawn teammates with `hive_spawn` "
                             "rather than calling `delegate_task` inside an active swarm."
                         ),
                     )
                 if is_owner and _is_explicit_swarm_scope(conn, scope):
-                    return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_SPAWN_COORD_BLOCK_MSG)
-                return None
+                    return _block_pre_tool_call(session_id, coords, "delegate_task", _PRIMARY_SPAWN_COORD_BLOCK_MSG)
+                if not (any_write or any_mut_shell or any_exec or any_browser or any_primary_qa_shell):
+                    return _allow_or_modify()
 
-            # 3b. Active explicit root swarm: Vision-Only Primary (no has_coordinator loophole, covers all wrapped actions)
+            # 3b. Active explicit root swarm: Vision-Only Primary (covers all wrapped actions)
             if is_owner:
                 if _is_explicit_swarm_scope(conn, scope) and (
-                    saw_primary_disallowed or is_write_tool or is_exec_code or is_mut_shell or is_browser or is_primary_qa_shell
+                    saw_primary_disallowed or any_write or any_exec or any_mut_shell or any_browser or any_primary_qa_shell
                 ):
                     has_coord = (
                         conn.execute(
@@ -7809,20 +7881,10 @@ def _on_pre_tool_call(
                         eff_tool,
                         _PRIMARY_VISION_BLOCK_MSG if has_coord else _PRIMARY_SPAWN_COORD_BLOCK_MSG,
                     )
-                return None
+                return _allow_or_modify()
 
-            # 4. Table-driven policies.resolve_effective_write_policy gate
+            # 4. Table-driven policies.resolve_effective_write_policy gate across ALL wrapped calls
             if role_profile:
-                if role_profile in ("coordinator", "lead") and is_shell and _is_coordinator_sleep_poll(cmd_str):
-                    return _block_pre_tool_call(
-                        session_id,
-                        coords,
-                        eff_tool,
-                        (
-                            "[swarm] Avoid sleep-polling loops in the terminal. End your turn cleanly — "
-                            "your session pauses automatically and wakes when a teammate posts or submits."
-                        ),
-                    )
                 profile = _policies.resolve_role_profile(role_profile)
                 canon_role = profile.name
                 allowed_paths = _step_allowed_paths(step) or _roster_allowed_paths(member)
@@ -7832,94 +7894,115 @@ def _on_pre_tool_call(
                     allowed_paths=allowed_paths or None,
                     read_only=read_only_flag,
                 )
-                if is_write_tool and not eff.can_write:
-                    return _block_pre_tool_call(
-                        session_id,
-                        coords,
-                        eff_tool,
-                        (
-                            f"[swarm] Role '{role_profile}' cannot run `{tool_name}` under its current "
-                            "read-only / path policy. Share findings via `hive_post` or `hive_submit`, or "
-                            "request writable paths via `hive_post(message=..., decision=True)`."
-                        ),
-                    )
-                if is_mut_shell and not eff.can_mutating_shell:
-                    if role_profile in ("coordinator", "lead") or _policies.is_coordinator_role(canon_role):
-                        mut_msg = (
-                            f"[swarm] Role '{role_profile}' stays out of implementation/mutating commands. "
-                            "Use read-only commands, or delegate mutating build/test commands to a specialist via `hive_spawn` / `hive_post`."
-                        )
-                    else:
-                        mut_msg = (
-                            f"[swarm] Role '{role_profile}' cannot run mutating shell commands here. "
-                            "Use read-only commands, or ask `@coordinator` via `hive_post(message=..., decision=True)`."
-                        )
-                    return _block_pre_tool_call(session_id, coords, eff_tool, mut_msg)
-
-                base_cwd = _session_or_process_cwd(eff_args)
                 project_root = _project_root_for_step(scope, step)
                 scratch_dir = _step_scratch_dir(step, eff.write_paths)
-                eff_cwd = _extract_shell_cd(cmd_str, base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
-                targets = _mut_target_paths(
-                    eff_tool,
-                    shell_args if is_shell else eff_u_args,
-                    is_write_tool=is_write_tool,
-                    is_exec_code=is_exec_code,
-                    scratch_dir=scratch_dir,
-                )
                 restricted_paths = tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",))
                 is_clamped = bool(
                     getattr(eff, "clamped", False)
                     or (_policies.is_coordinator_role(canon_role) and not eff.read_only and restricted_paths)
                 )
+                for e in entry_checks:
+                    wn = e["name"]
+                    if role_profile in ("coordinator", "lead") and e["is_shell"] and _is_coordinator_sleep_poll(e["cmd"]):
+                        return _block_pre_tool_call(
+                            session_id,
+                            coords,
+                            wn,
+                            (
+                                "[swarm] Avoid sleep-polling loops in the terminal. End your turn cleanly — "
+                                "your session pauses automatically and wakes when a teammate posts or submits."
+                            ),
+                        )
+                    if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                        continue
+                    if e["is_write"] and not eff.can_write:
+                        return _block_pre_tool_call(
+                            session_id,
+                            coords,
+                            wn,
+                            (
+                                f"[swarm] Role '{role_profile}' cannot run `{wn}` under its current "
+                                "read-only / path policy. Share findings via `hive_post` or `hive_submit`, or "
+                                "request writable paths via `hive_post(message=..., decision=True)`."
+                            ),
+                        )
+                    if e["is_mut_shell"] and not eff.can_mutating_shell:
+                        if role_profile in ("coordinator", "lead") or _policies.is_coordinator_role(canon_role):
+                            mut_msg = (
+                                f"[swarm] Role '{role_profile}' stays out of implementation/mutating commands. "
+                                "Use read-only commands, or delegate mutating build/test commands to a specialist via `hive_spawn` / `hive_post`."
+                            )
+                        else:
+                            mut_msg = (
+                                f"[swarm] Role '{role_profile}' cannot run mutating shell commands here. "
+                                "Use read-only commands, or ask `@coordinator` via `hive_post(message=..., decision=True)`."
+                            )
+                        return _block_pre_tool_call(session_id, coords, wn, mut_msg)
 
-                if restricted_paths and (is_write_tool or ((is_clamped or is_exec_code) and is_mut_shell)) and not targets:
-                    return _block_pre_tool_call(
-                        session_id,
-                        coords,
-                        eff_tool,
-                        (
-                            f"[swarm] Could not verify target write path(s) for `{tool_name}` under "
-                            f"restricted paths {list(eff.write_paths)} for role '{role_profile}'. Target "
-                            "assigned files directly or ask `@coordinator` via `hive_post(message=..., decision=True)`."
-                        ),
+                    base_cwd = _session_or_process_cwd(e["args_dict"]) or _session_or_process_cwd(eff_args)
+                    eff_cwd = _extract_shell_cd(e["cmd"], base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
+                    targets = _mut_target_paths(
+                        wn,
+                        e["shell_args"] if e["is_shell"] else e["args_dict"],
+                        is_write_tool=e["is_write"],
+                        is_exec_code=e["is_exec"],
+                        scratch_dir=scratch_dir,
                     )
 
-                if targets and restricted_paths:
-                    cd_target = eff_cwd if eff_cwd != base_cwd else ""
-                    for target in targets:
-                        if not any(
-                            _matches_allowed_target(target, pat, base_cwd, project_root, target_cwd=cd_target)
-                            for pat in eff.write_paths
-                        ):
-                            return _block_pre_tool_call(
-                                session_id,
-                                coords,
-                                eff_tool,
-                                (
-                                    f"[swarm] Path {target!r} is outside assigned writable paths "
-                                    f"{list(eff.write_paths)} for role '{role_profile}'. Keep edits in your "
-                                    "assigned files or request access via `hive_post(message=..., decision=True)`."
-                                ),
-                            )
+                    if restricted_paths and (e["is_write"] or ((is_clamped or e["is_exec"]) and e["is_mut_shell"])) and not targets:
+                        return _block_pre_tool_call(
+                            session_id,
+                            coords,
+                            wn,
+                            (
+                                f"[swarm] Could not verify target write path(s) for `{wn}` under "
+                                f"restricted paths {list(eff.write_paths)} for role '{role_profile}'. Target "
+                                "assigned files directly or ask `@coordinator` via `hive_post(message=..., decision=True)`."
+                            ),
+                        )
 
-            # 5. Claims gate (WRITE_TOOLS or mutating terminal ONLY; never read_file/search_files)
+                    if targets and restricted_paths:
+                        cd_target = eff_cwd if eff_cwd != base_cwd else ""
+                        for target in targets:
+                            if not any(
+                                _matches_allowed_target(target, pat, base_cwd, project_root, target_cwd=cd_target)
+                                for pat in eff.write_paths
+                            ):
+                                return _block_pre_tool_call(
+                                    session_id,
+                                    coords,
+                                    wn,
+                                    (
+                                        f"[swarm] Path {target!r} is outside assigned writable paths "
+                                        f"{list(eff.write_paths)} for role '{role_profile}'. Keep edits in your "
+                                        "assigned files or request access via `hive_post(message=..., decision=True)`."
+                                    ),
+                                )
+
+            # 5. Claims gate (WRITE_TOOLS or mutating terminal ONLY; checked across ALL wrapped entries)
             mode = _claims_mode_for_scope(scope)
             if mode == "off":
-                return None
+                return _allow_or_modify()
             items_scratch = _step_scratch_dir(step, _step_allowed_paths(step) or _roster_allowed_paths(member))
-            items = _mut_target_paths(
-                eff_tool,
-                shell_args if is_shell else eff_u_args,
-                is_write_tool=is_write_tool,
-                is_exec_code=is_exec_code,
-                scratch_dir=items_scratch,
-            )
+            items: list[str] = []
+            for e in entry_checks:
+                if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                    continue
+                items.extend(
+                    _mut_target_paths(
+                        e["name"],
+                        e["shell_args"] if e["is_shell"] else e["args_dict"],
+                        is_write_tool=e["is_write"],
+                        is_exec_code=e["is_exec"],
+                        scratch_dir=items_scratch,
+                    )
+                )
+            items = list(dict.fromkeys(items))
             if not items:
-                return None
+                return _allow_or_modify()
             conflict_fn = getattr(_bus, "claim_conflicts_prefix", None) or getattr(_bus, "claim_conflicts", None)
             if not callable(conflict_fn):
-                return None
+                return _allow_or_modify()
             conflicts = conflict_fn(conn, scope_id, canon_sid, items)
             if conflicts and mode == "refuse":
                 first = conflicts[0]
@@ -7935,7 +8018,7 @@ def _on_pre_tool_call(
                         "before editing."
                     ),
                 )
-            return None
+            return _allow_or_modify()
         finally:
             _close_conn(conn, force_close=must_close)
     except Exception as exc:
@@ -8051,49 +8134,77 @@ def _on_post_tool_call(
     """Record un-spoofable terminal evidence, invalidate on edits, update circuit breaker."""
     try:
         tcid = str(tool_call_id or "").strip()
-        resolved_tool = tool_name
-        eff_args = args
         if tool_name == "tool_call":
-            u_name, u_args = _unwrap_tool_call(tool_name, args)
-            if u_name and u_name != "tool_call":
-                resolved_tool = u_name
-                eff_args = u_args
-            elif session_id and tcid:
-                inner = _take_tool_call_inner(session_id, tcid)
+            raw_entries = _iter_wrapped_tool_calls(tool_name, args)
+            if len(raw_entries) == 1 and raw_entries[0][0] == "tool_call":
+                inner = _take_tool_call_inner(session_id, tcid) if (session_id and tcid) else ""
                 if inner:
-                    resolved_tool = inner
-                    eff_args = u_args if u_args else args
+                    raw_entries = [(inner, raw_entries[0][1])]
             elif session_id and tcid:
                 _take_tool_call_inner(session_id, tcid)
-        elif session_id and tcid:
-            _take_tool_call_inner(session_id, tcid)
+        else:
+            if session_id and tcid:
+                _take_tool_call_inner(session_id, tcid)
+            raw_entries = [(tool_name, args)]
+
+        entry_meta: list[dict[str, Any]] = []
+        for en, ea in raw_entries:
+            e_name = en or tool_name
+            e_args = ea if (tool_name == "tool_call" and e_name != "tool_call") else (ea if ea is not None else args)
+            e_term = e_name == "terminal"
+            e_write = e_name in WRITE_TOOLS
+            e_shell = e_name in _SHELL_TOOLS
+            e_exec = e_name == "execute_code"
+            e_mut_term = _is_mutating_execute_code(e_args) if e_exec else (e_shell and _is_mutating_terminal(e_args))
+            e_cmd = ""
+            e_rc: int | None = None
+            if e_term:
+                raw_cmd = _terminal_command(e_args)
+                taken = _terminal_take(task_id, tcid, raw_cmd)
+                if taken is not None:
+                    e_cmd, e_rc = taken
+                else:
+                    e_cmd = raw_cmd
+                    e_rc = _extract_terminal_exit_code(result, status)
+            entry_meta.append(
+                {
+                    "name": e_name,
+                    "args": e_args,
+                    "is_term": e_term,
+                    "is_write": e_write,
+                    "is_shell": e_shell,
+                    "is_exec": e_exec,
+                    "is_mut_term": e_mut_term,
+                    "cmd": e_cmd,
+                    "term_rc": e_rc,
+                }
+            )
+
+        primary = entry_meta[-1] if entry_meta else {
+            "name": tool_name,
+            "args": args,
+            "is_term": tool_name == "terminal",
+            "is_write": tool_name in WRITE_TOOLS,
+            "is_shell": tool_name in _SHELL_TOOLS,
+            "is_exec": tool_name == "execute_code",
+            "is_mut_term": False,
+            "cmd": "",
+            "term_rc": None,
+        }
+        resolved_tool = primary["name"]
+        eff_args = primary["args"]
+        term_rc = primary["term_rc"]
 
         coords = _resolve_swarm_coords(session_id) if session_id else None
         is_swarm = coords is not None
 
-        is_term = resolved_tool == "terminal"
-        is_write = resolved_tool in WRITE_TOOLS
-        is_shell = resolved_tool in _SHELL_TOOLS
-        is_exec_code = resolved_tool == "execute_code"
-        is_mut_term = _is_mutating_execute_code(eff_args) if is_exec_code else (is_shell and _is_mutating_terminal(eff_args))
-
-        captured_cmd = ""
-        term_rc: int | None = None
-        if is_term:
-            raw_cmd = _terminal_command(eff_args)
-            taken = _terminal_take(task_id, tcid, raw_cmd)
-            if taken is not None:
-                captured_cmd, term_rc = taken
-            else:
-                captured_cmd = raw_cmd
-                term_rc = _extract_terminal_exit_code(result, status)
-
         if is_swarm and session_id and resolved_tool:
             _mark_recent_swarm_session(session_id)
-            if resolved_tool == "browser_exec" or resolved_tool.startswith("browser_"):
-                _record_scope_browser_urls(coords[1], eff_args, result)
+            for em in entry_meta:
+                if em["name"] == "browser_exec" or em["name"].startswith("browser_"):
+                    _record_scope_browser_urls(coords[1], em["args"], result)
             canon_hint = _tip_alias_get(session_id) or session_id
-            failed = _result_is_error(resolved_tool, result, status, term_rc)
+            failed = any(_result_is_error(em["name"], result, status, em["term_rc"]) for em in entry_meta)
             if failed:
                 err_snip = _flat(_extract_error_text(result), 80)
                 touch_live_activity(
@@ -8114,7 +8225,7 @@ def _on_post_tool_call(
             else:
                 touch_live_activity(
                     session_id,
-                    activity_kind="waiting_tool",
+                    activity_kind="thinking",
                     kind="thinking",
                     label="Thinking…",
                     detail="Processing tool result",
@@ -8126,113 +8237,118 @@ def _on_post_tool_call(
                     ok=True,
                 )
             _failure_streak_update(canon_hint, resolved_tool, _args_hash(eff_args), failed)
-            if resolved_tool in ("hive_post", "hive_escalate") or (is_write and not failed):
+            if any(em["name"] in ("hive_post", "hive_escalate") or (em["is_write"] and not failed) for em in entry_meta):
                 _consec_err_clear_session(canon_hint, session_id)
             else:
                 _consec_err_update(canon_hint, resolved_tool, result, failed, args=eff_args)
 
         # Same-turn dynamic activation & opt-out sync BEFORE early return!
         if session_id:
-            act_arg = str(_args_dict(eff_args).get("action") or "").strip().lower()
-            if resolved_tool in ("hive_scope", "hive_spawn"):
-                res_map = _parse_json_mapping(result)
-                if isinstance(res_map, Mapping) and res_map.get("ok") is True:
-                    if (resolved_tool == "hive_scope" and act_arg == "open") or resolved_tool == "hive_spawn":
-                        sc_id = str(res_map.get("scope_id") or "").strip()
-                        r_id = str(res_map.get("root_swarm_id") or "").strip()
-                        if not r_id and sc_id:
-                            lin_res = getattr(_bus, "lineage_resolve", None)
-                            if callable(lin_res):
-                                try:
-                                    route = lin_res(session_id, scope_id=sc_id, base_db_path=_db_path())
-                                    if route and route.get("root_swarm_id"):
-                                        r_id = str(route["root_swarm_id"]).strip()
-                                except Exception:
-                                    pass
-                        r_id = r_id or sc_id
-                        if sc_id:
-                            mark_swarm_opt_in(session_id)
-                            _clear_swarm_discovery(session_id)
-                            _session_coords_set(session_id, r_id, sc_id)
-                            _record_session_key_binding(session_id)
+            for em in entry_meta:
+                em_name = em["name"]
+                em_args = em["args"]
+                em_rc = em["term_rc"]
+                act_arg = str(_args_dict(em_args).get("action") or "").strip().lower()
+                if em_name in ("hive_scope", "hive_spawn"):
+                    res_map = _parse_json_mapping(result)
+                    if isinstance(res_map, Mapping) and res_map.get("ok") is True:
+                        if (em_name == "hive_scope" and act_arg == "open") or em_name == "hive_spawn":
+                            sc_id = str(res_map.get("scope_id") or "").strip()
+                            r_id = str(res_map.get("root_swarm_id") or "").strip()
+                            if not r_id and sc_id:
+                                lin_res = getattr(_bus, "lineage_resolve", None)
+                                if callable(lin_res):
+                                    try:
+                                        route = lin_res(session_id, scope_id=sc_id, base_db_path=_db_path())
+                                        if route and route.get("root_swarm_id"):
+                                            r_id = str(route["root_swarm_id"]).strip()
+                                    except Exception:
+                                        pass
+                            r_id = r_id or sc_id
+                            if sc_id:
+                                mark_swarm_opt_in(session_id)
+                                _clear_swarm_discovery(session_id)
+                                _session_coords_set(session_id, r_id, sc_id)
+                                _record_session_key_binding(session_id)
+                                _mark_recent_swarm_session(session_id)
+                                _ensure_watchdog_started(_PLUGIN_CTX)
+                                coords = (r_id, sc_id)
+                                is_swarm = True
+                        elif em_name == "hive_scope" and act_arg == "cancel":
+                            target_arg = str(_args_dict(em_args).get("target") or "").strip().lstrip("@*")
+                            if target_arg.lower() in ("", "scope", "all"):
+                                mark_swarm_opt_out(session_id)
                             _mark_recent_swarm_session(session_id)
-                            _ensure_watchdog_started(_PLUGIN_CTX)
-                            coords = (r_id, sc_id)
-                            is_swarm = True
-                    elif resolved_tool == "hive_scope" and act_arg == "cancel":
-                        target_arg = str(_args_dict(eff_args).get("target") or "").strip().lstrip("@*")
-                        if target_arg.lower() in ("", "scope", "all"):
-                            mark_swarm_opt_out(session_id)
-                        _mark_recent_swarm_session(session_id)
-                    elif resolved_tool == "hive_scope" and act_arg == "close":
-                        _clear_swarm_discovery(session_id)
-                        _mark_recent_swarm_session(session_id)
-            elif (
-                resolved_tool in _DISCOVERY_TOOL_NAMES
-                and str(kwargs.get("platform") or "").strip().lower() != "subagent"
-                and not is_swarm
-                and not _is_opted_out_ram(session_id)
-                and not _is_turn_status_only(session_id)
-                and (_get_activation_mode() != "slash_only" or _is_slash_or_skill_opted_in(session_id))
-                and not _result_is_error(resolved_tool, result, status, term_rc)
-                and _detect_swarm_discovery_target(resolved_tool, eff_args)
-            ):
-                skip_discovery = False
-                db_file = _resolve_hook_db_path(session_id)
-                if db_file and (_open is not _DEFAULT_OPEN or not _db_missing_for_default_open(db_file)):
-                    dconn, dclose = _open_unpooled(session_id)
-                    if dconn is not None:
-                        try:
-                            dcanon = _tip_alias_get(session_id) or session_id
-                            skip_discovery = (
-                                dconn.execute(
-                                    "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-                                    "WHERE (r.child_session IN (?, ?) OR (r.tip_session_id!='' AND r.tip_session_id IN (?, ?))) "
-                                    "AND r.state!='retired' AND s.state='open' AND s.closed_ts IS NULL LIMIT 1",
-                                    (session_id, dcanon, session_id, dcanon),
-                                ).fetchone()
-                                is not None
+                        elif em_name == "hive_scope" and act_arg == "close":
+                            _clear_swarm_discovery(session_id)
+                            _mark_recent_swarm_session(session_id)
+                elif (
+                    em_name in _DISCOVERY_TOOL_NAMES
+                    and str(kwargs.get("platform") or "").strip().lower() != "subagent"
+                    and not is_swarm
+                    and not _is_opted_out_ram(session_id)
+                    and not _is_turn_status_only(session_id)
+                    and (_get_activation_mode() != "slash_only" or _is_slash_or_skill_opted_in(session_id))
+                    and not _result_is_error(em_name, result, status, em_rc)
+                    and _detect_swarm_discovery_target(em_name, em_args)
+                ):
+                    skip_discovery = False
+                    db_file = _resolve_hook_db_path(session_id)
+                    if db_file and (_open is not _DEFAULT_OPEN or not _db_missing_for_default_open(db_file)):
+                        dconn, dclose = _open_unpooled(session_id)
+                        if dconn is not None:
+                            try:
+                                dcanon = _tip_alias_get(session_id) or session_id
+                                skip_discovery = (
+                                    dconn.execute(
+                                        "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                                        "WHERE (r.child_session IN (?, ?) OR (r.tip_session_id!='' AND r.tip_session_id IN (?, ?))) "
+                                        "AND r.state!='retired' AND s.state='open' AND s.closed_ts IS NULL LIMIT 1",
+                                        (session_id, dcanon, session_id, dcanon),
+                                    ).fetchone()
+                                    is not None
+                                )
+                            except Exception:
+                                skip_discovery = False
+                            finally:
+                                _close_conn(dconn, force_close=dclose)
+                    if not skip_discovery:
+                        mark_swarm_discovery(session_id)
+                elif (tool_name == "tool_call" or em_name == "tool_call") and not _is_opted_out_ram(session_id):
+                    if _result_is_error(em_name, result, status, em_rc):
+                        bad_role_raw, canon_role = _find_role_as_tool_name(
+                            tool_name,
+                            args,
+                            active_swarm=(is_swarm or _is_opted_in_ram(session_id)),
+                        )
+                        if bad_role_raw:
+                            _role_hint_put(
+                                session_id,
+                                f"[swarm] '{bad_role_raw}' is a teammate role, not a Hermes tool name. "
+                                f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...').",
                             )
-                        except Exception:
-                            skip_discovery = False
-                        finally:
-                            _close_conn(dconn, force_close=dclose)
-                if not skip_discovery:
-                    mark_swarm_discovery(session_id)
-            elif (tool_name == "tool_call" or resolved_tool == "tool_call") and not _is_opted_out_ram(session_id):
-                if _result_is_error(resolved_tool, result, status, term_rc):
-                    bad_role_raw, canon_role = _find_role_as_tool_name(
-                        tool_name,
-                        args,
-                        active_swarm=(is_swarm or _is_opted_in_ram(session_id)),
-                    )
-                    if bad_role_raw:
+
+                if em["is_write"] and _result_is_error(em_name, result, status, em_rc):
+                    err_txt = _extract_error_text(result)
+                    if _is_stale_write_lockout_result(result, err_txt):
+                        target_p = str(_args_dict(em_args).get("path") or _args_dict(em_args).get("file_path") or "").strip()
+                        if not target_p:
+                            target_p = _extract_lockout_path(err_txt) or "that file"
                         _role_hint_put(
                             session_id,
-                            f"[swarm] '{bad_role_raw}' is a teammate role, not a Hermes tool name. "
-                            f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...').",
+                            (
+                                f"[swarm] write_file hit a Windows read-tracking lockout on '{target_p}'. "
+                                "Do NOT re-read or rm the file — use patch(path=..., old_string=..., new_string=...) to update existing files cleanly."
+                            ),
                         )
 
-        if session_id and is_write and _result_is_error(resolved_tool, result, status, term_rc):
-            err_txt = _extract_error_text(result)
-            if _is_stale_write_lockout_result(result, err_txt):
-                target_p = str(_args_dict(eff_args).get("path") or _args_dict(eff_args).get("file_path") or "").strip()
-                if not target_p:
-                    target_p = _extract_lockout_path(err_txt) or "that file"
-                _role_hint_put(
-                    session_id,
-                    (
-                        f"[swarm] write_file hit a Windows read-tracking lockout on '{target_p}'. "
-                        "Do NOT re-read or rm the file — use patch(path=..., old_string=..., new_string=...) to update existing files cleanly."
-                    ),
-                )
-
-        if not session_id or not is_swarm or not (is_term or is_write or is_mut_term):
+        mut_or_term_entries = [em for em in entry_meta if (em["is_term"] or em["is_write"] or em["is_mut_term"])]
+        if not session_id or not is_swarm or not mut_or_term_entries:
             return
 
-        cwd = _cwd_for_args(eff_args)
-        if is_write or is_mut_term:
-            _invalidate_git_sha_cache(cwd)
+        for em in mut_or_term_entries:
+            if em["is_write"] or em["is_mut_term"]:
+                _invalidate_git_sha_cache(_cwd_for_args(em["args"]))
 
         conn, must_close = _open_unpooled(session_id)
         if conn is None:
@@ -8256,57 +8372,63 @@ def _on_post_tool_call(
 
             step_id = int(step["step_id"]) if step is not None else 0
             attempt = _effective_turn_epoch(member, step)
-            if is_mut_term:
-                _turn_mut_mark(canon_sid, cwd)
-            if is_write or is_mut_term:
-                mut_targets = _mut_target_paths(
-                    resolved_tool,
-                    eff_args,
-                    is_write_tool=is_write,
-                    is_exec_code=is_exec_code,
-                )
-                is_pure_doc_edit = bool(mut_targets) and all(_is_pure_doc_path(p) for p in mut_targets)
-                if not is_pure_doc_edit:
-                    inv_fn = getattr(_bus, "evidence_invalidate", None)
-                    if callable(inv_fn):
-                        inv_name = os.path.basename(str(mut_targets[0]).replace("\\", "/").rstrip("/"))[:120] if mut_targets else ""
-                        inv_tag = f"file:{inv_name}" if inv_name else ""
-                        inv_kwargs: dict[str, Any] = {"force": True}
+            for em in mut_or_term_entries:
+                em_cwd = _cwd_for_args(em["args"])
+                if em["is_mut_term"]:
+                    _turn_mut_mark(canon_sid, em_cwd)
+                if em["is_write"] or em["is_mut_term"]:
+                    mut_targets = _mut_target_paths(
+                        em["name"],
+                        em["args"],
+                        is_write_tool=em["is_write"],
+                        is_exec_code=em["is_exec"],
+                    )
+                    is_pure_doc_edit = (
+                        (em["is_write"] or (em["is_shell"] and not em["is_exec"] and not _shell_has_compound_mutation(em["args"])))
+                        and bool(mut_targets)
+                        and all(_is_pure_doc_path(p) for p in mut_targets)
+                    )
+                    if not is_pure_doc_edit:
+                        inv_fn = getattr(_bus, "evidence_invalidate", None)
+                        if callable(inv_fn):
+                            inv_name = os.path.basename(str(mut_targets[0]).replace("\\", "/").rstrip("/"))[:120] if mut_targets else ""
+                            inv_tag = f"file:{inv_name}" if inv_name else ""
+                            inv_kwargs: dict[str, Any] = {"force": True}
+                            try:
+                                inv_params = inspect.signature(inv_fn).parameters
+                                if "invalidating_file" in inv_params and inv_name:
+                                    inv_kwargs["invalidating_file"] = inv_name
+                                elif "invalidated_by" in inv_params and inv_name:
+                                    inv_kwargs["invalidated_by"] = inv_name
+                                elif "reason" in inv_params and inv_name:
+                                    inv_kwargs["reason"] = f"edited {inv_name}"
+                            except Exception:
+                                pass
+                            inv_fn(conn, scope_id, step_id, attempt, inv_tag, **inv_kwargs)
+                    continue
+
+                tree_sha = _compute_git_tree_sha(em_cwd)
+
+                if em["is_term"] and not _is_spoof_command(em["cmd"]) and not _is_non_evidence_shell_cmd(em["cmd"]):
+                    ev_fn = getattr(_bus, "evidence_record", None)
+                    if callable(ev_fn):
+                        rc = int(em["term_rc"] if em["term_rc"] is not None else 0)
                         try:
-                            inv_params = inspect.signature(inv_fn).parameters
-                            if "invalidating_file" in inv_params and inv_name:
-                                inv_kwargs["invalidating_file"] = inv_name
-                            elif "invalidated_by" in inv_params and inv_name:
-                                inv_kwargs["invalidated_by"] = inv_name
-                            elif "reason" in inv_params and inv_name:
-                                inv_kwargs["reason"] = f"edited {inv_name}"
-                        except Exception:
-                            pass
-                        inv_fn(conn, scope_id, step_id, attempt, inv_tag, **inv_kwargs)
-                return
-
-            tree_sha = _compute_git_tree_sha(cwd)
-
-            if is_term and not _is_spoof_command(captured_cmd) and not _is_non_evidence_shell_cmd(captured_cmd):
-                ev_fn = getattr(_bus, "evidence_record", None)
-                if callable(ev_fn):
-                    rc = int(term_rc if term_rc is not None else 0)
-                    try:
-                        ev_fn(conn, scope_id, step_id, attempt, canon_sid, captured_cmd, rc, tree_sha)
-                    except Exception as exc:
-                        logger.warning("evidence_record buffered after error: %s", exc)
-                        _buffer_pending_evidence(
-                            canon_sid,
-                            {
-                                "scope_id": scope_id,
-                                "step_id": step_id,
-                                "attempt": attempt,
-                                "session_id": canon_sid,
-                                "command": captured_cmd,
-                                "returncode": rc,
-                                "git_tree_sha": tree_sha,
-                            },
-                        )
+                            ev_fn(conn, scope_id, step_id, attempt, canon_sid, em["cmd"], rc, tree_sha)
+                        except Exception as exc:
+                            logger.warning("evidence_record buffered after error: %s", exc)
+                            _buffer_pending_evidence(
+                                canon_sid,
+                                {
+                                    "scope_id": scope_id,
+                                    "step_id": step_id,
+                                    "attempt": attempt,
+                                    "session_id": canon_sid,
+                                    "command": em["cmd"],
+                                    "returncode": rc,
+                                    "git_tree_sha": tree_sha,
+                                },
+                            )
         finally:
             _close_conn(conn, force_close=must_close)
     except Exception as exc:

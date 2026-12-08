@@ -95,7 +95,7 @@ const STREAM_MAX_CHARS = 64000
 const STREAM_MAX_SESSIONS = 96
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
-const MIN_H = 180
+const MIN_H = 300
 const DEFAULT_H = 440
 const MAX_FRACTION = 0.72
 
@@ -1415,10 +1415,20 @@ const isSwarmCancelled = data => {
   )
 }
 
+const isMonitoringMember = m =>
+  Boolean(
+    m &&
+      !isRetiredMember(m) &&
+      !isWorkingState(m.display_state || m.state) &&
+      Array.isArray(m.waiting_on_workers) &&
+      m.waiting_on_workers.length > 0
+  )
+
 const toneOf = m => {
   if (isRetiredMember(m)) {
     return isCancelledState(memberFinalStepState(m)) ? 'warn' : 'muted'
   }
+  if (isMonitoringMember(m)) return 'warn'
   const ds = String((m && m.display_state) || '').toLowerCase()
   if (ds && TONE[ds]) return TONE[ds]
   const s = String((m && (m.state || m.status)) || '').toLowerCase()
@@ -1430,7 +1440,9 @@ function StateDot({ m, state, className = '', title = '' }) {
   const tone =
     !state && isRetiredMember(m) && isCancelledState(memberFinalStepState(m))
       ? 'warn'
-      : TONE[String(effective).toLowerCase()] || 'muted'
+      : !state && isMonitoringMember(m)
+        ? 'warn'
+        : TONE[String(effective).toLowerCase()] || 'muted'
   if (tone === 'parked') {
     return jsx('span', {
       className: cn('hsw-dot-parked', className),
@@ -1577,7 +1589,10 @@ const stateWord = (t, m) => {
   if (ds === 'working' || state === 'active' || state === 'working') return t('state.active')
   if (ds === 'waiting_escalation') return t('state.needsReply')
   if (ds === 'paused' || state === 'paused') return t('state.paused')
-  if (ds === 'waiting' || isParkedState(state)) return t('state.waiting')
+  if (ds === 'waiting' || isParkedState(state)) {
+    if (isMonitoringMember(m)) return t('mascot.state.waiting_tool')
+    return t('state.waiting')
+  }
   if (status === 'done' || state === 'done') return t('state.done')
   if (state === 'blocked') return t('state.blocked')
   if (state === 'failed') return t('state.failed')
@@ -1588,18 +1603,21 @@ const stateWord = (t, m) => {
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()
 
-// ── High-Definition 128x128 Cel-Shaded Anime Living Mascot System ──────────
+// ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v15.0.0 — High-Definition 128x128 Cel-Shaded Anime Living Mascot System
+ * hermes-swarm v15.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
- * Pure JS, zero #hex literals (100% rgb()/rgba()/var(--ui-*)), zero forbidden identifiers,
- * zero plugin_validate_desktop hazards, React 19 useId()-scoped <defs>, 3-tier Detail LOD
- * (micro < 36, card 36..119, studio >= 120), 26/26 unique (hairstyle, wardrobe) personas,
- * 7-layer luminous anime eyes, silky curved Bezier hair locks, 11 canonical activity states
- * + 3 cozy alive standby vignettes (coffee / phone / music).
+ * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
+ * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
+ * zero plugin_validate_desktop hazards, browser/Electron/SSR ESM safe.
+ *
+ * Implements the full Palette Bible (6 hue-shifted skin tones, 4 face/eye archetypes with
+ * freckles & beauty marks, 14 hue-shifted hair ramps with selective outlines, 10 pixel hairstyles,
+ * 10 pixel wardrobes, 26 unique role personas + 8 non-repetitive individual coder personas).
  */
 
-export const MASCOT_VIEWBOX = '0 0 128 128'
+export const PX_SIZE = 64
+export const MASCOT_VIEWBOX = '0 0 64 64'
 
 export const MASCOT_STATES = [
   'thinking',
@@ -1625,141 +1643,211 @@ const rgb = (c, a) =>
     ? `rgba(${clamp(Math.round(c[0]), 0, 255)},${clamp(Math.round(c[1]), 0, 255)},${clamp(Math.round(c[2]), 0, 255)},${a})`
     : `rgb(${clamp(Math.round(c[0]), 0, 255)},${clamp(Math.round(c[1]), 0, 255)},${clamp(Math.round(c[2]), 0, 255)})`
 const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
-const hi = (c, t, a) => rgb(mix(c, [255, 252, 244], t), a)
-const lo = (c, t, a) => rgb(mix(c, [30, 18, 52], t), a)
+const hi = (c, t, a) => rgb(mix(c, [255, 252, 240], t), a)
+const lo = (c, t, a) => rgb(mix(c, [28, 17, 44], t), a)
 
-// Shared studio anime skin, warm plum ink & workstation palette
-const INK = 'rgb(32,20,48)'
-const INK_SOFT = 'rgba(54,36,78,0.58)'
-const SKIN_BASE = 'rgb(255,239,228)'
-const SKIN_LIGHT = 'rgb(255,248,242)'
-const SKIN_SHADE = 'rgb(242,202,190)'
-const SKIN_DEEP = 'rgb(214,154,152)'
-const BLUSH_SOFT = 'rgba(250,136,158,0.34)'
-const BLUSH_WARM = 'rgba(250,118,146,0.54)'
-const SCLERA = 'rgb(253,251,255)'
-const SCLERA_SHADE = 'rgba(130,136,186,0.28)'
-const PUPIL_INK = 'rgb(26,18,46)'
-const WHITE = 'rgb(255,255,255)'
-const WHITE_WARM = 'rgba(255,252,242,0.92)'
-const MOUTH_INNER = 'rgb(216,96,122)'
-const MOUTH_TONGUE = 'rgb(246,144,164)'
-const MOUTH_LINE = 'rgb(154,72,94)'
-const DESK_TOP = 'rgb(22,25,40)'
-const DESK_EDGE = 'rgb(14,16,28)'
-const DESK_MAT = 'rgb(30,34,54)'
-const BEZEL_DARK = 'rgb(32,37,58)'
-const BEZEL_MID = 'rgb(56,64,94)'
-const BEZEL_RIM = 'rgb(126,140,178)'
-const KEY_BODY = 'rgb(36,42,64)'
-const KEY_CAP = 'rgb(74,84,118)'
-const KEY_CAP_HI = 'rgb(112,126,166)'
-const SHIRT_WHITE = 'rgb(247,249,255)'
-const SHIRT_SHADE = 'rgb(214,220,240)'
-const GOLD_BRIGHT = 'rgb(255,218,106)'
-const GOLD_SHADE = 'rgb(206,148,46)'
-const EMERALD = 'rgb(64,226,156)'
-const AMBER = 'rgb(250,176,56)'
-const CORAL = 'rgb(246,88,108)'
-const CYAN_SOFT = 'rgb(114,230,255)'
+// ── Core Ink, Selective Outlines & Workstation Palette (from palette_bible.json) ──
 
-// ── 26 Unique Role Personas (10 Hairstyles x 10 Wardrobes = 26/26 distinct!) ─
-
-const ROLE_SPECS = {
-  coordinator: ['hime_cut', 'coord_blazer', 'crown', [248, 200, 96], [198, 126, 46], [255, 194, 66], [244, 78, 118], 'orchestrator'],
-  primary: ['half_up_ribbon', 'coord_blazer', 'star_halo', [212, 186, 250], [116, 78, 196], [186, 128, 255], [116, 236, 255], 'owner|authority'],
-  lead: ['high_ponytail', 'rolled_vest_shirt', 'captain_star', [118, 198, 252], [52, 118, 196], [88, 194, 255], [255, 220, 98], 'supervisor|sub coordinator'],
-  architect: ['shoulder_waves', 'rolled_vest_shirt', 'thin_glasses', [124, 160, 240], [58, 86, 178], [104, 164, 255], [255, 212, 108], '(?<!release )manager'],
-  strategist: ['side_braid', 'tactical_trench', 'chess_pin', [168, 124, 238], [92, 62, 168], [164, 120, 252], [252, 206, 94], 'strategy'],
-  planner: ['wavy_bob', 'cozy_cardigan', 'dual_clips', [252, 176, 120], [218, 112, 72], [255, 152, 92], [255, 238, 142], 'plan|roadmap|pm'],
-  coder: ['twin_tails', 'cyber_hoodie', 'code_clip', [76, 212, 248], [38, 134, 192], [52, 214, 255], [164, 255, 250], ''],
-  designer: ['studio_bun', 'knit_beret_sweater', 'beret_stylus', [250, 148, 200], [212, 76, 146], [255, 118, 196], [255, 226, 132], 'design\\w*|ui|ux(?! critic)|pixel|artist'],
-  documenter: ['side_braid', 'cozy_cardigan', 'quill_pin', [198, 164, 246], [122, 92, 182], [182, 146, 252], [248, 234, 196], 'docs?|readme|writer'],
-  verifier: ['wavy_bob', 'rolled_vest_shirt', 'check_glasses', [96, 226, 172], [42, 150, 112], [68, 228, 156], [244, 255, 206], 'verify|tester|qa|review|fact checker'],
-  auditor: ['wavy_bob', 'tactical_trench', 'rect_glasses', [156, 168, 226], [74, 84, 148], [134, 150, 252], [252, 196, 94], 'audit|forensics|inspector|skeptic|a11y'],
-  breaker: ['wolf_cut', 'street_bomber', 'cyber_horns', [248, 98, 122], [188, 42, 68], [255, 76, 98], [255, 196, 86], 'fuzzer|red team|adversarial'],
-  debugger: ['pixie_ahoge', 'ops_tech_vest', 'loupe_clip', [168, 234, 96], [96, 158, 46], [148, 236, 74], [255, 204, 82], 'debug\\w*|triage|bisect|bug'],
-  security: ['wolf_cut', 'tactical_trench', 'visor_shield', [92, 190, 208], [48, 96, 122], [82, 196, 220], [238, 78, 104], 'sec|infosec|appsec|secops|guard'],
-  perf: ['pixie_ahoge', 'street_bomber', 'bolt_pins', [252, 218, 86], [202, 148, 28], [255, 220, 62], [116, 246, 255], 'performance|bench\\w*|profil\\w*|optim\\w*'],
-  devops: ['studio_bun', 'ops_tech_vest', 'aviator_goggles', [92, 186, 206], [42, 114, 134], [68, 192, 212], [248, 146, 62], 'sre|infra|ci|cd|deploy\\w*|release'],
-  researcher: ['half_up_ribbon', 'lab_turtleneck', 'scholar_glasses', [100, 228, 216], [44, 144, 138], [76, 230, 220], [255, 226, 128], 'research|investigator|scout|explorer'],
-  librarian: ['studio_bun', 'cozy_cardigan', 'round_glasses', [218, 146, 198], [142, 78, 134], [218, 134, 202], [244, 214, 132], 'curator|archivist'],
-  briefer: ['wavy_bob', 'coord_blazer', 'comms_ear', [144, 210, 250], [58, 126, 188], [104, 204, 255], [255, 220, 124], 'brief'],
-  analyst: ['shoulder_waves', 'lab_turtleneck', 'hud_glasses', [112, 194, 248], [46, 122, 176], [86, 204, 255], [255, 218, 96], 'analytics|data|metrics'],
-  secretary: ['half_up_ribbon', 'cozy_cardigan', 'satin_bow', [250, 158, 198], [192, 82, 138], [248, 138, 196], [255, 236, 188], 'scribe|minutes'],
-  chore: ['pixie_ahoge', 'studio_tee_phones', 'leaf_pin', [136, 228, 166], [62, 152, 102], [106, 228, 148], [255, 242, 138], 'janitor|hygiene|cleanup|steward'],
-  editor: ['shoulder_waves', 'knit_beret_sweater', 'pen_accent', [230, 124, 166], [156, 56, 98], [232, 106, 152], [255, 206, 94], 'edit\\w*|copywriter|copy|proofread\\w*'],
-  critic: ['hime_cut', 'tactical_trench', 'cat_glasses', [238, 118, 138], [178, 52, 74], [248, 104, 124], [236, 244, 255], 'critique|ux critic'],
-  synthesizer: ['twin_tails', 'studio_tee_phones', 'prism_rings', [206, 138, 250], [138, 74, 194], [196, 118, 255], [108, 238, 242], 'synth\\w*|distill\\w*|summar\\w*'],
-  refinery: ['high_ponytail', 'ops_tech_vest', 'foundry_goggles', [248, 166, 88], [192, 98, 44], [255, 148, 62], [116, 238, 255], 'merge|integrat\\w*']
+export const CORE_INK = {
+  masterInk: 'rgb(28,17,44)',
+  softLineInk: 'rgba(50,32,74,0.62)',
+  pupilInk: 'rgb(24,16,44)',
+  sclera: 'rgb(253,251,255)',
+  scleraShade: 'rgb(212,216,238)',
+  specPure: 'rgb(255,255,255)',
+  specWarm: 'rgb(255,250,236)',
+  mouthLine: 'rgb(148,66,90)',
+  mouthInner: 'rgb(212,92,120)',
+  mouthTongue: 'rgb(246,142,164)'
 }
 
-export const MASCOT_ROLES = Object.keys(ROLE_SPECS)
+export const WORKSTATION_SURFACE = {
+  deskTop: 'rgb(22,25,40)',
+  deskRim: 'rgb(42,48,74)',
+  deskEdge: 'rgb(13,15,26)',
+  deskMat: 'rgb(30,35,56)',
+  bezelDark: 'rgb(30,36,56)',
+  bezelMid: 'rgb(54,63,94)',
+  bezelRim: 'rgb(122,138,178)',
+  keyChassis: 'rgb(34,40,62)',
+  keyCap: 'rgb(78,90,126)',
+  keyCapHi: 'rgb(118,132,174)',
+  keyCapShade: 'rgb(48,56,84)',
+  mouseBody: 'rgb(60,70,102)',
+  mouseHi: 'rgb(106,120,164)',
+  shirtWhite: 'rgb(246,248,255)',
+  shirtShade: 'rgb(210,218,240)',
+  goldBright: 'rgb(255,218,104)',
+  goldMid: 'rgb(242,182,66)',
+  goldShade: 'rgb(192,132,42)',
+  emerald: 'rgb(64,226,156)',
+  emeraldDark: 'rgb(34,154,108)',
+  amber: 'rgb(250,176,56)',
+  coral: 'rgb(246,88,108)',
+  cyanSoft: 'rgb(114,230,255)',
+  ceramicMug: 'rgb(246,246,252)',
+  ceramicShade: 'rgb(198,204,228)',
+  coffeeRich: 'rgb(104,60,44)',
+  steamWisp: 'rgba(232,244,255,0.78)',
+  phoneShell: 'rgb(44,48,74)',
+  phoneScreen: 'rgb(216,238,255)',
+  phoneGlowFace: 'rgba(182,226,255,0.34)',
+  cardDarkHalo: 'rgb(16,18,28)',
+  cardLightHalo: 'rgb(30,32,48)'
+}
 
-const ROLE_MATCHERS = MASCOT_ROLES.filter(r => ROLE_SPECS[r][7]).map(r => [
+// ── 6 Natural Hue-Shifted Skin Tone Ramps (100% Opaque Pre-Blended Blush & Freckles!) ──
+
+export const SKIN_TONES = {
+  porcelain: {
+    label: 'Porcelain Ivory',
+    highlight: 'rgb(255,248,243)',
+    base: 'rgb(255,236,226)',
+    softShade: 'rgb(240,200,192)',
+    deepContour: 'rgb(214,156,158)',
+    blush: 'rgb(253,196,202)',
+    blushWarm: 'rgb(251,164,180)',
+    selOut: 'rgb(68,38,62)',
+    freckle: 'rgb(220,174,172)'
+  },
+  warm_peach: {
+    label: 'Warm Studio Peach',
+    highlight: 'rgb(255,244,232)',
+    base: 'rgb(252,224,204)',
+    softShade: 'rgb(236,184,162)',
+    deepContour: 'rgb(206,136,124)',
+    blush: 'rgb(250,184,178)',
+    blushWarm: 'rgb(246,152,158)',
+    selOut: 'rgb(76,38,52)',
+    freckle: 'rgb(214,156,142)'
+  },
+  golden_honey: {
+    label: 'Golden Sunlit Honey',
+    highlight: 'rgb(252,232,202)',
+    base: 'rgb(242,202,158)',
+    softShade: 'rgb(220,162,118)',
+    deepContour: 'rgb(184,116,84)',
+    blush: 'rgb(243,170,142)',
+    blushWarm: 'rgb(239,140,124)',
+    selOut: 'rgb(78,38,44)',
+    freckle: 'rgb(192,134,104)'
+  },
+  olive_tan: {
+    label: 'Warm Olive Tan',
+    highlight: 'rgb(242,218,188)',
+    base: 'rgb(222,186,144)',
+    softShade: 'rgb(192,146,110)',
+    deepContour: 'rgb(154,102,78)',
+    blush: 'rgb(223,154,132)',
+    blushWarm: 'rgb(219,128,118)',
+    selOut: 'rgb(72,38,44)',
+    freckle: 'rgb(168,122,94)'
+  },
+  caramel_bronze: {
+    label: 'Warm Caramel Bronze',
+    highlight: 'rgb(224,180,144)',
+    base: 'rgb(196,142,102)',
+    softShade: 'rgb(162,102,74)',
+    deepContour: 'rgb(122,66,54)',
+    blush: 'rgb(204,122,108)',
+    blushWarm: 'rgb(202,102,102)',
+    selOut: 'rgb(62,28,38)',
+    freckle: 'rgb(138,84,66)'
+  },
+  deep_espresso: {
+    label: 'Luminous Deep Espresso',
+    highlight: 'rgb(168,118,90)',
+    base: 'rgb(128,80,58)',
+    softShade: 'rgb(96,52,44)',
+    deepContour: 'rgb(64,32,36)',
+    blush: 'rgb(154,78,80)',
+    blushWarm: 'rgb(172,72,86)',
+    selOut: 'rgb(40,18,28)',
+    freckle: 'rgb(96,54,48)'
+  }
+}
+
+export const FACE_STYLES = ['bright_anime', 'cool_sharp', 'cozy_gentle', 'lively_wink']
+
+// ── 14 Curated Hue-Shifted Pixel Hair Ramps ─────────────────────────────────
+
+export const HAIR_RAMPS = {
+  midnight_indigo: { shineBand: 'rgb(142,162,244)', highlight: 'rgb(92,102,178)', base: 'rgb(56,58,116)', shadow: 'rgb(38,34,78)', deepShadow: 'rgb(26,20,54)', selOut: 'rgb(18,12,38)' },
+  royal_gold: { shineBand: 'rgb(255,246,188)', highlight: 'rgb(255,222,126)', base: 'rgb(242,188,82)', shadow: 'rgb(202,134,54)', deepShadow: 'rgb(146,84,44)', selOut: 'rgb(92,46,34)' },
+  orchid_violet: { shineBand: 'rgb(242,228,255)', highlight: 'rgb(218,194,252)', base: 'rgb(178,136,238)', shadow: 'rgb(126,84,196)', deepShadow: 'rgb(82,48,144)', selOut: 'rgb(48,26,92)' },
+  electric_cyan: { shineBand: 'rgb(214,252,255)', highlight: 'rgb(142,234,255)', base: 'rgb(74,196,238)', shadow: 'rgb(44,136,194)', deepShadow: 'rgb(28,88,146)', selOut: 'rgb(18,52,98)' },
+  sakura_rose: { shineBand: 'rgb(255,228,242)', highlight: 'rgb(254,182,216)', base: 'rgb(242,134,186)', shadow: 'rgb(198,84,148)', deepShadow: 'rgb(142,48,106)', selOut: 'rgb(86,26,68)' },
+  mint_emerald: { shineBand: 'rgb(220,255,240)', highlight: 'rgb(144,242,198)', base: 'rgb(82,214,162)', shadow: 'rgb(44,154,118)', deepShadow: 'rgb(28,104,88)', selOut: 'rgb(18,62,56)' },
+  cobalt_blue: { shineBand: 'rgb(208,234,255)', highlight: 'rgb(146,192,250)', base: 'rgb(96,144,234)', shadow: 'rgb(58,92,184)', deepShadow: 'rgb(38,58,132)', selOut: 'rgb(24,36,86)' },
+  copper_ginger: { shineBand: 'rgb(255,234,198)', highlight: 'rgb(254,194,136)', base: 'rgb(236,138,82)', shadow: 'rgb(184,86,56)', deepShadow: 'rgb(132,52,44)', selOut: 'rgb(78,28,32)' },
+  crimson_berry: { shineBand: 'rgb(255,214,224)', highlight: 'rgb(250,136,158)', base: 'rgb(224,78,108)', shadow: 'rgb(168,44,82)', deepShadow: 'rgb(112,26,62)', selOut: 'rgb(68,16,42)' },
+  warm_chestnut: { shineBand: 'rgb(236,198,170)', highlight: 'rgb(194,136,104)', base: 'rgb(144,88,66)', shadow: 'rgb(104,54,48)', deepShadow: 'rgb(72,32,38)', selOut: 'rgb(44,18,28)' },
+  silver_frost: { shineBand: 'rgb(252,254,255)', highlight: 'rgb(226,232,248)', base: 'rgb(182,192,222)', shadow: 'rgb(124,132,174)', deepShadow: 'rgb(82,86,132)', selOut: 'rgb(48,48,84)' },
+  sunlit_amber: { shineBand: 'rgb(255,250,206)', highlight: 'rgb(254,228,128)', base: 'rgb(244,192,72)', shadow: 'rgb(196,132,44)', deepShadow: 'rgb(142,84,36)', selOut: 'rgb(88,46,26)' },
+  teal_lagoon: { shineBand: 'rgb(214,254,250)', highlight: 'rgb(138,240,230)', base: 'rgb(74,202,196)', shadow: 'rgb(42,142,146)', deepShadow: 'rgb(26,92,106)', selOut: 'rgb(16,54,68)' },
+  plum_ebony: { shineBand: 'rgb(154,126,184)', highlight: 'rgb(104,76,136)', base: 'rgb(66,44,94)', shadow: 'rgb(44,28,68)', deepShadow: 'rgb(30,18,50)', selOut: 'rgb(20,10,36)' }
+}
+
+// ── All 26 Role Personas + 8 Non-Repetitive Individual Coder Personas ───────
+
+const ROLE_PERSONAS = {
+  coordinator: { hairstyle: 'hime_cut', hairRamp: 'midnight_indigo', wardrobe: 'coord_blazer', outfitRgb: [182, 114, 42], accentRgb: [255, 194, 66], jewelRgb: [244, 78, 118], accessory: 'crown', skinTone: 'porcelain', faceStyle: 'bright_anime', alias: 'orchestrator' },
+  primary: { hairstyle: 'half_up_ribbon', hairRamp: 'orchid_violet', wardrobe: 'coord_blazer', outfitRgb: [116, 78, 196], accentRgb: [186, 128, 255], jewelRgb: [116, 236, 255], accessory: 'star_halo', skinTone: 'warm_peach', faceStyle: 'bright_anime', alias: 'owner|authority' },
+  lead: { hairstyle: 'high_ponytail', hairRamp: 'cobalt_blue', wardrobe: 'rolled_vest_shirt', outfitRgb: [52, 118, 196], accentRgb: [88, 194, 255], jewelRgb: [255, 220, 98], accessory: 'captain_star', skinTone: 'golden_honey', faceStyle: 'lively_wink', alias: 'supervisor|sub coordinator' },
+  architect: { hairstyle: 'shoulder_waves', hairRamp: 'cobalt_blue', wardrobe: 'rolled_vest_shirt', outfitRgb: [58, 86, 178], accentRgb: [104, 164, 255], jewelRgb: [255, 212, 108], accessory: 'thin_glasses', skinTone: 'olive_tan', faceStyle: 'cool_sharp', alias: '(?<!release )manager' },
+  strategist: { hairstyle: 'side_braid', hairRamp: 'orchid_violet', wardrobe: 'tactical_trench', outfitRgb: [92, 62, 168], accentRgb: [164, 120, 252], jewelRgb: [252, 206, 94], accessory: 'chess_pin', skinTone: 'caramel_bronze', faceStyle: 'cool_sharp', alias: 'strategy' },
+  planner: { hairstyle: 'wavy_bob', hairRamp: 'copper_ginger', wardrobe: 'cozy_cardigan', outfitRgb: [212, 108, 68], accentRgb: [255, 152, 92], jewelRgb: [255, 238, 142], accessory: 'dual_clips', skinTone: 'warm_peach', faceStyle: 'cozy_gentle', alias: 'plan|roadmap|pm' },
+  coder: { hairstyle: 'twin_tails', hairRamp: 'electric_cyan', wardrobe: 'cyber_hoodie', outfitRgb: [38, 134, 192], accentRgb: [52, 214, 255], jewelRgb: [164, 255, 250], accessory: 'code_clip', skinTone: 'porcelain', faceStyle: 'lively_wink', alias: '' },
+  designer: { hairstyle: 'studio_bun', hairRamp: 'sakura_rose', wardrobe: 'knit_beret_sweater', outfitRgb: [206, 74, 142], accentRgb: [255, 118, 196], jewelRgb: [255, 226, 132], accessory: 'beret_stylus', skinTone: 'golden_honey', faceStyle: 'bright_anime', alias: 'design\\w*|ui|ux(?! critic)|pixel|artist' },
+  documenter: { hairstyle: 'side_braid', hairRamp: 'silver_frost', wardrobe: 'cozy_cardigan', outfitRgb: [122, 92, 182], accentRgb: [182, 146, 252], jewelRgb: [248, 234, 196], accessory: 'quill_pin', skinTone: 'deep_espresso', faceStyle: 'cozy_gentle', alias: 'docs?|readme|writer' },
+  verifier: { hairstyle: 'wavy_bob', hairRamp: 'mint_emerald', wardrobe: 'rolled_vest_shirt', outfitRgb: [42, 150, 112], accentRgb: [68, 228, 156], jewelRgb: [244, 255, 206], accessory: 'check_glasses', skinTone: 'warm_peach', faceStyle: 'cool_sharp', alias: 'verify|tester|qa|review|fact checker' },
+  auditor: { hairstyle: 'wavy_bob', hairRamp: 'silver_frost', wardrobe: 'tactical_trench', outfitRgb: [74, 84, 148], accentRgb: [134, 150, 252], jewelRgb: [252, 196, 94], accessory: 'rect_glasses', skinTone: 'olive_tan', faceStyle: 'cool_sharp', alias: 'audit|forensics|inspector|skeptic|a11y' },
+  breaker: { hairstyle: 'wolf_cut', hairRamp: 'crimson_berry', wardrobe: 'street_bomber', outfitRgb: [184, 42, 68], accentRgb: [255, 76, 98], jewelRgb: [255, 196, 86], accessory: 'cyber_horns', skinTone: 'caramel_bronze', faceStyle: 'lively_wink', alias: 'fuzzer|red team|adversarial' },
+  debugger: { hairstyle: 'pixie_ahoge', hairRamp: 'mint_emerald', wardrobe: 'ops_tech_vest', outfitRgb: [92, 152, 44], accentRgb: [148, 236, 74], jewelRgb: [255, 204, 82], accessory: 'loupe_clip', skinTone: 'porcelain', faceStyle: 'cool_sharp', alias: 'debug\\w*|triage|bisect|bug' },
+  security: { hairstyle: 'wolf_cut', hairRamp: 'plum_ebony', wardrobe: 'tactical_trench', outfitRgb: [48, 96, 122], accentRgb: [82, 196, 220], jewelRgb: [238, 78, 104], accessory: 'visor_shield', skinTone: 'deep_espresso', faceStyle: 'cool_sharp', alias: 'sec|infosec|appsec|secops|guard' },
+  perf: { hairstyle: 'pixie_ahoge', hairRamp: 'sunlit_amber', wardrobe: 'street_bomber', outfitRgb: [196, 142, 28], accentRgb: [255, 220, 62], jewelRgb: [116, 246, 255], accessory: 'bolt_pins', skinTone: 'golden_honey', faceStyle: 'lively_wink', alias: 'performance|bench\\w*|profil\\w*|optim\\w*' },
+  devops: { hairstyle: 'studio_bun', hairRamp: 'teal_lagoon', wardrobe: 'ops_tech_vest', outfitRgb: [42, 114, 134], accentRgb: [68, 192, 212], jewelRgb: [248, 146, 62], accessory: 'aviator_goggles', skinTone: 'olive_tan', faceStyle: 'bright_anime', alias: 'sre|infra|ci|cd|deploy\\w*|release' },
+  researcher: { hairstyle: 'half_up_ribbon', hairRamp: 'teal_lagoon', wardrobe: 'lab_turtleneck', outfitRgb: [44, 144, 138], accentRgb: [76, 230, 220], jewelRgb: [255, 226, 128], accessory: 'scholar_glasses', skinTone: 'porcelain', faceStyle: 'cozy_gentle', alias: 'research|investigator|scout|explorer' },
+  librarian: { hairstyle: 'studio_bun', hairRamp: 'warm_chestnut', wardrobe: 'cozy_cardigan', outfitRgb: [142, 78, 134], accentRgb: [218, 134, 202], jewelRgb: [244, 214, 132], accessory: 'round_glasses', skinTone: 'caramel_bronze', faceStyle: 'cozy_gentle', alias: 'curator|archivist' },
+  briefer: { hairstyle: 'wavy_bob', hairRamp: 'electric_cyan', wardrobe: 'coord_blazer', outfitRgb: [58, 126, 188], accentRgb: [104, 204, 255], jewelRgb: [255, 220, 124], accessory: 'comms_ear', skinTone: 'warm_peach', faceStyle: 'bright_anime', alias: 'brief' },
+  analyst: { hairstyle: 'shoulder_waves', hairRamp: 'midnight_indigo', wardrobe: 'lab_turtleneck', outfitRgb: [46, 122, 176], accentRgb: [86, 204, 255], jewelRgb: [255, 218, 96], accessory: 'hud_glasses', skinTone: 'deep_espresso', faceStyle: 'cool_sharp', alias: 'analytics|data|metrics' },
+  secretary: { hairstyle: 'half_up_ribbon', hairRamp: 'sakura_rose', wardrobe: 'cozy_cardigan', outfitRgb: [192, 82, 138], accentRgb: [248, 138, 196], jewelRgb: [255, 236, 188], accessory: 'satin_bow', skinTone: 'porcelain', faceStyle: 'cozy_gentle', alias: 'scribe|minutes' },
+  chore: { hairstyle: 'pixie_ahoge', hairRamp: 'warm_chestnut', wardrobe: 'studio_tee_phones', outfitRgb: [62, 152, 102], accentRgb: [106, 228, 148], jewelRgb: [255, 242, 138], accessory: 'leaf_pin', skinTone: 'golden_honey', faceStyle: 'cozy_gentle', alias: 'janitor|hygiene|cleanup|steward' },
+  editor: { hairstyle: 'shoulder_waves', hairRamp: 'crimson_berry', wardrobe: 'knit_beret_sweater', outfitRgb: [156, 56, 98], accentRgb: [232, 106, 152], jewelRgb: [255, 206, 94], accessory: 'pen_accent', skinTone: 'olive_tan', faceStyle: 'cool_sharp', alias: 'edit\\w*|copywriter|copy|proofread\\w*' },
+  critic: { hairstyle: 'hime_cut', hairRamp: 'plum_ebony', wardrobe: 'tactical_trench', outfitRgb: [178, 52, 74], accentRgb: [248, 104, 124], jewelRgb: [236, 244, 255], accessory: 'cat_glasses', skinTone: 'warm_peach', faceStyle: 'cool_sharp', alias: 'critique|ux critic' },
+  synthesizer: { hairstyle: 'twin_tails', hairRamp: 'orchid_violet', wardrobe: 'studio_tee_phones', outfitRgb: [138, 74, 194], accentRgb: [196, 118, 255], jewelRgb: [108, 238, 242], accessory: 'prism_rings', skinTone: 'deep_espresso', faceStyle: 'bright_anime', alias: 'synth\\w*|distill\\w*|summar\\w*' },
+  refinery: { hairstyle: 'high_ponytail', hairRamp: 'copper_ginger', wardrobe: 'ops_tech_vest', outfitRgb: [192, 98, 44], accentRgb: [255, 148, 62], jewelRgb: [116, 238, 255], accessory: 'foundry_goggles', skinTone: 'caramel_bronze', faceStyle: 'lively_wink', alias: 'merge|integrat\\w*' }
+}
+
+export const CODER_PERSONAS = [
+  { id: 'coder_0_cyan_twin', hairstyle: 'twin_tails', hairRamp: 'electric_cyan', wardrobe: 'cyber_hoodie', outfitRgb: [38, 134, 192], accentRgb: [52, 214, 255], jewelRgb: [164, 255, 250], accessory: 'code_clip', skinTone: 'porcelain', faceStyle: 'lively_wink' },
+  { id: 'coder_1_chestnut_ponytail', hairstyle: 'high_ponytail', hairRamp: 'warm_chestnut', wardrobe: 'street_bomber', outfitRgb: [68, 118, 176], accentRgb: [96, 204, 255], jewelRgb: [255, 210, 96], accessory: 'dual_clips', skinTone: 'caramel_bronze', faceStyle: 'bright_anime' },
+  { id: 'coder_2_indigo_wolf', hairstyle: 'wolf_cut', hairRamp: 'midnight_indigo', wardrobe: 'ops_tech_vest', outfitRgb: [52, 92, 158], accentRgb: [78, 224, 218], jewelRgb: [255, 176, 92], accessory: 'thin_glasses', skinTone: 'olive_tan', faceStyle: 'cool_sharp' },
+  { id: 'coder_3_ginger_pixie', hairstyle: 'pixie_ahoge', hairRamp: 'copper_ginger', wardrobe: 'studio_tee_phones', outfitRgb: [48, 144, 132], accentRgb: [116, 240, 186], jewelRgb: [255, 222, 108], accessory: 'comms_ear', skinTone: 'warm_peach', faceStyle: 'cozy_gentle' },
+  { id: 'coder_4_ebony_bun', hairstyle: 'studio_bun', hairRamp: 'plum_ebony', wardrobe: 'rolled_vest_shirt', outfitRgb: [72, 94, 174], accentRgb: [132, 188, 255], jewelRgb: [255, 204, 116], accessory: 'hud_glasses', skinTone: 'deep_espresso', faceStyle: 'cool_sharp' },
+  { id: 'coder_5_silver_bob', hairstyle: 'wavy_bob', hairRamp: 'silver_frost', wardrobe: 'cozy_cardigan', outfitRgb: [56, 128, 162], accentRgb: [108, 226, 255], jewelRgb: [248, 144, 196], accessory: 'round_glasses', skinTone: 'golden_honey', faceStyle: 'cozy_gentle' },
+  { id: 'coder_6_teal_waves', hairstyle: 'shoulder_waves', hairRamp: 'teal_lagoon', wardrobe: 'tactical_trench', outfitRgb: [42, 108, 148], accentRgb: [84, 234, 214], jewelRgb: [255, 214, 96], accessory: 'visor_shield', skinTone: 'warm_peach', faceStyle: 'bright_anime' },
+  { id: 'coder_7_violet_braid', hairstyle: 'side_braid', hairRamp: 'orchid_violet', wardrobe: 'knit_beret_sweater', outfitRgb: [86, 74, 172], accentRgb: [174, 142, 255], jewelRgb: [114, 236, 255], accessory: 'bolt_pins', skinTone: 'deep_espresso', faceStyle: 'lively_wink' }
+]
+
+// Curated zero-collision slots for common coder teammate handles
+const CODER_SLOT_HINTS = {
+  backend: 1,
+  engine: 2,
+  'frontend-core': 0,
+  'frontend-panels': 3,
+  bootstrap: 4,
+  cli: 5,
+  api: 6,
+  ui: 7
+}
+
+export const MASCOT_ROLES = Object.keys(ROLE_PERSONAS)
+
+const ROLE_MATCHERS = MASCOT_ROLES.filter(r => ROLE_PERSONAS[r].alias).map(r => [
   r,
-  new RegExp(`\\b(${r === 'coordinator' ? '(?<!sub )coordinator' : r}|${ROLE_SPECS[r][7]})\\b`)
+  new RegExp(`\\b(${r === 'coordinator' ? '(?<!sub )coordinator' : r}|${ROLE_PERSONAS[r].alias})\\b`)
 ])
-
-const _palCache = new Map()
-
-export function normalizeAvatarRole(explicit, roleProfile, name) {
-  const r = String(explicit || '')
-    .toLowerCase()
-    .trim()
-    .replace(/[_-]+/g, ' ')
-  if (ROLE_SPECS[r]) return r
-  const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase().replace(/[_-]+/g, ' ')
-  for (const [k, re] of ROLE_MATCHERS) {
-    if (re.test(combined)) return k
-  }
-  return 'coder'
-}
-
-export function getPersonaMeta(role) {
-  const norm = normalizeAvatarRole(role)
-  const sp = ROLE_SPECS[norm] || ROLE_SPECS.coder
-  return { role: norm, hairstyle: sp[0], wardrobe: sp[1], accessory: sp[2] }
-}
-
-export function getAvatarPalette(role) {
-  const norm = normalizeAvatarRole(role)
-  if (_palCache.has(norm)) return _palCache.get(norm)
-  const [, , , hair, outfit, accent, jewel] = ROLE_SPECS[norm] || ROLE_SPECS.coder
-  const pal = {
-    bg: rgb(accent, 0.14),
-    bd: rgb(accent, 0.40),
-    aura: rgb(accent, 0.30),
-    fg: rgb(hair),
-    hair: rgb(hair),
-    hairHi: hi(hair, 0.40),
-    hairShine: hi(hair, 0.78, 0.80),
-    hairLo: lo(hair, 0.34),
-    hairDeep: lo(hair, 0.56),
-    outfit: rgb(outfit),
-    outfitHi: hi(outfit, 0.32),
-    outfitLo: lo(outfit, 0.38),
-    outfitDeep: lo(outfit, 0.56),
-    accent: rgb(accent),
-    accentHi: hi(accent, 0.50),
-    accentSoft: rgb(accent, 0.22),
-    accentGlow: rgb(accent, 0.44),
-    accentLo: lo(accent, 0.34),
-    eyeTop: lo(accent, 0.52),
-    eyeMid: rgb(accent),
-    eyeBot: hi(accent, 0.66),
-    eyeRim: lo(accent, 0.68),
-    jewel: rgb(jewel),
-    jewelHi: hi(jewel, 0.56),
-    jewelLo: lo(jewel, 0.35),
-    scrBg: rgb(mix([13, 17, 32], accent, 0.16)),
-    scrBg2: rgb(mix([20, 26, 48], accent, 0.28)),
-    tileTop: rgb(mix([20, 22, 36], accent, 0.15)),
-    tileBot: rgb(mix([11, 13, 24], outfit, 0.16))
-  }
-  _palCache.set(norm, pal)
-  return pal
-}
 
 const hashSeed = str => {
   const s = String(str || 'hermes')
@@ -1769,6 +1857,134 @@ const hashSeed = str => {
     h = Math.imul(h, 16777619)
   }
   return h >>> 0
+}
+
+export function normalizeAvatarRole(explicit, roleProfile, name) {
+  const r = String(explicit || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[_-]+/g, ' ')
+  if (ROLE_PERSONAS[r]) return r
+  const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase().replace(/[_-]+/g, ' ')
+  for (const [k, re] of ROLE_MATCHERS) {
+    if (re.test(combined)) return k
+  }
+  return 'coder'
+}
+
+export function getMemberPersona(role = 'coder', memberName = '', sessionId = '') {
+  const norm = normalizeAvatarRole(role)
+  const cleanName = String(memberName || '').toLowerCase().replace(/^@+/, '').trim()
+  const seedKey = cleanName || String(sessionId || '').trim()
+  let spec = ROLE_PERSONAS[norm] || ROLE_PERSONAS.coder
+  let variantId = norm
+
+  if (norm === 'coder' && seedKey && seedKey !== 'coder') {
+    const hinted = CODER_SLOT_HINTS[cleanName]
+    const idx = hinted !== undefined ? hinted : hashSeed(seedKey) % CODER_PERSONAS.length
+    spec = CODER_PERSONAS[idx]
+    variantId = spec.id
+  }
+
+  const skin = SKIN_TONES[spec.skinTone] || SKIN_TONES.porcelain
+  const hair = HAIR_RAMPS[spec.hairRamp] || HAIR_RAMPS.electric_cyan
+  const wardrobe = spec.wardrobe
+  const outfit = rgb(spec.outfitRgb)
+  const outfitHi = hi(spec.outfitRgb, 0.30)
+  const outfitLo = lo(spec.outfitRgb, 0.34)
+  const outfitDeep = lo(spec.outfitRgb, 0.54)
+  const sleeve =
+    wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
+      ? WORKSTATION_SURFACE.shirtWhite
+      : wardrobe === 'ops_tech_vest'
+      ? rgb(spec.accentRgb)
+      : wardrobe === 'street_bomber'
+      ? outfitDeep
+      : outfit
+  const cuff =
+    wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
+      ? WORKSTATION_SURFACE.shirtShade
+      : wardrobe === 'ops_tech_vest'
+      ? hi(spec.accentRgb, 0.35)
+      : outfitHi
+
+  return {
+    role: norm,
+    variantId,
+    hairstyle: spec.hairstyle,
+    hairRamp: spec.hairRamp,
+    wardrobe,
+    accessory: spec.accessory,
+    skinTone: spec.skinTone,
+    faceStyle: spec.faceStyle,
+    skin,
+    hair,
+    wardrobeRamp: { base: outfit, hi: outfitHi, lo: outfitLo, deep: outfitDeep, sleeve, cuff },
+    outfitRgb: spec.outfitRgb,
+    accentRgb: spec.accentRgb,
+    jewelRgb: spec.jewelRgb
+  }
+}
+
+export function getPersonaMeta(role = 'coder', memberName = '', sessionId = '') {
+  const p = getMemberPersona(role, memberName, sessionId)
+  return {
+    role: p.role,
+    variantId: p.variantId,
+    hairstyle: p.hairstyle,
+    hairRamp: p.hairRamp,
+    wardrobe: p.wardrobe,
+    accessory: p.accessory,
+    skinTone: p.skinTone,
+    faceStyle: p.faceStyle
+  }
+}
+
+const _palCache = new Map()
+
+export function getAvatarPalette(role = 'coder', memberNameOrPersona = '', sessionId = '') {
+  const persona =
+    memberNameOrPersona && typeof memberNameOrPersona === 'object' && memberNameOrPersona.skin && memberNameOrPersona.hair
+      ? memberNameOrPersona
+      : getMemberPersona(role, typeof memberNameOrPersona === 'string' ? memberNameOrPersona : '', sessionId)
+  const key = persona.variantId || persona.role || 'coder'
+  if (_palCache.has(key)) return _palCache.get(key)
+  const { outfitRgb, accentRgb, jewelRgb, skin, hair, wardrobeRamp } = persona
+  const pal = {
+    bg: rgb(accentRgb, 0.15),
+    bd: rgb(accentRgb, 0.42),
+    aura: rgb(accentRgb, 0.30),
+    fg: rgb(accentRgb),
+    skin,
+    hair,
+    wardrobe: wardrobeRamp,
+    outfit: wardrobeRamp.base,
+    outfitHi: wardrobeRamp.hi,
+    outfitLo: wardrobeRamp.lo,
+    outfitDeep: wardrobeRamp.deep,
+    sleeve: wardrobeRamp.sleeve,
+    cuff: wardrobeRamp.cuff,
+    accent: rgb(accentRgb),
+    accentHi: hi(accentRgb, 0.48),
+    accentSoft: rgb(accentRgb, 0.22),
+    accentGlow: rgb(accentRgb, 0.44),
+    accentLo: lo(accentRgb, 0.34),
+    eyeTop: lo(accentRgb, 0.50),
+    eyeMid: rgb(accentRgb),
+    eyeBot: hi(accentRgb, 0.64),
+    eyeRim: lo(accentRgb, 0.68),
+    jewel: rgb(jewelRgb),
+    jewelHi: hi(jewelRgb, 0.56),
+    jewelLo: lo(jewelRgb, 0.36),
+    scrBg: rgb(mix([13, 17, 32], accentRgb, 0.16)),
+    scrBg2: rgb(mix([20, 26, 48], accentRgb, 0.28)),
+    tileTop: rgb(mix([20, 22, 36], accentRgb, 0.15)),
+    tileBot: rgb(mix([11, 13, 24], outfitRgb, 0.16)),
+    surface: WORKSTATION_SURFACE,
+    ink: CORE_INK
+  }
+  _palCache.set(key, pal)
+  return pal
 }
 
 export function resolveIdleVariant(seed = '', role = 'coder', explicit = '') {
@@ -1798,1354 +2014,3564 @@ export function resolveAvatarAnimState({ state = '', phase = '', activityKind = 
   return 'standby'
 }
 
-// ── State -> Expression / Gaze / Pose / Screen Mapping ──────────────────────
+// ── Integer Pixel Grid & Horizontal-Run SVG <path> Compiler ─────────────────
 
-const STATE_VISUAL = {
-  thinking: { eyes: 'open', gaze: [1.1, -0.8], brow: 'curious', mouth: 'curious', blush: 'soft' },
-  writing: { eyes: 'open', gaze: [-1.1, 0.1], brow: 'focused', mouth: 'focused', blush: 'soft' },
-  reading: { eyes: 'open', gaze: [-1.2, -0.2], brow: 'curious', mouth: 'focused', blush: 'soft' },
-  searching: { eyes: 'open', gaze: [-1.0, -0.4], brow: 'focused', mouth: 'curious', blush: 'soft' },
-  running: { eyes: 'open', gaze: [-1.0, 0.0], brow: 'focused', mouth: 'cheerful', blush: 'soft' },
-  waiting_tool: { eyes: 'open', gaze: [-0.6, 0.4], brow: 'cheerful', mouth: 'sipping', blush: 'soft' },
-  coordinating: { eyes: 'open', gaze: [0.3, -0.1], brow: 'cheerful', mouth: 'cheerful', blush: 'warm' },
-  reviewing: { eyes: 'squint', gaze: [-1.0, 0.1], brow: 'skeptical', mouth: 'reviewing', blush: 'soft' },
-  standby: { eyes: 'open', gaze: [-0.3, 0.3], brow: 'cheerful', mouth: 'cheerful', blush: 'soft' },
-  done: { eyes: 'happy', gaze: [0.0, 0.0], brow: 'triumphant', mouth: 'triumphant', blush: 'warm' },
-  blocked: { eyes: 'wide', gaze: [-0.7, 0.0], brow: 'alert', mouth: 'surprised', blush: 'soft' }
+export function createPixelGrid(w = PX_SIZE, h = PX_SIZE) {
+  return { w, h, buf: new Array(w * h).fill(null) }
+}
+export const createPixelGrid64 = () => createPixelGrid(64, 64)
+
+export function setPx(g, x, y, col) {
+  if (!col) return
+  const xi = x | 0
+  const yi = y | 0
+  if (xi < 0 || yi < 0 || xi >= g.w || yi >= g.h) return
+  g.buf[yi * g.w + xi] = col
 }
 
-// Precomputed compact keycap row paths (3 paths instead of 33 <rect> nodes!)
-const makeKeyRowPath = (y, x0, n, w, gap, skipIdx = -1) => {
-  let d = ''
-  for (let i = 0; i < n; i++) {
-    if (i === skipIdx) continue
-    const x = +(x0 + i * (w + gap)).toFixed(1)
-    d += `M${x},${y}h${w}v3.2h-${w}z`
+export function fillRect(g, x0, y0, w, h, col) {
+  if (!col) return
+  for (let y = y0; y < y0 + h; y++) {
+    for (let x = x0; x < x0 + w; x++) setPx(g, x, y, col)
   }
-  return d
 }
-const KEY_ROW1_D = makeKeyRowPath(99.6, 19.5, 11, 4.9, 1.2, 0)
-const KEY_ROW2_D = makeKeyRowPath(104.2, 18.0, 11, 5.2, 1.2, 10)
-const KEY_ROW3_D = makeKeyRowPath(108.8, 16.5, 11, 5.4, 1.2, -1)
 
-// ── VNode Builder (React jsx/jsxs + Standalone HTML/DOM Dual Compatible) ────
+export function drawSprite(g, x0, y0, rows, charMap) {
+  for (let ry = 0; ry < rows.length; ry++) {
+    const row = rows[ry]
+    for (let rx = 0; rx < row.length; rx++) {
+      const ch = row[rx]
+      if (ch === '.' || ch === ' ') continue
+      const col = charMap[ch]
+      if (col) setPx(g, x0 + rx, y0 + ry, col)
+    }
+  }
+}
 
-function makeBuilder(h) {
-  const g = (props, children, key) => h('g', props, children, key)
-  const path = (d, props = {}, key) => h('path', { d, ...props }, null, key)
-  const rect = (x, y, width, height, props = {}, key) => h('rect', { x, y, width, height, ...props }, null, key)
-  const circle = (cx, cy, r, props = {}, key) => h('circle', { cx, cy, r, ...props }, null, key)
-  const ellipse = (cx, cy, rx, ry, props = {}, key) => h('ellipse', { cx, cy, rx, ry, ...props }, null, key)
-  const line = (x1, y1, x2, y2, props = {}, key) => h('line', { x1, y1, x2, y2, ...props }, null, key)
-  const polygon = (points, props = {}, key) => h('polygon', { points, ...props }, null, key)
-  const stop = (offset, stopColor, stopOpacity, key) =>
-    h('stop', stopOpacity != null ? { offset, stopColor, stopOpacity } : { offset, stopColor }, null, key)
+/**
+ * Compiles a 64x64 pixel grid into compact horizontal-run SVG paths:
+ * ONE `<path d="M x y h w v 1 h -w z"/>` per unique color -> razor-sharp integer pixels!
+ */
+export function compileGridToPaths(grid, colorMap = null) {
+  const byColor = new Map()
+  const { w, h, buf } = grid
+  for (let y = 0; y < h; y++) {
+    const off = y * w
+    let x = 0
+    while (x < w) {
+      const raw = buf[off + x]
+      if (!raw) {
+        x++
+        continue
+      }
+      let end = x + 1
+      while (end < w && buf[off + end] === raw) end++
+      const fill = colorMap ? colorMap[raw] || raw : raw
+      if (fill) {
+        let segs = byColor.get(fill)
+        if (!segs) {
+          segs = []
+          byColor.set(fill, segs)
+        }
+        segs.push(`M${x} ${y}h${end - x}v1h-${end - x}z`)
+      }
+      x = end
+    }
+  }
+  const out = []
+  for (const [fill, segs] of byColor.entries()) {
+    out.push({ d: segs.join(''), fill })
+  }
+  return out
+}
 
-  // ── 10 Silky Curved Anime Hairstyles (hair-back + hair-front) ───────────
+const makeLayer = drawFn => {
+  const g = createPixelGrid64()
+  drawFn(g)
+  return compileGridToPaths(g)
+}
 
-  const renderHairBack = (style, p, ids) => {
-    const f = `url(#${ids.hair})`
-    const st = { stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round', strokeLinecap: 'round' }
-    switch (style) {
-      case 'hime_cut':
-        return [
-          path('M 52,32 C 47,50 47,76 50,96 L 106,96 C 109,74 107,48 101,32 C 94,17 60,17 52,32 Z', { fill: f, ...st }, 'hb0'),
-          path('M 54,68 Q 78,72 103,68 L 105,95 L 52,95 Z', { fill: p.hairDeep, opacity: 0.34 }, 'hb1')
-        ]
-      case 'half_up_ribbon':
-        return [
-          path('M 51,38 C 46,56 49,78 52,95 C 62,92 68,94 78,94 C 89,94 98,92 106,95 C 110,78 109,54 102,36 C 95,18 58,18 51,38 Z', { fill: f, ...st }, 'hb0'),
-          path('M 53,68 Q 57,80 55,92 M 103,68 Q 99,80 102,92', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.4, opacity: 0.45 }, 'hb1'),
-          path('M 91,23 C 101,15 111,22 103,31 C 98,35 93,31 91,27 Z', { fill: p.accent, stroke: INK, strokeWidth: 1.6 }, 'hb2'),
-          path('M 96,29 C 105,34 111,44 105,51 C 101,47 97,38 94,32 Z', { fill: p.accentLo, stroke: INK, strokeWidth: 1.5 }, 'hb3')
-        ]
-      case 'high_ponytail':
-        return [
-          path('M 94,25 C 112,18 124,35 120,62 C 118,76 111,88 102,94 C 104,80 107,64 103,48 C 100,38 94,34 91,33 Z', { fill: f, ...st }, 'hb0'),
-          path('M 103,32 C 113,42 114,62 107,82', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.8, strokeLinecap: 'round', opacity: 0.72 }, 'hb1'),
-          path('M 54,36 C 50,52 53,68 58,74 L 96,74 C 101,64 103,44 98,32 C 91,18 61,18 54,36 Z', { fill: f, ...st }, 'hb2'),
-          ellipse(96.5, 28, 4.4, 5.8, { fill: p.accent, stroke: INK, strokeWidth: 1.7, transform: 'rotate(-24 96.5 28)' }, 'hb3')
-        ]
-      case 'twin_tails':
-        return [
-          path('M 55,34 C 46,38 43,54 45,74 C 46,84 49,92 54,95 C 53,82 54,66 56,50 Z', { fill: f, ...st }, 'hb0'),
-          path('M 98,32 C 114,34 123,54 119,80 C 117,90 112,96 105,98 C 107,84 107,66 101,48 Z', { fill: f, ...st }, 'hb1'),
-          path('M 106,44 C 114,56 114,74 109,89', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.8, strokeLinecap: 'round', opacity: 0.72 }, 'hb2'),
-          path('M 54,35 C 51,50 54,66 60,74 L 95,74 C 101,64 102,46 98,33 C 91,18 61,18 54,35 Z', { fill: f, ...st }, 'hb3'),
-          circle(52, 34, 4.2, { fill: p.accent, stroke: INK, strokeWidth: 1.6 }, 'hb4'),
-          circle(100, 33, 4.8, { fill: p.accent, stroke: INK, strokeWidth: 1.6 }, 'hb5'),
-          circle(100, 33, 1.8, { fill: p.jewel }, 'hb6')
-        ]
-      case 'wavy_bob':
-        return [
-          path('M 52,36 C 46,52 46,72 56,79 C 61,81 66,78 72,77 L 85,77 C 93,79 101,80 105,73 C 109,62 106,44 100,32 C 92,18 59,18 52,36 Z', { fill: f, ...st }, 'hb0'),
-          path('M 51,66 Q 55,75 63,75 M 95,75 Q 103,72 104,63', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.4, opacity: 0.45 }, 'hb1')
-        ]
-      case 'studio_bun':
-        return [
-          path('M 83,16 C 86,5 106,6 107,19 C 108,27 100,33 91,31 C 85,30 82,22 83,16 Z', { fill: f, ...st }, 'hb0'),
-          path('M 89,14 Q 97,11 102,18', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.7, strokeLinecap: 'round', opacity: 0.78 }, 'hb1'),
-          line(79, 25, 113, 10, { stroke: p.jewel, strokeWidth: 2.7, strokeLinecap: 'round' }, 'hb2'),
-          circle(113, 10, 2.5, { fill: p.accent, stroke: INK, strokeWidth: 1.3 }, 'hb4'),
-          path('M 54,36 C 50,52 53,68 58,76 C 60,72 64,74 70,75 L 88,75 C 94,76 99,79 102,74 C 104,64 103,44 98,32 C 91,18 61,18 54,36 Z', { fill: f, ...st }, 'hb5')
-        ]
-      case 'side_braid':
-        return [
-          path('M 52,36 C 48,54 51,74 56,82 L 98,84 C 104,72 106,48 100,32 C 92,18 59,18 52,36 Z', { fill: f, ...st }, 'hb0'),
-          path('M 93,60 C 104,64 107,75 102,83 C 107,89 106,98 99,103 C 94,100 91,92 94,85 C 89,78 90,67 93,60 Z', { fill: f, ...st }, 'hb1'),
-          path('M 94,69 Q 99,73 103,71 M 93,79 Q 98,83 103,81 M 94,89 Q 99,93 103,91', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.5, strokeLinecap: 'round' }, 'hb2'),
-          ellipse(99, 101, 4.4, 2.6, { fill: p.accent, stroke: INK, strokeWidth: 1.4, transform: 'rotate(-16 99 101)' }, 'hb3')
-        ]
-      case 'wolf_cut':
-        return [
-          path('M 52,36 C 47,48 45,62 49,73 Q 45,78 46,81 Q 51,83 54,82 Q 52,88 54,90 Q 60,87 63,84 L 91,86 Q 97,91 100,91 Q 102,86 102,83 Q 108,84 111,81 Q 108,75 105,72 C 110,60 108,42 100,30 C 92,16 58,17 52,36 Z', { fill: f, ...st }, 'hb0'),
-          path('M 53,68 Q 50,74 49,78 M 102,68 Q 106,74 107,78', { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.4, strokeLinecap: 'round' }, 'hb1')
-        ]
-      case 'shoulder_waves':
-        return [
-          path('M 51,36 C 45,54 46,74 52,88 C 56,92 63,91 68,88 L 88,88 C 96,92 105,91 108,82 C 111,68 108,48 101,32 C 93,17 59,17 51,36 Z', { fill: f, ...st }, 'hb0'),
-          path('M 51,58 Q 47,70 53,82 M 104,56 Q 109,68 103,82', { fill: 'none', stroke: p.hairShine, strokeWidth: 1.6, strokeLinecap: 'round', opacity: 0.65 }, 'hb1')
-        ]
-      case 'pixie_ahoge':
-      default:
-        return [
-          path('M 54,36 C 50,48 51,62 56,69 L 95,69 C 102,62 104,46 99,32 C 92,18 61,18 54,36 Z', { fill: f, ...st }, 'hb0'),
-          path('M 74,21 C 71,9 84,5 91,11 C 84,11 79,15 78,22 Z', { fill: p.hairHi, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'hb1')
-        ]
+// ── State -> Expression / Gaze / Mouth / Blush Table ────────────────────────
+
+const STATE_EXPR = {
+  thinking: { eyes: 'open', gaze: [1, -1], brow: 'curious', mouth: 'curious', blush: 'soft' },
+  writing: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'focused', blush: 'soft' },
+  reading: { eyes: 'open', gaze: [-1, 0], brow: 'curious', mouth: 'focused', blush: 'soft' },
+  searching: { eyes: 'open', gaze: [-1, -1], brow: 'focused', mouth: 'curious', blush: 'soft' },
+  running: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'cheerful', blush: 'soft' },
+  waiting_tool: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'sipping', blush: 'soft' },
+  coordinating: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'warm' },
+  reviewing: { eyes: 'squint', gaze: [-1, 0], brow: 'skeptical', mouth: 'reviewing', blush: 'soft' },
+  standby: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'soft' },
+  done: { eyes: 'happy', gaze: [0, 0], brow: 'triumphant', mouth: 'triumphant', blush: 'warm' },
+  blocked: { eyes: 'wide', gaze: [0, 0], brow: 'alert', mouth: 'surprised', blush: 'soft' }
+}
+
+// ── 1. Pixel Head, Face, Neck, Ear & Cheek Archetypes (x: 27..49, y: 16..39) ─
+
+function paintHeadBase(g, persona, pal, expr) {
+  const sk = persona.skin
+  const isSharp = persona.faceStyle === 'cool_sharp'
+  const isGentle = persona.faceStyle === 'cozy_gentle'
+  const blushCol = expr.blush === 'warm' ? sk.blushWarm : sk.blush
+
+  // Slender smooth pixel neck + warm teardrop chin cast shadow (x: 35..40, y: 35..40, ZERO spaces!)
+  const neckMap = {
+    o: sk.selOut,
+    p: sk.base,
+    s: sk.softShade,
+    d: sk.deepContour
+  }
+  drawSprite(
+    g,
+    35,
+    35,
+    [
+      'oddddo',
+      'osddso',
+      'osppso',
+      'opppso',
+      'opppso',
+      '.pppp.'
+    ],
+    neckMap
+  )
+
+  // Right ear (smooth 3/4 portrait ear x: 46..49, y: 24..28, ZERO spaces!)
+  drawSprite(
+    g,
+    46,
+    24,
+    [
+      'soo.',
+      'pdpo',
+      'pspo',
+      'pdpo',
+      'soo.'
+    ],
+    neckMap
+  )
+
+  // Sculpted VA-11 HALL-A / Coffee Talk smooth 3/4 anime face contour!
+  // Zero 1px jaggies; selective warm-plum outlines along soft jaw & chin!
+  const faceMap = {
+    O: CORE_INK.masterInk,
+    o: sk.selOut,
+    h: sk.highlight,
+    p: sk.base,
+    s: sk.softShade,
+    d: sk.deepContour
+  }
+  const faceRows = [
+    // x: 27..47 (21px wide), y: 16..35 (20px tall)
+    '...o s s s s s s s s s s s s s s o...',
+    '..o s p p p p p p p p p p p p p s o..',
+    '.o s p p p p p p p p p p p p p p s o.',
+    '.o p p p p p p p p p p p p p p p p o.',
+    '.o p p p p p p p p p p p p p p p p o.',
+    '.o p p p p p p p p p p p p p p p p o.',
+    '.o p p p p p p p p p p p p p p p p o.',
+    '.o p p p p p p p p p p p p p p p p o.',
+    '.o p p p p p p p p p p p p p p p s o.',
+    '.o p p p p p p p p p p p p p p p s o.',
+    '.o p p p p p p p p p p p p p p p s o.',
+    '.o p p p p p p p p p p p p p p p s o.',
+    '..o p p p p p p p p p p p p p p s o..',
+    '..o p h p p p p p p p p p p p p s o..',
+    '...o p p p p p p p p p p p p p s o...',
+    isGentle
+      ? '...o s p p p p p p p p p p p s s o...'
+      : '....o s p p p p p p p p p p p s o....',
+    '....o s p p p p p p p p p p s s o....',
+    '.....o s p p p p p p p p s s o.......',
+    isSharp
+      ? '......o o s p p p p s o o............'
+      : '......o o s p p p p p s o o..........',
+    isSharp
+      ? '........o o o o o o.................. '
+      : '........o o o o o o o................'
+  ].map(r => r.replace(/ /g, ''))
+
+  drawSprite(g, 27, 16, faceRows, faceMap)
+
+  // Delicate 3/4 anime nose pixel tick (2px subtle contour + 1px highlight)
+  setPx(g, 35, 28, sk.deepContour)
+  setPx(g, 36, 28, sk.softShade)
+  setPx(g, 35, 27, sk.highlight)
+
+  // Soft opaque warm rosy cheek ovals under both eyes (staggered 3px+2px, zero slate bleed!)
+  fillRect(g, 29, 29, 3, 1, blushCol)
+  fillRect(g, 30, 30, 2, 1, blushCol)
+  fillRect(g, 41, 29, 4, 1, blushCol)
+  fillRect(g, 42, 30, 2, 1, blushCol)
+  if (expr.blush === 'warm') {
+    setPx(g, 30, 29, sk.blushWarm)
+    setPx(g, 42, 29, sk.blushWarm)
+    setPx(g, 43, 29, sk.blushWarm)
+  }
+
+  // Face Archetype Signature Details (Opaque warm freckles for cozy_gentle, subtle beauty mark for cool_sharp!)
+  if (persona.faceStyle === 'cozy_gentle') {
+    setPx(g, 29, 29, sk.freckle)
+    setPx(g, 31, 30, sk.freckle)
+    setPx(g, 42, 30, sk.freckle)
+    setPx(g, 44, 29, sk.freckle)
+  } else if (persona.faceStyle === 'cool_sharp') {
+    // Classic subtle anime beauty mark mole below right outer eye!
+    setPx(g, 43, 31, sk.selOut)
+  }
+}
+
+// ── 2. 7x7 & 7x6 Jewel Pixel Eyes (4 Archetypes + 5 States + Translatable Iris!) ──
+
+function paintEyesOpenFrame(g, persona) {
+  const isSharp = persona.faceStyle === 'cool_sharp'
+  const isGentle = persona.faceStyle === 'cozy_gentle'
+  const em = {
+    O: CORE_INK.masterInk,
+    a: CORE_INK.softLineInk,
+    W: CORE_INK.sclera,
+    S: CORE_INK.scleraShade
+  }
+  // Left Eye (monitor side, 3/4 foreshortened x: 29..34, y: 22..28)
+  const leftFrame = isSharp
+    ? [
+        '.aOOOa',
+        'OSSSSO',
+        'OWWWWO',
+        '.WWWW.',
+        '.WWWW.',
+        '..aa..'
+      ]
+    : isGentle
+    ? [
+        '.aOOa.',
+        'OSSSSO',
+        'OWWWWO',
+        'WWWWWW',
+        '.WWWW.',
+        '..aa..'
+      ]
+    : [
+        '.aOOOa',
+        'OSSSSO',
+        'OWWWWO',
+        'WWWWWW',
+        'WWWWWW',
+        '.WWWW.',
+        '..aa..'
+      ]
+  // Right Eye (viewer side, lush 7x7 or 7x6 x: 38..45, y: 22..28)
+  const rightFrame = isSharp
+    ? [
+        '.aOOOOO.',
+        'OSSSSSOO',
+        'OWWWWWWO',
+        '.WWWWWW.',
+        '.WWWWW..',
+        '..aaa...'
+      ]
+    : isGentle
+    ? [
+        '.aOOOOa.',
+        'OSSSSSSO',
+        'OWWWWWWO',
+        'WWWWWWWO',
+        '.WWWWWW.',
+        '..aaa...'
+      ]
+    : [
+        '.aOOOOa.',
+        'OSSSSSOO',
+        'OWWWWWWO',
+        'WWWWWWWW',
+        'WWWWWWW.',
+        '.WWWWW..',
+        '..aaa...'
+      ]
+  const y0 = isSharp || isGentle ? 23 : 22
+  drawSprite(g, 29, y0, leftFrame, em)
+  drawSprite(g, 38, y0, rightFrame, em)
+}
+
+function paintIrisGroup(g, persona, pal, gaze = [0, 0]) {
+  const [gx, gy] = gaze
+  const isTall = persona.faceStyle === 'bright_anime' || persona.faceStyle === 'lively_wink'
+  const isSharp = persona.faceStyle === 'cool_sharp'
+  const isWink = persona.faceStyle === 'lively_wink'
+  const im = {
+    R: pal.eyeRim,
+    T: pal.eyeTop,
+    M: pal.eyeMid,
+    B: pal.eyeBot,
+    P: CORE_INK.pupilInk,
+    '1': CORE_INK.specPure,
+    '2': CORE_INK.specWarm,
+    '3': pal.jewelHi
+  }
+  // Balanced luminous 4px left iris (1x1 crisp catchlight + 1x1 warm lower twinkle -> symmetric jewel color!)
+  const leftIris = isTall
+    ? [
+        'R T T R',
+        'T 1 P T',
+        'T M P M',
+        'M B B 2',
+        '. B B .'
+      ]
+    : [
+        'R T T R',
+        'T 1 P T',
+        'M P M 2',
+        '. B B .'
+      ]
+  // Lush 6px viewer-side jewel iris (clean interior, 2x2 glossy catchlight + lower pastel crescent!)
+  const rightIris = isSharp
+    ? [
+        '. R T T R .',
+        'T 1 1 P T T',
+        'M M P M M M',
+        '. B B B 2 .'
+      ]
+    : isWink
+    ? [
+        '. R T T R .',
+        'T 1 1 P T T',
+        'T 1 1 P M M',
+        'M 3 B B 2 M',
+        '. B B B B .'
+      ]
+    : isTall
+    ? [
+        '. R T T R .',
+        'T 1 1 P T T',
+        'T 1 1 P M M',
+        'M M B B 2 M',
+        '. B B B B .'
+      ]
+    : [
+        '. R T T R .',
+        'T 1 1 P T T',
+        'M 1 1 P M M',
+        '. B B B 2 .'
+      ]
+  const y0 = isTall ? 23 : 24
+  drawSprite(g, 30 + gx, y0 + gy, leftIris.map(r => r.replace(/ /g, '')), im)
+  drawSprite(g, 39 + gx, y0 + gy, rightIris.map(r => r.replace(/ /g, '')), im)
+}
+
+function paintEyesBlink(g, persona) {
+  const sk = persona.skin
+  const bm = { b: sk.base, O: CORE_INK.masterInk, a: CORE_INK.softLineInk }
+  // Clean skin veil over eye boxes + serene curved closed eyelash arc!
+  fillRect(g, 29, 22, 6, 7, sk.base)
+  fillRect(g, 38, 22, 8, 7, sk.base)
+  drawSprite(g, 29, 26, ['O....O', '.OOOO.'], bm)
+  drawSprite(g, 38, 26, ['O.....OO', '.OOOOO..'], bm)
+}
+
+function paintEyesHappy(g, persona, pal, isDone) {
+  const sk = persona.skin
+  const hm = { O: CORE_INK.masterInk, g: WORKSTATION_SURFACE.goldBright, j: pal.jewelHi }
+  fillRect(g, 29, 22, 6, 7, sk.base)
+  fillRect(g, 38, 22, 8, 7, sk.base)
+  // Joyful ^_^ curved smiling crescent pixel eyes!
+  drawSprite(g, 29, 24, ['..OO..', '.O..O.', 'O....O'], hm)
+  drawSprite(g, 38, 24, ['..OOO..', '.O...O.', 'O.....O'], hm)
+  if (isDone) {
+    setPx(g, 46, 23, WORKSTATION_SURFACE.goldBright)
+    setPx(g, 45, 22, pal.jewelHi)
+  }
+}
+
+function paintEyesSquint(g, persona, pal) {
+  const sk = persona.skin
+  const sm = {
+    O: CORE_INK.masterInk,
+    W: CORE_INK.sclera,
+    T: pal.eyeTop,
+    M: pal.eyeMid,
+    B: pal.eyeBot,
+    P: CORE_INK.pupilInk,
+    '1': CORE_INK.specPure
+  }
+  fillRect(g, 29, 22, 6, 7, sk.base)
+  fillRect(g, 38, 22, 8, 7, sk.base)
+  // Sleek analytical narrowed half-lids with bright focused jewel glint!
+  drawSprite(g, 29, 24, ['OOOOOO', 'W1PBTW', '.WBBW.'], sm)
+  drawSprite(g, 38, 24, ['OOOOOOO.', 'WW1PBMWO', '.WWBBW..'], sm)
+}
+
+function paintEyesWide(g, persona, pal) {
+  const sk = persona.skin
+  const wm = {
+    O: CORE_INK.masterInk,
+    a: CORE_INK.softLineInk,
+    W: CORE_INK.sclera,
+    R: pal.eyeRim,
+    M: pal.eyeMid,
+    B: pal.eyeBot,
+    P: CORE_INK.pupilInk,
+    '1': CORE_INK.specPure
+  }
+  fillRect(g, 29, 22, 6, 7, sk.base)
+  fillRect(g, 38, 22, 8, 7, sk.base)
+  // Expressive rounded panicked anime ovals (soft corners, zero square sockets!)
+  drawSprite(
+    g,
+    29,
+    21,
+    [
+      '..OO..',
+      '.OWWO.',
+      'OW1PWO',
+      'OWMPWO',
+      'OWBBWO',
+      '.OWWO.',
+      '..aa..'
+    ],
+    wm
+  )
+  drawSprite(
+    g,
+    38,
+    21,
+    [
+      '..OOO..',
+      '.OWWWO.',
+      'OWW1PWO',
+      'OWWMPWO',
+      'OWWBBWO',
+      '.OWWWO.',
+      '..aaa..'
+    ],
+    wm
+  )
+}
+
+// ── 3. Reactive Pixel Eyebrows & Mouths ─────────────────────────────────────
+
+function paintEyebrows(g, persona, browKind) {
+  const c = persona.hair.deepShadow
+  const m = { c }
+  let bL = ['..ccc.', 'cc....']
+  let bR = ['.ccc..', '....cc']
+  if (browKind === 'focused') {
+    bL = ['ccc...', '...cc.']
+    bR = ['...ccc', '.cc...']
+  } else if (browKind === 'curious') {
+    bL = ['.ccc..', 'c...c.']
+    bR = ['..ccc.', 'c....c']
+  } else if (browKind === 'triumphant') {
+    bL = ['.ccc..', 'c...c.']
+    bR = ['..ccc.', '.c...c']
+  } else if (browKind === 'skeptical') {
+    bL = ['......', 'ccccc.']
+    bR = ['..cccc', 'cc....']
+  } else if (browKind === 'alert') {
+    bL = ['...cc.', 'ccc...']
+    bR = ['.cc...', '...ccc']
+  }
+  const yOff = persona.faceStyle === 'lively_wink' ? 19 : 20
+  drawSprite(g, 29, yOff, bL, m)
+  drawSprite(g, 39, yOff, bR, m)
+}
+
+function paintMouth(g, mouthKind) {
+  const m = {
+    L: CORE_INK.mouthLine,
+    I: CORE_INK.mouthInner,
+    T: CORE_INK.mouthTongue,
+    W: CORE_INK.specPure
+  }
+  switch (mouthKind) {
+    case 'triumphant':
+      // Compact beaming cute anime smile with subtle tooth highlight & warm rosy tongue!
+      drawSprite(g, 35, 31, ['LWWL', 'LTTL', '.LL.'], m)
+      break
+    case 'cheerful':
+      drawSprite(g, 34, 31, ['L...L', '.LLL.'], m)
+      break
+    case 'curious':
+      drawSprite(g, 35, 31, ['.LL.', 'L..L'], m)
+      break
+    case 'sipping':
+      drawSprite(g, 36, 31, ['LL', 'TT'], m)
+      break
+    case 'surprised':
+      drawSprite(g, 35, 31, ['.L.', 'LIL', '.L.'], m)
+      break
+    case 'reviewing':
+      drawSprite(g, 35, 31, ['...L', 'LLL.'], m)
+      break
+    case 'focused':
+    default:
+      drawSprite(g, 35, 31, ['LLL'], m)
+      break
+  }
+}
+
+// ── 4. 10 True Pixel Hairstyles (Back + Front + Pixel Crown Shine Bands!) ──
+
+function hairColorMap(persona, pal) {
+  const hr = persona.hair
+  return {
+    o: hr.selOut,
+    D: hr.deepShadow,
+    d: hr.shadow,
+    b: hr.base,
+    h: hr.highlight,
+    S: hr.shineBand,
+    a: pal.accent,
+    A: pal.accentHi,
+    j: pal.jewel,
+    O: CORE_INK.masterInk
+  }
+}
+
+function paintHairBack(g, persona, pal) {
+  const hm = hairColorMap(persona, pal)
+  const st = persona.hairstyle
+
+  // Universal lush back skull volume (x: 25..51, y: 11..36)
+  for (let y = 12; y <= 35; y++) {
+    const pad = y < 16 ? 16 - y : y > 31 ? y - 31 : 0
+    const xL = 25 + pad
+    const xR = 51 - pad
+    setPx(g, xL, y, hm.o)
+    setPx(g, xR, y, hm.o)
+    for (let x = xL + 1; x < xR; x++) {
+      setPx(g, x, y, y > 30 ? hm.D : y > 24 ? hm.d : hm.b)
     }
   }
 
-  // Silky curved Bezier anime bangs (NO sharp zigzag L teeth!) + face-hugging side-locks
-  const renderHairFront = (style, p, ids, lod) => {
-    const f = `url(#${ids.hair})`
-    const st = { stroke: INK, strokeWidth: 1.85, strokeLinejoin: 'round', strokeLinecap: 'round' }
-    const elems = [
-      // Soft delicate forehead bangs cast shadow
-      path('M 57,36 Q 75,42 93,36 L 92,41 Q 75,45 57,41 Z', { fill: SKIN_SHADE, opacity: 0.55 }, 'hf-sh')
-    ]
+  if (st === 'hime_cut') {
+    // Sleek long straight princess curtain behind shoulders (x: 24..53, y: 20..49)
+    for (let y = 20; y <= 49; y++) {
+      setPx(g, 24, y, hm.o)
+      setPx(g, 53, y, hm.o)
+      for (let x = 25; x <= 52; x++) {
+        setPx(g, x, y, x <= 26 || x >= 51 ? hm.d : y >= 40 ? hm.D : hm.b)
+      }
+      if (y >= 32 && y <= 45) {
+        setPx(g, 26, y, hm.b)
+        setPx(g, 51, y, hm.h)
+      }
+    }
+  } else if (st === 'half_up_ribbon') {
+    // Cascading soft waves behind torso + half-up ribbon bow on upper-right!
+    for (let y = 24; y <= 49; y++) {
+      const wave = ((y >> 2) & 1) ? 1 : 0
+      const xL = 24 + wave
+      const xR = 53 - wave
+      setPx(g, xL, y, hm.o)
+      setPx(g, xR, y, hm.o)
+      for (let x = xL + 1; x < xR; x++) {
+        setPx(g, x, y, y > 40 ? hm.D : x > 49 ? hm.h : hm.b)
+      }
+    }
+    drawSprite(
+      g,
+      47,
+      11,
+      [
+        '..OO..',
+        '.OAAO.',
+        'OAaaAO',
+        'OajaaO',
+        '.OaaO.',
+        '..OaaO',
+        '...OaO'
+      ],
+      hm
+    )
+  } else if (st === 'high_ponytail') {
+    // Dramatic high sweeping pixel ponytail arcing down right (x: 49..61, y: 12..47)!
+    drawSprite(
+      g,
+      47,
+      11,
+      [
+        '...oooo....',
+        '..ohhhho...',
+        '.OahSSbbo..',
+        'OajabShbbo.',
+        '.Oaaobhbbo.',
+        '..OO.obbbho',
+        '.....obbbho',
+        '.....obbbho',
+        '.....odbbho',
+        '.....odbbho',
+        '.....odbbbo',
+        '.....oddbbo',
+        '....ooddbbo',
+        '....odddbbo',
+        '....odddbo.',
+        '....oDddbo.',
+        '...ooDdbo..',
+        '...oDDbo...',
+        '...oDdo....',
+        '..ooDo.....',
+        '..ooo......'
+      ],
+      hm
+    )
+  } else if (st === 'twin_tails') {
+    // Left twin-tail (x: 21..27, y: 17..48) + Right bouncy twin-tail (x: 49..60, y: 16..48) + glowing ties!
+    drawSprite(
+      g,
+      21,
+      16,
+      [
+        '...OO..',
+        '..OaaO.',
+        '.obhbo.',
+        'obShbo.',
+        'obbddo.',
+        'obbddo.',
+        'obbddo.',
+        'obbddo.',
+        'obbddo.',
+        'odbddo.',
+        'odbddo.',
+        'oDbddo.',
+        'oDbddo.',
+        '.oDddo.',
+        '.oDdo..',
+        '..ooo..'
+      ],
+      hm
+    )
+    drawSprite(
+      g,
+      49,
+      15,
+      [
+        '.OO.......',
+        'OajO......',
+        'OaaOo.....',
+        '.OOobbo...',
+        '...obhbo..',
+        '...obShbo.',
+        '...obbhhbo',
+        '...obbShbo',
+        '...obbbhbo',
+        '...obbbhbo',
+        '...odbbbbo',
+        '...odbbbbo',
+        '...odddbbo',
+        '...oDddbbo',
+        '...oDddbo.',
+        '...oDDdbo.',
+        '..ooDDbo..',
+        '..oDDoo...',
+        '..ooo.....'
+      ],
+      hm
+    )
+  } else if (st === 'studio_bun') {
+    // Plump high messy studio bun at top-right (x: 41..54, y: 4..15) pierced by gleaming stylus!
+    drawSprite(
+      g,
+      40,
+      4,
+      [
+        '....ooooo...O..',
+        '..oohhhhho.OjO.',
+        '.ohSSbbbhhOjO..',
+        '.ohbbbbbhhjO...',
+        'obbbbbbddjO....',
+        'obbbdddddO.....',
+        'ojbdddddo......',
+        'jOoooooo.......'
+      ],
+      hm
+    )
+    // Soft nape hair wisps
+    drawSprite(g, 24, 33, ['oo.', 'obo', '.oo'], hm)
+    drawSprite(g, 49, 33, ['.oo', 'obo', 'oo.'], hm)
+  } else if (st === 'side_braid') {
+    // Soft back hair + diagonal woven pixel braid resting down right shoulder (x: 46..54, y: 29..50)!
+    for (let y = 26; y <= 42; y++) {
+      setPx(g, 25, y, hm.o)
+      setPx(g, 51, y, hm.o)
+      for (let x = 26; x <= 50; x++) setPx(g, x, y, hm.d)
+    }
+    // Clean 2x2 interlocking woven pixel braid resting down right shoulder (x: 46..53, y: 29..46)!
+    drawSprite(
+      g,
+      46,
+      29,
+      [
+        '.ooooo.',
+        'ohhbddo',
+        'obbhbdo',
+        'oddbhhO'.replace('O', 'o'),
+        'odbhhbo',
+        'ohhbddo',
+        'obbhbdo',
+        'oddbhhO'.replace('O', 'o'),
+        'odbhhbo',
+        'ohhbddo',
+        '.OaaaO.',
+        '..OajO.',
+        '.OaooaO',
+        '..obbo.',
+        '...oo..'
+      ],
+      hm
+    )
+  } else if (st === 'wolf_cut') {
+    // Shaggy fluffy wolf-cut with outward-flicking pixel tips around shoulders!
+    drawSprite(
+      g,
+      22,
+      29,
+      [
+        '...ooo',
+        '..obbo',
+        '.obdbo',
+        'obddo.',
+        '.ooDo.',
+        '..obbo',
+        '.obdo.',
+        '..oo..'
+      ],
+      hm
+    )
+    drawSprite(
+      g,
+      49,
+      29,
+      [
+        'ooo...',
+        'obbo..',
+        'obhbo.',
+        '.obhbo',
+        '.odboo',
+        'obhbo.',
+        '.odbo.',
+        '..oo..'
+      ],
+      hm
+    )
+    for (let y = 33; y <= 44; y++) {
+      fillRect(g, 26, y, 25, 1, hm.D)
+    }
+  } else if (st === 'shoulder_waves') {
+    // Lush S-curved collar-bone waves (x: 23..54, y: 22..46)
+    for (let y = 22; y <= 46; y++) {
+      const sway = Math.round(Math.sin((y - 22) * 0.45) * 1.4)
+      const xL = 24 + sway
+      const xR = 52 + sway
+      setPx(g, xL, y, hm.o)
+      setPx(g, xR, y, hm.o)
+      for (let x = xL + 1; x < xR; x++) {
+        setPx(g, x, y, x >= xR - 2 ? hm.h : x <= xL + 2 ? hm.b : y > 38 ? hm.D : hm.d)
+      }
+    }
+  } else if (st === 'wavy_bob') {
+    // Chic tucked chin-length rounded bob (x: 24..53, y: 20..40)
+    for (let y = 20; y <= 39; y++) {
+      const curve = y > 34 ? y - 34 : 0
+      const xL = 24 + curve
+      const xR = 52 - curve
+      setPx(g, xL, y, hm.o)
+      setPx(g, xR, y, hm.o)
+      for (let x = xL + 1; x < xR; x++) {
+        setPx(g, x, y, x >= xR - 2 ? hm.h : y > 35 ? hm.D : hm.b)
+      }
+    }
+  } else if (st === 'pixie_ahoge') {
+    // Signature bouncy curved pixel ahoge cowlick rising cleanly into y: 4..11!
+    drawSprite(
+      g,
+      36,
+      4,
+      [
+        '....oooo.',
+        '..oohhhho',
+        '.ohSShoo.',
+        '.ohho....',
+        'obho.....',
+        'obbo.....',
+        '.oo......'
+      ],
+      hm
+    )
+  }
+}
 
-    if (style === 'hime_cut') {
-      // Silky gently parted princess bangs + graceful face-hugging squared hime sidelocks
-      elems.push(
-        path(
-          'M 53,42 C 53,23 68,17 82,18 C 96,19 102,30 100,44 C 96,42 93,39 90,34 C 88,39 85,42 81,42 C 80,38 78,35 76,32 C 74,37 71,42 66,42 C 64,38 62,36 60,34 C 58,38 56,41 53,42 Z',
-          { fill: f, ...st },
-          'hf0'
-        ),
-        path('M 53,36 C 51,50 51.5,64 53.5,72 L 58.2,72 C 56.8,62 56.5,50 57.5,38 Z', { fill: f, ...st }, 'hf1'),
-        path('M 91.5,38 C 93.2,51 92.8,64 90.8,73.5 L 97.2,73.5 C 99.5,63 99.8,49 97.8,36 Z', { fill: f, ...st }, 'hf2')
-      )
-    } else if (style === 'wolf_cut') {
-      // Airy feathered curved wolf-bangs + wispy inward cheek flicks
-      elems.push(
-        path(
-          'M 52,43 C 52,23 67,17 82,18 C 96,19 103,31 100,45 C 96,42 93,38 91,34 C 90,39 88,43 85,44 C 84,39 82,35 79,32 C 78,38 75,43 71,44 C 70,39 68,36 65,33 C 64,38 61,42 57,42 C 56,39 54,38 52,43 Z',
-          { fill: f, ...st },
-          'hf0'
-        ),
-        path('M 53.5,38 C 50,51 51,63 56.5,70 C 55.2,60 55.2,50 57.5,40 Z', { fill: f, ...st }, 'hf1'),
-        path('M 92,39 C 94.5,51 92.5,64 87.5,72.5 C 95.5,67.5 99.5,55 98,38 Z', { fill: f, ...st }, 'hf2')
-      )
-    } else if (style === 'wavy_bob' || style === 'shoulder_waves') {
-      // Light, airy side-parted curved swoop bangs (never heavy/helmet-like!)
-      elems.push(
-        path(
-          'M 53,41 C 53,23 67,17 82,18 C 96,19 103,30 100,44 C 95,38 90,33 83,32 C 80,37 76,41 70,42 C 69,38 68,35 66,33 C 63,37 59,41 53,41 Z',
-          { fill: f, ...st },
-          'hf0'
-        ),
-        path('M 53.5,38 C 50.5,51 51.5,64 57.0,71.5 C 55.8,61 55.5,50 57.5,40 Z', { fill: f, ...st }, 'hf1'),
-        path('M 91.5,38 C 93.8,51 92.2,64 87.0,72.5 C 95.2,67.5 99.2,55 98,38 Z', { fill: f, ...st }, 'hf2')
-      )
-    } else if (style === 'pixie_ahoge') {
-      // Sporty curved feathered pixie bangs
-      elems.push(
-        path(
-          'M 53,41 C 54,23 68,17 82,18 C 96,19 102,30 99,43 C 95,39 91,35 87,33 C 85,38 82,41 78,42 C 77,37 75,34 72,32 C 70,37 66,41 61,41 C 59,38 56,37 53,41 Z',
-          { fill: f, ...st },
-          'hf0'
-        ),
-        path('M 92,39 C 94,48 93,57 90,63 C 96,59 99,50 98,39 Z', { fill: f, ...st }, 'hf1')
-      )
+function paintHairFront(g, persona, pal) {
+  const hm = hairColorMap(persona, pal)
+  const sk = persona.skin
+  const st = persona.hairstyle
+
+  // Subtle forehead cast shadow directly beneath bangs (1-2px)
+  fillRect(g, 29, 19, 18, 1, sk.softShade)
+
+  // Lush rounded crown dome + broken anime double-chevron pixel angel-ring shine!
+  // x: 25..51, y: 10..17
+  const crownRows = [
+    '......ooooooooooooooo......',
+    '....oohhhhhhhhhhhhhhhoo....',
+    '...ohhhbbbbbbbbbbbbbhhho...',
+    '..ohbbSSShhSSSSShhSSSbbho..',
+    '..obbhbbbSSbbbbbSSbbbhhbo..',
+    '.obbbbbbbbbbbbbbbbbbbbbbbo.',
+    '.obbbbbbbbbbbbbbbbbbbbbbbo.',
+    '.odbbbbbbbbbbbbbbbbbbbbddo.'
+  ]
+  drawSprite(g, 25, 10, crownRows, hm)
+
+  // Hair-style specific curved pixel bangs (organic staggered 2-3px locks, NEVER sawtooth!)
+  if (st === 'hime_cut') {
+    // Silky blunt princess fringe + squared cheek-hugging hime locks!
+    drawSprite(
+      g,
+      26,
+      17,
+      [
+        'obbbbdbbbbbdbbbbbbdbbbbo',
+        'obbb.dbbbb.dbbbbb.dbbbbo',
+        'obb..oobb..oobbb..oobbbo'
+      ],
+      hm
+    )
+    // Left & right crisp squared hime cheek locks
+    for (let y = 18; y <= 36; y++) {
+      setPx(g, 25, y, hm.o)
+      setPx(g, 26, y, hm.b)
+      setPx(g, 27, y, hm.d)
+      setPx(g, 28, y, hm.o)
+      setPx(g, 46, y, hm.o)
+      setPx(g, 47, y, hm.b)
+      setPx(g, 48, y, hm.h)
+      setPx(g, 49, y, hm.b)
+      setPx(g, 50, y, hm.o)
+    }
+    fillRect(g, 25, 36, 4, 1, hm.o)
+    fillRect(g, 46, 36, 5, 1, hm.o)
+  } else if (st === 'wavy_bob' || st === 'shoulder_waves') {
+    // Airy side-swept anime part bangs + graceful curved cheek locks
+    drawSprite(
+      g,
+      26,
+      17,
+      [
+        'obbbhbbbbbbbbbhbbbbbbbbo',
+        'obbb..bbbbhbb..hbbbbbbbo',
+        'obb....oo..bb....ooobbbo',
+        'ob.........o.........obo'
+      ],
+      hm
+    )
+    drawSprite(g, 25, 20, ['obbo', 'obbo', 'obdo', 'obdo', '.odo', '.odo', '..oo'], hm)
+    drawSprite(g, 46, 20, ['obho', 'obho', 'obho', 'obbo', 'obbo', 'odbo', '.odo', '..oo'], hm)
+  } else if (st === 'wolf_cut' || st === 'pixie_ahoge') {
+    // Dynamic wispy feathered bangs framing brows
+    drawSprite(
+      g,
+      26,
+      17,
+      [
+        'obbhbbhbbhbbhbbhbbhbbbbo',
+        'obb.bb.bb..bb.bb.bb.bbbo',
+        'ob..o..b....b..o..b..bbo',
+        'o......o....o.....o...oo'
+      ],
+      hm
+    )
+    if (st === 'wolf_cut') {
+      drawSprite(g, 25, 20, ['obbo', 'obdo', 'obdo', '.obo', '.odo', '..oo'], hm)
+      drawSprite(g, 46, 20, ['obho', 'obho', 'obbo', 'obbo', 'odbo', '.oo.'], hm)
     } else {
-      // Classic lush anime curved locks + gentle center wisp + soft face-hugging side-locks
-      elems.push(
-        path(
-          'M 53,42 C 53,23 68,17 82,18 C 96,19 103,30 100,45 C 96,40 93,36 89,33 C 88,38 85,42 81,43 C 80,38 78,35 75,32 C 74,38 71,43 66,43 C 65,38 63,36 60,34 C 58,38 56,41 53,42 Z',
-          { fill: f, ...st },
-          'hf0'
-        ),
-        path('M 53.5,38 C 50.5,51 51.5,64 57.0,72 C 56.0,61 55.8,50 57.8,40 Z', { fill: f, ...st }, 'hf1'),
-        path('M 91.5,38 C 93.8,52 92.2,65 87.2,73 C 95.5,68 99.5,55 98,38 Z', { fill: f, ...st }, 'hf2')
-      )
+      drawSprite(g, 46, 20, ['obho', 'obbo', 'odbo', '.oo.'], hm)
     }
-
-    // Lush Angel-Ring Cel Hair-Shine Halo across crown!
-    elems.push(
-      path('M 60,28 Q 70,23.5 78,26.8 Q 70,28.8 61,30.8 Z', { fill: p.hairShine }, 'hf-sh1'),
-      path('M 81,26.8 Q 89,25.5 95,29.8 Q 88,30.8 82,29.6 Z', { fill: p.hairShine, opacity: 0.85 }, 'hf-sh2')
-    )
-    if (lod === 'studio') {
-      elems.push(
-        path('M 66,23.5 Q 77,20.5 88,23.8', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.1, strokeLinecap: 'round', opacity: 0.62 }, 'hf-sh3'),
-        path('M 67,33 Q 66,37 66,41 M 80,33 Q 81,37 81,41', { fill: 'none', stroke: p.hairDeep, strokeWidth: 0.8, opacity: 0.42 }, 'hf-st1')
-      )
-    }
-    return elems
-  }
-
-  // ── 10 Distinct Stylish Studio Wardrobes (x: 50..104, y: 74..100) ────────
-
-  const renderWardrobe = (wardrobe, p, lod) => {
-    const st = { stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round', strokeLinecap: 'round' }
-    const baseTorso = 'M 52,99 C 52,85 57,78 67,75 L 86,75 C 96,78 102,86 103,99 Z'
-    switch (wardrobe) {
-      case 'coord_blazer':
-        return [
-          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
-          path('M 68,75 L 75,93 L 84,75 Z', { fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.4 }, 'w1'),
-          path('M 67,75 L 61,83 L 66,85 L 74,95 L 68,75 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.4 }, 'w2'),
-          path('M 85,75 L 92,83 L 86,85 L 76,95 L 85,75 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.4 }, 'w3'),
-          path('M 73,77 L 78,77 L 77,81 L 79,92 L 75,95 L 72,92 L 74,81 Z', { fill: p.accent, stroke: INK, strokeWidth: 1.3 }, 'w4'),
-          circle(88, 86, 2.0, { fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'w5')
-        ]
-      case 'cyber_hoodie':
-        return [
-          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
-          path('M 61,76 C 64,71 89,71 93,76 C 95,82 87,86 76,86 C 65,86 58,82 61,76 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.7 }, 'w1'),
-          path('M 66,77 Q 76,82 86,77', { fill: 'none', stroke: p.outfitDeep, strokeWidth: 1.5, strokeLinecap: 'round' }, 'w2'),
-          path('M 58,84 L 56,98 M 96,84 L 98,98', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.7, strokeLinecap: 'round' }, 'w3'),
-          path('M 71,84 L 70,94 M 81,84 L 82,94', { fill: 'none', stroke: SHIRT_WHITE, strokeWidth: 1.6, strokeLinecap: 'round' }, 'w4'),
-          circle(70, 94.5, 1.4, { fill: p.accent }, 'w5'),
-          circle(82, 94.5, 1.4, { fill: p.accent }, 'w6')
-        ]
-      case 'cozy_cardigan':
-        return [
-          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
-          path('M 67,75 L 75,97 L 85,75 Z', { fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.4 }, 'w1'),
-          path('M 65,75 L 71,82 L 75,78 L 80,82 L 86,75 Z', { fill: SHIRT_SHADE, stroke: INK, strokeWidth: 1.2 }, 'w2'),
-          path('M 71,82 L 75,85 L 79,82 L 78,87 L 75,85 L 72,87 Z', { fill: p.accent, stroke: INK, strokeWidth: 1.1 }, 'w3'),
-          circle(75, 84, 1.8, { fill: p.jewel, stroke: INK, strokeWidth: 0.9 }, 'w4'),
-          ...(lod !== 'micro'
-            ? [path('M 64,78 L 72,97 M 87,78 L 79,97', { fill: 'none', stroke: p.outfitLo, strokeWidth: 2.0 }, 'w5')]
-            : [])
-        ]
-      case 'street_bomber':
-        return [
-          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
-          path('M 52,99 C 52,85 57,78 65,76 L 62,99 Z', { fill: p.outfitDeep, stroke: INK, strokeWidth: 1.6 }, 'w1'),
-          path('M 103,99 C 102,86 96,78 88,76 L 92,99 Z', { fill: p.outfitDeep, stroke: INK, strokeWidth: 1.6 }, 'w2'),
-          path('M 65,75 Q 76,82 87,75 L 87,80 Q 76,86 65,80 Z', { fill: p.outfitLo, stroke: INK, strokeWidth: 1.5 }, 'w3'),
-          path('M 67,77 Q 76,82 85,77', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.3 }, 'w4'),
-          line(76, 82, 76, 98, { stroke: p.jewel, strokeWidth: 1.8 }, 'w5')
-        ]
-      case 'lab_turtleneck':
-        return [
-          path(baseTorso, { fill: SHIRT_WHITE, ...st }, 'w0'),
-          path('M 68,73 L 84,73 L 85,98 L 67,98 Z', { fill: p.outfitDeep, stroke: INK, strokeWidth: 1.5 }, 'w1'),
-          path('M 67,75 L 60,84 L 66,87 L 69,98 L 68,75 Z', { fill: SHIRT_SHADE, stroke: INK, strokeWidth: 1.4 }, 'w2'),
-          path('M 85,75 L 92,84 L 86,87 L 84,98 L 85,75 Z', { fill: SHIRT_SHADE, stroke: INK, strokeWidth: 1.4 }, 'w3'),
-          rect(86, 89, 8, 6, { rx: 1, fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.1 }, 'w4'),
-          line(89, 87, 89, 92, { stroke: p.accent, strokeWidth: 2.0, strokeLinecap: 'round' }, 'w5')
-        ]
-      case 'knit_beret_sweater':
-        return [
-          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
-          path('M 64,76 Q 76,84 88,76 C 91,82 85,87 76,87 C 67,87 61,82 64,76 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.5 }, 'w1'),
-          path('M 66,85 Q 76,89 86,85', { fill: 'none', stroke: p.jewel, strokeWidth: 1.8, strokeLinecap: 'round' }, 'w2'),
-          ...(lod !== 'micro'
-            ? [path('M 62,91 Q 76,95 92,91', { fill: 'none', stroke: p.outfitLo, strokeWidth: 1.4, strokeDasharray: '3 3' }, 'w3')]
-            : [])
-        ]
-      case 'ops_tech_vest':
-        return [
-          path(baseTorso, { fill: p.accent, ...st }, 'w0'),
-          path('M 62,76 L 92,76 L 94,99 L 60,99 Z', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.8 }, 'w1'),
-          path('M 67,76 L 67,98 M 87,76 L 87,98', { fill: 'none', stroke: p.outfitHi, strokeWidth: 2.2 }, 'w2'),
-          rect(64.5, 84, 5, 4, { rx: 1, fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'w3'),
-          rect(84.5, 84, 5, 4, { rx: 1, fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'w4'),
-          line(77, 78, 77, 98, { stroke: BEZEL_RIM, strokeWidth: 1.2 }, 'w5')
-        ]
-      case 'studio_tee_phones':
-        return [
-          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
-          path('M 68,75 Q 76,82 84,75', { fill: SKIN_SHADE, stroke: INK, strokeWidth: 1.5 }, 'w1'),
-          rect(66, 89, 20, 4, { rx: 2, fill: p.accent, opacity: 0.85 }, 'w2'),
-          path('M 64,77 C 64,87 88,87 88,77', { fill: 'none', stroke: BEZEL_DARK, strokeWidth: 3.4, strokeLinecap: 'round' }, 'w3'),
-          ellipse(63.5, 82.5, 4.2, 5.2, { fill: p.accent, stroke: INK, strokeWidth: 1.5, transform: 'rotate(-16 63.5 82.5)' }, 'w4'),
-          ellipse(88.5, 82.5, 4.2, 5.2, { fill: p.accent, stroke: INK, strokeWidth: 1.5, transform: 'rotate(16 88.5 82.5)' }, 'w5'),
-          circle(63.5, 82.5, 1.8, { fill: p.jewel }, 'w6'),
-          circle(88.5, 82.5, 1.8, { fill: p.jewel }, 'w7')
-        ]
-      case 'rolled_vest_shirt':
-        return [
-          path(baseTorso, { fill: SHIRT_WHITE, ...st }, 'w0'),
-          path('M 63,76 L 91,76 L 93,99 L 61,99 Z', { fill: p.outfit, stroke: INK, strokeWidth: 1.7 }, 'w1'),
-          path('M 68,75 L 76,88 L 84,75 Z', { fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.4 }, 'w2'),
-          circle(76, 91, 1.5, { fill: p.jewel, stroke: INK, strokeWidth: 0.8 }, 'w3'),
-          circle(76, 96, 1.5, { fill: p.jewel, stroke: INK, strokeWidth: 0.8 }, 'w4'),
-          path('M 64,77 L 76,88 L 88,77', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.3 }, 'w5')
-        ]
-      case 'tactical_trench':
-      default:
-        return [
-          path(baseTorso, { fill: p.outfit, ...st }, 'w0'),
-          path('M 69,74 L 83,74 L 83,84 L 69,84 Z', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.4 }, 'w1'),
-          path('M 60,79 L 67,72 L 73,86 L 61,88 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.6 }, 'w2'),
-          path('M 94,79 L 85,72 L 80,86 L 93,88 Z', { fill: p.outfitHi, stroke: INK, strokeWidth: 1.6 }, 'w3'),
-          line(56, 81, 63, 78, { stroke: p.jewel, strokeWidth: 2.2, strokeLinecap: 'round' }, 'w4'),
-          line(98, 81, 90, 78, { stroke: p.jewel, strokeWidth: 2.2, strokeLinecap: 'round' }, 'w5'),
-          circle(72, 92, 1.6, { fill: p.jewel, stroke: INK, strokeWidth: 0.9 }, 'w6'),
-          circle(81, 92, 1.6, { fill: p.jewel, stroke: INK, strokeWidth: 0.9 }, 'w7')
-        ]
-    }
-  }
-
-  // ── 26 Role Signature Accessories (refined delicate glasses & props) ────
-
-  const renderAccessory = (acc, p) => {
-    const st = { stroke: INK, strokeWidth: 1.5, strokeLinejoin: 'round', strokeLinecap: 'round' }
-    const glassesFrames = (shape = 'thin') => {
-      if (shape === 'round') {
-        return [
-          circle(61.5, 50.2, 6.4, { fill: 'rgba(220,246,255,0.12)', stroke: p.jewel, strokeWidth: 1.25 }, 'ga0'),
-          circle(80.0, 50.2, 7.0, { fill: 'rgba(220,246,255,0.12)', stroke: p.jewel, strokeWidth: 1.25 }, 'ga1'),
-          line(67.9, 49.6, 73.0, 49.6, { stroke: p.jewel, strokeWidth: 1.25 }, 'ga2'),
-          line(87.0, 49.0, 93.2, 48.0, { stroke: p.jewel, strokeWidth: 1.1 }, 'ga3'),
-          path('M 76.2,46.0 L 78.6,44.8', { stroke: WHITE, strokeWidth: 0.9, opacity: 0.55, strokeLinecap: 'round' }, 'ga4')
-        ]
-      }
-      if (shape === 'cat') {
-        return [
-          path('M 54.4,45.8 L 67.0,47.0 L 66.0,54.6 Q 60.5,56.5 55.4,54.0 Z', { fill: 'rgba(255,214,228,0.12)', stroke: p.accent, strokeWidth: 1.45 }, 'ga0'),
-          path('M 73.4,47.0 L 88.4,45.2 L 86.4,54.6 Q 80.2,56.8 74.2,54.4 Z', { fill: 'rgba(255,214,228,0.12)', stroke: p.accent, strokeWidth: 1.45 }, 'ga1'),
-          line(67.0, 48.4, 73.4, 48.4, { stroke: p.accent, strokeWidth: 1.4 }, 'ga2')
-        ]
-      }
-      if (shape === 'half') {
-        return [
-          path('M 55.2,45.6 L 67.0,45.6 M 73.2,45.6 L 87.0,45.6', { fill: 'none', stroke: INK, strokeWidth: 1.55, strokeLinecap: 'round' }, 'ga0'),
-          path('M 55.8,46.2 L 56.2,54.4 Q 61.2,56.2 66.2,54.2 L 66.6,46.2', { fill: 'rgba(180,255,226,0.10)', stroke: p.accentHi, strokeWidth: 1.0 }, 'ga1'),
-          path('M 73.8,46.2 L 74.2,54.6 Q 80.0,56.6 86.0,54.4 L 86.4,46.2', { fill: 'rgba(180,255,226,0.10)', stroke: p.accentHi, strokeWidth: 1.0 }, 'ga2'),
-          line(67.0, 46.2, 73.2, 46.2, { stroke: INK, strokeWidth: 1.2 }, 'ga3')
-        ]
-      }
-      const col = shape === 'hud' ? CYAN_SOFT : shape === 'rect' ? BEZEL_RIM : p.accentHi
-      return [
-        rect(55.2, 45.2, 11.8, 9.8, { rx: 2.2, fill: 'rgba(196,232,255,0.11)', stroke: col, strokeWidth: 1.3 }, 'ga0'),
-        rect(73.2, 45.0, 13.8, 10.2, { rx: 2.2, fill: 'rgba(196,232,255,0.11)', stroke: col, strokeWidth: 1.3 }, 'ga1'),
-        line(67.0, 48.8, 73.2, 48.8, { stroke: col, strokeWidth: 1.25 }, 'ga2'),
-        ...(shape === 'hud' ? [line(75.5, 47.4, 81.2, 47.4, { stroke: GOLD_BRIGHT, strokeWidth: 0.9, opacity: 0.8 }, 'ga3')] : [])
-      ]
-    }
-
-    switch (acc) {
-      case 'crown':
-        return [
-          path('M 64,21 L 67,11 L 73,16 L 78,8 L 83,16 L 89,11 L 91,21 Z', { fill: GOLD_BRIGHT, ...st }, 'ac0'),
-          circle(78, 16, 2.2, { fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'ac1'),
-          circle(70, 17.5, 1.4, { fill: WHITE_WARM }, 'ac2'),
-          circle(86, 17.5, 1.4, { fill: WHITE_WARM }, 'ac3')
-        ]
-      case 'star_halo':
-        return [
-          path('M 77,8 L 79,13.5 L 85,15 L 79,16.5 L 77,22 L 75,16.5 L 69,15 L 75,13.5 Z', { fill: p.jewel, ...st }, 'ac0'),
-          path('M 60,20 Q 77,15 94,20', { fill: 'none', stroke: GOLD_BRIGHT, strokeWidth: 1.5, strokeLinecap: 'round', opacity: 0.8 }, 'ac1')
-        ]
-      case 'captain_star':
-        return [
-          path('M 84,23 L 86,27 L 91,27.5 L 87,30.5 L 88.2,35 L 84,32.6 L 79.8,35 L 81,30.5 L 77,27.5 L 82,27 Z', { fill: p.jewel, ...st }, 'ac0')
-        ]
-      case 'thin_glasses':
-        return glassesFrames('thin')
-      case 'chess_pin':
-        return [
-          path('M 83,24 L 85,18 L 88,21 L 91,17 L 93,24 Z', { fill: p.jewel, ...st }, 'ac0'),
-          rect(82.5, 24, 11, 2.6, { rx: 1, fill: p.accent, stroke: INK, strokeWidth: 1.2 }, 'ac1')
-        ]
-      case 'dual_clips':
-        return [
-          rect(82, 28, 10, 2.8, { rx: 1.4, fill: p.accent, stroke: INK, strokeWidth: 1.2, transform: 'rotate(16 87 29.4)' }, 'ac0'),
-          rect(83, 33, 9, 2.6, { rx: 1.3, fill: p.jewel, stroke: INK, strokeWidth: 1.2, transform: 'rotate(16 87.5 34.3)' }, 'ac1')
-        ]
-      case 'code_clip':
-        return [
-          rect(81, 27.5, 12, 4.4, { rx: 2, fill: BEZEL_DARK, stroke: p.accentHi, strokeWidth: 1.3, transform: 'rotate(14 87 29.7)' }, 'ac0'),
-          path('M 84,29 L 86,30 L 84,31 M 90,29 L 88,30 L 90,31', { fill: 'none', stroke: p.jewel, strokeWidth: 1.2, strokeLinecap: 'round', transform: 'rotate(14 87 29.7)' }, 'ac1')
-        ]
-      case 'beret_stylus':
-        return [
-          // Chic artist beret angled cleanly to left crown so fluffy top-bun shines on right!
-          path('M 49,29 C 47,15 64,9 81,14 C 89,16.5 91,23 86,26.5 C 75,24 61,25 49,29 Z', { fill: p.accent, ...st }, 'ac0'),
-          path('M 64,12.5 L 66.5,7.5', { stroke: INK, strokeWidth: 2.1, strokeLinecap: 'round' }, 'ac1'),
-          path('M 54,23 Q 66,16 80,19', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.6, strokeLinecap: 'round', opacity: 0.72 }, 'ac2')
-        ]
-      case 'quill_pin':
-        return [
-          path('M 84,31 C 88,21 97,13 105,11 C 102,20 96,28 87,33 Z', { fill: p.jewel, ...st }, 'ac0'),
-          line(83, 33, 102, 14, { stroke: p.accentLo, strokeWidth: 1.2 }, 'ac1')
-        ]
-      case 'check_glasses':
-        return [
-          ...glassesFrames('half'),
-          circle(88, 29, 3.6, { fill: EMERALD, stroke: INK, strokeWidth: 1.3 }, 'ac-chk0'),
-          path('M 86.2,29 L 87.5,30.4 L 90.0,27.6', { fill: 'none', stroke: WHITE, strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'ac-chk1')
-        ]
-      case 'rect_glasses':
-        return glassesFrames('rect')
-      case 'cyber_horns':
-        return [
-          path('M 60,24 C 55,15 58,9 64,12 C 63,16 65,20 67,22 Z', { fill: p.accent, ...st }, 'ac0'),
-          path('M 92,24 C 98,15 95,9 88,12 C 89,16 87,20 85,22 Z', { fill: p.accent, ...st }, 'ac1'),
-          circle(61, 16, 1.3, { fill: p.jewel }, 'ac2'),
-          circle(91, 16, 1.3, { fill: p.jewel }, 'ac3')
-        ]
-      case 'loupe_clip':
-        return [
-          circle(84, 30.5, 4.6, { fill: 'rgba(182,255,134,0.28)', stroke: p.jewel, strokeWidth: 1.6 }, 'ac0'),
-          circle(84, 30.5, 2.0, { fill: 'none', stroke: WHITE_WARM, strokeWidth: 0.9 }, 'ac1'),
-          line(88.4, 31, 95, 33.5, { stroke: BEZEL_RIM, strokeWidth: 1.7, strokeLinecap: 'round' }, 'ac2')
-        ]
-      case 'visor_shield':
-        return [
-          path('M 56,31 Q 77,26 97,31 L 96,35 Q 77,31 57,35 Z', { fill: 'rgba(82,208,236,0.34)', stroke: p.accentHi, strokeWidth: 1.3 }, 'ac0'),
-          path('M 89,29 L 94,29 L 94,34 L 91.5,36 L 89,34 Z', { fill: p.jewel, stroke: INK, strokeWidth: 1.1 }, 'ac1')
-        ]
-      case 'bolt_pins':
-        return [
-          path('M 85,24 L 80,31 L 84,31 L 81,37 L 89,29 L 85,29 Z', { fill: p.jewel, ...st }, 'ac0'),
-          path('M 60,24 L 56,30 L 59,30 L 57,35 L 63,28 L 60,28 Z', { fill: p.accentHi, ...st }, 'ac1')
-        ]
-      case 'aviator_goggles':
-      case 'foundry_goggles':
-        return [
-          path('M 55,27 Q 76,22 98,27', { fill: 'none', stroke: BEZEL_DARK, strokeWidth: 3.4, strokeLinecap: 'round' }, 'ac0'),
-          ellipse(67, 26, 7.2, 5.2, { fill: p.jewel, stroke: INK, strokeWidth: 1.7 }, 'ac1'),
-          ellipse(84, 26, 7.2, 5.2, { fill: p.jewel, stroke: INK, strokeWidth: 1.7 }, 'ac2'),
-          ellipse(65, 24.5, 2.8, 1.5, { fill: WHITE_WARM, opacity: 0.78 }, 'ac3'),
-          ellipse(82, 24.5, 2.8, 1.5, { fill: WHITE_WARM, opacity: 0.78 }, 'ac4'),
-          line(74.2, 26, 76.8, 26, { stroke: INK, strokeWidth: 2.0 }, 'ac5')
-        ]
-      case 'scholar_glasses':
-        return [
-          ...glassesFrames('round'),
-          circle(88, 28, 2.6, { fill: p.jewel, stroke: INK, strokeWidth: 1.1 }, 'ac-st')
-        ]
-      case 'round_glasses':
-        return glassesFrames('round')
-      case 'comms_ear':
-        return [
-          ellipse(95, 53, 3.2, 4.4, { fill: BEZEL_DARK, stroke: p.accentHi, strokeWidth: 1.4 }, 'ac0'),
-          path('M 94,56 Q 89,61 81,61', { fill: 'none', stroke: BEZEL_RIM, strokeWidth: 1.5, strokeLinecap: 'round' }, 'ac1'),
-          circle(80.5, 61, 1.6, { fill: p.jewel }, 'ac2')
-        ]
-      case 'hud_glasses':
-        return glassesFrames('hud')
-      case 'satin_bow':
-        return [
-          path('M 82,25 C 88,19 95,23 90,29 L 85,28 Z', { fill: p.accent, ...st }, 'ac0'),
-          path('M 88,28 C 95,29 97,35 90,36 L 86,31 Z', { fill: p.accentHi, ...st }, 'ac1'),
-          circle(86, 28.5, 2.3, { fill: p.jewel, stroke: INK, strokeWidth: 1.1 }, 'ac2')
-        ]
-      case 'leaf_pin':
-        return [
-          path('M 83,31 C 84,24 91,22 94,26 C 91,31 86,32 83,31 Z', { fill: p.accentHi, ...st }, 'ac0'),
-          circle(83, 31, 1.8, { fill: p.jewel, stroke: INK, strokeWidth: 1.0 }, 'ac1')
-        ]
-      case 'pen_accent':
-        return [
-          line(84, 34, 102, 20, { stroke: p.jewel, strokeWidth: 3.0, strokeLinecap: 'round' }, 'ac0'),
-          path('M 82,35.5 L 85,33 L 86,35 Z', { fill: INK }, 'ac2')
-        ]
-      case 'cat_glasses':
-        return glassesFrames('cat')
-      case 'prism_rings':
-        return [
-          polygon('86,23 90,27 86,31 82,27', { fill: p.jewel, stroke: INK, strokeWidth: 1.3 }, 'ac0'),
-          polygon('60,25 63,28 60,31 57,28', { fill: p.accentHi, stroke: INK, strokeWidth: 1.2 }, 'ac1')
-        ]
-      default:
-        return []
-    }
-  }
-
-  // ── 7-Layer Luminous Studio-Anime Eyes (Larger, Deeper, Soulful!) ───────
-
-  const renderEyesRig = (vis, p, ids, lod, animState) => {
-    const [gx, gy] = vis.gaze || [0, 0]
-    const eyeFill = `url(#${ids.iris})`
-    const mode = vis.eyes || 'open'
-    const isWide = mode === 'wide'
-    const isSquint = mode === 'squint'
-    const pupilScale = isWide ? 0.72 : 1.0
-
-    const scleraL = isWide
-      ? 'M 56.2,47.8 Q 61.5,42.2 66.8,47.6 Q 67.0,55.8 61.5,56.2 Q 56.2,55.6 56.2,47.8 Z'
-      : 'M 56.6,48.2 Q 61.5,43.0 66.5,48.0 Q 66.8,55.2 61.5,55.6 Q 56.6,55.2 56.6,48.2 Z'
-    const scleraR = isWide
-      ? 'M 73.2,47.8 Q 80.0,41.6 86.8,48.0 Q 86.4,56.6 80.0,56.8 Q 73.4,56.4 73.2,47.8 Z'
-      : 'M 73.6,48.2 Q 80.0,42.4 86.6,48.4 Q 86.2,55.8 80.0,56.2 Q 73.8,55.6 73.6,48.2 Z'
-
-    const openEye = g(
-      { 'data-ms-layer': 'eyes-open', style: mode === 'happy' ? { opacity: 0 } : undefined },
+  } else {
+    // Classic lush curved studio-anime locks + center delicate wisp (twin_tails, high_ponytail, studio_bun, side_braid, half_up_ribbon)
+    drawSprite(
+      g,
+      26,
+      17,
       [
-        // 1. Luminous Warm-White Sclera + Soft Upper Lash Shadow Band
-        g(
-          { 'data-ms-layer': 'sclera' },
-          [
-            path(scleraL, { fill: SCLERA }, 'scL'),
-            path(scleraR, { fill: SCLERA }, 'scR'),
-            path('M 56.6,48.2 Q 61.5,43.2 66.5,48.0 L 66.5,49.8 Q 61.5,46.4 56.6,49.8 Z', { fill: SCLERA_SHADE }, 'scShL'),
-            path('M 73.6,48.2 Q 80.0,42.6 86.6,48.4 L 86.6,50.2 Q 80.0,46.4 73.6,50.2 Z', { fill: SCLERA_SHADE }, 'scShR')
-          ],
-          'sclera'
-        ),
-        // 2-5. Fuller Jewel Iris + Deep Pupil + Lower Luminous Crescent + Dual Specular Catchlights
-        g(
-          { clipPath: `url(#${ids.eyeClip})` },
-          [
-            g(
-              { 'data-ms-layer': 'iris-group', transform: `translate(${gx},${gy})` },
-              [
-                // Left Eye Jewel Iris (fuller, taller anime proportions!)
-                ellipse(61.8, 50.2, 4.2, 5.2, { fill: p.eyeRim }, 'irRimL'),
-                ellipse(61.8, 50.2, 3.75, 4.75, { fill: eyeFill }, 'irFillL'),
-                ellipse(61.8, 53.0, 2.75, 1.75, { fill: p.eyeBot, opacity: 0.92 }, 'irGlowL'),
-                ellipse(61.7, 50.0, 1.85 * pupilScale, 2.4 * pupilScale, { fill: PUPIL_INK }, 'puL'),
-                ellipse(59.9, 47.7, 1.55, 1.75, { fill: WHITE, transform: 'rotate(-16 59.9 47.7)' }, 'clL1'),
-                circle(63.6, 52.7, 0.82, { fill: WHITE_WARM }, 'clL2'),
-                ...(lod === 'studio'
-                  ? [path('M 60.0,52.8 Q 61.8,54.2 63.6,52.8', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 0.72, opacity: 0.88 }, 'stL')]
-                  : []),
-
-                // Right Eye Jewel Iris (rich KyoAni depth!)
-                ellipse(79.8, 50.2, 5.15, 5.45, { fill: p.eyeRim }, 'irRimR'),
-                ellipse(79.8, 50.2, 4.65, 4.95, { fill: eyeFill }, 'irFillR'),
-                ellipse(79.8, 53.2, 3.55, 1.95, { fill: p.eyeBot, opacity: 0.94 }, 'irGlowR'),
-                ellipse(79.7, 50.0, 2.2 * pupilScale, 2.65 * pupilScale, { fill: PUPIL_INK }, 'puR'),
-                ellipse(77.3, 47.5, 1.85, 2.05, { fill: WHITE, transform: 'rotate(-16 77.3 47.5)' }, 'clR1'),
-                circle(82.2, 53.0, 0.95, { fill: WHITE_WARM }, 'clR2'),
-                ...(lod === 'studio'
-                  ? [
-                      path('M 77.3,53.2 Q 79.8,54.8 82.3,53.2', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 0.82, opacity: 0.90 }, 'stR'),
-                      circle(79.8, 46.8, 0.55, { fill: p.jewelHi, opacity: 0.85 }, 'stR2')
-                    ]
-                  : [])
-              ],
-              'iris-group'
-            ),
-            // Graceful curved half-lid veil for sharp analytical `reviewing` pose
-            ...(isSquint
-              ? [
-                  g(
-                    { 'data-ms-layer': 'eyes-squint' },
-                    [
-                      path('M 55,42 L 68,42 L 68,47.8 Q 61.5,46.0 55,48.2 Z', { fill: SKIN_BASE }, 'sqL'),
-                      path('M 72,42 L 88,42 L 88,48.0 Q 80.0,45.8 72,48.0 Z', { fill: SKIN_BASE }, 'sqR')
-                    ],
-                    'eyes-squint'
-                  )
-                ]
-              : [])
-          ],
-          'eye-clip-wrap'
-        ),
-        // 6. Lush Sculpted Winged Upper Eyelashes + Delicate Eyelid Crease + Subtle Outer Corner Accent
-        g(
-          { 'data-ms-layer': 'eyelashes' },
-          [
-            path(
-              isSquint
-                ? 'M 54.8,48.0 Q 61.2,45.4 67.0,47.8 Q 66.8,49.1 65.6,49.0 Q 61.2,47.0 56.0,49.2 Z'
-                : 'M 54.8,48.0 Q 60.8,41.6 67.0,47.2 Q 67.2,48.6 65.8,48.6 Q 61.0,44.4 56.4,49.1 Z',
-              { fill: INK },
-              'laL'
-            ),
-            path(
-              isSquint
-                ? 'M 73.0,47.8 Q 80.0,45.2 88.2,47.6 Q 87.6,49.2 86.0,48.9 Q 80.0,46.8 73.8,49.2 Z'
-                : 'M 73.0,47.2 Q 80.0,40.8 88.6,47.6 Q 87.2,49.4 85.6,48.8 Q 79.8,43.8 74.0,48.7 Z',
-              { fill: INK },
-              'laR'
-            ),
-            // Tiny dainty secondary outer lash flick on right eye
-            path('M 86.4,47.0 L 89.0,45.8', { fill: 'none', stroke: INK, strokeWidth: 1.3, strokeLinecap: 'round' }, 'laF'),
-            // Delicate upper eyelid creases
-            path('M 57.6,43.4 Q 61.6,41.0 65.8,44.0', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.85, strokeLinecap: 'round' }, 'crL'),
-            path('M 74.6,43.0 Q 80.2,40.2 85.8,43.8', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.85, strokeLinecap: 'round' }, 'crR'),
-            // Fresh youthful micro outer-lower corner lash dots (never heavy under-eye bags!)
-            path('M 56.4,54.4 Q 58.2,55.2 60.2,55.3', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.85, strokeLinecap: 'round' }, 'llL'),
-            path('M 82.4,55.8 Q 84.6,55.4 86.2,54.2', { fill: 'none', stroke: INK_SOFT, strokeWidth: 0.9, strokeLinecap: 'round' }, 'llR')
-          ],
-          'eyelashes'
-        ),
-        ...(isWide ? [g({ 'data-ms-layer': 'eyes-wide' }, [], 'eyes-wide')] : [])
+        'obbbhbbbbdbbbhbbbbdbbbbo',
+        'obbb.bbb.dbbb.bbb.dbbbbo',
+        'obb..oob..obb..oo..obbbo',
+        'ob.........o.........obo'
       ],
-      'eyes-open'
+      hm
     )
-
-    // 7a. Smooth Natural Blink Eyelids
-    const blinkEye = g(
-      { 'data-ms-layer': 'eyes-blink', 'data-px-layer': 'pose-blink', style: { opacity: 0 } },
-      [
-        ellipse(61.5, 49.8, 6.4, 6.4, { fill: SKIN_BASE }, 'bkCoverL'),
-        ellipse(80.0, 49.8, 7.8, 6.8, { fill: SKIN_BASE }, 'bkCoverR'),
-        path('M 55.4,50.8 Q 61.5,53.8 66.6,50.6', { fill: 'none', stroke: INK, strokeWidth: 2.2, strokeLinecap: 'round' }, 'bkL'),
-        path('M 73.6,50.6 Q 80.0,54.2 87.6,50.4', { fill: 'none', stroke: INK, strokeWidth: 2.3, strokeLinecap: 'round' }, 'bkR'),
-        path('M 56.6,51.2 L 55.0,49.8 M 86.4,51.0 L 88.4,49.4', { fill: 'none', stroke: INK, strokeWidth: 1.5, strokeLinecap: 'round' }, 'bkWing')
-      ],
-      'eyes-blink'
-    )
-
-    // 7b. Joyful ^_^ Happy Crescent Eyes
-    const happyEye = g(
-      { 'data-ms-layer': 'eyes-happy', style: mode === 'happy' ? { opacity: 1 } : { opacity: 0 } },
-      [
-        path('M 56.0,51.6 Q 61.5,45.2 66.6,51.6', { fill: 'none', stroke: INK, strokeWidth: 2.5, strokeLinecap: 'round' }, 'hpL'),
-        path('M 73.6,51.6 Q 80.0,44.6 87.0,51.6', { fill: 'none', stroke: INK, strokeWidth: 2.6, strokeLinecap: 'round' }, 'hpR'),
-        path('M 55.8,50.4 L 54.2,49.0 M 87.0,50.2 L 89.0,48.6', { fill: 'none', stroke: INK, strokeWidth: 1.6, strokeLinecap: 'round' }, 'hpW'),
-        ...(animState === 'done'
-          ? [path('M 89.8,44.6 L 90.7,47.0 L 93.0,47.9 L 90.7,48.8 L 89.8,51.2 L 88.9,48.8 L 86.6,47.9 L 88.9,47.0 Z', { fill: GOLD_BRIGHT }, 'hpSp')]
-          : [])
-      ],
-      'eyes-happy'
-    )
-
-    return g({ 'data-ms-layer': 'eyes-rig' }, [openEye, blinkEye, happyEye], 'eyes-rig')
-  }
-
-  // ── 6 Reactive Eyebrows ─────────────────────────────────────────────────
-
-  const renderEyebrows = (kind, p) => {
-    const props = { fill: 'none', stroke: p.hairDeep, strokeWidth: 1.8, strokeLinecap: 'round' }
-    let dL = 'M 57.0,40.0 Q 61.5,38.4 66.0,40.2'
-    let dR = 'M 74.4,40.2 Q 80.0,38.2 85.8,40.0'
-    if (kind === 'focused') {
-      dL = 'M 57.2,39.2 Q 61.8,39.0 66.2,41.2'
-      dR = 'M 73.8,41.2 Q 79.6,38.8 86.0,39.2'
-    } else if (kind === 'curious') {
-      dL = 'M 57.0,38.8 Q 61.5,36.8 66.0,39.0'
-      dR = 'M 74.4,40.4 Q 80.0,39.0 85.8,39.8'
-    } else if (kind === 'triumphant') {
-      dL = 'M 56.8,38.8 Q 61.5,36.2 66.0,38.8'
-      dR = 'M 74.2,38.8 Q 80.0,35.8 86.2,38.8'
-    } else if (kind === 'skeptical') {
-      dL = 'M 57.0,40.8 Q 61.5,40.2 66.2,41.4'
-      dR = 'M 74.0,41.0 Q 79.8,37.8 86.2,38.2'
-    } else if (kind === 'alert') {
-      dL = 'M 57.0,40.8 Q 61.5,39.4 66.0,37.0'
-      dR = 'M 74.2,37.0 Q 79.8,39.4 86.0,40.8'
-    }
-    return g({ 'data-ms-layer': 'eyebrows' }, [path(dL, props, 'brL'), path(dR, props, 'brR')], 'eyebrows')
-  }
-
-  // ── 7 Reactive Mouths ───────────────────────────────────────────────────
-
-  const renderMouth = kind => {
-    let nodes
-    switch (kind) {
-      case 'triumphant':
-        nodes = [
-          path('M 65.4,60.2 Q 70.2,61.6 75.4,60.0 Q 74.8,66.0 70.2,66.2 Q 66.0,66.0 65.4,60.2 Z', { fill: MOUTH_INNER, stroke: MOUTH_LINE, strokeWidth: 1.2, strokeLinejoin: 'round' }, 'm0'),
-          path('M 67.2,64.0 Q 70.2,62.6 73.2,64.0 Q 71.8,65.8 70.2,65.8 Q 68.6,65.8 67.2,64.0 Z', { fill: MOUTH_TONGUE }, 'm1'),
-          path('M 66.4,60.8 Q 70.2,61.8 74.2,60.7', { fill: 'none', stroke: WHITE, strokeWidth: 1.35, strokeLinecap: 'round' }, 'm2')
-        ]
-        break
-      case 'cheerful':
-        nodes = [path('M 66.6,60.8 Q 70.2,64.2 74.2,60.8', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.65, strokeLinecap: 'round' }, 'm0')]
-        break
-      case 'curious':
-        nodes = [path('M 67.6,61.4 Q 69.8,60.8 71.6,61.8 Q 73.0,62.4 74.0,61.2', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.5, strokeLinecap: 'round' }, 'm0')]
-        break
-      case 'sipping':
-        nodes = [ellipse(70.2, 61.8, 1.9, 1.6, { fill: MOUTH_TONGUE, stroke: MOUTH_LINE, strokeWidth: 1.2 }, 'm0')]
-        break
-      case 'surprised':
-        nodes = [
-          ellipse(70.2, 62.0, 2.2, 2.8, { fill: MOUTH_INNER, stroke: MOUTH_LINE, strokeWidth: 1.3 }, 'm0'),
-          ellipse(70.2, 63.2, 1.2, 1.0, { fill: MOUTH_TONGUE }, 'm1')
-        ]
-        break
-      case 'reviewing':
-        nodes = [path('M 67.0,61.8 Q 70.8,62.4 74.4,60.4', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.55, strokeLinecap: 'round' }, 'm0')]
-        break
-      case 'focused':
-      default:
-        nodes = [path('M 67.4,61.4 Q 70.2,62.8 73.2,61.2', { fill: 'none', stroke: MOUTH_LINE, strokeWidth: 1.5, strokeLinecap: 'round' }, 'm0')]
-        break
-    }
-    return g({ 'data-ms-layer': 'mouth' }, nodes, 'mouth')
-  }
-
-  // ── 10 Dynamic Monitor Screen Activity Scenes ───────────────────────────
-
-  const renderScreenScene = (animState, p) => {
-    const lineS = (x1, y1, x2, y2, stroke, w = 2.0, k) =>
-      line(x1, y1, x2, y2, { stroke, strokeWidth: w, strokeLinecap: 'round' }, k)
-    switch (animState) {
-      case 'writing':
-        return [
-          lineS(11, 40, 26, 38.4, p.accentHi, 2.2, 's0'),
-          lineS(13, 45.5, 34, 43.3, CYAN_SOFT, 2.0, 's1'),
-          lineS(15, 51, 29, 49.5, EMERALD, 2.0, 's2'),
-          lineS(13, 56.5, 36, 54.1, p.jewel, 2.0, 's3'),
-          lineS(15, 62, 31, 60.4, p.accentHi, 2.0, 's4'),
-          lineS(11, 67.5, 22, 66.3, SHIRT_SHADE, 2.0, 's5'),
-          rect(24, 64.5, 3.2, 3.2, { fill: WHITE, opacity: 0.92 }, 's-cur')
-        ]
-      case 'running':
-        return [
-          path('M 11,40 L 15,41.8 L 11.4,44.2', { fill: 'none', stroke: EMERALD, strokeWidth: 2.0, strokeLinecap: 'round', strokeLinejoin: 'round' }, 's0'),
-          lineS(17, 43.2, 23, 42.5, EMERALD, 2.0, 's1'),
-          rect(12, 51, 3, 11, { rx: 1, fill: p.accentHi }, 'sb0'),
-          rect(17, 47, 3, 15, { rx: 1, fill: CYAN_SOFT }, 'sb1'),
-          rect(22, 53, 3, 9, { rx: 1, fill: EMERALD }, 'sb2'),
-          rect(27, 45, 3, 17, { rx: 1, fill: p.jewel }, 'sb3'),
-          rect(32, 49, 3, 13, { rx: 1, fill: p.accentHi }, 'sb4'),
-          rect(11, 66, 26, 4.2, { rx: 2, fill: 'rgba(255,255,255,0.16)' }, 'spbg'),
-          rect(11, 66, 19, 4.2, { rx: 2, fill: EMERALD }, 'spfg')
-        ]
-      case 'reading':
-        return [
-          lineS(11, 41, 35, 38.6, SHIRT_WHITE, 2.0, 's0'),
-          lineS(11, 46.5, 32, 44.4, SHIRT_SHADE, 1.8, 's1'),
-          lineS(11, 52, 35, 49.6, SHIRT_WHITE, 2.0, 's2'),
-          lineS(11, 57.5, 29, 55.6, SHIRT_SHADE, 1.8, 's3'),
-          lineS(11, 63, 34, 60.7, SHIRT_WHITE, 1.8, 's4'),
-          path('M 9,49 L 40,46 L 40,54 L 9,57 Z', { fill: p.accent, opacity: 0.36 }, 's-band')
-        ]
-      case 'searching':
-        return [
-          circle(24, 53, 11.5, { fill: 'none', stroke: p.accentHi, strokeWidth: 1.3, opacity: 0.45 }, 'sr0'),
-          circle(24, 53, 6.5, { fill: 'rgba(114,228,255,0.18)', stroke: CYAN_SOFT, strokeWidth: 1.8 }, 'sr1'),
-          lineS(29, 58, 35, 64, CYAN_SOFT, 2.6, 'sr2'),
-          circle(21, 51, 1.8, { fill: GOLD_BRIGHT }, 'sr3'),
-          lineS(12, 42, 22, 41, p.accentHi, 1.6, 'sr4')
-        ]
-      case 'thinking':
-        return [
-          lineS(15, 46, 25, 42, p.accentHi, 1.3, 'st0'),
-          lineS(25, 42, 34, 52, p.accentHi, 1.3, 'st1'),
-          lineS(15, 46, 20, 62, p.accentHi, 1.3, 'st2'),
-          lineS(20, 62, 34, 52, p.accentHi, 1.3, 'st3'),
-          lineS(25, 42, 20, 62, p.jewel, 1.2, 'st4'),
-          circle(15, 46, 2.8, { fill: CYAN_SOFT }, 'sn0'),
-          circle(25, 42, 3.3, { fill: p.jewel }, 'sn1'),
-          circle(34, 52, 2.8, { fill: p.accentHi }, 'sn2'),
-          circle(20, 62, 3.0, { fill: EMERALD }, 'sn3')
-        ]
-      case 'waiting_tool':
-        return [
-          circle(24, 53, 10, { fill: 'none', stroke: p.accentHi, strokeWidth: 1.8, strokeDasharray: '14 8', opacity: 0.85 }, 'sw0'),
-          path('M 19,46 L 29,46 L 24,53 L 29,60 L 19,60 L 24,53 Z', { fill: p.jewel, opacity: 0.88, stroke: WHITE_WARM, strokeWidth: 1.0, strokeLinejoin: 'round' }, 'sw1')
-        ]
-      case 'coordinating':
-        return [
-          path('M 13,56 Q 17,44 26,42', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.5, opacity: 0.65 }, 'sc0'),
-          path('M 16,61 Q 21,50 30,48', { fill: 'none', stroke: CYAN_SOFT, strokeWidth: 1.5, opacity: 0.65 }, 'sc1'),
-          polygon('15,52 35,44 27,61 24,54', { fill: p.jewel, stroke: WHITE, strokeWidth: 1.0, strokeLinejoin: 'round' }, 'sc2')
-        ]
-      case 'reviewing':
-        return [
-          path('M 12,43 L 14.5,45.5 L 18.5,40.5', { fill: 'none', stroke: EMERALD, strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sv0'),
-          lineS(22, 43, 35, 41.8, SHIRT_WHITE, 2.0, 'sv1'),
-          path('M 12,53 L 14.5,55.5 L 18.5,50.5', { fill: 'none', stroke: EMERALD, strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sv2'),
-          lineS(22, 53, 33, 52.0, SHIRT_WHITE, 2.0, 'sv3'),
-          path('M 12,63 L 14.5,65.5 L 18.5,60.5', { fill: 'none', stroke: GOLD_BRIGHT, strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sv4'),
-          lineS(22, 63, 35, 61.8, p.accentHi, 2.0, 'sv5')
-        ]
-      case 'done':
-        return [
-          circle(24, 53, 10.5, { fill: 'rgba(64,224,154,0.24)', stroke: EMERALD, strokeWidth: 2.0 }, 'sd0'),
-          path('M 18.5,53.2 L 22.5,57.2 L 30.2,48.6', { fill: 'none', stroke: WHITE, strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'sd1'),
-          circle(14, 41, 1.6, { fill: GOLD_BRIGHT }, 'sd2'),
-          circle(35, 64, 1.6, { fill: GOLD_BRIGHT }, 'sd3')
-        ]
-      case 'blocked':
-        return [
-          polygon('24,41 35,62 13,62', { fill: 'rgba(250,176,56,0.28)', stroke: AMBER, strokeWidth: 2.2, strokeLinejoin: 'round' }, 'sk0'),
-          lineS(24, 48, 24, 55, WHITE, 2.4, 'sk1'),
-          circle(24, 58.6, 1.5, { fill: WHITE }, 'sk2')
-        ]
-      case 'standby':
-      default:
-        return [
-          path('M 8,59 Q 17,47 26,54 T 42,48 L 42,74 L 8,77 Z', { fill: p.accent, opacity: 0.28 }, 'si0'),
-          path('M 8,54 Q 18,44 27,51 T 42,45', { fill: 'none', stroke: p.accentHi, strokeWidth: 2.0, opacity: 0.72, strokeLinecap: 'round' }, 'si1'),
-          circle(16, 44, 2.2, { fill: p.jewel, opacity: 0.75 }, 'si2'),
-          circle(32, 41, 1.5, { fill: WHITE_WARM, opacity: 0.7 }, 'si3')
-        ]
-    }
-  }
-
-  // ── Grounded Sleeved Arms + Expressive Hands + 3 Cozy Standby Vignettes ──
-
-  const renderHandsRig = (animState, idleVariant, p, wardrobe) => {
-    const st = { stroke: INK, strokeWidth: 1.85, strokeLinejoin: 'round', strokeLinecap: 'round' }
-    const sleeve = wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt' ? SHIRT_WHITE : wardrobe === 'ops_tech_vest' ? p.accent : p.outfit
-    const cuff = wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt' ? SHIRT_SHADE : p.outfitHi
-
-    const poseA = g(
-      { 'data-ms-layer': 'pose-a', 'data-px-layer': 'pose-a', style: animState === 'writing' ? { opacity: 1 } : { opacity: 0 } },
-      [
-        path('M 56,90 Q 47,95 42,102 L 49,106 Q 55,100 61,95 Z', { fill: sleeve, ...st }, 'pa0'),
-        ellipse(41.5, 105.5, 6.2, 4.4, { fill: SKIN_BASE, ...st, transform: 'rotate(-10 41.5 105.5)' }, 'pa1'),
-        path('M 37.5,106.5 L 36.5,109.2 M 41.0,107.0 L 40.5,109.8', { fill: 'none', stroke: INK, strokeWidth: 1.25, strokeLinecap: 'round' }, 'pa2'),
-        path('M 92,90 Q 84,96 76,99 L 79,105 Q 88,101 97,95 Z', { fill: sleeve, ...st }, 'pa3'),
-        ellipse(72.5, 102.0, 6.4, 4.5, { fill: SKIN_BASE, ...st, transform: 'rotate(8 72.5 102.0)' }, 'pa4'),
-        path('M 68.5,103.0 L 67.5,105.5 M 72.2,103.4 L 71.8,106.0', { fill: 'none', stroke: INK, strokeWidth: 1.25, strokeLinecap: 'round' }, 'pa5')
-      ],
-      'pose-a'
-    )
-
-    const poseB = g(
-      { 'data-ms-layer': 'pose-b', 'data-px-layer': 'pose-b', style: { opacity: 0 } },
-      [
-        path('M 56,89 Q 47,94 40,99 L 47,104 Q 54,99 61,94 Z', { fill: sleeve, ...st }, 'pb0'),
-        ellipse(39.5, 102.0, 6.2, 4.4, { fill: SKIN_BASE, ...st, transform: 'rotate(-14 39.5 102.0)' }, 'pb1'),
-        path('M 92,91 Q 84,98 77,103 L 81,108 Q 90,103 98,96 Z', { fill: sleeve, ...st }, 'pb2'),
-        ellipse(74.5, 106.5, 6.4, 4.5, { fill: SKIN_BASE, ...st, transform: 'rotate(10 74.5 106.5)' }, 'pb3'),
-        path('M 71.0,107.5 L 70.5,110.2 M 74.8,107.8 L 74.6,110.5', { fill: 'none', stroke: INK, strokeWidth: 1.25, strokeLinecap: 'round' }, 'pb4')
-      ],
-      'pose-b'
-    )
-
-    let actionNodes = []
-    if (animState === 'thinking') {
-      // Grounded left sleeve+hand on desk + classic anime pondering finger-on-chin!
-      actionNodes = [
-        path('M 56,91 Q 50,96 47,101 L 53,105 Q 57,100 62,96 Z', { fill: sleeve, ...st }, 'acLA'),
-        ellipse(46.5, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'acLH'),
-        path('M 96,92 C 99,83 94,75 84,71 L 80,77 C 87,80 89,85 87,93 Z', { fill: sleeve, ...st }, 'acRArm'),
-        path('M 82,70.5 L 85,75.5 L 81,77.5 L 78,72.5 Z', { fill: cuff, stroke: INK, strokeWidth: 1.3 }, 'acCuff'),
-        // Sculpted anime hand with delicate index finger gently resting against chin!
-        path('M 66.5,67.5 C 65.5,65.5 68.5,64.8 70.5,66.8 L 74.5,67.6 C 78.8,67.8 81.2,70.5 79.8,73.2 C 78.2,75.6 72.5,75.2 69.2,73.0 C 67.2,71.6 67.4,69.2 66.5,67.5 Z', { fill: SKIN_BASE, ...st }, 'acRH'),
-        path('M 71.8,69.4 L 71.4,72.4 M 75.0,69.6 L 74.8,72.6', { fill: 'none', stroke: SKIN_DEEP, strokeWidth: 1.0, strokeLinecap: 'round' }, 'acRF')
-      ]
-    } else if (animState === 'reading' || animState === 'searching') {
-      actionNodes = [
-        path('M 56,91 Q 48,96 44,101 L 50,105 Q 55,100 61,95 Z', { fill: sleeve, ...st }, 'arL'),
-        ellipse(44, 104.0, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'arLH'),
-        path('M 92,91 Q 84,96 78,100 L 82,105 Q 90,101 97,95 Z', { fill: sleeve, ...st }, 'arR'),
-        ellipse(76, 103.0, 6.0, 4.2, { fill: SKIN_BASE, ...st }, 'arRH'),
-        line(74, 102.5, 62, 92.5, { stroke: p.accentHi, strokeWidth: 2.6, strokeLinecap: 'round' }, 'arPen'),
-        circle(62, 92.5, 1.8, { fill: p.jewel }, 'arTip')
-      ]
-    } else if (animState === 'running') {
-      actionNodes = [
-        path('M 55,90 Q 47,95 42,100 L 48,104 Q 54,99 60,94 Z', { fill: sleeve, ...st }, 'arnL'),
-        ellipse(42, 103.0, 6.0, 4.2, { fill: SKIN_BASE, ...st }, 'arnLH'),
-        path('M 92,90 Q 84,95 77,100 L 82,104 Q 89,100 97,94 Z', { fill: sleeve, ...st }, 'arnR'),
-        ellipse(75, 103.0, 6.0, 4.2, { fill: SKIN_BASE, ...st }, 'arnRH')
-      ]
-    } else if (animState === 'waiting_tool' || (animState === 'standby' && idleVariant === 'coffee')) {
-      // Cozy Steaming Ceramic Mug with grounded forearm sleeves!
-      actionNodes = [
-        path('M 54,91 L 47,94 L 50,100 L 57,97 Z', { fill: sleeve, ...st }, 'mgLA'),
-        path('M 92,91 L 73,93 L 74,99 L 94,97 Z', { fill: sleeve, ...st }, 'mgRA'),
-        path('M 67,89 C 73,89 73,99 67,99', { fill: 'none', stroke: SHIRT_WHITE, strokeWidth: 3.0, strokeLinecap: 'round' }, 'mgHdl0'),
-        path('M 67,89 C 73,89 73,99 67,99', { fill: 'none', stroke: INK, strokeWidth: 1.4, strokeLinecap: 'round' }, 'mgHdl1'),
-        path('M 51,86 L 68,86 L 67,101 C 66.5,104.5 52.5,104.5 52,101 Z', { fill: SHIRT_WHITE, ...st }, 'mgBody'),
-        path('M 51.6,92 L 67.4,92 L 67.1,96.5 L 51.9,96.5 Z', { fill: p.accent, opacity: 0.9 }, 'mgBand'),
-        ellipse(59.5, 86, 8.5, 2.7, { fill: 'rgb(104,64,46)', stroke: INK, strokeWidth: 1.5 }, 'mgTop'),
-        ellipse(58.0, 86.2, 4.2, 1.1, { fill: 'rgba(230,186,148,0.45)' }, 'mgFoam'),
-        ellipse(50.5, 95.5, 5.0, 4.1, { fill: SKIN_BASE, ...st, transform: 'rotate(-12 50.5 95.5)' }, 'mgLH'),
-        ellipse(69.2, 95.5, 5.0, 4.1, { fill: SKIN_BASE, ...st, transform: 'rotate(12 69.2 95.5)' }, 'mgRH'),
-        path('M 55.5,81 Q 53.5,76.5 56.5,72.5', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.7, strokeLinecap: 'round', opacity: 0.72 }, 'mgSt1'),
-        path('M 60.5,80 Q 62.8,74.8 59.8,70.0', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.9, strokeLinecap: 'round', opacity: 0.82 }, 'mgSt2'),
-        path('M 64.8,81.5 Q 66.5,77.5 64.2,74.0', { fill: 'none', stroke: WHITE_WARM, strokeWidth: 1.5, strokeLinecap: 'round', opacity: 0.62 }, 'mgSt3')
-      ]
-    } else if (animState === 'standby' && idleVariant === 'phone') {
-      // Cozy Pastel Smartphone Vignette with grounded cardigan/hoodie sleeves + soft face glow!
-      actionNodes = [
-        path('M 58,83 L 49,54 L 84,54 L 73,83 Z', { fill: p.accentGlow, opacity: 0.36 }, 'phGlow'),
-        path('M 56,90 L 49,94 L 52,100 L 60,96 Z', { fill: sleeve, ...st }, 'phLA'),
-        path('M 94,90 L 76,92 L 77,98 L 96,96 Z', { fill: sleeve, ...st }, 'phRA'),
-        rect(56, 81, 17, 25, { rx: 3.6, fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.9, transform: 'rotate(-6 64.5 93.5)' }, 'phCase'),
-        rect(58.2, 83.4, 12.6, 20.2, { rx: 2.0, fill: p.accentHi, opacity: 0.92, transform: 'rotate(-6 64.5 93.5)' }, 'phScr'),
-        rect(60, 86, 8.5, 3.2, { rx: 1.4, fill: WHITE, opacity: 0.88, transform: 'rotate(-6 64.5 93.5)' }, 'phM1'),
-        rect(61, 91, 7.5, 3.2, { rx: 1.4, fill: p.jewelHi, opacity: 0.9, transform: 'rotate(-6 64.5 93.5)' }, 'phM2'),
-        rect(60, 96, 9.0, 4.4, { rx: 1.4, fill: WHITE, opacity: 0.72, transform: 'rotate(-6 64.5 93.5)' }, 'phM3'),
-        ellipse(54.5, 95.5, 4.8, 4.0, { fill: SKIN_BASE, ...st, transform: 'rotate(-16 54.5 95.5)' }, 'phLH'),
-        ellipse(74.2, 94.5, 5.0, 4.0, { fill: SKIN_BASE, ...st, transform: 'rotate(14 74.2 94.5)' }, 'phRH'),
-        ellipse(69.8, 94.5, 2.8, 2.0, { fill: SKIN_LIGHT, stroke: INK, strokeWidth: 1.3, transform: 'rotate(-18 69.8 94.5)' }, 'phThumb')
-      ]
-    } else if (animState === 'standby' && idleVariant === 'music') {
-      // Cozy Studio Headphones Groove Vignette with grounded sleeves!
-      actionNodes = [
-        path('M 56,91 Q 50,96 47,101 L 53,105 Q 57,100 62,95 Z', { fill: sleeve, ...st }, 'muLA'),
-        ellipse(46.5, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'muLH'),
-        path('M 94,88 C 103,80 105,68 100,60 L 94,63 C 97,70 95,78 88,85 Z', { fill: sleeve, ...st }, 'muArm'),
-        ellipse(97.5, 59.5, 4.8, 4.6, { fill: SKIN_BASE, ...st }, 'muRH')
-      ]
-    } else if (animState === 'coordinating') {
-      // Grounded left sleeve + crisp tailored gesture sleeve/cuff + expressive open anime hand!
-      actionNodes = [
-        path('M 56,91 Q 50,96 47,101 L 53,105 Q 57,100 62,95 Z', { fill: sleeve, ...st }, 'coLA'),
-        ellipse(46.5, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'coLH'),
-        path('M 95,90 L 103,84 L 105,76 L 98,75 L 96,81 L 90,85 Z', { fill: sleeve, ...st }, 'coArm'),
-        rect(97.5, 73.2, 8.0, 3.2, { rx: 1.2, fill: SHIRT_WHITE, stroke: INK, strokeWidth: 1.3, transform: 'rotate(8 101.5 74.8)' }, 'coCuff'),
-        // Expressive open welcoming hand with thumb!
-        path('M 98,72 C 97,66 100,63 102,65 L 103,63 C 105,62 107,64 106.5,67 L 108,68 C 109,70 107,73 104,74 L 99,74 Z', { fill: SKIN_BASE, ...st }, 'coRH'),
-        // Glowing comms headset boom-mic
-        path('M 94,55 Q 87,62 79,61', { fill: 'none', stroke: BEZEL_RIM, strokeWidth: 1.8, strokeLinecap: 'round' }, 'coMic'),
-        circle(78.2, 61, 2.0, { fill: CYAN_SOFT, stroke: INK, strokeWidth: 1.0 }, 'coLed')
-      ]
-    } else if (animState === 'reviewing') {
-      actionNodes = [
-        path('M 92,91 Q 84,96 78,100 L 82,105 Q 90,101 97,95 Z', { fill: sleeve, ...st }, 'rvRA'),
-        ellipse(76, 103.5, 5.8, 4.0, { fill: SKIN_BASE, ...st }, 'rvRH'),
-        path('M 56,90 L 50,92 L 52,98 L 60,96 Z', { fill: sleeve, ...st }, 'rvLA'),
-        line(55, 81, 50, 96, { stroke: GOLD_SHADE, strokeWidth: 3.4, strokeLinecap: 'round' }, 'rvHdl'),
-        circle(56.5, 72.5, 8.2, { fill: 'rgba(130,240,255,0.26)', stroke: GOLD_BRIGHT, strokeWidth: 2.4 }, 'rvLens'),
-        circle(56.5, 72.5, 8.2, { fill: 'none', stroke: INK, strokeWidth: 1.0 }, 'rvRim'),
-        path('M 52.5,69.5 Q 55,67.5 58.5,68.5', { fill: 'none', stroke: WHITE, strokeWidth: 1.6, strokeLinecap: 'round', opacity: 0.9 }, 'rvGlint'),
-        ellipse(50.5, 94.5, 5.2, 4.2, { fill: SKIN_BASE, ...st }, 'rvLH')
-      ]
-    } else if (animState === 'done') {
-      actionNodes = [
-        path('M 55,90 Q 48,86 46,80 L 52,78 Q 55,83 60,86 Z', { fill: sleeve, ...st }, 'dnLA'),
-        circle(48, 77.5, 5.1, { fill: SKIN_BASE, ...st }, 'dnLH'),
-        path('M 93,88 Q 100,82 103,75 L 97,73 Q 95,79 88,84 Z', { fill: sleeve, ...st }, 'dnRA'),
-        path('M 100,72 L 97.5,61.5 C 97,59.5 100,59 101,61 L 103,69 L 106.5,61.5 C 107.5,59.5 110.2,60.5 109.2,62.8 L 106,73 Z', { fill: SKIN_BASE, ...st }, 'dnV'),
-        ellipse(102.5, 73.5, 5.0, 4.4, { fill: SKIN_BASE, ...st }, 'dnPalm'),
-        ellipse(102.5, 75.2, 3.4, 2.0, { fill: cuff, stroke: INK, strokeWidth: 1.2 }, 'dnCuff')
-      ]
-    } else if (animState === 'blocked') {
-      // Grounded startled hands!
-      actionNodes = [
-        path('M 55,91 L 47,90 L 48,96 L 57,96 Z', { fill: sleeve, ...st }, 'blLA'),
-        path('M 95,90 L 101,89 L 100,95 L 92,95 Z', { fill: sleeve, ...st }, 'blRA'),
-        path('M 44,94 C 42,88 45,84 47.5,87 L 49,85 C 51,85 52,88 51,92 L 49,96 Z', { fill: SKIN_BASE, ...st }, 'blLH'),
-        path('M 96,93 C 95,87 98,84 100,87 L 102,85 C 104,85 105,88 103,92 L 100,95 Z', { fill: SKIN_BASE, ...st }, 'blRH')
-      ]
-    }
-
-    return g(
-      { 'data-ms-layer': 'hands-rig' },
-      [poseA, poseB, g({ 'data-ms-layer': 'pose-action' }, actionNodes, 'pose-action')],
-      'hands-rig'
-    )
-  }
-
-  const renderMusicHeadphones = p =>
-    g(
-      { 'data-ms-layer': 'music-headphones' },
-      [
-        path('M 54,44 C 54,18 98,18 98,46', { fill: 'none', stroke: BEZEL_DARK, strokeWidth: 4.8, strokeLinecap: 'round' }, 'mh0'),
-        path('M 56,42 C 57,21 95,21 96,43', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.9, strokeLinecap: 'round' }, 'mh1'),
-        ellipse(53.2, 50, 3.4, 6.2, { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.6 }, 'mh2'),
-        ellipse(96.5, 51, 5.4, 8.2, { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.9, transform: 'rotate(8 96.5 51)' }, 'mh3'),
-        ellipse(97.2, 51, 3.3, 5.4, { fill: p.accent, stroke: p.jewelHi, strokeWidth: 1.3, transform: 'rotate(8 97.2 51)' }, 'mh4')
-      ],
-      'music-headphones'
-    )
-
-  const renderFxLayer = (animState, idleVariant, p) => {
-    const children = []
-    if (animState === 'thinking') {
-      children.push(
-        g(
-          { 'data-ms-layer': 'fx-sparkle', 'data-px-layer': 'fx-sparkle' },
-          [
-            circle(101, 34, 2.3, { fill: WHITE_WARM, stroke: p.accent, strokeWidth: 1.1 }, 'ft0'),
-            circle(106, 27, 3.2, { fill: WHITE_WARM, stroke: p.accent, strokeWidth: 1.2 }, 'ft1'),
-            path('M 114,8 L 116.2,14.2 L 122.5,16.5 L 116.2,18.8 L 114,25 L 111.8,18.8 L 105.5,16.5 L 111.8,14.2 Z', { fill: GOLD_BRIGHT, stroke: INK, strokeWidth: 1.2, strokeLinejoin: 'round' }, 'ft2'),
-            circle(104, 13, 1.8, { fill: CYAN_SOFT }, 'ft3')
-          ],
-          'fx-sparkle'
-        )
-      )
-    } else if (animState === 'coordinating') {
-      children.push(
-        g(
-          { 'data-ms-layer': 'fx-comms' },
-          [
-            path('M 98,32 Q 108,22 117,15', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.5, strokeDasharray: '3 3', strokeLinecap: 'round' }, 'fc0'),
-            polygon('107,18 123,10 116,24 114,19', { fill: CYAN_SOFT, stroke: INK, strokeWidth: 1.3, strokeLinejoin: 'round' }, 'fc1'),
-            circle(103, 14, 1.6, { fill: GOLD_BRIGHT }, 'fc2')
-          ],
-          'fx-comms'
-        )
-      )
-    } else if (animState === 'searching' || animState === 'reading') {
-      children.push(
-        g(
-          { 'data-ms-layer': 'fx-scan' },
-          [
-            circle(112, 18, 6.2, { fill: 'rgba(114,228,255,0.2)', stroke: CYAN_SOFT, strokeWidth: 1.7 }, 'fs0'),
-            line(116.5, 22.5, 121.5, 27.5, { stroke: CYAN_SOFT, strokeWidth: 2.5, strokeLinecap: 'round' }, 'fs1'),
-            circle(110.5, 16.5, 1.5, { fill: WHITE }, 'fs2')
-          ],
-          'fx-scan'
-        )
-      )
-    } else if (animState === 'standby' && idleVariant === 'music') {
-      children.push(
-        g(
-          { 'data-ms-layer': 'fx-music' },
-          [
-            path('M 107,28 L 107,15 L 118,12 L 118,24', { fill: 'none', stroke: p.accentHi, strokeWidth: 2.3, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'fm0'),
-            ellipse(104.5, 28.5, 3.2, 2.3, { fill: p.accentHi, stroke: INK, strokeWidth: 1.0, transform: 'rotate(-18 104.5 28.5)' }, 'fm1'),
-            ellipse(115.5, 24.5, 3.2, 2.3, { fill: p.jewel, stroke: INK, strokeWidth: 1.0, transform: 'rotate(-18 115.5 24.5)' }, 'fm2'),
-            circle(121, 9, 1.8, { fill: GOLD_BRIGHT, opacity: 0.85 }, 'fm3')
-          ],
-          'fx-music'
-        )
-      )
-    } else if (animState === 'done') {
-      children.push(
-        g(
-          { 'data-ms-layer': 'fx-check', 'data-px-layer': 'fx-check' },
-          [
-            circle(112, 18, 9.5, { fill: EMERALD, stroke: INK, strokeWidth: 1.6 }, 'fd0'),
-            path('M 107.2,18.2 L 110.6,21.6 L 117.4,14.4', { fill: 'none', stroke: WHITE, strokeWidth: 2.6, strokeLinecap: 'round', strokeLinejoin: 'round' }, 'fd1'),
-            path('M 98,10 L 99.4,13.4 L 102.8,14.8 L 99.4,16.2 L 98,19.6 L 96.6,16.2 L 93.2,14.8 L 96.6,13.4 Z', { fill: GOLD_BRIGHT }, 'fd2'),
-            path('M 119,32 L 120.2,34.6 L 122.8,35.8 L 120.2,37.0 L 119,39.6 L 117.8,37.0 L 115.2,35.8 L 117.8,34.6 Z', { fill: p.jewelHi }, 'fd3')
-          ],
-          'fx-check'
-        )
-      )
-    } else if (animState === 'blocked') {
-      children.push(
-        g(
-          { 'data-ms-layer': 'fx-alert', 'data-px-layer': 'fx-alert' },
-          [
-            path('M 91,33 C 93.8,37.2 94.8,40.8 91,42.6 C 87.2,40.8 88.2,37.2 91,33 Z', { fill: CYAN_SOFT, stroke: INK, strokeWidth: 1.3 }, 'faSw'),
-            circle(90.0, 39.8, 0.95, { fill: WHITE }, 'faSwH'),
-            circle(113, 18, 9.2, { fill: AMBER, stroke: INK, strokeWidth: 1.6 }, 'fa0'),
-            line(113, 12.6, 113, 18.8, { stroke: INK, strokeWidth: 2.6, strokeLinecap: 'round' }, 'fa1'),
-            circle(113, 22.4, 1.5, { fill: INK }, 'fa2')
-          ],
-          'fx-alert'
-        )
-      )
-    }
-    return g({ 'data-ms-layer': 'fx-layer' }, children, 'fx-layer')
-  }
-
-  // ── Master 128x128 SVG Assembly ─────────────────────────────────────────
-
-  return function renderMascotSvg({
-    role = 'coder',
-    animState = 'standby',
-    idleVariant = '',
-    seed = '',
-    size = 46,
-    pal = null,
-    uid = 'm0',
-    svgRef = null,
-    className = 'hsw-avatar-svg'
-  }) {
-    const norm = normalizeAvatarRole(role)
-    const p = pal || getAvatarPalette(norm)
-    const meta = getPersonaMeta(norm)
-    const stateKey = MASCOT_STATES.includes(animState) ? animState : 'standby'
-    const iv = resolveIdleVariant(seed, norm, idleVariant)
-    const vis = STATE_VISUAL[stateKey] || STATE_VISUAL.standby
-    const lod = size >= 120 ? 'studio' : size >= 36 ? 'card' : 'micro'
-
-    const effectiveVis =
-      stateKey === 'standby' && iv === 'phone'
-        ? { ...vis, gaze: [-0.7, 1.1], blush: 'warm' }
-        : stateKey === 'standby' && iv === 'music'
-        ? { ...vis, eyes: 'happy', brow: 'cheerful', mouth: 'cheerful', blush: 'warm' }
-        : vis
-
-    const cleanUid = String(uid || 'm0').replace(/[^a-zA-Z0-9_-]/g, '') || 'm0'
-    const ids = {
-      bg: `hswm-${cleanUid}-bg`,
-      hair: `hswm-${cleanUid}-hr`,
-      iris: `hswm-${cleanUid}-ir`,
-      scr: `hswm-${cleanUid}-sc`,
-      glow: `hswm-${cleanUid}-gl`,
-      scrClip: `hswm-${cleanUid}-sclip`,
-      eyeClip: `hswm-${cleanUid}-eclip`
-    }
-
-    const isWide = effectiveVis.eyes === 'wide'
-    const showMusicPhones = stateKey === 'standby' && iv === 'music'
-
-    const defs = h(
-      'defs',
-      null,
-      [
-        h('linearGradient', { id: ids.bg, x1: '0', y1: '0', x2: '1', y2: '1' }, [stop('0%', p.tileTop), stop('100%', p.tileBot)], 'gbg'),
-        h('linearGradient', { id: ids.hair, x1: '0.2', y1: '0', x2: '0.8', y2: '1' }, [stop('0%', p.hairHi), stop('46%', p.hair), stop('100%', p.hairLo)], 'ghr'),
-        h('linearGradient', { id: ids.iris, x1: '0', y1: '0', x2: '0', y2: '1' }, [stop('0%', p.eyeTop), stop('50%', p.eyeMid), stop('100%', p.eyeBot)], 'gir'),
-        h('linearGradient', { id: ids.scr, x1: '0', y1: '0', x2: '1', y2: '1' }, [stop('0%', p.scrBg2), stop('100%', p.scrBg)], 'gsc'),
-        h('radialGradient', { id: ids.glow, cx: '0.22', cy: '0.45', r: '0.62' }, [stop('0%', p.accent, 0.36), stop('58%', p.accent, 0.12), stop('100%', p.accent, 0)], 'ggl'),
-        h('clipPath', { id: ids.scrClip }, [polygon('8,36 40,32 42.5,73 10.5,77', {}, 'scp')], 'sclip'),
-        h(
-          'clipPath',
-          { id: ids.eyeClip },
-          [
-            path(
-              isWide
-                ? 'M 56.2,47.8 Q 61.5,42.2 66.8,47.6 Q 67.0,55.8 61.5,56.2 Q 56.2,55.6 56.2,47.8 Z'
-                : 'M 56.6,48.2 Q 61.5,43.0 66.5,48.0 Q 66.8,55.2 61.5,55.6 Q 56.6,55.2 56.6,48.2 Z',
-              {},
-              'ecL'
-            ),
-            path(
-              isWide
-                ? 'M 73.2,47.8 Q 80.0,41.6 86.8,48.0 Q 86.4,56.6 80.0,56.8 Q 73.4,56.4 73.2,47.8 Z'
-                : 'M 73.6,48.2 Q 80.0,42.4 86.6,48.4 Q 86.2,55.8 80.0,56.2 Q 73.8,55.6 73.6,48.2 Z',
-              {},
-              'ecR'
-            )
-          ],
-          'eclip'
-        )
-      ],
-      'defs'
-    )
-
-    const backdrop = g(
-      { 'data-ms-layer': 'backdrop' },
-      [
-        rect(0, 0, 128, 128, { fill: `url(#${ids.bg})` }, 'bg0'),
-        circle(34, 54, 48, { fill: `url(#${ids.glow})` }, 'bg1'),
-        ...(lod === 'studio'
-          ? [
-              circle(108, 42, 1.5, { fill: p.accentHi, opacity: 0.45 }, 'bm0'),
-              circle(114, 62, 1.1, { fill: p.jewelHi, opacity: 0.40 }, 'bm1'),
-              circle(48, 22, 1.2, { fill: WHITE_WARM, opacity: 0.35 }, 'bm2')
-            ]
-          : [])
-      ],
-      'backdrop'
-    )
-
-    const monitorAndDesk = g(
-      { 'data-ms-layer': 'desk-bg', 'data-px-layer': 'desk-bg' },
-      [
-        path('M 22,78 L 28,77 L 31,93 L 21,93 Z', { fill: BEZEL_MID, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'mSt'),
-        path('M 11,93 L 39,93 L 41,97 L 9,97 Z', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'mBs'),
-        g(
-          { 'data-ms-layer': 'monitor' },
-          [
-            polygon('4,34 42,29 45.5,76 7.5,81', { fill: BEZEL_DARK, stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round' }, 'mFrm'),
-            line(5, 34, 41.5, 29.4, { stroke: BEZEL_RIM, strokeWidth: 1.5, strokeLinecap: 'round' }, 'mRim'),
-            polygon('8,36 40,32 42.5,73 10.5,77', { fill: `url(#${ids.scr})`, stroke: INK, strokeWidth: 1.2, strokeLinejoin: 'round' }, 'mGls'),
-            g(
-              { 'data-ms-layer': 'screen-content', clipPath: `url(#${ids.scrClip})` },
-              [
-                ...renderScreenScene(stateKey, p),
-                polygon('8,36 22,34 14,76 10.5,77', { fill: 'rgba(255,255,255,0.06)' }, 'mGlr')
-              ],
-              'screen-content'
-            ),
-            circle(37, 74.5, 1.3, { fill: stateKey === 'blocked' ? CORAL : stateKey === 'standby' ? AMBER : EMERALD }, 'mLed')
-          ],
-          'monitor'
-        ),
-        g(
-          { 'data-ms-layer': 'desk-surface' },
-          [
-            rect(0, 94, 128, 34, { fill: DESK_TOP }, 'dk0'),
-            line(0, 94.5, 128, 94.5, { stroke: BEZEL_MID, strokeWidth: 1.4 }, 'dk1'),
-            rect(4, 96, 120, 29, { rx: 3, fill: DESK_MAT, opacity: 0.72 }, 'dk2'),
-            rect(0, 125, 128, 3, { fill: DESK_EDGE }, 'dk3')
-          ],
-          'desk-surface'
-        )
-      ],
-      'desk-bg'
-    )
-
-    const headRig = g(
-      { 'data-ms-layer': 'head-rig' },
-      [
-        // Graceful slender anime neck + teardrop chin shadow + right ear
-        g(
-          { 'data-ms-layer': 'ear-and-neck' },
-          [
-            path('M 71.5,66 L 80.5,66 L 81.5,78 Q 76,81 70.5,78 Z', { fill: SKIN_BASE, stroke: INK, strokeWidth: 1.7, strokeLinejoin: 'round' }, 'nk0'),
-            path('M 71.5,67 Q 76,73.5 80.5,67 L 80.5,72.5 Q 76,75.5 71.5,72.5 Z', { fill: SKIN_SHADE }, 'nk1'),
-            path('M 92,49.5 C 97.2,48.5 98.2,58.0 92.0,59.0 Z', { fill: SKIN_BASE, stroke: INK, strokeWidth: 1.65, strokeLinejoin: 'round' }, 'er0'),
-            path('M 93.2,52.5 Q 95.4,54.2 93.4,56.5', { fill: 'none', stroke: SKIN_DEEP, strokeWidth: 1.1, strokeLinecap: 'round' }, 'er1')
-          ],
-          'ear-and-neck'
-        ),
-        // Soft sculpted anime cheek & delicate rounded V-chin contour
-        g(
-          { 'data-ms-layer': 'face-base' },
-          [
-            path(
-              'M 55.5,39 C 54.4,48.5 54.8,56.5 58.6,62.4 C 61.8,67.0 66.4,69.6 69.8,69.8 C 75.8,70.0 84.2,66.4 89.6,59.8 C 93.8,54.8 95.0,47.2 94.5,39 C 93.2,26 57.2,26 55.5,39 Z',
-              { fill: SKIN_BASE, stroke: INK, strokeWidth: 1.9, strokeLinejoin: 'round' },
-              'fc0'
-            ),
-            path('M 83,65.2 C 88.5,61.6 92.6,55.2 93.4,47.5 C 91.0,56.2 87.0,62.0 80.5,66.2 Z', { fill: SKIN_SHADE, opacity: 0.65 }, 'fc1'),
-            path('M 68.5,53.8 Q 67.2,55.4 68.8,56.0', { fill: 'none', stroke: SKIN_DEEP, strokeWidth: 1.1, strokeLinecap: 'round' }, 'fc2')
-          ],
-          'face-base'
-        ),
-        g(
-          { 'data-ms-layer': 'cheek-blush' },
-          [
-            ellipse(58.8, 57.6, 3.8, 2.0, { fill: effectiveVis.blush === 'warm' ? BLUSH_WARM : BLUSH_SOFT }, 'blL'),
-            ellipse(83.2, 58.0, 4.6, 2.3, { fill: effectiveVis.blush === 'warm' ? BLUSH_WARM : BLUSH_SOFT }, 'blR'),
-            ...(lod === 'studio'
-              ? [
-                  line(57.2, 58.3, 58.2, 56.9, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH1'),
-                  line(59.4, 58.3, 60.4, 56.9, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH2'),
-                  line(81.4, 58.8, 82.6, 57.2, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH3'),
-                  line(83.8, 58.8, 85.0, 57.2, { stroke: MOUTH_TONGUE, strokeWidth: 0.72, opacity: 0.62 }, 'blH4')
-                ]
-              : [])
-          ],
-          'cheek-blush'
-        ),
-        renderEyesRig(effectiveVis, p, ids, lod, stateKey),
-        renderEyebrows(effectiveVis.brow, p),
-        renderMouth(effectiveVis.mouth),
-        g({ 'data-ms-layer': 'hair-front' }, renderHairFront(meta.hairstyle, p, ids, lod), 'hair-front'),
-        g({ 'data-ms-layer': 'role-accessory' }, renderAccessory(meta.accessory, p), 'role-accessory'),
-        ...(showMusicPhones ? [renderMusicHeadphones(p)] : []),
-        g(
-          { 'data-ms-layer': 'face-light', 'data-px-layer': 'face-light' },
-          [
-            path('M 54.8,40 C 53.8,50 54.8,59.5 59.5,65.2 C 57.4,58.8 56.8,49 57.4,40 Z', { fill: p.accentHi, opacity: 0.34 }, 'fl0'),
-            path('M 54,32 C 52,38 52,44 54,48', { fill: 'none', stroke: p.accentHi, strokeWidth: 1.7, strokeLinecap: 'round', opacity: 0.42 }, 'fl1')
-          ],
-          'face-light'
-        )
-      ],
-      'head-rig'
-    )
-
-    const bodyRig = g(
-      { 'data-ms-layer': 'body-rig', 'data-px-layer': 'body-rig' },
-      [
-        g({ 'data-ms-layer': 'hair-back' }, renderHairBack(meta.hairstyle, p, ids), 'hair-back'),
-        g({ 'data-ms-layer': 'torso-wardrobe' }, renderWardrobe(meta.wardrobe, p, lod), 'torso-wardrobe'),
-        headRig
-      ],
-      'body-rig'
-    )
-
-    // Compact 3-path mechanical keyboard (saves 30 DOM nodes per avatar while staying razor-sharp!)
-    const keyStroke = lod === 'studio' ? { stroke: INK, strokeWidth: 0.55 } : {}
-    const keyboardFg = g(
-      { 'data-ms-layer': 'keyboard-fg' },
-      [
-        rect(14, 120.5, 80, 3.8, { rx: 1.9, fill: p.accent, opacity: 0.44 }, 'kbGlow'),
-        polygon('17,97 89,97 95,120 12,120', { fill: KEY_BODY, stroke: INK, strokeWidth: 2.0, strokeLinejoin: 'round' }, 'kbDeck'),
-        polygon('13,118.2 94,118.2 95,120.8 12,120.8', { fill: p.accentHi, opacity: 0.92 }, 'kbRgb'),
-        ...(lod === 'micro'
-          ? [
-              rect(20, 100.5, 66, 3.2, { rx: 1, fill: KEY_CAP }, 'km0'),
-              rect(18, 105.5, 70, 3.2, { rx: 1, fill: KEY_CAP_HI }, 'km1'),
-              rect(33, 111.0, 40, 3.8, { rx: 1, fill: KEY_CAP_HI }, 'km2')
-            ]
-          : [
-              path(KEY_ROW1_D, { fill: KEY_CAP, ...keyStroke }, 'kr1'),
-              rect(19.5, 99.6, 4.9, 3.2, { rx: 0.8, fill: p.accent, ...keyStroke }, 'kEsc'),
-              path(KEY_ROW2_D, { fill: KEY_CAP, ...keyStroke }, 'kr2'),
-              rect(82.0, 104.2, 5.2, 3.2, { rx: 0.8, fill: p.accent, ...keyStroke }, 'kEnt'),
-              path(KEY_ROW3_D, { fill: KEY_CAP, ...keyStroke }, 'kr3'),
-              rect(15.5, 113.4, 8.0, 3.5, { rx: 0.8, fill: KEY_CAP, ...keyStroke }, 'ksL1'),
-              rect(25.0, 113.4, 7.5, 3.5, { rx: 0.8, fill: KEY_CAP, ...keyStroke }, 'ksL2'),
-              rect(34.2, 113.4, 37.6, 3.6, { rx: 1.0, fill: KEY_CAP_HI, ...keyStroke }, 'ksSp'),
-              rect(73.4, 113.4, 7.5, 3.5, { rx: 0.8, fill: KEY_CAP, ...keyStroke }, 'ksR1'),
-              rect(82.4, 113.4, 8.5, 3.5, { rx: 0.8, fill: p.jewel, opacity: 0.9, ...keyStroke }, 'ksR2')
-            ]),
-        ellipse(108.5, 109.5, 7.5, 9.2, { fill: KEY_BODY, stroke: INK, strokeWidth: 1.9, transform: 'rotate(-8 108.5 109.5)' }, 'ms0'),
-        line(101.5, 107.5, 115.2, 106.2, { stroke: INK, strokeWidth: 1.2 }, 'ms1'),
-        rect(106.8, 102.5, 2.4, 4.2, { rx: 1.2, fill: p.accentHi, transform: 'rotate(-8 108.0 104.6)' }, 'ms2')
-      ],
-      'keyboard-fg'
-    )
-
-    const keySparks = g(
-      { 'data-ms-layer': 'key-sparks', style: stateKey === 'writing' ? { opacity: 0.92 } : { opacity: 0 } },
-      [
-        line(37, 98, 34, 94, { stroke: p.jewel, strokeWidth: 1.6, strokeLinecap: 'round' }, 'kp0'),
-        line(43, 97, 44, 93, { stroke: p.accentHi, strokeWidth: 1.6, strokeLinecap: 'round' }, 'kp1'),
-        line(72, 97, 74, 93, { stroke: p.jewel, strokeWidth: 1.6, strokeLinecap: 'round' }, 'kp2'),
-        circle(67, 95, 1.3, { fill: WHITE_WARM }, 'kp3')
-      ],
-      'key-sparks'
-    )
-
-    const screenGlow = g(
-      { 'data-ms-layer': 'screen-glow', 'data-px-layer': 'screen-glow' },
-      [
-        polygon('40,32 66,26 64,84 42.5,73', { fill: p.accentGlow, opacity: 0.24 }, 'sg0'),
-        polygon('8,36 40,32 42.5,73 10.5,77', { fill: p.accentHi, opacity: 0.08 }, 'sg1')
-      ],
-      'screen-glow'
-    )
-
-    return h(
-      'svg',
-      {
-        ref: svgRef || undefined,
-        viewBox: MASCOT_VIEWBOX,
-        width: '100%',
-        height: '100%',
-        shapeRendering: 'geometricPrecision',
-        className,
-        'data-ms-role': norm,
-        'data-ms-hair': meta.hairstyle,
-        'data-ms-wardrobe': meta.wardrobe,
-        'data-ms-acc': meta.accessory,
-        'data-ms-state': stateKey,
-        'data-ms-idle': stateKey === 'standby' ? iv : undefined,
-        'data-ms-lod': lod,
-        'aria-hidden': 'true'
-      },
-      [
-        defs,
-        backdrop,
-        monitorAndDesk,
-        bodyRig,
-        keyboardFg,
-        renderHandsRig(stateKey, iv, p, meta.wardrobe),
-        keySparks,
-        screenGlow,
-        renderFxLayer(stateKey, iv, p)
-      ],
-      'svg'
-    )
+    // Soft cheek-framing sidelocks curving inward gently near chin
+    drawSprite(g, 25, 20, ['obbo', 'obbo', 'obdo', 'obdo', 'obdo', '.odo', '.odo', '..oo'], hm)
+    drawSprite(g, 46, 20, ['obho', 'obho', 'obho', 'obbo', 'obbo', 'odbo', 'odbo', '.oo.'], hm)
   }
 }
 
-// ── React Adapter Factory (drop-in for packages/desktop/plugin.js!) ─────────
+// ── 5. 10 Stylish Pixel Wardrobes (x: 25..52, y: 38..50) ────────────────────
 
-export function createReactMascotGlyph({ jsx, jsxs, useId, memo }) {
-  const reactH = (tag, props, children, key) => {
-    const cleanProps = {}
-    if (props) {
-      for (const k in props) {
-        if (props[k] !== undefined) cleanProps[k] = props[k]
+function paintWardrobe(g, persona, pal) {
+  const wm = {
+    O: CORE_INK.masterInk,
+    u: pal.outfit,
+    U: pal.outfitHi,
+    v: pal.outfitLo,
+    V: pal.outfitDeep,
+    w: WORKSTATION_SURFACE.shirtWhite,
+    W: WORKSTATION_SURFACE.shirtShade,
+    a: pal.accent,
+    A: pal.accentHi,
+    j: pal.jewel,
+    D: WORKSTATION_SURFACE.bezelDark,
+    R: WORKSTATION_SURFACE.bezelRim,
+    s: persona.skin.softShade
+  }
+
+  // Sculpted shoulder + upper-chest torso silhouette (x: 26..51, y: 38..49)
+  const fillBase = (mainCol, shadeCol) => {
+    for (let y = 38; y <= 49; y++) {
+      const inset = y === 38 ? 5 : y === 39 ? 3 : y === 40 ? 2 : y === 41 ? 1 : 0
+      const xL = 26 + inset
+      const xR = 51 - inset
+      setPx(g, xL, y, CORE_INK.masterInk)
+      setPx(g, xR, y, CORE_INK.masterInk)
+      for (let x = xL + 1; x < xR; x++) {
+        setPx(g, x, y, x <= xL + 2 || x >= xR - 2 ? shadeCol : mainCol)
       }
     }
-    if (Array.isArray(children)) {
-      const flat = children.filter(Boolean)
-      if (flat.length > 1) return jsxs(tag, { ...cleanProps, children: flat }, key)
-      if (flat.length === 1) return jsx(tag, { ...cleanProps, children: flat[0] }, key)
-      return jsx(tag, cleanProps, key)
-    }
-    if (children != null) return jsx(tag, { ...cleanProps, children }, key)
-    return jsx(tag, cleanProps, key)
+    fillRect(g, 31, 38, 15, 1, CORE_INK.masterInk)
   }
-  const renderSvg = makeBuilder(reactH)
-  return memo(function RoleAvatarGlyph({
+
+  const wType = persona.wardrobe
+  if (wType === 'coord_blazer') {
+    fillBase(pal.outfit, pal.outfitLo)
+    drawSprite(
+      g,
+      32,
+      38,
+      [
+        'O.OwwwwwwwO.O',
+        'OUIwOaaaOwIUO',
+        'OUUOwOaOwOUUO',
+        '.OUwOaaaOwUO.',
+        '..OUOaaaOUO..',
+        '...OOaaaOO...',
+        '....OaaaO....',
+        '....OaaaO....',
+        '.....OaO.....'
+      ].map(r => r.replace(/I/g, 'U')),
+      wm
+    )
+    // Gold lapel badge
+    setPx(g, 45, 43, pal.jewel)
+    setPx(g, 46, 43, pal.jewel)
+  } else if (wType === 'cyber_hoodie') {
+    fillBase(pal.outfit, pal.outfitLo)
+    drawSprite(
+      g,
+      30,
+      37,
+      [
+        '..OOOOOOOOOOOOO..',
+        '.OUUUUUUUUUUUUUO.',
+        'OUUvvvvvvvvvvvUUO',
+        '.OOUUUUUUUUUUUOO.',
+        '...OwwOOOOOwwO...',
+        '...OwO.....OwO...',
+        '...OwO.....OwO...',
+        '...OaO.....OaO...'
+      ],
+      wm
+    )
+    // Neon cyber shoulder piping
+    for (let y = 41; y <= 48; y++) {
+      setPx(g, 29, y, pal.accentHi)
+      setPx(g, 48, y, pal.accentHi)
+    }
+  } else if (wType === 'cozy_cardigan') {
+    fillBase(pal.outfit, pal.outfitLo)
+    drawSprite(
+      g,
+      32,
+      38,
+      [
+        'O.OwwwwwwwO.O',
+        '.OWwwOawOwwWO',
+        '..OWwaaaawWO.',
+        '...OwwjwwO...',
+        '...OvwwwvO...',
+        '....OwwwO....',
+        '....OvwwO....',
+        '.....OwO.....'
+      ],
+      wm
+    )
+  } else if (wType === 'street_bomber') {
+    fillBase(pal.outfit, pal.outfitDeep)
+    // Contrast raglan dark sleeves
+    for (let y = 40; y <= 49; y++) {
+      fillRect(g, 27, y, 5, 1, pal.outfitDeep)
+      fillRect(g, 46, y, 5, 1, pal.outfitDeep)
+    }
+    drawSprite(
+      g,
+      32,
+      38,
+      [
+        'OvvvvvvvvvvvO',
+        'OAAAAAAAAAAA0'.replace('0', 'O'),
+        '.OvvvvvvvvvO.',
+        '......j......',
+        '......j......',
+        '......j......',
+        '......j......',
+        '......j......'
+      ],
+      wm
+    )
+  } else if (wType === 'lab_turtleneck') {
+    fillBase(WORKSTATION_SURFACE.shirtWhite, WORKSTATION_SURFACE.shirtShade)
+    drawSprite(
+      g,
+      33,
+      37,
+      [
+        '.OOOOOOOOO.',
+        '.OVVVVVVVO.',
+        'OWOVVVVVOWO',
+        'OWOVVVVVOWO',
+        '.OWOVVVOWO.',
+        '.OWOVVVOWO.',
+        '..OOVVVOO..',
+        '..OOVVVOO..'
+      ],
+      wm
+    )
+    // Chest pocket + colored pen
+    fillRect(g, 44, 44, 4, 3, WORKSTATION_SURFACE.shirtShade)
+    setPx(g, 45, 43, pal.accent)
+    setPx(g, 45, 44, pal.accent)
+  } else if (wType === 'knit_beret_sweater') {
+    fillBase(pal.outfit, pal.outfitLo)
+    drawSprite(
+      g,
+      31,
+      38,
+      [
+        '.OOOOOOOOOOOOO.',
+        'OUUUUUUUUUUUUUO',
+        '.OjjjjjjjjjjjO.',
+        '..OOOOOOOOOOO..'
+      ],
+      wm
+    )
+    // Cute knit dash texture
+    for (let x = 30; x <= 47; x += 3) {
+      setPx(g, x, 45, pal.outfitLo)
+      setPx(g, x + 1, 45, pal.outfitLo)
+    }
+  } else if (wType === 'ops_tech_vest') {
+    fillBase(pal.accent, pal.accentLo)
+    // Dark tactical vest over role tee
+    for (let y = 39; y <= 49; y++) {
+      fillRect(g, 31, y, 16, 1, WORKSTATION_SURFACE.bezelDark)
+      setPx(g, 31, y, CORE_INK.masterInk)
+      setPx(g, 46, y, CORE_INK.masterInk)
+      setPx(g, 39, y, WORKSTATION_SURFACE.bezelRim)
+    }
+    // Harness straps & bright buckle clasps
+    for (let y = 39; y <= 49; y++) {
+      setPx(g, 34, y, pal.outfitHi)
+      setPx(g, 43, y, pal.outfitHi)
+    }
+    fillRect(g, 33, 43, 3, 2, pal.jewel)
+    fillRect(g, 42, 43, 3, 2, pal.jewel)
+  } else if (wType === 'studio_tee_phones') {
+    fillBase(pal.outfit, pal.outfitLo)
+    fillRect(g, 35, 38, 7, 2, persona.skin.softShade)
+    fillRect(g, 34, 45, 10, 2, pal.accent)
+    // Chunky studio headphones resting around neck!
+    drawSprite(
+      g,
+      31,
+      39,
+      [
+        'OaaO.......OaaO',
+        'OajO.......OajO',
+        'OaaODDDDDDDOaaO',
+        '.OO..OOOOO..OO.'
+      ],
+      wm
+    )
+  } else if (wType === 'rolled_vest_shirt') {
+    fillBase(WORKSTATION_SURFACE.shirtWhite, WORKSTATION_SURFACE.shirtShade)
+    for (let y = 39; y <= 49; y++) {
+      fillRect(g, 32, y, 14, 1, pal.outfit)
+      setPx(g, 32, y, CORE_INK.masterInk)
+      setPx(g, 45, y, CORE_INK.masterInk)
+    }
+    drawSprite(
+      g,
+      34,
+      38,
+      [
+        'OwwwwwwwO',
+        '.OwwawwO.',
+        '..Owawo..'.replace('o', 'O'),
+        '...OaO...',
+        '....j....',
+        '....u....',
+        '....j....'
+      ],
+      wm
+    )
+  } else {
+    // tactical_trench
+    fillBase(pal.outfit, pal.outfitLo)
+    drawSprite(
+      g,
+      30,
+      38,
+      [
+        'OUUODDDDDOUUO',
+        'OUUUDDDDDUUUO',
+        '.OUUODDDDUUO.',
+        '..OUUODDUUO..',
+        '...OOjOOjOO..',
+        '.....uOOu....'
+      ],
+      wm
+    )
+    // Shoulder epaulette tabs
+    fillRect(g, 28, 40, 3, 1, pal.jewel)
+    fillRect(g, 47, 40, 3, 1, pal.jewel)
+  }
+}
+
+// ── 6. 26 Role Signature Pixel Accessories ──────────────────────────────────
+
+function paintAccessory(g, persona, pal) {
+  const acc = persona.accessory
+  const am = {
+    O: CORE_INK.masterInk,
+    g: WORKSTATION_SURFACE.goldBright,
+    G: WORKSTATION_SURFACE.goldMid,
+    S: WORKSTATION_SURFACE.goldShade,
+    a: pal.accent,
+    A: pal.accentHi,
+    j: pal.jewel,
+    J: pal.jewelHi,
+    w: WORKSTATION_SURFACE.shirtWhite,
+    e: WORKSTATION_SURFACE.emerald,
+    D: WORKSTATION_SURFACE.bezelDark,
+    R: WORKSTATION_SURFACE.bezelRim,
+    c: WORKSTATION_SURFACE.cyanSoft,
+    l: 'rgba(196,238,255,0.22)'
+  }
+
+  const drawGlasses = shape => {
+    const fr =
+      shape === 'round' || shape === 'scholar'
+        ? am.j
+        : shape === 'cat'
+        ? am.a
+        : shape === 'hud'
+        ? am.c
+        : shape === 'half'
+        ? am.O
+        : am.A
+    // 100% transparent interior ('.') so 7x7 jewel eyes sparkle completely unoccluded!
+    // Slim 1px perimeter frames + crisp 1px opaque specular corner glint!
+    const gm = { f: fr, g: am.g, w: am.w, A: am.A }
+    if (shape === 'round' || shape === 'scholar') {
+      drawSprite(g, 28, 22, ['.fffff.', 'fw....f', 'f.....f', 'f.....f', 'f.....f', '.fffff.'], gm)
+      drawSprite(g, 37, 22, ['.ffffff.', 'fw.....f', 'f......f', 'f......f', 'f......f', '.ffffff.'], gm)
+      fillRect(g, 35, 24, 2, 1, fr)
+      if (shape === 'scholar') fillRect(g, 44, 13, 2, 2, am.j)
+    } else if (shape === 'cat') {
+      drawSprite(g, 28, 22, ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'], gm)
+      drawSprite(g, 37, 22, ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'], gm)
+      fillRect(g, 35, 23, 2, 1, fr)
+    } else if (shape === 'half') {
+      fillRect(g, 28, 22, 7, 1, am.O)
+      fillRect(g, 37, 22, 8, 1, am.O)
+      fillRect(g, 35, 22, 2, 1, am.O)
+      setPx(g, 29, 23, am.w)
+      setPx(g, 38, 23, am.w)
+      fillRect(g, 29, 28, 5, 1, am.A)
+      fillRect(g, 38, 28, 6, 1, am.A)
+    } else {
+      // thin / rect / hud
+      drawSprite(g, 28, 22, ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'], gm)
+      drawSprite(g, 37, 22, ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'], gm)
+      fillRect(g, 35, 24, 2, 1, fr)
+      if (shape === 'hud') fillRect(g, 39, 21, 3, 1, am.g)
+    }
+  }
+
+  switch (acc) {
+    case 'crown':
+      drawSprite(
+        g,
+        32,
+        4,
+        [
+          '.....O.....',
+          '.O..OgO..O.',
+          'OgO.OgO.OgO',
+          'OggOgggOggO',
+          'OggGgjgGggO',
+          'OGGGGGGGGGO',
+          '.OOOOOOOOO.'
+        ],
+        am
+      )
+      break
+    case 'star_halo':
+      drawSprite(g, 35, 3, ['...O...', '..OjO..', '.OjJjO.', 'OjjJjjO', '.OjJjO.', '..OjO..', '...O...'], am)
+      fillRect(g, 30, 9, 5, 1, am.g)
+      fillRect(g, 42, 9, 5, 1, am.g)
+      break
+    case 'captain_star':
+      drawSprite(g, 41, 11, ['..O..', '.OjO.', 'OjjjO', '.OjO.', 'O...O'], am)
+      break
+    case 'thin_glasses':
+      drawGlasses('thin')
+      break
+    case 'chess_pin':
+      drawSprite(g, 41, 9, ['O.O.O', 'OjOjO', 'OjjjO', 'OaaaO', '.OOO.'], am)
+      break
+    case 'dual_clips':
+      fillRect(g, 41, 14, 5, 2, am.a)
+      fillRect(g, 42, 17, 4, 2, am.j)
+      break
+    case 'code_clip':
+      drawSprite(g, 40, 13, ['OAAAAAO', 'ODjDjDO', 'OAAAAAO'], am)
+      break
+    case 'beret_stylus':
+      // Deep berry-contrast artist beret tilted cleanly across left crown so sakura bun shines on right!
+      drawSprite(
+        g,
+        24,
+        6,
+        [
+          '......O.......',
+          '...OOOOOOO....',
+          '.OOuuuuuuOO...',
+          'OuuUuuuuuuuO..',
+          'OuuuuuuuuuuOO.',
+          '.OOOOOOOOOO...'
+        ],
+        { ...am, u: pal.outfit, U: pal.outfitHi }
+      )
+      break
+    case 'quill_pin':
+      // Tucked neatly into right side-hair (never sticking high like a broken antenna!)
+      drawSprite(g, 43, 12, ['...OO', '..Ojj', '.OjaO', 'OjaO.', 'OO...'], am)
+      break
+    case 'check_glasses':
+      drawGlasses('half')
+      drawSprite(g, 43, 12, ['.OOO.', 'OeeeO', 'OeweO', 'OeeeO', '.OOO.'], am)
+      break
+    case 'rect_glasses':
+      drawGlasses('rect')
+      break
+    case 'cyber_horns':
+      drawSprite(g, 28, 6, ['.OO.', 'OaaO', 'OjaO', '.OaO', '..OO'], am)
+      drawSprite(g, 44, 6, ['.OO.', 'OaaO', 'OajO', 'OaO.', 'OO..'], am)
+      break
+    case 'loupe_clip':
+      drawSprite(g, 40, 13, ['.OOO.', 'OjlJO', 'OlllO', 'OjjjO', '.OOO.'], am)
+      fillRect(g, 45, 15, 3, 1, am.R)
+      break
+    case 'visor_shield':
+      // Crisp opaque neon visor trim + shield emblem (zero semi-transparent forehead smudge!)
+      fillRect(g, 29, 14, 17, 1, am.A)
+      fillRect(g, 30, 15, 3, 1, am.c)
+      drawSprite(g, 44, 13, ['OOO', 'OjO', '.O.'], am)
+      break
+    case 'bolt_pins':
+      drawSprite(g, 41, 11, ['..OO', '.OjO', 'OjjO', '.OjO', 'OO..'], am)
+      drawSprite(g, 28, 12, ['.OO', 'OAO', '.O.'], am)
+      break
+    case 'aviator_goggles':
+    case 'foundry_goggles':
+      drawSprite(
+        g,
+        28,
+        10,
+        [
+          '.OOOOO...OOOOO.',
+          'ODwjjDO.ODwjjDO',
+          'ODjjjDODODjjjDO',
+          'ODjjjDO.ODjjjDO',
+          '.OOOOO...OOOOO.'
+        ],
+        am
+      )
+      break
+    case 'scholar_glasses':
+      drawGlasses('scholar')
+      break
+    case 'round_glasses':
+      drawGlasses('round')
+      break
+    case 'comms_ear':
+      drawSprite(g, 40, 25, ['.......OO', '......ODAO', '.....R.OO', 'cRRRR....'], am)
+      break
+    case 'hud_glasses':
+      drawGlasses('hud')
+      break
+    case 'satin_bow':
+      drawSprite(g, 41, 11, ['OO..OO', 'OaOOaO', 'OajjaO', 'OAOOAO', 'OO..OO'], am)
+      break
+    case 'leaf_pin':
+      drawSprite(g, 41, 13, ['..OOO', '.OAAO', 'OjAO.', '.OO..'], am)
+      break
+    case 'pen_accent':
+      // Sleek stylist fountain-pen tucked cleanly into right crown hair!
+      drawSprite(g, 42, 13, ['...OO', '..OjO', '.OjO.', 'OjO..', 'OO...'], am)
+      break
+    case 'cat_glasses':
+      drawGlasses('cat')
+      break
+    case 'prism_rings':
+      drawSprite(g, 42, 11, ['.O.', 'OjO', '.O.'], am)
+      drawSprite(g, 29, 12, ['.O.', 'OAO', '.O.'], am)
+      break
+    default:
+      break
+  }
+}
+
+// ── 7. Subtle Atmospheric Monitor Rim-Light Along Outer-Left Edge ONLY (`face-light`) ──
+
+function paintFaceLight(g, pal) {
+  // Never cuts vertically across left eye or bangs! Strictly delicate rim pixels on outer cheek/hair!
+  const glow = pal.accentHi
+  const soft = pal.accentSoft
+  // Outer-left hair rim (x=25..26, outside bangs/face)
+  setPx(g, 25, 17, soft)
+  setPx(g, 25, 18, glow)
+  setPx(g, 25, 19, glow)
+  setPx(g, 25, 20, soft)
+  // Soft lower-left jawline monitor kiss (x=27..28, y=29..33 — safely below left eye!)
+  setPx(g, 27, 29, soft)
+  setPx(g, 28, 30, glow)
+  setPx(g, 28, 31, soft)
+  setPx(g, 29, 32, soft)
+}
+
+// ── Master Character Layer Builder (Shared Contract with pixel_workstation_anim.mjs) ──
+
+export function buildCharacterLayers({ persona, pal, animState = 'standby', idleVariant = 'coffee' }) {
+  const p = persona || getMemberPersona('coder')
+  const palette = pal || getAvatarPalette(p.role, p.variantId)
+  const st = MASCOT_STATES.includes(animState) ? animState : 'standby'
+  let expr = STATE_EXPR[st] || STATE_EXPR.standby
+
+  // Cozy Standby expressions: gentle downward phone glance, joyful ^_^ music eyes!
+  if (st === 'standby' && idleVariant === 'phone') {
+    expr = { ...expr, gaze: [0, 1], blush: 'warm' }
+  } else if (st === 'standby' && idleVariant === 'music') {
+    expr = { ...expr, eyes: 'happy', brow: 'cheerful', mouth: 'cheerful', blush: 'warm' }
+  }
+
+  return {
+    eyeMode: expr.eyes,
+    hairBack: makeLayer(g => paintHairBack(g, p, palette)),
+    torso: makeLayer(g => paintWardrobe(g, p, palette)),
+    headBase: makeLayer(g => paintHeadBase(g, p, palette, expr)),
+    eyesOpen: makeLayer(g => paintEyesOpenFrame(g, p)),
+    iris: makeLayer(g => paintIrisGroup(g, p, palette, expr.gaze)),
+    eyesBlink: makeLayer(g => paintEyesBlink(g, p)),
+    eyesHappy: makeLayer(g => paintEyesHappy(g, p, palette, st === 'done')),
+    eyesSquint: makeLayer(g => paintEyesSquint(g, p, palette)),
+    eyesWide: makeLayer(g => paintEyesWide(g, p, palette)),
+    brows: makeLayer(g => paintEyebrows(g, p, expr.brow)),
+    mouth: makeLayer(g => paintMouth(g, expr.mouth)),
+    hairFront: makeLayer(g => paintHairFront(g, p, palette)),
+    accessory: makeLayer(g => paintAccessory(g, p, palette)),
+    faceLight: makeLayer(g => paintFaceLight(g, palette))
+  }
+}
+
+// ── 64x64 Crisp Pixel-Art Workstation, Props, 11 States & WAAPI Rig ─────────
+const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi } = (() => {
+  const MascotCore = {
+    normalizeAvatarRole,
+    getMemberPersona,
+    getPersonaMeta,
+    getAvatarPalette,
+    resolveAvatarAnimState,
+    resolveIdleVariant,
+    buildCharacterLayers
+  }
+/**
+ * Hermes Swarm v15.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
+ *
+ * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
+ * Zero Bezier curves · Zero #hex · 100% rgb()/rgba() · Zero plugin_validate_desktop hazards.
+ */
+
+
+
+// ── Shared integer pixel grid + horizontal-run SVG path compiler ────────────
+
+function createGrid64() {
+  return Array.from({ length: PX_SIZE }, () => new Array(PX_SIZE).fill(null))
+}
+
+function px(grid, x, y, color) {
+  const xi = x | 0
+  const yi = y | 0
+  if (!color || xi < 0 || yi < 0 || xi >= PX_SIZE || yi >= PX_SIZE) return
+  grid[yi][xi] = color
+}
+
+function rect(grid, x, y, w, h, color) {
+  if (!color || w <= 0 || h <= 0) return
+  const x0 = Math.max(0, x | 0)
+  const y0 = Math.max(0, y | 0)
+  const x1 = Math.min(PX_SIZE, (x | 0) + (w | 0))
+  const y1 = Math.min(PX_SIZE, (y | 0) + (h | 0))
+  for (let yy = y0; yy < y1; yy++) {
+    const row = grid[yy]
+    for (let xx = x0; xx < x1; xx++) row[xx] = color
+  }
+}
+
+function hline(grid, x, y, w, color) {
+  rect(grid, x, y, w, 1, color)
+}
+
+function vline(grid, x, y, h, color) {
+  rect(grid, x, y, 1, h, color)
+}
+
+function stamp(grid, x0, y0, rows, cmap) {
+  for (let dy = 0; dy < rows.length; dy++) {
+    const line = rows[dy]
+    const yy = (y0 | 0) + dy
+    if (yy < 0 || yy >= PX_SIZE) continue
+    for (let dx = 0; dx < line.length; dx++) {
+      const ch = line[dx]
+      if (ch === '.' || ch === ' ') continue
+      const col = cmap[ch]
+      if (!col) continue
+      const xx = (x0 | 0) + dx
+      if (xx >= 0 && xx < PX_SIZE) grid[yy][xx] = col
+    }
+  }
+}
+
+function compileGridToPaths(grid) {
+  const byColor = new Map()
+  for (let y = 0; y < PX_SIZE; y++) {
+    const row = grid[y]
+    for (let x = 0; x < PX_SIZE; ) {
+      const col = row[x]
+      if (!col) {
+        x++
+        continue
+      }
+      let end = x + 1
+      while (end < PX_SIZE && row[end] === col) end++
+      const w = end - x
+      const seg = `M${x} ${y}h${w}v1h-${w}z`
+      const prev = byColor.get(col)
+      if (prev) prev.push(seg)
+      else byColor.set(col, [seg])
+      x = end
+    }
+  }
+  const out = []
+  for (const [fill, segs] of byColor.entries()) {
+    out.push({ d: segs.join(''), fill })
+  }
+  return out
+}
+
+// ── Hue-shifted workstation & surface color constants (from palette_bible.json) ─
+
+const WS = {
+  ink: 'rgb(28,17,44)',
+  softInk: 'rgba(50,32,74,0.62)',
+  deskTop: 'rgb(22,25,40)',
+  deskRim: 'rgb(42,48,74)',
+  deskEdge: 'rgb(13,15,26)',
+  deskMat: 'rgb(30,35,56)',
+  deskMatRim: 'rgb(52,60,92)',
+  bezelDark: 'rgb(26,30,48)',
+  bezelMid: 'rgb(48,56,86)',
+  bezelHi: 'rgb(88,100,142)',
+  bezelRim: 'rgb(122,138,178)',
+  screenVoid: 'rgb(14,18,32)',
+  screenDeep: 'rgb(20,26,46)',
+  keyChassis: 'rgb(32,38,60)',
+  keyChassisHi: 'rgb(58,68,102)',
+  keyCap: 'rgb(76,88,124)',
+  keyCapHi: 'rgb(118,132,174)',
+  keyCapShade: 'rgb(44,52,80)',
+  mouseBody: 'rgb(60,70,102)',
+  mouseShade: 'rgb(38,44,68)',
+  mouseHi: 'rgb(112,126,170)',
+  goldBright: 'rgb(255,218,104)',
+  goldMid: 'rgb(242,182,66)',
+  goldShade: 'rgb(192,132,42)',
+  emerald: 'rgb(64,226,156)',
+  emeraldHi: 'rgb(164,252,214)',
+  emeraldDark: 'rgb(34,154,108)',
+  amber: 'rgb(250,176,56)',
+  amberHi: 'rgb(255,230,148)',
+  coral: 'rgb(246,88,108)',
+  coralDark: 'rgb(168,42,64)',
+  cyanSoft: 'rgb(114,230,255)',
+  cyanDeep: 'rgb(46,136,184)',
+  violetSoft: 'rgb(194,148,255)',
+  violetDeep: 'rgb(112,72,186)',
+  whitePure: 'rgb(255,255,255)',
+  whiteSoft: 'rgb(232,240,255)',
+  ceramicHi: 'rgb(254,254,255)',
+  ceramicMug: 'rgb(244,244,252)',
+  ceramicShade: 'rgb(192,198,224)',
+  coffeeRich: 'rgb(104,60,44)',
+  coffeeCrema: 'rgb(168,112,78)',
+  steamHi: 'rgba(244,250,255,0.82)',
+  steamSoft: 'rgba(210,232,255,0.46)',
+  phoneShell: 'rgb(40,44,70)',
+  phoneRim: 'rgb(96,108,148)',
+  phoneScreen: 'rgb(218,240,255)',
+  phonePink: 'rgb(252,172,214)',
+  phoneMint: 'rgb(142,242,208)',
+  phoneLav: 'rgb(196,174,255)',
+  phoneGlow: 'rgba(182,226,255,0.34)',
+  phoneGlowSoft: 'rgba(222,196,255,0.18)',
+  sweatHi: 'rgb(236,252,255)',
+  sweatMid: 'rgb(116,208,255)',
+  sweatDeep: 'rgb(56,128,214)',
+  loupeRim: 'rgb(172,188,218)',
+  loupeShade: 'rgb(88,100,136)',
+  loupeGlass: 'rgba(142,236,255,0.44)',
+  loupeWood: 'rgb(122,74,56)',
+  cardBgTop: 'rgb(22,20,38)',
+  cardBgMid: 'rgb(17,19,33)',
+  wallShelf: 'rgb(34,36,58)'
+}
+
+function parseRgbTuple(str, fallback = [96, 196, 255]) {
+  if (Array.isArray(str) && str.length >= 3) return [str[0] | 0, str[1] | 0, str[2] | 0]
+  const m = String(str || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+  if (!m) return fallback
+  return [+m[1], +m[2], +m[3]]
+}
+
+function rgb(t, a) {
+  return a != null
+    ? `rgba(${Math.round(t[0])},${Math.round(t[1])},${Math.round(t[2])},${a})`
+    : `rgb(${Math.round(t[0])},${Math.round(t[1])},${Math.round(t[2])})`
+}
+
+function mix(a, b, k) {
+  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+}
+
+function extractColorRamps(persona, pal) {
+  const accentT = parseRgbTuple(
+    (persona && persona.accentRgb) || (pal && (pal.accentRgb || pal.fg || (pal.c && pal.c.M))),
+    [82, 210, 255]
+  )
+  const outfitT = parseRgbTuple(
+    (persona && persona.outfitRgb) || (pal && (pal.outfitRgb || (pal.c && pal.c.u))),
+    [58, 120, 190]
+  )
+  const jewelT = parseRgbTuple(
+    (persona && persona.jewelRgb) || (pal && (pal.jewelRgb || (pal.c && pal.c.j))),
+    [255, 218, 104]
+  )
+
+  const skinSrc = (persona && persona.skin) || (pal && pal.skin) || {}
+  const skin = {
+    hi: skinSrc.highlight || 'rgb(255,244,232)',
+    base: skinSrc.base || 'rgb(252,224,204)',
+    shade: skinSrc.softShade || 'rgb(236,184,162)',
+    deep: skinSrc.deepContour || 'rgb(206,136,124)',
+    selOut: skinSrc.selOut || 'rgb(76,38,52)'
+  }
+
+  const outfit = {
+    hi: (pal && pal.outfitHi) || rgb(mix(outfitT, [255, 250, 240], 0.34)),
+    base: (pal && pal.outfit) || rgb(outfitT),
+    sleeve: (pal && pal.sleeve) || (pal && pal.outfit) || rgb(outfitT),
+    cuff: (pal && pal.cuff) || rgb(mix(outfitT, [255, 250, 240], 0.45)),
+    shade: (pal && pal.outfitLo) || rgb(mix(outfitT, [24, 16, 46], 0.42)),
+    selOut: (pal && pal.outfitDeep) || WS.ink
+  }
+
+  const accent = {
+    tuple: accentT,
+    hi: rgb(mix(accentT, [255, 255, 255], 0.56)),
+    bright: rgb(accentT),
+    mid: rgb(mix(accentT, [20, 24, 48], 0.35)),
+    deep: rgb(mix(accentT, [16, 18, 36], 0.68)),
+    glow16: rgb(accentT, 0.16),
+    glow28: rgb(accentT, 0.28),
+    glow44: rgb(accentT, 0.44),
+    glow62: rgb(accentT, 0.62)
+  }
+
+  const jewel = {
+    tuple: jewelT,
+    bright: rgb(jewelT),
+    hi: rgb(mix(jewelT, [255, 255, 255], 0.45)),
+    shade: rgb(mix(jewelT, [28, 18, 44], 0.45))
+  }
+
+  return { skin, outfit, accent, jewel }
+}
+
+// ── 1. Backdrop & Ambient Studio Lighting ───────────────────────────────────
+
+function buildBackdropPaths(accent, animState) {
+  const g = createGrid64()
+  // Crisp twilight studio room backdrop (top wall -> lower horizon)
+  rect(g, 0, 0, 64, 24, WS.cardBgTop)
+  rect(g, 0, 24, 64, 23, WS.cardBgMid)
+  // Subtle ambient role-tinted back-wall light strip & soft pixel bokeh bands
+  const tintTop = animState === 'blocked' ? 'rgba(246,88,108,0.14)' : accent.glow16
+  const tintRim = animState === 'blocked' ? 'rgba(250,176,56,0.28)' : accent.glow28
+  rect(g, 0, 0, 64, 6, tintTop)
+  hline(g, 2, 11, 60, WS.wallShelf)
+  hline(g, 2, 12, 60, tintRim)
+  // Subtle decorative studio pixel pegs / acoustic panel ticks on right wall
+  for (let x = 52; x <= 60; x += 4) {
+    vline(g, x, 3, 6, 'rgba(122,138,178,0.16)')
+  }
+  return compileGridToPaths(g)
+}
+
+// ── 2. Desk, Large 3/4 OLED Monitor Shell & Ergonomic Mouse ─────────────────
+
+function buildDeskAndMonitorShellPaths(accent, animState) {
+  const g = createGrid64()
+
+  // Desk surface (y: 47..63) + stitched desk mat (x: 5..62, y: 49..62)
+  hline(g, 0, 47, 64, WS.deskRim)
+  rect(g, 0, 48, 64, 15, WS.deskTop)
+  hline(g, 0, 63, 64, WS.deskEdge)
+  // Desk mat with subtle 1px highlight stitch
+  rect(g, 5, 49, 57, 13, WS.deskMat)
+  hline(g, 6, 49, 55, WS.deskMatRim)
+  vline(g, 5, 50, 11, WS.deskMatRim)
+  // Monitor bounce reflection along desk top rim under screen
+  const rimGlow = animState === 'blocked' ? 'rgba(250,176,56,0.52)' : animState === 'standby' ? accent.glow28 : accent.glow44
+  hline(g, 3, 47, 22, rimGlow)
+  hline(g, 4, 48, 19, animState === 'blocked' ? 'rgba(246,88,108,0.22)' : accent.glow16)
+
+  // Monitor stand (x: 6..18, y: 42..47)
+  rect(g, 10, 42, 5, 4, WS.bezelDark)
+  vline(g, 14, 42, 4, WS.bezelMid)
+  vline(g, 10, 42, 4, WS.ink)
+  rect(g, 6, 46, 13, 2, WS.bezelMid)
+  hline(g, 7, 46, 11, WS.bezelHi)
+  hline(g, 6, 47, 13, WS.ink)
+  px(g, 6, 46, WS.ink)
+  px(g, 18, 46, WS.ink)
+
+  // Large Left 3/4 OLED Monitor Bezel (x: 2..23, y: 14..42)
+  // Outer sel-out rounded corners
+  rect(g, 3, 14, 19, 1, WS.ink)
+  rect(g, 3, 42, 19, 1, WS.ink)
+  vline(g, 2, 15, 27, WS.ink)
+  vline(g, 23, 15, 27, WS.ink)
+  // Bezel body + angled 3/4 right depth panel (x: 21..22)
+  rect(g, 3, 15, 20, 27, WS.bezelDark)
+  hline(g, 3, 15, 19, WS.bezelMid)
+  vline(g, 3, 15, 26, WS.bezelMid)
+  vline(g, 21, 15, 26, WS.bezelHi)
+  vline(g, 22, 15, 26, WS.bezelMid)
+  hline(g, 3, 40, 19, WS.bezelMid)
+  hline(g, 3, 41, 19, WS.bezelDark)
+  // Bright top-right bezel specular catchlight
+  px(g, 21, 15, WS.bezelRim)
+  px(g, 21, 16, WS.bezelRim)
+  px(g, 20, 15, WS.bezelHi)
+  // Inner screen recess (x: 4..20, y: 16..39 -> 17x24 OLED glass!)
+  rect(g, 4, 16, 17, 24, WS.screenVoid)
+  // Tiny power status LED on bottom bezel (x: 19..20, y: 41)
+  const ledCol =
+    animState === 'blocked'
+      ? WS.amber
+      : animState === 'done'
+        ? WS.emerald
+        : animState === 'standby'
+          ? WS.violetSoft
+          : WS.emerald
+  px(g, 19, 41, ledCol)
+  px(g, 20, 41, animState === 'standby' ? WS.bezelMid : WS.emeraldHi)
+
+  // Ergonomic Pixel Mouse (x: 52..61, y: 52..60)
+  stamp(g, 52, 52, [
+    '..oooooo..',
+    '.oHHhshho.',
+    'oHHhwwhBBo',
+    'oHHhwwhBBo',
+    'oBBssssBBo',
+    'oBBBBBBBBo',
+    'oBSSSSSSBo',
+    '.oSSSSSSo.',
+    '..oooooo..'
+  ], {
+    o: WS.ink,
+    H: WS.mouseHi,
+    h: WS.bezelRim,
+    B: WS.mouseBody,
+    S: WS.mouseShade,
+    s: WS.bezelDark,
+    w: animState === 'blocked' ? WS.amber : accent.bright
+  })
+
+  return compileGridToPaths(g)
+}
+
+// ── 3. Large Mechanical Pixel Keyboard (x: 8..50, y: 49..62) ────────────────
+
+function buildKeyboardPaths(accent, animState) {
+  const g = createGrid64()
+  const isBlocked = animState === 'blocked'
+  const isStandby = animState === 'standby'
+  const keyAccent = isBlocked ? WS.amber : isStandby ? accent.mid : accent.bright
+  const keyAccentHi = isBlocked ? WS.amberHi : isStandby ? accent.bright : accent.hi
+  const rgbStrip = isBlocked ? WS.coral : isStandby ? accent.glow44 : accent.bright
+  const rgbSpill = isBlocked ? 'rgba(246,88,108,0.28)' : isStandby ? accent.glow16 : accent.glow28
+
+  // Angled sculpted aluminum keyboard frame (x: 8..50, y: 49..61)
+  hline(g, 9, 49, 41, WS.ink)
+  rect(g, 8, 50, 43, 11, WS.ink)
+  rect(g, 9, 50, 41, 10, WS.keyChassis)
+  hline(g, 9, 50, 41, WS.keyChassisHi)
+  // Inner keycap well shadow
+  rect(g, 10, 51, 39, 8, WS.deskEdge)
+
+  // Helper to paint a crisp sculpted 2px-tall pixel keycap
+  const drawKey = (x, y, w, hiCol = WS.keyCapHi, bodyCol = WS.keyCap) => {
+    hline(g, x, y, w, hiCol)
+    hline(g, x, y + 1, w, bodyCol)
+  }
+
+  // Row 1 (y: 51..52): Esc (accent) + 11 staggered 2px keys
+  drawKey(10, 51, 2, keyAccentHi, keyAccent)
+  for (let kx = 13; kx <= 45; kx += 3) {
+    drawKey(kx, 51, 2)
+  }
+
+  // Row 2 (y: 54..55): Tab (3px) + 9 keys + glowing Enter (4px accent)
+  drawKey(10, 54, 3, WS.keyCapHi, WS.keyCapShade)
+  for (let kx = 14; kx <= 40; kx += 3) {
+    drawKey(kx, 54, 2)
+  }
+  drawKey(44, 54, 4, keyAccentHi, keyAccent)
+
+  // Row 3 (y: 57..58): Shift (4px) + Ctrl + wide 14px Spacebar + Alt + Arrows
+  drawKey(10, 57, 4, WS.keyCapHi, WS.keyCapShade)
+  drawKey(15, 57, 2, WS.keyCapHi, WS.keyCapShade)
+  drawKey(18, 57, 15, WS.keyCapHi, WS.keyCap) // Wide sculpted Spacebar!
+  hline(g, 23, 57, 5, keyAccentHi) // Subtle center spacebar shine
+  drawKey(34, 57, 2, WS.keyCapHi, WS.keyCapShade)
+  drawKey(37, 57, 2, WS.keyCapHi, WS.keyCapShade)
+  // Arrow key cluster (accent tinted)
+  drawKey(40, 57, 2, keyAccentHi, keyAccent)
+  drawKey(43, 57, 2, keyAccentHi, keyAccent)
+  drawKey(46, 57, 2, keyAccentHi, keyAccent)
+
+  // RGB front underglow bar (y: 60) + ambient spill onto desk mat (y: 61..62)
+  hline(g, 9, 60, 41, rgbStrip)
+  hline(g, 14, 60, 12, isBlocked ? WS.amberHi : accent.hi)
+  hline(g, 9, 61, 41, WS.ink)
+  hline(g, 10, 62, 39, rgbSpill)
+
+  return compileGridToPaths(g)
+}
+
+// ── 4. All 11 Authentic 17x24 OLED Pixel Monitor Scenes (x:4..20, y:16..39) ─
+
+function buildMonitorScenePaths(animState, accent, jewel) {
+  const base = createGrid64()
+  const anim = createGrid64()
+
+  // Subtle top glass reflection diagonal in base screen
+  hline(base, 4, 16, 17, WS.screenDeep)
+  px(base, 5, 16, 'rgba(255,255,255,0.12)')
+  px(base, 6, 16, 'rgba(255,255,255,0.08)')
+
+  if (animState === 'writing') {
+    // IDE title dots
+    px(base, 5, 17, WS.coral)
+    px(base, 7, 17, WS.amber)
+    px(base, 9, 17, WS.emerald)
+    hline(base, 4, 18, 17, 'rgba(114,230,255,0.16)')
+    // Syntax-colored scrolling code blocks
+    hline(base, 5, 20, 4, WS.violetSoft)
+    hline(base, 10, 20, 6, accent.bright)
+    hline(base, 7, 22, 3, WS.cyanSoft)
+    hline(base, 11, 22, 7, WS.goldBright)
+    hline(base, 7, 24, 5, WS.emerald)
+    hline(base, 13, 24, 4, WS.whiteSoft)
+    hline(base, 5, 26, 3, WS.violetSoft)
+    hline(base, 9, 26, 8, accent.hi)
+    hline(base, 7, 28, 6, WS.cyanSoft)
+    hline(base, 14, 28, 4, WS.coral)
+    hline(base, 7, 30, 9, WS.goldBright)
+    hline(base, 5, 32, 4, WS.violetSoft)
+    hline(base, 10, 32, 6, WS.emerald)
+    hline(base, 7, 34, 8, accent.bright)
+    hline(base, 5, 36, 5, WS.whiteSoft)
+    // Animated live cursor + active line highlight in anim layer
+    rect(anim, 4, 35, 17, 3, accent.glow28)
+    rect(anim, 11, 36, 2, 2, WS.whitePure)
+    hline(anim, 7, 24, 9, 'rgba(255,255,255,0.18)')
+  } else if (animState === 'reading') {
+    // Document header + crisp readable paragraphs
+    rect(base, 5, 17, 10, 2, accent.bright)
+    hline(base, 5, 20, 14, WS.whiteSoft)
+    hline(base, 5, 22, 12, 'rgba(232,240,255,0.62)')
+    hline(base, 5, 24, 14, WS.whiteSoft)
+    rect(base, 5, 26, 2, 5, accent.bright) // Quote bar
+    hline(base, 8, 27, 10, WS.cyanSoft)
+    hline(base, 8, 29, 8, WS.cyanSoft)
+    hline(base, 5, 33, 13, 'rgba(232,240,255,0.68)')
+    hline(base, 5, 35, 11, 'rgba(232,240,255,0.52)')
+    hline(base, 5, 37, 14, WS.whiteSoft)
+    // Animated horizontal reading highlight bar scanning smoothly down
+    rect(anim, 4, 21, 17, 3, 'rgba(114,230,255,0.34)')
+    hline(anim, 4, 22, 17, 'rgba(255,255,255,0.28)')
+  } else if (animState === 'searching') {
+    // Search input pill at top + match hits
+    rect(base, 5, 17, 15, 3, WS.bezelDark)
+    hline(base, 6, 18, 9, WS.cyanSoft)
+    px(base, 18, 18, accent.hi)
+    hline(base, 5, 22, 13, 'rgba(232,240,255,0.45)')
+    rect(base, 9, 22, 4, 1, WS.goldBright)
+    hline(base, 5, 25, 14, 'rgba(232,240,255,0.45)')
+    rect(base, 6, 25, 5, 1, WS.cyanSoft)
+    hline(base, 5, 28, 12, 'rgba(232,240,255,0.45)')
+    rect(base, 11, 28, 4, 1, WS.goldBright)
+    hline(base, 5, 31, 14, 'rgba(232,240,255,0.38)')
+    hline(base, 5, 34, 10, 'rgba(232,240,255,0.38)')
+    // Animated glowing radar reticle + scan sweep
+    stamp(anim, 7, 23, [
+      '..ccc..',
+      '.c...c.',
+      'c..w..c',
+      'c.www.c',
+      'c..w..c',
+      '.c...c.',
+      '..ccc..'
+    ], { c: WS.cyanSoft, w: WS.whitePure })
+    hline(anim, 4, 26, 17, 'rgba(114,230,255,0.32)')
+  } else if (animState === 'running') {
+    // Live emerald terminal >_ prompt + output + progress bar
+    stamp(base, 5, 17, [
+      'g.....',
+      '.g....',
+      '..g...',
+      '.g....',
+      'g..ggg'
+    ], { g: WS.emerald })
+    hline(base, 12, 19, 7, WS.whiteSoft)
+    hline(base, 5, 23, 12, 'rgba(64,226,156,0.52)')
+    hline(base, 5, 25, 14, WS.cyanSoft)
+    // Progress bar trough at y=36..37
+    rect(base, 5, 36, 15, 2, WS.bezelDark)
+    rect(base, 5, 36, 10, 2, WS.emerald)
+    // Animated 5-bar live equalizer / build waveform (y: 28..34)
+    rect(anim, 6, 30, 2, 5, WS.emerald)
+    rect(anim, 9, 28, 2, 7, WS.emeraldHi)
+    rect(anim, 12, 31, 2, 4, WS.cyanSoft)
+    rect(anim, 15, 27, 2, 8, WS.emerald)
+    rect(anim, 18, 29, 2, 6, WS.emeraldHi)
+    rect(anim, 15, 36, 3, 2, WS.emeraldHi)
+  } else if (animState === 'thinking') {
+    // Deep neural constellation nodes connected by dotted lines
+    px(base, 8, 21, WS.violetSoft)
+    px(base, 10, 23, 'rgba(194,148,255,0.5)')
+    px(base, 12, 25, 'rgba(194,148,255,0.5)')
+    px(base, 15, 22, accent.bright)
+    px(base, 14, 24, 'rgba(114,230,255,0.5)')
+    px(base, 11, 29, 'rgba(194,148,255,0.5)')
+    px(base, 9, 31, 'rgba(194,148,255,0.5)')
+    px(base, 15, 30, 'rgba(114,230,255,0.5)')
+    // Nodes
+    rect(base, 6, 19, 3, 3, WS.violetDeep)
+    px(base, 7, 20, WS.violetSoft)
+    rect(base, 15, 20, 3, 3, accent.mid)
+    px(base, 16, 21, accent.hi)
+    rect(base, 7, 32, 3, 3, accent.mid)
+    px(base, 8, 33, WS.cyanSoft)
+    rect(base, 15, 32, 3, 3, WS.violetDeep)
+    px(base, 16, 33, WS.violetSoft)
+    // Animated central glowing neural core + orbit sparks
+    rect(anim, 11, 26, 3, 3, accent.bright)
+    px(anim, 12, 27, WS.whitePure)
+    px(anim, 12, 24, WS.goldBright)
+    px(anim, 12, 30, WS.goldBright)
+    px(anim, 9, 27, WS.cyanSoft)
+    px(anim, 15, 27, WS.cyanSoft)
+  } else if (animState === 'waiting_tool') {
+    // Calm pixel hourglass + orbital ring
+    stamp(base, 8, 21, [
+      'rrrrrrrrr',
+      '.rgggggr.',
+      '..rgggr..',
+      '...rgr...',
+      '....r....',
+      '...r.r...',
+      '..r.a.r..',
+      '.r.aaa.r.',
+      'rrrrrrrrr'
+    ], { r: WS.bezelRim, g: WS.cyanSoft, a: WS.amber })
+    // Animated falling sand + orbital dots
+    px(anim, 12, 25, WS.amberHi)
+    px(anim, 12, 26, WS.amber)
+    px(anim, 7, 19, accent.hi)
+    px(anim, 17, 19, accent.bright)
+    px(anim, 17, 33, accent.hi)
+    px(anim, 7, 33, accent.bright)
+    hline(anim, 7, 35, 11, accent.glow44)
+  } else if (animState === 'coordinating') {
+    // Broadcast radar waves + network hub dots
+    rect(base, 5, 34, 3, 3, accent.bright)
+    px(base, 6, 35, WS.whitePure)
+    // Concentric broadcast arcs
+    stamp(base, 6, 22, [
+      '......aaa..',
+      '.........a.',
+      '...aa.....a',
+      '.....a....a',
+      '.aa...a....',
+      '...a..a....',
+      '....a......',
+      '....a......'
+    ], { a: accent.glow62 })
+    // Outgoing glowing pixel paper-plane pulse on monitor
+    stamp(anim, 11, 18, [
+      '....www',
+      '..wwccw',
+      'wwcccw.',
+      '..wcc..',
+      '...w...'
+    ], { w: WS.whitePure, c: accent.bright })
+    px(anim, 16, 34, WS.emerald)
+    px(anim, 18, 30, WS.goldBright)
+  } else if (animState === 'reviewing') {
+    // 4 clean inspector checklist rows
+    for (let i = 0; i < 4; i++) {
+      const y = 18 + i * 5
+      rect(base, 5, y, 3, 3, WS.bezelMid)
+      px(base, 6, y + 1, WS.screenVoid)
+      hline(base, 10, y + 1, 9, i === 3 ? 'rgba(232,240,255,0.45)' : WS.whiteSoft)
+    }
+    // Animated emerald check ticks lighting up!
+    for (let i = 0; i < 3; i++) {
+      const y = 18 + i * 5
+      rect(anim, 5, y, 3, 3, WS.emeraldDark)
+      px(anim, 5, y + 1, WS.emeraldHi)
+      px(anim, 6, y + 2, WS.emeraldHi)
+      px(anim, 7, y, WS.emeraldHi)
+    }
+    hline(anim, 4, 34, 17, 'rgba(64,226,156,0.34)')
+  } else if (animState === 'done') {
+    // Radiant celebratory emerald checkmark badge + gold stars
+    rect(base, 6, 20, 13, 13, 'rgba(34,154,108,0.28)')
+    hline(base, 7, 20, 11, WS.emerald)
+    hline(base, 7, 32, 11, WS.emerald)
+    vline(base, 6, 21, 11, WS.emerald)
+    vline(base, 18, 21, 11, WS.emerald)
+    stamp(base, 8, 23, [
+      '........w',
+      '.......wg',
+      '......wg.',
+      'w....wg..',
+      'wg..wg...',
+      '.wgwg....',
+      '..gg.....'
+    ], { w: WS.whitePure, g: WS.emeraldHi })
+    // Animated golden sparkles around screen badge
+    px(anim, 6, 17, WS.goldBright)
+    px(anim, 18, 17, WS.goldBright)
+    px(anim, 6, 36, WS.goldMid)
+    px(anim, 18, 36, WS.goldBright)
+    hline(anim, 9, 36, 7, WS.emerald)
+  } else if (animState === 'blocked') {
+    // Crimson alert monitor + bold amber warning triangle
+    rect(base, 4, 16, 17, 24, 'rgba(168,42,64,0.28)')
+    stamp(base, 7, 21, [
+      '.....a.....',
+      '....aAa....',
+      '...aAAAa...',
+      '...aA!Aa...',
+      '..aAA!AAa..',
+      '..aAA!AAa..',
+      '.aAAA!AAAa.',
+      '.aAAAAAAAa.',
+      'aAAAA!AAAAa',
+      'aAAAAAAAAAa',
+      'aaaaaaaaaaa'
+    ], { a: WS.coral, A: WS.amber, '!': WS.ink })
+    // Animated alert scanlines
+    hline(anim, 4, 18, 17, 'rgba(246,88,108,0.45)')
+    hline(anim, 4, 36, 17, 'rgba(250,176,56,0.45)')
+  } else {
+    // Standby: cozy low-brightness serene aurora screensaver (ZERO $0!)
+    rect(base, 4, 24, 17, 4, 'rgba(92,84,158,0.24)')
+    rect(base, 4, 28, 17, 5, accent.glow16)
+    hline(base, 5, 26, 12, 'rgba(148,136,226,0.34)')
+    hline(base, 7, 29, 13, accent.glow28)
+    hline(base, 4, 33, 11, 'rgba(114,230,255,0.20)')
+    // Tiny serene twinkling pixel stars
+    px(anim, 7, 19, 'rgba(255,250,236,0.72)')
+    px(anim, 16, 21, jewel.hi)
+    px(anim, 12, 18, 'rgba(210,232,255,0.52)')
+    px(anim, 18, 35, 'rgba(255,250,236,0.48)')
+  }
+
+  return {
+    screenContent: compileGridToPaths(base),
+    screenAnim: compileGridToPaths(anim)
+  }
+}
+
+// ── 5. Screen Glow & Directional Face Bounce Light ──────────────────────────
+
+function buildScreenLightPaths(animState, idleVariant, accent) {
+  const glow = createGrid64()
+  const face = createGrid64()
+
+  const gMain =
+    animState === 'blocked'
+      ? 'rgba(246,88,108,0.26)'
+      : animState === 'done'
+        ? 'rgba(64,226,156,0.22)'
+        : animState === 'standby'
+          ? accent.glow16
+          : accent.glow28
+  const gEdge =
+    animState === 'blocked'
+      ? 'rgba(250,176,56,0.16)'
+      : animState === 'standby'
+        ? 'rgba(148,136,226,0.10)'
+        : accent.glow16
+
+  // Monitor ambient spill cone rightward toward face & desk
+  rect(glow, 4, 16, 17, 24, gEdge)
+  vline(glow, 22, 16, 24, gMain)
+  vline(glow, 23, 17, 22, gMain)
+  vline(glow, 24, 18, 20, gEdge)
+  vline(glow, 25, 20, 16, gEdge)
+  // Soft screen reflection sheen across desk mat & keyboard left side
+  rect(glow, 8, 49, 14, 3, gEdge)
+
+  // Pass 2 P0-3: ZERO harsh x=28..29 vertical bar across left eye/bangs!
+  // Let pixel_mascot.mjs handle subtle lower-jaw rim light; only emit warm upward pastel phone glow on chin!
+  if (animState === 'standby' && idleVariant === 'phone') {
+    rect(face, 32, 32, 8, 3, WS.phoneGlow)
+    hline(face, 33, 31, 6, WS.phoneGlowSoft)
+    hline(face, 34, 35, 5, WS.phoneGlow)
+  }
+
+  return {
+    screenGlow: compileGridToPaths(glow),
+    faceLight: compileGridToPaths(face)
+  }
+}
+
+// ── 6. Expressive Pixel Hands, Grounded Sleeves, Props & 3 Cozy Standby Vignettes ────
+
+function paintForearm(g, x0, y0, x1, y1, outfit) {
+  // Continuous integer-pixel forearm connecting shoulder -> wrist with sel-out, highlight, shade & cuff!
+  const steps = Math.max(1, Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)))
+  const pts = []
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps
+    pts.push([Math.round(x0 + (x1 - x0) * t), Math.round(y0 + (y1 - y0) * t)])
+  }
+  // 1px dark sel-out outer silhouette
+  for (const [cx, cy] of pts) {
+    rect(g, cx - 2, cy - 2, 5, 5, WS.ink)
+  }
+  // Sleeve base + upper highlight + lower shade
+  for (const [cx, cy] of pts) {
+    rect(g, cx - 1, cy - 1, 3, 3, outfit.sleeve)
+    hline(g, cx - 1, cy - 1, 3, outfit.hi)
+    hline(g, cx - 1, cy + 1, 3, outfit.shade)
+  }
+  // Crisp cuff band right at the wrist
+  const [wx, wy] = pts[pts.length - 1]
+  rect(g, wx - 1, wy - 1, 3, 3, outfit.cuff)
+  if (pts.length > 2) {
+    const [px1, py1] = pts[pts.length - 2]
+    px(g, px1, py1, outfit.cuff)
+  }
+}
+
+function paintHand(g, x, y, skin, side = 'left') {
+  // Crisp grounded 6x5 pixel hand with hue-shifted skin sel-out
+  if (side === 'left') {
+    stamp(g, x, y, [
+      '.oooo.',
+      'oHBBSo',
+      'oHBBSo',
+      'oBSSso',
+      '.oooo.'
+    ], {
+      o: skin.selOut,
+      H: skin.hi,
+      B: skin.base,
+      S: skin.shade,
+      s: skin.deep
+    })
+  } else {
+    stamp(g, x, y, [
+      '.oooo.',
+      'oSBBHo',
+      'oSBBHo',
+      'osSSBo',
+      '.oooo.'
+    ], {
+      o: skin.selOut,
+      H: skin.hi,
+      B: skin.base,
+      S: skin.shade,
+      s: skin.deep
+    })
+  }
+}
+
+function paintCeramicMug(g, x, y, accent, skin, outfit, twoHanded = false) {
+  // Grounded arms hugging mug from shoulders!
+  paintForearm(g, 48, 46, x + 9, y + 5, outfit)
+  if (twoHanded) {
+    paintForearm(g, 28, 46, x, y + 6, outfit)
+  }
+  // Cozy VA-11 HALL-A / Coffee Talk ceramic pixel mug (10x9) with glossy shine & role stripe
+  stamp(g, x, y, [
+    '.oooooooo.',
+    'oHccccccHo',
+    'oHCCCCCCCo',
+    'oHHAAAAAao',
+    'oHHMMMMMso',
+    'oHHMMMMMso',
+    'oHMMMMMMso',
+    '.oSSSSSSo.',
+    '..oooooo..'
+  ], {
+    o: WS.ink,
+    H: WS.ceramicHi,
+    c: WS.coffeeCrema,
+    C: WS.coffeeRich,
+    A: accent.bright,
+    a: accent.mid,
+    M: WS.ceramicMug,
+    S: WS.ceramicShade,
+    s: WS.bezelRim
+  })
+  // Rounded C-handle on left side of mug
+  stamp(g, x - 2, y + 2, [
+    'oo',
+    'oM',
+    'oS',
+    'oo'
+  ], { o: WS.ink, M: WS.ceramicMug, S: WS.ceramicShade })
+  // Right fingers wrapping warm ceramic side
+  stamp(g, x + 7, y + 3, [
+    'oooo',
+    'oHBc',
+    'oHBc',
+    'oSsc',
+    'oooo'
+  ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+  if (twoHanded) {
+    // Cozy second hand cradling mug base from left
+    stamp(g, x - 1, y + 5, [
+      'oooo',
+      'cHBo',
+      'cSso',
+      'oooo'
+    ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+  }
+}
+
+function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel) {
+  const gPoseA = createGrid64()
+  const gPoseB = createGrid64()
+  const gAction = createGrid64()
+  const gSparks = createGrid64()
+  const gHeadphones = createGrid64()
+
+  // Pose A: Left forearm -> striking down (19..24, 52..56), Right forearm -> hovering high (36..41, 49..53)
+  paintForearm(gPoseA, 28, 46, 24, 52, outfit)
+  paintHand(gPoseA, 19, 52, skin, 'left')
+  paintForearm(gPoseA, 48, 46, 41, 50, outfit)
+  paintHand(gPoseA, 35, 49, skin, 'right')
+
+  // Pose B: Left forearm -> lifted (21..26, 49..53), Right forearm -> striking down (34..39, 52..56)
+  paintForearm(gPoseB, 28, 46, 25, 50, outfit)
+  paintHand(gPoseB, 20, 49, skin, 'left')
+  paintForearm(gPoseB, 48, 46, 40, 52, outfit)
+  paintHand(gPoseB, 34, 52, skin, 'right')
+
+  // Key sparks bursting cleanly ABOVE active keycaps (1px clear of fingertips!) during writing!
+  if (animState === 'writing') {
+    px(gSparks, 17, 49, accent.hi)
+    px(gSparks, 19, 47, WS.whitePure)
+    px(gSparks, 16, 51, accent.bright)
+    px(gSparks, 33, 48, jewel.hi)
+    px(gSparks, 35, 47, WS.whitePure)
+    px(gSparks, 32, 50, accent.bright)
+    // Pressed-key LED flash underneath keys
+    hline(gSparks, 18, 56, 5, accent.glow62)
+    hline(gSparks, 34, 56, 5, accent.glow62)
+  }
+
+  // Non-writing action poses + all 3 cozy alive Standby vignettes!
+  if (animState === 'thinking') {
+    // Unmistakable side-profile pondering hand-on-chin + continuous raised forearm!
+    paintForearm(gAction, 28, 46, 32, 39, outfit)
+    stamp(gAction, 31, 32, [
+      '..oo....',
+      '..oHo...',
+      '..oHBo..',
+      '.oHBBSo.',
+      '.oHBBSSo',
+      '..oBSSo.',
+      '...occ..'
+    ], {
+      o: skin.selOut,
+      H: skin.hi,
+      B: skin.base,
+      S: skin.shade,
+      c: outfit.cuff
+    })
+    // Right arm relaxed on desk rim
+    paintForearm(gAction, 48, 46, 46, 50, outfit)
+    paintHand(gAction, 42, 49, skin, 'right')
+  } else if (animState === 'reading') {
+    // Grounded leaning forearms: left resting near desk edge, right scrolling ergonomic pixel mouse
+    paintForearm(gAction, 28, 46, 25, 49, outfit)
+    paintHand(gAction, 21, 48, skin, 'left')
+    paintForearm(gAction, 49, 46, 53, 52, outfit)
+    paintHand(gAction, 52, 51, skin, 'right')
+  } else if (animState === 'searching') {
+    // Alert forward lean: left forearm poised on keyboard, right forearm steering mouse
+    paintForearm(gAction, 28, 46, 24, 51, outfit)
+    paintHand(gAction, 19, 50, skin, 'left')
+    paintForearm(gAction, 49, 46, 54, 52, outfit)
+    paintHand(gAction, 52, 51, skin, 'right')
+  } else if (animState === 'running') {
+    // Focused upright desk watch: grounded forearms poised at keyboard & mouse
+    paintForearm(gAction, 28, 46, 25, 51, outfit)
+    paintHand(gAction, 21, 50, skin, 'left')
+    paintForearm(gAction, 49, 46, 53, 52, outfit)
+    paintHand(gAction, 51, 51, skin, 'right')
+  } else if (animState === 'waiting_tool') {
+    // Holding warm steaming ceramic mug in chest-desk zone + grounded right hand on desk
+    paintCeramicMug(gAction, 27, 41, accent, skin, outfit, false)
+    paintForearm(gAction, 28, 46, 25, 50, outfit)
+    paintHand(gAction, 21, 49, skin, 'left')
+  } else if (animState === 'coordinating') {
+    // Glowing comms headset ear-mic at R_EAR (47..50, 23..28) + boom mic curving to cheek!
+    stamp(gHeadphones, 41, 22, [
+      '......ooo.',
+      '.....oAAo.',
+      '.....oMwo.',
+      '.....oAAo.',
+      '......ooo.',
+      '....oo....',
+      '..oo......',
+      '.cW.......'
+    ], {
+      o: WS.ink,
+      M: WS.bezelMid,
+      A: accent.bright,
+      w: WS.whitePure,
+      c: accent.bright,
+      W: WS.cyanSoft
+    })
+    // Warm expressive gesturing left hand + continuous raised forearm!
+    paintForearm(gAction, 28, 46, 25, 42, outfit)
+    stamp(gAction, 20, 36, [
+      '..oo....',
+      '.oHBo...',
+      'oHBBBo..',
+      'oHBBSSo.',
+      '.oBSSco.',
+      '..occo..'
+    ], {
+      o: skin.selOut,
+      H: skin.hi,
+      B: skin.base,
+      S: skin.shade,
+      c: outfit.cuff
+    })
+    paintForearm(gAction, 48, 46, 46, 50, outfit)
+    paintHand(gAction, 42, 49, skin, 'right')
+  } else if (animState === 'reviewing') {
+    // Sharp detective/inspector pose: grounded left forearm holding crisp pixel magnifying loupe!
+    paintForearm(gAction, 28, 46, 25, 44, outfit)
+    stamp(gAction, 19, 33, [
+      '..ooooo..',
+      '.oRRRRRo.',
+      'oR..W..Ro',
+      'oR.W.g.Ro',
+      'oR..g..Ro',
+      '.oRSSSRo.',
+      '..ooMoo..',
+      '....oMo..',
+      '...oHBo..',
+      '...oHSSo.',
+      '....occ..'
+    ], {
+      o: WS.ink,
+      R: WS.loupeRim,
+      S: WS.loupeShade,
+      g: WS.cyanSoft,
+      W: WS.whitePure,
+      M: WS.loupeWood,
+      H: skin.hi,
+      B: skin.base,
+      c: outfit.cuff
+    })
+    // Right forearm holding golden inspector pen/stylus
+    paintForearm(gAction, 48, 46, 46, 50, outfit)
+    paintHand(gAction, 41, 49, skin, 'right')
+    hline(gAction, 37, 50, 5, WS.goldBright)
+    px(gAction, 36, 50, WS.whitePure)
+  } else if (animState === 'standby') {
+    if (idleVariant === 'phone') {
+      // Grounded cuffed arms cradling enlarged glowing pastel pixel smartphone (5x7 luminous screen!)
+      paintForearm(gAction, 28, 46, 26, 46, outfit)
+      paintForearm(gAction, 48, 46, 38, 46, outfit)
+      stamp(gAction, 27, 37, [
+        '.ooooooo.',
+        'oRWWsssRo',
+        'oSppwwwSo',
+        'oSllllwSo',
+        'oSmmwwwSo',
+        'oSppmmmSo',
+        'oSllwwwSo',
+        'oSsssssSo',
+        'oRBBBBBRo',
+        '.ooooooo.'
+      ], {
+        o: WS.ink,
+        R: WS.phoneRim,
+        W: WS.whitePure,
+        S: WS.phoneShell,
+        s: WS.phoneScreen,
+        p: WS.phonePink,
+        m: WS.phoneMint,
+        l: WS.phoneLav,
+        w: WS.whitePure,
+        B: WS.bezelDark
+      })
+      // Left palm cradling phone + right thumb visibly scrolling!
+      stamp(gAction, 24, 43, [
+        '.ooo',
+        'cHBo',
+        'cHBo',
+        'cSso',
+        '.ooo'
+      ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+      stamp(gAction, 34, 43, [
+        '.oooo',
+        'oHBBc',
+        'oHBSc',
+        '.oSsc',
+        '..ooo'
+      ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+    } else if (idleVariant === 'music') {
+      // Chunky glowing studio pixel headphones with full crisp 1px dark-plum sel-out around headband & BOTH earcups!
+      hline(gHeadphones, 30, 7, 17, WS.ink)
+      hline(gHeadphones, 28, 8, 21, WS.ink)
+      hline(gHeadphones, 29, 8, 19, WS.bezelMid)
+      hline(gHeadphones, 31, 8, 15, WS.bezelHi)
+      hline(gHeadphones, 35, 8, 7, WS.bezelRim)
+      hline(gHeadphones, 29, 9, 19, WS.ink)
+      rect(gHeadphones, 26, 9, 4, 4, WS.ink)
+      rect(gHeadphones, 27, 10, 2, 3, WS.bezelMid)
+      rect(gHeadphones, 47, 9, 4, 4, WS.ink)
+      rect(gHeadphones, 48, 10, 2, 3, WS.bezelMid)
+      rect(gHeadphones, 25, 13, 3, 8, WS.ink)
+      vline(gHeadphones, 26, 13, 8, WS.bezelHi)
+      rect(gHeadphones, 48, 13, 3, 8, WS.ink)
+      vline(gHeadphones, 49, 13, 8, WS.bezelHi)
+      // Left glowing earcup with crisp dark-plum sel-out (x:23..29, y:20..29)
+      stamp(gHeadphones, 23, 20, [
+        '.ooooo.',
+        'oBAAAoo',
+        'oBAwAoo',
+        'oBAAAoo',
+        'oBAAAoo',
+        'oBAAAoo',
+        'oBMMMoo',
+        '.ooooo.'
+      ], { o: WS.ink, B: WS.bezelDark, M: WS.bezelMid, A: accent.bright, w: WS.whitePure })
+      // Right glowing earcup with crisp dark-plum sel-out (x:47..53, y:20..29)
+      stamp(gHeadphones, 47, 20, [
+        '.ooooo.',
+        'ooAAABo',
+        'ooAwABo',
+        'ooAAABo',
+        'ooAAABo',
+        'ooAAABo',
+        'ooMMMBa',
+        '.ooooo.'
+      ], { o: WS.ink, B: WS.bezelDark, M: WS.bezelMid, A: accent.bright, w: WS.whitePure, a: WS.ink })
+      // Cozy grounded rhythmic forearms tapping on desk
+      paintForearm(gAction, 28, 46, 25, 50, outfit)
+      paintHand(gAction, 21, 49, skin, 'left')
+      paintForearm(gAction, 48, 46, 45, 50, outfit)
+      paintHand(gAction, 41, 49, skin, 'right')
+    } else {
+      // Default cozy Standby vignette: 'coffee' — two-handed warm steaming ceramic mug!
+      paintCeramicMug(gAction, 27, 40, accent, skin, outfit, true)
+    }
+  } else if (animState === 'done') {
+    // Grounded celebratory right forearm + crisp V-sign / peace hand (clear V-gap!)
+    paintForearm(gAction, 48, 46, 52, 40, outfit)
+    stamp(gAction, 48, 29, [
+      '.oo..oo.',
+      'oHBo.oHo',
+      'oHBo.oHo',
+      'oHBo.oHo',
+      '.oHBoHBo',
+      '.oHBBBBo',
+      '.oHBBSSo',
+      '..oBSSo.',
+      '..occco.'
+    ], {
+      o: skin.selOut,
+      H: skin.hi,
+      B: skin.base,
+      S: skin.shade,
+      c: outfit.cuff
+    })
+    // Grounded left mini fist-pump!
+    paintForearm(gAction, 28, 46, 26, 44, outfit)
+    stamp(gAction, 22, 40, [
+      '.oooo.',
+      'oHBBBo',
+      'oHBBSo',
+      '.oSSco',
+      '..occo'
+    ], {
+      o: skin.selOut,
+      H: skin.hi,
+      B: skin.base,
+      S: skin.shade,
+      c: outfit.cuff
+    })
+  } else if (animState === 'blocked') {
+    // Grounded startled forearms raised cleanly off keyboard!
+    paintForearm(gAction, 28, 46, 25, 45, outfit)
+    stamp(gAction, 21, 41, [
+      '.o.o.o.',
+      'oHBHBBo',
+      'oHBBBSo',
+      '.oBSSco',
+      '..occo.'
+    ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, c: outfit.cuff })
+    paintForearm(gAction, 48, 46, 50, 45, outfit)
+    stamp(gAction, 47, 41, [
+      '.o.o.o.',
+      'oBBHBHo',
+      'oSBBBHo',
+      'ocSSBo.',
+      '.occo..'
+    ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, c: outfit.cuff })
+  }
+
+  return {
+    poseA: compileGridToPaths(gPoseA),
+    poseB: compileGridToPaths(gPoseB),
+    poseAction: compileGridToPaths(gAction),
+    keySparks: compileGridToPaths(gSparks),
+    headphonesOverlay: compileGridToPaths(gHeadphones)
+  }
+}
+
+// ── 7. Foreground Pixel FX Overlays (Sparks, Steam, Notes, Paper Plane, Stars, Sweat-Drop) ─
+
+function buildFxLayers(animState, idleVariant, accent, jewel) {
+  const gSparkle = createGrid64()
+  const gAlert = createGrid64()
+  const gCheck = createGrid64()
+  const gSteam = createGrid64()
+  const gPackets = createGrid64()
+  const gNotes = createGrid64()
+  const gRadar = createGrid64()
+
+  if (animState === 'thinking') {
+    // Crisp 7x7 rotating pixel cog/gear + rising thought sparks (x: 50..60, y: 5..20)
+    stamp(gSparkle, 53, 7, [
+      '...g...',
+      '.g.G.g.',
+      '..GwG..',
+      'gGw.wGg',
+      '..GwG..',
+      '.g.G.g.',
+      '...g...'
+    ], { g: accent.bright, G: WS.goldBright, w: WS.whitePure })
+    // Thought bubble trail dots
+    rect(gSparkle, 51, 16, 2, 2, accent.hi)
+    px(gSparkle, 49, 19, WS.whitePure)
+    // Secondary mini 4-point star sparkle
+    stamp(gSparkle, 47, 5, [
+      '.w.',
+      'wGw',
+      '.w.'
+    ], { w: WS.whitePure, G: jewel.hi })
+  }
+
+  if (animState === 'searching') {
+    // Floating crisp cyan pixel magnifying glass badge (x: 53..61, y: 6..14)
+    stamp(gRadar, 53, 6, [
+      '.cccc..',
+      'cW..cc.',
+      'c....c.',
+      'c....c.',
+      '.cccc..',
+      '....cc.',
+      '.....cc',
+      '......c'
+    ], { c: WS.cyanSoft, W: WS.whitePure })
+  }
+
+  if (animState === 'waiting_tool' || (animState === 'standby' && idleVariant === 'coffee')) {
+    // Cozy brighter curling warm-white pixel steam wisps rising cleanly above ceramic mug (x: 28..36, y: 29..39)!
+    stamp(gSteam, 28, 29, [
+      '..s....s.',
+      '.sS...sS.',
+      '.SW...SW.',
+      '..SS...SS',
+      '..SW..SW.',
+      '.sS..sS..',
+      '.SS..SS..',
+      '..s...s..'
+    ], { W: WS.whitePure, S: WS.steamHi, s: WS.steamSoft })
+  }
+
+  if (animState === 'coordinating') {
+    // Launching pixel paper-plane + glowing dotted flight trail (x: 49..62, y: 4..16)!
+    stamp(gPackets, 52, 4, [
+      '.......www',
+      '.....wwAAw',
+      '...wwAAAAw',
+      '.wwAAwwAA.',
+      'www..wAA..',
+      '....wwA...',
+      '....w.....'
+    ], { w: WS.whitePure, A: accent.bright })
+    // Dotted launch trail
+    px(gPackets, 50, 12, accent.hi)
+    px(gPackets, 48, 14, accent.glow62)
+    px(gPackets, 53, 13, jewel.hi)
+  }
+
+  if (animState === 'standby' && idleVariant === 'music') {
+    // Crisp floating pixel musical notes ♪ & ♫ (x: 52..62, y: 4..18 & x: 18..24, y: 5..12)!
+    stamp(gNotes, 53, 5, [
+      '....aaaa',
+      '....a..a',
+      '....a..a',
+      '....a..a',
+      '..wwa..a',
+      '.waaawwa',
+      '.waa.waa',
+      '..aa..aa'
+    ], { a: accent.bright, w: WS.whitePure })
+    stamp(gNotes, 19, 6, [
+      '..jj',
+      '..j.',
+      '..j.',
+      'wjj.',
+      'jjj.',
+      '.j..'
+    ], { j: jewel.bright, w: WS.whitePure })
+  }
+
+  if (animState === 'reviewing') {
+    // Crisp emerald verification sparkle near loupe/monitor
+    stamp(gCheck, 54, 7, [
+      '..g..',
+      '.gwg.',
+      'gwWwg',
+      '.gwg.',
+      '..g..'
+    ], { g: WS.emerald, w: WS.emeraldHi, W: WS.whitePure })
+  }
+
+  if (animState === 'done') {
+    // Celebratory floating golden 4-point pixel stars + emerald check badge!
+    stamp(gCheck, 53, 4, [
+      '...y...',
+      '..yWy..',
+      '.yWWWy.',
+      'yWWWWWg',
+      '.yWWWy.',
+      '..yWy..',
+      '...y...'
+    ], { y: WS.goldBright, W: WS.whitePure, g: WS.goldMid })
+    stamp(gCheck, 24, 5, [
+      '.y.',
+      'yWy',
+      '.y.'
+    ], { y: WS.goldBright, W: WS.whitePure })
+    stamp(gCheck, 57, 15, [
+      '.g.',
+      'gWg',
+      '.g.'
+    ], { g: WS.emerald, W: WS.whitePure })
+    px(gCheck, 50, 11, WS.goldBright)
+  }
+
+  if (animState === 'blocked') {
+    // Crisp 1px dark-plum sel-out blue anime sweat-drop shifted cleanly off hair edge (x:50..55, y:16..23)!
+    stamp(gAlert, 50, 16, [
+      '..oo..',
+      '.oWmo.',
+      'oWmmdo',
+      'ommmDo',
+      'omDDDo',
+      '.oDDo.',
+      '..oo..'
+    ], { o: WS.ink, W: WS.sweatHi, m: WS.sweatMid, d: WS.sweatDeep, D: WS.sweatDeep })
+    // Sharp bold 9x9 amber '!' warning triangle (x: 53..61, y: 4..12)
+    stamp(gAlert, 53, 4, [
+      '....o....',
+      '...oAo...',
+      '..oAAAo..',
+      '..oAoAo..',
+      '.oAAoAAo.',
+      '.oAAoAAo.',
+      'oAAAAAAAo',
+      'oAAAoAAAo',
+      'ooooooooo'
+    ], { o: WS.ink, A: WS.amber })
+    // Crisp crimson top/corner alert accent pixels
+    px(gAlert, 57, 3, WS.coral)
+    px(gAlert, 52, 12, WS.coral)
+    px(gAlert, 62, 12, WS.coral)
+  }
+
+  return {
+    fxSparkle: compileGridToPaths(gSparkle),
+    fxAlert: compileGridToPaths(gAlert),
+    fxCheck: compileGridToPaths(gCheck),
+    fxSteam: compileGridToPaths(gSteam),
+    fxPackets: compileGridToPaths(gPackets),
+    fxNotes: compileGridToPaths(gNotes),
+    fxRadar: compileGridToPaths(gRadar)
+  }
+}
+
+// ── Unified Workstation Layer Builder ───────────────────────────────────────
+
+function buildWorkstationLayers({
+  animState = 'writing',
+  idleVariant = 'coffee',
+  persona = null,
+  pal = null
+} = {}) {
+  const { skin, outfit, accent, jewel } = extractColorRamps(persona, pal)
+  const backdrop = buildBackdropPaths(accent, animState)
+  const deskBg = buildDeskAndMonitorShellPaths(accent, animState)
+  const { screenContent, screenAnim } = buildMonitorScenePaths(animState, accent, jewel)
+  const { screenGlow, faceLight } = buildScreenLightPaths(animState, idleVariant, accent)
+  const keyboardFg = buildKeyboardPaths(accent, animState)
+  const { poseA, poseB, poseAction, keySparks, headphonesOverlay } = buildHandsAndProps(
+    animState,
+    idleVariant,
+    skin,
+    outfit,
+    accent,
+    jewel
+  )
+  const fx = buildFxLayers(animState, idleVariant, accent, jewel)
+
+  return {
+    backdrop,
+    deskBg,
+    screenContent,
+    screenAnim,
+    screenGlow,
+    faceLight,
+    keyboardFg,
+    keySparks,
+    poseA,
+    poseB,
+    poseAction,
+    headphonesOverlay,
+    fx
+  }
+}
+
+// ── Full 64x64 SVG Composition (React jsx/jsxs + Standalone HTML String) ────
+
+function renderPathListJsx(jsx, paths, keyPrefix) {
+  if (!paths || !paths.length) return null
+  return paths.map((p, idx) => jsx('path', { d: p.d, fill: p.fill }, `${keyPrefix}${idx}`))
+}
+
+function resolvePersonaAndPalette(role, memberName, sessionId, palOverride) {
+  const normRole =
+    typeof MascotCore.normalizeAvatarRole === 'function'
+      ? MascotCore.normalizeAvatarRole(role)
+      : String(role || 'coder').toLowerCase()
+  const persona =
+    typeof MascotCore.getMemberPersona === 'function'
+      ? MascotCore.getMemberPersona(normRole, memberName || '', sessionId || '')
+      : typeof MascotCore.getPersonaMeta === 'function'
+        ? MascotCore.getPersonaMeta(normRole)
+        : { role: normRole }
+  const pal =
+    palOverride ||
+    (typeof MascotCore.getAvatarPalette === 'function'
+      ? MascotCore.getAvatarPalette(normRole, persona)
+      : { bg: 'rgba(52,214,255,0.16)', bd: 'rgba(52,214,255,0.42)', fg: 'rgb(52,214,255)' })
+  return { normRole, persona, pal }
+}
+
+function normalizeAnimAndIdle(animState, idleVariant, seed) {
+  const st =
+    typeof MascotCore.resolveAvatarAnimState === 'function'
+      ? MascotCore.resolveAvatarAnimState({ activityKind: animState, state: animState })
+      : String(animState || 'writing').toLowerCase()
+  const iv =
+    idleVariant ||
+    (typeof MascotCore.resolveIdleVariant === 'function'
+      ? MascotCore.resolveIdleVariant(seed || 'hermes')
+      : 'coffee')
+  return { st, iv }
+}
+
+function createReactPixelMascot({ jsx, jsxs, memo }) {
+  return memo(function PixelMascotGlyph({
     role = 'coder',
+    memberName = '',
+    sessionId = '',
+    persona: personaOverride = null,
     svgRef = null,
     animState = 'standby',
     idleVariant = '',
     seed = '',
     size = 46,
-    pal = null
+    pal: palOverride = null
   }) {
-    const uid = useId()
-    return renderSvg({ role, animState, idleVariant, seed, size, pal, uid, svgRef })
+    const resolved = personaOverride
+      ? { normRole: personaOverride.role || MascotCore.normalizeAvatarRole(role), persona: personaOverride, pal: palOverride || MascotCore.getAvatarPalette(role, personaOverride) }
+      : resolvePersonaAndPalette(role, memberName, sessionId, palOverride)
+    const { normRole, persona, pal } = resolved
+    const lod = size >= 120 ? 'studio' : size >= 36 ? 'card' : 'micro'
+    const { st, iv } = normalizeAnimAndIdle(animState, idleVariant, seed || sessionId || memberName || normRole)
+    const ch =
+      typeof MascotCore.buildCharacterLayers === 'function'
+        ? MascotCore.buildCharacterLayers({ persona, pal, animState: st, idleVariant: iv })
+        : {}
+    const ws = buildWorkstationLayers({ animState: st, idleVariant: iv, persona, pal })
+    const isTyping = st === 'writing'
+    const faceLightPaths = ch.faceLight && ch.faceLight.length ? [...ch.faceLight, ...ws.faceLight] : ws.faceLight
+
+    const gWrap = (msName, pxName, paths, extraProps = null) => {
+      const children = renderPathListJsx(jsx, paths, `${msName}-`)
+      const props = { 'data-ms-layer': msName, ...(extraProps || {}), children }
+      if (pxName) props['data-px-layer'] = pxName
+      return jsx('g', props, msName)
+    }
+
+    return jsxs('svg', {
+      ref: svgRef,
+      viewBox: MASCOT_VIEWBOX,
+      width: '100%',
+      height: '100%',
+      shapeRendering: 'crispEdges',
+      className: 'hsw-avatar-svg',
+      'data-ms-role': normRole,
+      'data-ms-persona': persona.variantId || normRole,
+      'data-ms-skin': persona.skinTone || 'porcelain',
+      'data-ms-face': persona.faceStyle || 'bright_anime',
+      'data-ms-hair': persona.hairstyle || 'twin_tails',
+      'data-ms-wardrobe': persona.wardrobe || 'cyber_hoodie',
+      'data-ms-acc': persona.accessory || 'code_clip',
+      'data-ms-state': st,
+      'data-ms-idle': st === 'standby' ? iv : undefined,
+      'data-ms-lod': lod,
+      'aria-hidden': 'true',
+      children: [
+        gWrap('backdrop', null, ws.backdrop),
+        gWrap('desk-bg', 'desk-bg', ws.deskBg),
+        gWrap('screen-content', null, ws.screenContent),
+        gWrap('screen-anim', null, ws.screenAnim),
+        jsxs(
+          'g',
+          {
+            'data-ms-layer': 'body-rig',
+            'data-px-layer': 'body-rig',
+            style: { transformOrigin: '39px 48px' },
+            children: [
+              gWrap('hair-back', null, ch.hairBack, { style: { transformOrigin: '39px 20px' } }),
+              gWrap('torso-wardrobe', null, ch.torso),
+              jsxs(
+                'g',
+                {
+                  'data-ms-layer': 'head-rig',
+                  style: { transformOrigin: '39px 34px' },
+                  children: [
+                    gWrap('face-base', null, ch.headBase),
+                    jsxs(
+                      'g',
+                      {
+                        'data-ms-layer': 'eyes-rig',
+                        children: [
+                          jsxs(
+                            'g',
+                            {
+                              'data-ms-layer': 'eyes-open',
+                              style:
+                                st === 'done' || st === 'reviewing' || st === 'blocked'
+                                  ? { opacity: 0 }
+                                  : undefined,
+                              children: [
+                                gWrap('eyes-sclera', null, ch.eyesOpen),
+                                gWrap('iris-group', null, ch.iris, { style: { transformOrigin: '36px 25px' } })
+                              ]
+                            },
+                            'eyes-open'
+                          ),
+                          gWrap('eyes-blink', 'pose-blink', ch.eyesBlink, { style: { opacity: 0 } }),
+                          gWrap('eyes-happy', null, ch.eyesHappy, { style: { opacity: st === 'done' ? 1 : 0 } }),
+                          gWrap('eyes-squint', null, ch.eyesSquint, { style: { opacity: st === 'reviewing' ? 1 : 0 } }),
+                          gWrap('eyes-wide', null, ch.eyesWide, { style: { opacity: st === 'blocked' ? 1 : 0 } })
+                        ]
+                      },
+                      'eyes-rig'
+                    ),
+                    gWrap('eyebrows', null, ch.brows),
+                    gWrap('mouth', null, ch.mouth),
+                    gWrap('hair-front', null, ch.hairFront),
+                    gWrap('role-accessory', null, ch.accessory),
+                    ws.headphonesOverlay.length ? gWrap('music-headphones', 'headphones-overlay', ws.headphonesOverlay) : null
+                  ]
+                },
+                'head-rig'
+              )
+            ]
+          },
+          'body-rig'
+        ),
+        gWrap('screen-glow', 'screen-glow', ws.screenGlow),
+        gWrap('face-light', 'face-light', faceLightPaths),
+        gWrap('keyboard-fg', null, ws.keyboardFg),
+        jsxs(
+          'g',
+          {
+            'data-ms-layer': 'hands-rig',
+            children: [
+              gWrap('pose-a', 'pose-a', ws.poseA, { style: { opacity: isTyping ? 1 : 0 } }),
+              gWrap('pose-b', 'pose-b', ws.poseB, { style: { opacity: 0 } }),
+              gWrap('pose-action', null, ws.poseAction, { style: { opacity: isTyping ? 0 : 1 } })
+            ]
+          },
+          'hands-rig'
+        ),
+        ws.keySparks.length ? gWrap('key-sparks', null, ws.keySparks) : null,
+        jsxs(
+          'g',
+          {
+            'data-ms-layer': 'fx-layer',
+            children: [
+              ws.fx.fxSparkle.length ? gWrap('fx-sparkle', 'fx-sparkle', ws.fx.fxSparkle, { style: { transformOrigin: '56px 10px' } }) : null,
+              ws.fx.fxAlert.length ? gWrap('fx-alert', 'fx-alert', ws.fx.fxAlert, { style: { transformOrigin: '56px 10px' } }) : null,
+              ws.fx.fxCheck.length ? gWrap('fx-check', 'fx-check', ws.fx.fxCheck, { style: { transformOrigin: '56px 9px' } }) : null,
+              ws.fx.fxSteam.length ? gWrap('fx-steam', null, ws.fx.fxSteam, { style: { transformOrigin: '31px 36px' } }) : null,
+              ws.fx.fxPackets.length ? gWrap('fx-packets', null, ws.fx.fxPackets, { style: { transformOrigin: '54px 9px' } }) : null,
+              ws.fx.fxNotes.length ? gWrap('fx-notes', 'fx-music', ws.fx.fxNotes, { style: { transformOrigin: '56px 10px' } }) : null,
+              ws.fx.fxRadar.length ? gWrap('fx-radar', null, ws.fx.fxRadar, { style: { transformOrigin: '56px 10px' } }) : null
+            ]
+          },
+          'fx-layer'
+        )
+      ]
+    })
   })
 }
+
+// ── 8. Full GPU-Only Integer-Snapped WAAPI Choreography Engine ──────────────
+
+function hashSeed(str) {
+  const s = String(str || 'hermes')
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
+function safeAnim(el, frames, opts) {
+  if (!el || typeof el.animate !== 'function') return null
+  try {
+    return el.animate(frames, opts)
+  } catch {
+    return null
+  }
+}
+
+function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'coffee', seed = '', size = 48 } = {}) {
+  if (!svg || typeof svg.querySelector !== 'function') return []
+  const anims = []
+  const push = a => {
+    if (a) anims.push(a)
+  }
+  const layer = name => svg.querySelector(`[data-ms-layer="${name}"]`)
+  const body = layer('body-rig')
+  const head = layer('head-rig')
+  const hairBack = layer('hair-back')
+  const eyesOpen = layer('eyes-open')
+  const eyesBlink = layer('eyes-blink')
+  const iris = layer('iris-group')
+  const poseA = layer('pose-a')
+  const poseB = layer('pose-b')
+  const poseAction = layer('pose-action')
+  const screenAnim = layer('screen-anim')
+  const screenGlow = layer('screen-glow')
+  const faceLight = layer('face-light')
+  const keySparks = layer('key-sparks')
+  const fxSparkle = layer('fx-sparkle')
+  const fxAlert = layer('fx-alert')
+  const fxCheck = layer('fx-check')
+  const fxSteam = layer('fx-steam')
+  const fxPackets = layer('fx-packets')
+  const fxNotes = layer('fx-notes')
+  const fxRadar = layer('fx-radar')
+
+  const h = hashSeed(`${seed}:${animState}:${idleVariant}`)
+  const allowMicro = size >= 24
+
+  const addNaturalBlink = (periodMs = 4400) => {
+    const d = -(h % periodMs)
+    push(
+      safeAnim(
+        eyesOpen,
+        [
+          { opacity: 1, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.92, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.96, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 1 }
+        ],
+        { duration: periodMs, iterations: Infinity, delay: d }
+      )
+    )
+    push(
+      safeAnim(
+        eyesBlink,
+        [
+          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.92, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.96, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 1 }
+        ],
+        { duration: periodMs, iterations: Infinity, delay: d }
+      )
+    )
+  }
+
+  if (animState === 'writing') {
+    const dStep = -(h % 320)
+    const dGroove = -(h % 640)
+    // Snappy 2-frame alternating pixel typing hands!
+    push(
+      safeAnim(
+        poseA,
+        [
+          { opacity: 1, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.5, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 1 }
+        ],
+        { duration: 320, iterations: Infinity, delay: dStep }
+      )
+    )
+    push(
+      safeAnim(
+        poseB,
+        [
+          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.5, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 1 }
+        ],
+        { duration: 320, iterations: Infinity, delay: dStep }
+      )
+    )
+    if (allowMicro) {
+      push(
+        safeAnim(
+          body,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' },
+            { transform: 'translate3d(0, 0.5px, 0)', offset: 0.25, easing: 'steps(1, end)' },
+            { transform: 'translate3d(0, 0, 0)', offset: 0.5, easing: 'steps(1, end)' },
+            { transform: 'translate3d(0, 0.5px, 0)', offset: 0.75, easing: 'steps(1, end)' },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 640, iterations: Infinity, delay: dGroove }
+        )
+      )
+      push(
+        safeAnim(
+          hairBack,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate3d(0.4px, 0.6px, 0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 640, iterations: Infinity, delay: dGroove - 90 }
+        )
+      )
+      push(
+        safeAnim(
+          iris,
+          [
+            { transform: 'translate3d(-0.8px, 0, 0)', offset: 0, easing: 'steps(1, end)' },
+            { transform: 'translate3d(-0.8px, 0.6px, 0)', offset: 0.68, easing: 'steps(1, end)' },
+            { transform: 'translate3d(-0.8px, 0, 0)', offset: 1 }
+          ],
+          { duration: 1920, iterations: Infinity, delay: -(h % 1920) }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        keySparks,
+        [
+          { opacity: 0.95, transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' },
+          { opacity: 0.35, transform: 'translate3d(0, -1px, 0)', offset: 0.5, easing: 'steps(1, end)' },
+          { opacity: 0.95, transform: 'translate3d(0, 0, 0)', offset: 1 }
+        ],
+        { duration: 320, iterations: Infinity, delay: dStep }
+      )
+    )
+    push(
+      safeAnim(
+        screenAnim,
+        [
+          { opacity: 1, transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' },
+          { opacity: 0.55, transform: 'translate3d(0, -2px, 0)', offset: 0.33, easing: 'steps(1, end)' },
+          { opacity: 1, transform: 'translate3d(0, -4px, 0)', offset: 0.66, easing: 'steps(1, end)' },
+          { opacity: 1, transform: 'translate3d(0, 0, 0)', offset: 1 }
+        ],
+        { duration: 960, iterations: Infinity, delay: -(h % 960) }
+      )
+    )
+    push(
+      safeAnim(
+        screenGlow,
+        [{ opacity: 0.78 }, { opacity: 1 }, { opacity: 0.82 }, { opacity: 0.98 }, { opacity: 0.78 }],
+        { duration: 1120, iterations: Infinity, delay: -(h % 1120) }
+      )
+    )
+    addNaturalBlink(4800)
+  } else if (animState === 'thinking') {
+    const dT = -(h % 2200)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          body,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate3d(0.4px, -0.5px, 0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 2200, iterations: Infinity, delay: dT }
+        )
+      )
+      push(
+        safeAnim(
+          head,
+          [
+            { transform: 'rotate(0deg)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'rotate(3deg)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'rotate(0deg)', offset: 1 }
+          ],
+          { duration: 2200, iterations: Infinity, delay: dT }
+        )
+      )
+      push(
+        safeAnim(
+          iris,
+          [
+            { transform: 'translate3d(0.6px, -0.8px, 0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate3d(1px, -1px, 0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'translate3d(0.6px, -0.8px, 0)', offset: 1 }
+          ],
+          { duration: 2200, iterations: Infinity, delay: dT }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        fxSparkle,
+        [
+          { opacity: 0.55, transform: 'translate3d(0, 0.5px, 0) rotate(0deg)', offset: 0 },
+          { opacity: 1, transform: 'translate3d(0, -1px, 0) rotate(180deg)', offset: 0.5 },
+          { opacity: 0.55, transform: 'translate3d(0, 0.5px, 0) rotate(360deg)', offset: 1 }
+        ],
+        { duration: 4200, iterations: Infinity, delay: -(h % 4200) }
+      )
+    )
+    push(
+      safeAnim(
+        screenAnim,
+        [{ opacity: 0.45 }, { opacity: 1 }, { opacity: 0.45 }],
+        { duration: 1800, iterations: Infinity, delay: -(h % 1800) }
+      )
+    )
+    addNaturalBlink(4200)
+  } else if (animState === 'reading' || animState === 'searching') {
+    const isSearch = animState === 'searching'
+    const dur = isSearch ? 1300 : 1700
+    const d = -(h % dur)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          body,
+          [
+            { transform: 'translate3d(-0.6px, 0.4px, 0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate3d(-1px, 0.7px, 0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'translate3d(-0.6px, 0.4px, 0)', offset: 1 }
+          ],
+          { duration: dur * 2, iterations: Infinity, delay: d }
+        )
+      )
+      push(
+        safeAnim(
+          iris,
+          isSearch
+            ? [
+                { transform: 'translate3d(-1.1px, -0.3px, 0)', offset: 0, easing: 'steps(1, end)' },
+                { transform: 'translate3d(-0.2px, 0.3px, 0)', offset: 0.35, easing: 'steps(1, end)' },
+                { transform: 'translate3d(-1.1px, 0.4px, 0)', offset: 0.7, easing: 'steps(1, end)' },
+                { transform: 'translate3d(-1.1px, -0.3px, 0)', offset: 1 }
+              ]
+            : [
+                { transform: 'translate3d(-1.1px, 0, 0)', offset: 0, easing: 'linear' },
+                { transform: 'translate3d(-0.1px, 0, 0)', offset: 0.82, easing: 'steps(1, end)' },
+                { transform: 'translate3d(-1.1px, 0, 0)', offset: 1 }
+              ],
+          { duration: dur, iterations: Infinity, delay: d }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        screenAnim,
+        isSearch
+          ? [
+              { transform: 'translate3d(-2px, -3px, 0)', opacity: 0.85 },
+              { transform: 'translate3d(2px, 3px, 0)', opacity: 1 },
+              { transform: 'translate3d(-2px, -3px, 0)', opacity: 0.85 }
+            ]
+          : [
+              { transform: 'translate3d(0, -3px, 0)', opacity: 0.85 },
+              { transform: 'translate3d(0, 9px, 0)', opacity: 0.95 },
+              { transform: 'translate3d(0, -3px, 0)', opacity: 0.85 }
+            ],
+        { duration: dur * 1.4, iterations: Infinity, delay: d }
+      )
+    )
+    if (fxRadar) {
+      push(
+        safeAnim(
+          fxRadar,
+          [
+            { opacity: 0.55, transform: 'translate3d(0, 0, 0)' },
+            { opacity: 1, transform: 'translate3d(-1px, -1px, 0)' },
+            { opacity: 0.55, transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 1300, iterations: Infinity, delay: d }
+        )
+      )
+    }
+    addNaturalBlink(4500)
+  } else if (animState === 'running') {
+    const d = -(h % 1200)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          head,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0 },
+            { transform: 'translate3d(0, 0.8px, 0)', offset: 0.18 },
+            { transform: 'translate3d(0, 0, 0)', offset: 0.36 },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 1800, iterations: Infinity, delay: -(h % 1800) }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        screenAnim,
+        [
+          { opacity: 0.65, transform: 'translate3d(0, 1px, 0)' },
+          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+          { opacity: 0.72, transform: 'translate3d(0, 0.5px, 0)' },
+          { opacity: 1, transform: 'translate3d(0, -0.5px, 0)' },
+          { opacity: 0.65, transform: 'translate3d(0, 1px, 0)' }
+        ],
+        { duration: 1100, iterations: Infinity, delay: d }
+      )
+    )
+    push(
+      safeAnim(
+        faceLight,
+        [{ opacity: 0.55 }, { opacity: 1 }, { opacity: 0.55 }],
+        { duration: 1100, iterations: Infinity, delay: d }
+      )
+    )
+    addNaturalBlink(4600)
+  } else if (animState === 'waiting_tool') {
+    const dS = -(h % 2600)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          body,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate3d(0, -0.5px, 0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 3200, iterations: Infinity, delay: -(h % 3200) }
+        )
+      )
+      push(
+        safeAnim(
+          poseAction,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0 },
+            { transform: 'translate3d(0, -1.5px, 0)', offset: 0.42 },
+            { transform: 'translate3d(0, -1.5px, 0)', offset: 0.56 },
+            { transform: 'translate3d(0, 0, 0)', offset: 0.72 },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 5200, iterations: Infinity, delay: -(h % 5200) }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        fxSteam,
+        [
+          { opacity: 0.2, transform: 'translate3d(0, 1.5px, 0)' },
+          { opacity: 0.92, transform: 'translate3d(0.5px, -0.5px, 0)' },
+          { opacity: 0.15, transform: 'translate3d(-0.5px, -2.5px, 0)' }
+        ],
+        { duration: 2600, iterations: Infinity, delay: dS }
+      )
+    )
+    push(
+      safeAnim(
+        screenAnim,
+        [{ opacity: 0.4 }, { opacity: 1 }, { opacity: 0.4 }],
+        { duration: 1800, iterations: Infinity, delay: dS }
+      )
+    )
+    addNaturalBlink(3800)
+  } else if (animState === 'coordinating') {
+    const dP = -(h % 1500)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          poseAction,
+          [
+            { transform: 'translate3d(0, 0, 0)' },
+            { transform: 'translate3d(0, -1px, 0)' },
+            { transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 920, iterations: Infinity, delay: -(h % 920) }
+        )
+      )
+      push(
+        safeAnim(
+          head,
+          [{ transform: 'rotate(-1deg)' }, { transform: 'rotate(2deg)' }, { transform: 'rotate(-1deg)' }],
+          { duration: 1840, iterations: Infinity, delay: -(h % 1840) }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        fxPackets,
+        [
+          { opacity: 0.2, transform: 'translate3d(-2px, 2px, 0)' },
+          { opacity: 1, transform: 'translate3d(0.5px, -0.5px, 0)' },
+          { opacity: 0, transform: 'translate3d(3px, -3px, 0)' }
+        ],
+        { duration: 1500, iterations: Infinity, delay: dP }
+      )
+    )
+    push(
+      safeAnim(
+        screenAnim,
+        [{ opacity: 0.5 }, { opacity: 1 }, { opacity: 0.5 }],
+        { duration: 1500, iterations: Infinity, delay: dP }
+      )
+    )
+    addNaturalBlink(4200)
+  } else if (animState === 'reviewing') {
+    const dR = -(h % 2400)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          body,
+          [
+            { transform: 'translate3d(-0.5px, 0, 0)' },
+            { transform: 'translate3d(-0.9px, 0.5px, 0)' },
+            { transform: 'translate3d(-0.5px, 0, 0)' }
+          ],
+          { duration: 2400, iterations: Infinity, delay: dR }
+        )
+      )
+      push(
+        safeAnim(
+          poseAction,
+          [
+            { transform: 'translate3d(0, 0, 0)' },
+            { transform: 'translate3d(-0.8px, -0.8px, 0)' },
+            { transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 2400, iterations: Infinity, delay: dR }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        screenAnim,
+        [{ opacity: 0.45 }, { opacity: 1 }, { opacity: 0.85 }, { opacity: 1 }, { opacity: 0.45 }],
+        { duration: 2400, iterations: Infinity, delay: dR }
+      )
+    )
+    push(
+      safeAnim(
+        fxCheck,
+        [{ opacity: 0.35, transform: 'scale(0.88)' }, { opacity: 1, transform: 'scale(1.08)' }, { opacity: 0.35, transform: 'scale(0.88)' }],
+        { duration: 2400, iterations: Infinity, delay: dR }
+      )
+    )
+  } else if (animState === 'standby') {
+    if (idleVariant === 'music') {
+      // Cozy rhythmic music head-bob + floating ♪ notes!
+      const dBeat = -(h % 1160)
+      if (allowMicro) {
+        push(
+          safeAnim(
+            head,
+            [
+              { transform: 'translate3d(0, 0, 0) rotate(-2deg)', offset: 0, easing: 'ease-in-out' },
+              { transform: 'translate3d(0, 0.8px, 0) rotate(2deg)', offset: 0.5, easing: 'ease-in-out' },
+              { transform: 'translate3d(0, 0, 0) rotate(-2deg)', offset: 1 }
+            ],
+            { duration: 1160, iterations: Infinity, delay: dBeat }
+          )
+        )
+        push(
+          safeAnim(
+            hairBack,
+            [
+              { transform: 'rotate(-1.5deg)' },
+              { transform: 'rotate(2deg)' },
+              { transform: 'rotate(-1.5deg)' }
+            ],
+            { duration: 1160, iterations: Infinity, delay: dBeat - 90 }
+          )
+        )
+      }
+      push(
+        safeAnim(
+          fxNotes,
+          [
+            { opacity: 0.35, transform: 'translate3d(0, 1.5px, 0)' },
+            { opacity: 1, transform: 'translate3d(0.6px, -1px, 0)' },
+            { opacity: 0.35, transform: 'translate3d(-0.6px, -2.5px, 0)' }
+          ],
+          { duration: 2320, iterations: Infinity, delay: dBeat }
+        )
+      )
+      addNaturalBlink(4400)
+    } else if (idleVariant === 'phone') {
+      // Relaxed phone browsing: gentle breathing + subtle thumb scroll + warm pastel face-light pulse!
+      const dPh = -(h % 2100)
+      if (allowMicro) {
+        push(
+          safeAnim(
+            body,
+            [{ transform: 'translate3d(0.4px, 0, 0)' }, { transform: 'translate3d(0.4px, -0.5px, 0)' }, { transform: 'translate3d(0.4px, 0, 0)' }],
+            { duration: 3600, iterations: Infinity, delay: -(h % 3600) }
+          )
+        )
+        push(
+          safeAnim(
+            iris,
+            [
+              { transform: 'translate3d(-0.3px, 1px, 0)' },
+              { transform: 'translate3d(0.2px, 1px, 0)' },
+              { transform: 'translate3d(-0.3px, 1px, 0)' }
+            ],
+            { duration: 2100, iterations: Infinity, delay: dPh }
+          )
+        )
+        push(
+          safeAnim(
+            poseAction,
+            [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -0.5px, 0)' }, { transform: 'translate3d(0, 0, 0)' }],
+            { duration: 2100, iterations: Infinity, delay: dPh }
+          )
+        )
+      }
+      push(
+        safeAnim(
+          faceLight,
+          [{ opacity: 0.55 }, { opacity: 1 }, { opacity: 0.55 }],
+          { duration: 2100, iterations: Infinity, delay: dPh }
+        )
+      )
+      addNaturalBlink(4200)
+    } else {
+      // Default Standby 'coffee': cozy breathing, periodic warm sip, curling steam wisps, peaceful blink!
+      const dB = -(h % 3800)
+      if (allowMicro) {
+        push(
+          safeAnim(
+            body,
+            [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -0.6px, 0)' }, { transform: 'translate3d(0, 0, 0)' }],
+            { duration: 3800, iterations: Infinity, delay: dB }
+          )
+        )
+        push(
+          safeAnim(
+            poseAction,
+            [
+              { transform: 'translate3d(0, 0, 0)', offset: 0 },
+              { transform: 'translate3d(0, -1.6px, 0)', offset: 0.45 },
+              { transform: 'translate3d(0, -1.6px, 0)', offset: 0.58 },
+              { transform: 'translate3d(0, 0, 0)', offset: 0.74 },
+              { transform: 'translate3d(0, 0, 0)', offset: 1 }
+            ],
+            { duration: 5600, iterations: Infinity, delay: -(h % 5600) }
+          )
+        )
+      }
+      push(
+        safeAnim(
+          fxSteam,
+          [
+            { opacity: 0.18, transform: 'translate3d(0, 1.5px, 0)' },
+            { opacity: 0.88, transform: 'translate3d(0.6px, -0.5px, 0)' },
+            { opacity: 0.14, transform: 'translate3d(-0.5px, -2.5px, 0)' }
+          ],
+          { duration: 2800, iterations: Infinity, delay: -(h % 2800) }
+        )
+      )
+      addNaturalBlink(4800)
+    }
+    push(
+      safeAnim(
+        screenAnim,
+        [{ opacity: 0.35 }, { opacity: 0.85 }, { opacity: 0.35 }],
+        { duration: 3600, iterations: Infinity, delay: -(h % 3600) }
+      )
+    )
+  } else if (animState === 'done') {
+    // Celebratory V-sign bounce + sparkling golden pixel stars!
+    const dD = -(h % 2200)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          body,
+          [
+            { transform: 'translate3d(0, 0, 0)' },
+            { transform: 'translate3d(0, -1px, 0)' },
+            { transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 2200, iterations: Infinity, delay: dD }
+        )
+      )
+      push(
+        safeAnim(
+          poseAction,
+          [
+            { transform: 'translate3d(0, 0, 0)' },
+            { transform: 'translate3d(0, -1.2px, 0)' },
+            { transform: 'translate3d(0, 0, 0)' }
+          ],
+          { duration: 2200, iterations: Infinity, delay: dD }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        fxCheck,
+        [
+          { opacity: 0.55, transform: 'scale(0.92)' },
+          { opacity: 1, transform: 'scale(1.08)' },
+          { opacity: 0.55, transform: 'scale(0.92)' }
+        ],
+        { duration: 2000, iterations: Infinity, delay: dD }
+      )
+    )
+  } else if (animState === 'blocked') {
+    const dA = -(h % 1400)
+    if (allowMicro) {
+      push(
+        safeAnim(
+          body,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0 },
+            { transform: 'translate3d(-0.8px, 0, 0)', offset: 0.06 },
+            { transform: 'translate3d(0.8px, 0, 0)', offset: 0.12 },
+            { transform: 'translate3d(0, 0, 0)', offset: 0.18 },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 2200, iterations: Infinity, delay: -(h % 2200) }
+        )
+      )
+    }
+    push(
+      safeAnim(
+        fxAlert,
+        [
+          { opacity: 0.55, transform: 'translate3d(0, 0, 0)' },
+          { opacity: 1, transform: 'translate3d(0, 0.8px, 0)' },
+          { opacity: 0.55, transform: 'translate3d(0, 0, 0)' }
+        ],
+        { duration: 1400, iterations: Infinity, delay: dA }
+      )
+    )
+    push(
+      safeAnim(
+        screenAnim,
+        [{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }],
+        { duration: 1100, iterations: Infinity, delay: dA }
+      )
+    )
+  }
+
+  return anims
+}
+  return { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
+})()
+
+export { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
+export const createReactMascotGlyph = ({ jsx, jsxs, memo }) => createReactPixelMascot({ jsx, jsxs, memo })
 
 const isRetiredMember = m => {
   if (!m) return false
@@ -3172,11 +5598,9 @@ const splitGoalFallback = goalText => {
   return { title: `${raw.slice(0, idx).trim()}…`, subtitle: raw.slice(idx).trim() }
 }
 
-// ── shared animated 128x128 cel-shaded Hermes mascot avatars ────────────────
+// ── shared animated 64x64 true crispEdges pixel-art Hermes mascots ──────────
 
-const RoleAvatarGlyph = createReactMascotGlyph({ jsx, jsxs, useId, memo })
-
-// ── Live WAAPI Rig Animator (11 states + 3 cozy standby vignettes!) ─────────
+const RoleAvatarGlyph = createReactPixelMascot({ jsx, jsxs, memo })
 
 const safeAnimate = (el, keyframes, opts) => {
   if (!el || typeof el.animate !== 'function') return null
@@ -3187,336 +5611,12 @@ const safeAnimate = (el, keyframes, opts) => {
   }
 }
 
-export function collectMascotWaapiAnims(svg, { animState = 'standby', idleVariant = 'coffee', seed = '', size = 46 } = {}) {
-  if (!svg || typeof svg.querySelector !== 'function') return []
-  const layer = name => svg.querySelector(`[data-ms-layer="${name}"]`)
-  const body = layer('body-rig')
-  const head = layer('head-rig')
-  const hairBack = layer('hair-back')
-  const iris = layer('iris-group')
-  const blink = layer('eyes-blink')
-  const poseA = layer('pose-a')
-  const poseB = layer('pose-b')
-  const poseAct = layer('pose-action')
-  const glow = layer('screen-glow')
-  const faceLight = layer('face-light')
-  const sparks = layer('key-sparks')
-  const fx = layer('fx-layer')
-  const h = hashSeed(seed || animState)
-  const allowMotion = size >= 22
-  const anims = []
-  const push = a => {
-    if (a) anims.push(a)
-  }
-
-  const hasOpenEyes = animState !== 'done' && !(animState === 'standby' && idleVariant === 'music')
-  if (hasOpenEyes && blink) {
-    const dBlink = -(h % 4400)
-    push(
-      safeAnimate(
-        blink,
-        [
-          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 0.91, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 0.945, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 0.968, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 0.992, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 1 }
-        ],
-        { duration: 4400, iterations: Infinity, delay: dBlink }
-      )
-    )
-  }
-
-  if (allowMotion && hairBack) {
-    const dur = animState === 'writing' || animState === 'done' ? 1400 : 3200
-    const amp = animState === 'writing' ? 1.8 : animState === 'standby' && idleVariant === 'music' ? 2.8 : 1.1
-    push(
-      safeAnimate(
-        hairBack,
-        [
-          { transform: 'rotate(0deg)', offset: 0, easing: 'ease-in-out' },
-          { transform: `rotate(${amp}deg)`, offset: 0.5, easing: 'ease-in-out' },
-          { transform: 'rotate(0deg)', offset: 1 }
-        ],
-        { duration: dur, iterations: Infinity, delay: -(h % dur) }
-      )
-    )
-  }
-
-  if (animState === 'writing') {
-    const d2 = -(h % 340)
-    push(
-      safeAnimate(
-        poseA,
-        [
-          { opacity: 1, offset: 0, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 0.5, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 1 }
-        ],
-        { duration: 340, iterations: Infinity, delay: d2 }
-      )
-    )
-    push(
-      safeAnimate(
-        poseB,
-        [
-          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 0.5, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 1 }
-        ],
-        { duration: 340, iterations: Infinity, delay: d2 }
-      )
-    )
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          body,
-          [
-            { transform: 'translate3d(0,0,0)', offset: 0, easing: 'ease-out' },
-            { transform: 'translate3d(0,1.2px,0)', offset: 0.25, easing: 'ease-in-out' },
-            { transform: 'translate3d(0,-0.6px,0)', offset: 0.5, easing: 'ease-out' },
-            { transform: 'translate3d(0,1.0px,0)', offset: 0.75, easing: 'ease-in-out' },
-            { transform: 'translate3d(0,0,0)', offset: 1 }
-          ],
-          { duration: 680, iterations: Infinity, delay: -(h % 680) }
-        )
-      )
-      push(
-        safeAnimate(
-          sparks,
-          [
-            { opacity: 0.2, transform: 'translate3d(0,1.5px,0) scale(0.85)', offset: 0 },
-            { opacity: 1.0, transform: 'translate3d(0,-2px,0) scale(1.08)', offset: 0.45 },
-            { opacity: 0.15, transform: 'translate3d(0,1px,0) scale(0.8)', offset: 1 }
-          ],
-          { duration: 520, iterations: Infinity, delay: -(h % 520) }
-        )
-      )
-    }
-    push(
-      safeAnimate(
-        glow,
-        [{ opacity: 0.72 }, { opacity: 1.0 }, { opacity: 0.78 }, { opacity: 0.96 }, { opacity: 0.72 }],
-        { duration: 1100, iterations: Infinity }
-      )
-    )
-  } else if (animState === 'thinking') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          head,
-          [
-            { transform: 'rotate(0deg) translate3d(0,0,0)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'rotate(2.4deg) translate3d(0.6px,-0.9px,0)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'rotate(0deg) translate3d(0,0,0)', offset: 1 }
-          ],
-          { duration: 2400, iterations: Infinity, delay: -(h % 2400) }
-        )
-      )
-      push(
-        safeAnimate(
-          fx,
-          [
-            { opacity: 0.5, transform: 'translate3d(0,1.5px,0) scale(0.88)', offset: 0, easing: 'ease-in-out' },
-            { opacity: 1.0, transform: 'translate3d(0,-2.5px,0) scale(1.08)', offset: 0.5, easing: 'ease-in-out' },
-            { opacity: 0.5, transform: 'translate3d(0,1.5px,0) scale(0.88)', offset: 1 }
-          ],
-          { duration: 1600, iterations: Infinity }
-        )
-      )
-    }
-  } else if (animState === 'reading' || animState === 'searching') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          iris,
-          [
-            { transform: 'translate(-1.5px,-0.4px)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'translate(-0.3px,-0.4px)', offset: 0.45, easing: 'ease-in-out' },
-            { transform: 'translate(-1.5px,0.4px)', offset: 0.55, easing: 'ease-in-out' },
-            { transform: 'translate(-0.4px,0.4px)', offset: 0.92, easing: 'ease-in-out' },
-            { transform: 'translate(-1.5px,-0.4px)', offset: 1 }
-          ],
-          { duration: animState === 'searching' ? 1400 : 2100, iterations: Infinity }
-        )
-      )
-      push(
-        safeAnimate(
-          head,
-          [
-            { transform: 'translate3d(-1.0px,0.6px,0) rotate(-1.5deg)' },
-            { transform: 'translate3d(-1.8px,1.0px,0) rotate(-2.2deg)' },
-            { transform: 'translate3d(-1.0px,0.6px,0) rotate(-1.5deg)' }
-          ],
-          { duration: 2200, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  } else if (animState === 'running') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          head,
-          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,1.0px,0) rotate(-1.2deg)' }, { transform: 'translate3d(0,0,0)' }],
-          { duration: 1300, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-    push(safeAnimate(glow, [{ opacity: 0.65 }, { opacity: 1 }, { opacity: 0.65 }], { duration: 900, iterations: Infinity }))
-  } else if (animState === 'waiting_tool' || (animState === 'standby' && idleVariant === 'coffee')) {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          body,
-          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,-1.1px,0)' }, { transform: 'translate3d(0,0,0)' }],
-          { duration: 3600, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-      push(
-        safeAnimate(
-          poseAct,
-          [
-            { transform: 'translate3d(0,0,0)', offset: 0 },
-            { transform: 'translate3d(0,-2.4px,0) rotate(-1.8deg)', offset: 0.32 },
-            { transform: 'translate3d(0,-2.4px,0) rotate(-1.8deg)', offset: 0.50 },
-            { transform: 'translate3d(0,0,0)', offset: 0.78 },
-            { transform: 'translate3d(0,0,0)', offset: 1 }
-          ],
-          { duration: 4200, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  } else if (animState === 'standby' && idleVariant === 'phone') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          body,
-          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,-0.9px,0)' }, { transform: 'translate3d(0,0,0)' }],
-          { duration: 3800, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-      push(
-        safeAnimate(
-          head,
-          [{ transform: 'rotate(-1.2deg)' }, { transform: 'rotate(0.6deg)' }, { transform: 'rotate(-1.2deg)' }],
-          { duration: 3200, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  } else if (animState === 'standby' && idleVariant === 'music') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          head,
-          [
-            { transform: 'rotate(-2.4deg) translate3d(0,0,0)' },
-            { transform: 'rotate(2.4deg) translate3d(0,1.6px,0)' },
-            { transform: 'rotate(-2.4deg) translate3d(0,0,0)' }
-          ],
-          { duration: 1120, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-      push(
-        safeAnimate(
-          fx,
-          [
-            { opacity: 0.65, transform: 'translate3d(0,2px,0)' },
-            { opacity: 1.0, transform: 'translate3d(1.5px,-3.5px,0)' },
-            { opacity: 0.65, transform: 'translate3d(0,2px,0)' }
-          ],
-          { duration: 1500, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  } else if (animState === 'coordinating') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          poseAct,
-          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(1.2px,-1.8px,0)' }, { transform: 'translate3d(0,0,0)' }],
-          { duration: 1200, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-      push(
-        safeAnimate(
-          fx,
-          [
-            { opacity: 0.35, transform: 'translate3d(-3px,3px,0) scale(0.86)' },
-            { opacity: 1.0, transform: 'translate3d(2px,-2px,0) scale(1.06)' },
-            { opacity: 0.35, transform: 'translate3d(-3px,3px,0) scale(0.86)' }
-          ],
-          { duration: 1400, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  } else if (animState === 'reviewing') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          poseAct,
-          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(-1.4px,-1.8px,0)' }, { transform: 'translate3d(0,0,0)' }],
-          { duration: 2100, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  } else if (animState === 'done') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          body,
-          [{ transform: 'translate3d(0,0,0)' }, { transform: 'translate3d(0,-1.8px,0)' }, { transform: 'translate3d(0,0,0)' }],
-          { duration: 1900, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-      push(
-        safeAnimate(
-          fx,
-          [{ opacity: 0.78, transform: 'scale(0.94)' }, { opacity: 1.0, transform: 'scale(1.08)' }, { opacity: 0.78, transform: 'scale(0.94)' }],
-          { duration: 1800, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  } else if (animState === 'blocked') {
-    if (allowMotion) {
-      push(
-        safeAnimate(
-          body,
-          [
-            { transform: 'translate3d(0,0,0)', offset: 0 },
-            { transform: 'translate3d(-1.4px,0,0)', offset: 0.08 },
-            { transform: 'translate3d(1.4px,0,0)', offset: 0.16 },
-            { transform: 'translate3d(0,0,0)', offset: 0.24 },
-            { transform: 'translate3d(0,0,0)', offset: 1 }
-          ],
-          { duration: 2200, iterations: Infinity }
-        )
-      )
-      push(
-        safeAnimate(
-          fx,
-          [{ opacity: 0.55, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1.1)' }, { opacity: 0.55, transform: 'scale(0.92)' }],
-          { duration: 1300, iterations: Infinity, easing: 'ease-in-out' }
-        )
-      )
-    }
-  }
-
-  if (faceLight) {
-    push(
-      safeAnimate(
-        faceLight,
-        [{ opacity: 0.55 }, { opacity: 0.95 }, { opacity: 0.55 }],
-        { duration: animState === 'writing' ? 950 : 2800, iterations: Infinity, easing: 'ease-in-out' }
-      )
-    )
-  }
-
-  return anims
+export function collectMascotWaapiAnims(svg, opts = {}) {
+  return attachPixelMascotWaapi(svg, opts)
 }
 
 export function attachMascotWaapi(svg, opts = {}) {
-  const anims = collectMascotWaapiAnims(svg, opts)
+  const anims = attachPixelMascotWaapi(svg, opts)
   return () => {
     for (const a of anims) {
       try {
@@ -3683,6 +5783,7 @@ function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant
 
 export const RoleAvatar = memo(function RoleAvatar({
   role = 'coder',
+  memberName = '',
   size = 28,
   retired = false,
   state = '',
@@ -3697,9 +5798,11 @@ export const RoleAvatar = memo(function RoleAvatar({
   inspectLabel = ''
 }) {
   const norm = normalizeAvatarRole(role)
-  const pal = getAvatarPalette(norm)
+  const resolvedMemberName = memberName || (inspectData && inspectData.name) || ''
+  const persona = getMemberPersona(norm, resolvedMemberName, seed)
+  const pal = getAvatarPalette(norm, persona)
   const animState = resolveAvatarAnimState({ state, phase, activityKind, retired })
-  const resolvedSeed = seed || `${norm}:${size}`
+  const resolvedSeed = seed || resolvedMemberName || `${norm}:${size}`
   const resolvedIdle = resolveIdleVariant(resolvedSeed, norm, idleVariant)
   const fxMode = useFxMode()
   const isAnimated = animated !== undefined ? Boolean(animated) : true
@@ -3725,6 +5828,7 @@ export const RoleAvatar = memo(function RoleAvatar({
     } else if (inspectData) {
       openMascotInspector({
         ...inspectData,
+        name: inspectData.name || resolvedMemberName,
         role: norm,
         seed: resolvedSeed,
         idleVariant: resolvedIdle,
@@ -3739,6 +5843,7 @@ export const RoleAvatar = memo(function RoleAvatar({
     tabIndex: interactive ? 0 : undefined,
     className: cn('hsw-avatar', `is-${norm}`, retired && 'is-retired', interactive && 'is-inspectable', className),
     'data-av-role': norm,
+    'data-av-persona': persona.variantId || 'canonical',
     'data-av-state': animState,
     'data-av-idle': animState === 'standby' ? resolvedIdle : undefined,
     'data-av-live': isLive ? '1' : '0',
@@ -3768,6 +5873,9 @@ export const RoleAvatar = memo(function RoleAvatar({
         RoleAvatarGlyph,
         {
           role: norm,
+          memberName: resolvedMemberName,
+          sessionId: seed,
+          persona,
           svgRef,
           animState,
           idleVariant: resolvedIdle,
@@ -4886,8 +6994,8 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
 
   const name = cleanHandle(memberObj.name || item.name || memberObj.role || item.role || 'agent')
   const role = normalizeAvatarRole(memberObj.avatar_role || item.role, memberObj.role_profile || memberObj.kind, name)
-  const persona = getPersonaMeta(role)
   const seed = String(memberObj.session || item.seed || name)
+  const persona = getMemberPersona(role, name, seed)
   const effectiveState = previewState === 'live' ? liveInfo.animState : previewState
   const effectiveIdle = previewIdle === 'auto' ? resolveIdleVariant(seed, role, item.idleVariant || '') : previewIdle
   const isStandbyShown = effectiveState === 'standby'
@@ -4916,6 +7024,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
       ref: cardRef,
       className: 'hsw-studio-card',
       'data-studio-role': role,
+      'data-studio-persona': persona.variantId || 'canonical',
       'data-studio-state': effectiveState,
       children: [
         jsxs(
@@ -4988,6 +7097,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
                           RoleAvatar,
                           {
                             role,
+                            memberName: name,
                             size: 512,
                             retired: false,
                             state: effectiveState === 'done' ? 'done' : effectiveState === 'blocked' ? 'blocked' : effectiveState === 'standby' ? 'waiting' : 'active',
@@ -5104,6 +7214,8 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
                             {
                               className: 'hsw-studio-meta-chips',
                               children: [
+                                jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.skinTone || 'porcelain') }, 'sk'),
+                                jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.faceStyle || 'bright_anime') }, 'fc'),
                                 jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.hairstyle) }, 'hr'),
                                 jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.wardrobe) }, 'wd'),
                                 jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(persona.accessory) }, 'ac')
@@ -8412,6 +10524,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
         RoleAvatar,
         {
           role: avatarRole,
+          memberName: name,
           size: 46,
           retired,
           state: tm.display_state || tm.state || '',
@@ -9890,7 +12003,7 @@ const BoardCard = memo(function BoardCard({
     className: cn('hsw-board-card', `is-${kind}`, isHighlighted && 'is-highlighted'),
     onClick: isHighlighted && onClearHighlight ? onClearHighlight : undefined,
     children: [
-      jsx(RoleAvatar, { role: avatarRole, size: 34, retired, animated: false }, 'av'),
+      jsx(RoleAvatar, { role: avatarRole, memberName: senderLabel, seed: m.from_session || senderLabel, size: 34, retired, animated: false }, 'av'),
       jsxs(
         'div',
         {
@@ -12146,6 +14259,7 @@ export function LaneDetail({
               RoleAvatar,
               {
                 role: avatarRole,
+                memberName: name,
                 size: 58,
                 retired,
                 state: member.display_state || member.state || '',
@@ -12176,7 +14290,7 @@ export function LaneDetail({
                         jsx('span', { className: 'hsw-lane-name', children: `@${name}` }, 'nm'),
                         jsx(StateDot, { m: member }, 'dot'),
                         jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }, 'st'),
-                        !actInfo.isStandby && !retired
+                        !actInfo.isStandby && !retired && !(actInfo.waitingOnWorkers.length > 0 && !working)
                           ? jsx(
                               MascotActivityBubble,
                               {
@@ -12692,8 +14806,10 @@ export function LaneDetail({
 }
 
 const resolveMemberTriageTier = m => {
+  const monitoring = isMonitoringMember(m)
   const raw = String((m && m.triage_tier) || '').toLowerCase()
-  if (raw === 'attention' || raw === 'active' || raw === 'standby') return raw
+  if (raw === 'attention' || raw === 'active') return raw
+  if (raw === 'standby' && !monitoring) return 'standby'
   const st = String((m && (m.display_state || m.state)) || '').toLowerCase()
   if (
     Boolean(m && m.waiting_on_label) ||
@@ -12705,7 +14821,7 @@ const resolveMemberTriageTier = m => {
   ) {
     return 'attention'
   }
-  if (m && !isRetiredMember(m) && isWorkingState(m.display_state || m.state)) return 'active'
+  if (monitoring || (m && !isRetiredMember(m) && isWorkingState(m.display_state || m.state))) return 'active'
   return 'standby'
 }
 
@@ -12903,6 +15019,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
         RoleAvatar,
         {
           role: avatarRole,
+          memberName: name,
           size: compact ? 38 : 46,
           retired,
           state: m.display_state || m.state || '',
@@ -12935,7 +15052,11 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                     'span',
                     {
                       className: cn('hsw-member-state', `is-${stateTone}`),
-                      title: parked ? t('members.parkedHint') : undefined,
+                      title: actInfo.waitingOnWorkers.length > 0 && !working
+                        ? actInfo.activityDetail || t('mascot.state.waiting_tool')
+                        : parked
+                          ? t('members.parkedHint')
+                          : undefined,
                       children: [
                         jsx(StateDot, { m }, 'dot'),
                         jsx(
@@ -12949,7 +15070,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                     },
                     'state'
                   ),
-                  !isStandby && !retired
+                  !isStandby && !retired && !(actInfo.waitingOnWorkers.length > 0 && !working)
                     ? jsx(
                         MascotActivityBubble,
                         {
@@ -13880,6 +16001,7 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
               RoleAvatar,
               {
                 role: node.avatar_role || 'coder',
+                memberName: node.label || '',
                 size: 26,
                 retired: Boolean(node.replayRetired),
                 state: node.replayState || (liveMeta && (liveMeta.display_state || liveMeta.state)) || node.state || '',
@@ -14073,6 +16195,7 @@ const HiveCanvas = memo(function HiveCanvas({
                 RoleAvatar,
                 {
                   role: graph.center.avatar_role || 'coordinator',
+                  memberName: graph.center.label || '',
                   size: 40,
                   retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                   state: replay.centerState || graph.center.state || '',
@@ -14210,6 +16333,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                           RoleAvatar,
                                           {
                                             role: n.avatar_role,
+                                            memberName: n.label || '',
                                             size: 30,
                                             retired: n.replayRetired,
                                             state: n.replayState || n.state || '',
@@ -14434,6 +16558,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                                   RoleAvatar,
                                                   {
                                                     role: n.avatar_role,
+                                                    memberName: n.label || '',
                                                     size: 34,
                                                     retired: n.replayRetired,
                                                     state: n.replayState || n.state || '',
@@ -14530,6 +16655,7 @@ const HiveCanvas = memo(function HiveCanvas({
                             RoleAvatar,
                             {
                               role: graph.center.avatar_role || 'coordinator',
+                              memberName: graph.center.label || '',
                               size: 48,
                               retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                               state: replay.centerState || graph.center.state || '',
@@ -14952,6 +17078,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                   RoleAvatar,
                   {
                     role: n.avatar_role || 'coder',
+                    memberName: n.label || '',
                     size: isCenter ? 28 : 26,
                     retired: Boolean(n.replayRetired),
                     state: n.replayState || n.state || '',
@@ -15175,6 +17302,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                       RoleAvatar,
                       {
                         role: graph.center.avatar_role || 'coordinator',
+                        memberName: graph.center.label || '',
                         size: 30,
                         retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                         state: replay.centerState || graph.center.state || '',
@@ -15236,6 +17364,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                               RoleAvatar,
                               {
                                 role: n.avatar_role,
+                                memberName: n.label || '',
                                 size: 26,
                                 retired: n.replayRetired,
                                 state: n.replayState || n.state || '',
@@ -15602,6 +17731,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
                           RoleAvatar,
                           {
                             role: ln.avatar_role || 'coder',
+                            memberName: ln.label || '',
                             size: 28,
                             retired: st === 'retired',
                             state: ln.state || '',
@@ -17293,7 +19423,7 @@ const Panel = memo(function Panel({
               })
 
   const swarmShort = ((data.root_swarm || data.swarm || {}).short) || 'room'
-  const panelHeight = height ? `${height}px` : `${DEFAULT_H}px`
+  const panelHeight = height ? `${Math.max(MIN_H, Number(height) || DEFAULT_H)}px` : `${DEFAULT_H}px`
 
   return jsxs('section', {
     ref,
@@ -17905,7 +20035,7 @@ const CSS = `
 .hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .35rem;border-radius:999px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.62rem;font-weight:700;line-height:1}
 .hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-weight:700}
 
-.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:180px;max-height:72vh;min-width:0;max-width:100%;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:color-mix(in srgb,var(--ui-bg-chrome) 88%,#0b0b0c);box-shadow:0 16px 40px rgba(0,0,0,.38);overflow:visible;container:hsw-panel / inline-size}
+.hsw-panel{position:relative;display:flex;flex-direction:column;min-height:300px;max-height:72vh;min-width:0;max-width:100%;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:color-mix(in srgb,var(--ui-bg-chrome) 88%,#0b0b0c);box-shadow:0 16px 40px rgba(0,0,0,.38);overflow:visible;container:hsw-panel / inline-size}
 .hsw-resize{position:absolute;inset:0 0 auto 0;height:7px;cursor:ns-resize;background:transparent;z-index:3}
 .hsw-resize:hover{background:linear-gradient(to bottom,var(--ui-accent) 0 1px,transparent 1px)}
 
@@ -17945,7 +20075,7 @@ const CSS = `
 .hsw-scope-chip{border:0;cursor:pointer;text-transform:none}
 .hsw-scope-chip:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 
-.hsw-body{display:flex;min-width:0;min-height:0;flex:1;overflow:visible}
+.hsw-body{display:flex;min-width:0;min-height:0;flex:1;overflow:hidden}
 .hsw-rows{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:22px 14px 12px}
 .hsw-overview{gap:10px}
 .hsw-section{display:flex;flex-direction:column;gap:6px;min-width:0}
@@ -18077,7 +20207,7 @@ const CSS = `
 .hsw-avatar.is-inspectable{cursor:pointer;transition:transform .14s ease,box-shadow .14s ease,border-color .14s ease}
 .hsw-avatar.is-inspectable:hover{transform:scale(1.04);box-shadow:0 0 0 1.5px var(--ui-accent),0 4px 12px rgba(0,0,0,.35)}
 .hsw-avatar.is-inspectable:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
-.hsw-avatar-svg{position:relative;z-index:2;width:100%;height:100%;display:block;overflow:visible}
+.hsw-avatar-svg{position:relative;z-index:2;width:100%;height:100%;display:block;overflow:visible;image-rendering:crisp-edges;image-rendering:pixelated}
 .hsw-av-aura{position:absolute;inset:-2px;z-index:1;pointer-events:none;border-radius:inherit;opacity:0;background:radial-gradient(circle at 58% 62%,color-mix(in srgb,currentColor 38%,transparent) 0%,transparent 72%)}
 .hsw-avatar[data-av-live="1"] .hsw-av-aura,.hsw-avatar[data-av-live="1"] [data-ms-layer="body-rig"],.hsw-avatar[data-av-live="1"] [data-ms-layer="head-rig"],.hsw-avatar[data-av-live="1"] [data-ms-layer="screen-glow"]{will-change:transform,opacity}
 .hsw-avatar [data-ms-layer="body-rig"]{transform-box:view-box;transform-origin:64px 98px}
@@ -18093,7 +20223,7 @@ const CSS = `
 .hsw-avatar[data-av-state="done"] .hsw-av-aura{opacity:.24}
 .hsw-avatar.is-retired{opacity:.62;filter:saturate(.5)}
 
-.hsw-feed,.hsw-members-root,.hsw-members-wrap{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column}
+.hsw-feed,.hsw-members-root,.hsw-members-wrap{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;overflow:hidden}
 .hsw-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:10px 14px 6px}
 .hsw-search-wrap{flex:1 1 160px;min-width:0}
 .hsw-search{width:100%;background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);border-radius:8px;padding:4px 10px}
@@ -18167,8 +20297,8 @@ const CSS = `
 .hsw-member-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px;flex:0 1 auto;min-width:0;max-width:100%;font-size:.68rem;color:var(--ui-text-quaternary);overflow:visible}
 .hsw-member-preview{font-size:.72rem;line-height:1.35;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.hsw-drawer{display:flex;min-width:0;max-width:100%;min-height:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c);container:hsw-drawer / inline-size;overflow:visible}
-.hsw-drawer-head{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);overflow:visible}
+.hsw-drawer{display:flex;min-width:0;max-width:100%;min-height:0;flex:1;flex-direction:column;background:color-mix(in srgb,var(--ui-bg-chrome) 92%,#0b0b0c);container:hsw-drawer / inline-size;overflow:hidden}
+.hsw-drawer-head{display:flex;align-items:center;gap:6px 8px;min-width:0;max-width:100%;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35);overflow:visible;flex:none}
 .hsw-drawer-ident{display:flex;flex-direction:column;min-width:0;flex:1}
 .hsw-drawer-title-row{display:flex;align-items:center;gap:7px;min-width:0;flex-wrap:wrap}
 .hsw-drawer-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;flex:0 1 auto;min-width:0;max-width:100%;overflow:visible}
@@ -18178,15 +20308,15 @@ const CSS = `
 .hsw-retire-btn{flex:none;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer}
 .hsw-retire-btn:hover:not(:disabled){border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 45%,transparent);color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 10%,transparent)}
 .hsw-retire-btn:disabled{opacity:.45;cursor:default}
-.hsw-lane-bar{display:flex;align-items:center;gap:8px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.22)}
+.hsw-lane-bar{display:flex;align-items:center;gap:8px;padding:4px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.22);flex:none}
 .hsw-lane-tab-cnt{margin-left:5px;font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-tertiary)}
 .hsw-lane-toggles{display:inline-flex;align-items:center;gap:4px}
 .hsw-drawer-tasks{display:flex;flex-direction:column;gap:5px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.2)}
 .hsw-drawer-tasks-toggle{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%;border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
 .hsw-drawer-tasks-list{display:flex;flex-wrap:wrap;gap:5px}
 .hsw-task-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.66rem;color:var(--ui-text-secondary)}
-.hsw-drawer-claims{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 12px;border-bottom:1px solid var(--ui-stroke-tertiary)}
-.hsw-say{display:flex;align-items:center;gap:6px;padding:7px 12px;border-top:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.36)}
+.hsw-drawer-claims{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);flex:none}
+.hsw-say{display:flex;align-items:center;gap:6px;padding:5px 12px;border-top:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.36);flex:none}
 .hsw-say.is-archived{justify-content:center;padding:6px 12px}
 .hsw-say-archived{font-size:.69rem;color:var(--ui-text-quaternary)}
 .hsw-say-input{flex:1;min-width:0;height:26px;padding:0 9px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:rgba(11,11,12,.6);color:var(--ui-text-primary);font-size:.72rem}
@@ -18196,6 +20326,7 @@ const CSS = `
 .hsw-say-send:disabled{opacity:.45;cursor:default}
 .hsw-say-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-lane-scroll-wrap{position:relative;display:flex;flex:1;min-height:0;flex-direction:column}
+.hsw-drawer>.hsw-lane-scroll-wrap{overflow:hidden}
 .hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:10px 14px 48px}
 .hsw-lane-sentinel{height:1px;width:100%;flex:none;pointer-events:none}
 .hsw-lane-loading{padding:18px 12px;text-align:center;font-size:.73rem;color:var(--ui-text-tertiary)}
@@ -18779,9 +20910,9 @@ const CSS = `
 @container hsw-panel (min-width: 820px){
   .hsw-ws-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;overflow:visible}
   .hsw-team-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:8px;overflow:visible}
-  .hsw-members-split{flex-direction:row;overflow:visible}
-  .hsw-members-split>.hsw-members-master{flex:0 0 clamp(290px,36%,380px);border-right:1px solid var(--ui-stroke-tertiary);min-width:0;min-height:0}
-  .hsw-members-split>.hsw-members-detail{display:flex;flex:1;min-width:0;min-height:0}
+  .hsw-members-split{flex-direction:row;overflow:hidden}
+  .hsw-members-split>.hsw-members-master{flex:0 0 clamp(290px,36%,380px);border-right:1px solid var(--ui-stroke-tertiary);min-width:0;min-height:0;overflow:hidden}
+  .hsw-members-split>.hsw-members-detail{display:flex;flex:1;min-width:0;min-height:0;overflow:hidden}
 }
 
 .hsw-chip.is-kind-note{color:rgb(167,139,250);border-color:rgba(167,139,250,.36);background:rgba(139,92,246,.12)}

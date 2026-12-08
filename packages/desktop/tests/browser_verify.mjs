@@ -2815,7 +2815,7 @@ try {
   const allMembersAfterReset = await page.evaluate(() => {
     const cards = [...document.querySelectorAll('.hsw-member-card')]
     const svgs = [...document.querySelectorAll('.hsw-member-card svg.hsw-avatar-svg')]
-    const crisp = svgs.filter(s => s.getAttribute('viewBox') === '0 0 128 128' && s.getAttribute('shape-rendering') === 'geometricPrecision').length
+    const crisp = svgs.filter(s => s.getAttribute('viewBox') === '0 0 64 64' && s.getAttribute('shape-rendering') === 'crispEdges').length
     const fgs = new Set(cards.map(c => getComputedStyle(c.querySelector('.hsw-avatar') || c).color).filter(Boolean))
     const liveAvs = [...document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]')]
     const animRunning = liveAvs.filter(av => {
@@ -2844,7 +2844,7 @@ try {
   await page.waitForTimeout(80)
   const restoredAvLive = await page.evaluate(() => document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]').length)
   assertCheck(
-    'v15 Workstream Filter Members jump + 128x128 HD studio mascots animate in Motion and pause cleanly in Minimal',
+    'v15 Workstream Filter Members jump + 64x64 crispEdges pixel mascots animate in Motion and pause cleanly in Minimal',
     filteredJumpMembers.onFilter &&
       filteredJumpMembers.visibleMembers > 0 &&
       filteredJumpMembers.visibleMembers < v11Members.length &&
@@ -3529,9 +3529,11 @@ try {
     const txt = document.querySelector('.hsw-members-root')?.innerText || ''
     const standbyTips = [...document.querySelectorAll('.hsw-member-state')].map(el => el.getAttribute('title') || '')
     return {
-      all128: svgs.length >= 10 && svgs.every(s => s.getAttribute('viewBox') === '0 0 128 128' && s.getAttribute('shape-rendering') === 'geometricPrecision'),
+      all64: svgs.length >= 10 && svgs.every(s => s.getAttribute('viewBox') === '0 0 64 64' && s.getAttribute('shape-rendering') === 'crispEdges'),
+      zero128: svgs.every(s => s.getAttribute('viewBox') !== '0 0 128 128'),
       zero40: svgs.every(s => s.getAttribute('viewBox') !== '0 0 40 40'),
       zero32: svgs.every(s => s.getAttribute('viewBox') !== '0 0 32 32'),
+      zeroCurves: svgs.every(s => [...s.querySelectorAll('path')].every(p => !/[CcQqSsTtAa]/.test(p.getAttribute('d') || ''))),
       compactAvW,
       drawerAvW,
       noDollarZero: !txt.includes('$0') && standbyTips.every(tp => !tp.includes('$0')),
@@ -3565,10 +3567,12 @@ try {
   await page.waitForTimeout(300)
   const memOv1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-member-card', '.hsw-drawer-head'])
   assertCheck(
-    'v15 Enlarged 128x128 HD studio mascots (38px compact / 46px card / 58px LaneDetail), new v12 roles, zero $0 & desktop split j/k nav pass',
-    mascotRosterCheck.all128 &&
+    'v15 True 64x64 crispEdges pixel-art mascots (38px compact / 46px card / 58px LaneDetail, 0 curves), new v12 roles, zero $0 & desktop split j/k nav pass',
+    mascotRosterCheck.all64 &&
+      mascotRosterCheck.zero128 &&
       mascotRosterCheck.zero40 &&
       mascotRosterCheck.zero32 &&
+      mascotRosterCheck.zeroCurves &&
       mascotRosterCheck.compactAvW === 38 &&
       memberAvW === 46 &&
       mascotRosterCheck.drawerAvW === 58 &&
@@ -3848,7 +3852,13 @@ try {
       standbyHasVeilAndAlive: standbyCards.every(c => Boolean(c.querySelector('.hsw-standby-veil')) && Boolean(c.querySelector('.hsw-avatar[data-av-live="1"]'))),
       activeNoVeil: activeCards.every(c => !c.querySelector('.hsw-standby-veil')),
       noDollarZero: !ovTxt.includes('$0'),
-      zeroHexInSvg: svgs.length >= 3 && svgs.every(s => !/#[0-9a-fA-F]{3,8}\b/.test(s.outerHTML))
+      zeroHexInSvg: svgs.length >= 3 && svgs.every(s => !/#[0-9a-fA-F]{3,8}\b/.test(s.outerHTML)),
+      crispPixelSvg: svgs.length >= 3 && svgs.every(s =>
+        s.getAttribute('viewBox') === '0 0 64 64' &&
+        s.getAttribute('shape-rendering') === 'crispEdges' &&
+        /pixelated|crisp-edges/.test(getComputedStyle(s).imageRendering || '') &&
+        [...s.querySelectorAll('path')].every(p => !/[CcQqSsTtAa]/.test(p.getAttribute('d') || ''))
+      )
     }
   })
   const v15HudOv1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-mission-hud', '.hsw-team-card'])
@@ -3872,13 +3882,71 @@ try {
       studioState: card?.getAttribute('data-studio-state') || '',
       studioIdle: svg?.getAttribute('data-ms-idle') || '',
       studioLod: svg?.getAttribute('data-ms-lod') || '',
+      studioPixelCrisp: svg?.getAttribute('viewBox') === '0 0 64 64' && svg?.getAttribute('shape-rendering') === 'crispEdges',
+      studioZeroCurves: Boolean(svg) && [...svg.querySelectorAll('path')].every(p => !/[CcQqSsTtAa]/.test(p.getAttribute('d') || '')),
       hasHeadphones: Boolean(svg?.querySelector('[data-ms-layer="music-headphones"]')),
-      hasFxMusic: Boolean(svg?.querySelector('[data-ms-layer="fx-music"]')),
+      hasFxMusic: Boolean(svg?.querySelector('[data-ms-layer="fx-notes"][data-px-layer="fx-music"]')),
       hasPersonaChips: (card?.querySelectorAll('.hsw-studio-meta-chips .hsw-chip').length || 0) >= 3
     }
   })
   await page.keyboard.press('Escape')
   await page.waitForSelector('.hsw-studio-card', { state: 'detached' })
+
+  // Members tab: parked @coordinator with waiting_on_workers renders Monitoring (is-warn, never Standby) & Active triage
+  await page.locator('.hsw-tab', { hasText: /^Members/i }).click()
+  await page.waitForSelector('.hsw-members-root .hsw-member-card')
+  await page.waitForTimeout(50)
+  const v15MonBefore = await page.evaluate(() => {
+    const coord = [...document.querySelectorAll('.hsw-member-card')].find(c => (c.innerText || '').includes('@coordinator'))
+    const badge = coord?.querySelector('.hsw-member-state')
+    return {
+      text: (badge?.innerText || '').trim(),
+      isWarn: Boolean(badge?.classList.contains('is-warn')),
+      noStandbyVeil: Boolean(coord && !coord.querySelector('.hsw-standby-veil'))
+    }
+  })
+  await page.locator('.hsw-triage-pill', { hasText: /^Active/i }).click()
+  await page.waitForTimeout(40)
+  const v15MonActiveNames = await page.evaluate(() =>
+    [...document.querySelectorAll('.hsw-member-card .hsw-member-name')].map(el => el.innerText.trim())
+  )
+  await page.locator('.hsw-triage-pill', { hasText: /^Active/i }).click()
+  await page.waitForTimeout(40)
+
+  // Resize handle drag down clamps panel height at MIN_H=300 without leaking content outside .hsw-panel
+  const resizeBox = await page.locator('.hsw-resize').boundingBox()
+  let v15MinHCheck = { ok: false, clampedH: 0, escapedPanel: true }
+  if (resizeBox) {
+    const rx = resizeBox.x + resizeBox.width / 2
+    const ry = resizeBox.y + resizeBox.height / 2
+    await page.mouse.move(rx, ry)
+    await page.mouse.down()
+    await page.mouse.move(rx, ry + 320, { steps: 6 })
+    await page.mouse.up()
+    await page.waitForTimeout(60)
+    v15MinHCheck = await page.evaluate(() => {
+      const panel = document.querySelector('.hsw-panel')
+      const body = document.querySelector('.hsw-body')
+      const pr = panel?.getBoundingClientRect()
+      const br = body?.getBoundingClientRect()
+      const bodyOv = body ? getComputedStyle(body).overflowY : ''
+      return {
+        ok: Boolean(pr && br && pr.height >= 299 && pr.height <= 302 && bodyOv === 'hidden' && br.bottom <= pr.bottom + 1),
+        clampedH: Math.round(pr?.height || 0),
+        bodyOv,
+        panelBottom: Math.round(pr?.bottom || 0),
+        bodyBottom: Math.round(br?.bottom || 0)
+      }
+    })
+    const restoreBox = await page.locator('.hsw-resize').boundingBox()
+    if (restoreBox) {
+      await page.mouse.move(restoreBox.x + restoreBox.width / 2, restoreBox.y + restoreBox.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(restoreBox.x + restoreBox.width / 2, restoreBox.y - 160, { steps: 6 })
+      await page.mouse.up()
+      await page.waitForTimeout(50)
+    }
+  }
 
   // Files tab: zero-count Diffs/Checks disabled with 0px shift, click Notes -> view Report, trigger WS patch & verify ?viewer= on attachment + MediaLightbox
   await page.locator('.hsw-tab', { hasText: /^Files/i }).click()
@@ -3909,8 +3977,38 @@ try {
   })
   await page.keyboard.press('Escape')
   await page.waitForSelector('.hsw-lightbox', { state: 'detached' })
+
+  // Verify 5 coder teammates render visually distinct 64x64 pixel-art personas in Chromium DOM
+  await page.evaluate(st => {
+    const baseCoder = st.members.find(m => m.name === 'coder') || st.members[0]
+    const fiveCoders = ['backend', 'engine', 'frontend-core', 'frontend-panels', 'bootstrap'].map((nm, idx) => ({
+      ...baseCoder,
+      session: `s-v15-coder-${idx}`,
+      name: nm,
+      role: 'coder',
+      role_profile: 'coder',
+      avatar_role: 'coder'
+    }))
+    window.__HSW_TEST.pushWs({
+      type: 'patch',
+      rev: 'r702',
+      live_rev: 702,
+      slice_revs: { ...st.slice_revs, members: 702 },
+      data: { ...st, rev: 'r702', live_rev: 702, slice_revs: { ...st.slice_revs, members: 702 }, members: fiveCoders }
+    })
+  }, v15State)
+  await page.locator('.hsw-tab', { hasText: /^Members/i }).click()
+  await page.waitForTimeout(60)
+  const v15CoderDomPersonas = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('.hsw-member-card')]
+    const personas = new Set(cards.map(c => c.querySelector('.hsw-avatar')?.getAttribute('data-av-persona')).filter(Boolean))
+    const skins = new Set(cards.map(c => c.querySelector('svg.hsw-avatar-svg')?.getAttribute('data-ms-skin')).filter(Boolean))
+    const hairs = new Set(cards.map(c => c.querySelector('svg.hsw-avatar-svg')?.getAttribute('data-ms-hair')).filter(Boolean))
+    return { count: cards.length, uniquePersonas: personas.size, uniqueSkins: skins.size, uniqueHairs: hairs.size }
+  })
+
   assertCheck(
-    'v15 MissionPhaseHud, alive Standby veil (0x $0), MascotStudioModal, disabled 0-count 0px shift, Notes filter & ?viewer= MediaLightbox pass',
+    'v15 MissionPhaseHud, 64x64 crispEdges pixel studio (0 curves), 5 distinct coders, Monitoring pill, MIN_H=300 clamping, Notes filter & ?viewer= MediaLightbox pass',
     v15OverviewCheck.phase === 'verify' &&
       v15OverviewCheck.hasBadges &&
       v15OverviewCheck.standbyCount === 1 &&
@@ -3918,15 +4016,28 @@ try {
       v15OverviewCheck.activeNoVeil &&
       v15OverviewCheck.noDollarZero &&
       v15OverviewCheck.zeroHexInSvg &&
+      v15OverviewCheck.crispPixelSvg &&
       v15HudOv1200.length === 0 &&
       v15HudOv280.length === 0 &&
       v15StudioCheck.studioOpen &&
       v15StudioCheck.studioState === 'standby' &&
       v15StudioCheck.studioIdle === 'music' &&
       v15StudioCheck.studioLod === 'studio' &&
+      v15StudioCheck.studioPixelCrisp &&
+      v15StudioCheck.studioZeroCurves &&
       v15StudioCheck.hasHeadphones &&
       v15StudioCheck.hasFxMusic &&
       v15StudioCheck.hasPersonaChips &&
+      v15MonBefore.text === 'Monitoring' &&
+      v15MonBefore.isWarn &&
+      v15MonBefore.noStandbyVeil &&
+      v15MonActiveNames.includes('@coordinator') &&
+      v15MonActiveNames.includes('@coder') &&
+      !v15MonActiveNames.includes('@researcher') &&
+      v15MinHCheck.ok &&
+      v15CoderDomPersonas.count === 5 &&
+      v15CoderDomPersonas.uniquePersonas === 5 &&
+      v15CoderDomPersonas.uniqueHairs === 5 &&
       isChecksDisabled &&
       disabledChecksBefore &&
       disabledChecksAfter &&
@@ -3935,7 +4046,7 @@ try {
       v15FilesNotesText.includes('handoff-summary.md') &&
       /REPORT/i.test(v15FilesNotesText) &&
       v15AttachmentRestUrl.includes('viewer=s-viewer'),
-    JSON.stringify({ v15OverviewCheck, v15HudOv1200, v15HudOv280, v15StudioCheck, isChecksDisabled, disabledChecksBefore, disabledChecksAfter, v15FilesNotesText, v15AttachmentRestUrl })
+    JSON.stringify({ v15OverviewCheck, v15HudOv1200, v15HudOv280, v15StudioCheck, v15MonBefore, v15MonActiveNames, v15MinHCheck, v15CoderDomPersonas, isChecksDisabled, disabledChecksBefore, disabledChecksAfter, v15FilesNotesText, v15AttachmentRestUrl })
   )
 
   assertCheck('Zero console errors during Chromium verification', consoleErrors.length === 0, consoleErrors.join(' | '))

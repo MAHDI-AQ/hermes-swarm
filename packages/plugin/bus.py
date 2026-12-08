@@ -1463,7 +1463,17 @@ def scope_close(
         if not force and (open_steps or unverified):
             return {"ok": False, "closed": False, "scope_id": scope_id, "open": open_steps, "unverified": unverified, "error": "scope has non-terminal or unverified steps"}
         verified = bool(pre_force_verified) if pre_force_verified is not None else (not open_steps and not unverified)
-        now, resolver = _now(), (closed_by or "scope_closed")
+        eff_closed_by = closed_by or ""
+        if force and not scope.get("parent_scope_id"):
+            vsum = scope_verification_summary(conn, scope_id)
+            qa_missing = bool(vsum.get("has_writer_steps")) and not (
+                vsum.get("has_judge_pass") or vsum.get("has_converged_review")
+            )
+            if qa_missing or bool(unverified):
+                verified = False
+                if eff_closed_by.strip().lower() != "cancelled":
+                    eff_closed_by = "forced"
+        now, resolver = _now(), (eff_closed_by or "scope_closed")
         if force:
             conn.execute("UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND status IN ('pending', 'waiting', 'active', 'failed', 'blocked')", (now, scope_id))
             steps = step_list(conn, scope_id)
@@ -1485,10 +1495,10 @@ def scope_close(
         local_sess = _scope_member_sessions(conn, [scope_id])
         conn.execute("UPDATE roster SET state='retired', pending_wake=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? WHERE scope_id=? AND state!='retired'", (now, now, scope_id))
         conn.execute("DELETE FROM claims WHERE scope_id=?", (scope_id,))
-        conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=?, watchdog_muted=1 WHERE scope_id=?", (now, closed_by or "", final_summary, scope_id))
+        conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=?, watchdog_muted=1 WHERE scope_id=?", (now, eff_closed_by, final_summary, scope_id))
         parent_scope_id, digest_id = scope.get("parent_scope_id"), 0
         if parent_scope_id:
-            art = artifact_add(conn, parent_scope_id, closed_by or scope.get("owner_session") or "scope", f"scope_digest:{scope_id}",
+            art = artifact_add(conn, parent_scope_id, eff_closed_by or scope.get("owner_session") or "scope", f"scope_digest:{scope_id}",
                                type_value="scope_digest", body=digest, meta={"child_scope_id": scope_id, "verified": verified, "forced": bool(force)},
                                step_id=int(scope.get("parent_step_id") or 0), attempt=1)
             digest_id = int(art["id"])
@@ -1496,7 +1506,7 @@ def scope_close(
         all_sessions = list(dict.fromkeys([*child_session_ids, *local_sess]))
         return {"ok": True, "closed": True, "already": False, "scope_id": scope_id, "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
                 "scope_ids": all_scopes, "session_ids": all_sessions,
-                "closed_ts": now, "closed_by": closed_by or "", "summary": final_summary, "digest": digest,
+                "closed_ts": now, "closed_by": eff_closed_by, "summary": final_summary, "digest": digest,
                 "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified}
     res = _run_immediate(conn, _op)
     if res.get("closed"):
@@ -1512,7 +1522,7 @@ def scope_close(
             root_swarm_id=r_id,
             scope_id=scope_id,
             root_owner_session=root_own,
-            payload={"scope_id": scope_id, "closed_by": closed_by or "", "verified": bool(res.get("verified"))},
+            payload={"scope_id": scope_id, "closed_by": str(res.get("closed_by") or ""), "verified": bool(res.get("verified"))},
         )
         if not conn.in_transaction:
             try:
