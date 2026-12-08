@@ -1605,29 +1605,90 @@ _NON_WRITER_VERIF_ROLES = frozenset({
 })
 
 
+def _collect_verification_tree_scopes(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
+    root = scope_get(conn, scope_id)
+    if root is None:
+        return []
+    scopes_out: list[dict[str, Any]] = [root]
+    seen = {scope_id}
+    for d in _scope_descendants_bottom_up(conn, scope_id):
+        sid = str(d.get("scope_id") or "").strip()
+        if sid and sid not in seen:
+            seen.add(sid)
+            scopes_out.append(d)
+    if not str(root.get("parent_scope_id") or "").strip():
+        r_id = str(root.get("root_swarm_id") or scope_id).strip()
+        for r in conn.execute("SELECT * FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC", (r_id,)).fetchall():
+            sid = str(r["scope_id"] or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                scopes_out.append(dict(r))
+    return scopes_out
+
+
 def scope_verification_summary(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
-    """Summarize deliverable writer steps, passed independent judge steps, and converged peer reviews for scope_id."""
+    """Summarize deliverable writer steps, passed independent judge steps, and judge-backed converged reviews across scope tree."""
+    empty = {
+        "has_writer_steps": False,
+        "has_judge_pass": False,
+        "has_converged_review": False,
+        "writer_steps": [],
+        "judge_pass_steps": [],
+        "converged_review_ids": [],
+    }
     if not scope_id:
-        return {
-            "has_writer_steps": False,
-            "has_judge_pass": False,
-            "has_converged_review": False,
-            "writer_steps": [],
-            "judge_pass_steps": [],
-            "converged_review_ids": [],
-        }
-    scope = scope_get(conn, scope_id)
-    scope_owner = str(scope.get("owner_session") or "") if scope else ""
-    steps = step_list(conn, scope_id)
+        return empty
+    tree_scopes = _collect_verification_tree_scopes(conn, scope_id)
+    if not tree_scopes:
+        return empty
+    target_scope_ids = [str(s["scope_id"]) for s in tree_scopes]
+    ph = ",".join("?" * len(target_scope_ids))
+
+    alias_cache: dict[str, set[str]] = {}
+    def _aliases(sess: str) -> set[str]:
+        clean = str(sess or "").strip()
+        if not clean:
+            return set()
+        cached = alias_cache.get(clean)
+        if cached is not None:
+            return cached
+        acc = {clean}
+        for tid in target_scope_ids:
+            acc.update(_review_viewer_aliases(conn, tid, clean))
+        alias_cache[clean] = acc
+        return acc
+
+    def _find_member(sid_hint: str, sess: str) -> dict[str, Any] | None:
+        clean = str(sess or "").strip()
+        if not clean:
+            return None
+        ordered = [sid_hint, *(tid for tid in target_scope_ids if tid != sid_hint)] if sid_hint else target_scope_ids
+        for tid in ordered:
+            m = member_row(conn, tid, clean)
+            if m is not None:
+                return m
+        return None
+
+    owner_aliases: set[str] = set()
+    root_swarm_id = str(tree_scopes[0].get("root_swarm_id") or scope_id).strip()
+    root_sc = scope_get(conn, root_swarm_id) if root_swarm_id else None
+    for sc in (*tree_scopes, *( [root_sc] if root_sc is not None else [] )):
+        own = str(sc.get("owner_session") or "").strip()
+        if own:
+            owner_aliases.update(_aliases(own))
+
+    steps = [dict(r) for r in conn.execute(f"SELECT * FROM steps WHERE scope_id IN ({ph}) ORDER BY step_id ASC", tuple(target_scope_ids)).fetchall()]
     verdict_rows = conn.execute(
-        "SELECT step_id, producer_session, meta_json, body FROM artifacts"
-        " WHERE scope_id=? AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
-        (scope_id,),
+        f"SELECT scope_id, step_id, producer_session, meta_json, body FROM artifacts"
+        f" WHERE scope_id IN ({ph}) AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
+        tuple(target_scope_ids),
     ).fetchall()
-    latest_verdict_by_step: dict[int, tuple[str, str]] = {}
+    latest_verdict_by_step: dict[tuple[str, int], tuple[str, str]] = {}
     for vr in verdict_rows:
+        v_sid = str(vr["scope_id"] or "")
         t_sid = int(vr["step_id"] or 0)
-        if t_sid in latest_verdict_by_step:
+        key = (v_sid, t_sid)
+        if key in latest_verdict_by_step:
             continue
         meta = _parse_meta(vr["meta_json"])
         vword = str(meta.get("verdict") or "").strip().upper()
@@ -1637,7 +1698,7 @@ def scope_verification_summary(conn: sqlite3.Connection, scope_id: str) -> dict[
                 vword = "PASS"
             elif bup.startswith("FAIL"):
                 vword = "FAIL"
-        latest_verdict_by_step[t_sid] = (vword, str(vr["producer_session"] or "").strip())
+        latest_verdict_by_step[key] = (vword, str(vr["producer_session"] or "").strip())
 
     writer_steps: list[str] = []
     judge_pass_steps: list[str] = []
@@ -1648,6 +1709,7 @@ def scope_verification_summary(conn: sqlite3.Connection, scope_id: str) -> dict[
         pkt = _parse_meta(st.get("work_packet_json"))
         if pkt.get("cancelled"):
             continue
+        st_scope = str(st.get("scope_id") or scope_id)
         sid_i = int(st["step_id"])
         st_name = str(st.get("name") or st.get("lane_key") or f"step-{sid_i}")
         role_raw = str(st.get("role_profile") or "coder").strip().lower()
@@ -1656,17 +1718,18 @@ def scope_verification_summary(conn: sqlite3.Connection, scope_id: str) -> dict[
             if status != "done":
                 continue
             cs = str(st.get("child_session") or "").strip()
-            self_lv = latest_verdict_by_step.get(sid_i)
-            has_self_pass = bool(self_lv and self_lv[0] == "PASS" and self_lv[1] != scope_owner)
+            cs_aliases = _aliases(cs) if cs else set()
+            self_lv = latest_verdict_by_step.get((st_scope, sid_i))
+            has_self_pass = bool(self_lv and self_lv[0] == "PASS" and self_lv[1] and not (_aliases(self_lv[1]) & owner_aliases))
             has_target_pass = bool(
-                cs and any(
-                    v == "PASS" and prod == cs and prod != scope_owner
+                cs_aliases and any(
+                    v == "PASS" and prod and bool(_aliases(prod) & cs_aliases) and not (_aliases(prod) & owner_aliases)
                     for v, prod in latest_verdict_by_step.values()
                 )
             )
             has_unresolved_fail = bool(
                 (self_lv and self_lv[0] == "FAIL")
-                or (cs and any(v == "FAIL" and prod == cs for v, prod in latest_verdict_by_step.values()))
+                or (cs_aliases and any(v == "FAIL" and prod and bool(_aliases(prod) & cs_aliases) for v, prod in latest_verdict_by_step.values()))
             )
             if (has_self_pass or has_target_pass) and not has_unresolved_fail:
                 judge_pass_steps.append(st_name)
@@ -1676,16 +1739,56 @@ def scope_verification_summary(conn: sqlite3.Connection, scope_id: str) -> dict[
             or not prof.allow_write_by_default
         ):
             writer_steps.append(st_name)
-            lv = latest_verdict_by_step.get(sid_i)
+            lv = latest_verdict_by_step.get((st_scope, sid_i))
             cs_author = str(st.get("child_session") or "").strip()
-            if lv and lv[0] == "PASS" and lv[1] and lv[1] != scope_owner and lv[1] != cs_author:
-                jm = member_row(conn, scope_id, lv[1])
-                j_prof = _policies.resolve_role_profile(str(jm.get("role_profile") or "")) if jm else None
-                if j_prof is None or j_prof.can_judge:
-                    judge_pass_steps.append(f"{st_name}:verdict")
+            author_aliases = _aliases(cs_author) if cs_author else set()
+            if lv and lv[0] == "PASS" and lv[1]:
+                prod_aliases = _aliases(lv[1])
+                if not (prod_aliases & owner_aliases) and not (prod_aliases & author_aliases):
+                    jm = _find_member(st_scope, lv[1])
+                    j_prof = _policies.resolve_role_profile(str(jm.get("role_profile") or "")) if jm else None
+                    if j_prof is None or j_prof.can_judge:
+                        judge_pass_steps.append(f"{st_name}:verdict")
 
-    rev_rows = conn.execute("SELECT id, state FROM reviews WHERE scope_id=? ORDER BY id ASC", (scope_id,)).fetchall()
-    converged_ids = [int(r["id"]) for r in rev_rows if str(r["state"] or "").strip().lower() == "converged"]
+    rev_rows = conn.execute(
+        f"SELECT id, scope_id, state, round, author_session, votes_json FROM reviews WHERE scope_id IN ({ph}) ORDER BY id ASC",
+        tuple(target_scope_ids),
+    ).fetchall()
+    converged_ids: list[int] = []
+    for r in rev_rows:
+        if str(r["state"] or "").strip().lower() != "converged":
+            continue
+        rev_sid = str(r["scope_id"] or scope_id)
+        rev_round = int(r["round"] or 1)
+        rev_author = str(r["author_session"] or "").strip()
+        author_aliases = _aliases(rev_author) if rev_author else set()
+        votes = _decode_json_val(r["votes_json"])
+        if not isinstance(votes, list):
+            continue
+        has_judge_approval = False
+        for v in votes:
+            if not isinstance(v, dict):
+                continue
+            if str(v.get("decision") or "").strip().lower() != "approve":
+                continue
+            if int(v.get("round") or rev_round) != rev_round:
+                continue
+            vsess = str(v.get("reviewer_session") or "").strip()
+            if not vsess:
+                continue
+            v_aliases = _aliases(vsess)
+            if (v_aliases & author_aliases) or (v_aliases & owner_aliases):
+                continue
+            jm = _find_member(rev_sid, vsess)
+            if jm is None:
+                continue
+            j_prof = _policies.resolve_role_profile(str(jm.get("role_profile") or ""))
+            if j_prof.can_judge:
+                has_judge_approval = True
+                break
+        if has_judge_approval:
+            converged_ids.append(int(r["id"]))
+
     return {
         "has_writer_steps": bool(writer_steps),
         "has_judge_pass": bool(judge_pass_steps),

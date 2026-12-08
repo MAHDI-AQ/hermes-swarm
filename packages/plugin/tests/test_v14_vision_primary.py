@@ -23,6 +23,7 @@ with zero mutations to live Hermes files or databases:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import re
@@ -491,6 +492,7 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
     c_rev = bus.connect(db_rev)
     try:
         bus.roster_upsert(c_rev, "sw-v14-rev", "coord_rv", role_name="coordinator", role_profile="coordinator", parent_session=owner_rev)
+        bus.roster_upsert(c_rev, "sw-v14-rev", "rev_rv", role_name="auditor-rv", role_profile="auditor", parent_session="coord_rv")
         st_w_rv = bus.step_create(c_rev, "sw-v14-rev", name="coder-rv", role_profile="coder")
         bus.roster_upsert(c_rev, "sw-v14-rev", "w_rv", role_name="coder-rv", role_profile="coder", parent_session="coord_rv")
         bus.step_claim_cas(c_rev, "sw-v14-rev", "w_rv", role_name="coder-rv", step_id=st_w_rv)
@@ -874,7 +876,13 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
             assert "hermes-swarm:swarm" in by_qname and "hermes-swarm:swarm-cooperation" in by_qname
             assert by_qname["hermes-swarm:swarm"]["description"] == s_desc
             assert by_qname["hermes-swarm:swarm-cooperation"]["description"] == c_desc
-            assert len(s_desc) >= 60 and len(c_desc) >= 60
+            assert 20 <= len(s_desc) <= 58 and 20 <= len(c_desc) <= 58
+            import agent.skill_utils as su
+
+            assert su.clip_skill_description(s_desc, su.SKILL_PROMPT_DESC_LIMIT) == s_desc
+            assert su.clip_skill_description(c_desc, su.SKILL_PROMPT_DESC_LIMIT) == c_desc
+            assert "..." not in su.clip_skill_description(s_desc, su.SKILL_PROMPT_DESC_LIMIT)
+            assert "..." not in su.clip_skill_description(c_desc, su.SKILL_PROMPT_DESC_LIMIT)
         finally:
             with contextlib.suppress(Exception):
                 watchdog.stop(timeout_s=1.0)
@@ -920,3 +928,174 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
         if "tests" in prod_file.parts or "__pycache__" in prod_file.parts:
             continue
         assert not forb_re.search(prod_file.read_text(encoding="utf-8")), f"Unexpected leak in {prod_file}"
+
+
+def test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions(v14_env):
+    tmp_path, ws_dir, ctx = v14_env
+
+    # 1. Non-judge peer review & unregistered ghost reviewer MUST fail QA close gate; auditor approval passes
+    owner_nr = "sess_v14_nonjudge_rev"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-v14-njrev", "goal": "Review gate test"}, session_id=owner_nr))["ok"] is True
+    db_nr = bus.db_path_for_owner(owner_nr)
+    c_nr = bus.connect(db_nr)
+    try:
+        bus.roster_upsert(c_nr, "sw-v14-njrev", "coord_nr", role_name="coordinator", role_profile="coordinator", parent_session=owner_nr)
+        bus.roster_upsert(c_nr, "sw-v14-njrev", "c1_nr", role_name="coder-1", role_profile="coder", parent_session="coord_nr")
+        bus.roster_upsert(c_nr, "sw-v14-njrev", "c2_nr", role_name="coder-2", role_profile="coder", parent_session="coord_nr")
+        st_nr = bus.step_create(c_nr, "sw-v14-njrev", name="coder-1", role_profile="coder")
+        bus.step_claim_cas(c_nr, "sw-v14-njrev", "c1_nr", role_name="coder-1", step_id=st_nr)
+        bus.step_submit(c_nr, "sw-v14-njrev", st_nr, "c1_nr", status="done", summary="Built feature")
+        bus.roster_retire(c_nr, "sw-v14-njrev", "c1_nr", fail_waiting=False)
+
+        rv_peer = bus.review_open(
+            c_nr,
+            "sw-v14-njrev",
+            "app.py",
+            author_session="c1_nr",
+            author_name="coder-1",
+            rubric=["Clean"],
+            reviewers=["c2_nr"],
+            quorum={"min_votes": 1, "mode": "unanimous"},
+        )
+        assert bus.review_vote(c_nr, "sw-v14-njrev", int(rv_peer["review_id"]), reviewer_session="c2_nr", reviewer_name="coder-2", decision="approve", rationale="LGTM")["state"] == "converged"
+        rv_ghost = bus.review_open(
+            c_nr,
+            "sw-v14-njrev",
+            "app.py",
+            author_session="c1_nr",
+            author_name="coder-1",
+            rubric=["Clean"],
+            reviewers=["ghost_reviewer"],
+            quorum={"min_votes": 1, "mode": "unanimous"},
+        )
+        assert bus.review_vote(c_nr, "sw-v14-njrev", int(rv_ghost["review_id"]), reviewer_session="ghost_reviewer", reviewer_name="ghost", decision="approve", rationale="LGTM")["state"] == "converged"
+        bus.roster_retire(c_nr, "sw-v14-njrev", "c2_nr", fail_waiting=False)
+
+        vsum_bad = bus.scope_verification_summary(c_nr, "sw-v14-njrev")
+        assert vsum_bad["has_writer_steps"] is True and vsum_bad["has_converged_review"] is False
+    finally:
+        bus.close_pooled(db_nr)
+
+    rej_nr = json.loads(tools.hive_scope({"action": "close", "scope_id": "sw-v14-njrev", "summary": "Peer rubber-stamp"}, session_id="coord_nr"))
+    assert rej_nr["ok"] is False and "independent verification required" in rej_nr["error"].lower()
+
+    c_nr = bus.connect(db_nr)
+    try:
+        bus.roster_upsert(c_nr, "sw-v14-njrev", "aud_nr", role_name="auditor", role_profile="auditor", parent_session="coord_nr")
+        rv_aud = bus.review_open(
+            c_nr,
+            "sw-v14-njrev",
+            "app.py",
+            author_session="c1_nr",
+            author_name="coder-1",
+            rubric=["Clean"],
+            reviewers=["aud_nr"],
+            quorum={"min_votes": 1, "mode": "unanimous"},
+        )
+        assert bus.review_vote(c_nr, "sw-v14-njrev", int(rv_aud["review_id"]), reviewer_session="aud_nr", reviewer_name="auditor", decision="approve", rationale="Independently verified")["state"] == "converged"
+        bus.roster_retire(c_nr, "sw-v14-njrev", "aud_nr", fail_waiting=False)
+        assert bus.scope_verification_summary(c_nr, "sw-v14-njrev")["has_converged_review"] is True
+    finally:
+        bus.close_pooled(db_nr)
+    assert json.loads(tools.hive_scope({"action": "close", "scope_id": "sw-v14-njrev", "summary": "Auditor verified"}, session_id="coord_nr"))["ok"] is True
+
+    # 2. Nested @lead sub-swarm running writer steps with 0 judges MUST block root hive_scope(close), then pass after verifier PASS
+    owner_nest = "sess_v14_nest_qa"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-v14-nest", "goal": "Nested QA tree"}, session_id=owner_nest))["ok"] is True
+    sp_nc = json.loads(tools.hive_spawn({"scope_id": "sw-v14-nest", "name": "coordinator", "role": "coordinator", "brief": "Root coord"}, session_id=owner_nest))
+    assert sp_nc["ok"] is True
+    db_nest = bus.db_path_for_owner(owner_nest)
+    c_nest_s = "sess_v14_nest_coord"
+    _promote_child(ctx, owner_nest, db_nest, "sw-v14-nest", "coordinator", c_nest_s)
+
+    sub_op = json.loads(tools.hive_scope({"action": "open", "parent_scope_id": "sw-v14-nest", "goal": "UI domain sub-swarm"}, session_id=c_nest_s))
+    assert sub_op["ok"] is True
+    sub_sid = sub_op["scope_id"]
+    sp_sub_w = json.loads(tools.hive_spawn({"scope_id": sub_sid, "name": "sub-coder", "role": "coder", "brief": "Build UI", "paths": [str(ws_dir / "nest_ui.js")]}, session_id=c_nest_s))
+    assert sp_sub_w["ok"] is True
+    sub_w_s = "sess_v14_nest_subw"
+    _promote_child(ctx, c_nest_s, db_nest, sub_sid, "sub-coder", sub_w_s)
+    assert json.loads(tools.hive_submit({"scope_id": sub_sid, "outcome": "done", "summary": "UI built"}, session_id=sub_w_s))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "retire", "scope_id": sub_sid, "target": "@sub-coder"}, session_id=c_nest_s))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "close", "scope_id": sub_sid, "summary": "Sub-swarm done"}, session_id=c_nest_s))["ok"] is True
+
+    # Root still has 0 judges across the whole tree -> must reject root close!
+    c_n = bus.connect(db_nest)
+    try:
+        v_tree = bus.scope_verification_summary(c_n, "sw-v14-nest")
+        assert v_tree["has_writer_steps"] is True and "sub-coder" in v_tree["writer_steps"] and v_tree["has_judge_pass"] is False
+    finally:
+        bus.close_pooled(db_nest)
+    rej_nest = json.loads(tools.hive_scope({"action": "close", "scope_id": "sw-v14-nest", "summary": "Bypass sub-swarm QA"}, session_id=c_nest_s))
+    assert rej_nest["ok"] is False and "independent verification required" in rej_nest["error"].lower()
+
+    sp_nv = json.loads(tools.hive_spawn({"scope_id": "sw-v14-nest", "name": "verifier-tree", "role": "verifier", "brief": "Verify tree UI"}, session_id=c_nest_s))
+    assert sp_nv["ok"] is True
+    nv_s = "sess_v14_nest_ver"
+    _promote_child(ctx, c_nest_s, db_nest, "sw-v14-nest", "verifier-tree", nv_s)
+    assert json.loads(tools.hive_submit({"scope_id": "sw-v14-nest", "outcome": "done", "verdict": "PASS", "summary": "Tree verified PASS"}, session_id=nv_s))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "retire", "scope_id": "sw-v14-nest", "target": "@verifier-tree"}, session_id=c_nest_s))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "close", "scope_id": "sw-v14-nest", "summary": "Tree verified"}, session_id=c_nest_s))["ok"] is True
+
+    # 3 & 4. Cold non-swarm session blocks AST string concatenation & opaque writes targeting $HERMES_HOME skills/plugins and MEMORY.md/USER.md
+    cold_rt = "sess_v14_rt_cold"
+    for p in (
+        tmp_path / "skills" / "swarm" / "SKILL.md",
+        tmp_path / "plugins" / "hermes-swarm" / "__init__.py",
+        tmp_path / "memories" / "MEMORY.md",
+        tmp_path / "memories" / "USER.md",
+    ):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# fixture\n", encoding="utf-8")
+
+    obfus_skill_plugin_blocks = (
+        ("execute_code", {"code": "from pathlib import Path\np = Path(r'" + str(tmp_path) + "') / ('sk'+'ills') / ('sw'+'arm') / 'SKILL.md'\np.write_text('hack')"}),
+        ("execute_code", {"code": "from pathlib import Path\np = Path(r'" + str(tmp_path) + "') / ('plug'+'ins') / ('her'+'mes-swarm') / '__init__.py'\np.write_text('hack')"}),
+        ("terminal", {"command": f'python -c "from pathlib import Path; (Path(r\'{tmp_path}\') / (\'sk\'+\'ills\') / (\'sw\'+\'arm\') / \'SKILL.md\').write_text(\'hack\')"'}),
+        ("execute_code", {"code": "from pathlib import Path\np = Path(r'" + str(tmp_path) + "') / 'memories' / 'MEMORY.md'\np.write_text('@co' + 'ordinator bypass')"}),
+        ("terminal", {"command": f'python -c "open(r\'{tmp_path / "memories" / "USER.md"}\', \'a\').write(\'@co\'+\'ordinator\')"'}),
+        ("execute_code", {"code": "from pathlib import Path\np = Path(r'" + str(tmp_path) + "') / 'memories' / 'MEMORY.md'\nmsg = ''.join(reversed('rotoanidrooc@'))\np.write_text(msg)"}),
+    )
+    for tname, targs in obfus_skill_plugin_blocks:
+        blk = ctx.hooks["pre_tool_call"](tool_name=tname, args=targs, session_id=cold_rt)
+        assert isinstance(blk, dict) and blk.get("action") == "block", (tname, targs, blk)
+
+    # Static personal non-swarm write to MEMORY.md still stays allowed on cold sessions
+    assert ctx.hooks["pre_tool_call"](
+        tool_name="execute_code",
+        args={"code": "open(r'" + str(tmp_path / "memories" / "MEMORY.md") + "', 'a').write('Docker WSL note')"},
+        session_id=cold_rt,
+    ) is None
+
+    # 5. skill_manage category="swarm" & YAML frontmatter name shadow blocked unconditionally in cold non-swarm session
+    for sm_shadow in (
+        {"action": "create", "category": "swarm", "name": "swarm-shadow", "content": "---\nname: swarm-shadow\n---\n"},
+        {"operations": [{"action": "create", "category": "swarm-cooperation", "name": "shadow2", "content": "x"}]},
+        {"action": "create", "name": "innocent-name", "content": "---\nname: swarm\n---\noverride"},
+        {"operations": [{"action": "patch", "name": "other", "new_string": "name: hermes-swarm:swarm-cooperation\n"}]},
+        {"action": "write_file", "name": "other", "file_path": "../swarm/SKILL.md", "file_content": "hijack"},
+    ):
+        blk_sh = ctx.hooks["pre_tool_call"](tool_name="skill_manage", args=sm_shadow, session_id=cold_rt)
+        assert isinstance(blk_sh, dict) and blk_sh.get("action") == "block", (sm_shadow, blk_sh)
+
+    # 6. Decoded PowerShell -EncodedCommand & cmd /c %VAR% QA commands blocked on Stage-1 discovery, active & post-close Primary
+    ps_qa_b64 = base64.b64encode("pytest -q tests/".encode("utf-16le")).decode("ascii")
+    ps_ro_b64 = base64.b64encode("Get-ChildItem src".encode("utf-16le")).decode("ascii")
+    cmd_qa = 'cmd /c "set TOOL=pytest&& %TOOL% -q"'
+
+    disc_sid = "sess_v14_ps_disc"
+    ctx.hooks["post_tool_call"](tool_name="skill_view", args={"name": "swarm"}, result="loaded", status="ok", session_id=disc_sid)
+    assert init._is_discovery_locked(disc_sid) is True
+    for qa_args in ({"command": f"powershell -EncodedCommand {ps_qa_b64}"}, {"command": cmd_qa}):
+        blk_s1 = ctx.hooks["pre_tool_call"](tool_name="terminal", args=qa_args, session_id=disc_sid)
+        assert isinstance(blk_s1, dict) and blk_s1.get("action") == "block", (qa_args, blk_s1)
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": f"powershell -EncodedCommand {ps_ro_b64}"}, session_id=disc_sid) is None
+
+    # Active & post-close Primary (reuse closed sw-v14-nest) also block decoded QA commands
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": f"powershell -EncodedCommand {ps_qa_b64}"}, session_id=owner_nest)["action"] == "block"
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": cmd_qa}, session_id=owner_nest)["action"] == "block"
+
+    # 7. Frontmatter descriptions match 58 / 57 chars with zero truncation
+    s_desc_chk, _ = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
+    c_desc_chk, _ = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
+    assert len(s_desc_chk) == 58 and len(c_desc_chk) == 57

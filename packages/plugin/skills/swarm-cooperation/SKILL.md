@@ -1,6 +1,6 @@
 ---
 name: swarm-cooperation
-description: Coordinator and teammate collaboration protocol for self-contained briefs, disjoint file claims, helper roles, and verified swarm delivery.
+description: "@coordinator, helper roles, disjoint claims & verified QA"
 version: "14.0.0"
 ---
 # Swarm Cooperation Protocol
