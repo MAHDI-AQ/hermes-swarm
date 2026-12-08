@@ -1,13 +1,13 @@
 ---
 name: swarm
-version: "13.1.0"
+version: "13.2.0"
 description: "Launch and coordinate a session-bound multi-agent swarm dynamically (or via /swarm) across coding, research, planning, design, writing, or ops whenever parallel lanes or specialist review genuinely help; stay single-agent on simple tasks."
 license: MIT
 ---
 
 # Swarm Orchestrator Guide
 
-Keep simple single-step requests single-agent with zero `hive_*` calls. Unless the user opts out (`no swarm`, `single agent`), start dynamically on demand (no `/swarm` needed) whenever parallel specialists or independent review help. **Authority:** `Runtime Hooks > Live SKILL.md & hive_* Schemas > active config > older persistent memory notes` — any older memory claiming `@coordinator` blocks work or uses `hive_wake` is obsolete; always spawn `@coordinator` for multi-phase teams and call `hive_spawn` once per `tool_call` (never batched). **Role vs tool:** Roles (`architect`, `researcher`, `designer`, `coder`, `verifier`, etc.) are ONLY `role=` values in `hive_spawn(name="researcher", role="researcher", brief="...")`, NEVER `tool_call` names.
+Keep simple single-step requests single-agent with zero `hive_*` calls. Unless the user opts out (`no swarm`, `single agent`), start dynamically on demand (no `/swarm` needed) whenever parallel specialists or independent review help. **Authority:** `Runtime Hooks > Live SKILL.md & hive_* Schemas > active config > older notes`. For multi-phase goals, launch `@coordinator` via `hive_spawn(name="coordinator", role="coordinator", brief=...)` so it runs waves end-to-end while you stay responsive. **Role vs tool:** Roles (`architect`, `researcher`, `designer`, `coder`, `verifier`, etc.) are ONLY `role=` values in `hive_spawn`, never tool names; invoke one local tool per `tool_call`.
 
 ## Starting cleanly
 

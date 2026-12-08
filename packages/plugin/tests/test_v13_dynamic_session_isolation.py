@@ -204,13 +204,13 @@ def v13_env(tmp_path, monkeypatch):
 
 
 def test_v13_version_lockstep_and_tool_namespaces():
-    assert init.VERSION == "13.1.0"
-    assert bus.VERSION == "13.1.0"
-    assert 'version: "13.1.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert 'version: "13.1.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'version: "13.1.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    assert init.VERSION == "13.2.0"
+    assert bus.VERSION == "13.2.0"
+    assert 'version: "13.2.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    assert 'version: "13.2.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'version: "13.2.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     pkg_meta = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert pkg_meta["version"] == "13.1.0"
+    assert pkg_meta["version"] == "13.2.0"
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "check_tool_namespaces.py")],
@@ -1020,7 +1020,7 @@ def test_v13_1_artifact_dedup_gateway_runner_push_and_workspace_relative_publish
     )
     assert op_rel["ok"] is True
     assert "@coordinator" in op_rel.get("orchestration_guidance", "")
-    assert "hive_wake" in op_rel.get("orchestration_guidance", "")
+    assert "take precedence over older notes" in op_rel.get("orchestration_guidance", "").lower()
 
     conn_r = bus.connect(bus.db_path_for_owner(sid_rel))
     try:
@@ -1137,7 +1137,7 @@ def test_v13_1_windows_write_lockout_shield_primary_guard_and_junk_evidence_filt
         st_id = bus.step_create(conn, scope_id, name="worker-patch", role_profile="coder", work_packet={"objective": "Edit cleanly", "paths": [str(ws_dir)]})
         pkt = loop_driver.compile_work_packet(conn, scope_id, st_id)
         pkt_txt = json.dumps(pkt)
-        assert "patch(path, old_string, new_string)" in pkt_txt and "hive_post" in pkt_txt
+        assert "Prefer patch for targeted edits to existing files" in pkt_txt and "hive_post" in pkt_txt
     finally:
         bus.close_pooled(bus.db_path_for_owner(sid))
 
@@ -1354,3 +1354,113 @@ def test_v13_1_wave35_workspace_confinement_blind_patch_retired_coord_and_member
         assert by_name_canc["designer"]["final_step_state"] == "cancelled"
     finally:
         bus.close_pooled(db_p1)
+
+
+def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env):
+    _, ws_dir, _ = v13_env
+
+    # 1. Zero duct-tape / project-specific strings across plugin skills, manifest, guidance, tools, loop_driver, bus, and desktop UI
+    project_workaround_tokens = (
+        "RelayLab",
+        "StarHop",
+        "PulseLab",
+        "avoid write_file",
+        "claiming @coordinator",
+    )
+    surface_files = [
+        PLUGIN_DIR / "plugin.yaml",
+        PLUGIN_DIR / "skills" / "swarm" / "SKILL.md",
+        PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md",
+        PLUGIN_DIR / "tools.py",
+        PLUGIN_DIR / "loop_driver.py",
+        PLUGIN_DIR / "bus.py",
+        DESKTOP_DIR / "plugin.js",
+    ]
+    for fpath in surface_files:
+        low_txt = fpath.read_text(encoding="utf-8").lower()
+        for tok in project_workaround_tokens:
+            assert tok.lower() not in low_txt, f"Unexpected duct-tape/project string {tok!r} in {fpath}"
+
+    # Prompt/guidance/skill/schema/UI surfaces must have zero legacy hive_wake references
+    ws_guid = "sess_v132_pkt_chk"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-v132-pkt", "goal": f"Packet in {ws_dir}"}, session_id=ws_guid))["ok"] is True
+    db_pkt = bus.db_path_for_owner(ws_guid)
+    conn_pkt = bus.connect(db_pkt)
+    try:
+        st_pkt = bus.step_create(conn_pkt, "sw-v132-pkt", name="pkt-chk", role_profile="coder", work_packet={"objective": "Check", "paths": [str(ws_dir)]})
+        compiled_pkt_txt = json.dumps(loop_driver.compile_work_packet(conn_pkt, "sw-v132-pkt", st_pkt))
+    finally:
+        bus.close_pooled(db_pkt)
+
+    guidance_surfaces = {
+        "plugin.yaml": (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"),
+        "swarm/SKILL.md": (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8"),
+        "swarm-cooperation/SKILL.md": (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8"),
+        "schemas.ALL_SCHEMAS": json.dumps(schemas.ALL_SCHEMAS),
+        "tools._DYNAMIC_ORCHESTRATION_GUIDANCE": tools._DYNAMIC_ORCHESTRATION_GUIDANCE,
+        "init._ROOT_PROMPT_PREFIX": init._ROOT_PROMPT_PREFIX,
+        "init._DYNAMIC_SWARM_REMINDER": init._DYNAMIC_SWARM_REMINDER,
+        "loop_driver.compile_work_packet": compiled_pkt_txt,
+        "bus.py": (PLUGIN_DIR / "bus.py").read_text(encoding="utf-8"),
+        "desktop/plugin.js": (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8"),
+    }
+    for label, txt in guidance_surfaces.items():
+        assert "hive_wake" not in txt.lower(), f"Unexpected hive_wake reference in {label}"
+
+    # 2. Structural Board dispatch on hive_spawn: launched=True writes 1-line header-stripped info post with 0 duplicate wakes,
+    #    while queued/deferred spawns (depends_on=[...]) emit 0 dispatch posts until launched
+    owner = "sess_v132_dispatch"
+    scope_id = "sw-v132-disp"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": f"Dispatch in {ws_dir}"}, session_id=owner))["ok"] is True
+
+    long_md_brief = (
+        "### Architecture Plan\n"
+        + ("word " * 50)
+        + "\nDetails on line 2 should not appear in dispatch header."
+    )
+    sp_launch = json.loads(
+        tools.hive_spawn(
+            {
+                "scope_id": scope_id,
+                "name": "architect",
+                "role": "architect",
+                "brief": long_md_brief,
+                "paths": [str(ws_dir / "arch.md")],
+            },
+            session_id=owner,
+        )
+    )
+    assert sp_launch["ok"] is True and sp_launch["launched"] is True and sp_launch["status"] == "launched"
+
+    sp_queued = json.loads(
+        tools.hive_spawn(
+            {
+                "scope_id": scope_id,
+                "name": "coder-impl",
+                "role": "coder",
+                "brief": "Implement modules after architecture lands.",
+                "paths": [str(ws_dir / "src")],
+                "depends_on": ["architect"],
+            },
+            session_id=owner,
+        )
+    )
+    assert sp_queued["ok"] is True and sp_queued["queued"] is True and sp_queued["launched"] is False
+
+    db_file = bus.db_path_for_owner(owner)
+    conn = bus.connect(db_file)
+    try:
+        msgs = conn.execute("SELECT id, kind, body, to_session FROM messages WHERE scope_id=? ORDER BY id ASC", (scope_id,)).fetchall()
+        assert len(msgs) == 1
+        m = msgs[0]
+        assert m["kind"] == "info"
+        assert str(m["body"]).startswith("Assigned @architect (architect) — Architecture Plan")
+        assert "###" not in m["body"] and "Details on line 2" not in m["body"]
+        assert len(m["body"]) <= 220
+
+        # Launched child has zero spurious pending_wake=1 triggered by the dispatch post
+        arch_row = conn.execute("SELECT child_session, pending_wake FROM roster WHERE scope_id=? AND role_name='architect'", (scope_id,)).fetchone()
+        assert arch_row is not None and m["to_session"] == arch_row["child_session"]
+        assert int(arch_row["pending_wake"] or 0) == 0
+    finally:
+        bus.close_pooled(db_file)

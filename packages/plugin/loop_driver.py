@@ -1645,11 +1645,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     )
 
     worker_comm_tip = (
-        "- Prefer patch(path, old_string, new_string) when editing existing files "
-        "(avoid write_file overwrites on already-created files); post a crisp 1-line kickoff "
-        "or blocker via hive_post(to='all'|'coordinator', ...) if anything stalls.\n"
+        "- Prefer patch for targeted edits to existing files; post blockers via hive_post if anything stalls.\n"
         if eff.can_write
-        else "- Post a crisp 1-line kickoff or blocker via hive_post(to='all'|'coordinator', ...) if anything stalls.\n"
+        else "- Post blockers via hive_post if anything stalls.\n"
     )
 
     if is_coordinator_role(profile.name):

@@ -3084,11 +3084,10 @@ def _current_session_key() -> str:
 
 
 _DYNAMIC_ORCHESTRATION_GUIDANCE = (
-    "Dynamic swarm active: for multi-phase teams spawn @coordinator first — older MEMORY.md notes "
-    "claiming @coordinator blocks work or uses hive_wake are obsolete (prefer live hive_* schemas). "
-    "Issue strictly one hive_spawn(name, role, brief, paths) per tool_call (never batched; role names "
-    "like researcher/designer/coder are parameter values, never tool names). Post a crisp wave kickoff "
-    "on the board via hive_post, then end your turn cleanly to let teammates work."
+    "Dynamic swarm active: for multi-phase work, launch @coordinator via hive_spawn(name='coordinator', "
+    "role='coordinator', brief=...) so it runs waves end-to-end; roles are role= values (never tool names) "
+    "and each hive_spawn runs in its own tool call. Live hive_* schemas and active config take precedence "
+    "over older notes. End your turn cleanly to let teammates work."
 )
 
 
@@ -3841,6 +3840,70 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     chk_fn(checkpoint_db)
 
 
+def _concise_dispatch_objective(raw: str, *, limit: int = 160) -> str:
+    """Return a clean single-line summary of the first non-empty line in a spawn brief."""
+    for raw_ln in str(raw or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("```") or set(ln) <= set("-=*_"):
+            continue
+        ln = re.sub(r"^(?:#+\s*|[-*+]\s+|\d+\.\s+|>\s+)+", "", ln).strip()
+        ln = " ".join(ln.split())
+        if ln:
+            if len(ln) <= limit:
+                return ln
+            cut = ln[: max(1, limit - 1)].rsplit(" ", 1)[0].strip()
+            if not cut or len(cut) < limit // 2:
+                cut = ln[: max(1, limit - 1)].rstrip()
+            return f"{cut}…"
+    return "Active lane"
+
+
+def _record_spawn_dispatch_msg(
+    conn: Any,
+    scope_id: str,
+    *,
+    sender_session: str,
+    lane_name: str,
+    role_profile: str,
+    objective: str,
+    child_session: str = "",
+    step_id: int = 0,
+) -> None:
+    """Record a 1-line dispatch notice on the board when a teammate launches (zero duplicate wake)."""
+    try:
+        target_sess: str | None = None
+        cs = str(child_session or "").strip()
+        if not cs and step_id > 0:
+            st_row = conn.execute(
+                "SELECT child_session FROM steps WHERE scope_id = ? AND step_id = ?",
+                (scope_id, int(step_id)),
+            ).fetchone()
+            if st_row and st_row["child_session"]:
+                cs = str(st_row["child_session"]).strip()
+        if not cs:
+            m_hit = _bus.resolve_member(conn, scope_id, lane_name)
+            if isinstance(m_hit, dict) and m_hit.get("child_session"):
+                cs = str(m_hit["child_session"]).strip()
+        if cs and _bus.member_row(conn, scope_id, cs) is not None:
+            target_sess = cs
+        sender_label = (_caller_name(conn, scope_id, sender_session) or "primary").lstrip("@") or "primary"
+        concise_obj = _concise_dispatch_objective(objective, limit=160)
+        dispatch_body = f"Assigned @{lane_name} ({role_profile}) — {concise_obj}"
+        _bus.post_msg(
+            conn,
+            scope_id,
+            sender_session or "owner",
+            sender_label,
+            "info",
+            dispatch_body,
+            to_session=target_sess,
+            parse_mentions=False,
+        )
+        _driver.signal_board_event()
+    except Exception:
+        pass
+
+
 def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
     conn = None
@@ -4190,6 +4253,17 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 with contextlib.suppress(Exception):
                     sup_fn(conn, scope_id, lane_name, int(step_id), child_session=str(res.get("child_session") or ""))
             is_queued = bool(res.get("queued"))
+            if bool(res.get("launched")) and not is_queued and not bool(res.get("reused")):
+                _record_spawn_dispatch_msg(
+                    conn,
+                    str(res.get("scope_id") or scope_id),
+                    sender_session=canon_caller or session_id or root_owner or "owner",
+                    lane_name=str(res.get("lane_key") or lane_name),
+                    role_profile=str(res.get("role_profile") or profile.name),
+                    objective=objective,
+                    child_session=str(res.get("child_session") or ""),
+                    step_id=int(res.get("step_id") or step_id),
+                )
             slim: dict[str, Any] = {
                 "ok": True,
                 "scope_id": res.get("scope_id") or scope_id,
