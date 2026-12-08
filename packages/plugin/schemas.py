@@ -499,7 +499,8 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Manage the swarm lifecycle: check status, retire or cancel a teammate, open a sub-swarm, or close cleanly. "
+        "Manage the swarm lifecycle: check status, retire or cancel a teammate, open a nested @lead sub-swarm via "
+        "parent_scope_id, close cleanly, or reopen a closed root swarm for Primary pushback. "
         "Do NOT call status in a loop to poll — end your turn to wait for updates."
     ),
     "parameters": {
@@ -507,8 +508,11 @@ HIVE_SCOPE = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["status", "retire", "cancel", "open", "close"],
-                "description": "retire -> target; cancel -> target or omit/'*' to stop entire swarm; open -> goal; close -> summary.",
+                "enum": ["status", "retire", "cancel", "open", "close", "reopen"],
+                "description": (
+                    "status; retire/cancel -> target; open -> goal (parent_scope_id for @coordinator nested @lead sub-swarms); "
+                    "close -> summary; reopen -> reopen closed root scope for Primary pushback."
+                ),
             },
             "target": {
                 "type": ["string", "null"],
@@ -533,12 +537,12 @@ HIVE_SCOPE = {
             },
             "summary": {
                 "type": "string",
-                "description": "Verified executive summary when action is 'close' (or reason when retiring).",
+                "description": "Verified executive summary when action is 'close' (or reason when retiring or reopening).",
             },
             "attachments": _ATTACHMENTS_PROP,
             "parent_scope_id": {
                 "type": "string",
-                "description": "Optional parent swarm id when opening a nested sub-swarm.",
+                "description": "Parent swarm id for @coordinator delegating nested @lead sub-swarms.",
             },
             "parent_step_id": {
                 "type": "integer",
@@ -555,18 +559,23 @@ HIVE_SPAWN = {
     "name": "hive_spawn",
     "description": (
         "Add a persistent @name teammate (or assign follow-up work to an existing one) with owned paths. "
-        "Initializes the swarm automatically on first call. Use hive_post instead for quick questions."
+        "Primary launches role='coordinator' first at swarm start; @coordinator spawns and steers specialists "
+        "and Coordinator Helpers (lead sub-swarms, planner, secretary). Use hive_post instead for quick questions."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "name": {
                 "type": "string",
-                "description": "Short unique teammate handle (e.g. 'api', 'ui', 'verifier', 'debugger').",
+                "description": "Short unique teammate handle (e.g. 'coordinator', 'api', 'ui', 'verifier', 'debugger').",
             },
             "role": {
                 "type": "string",
                 "enum": [
+                    "coordinator",
+                    "lead",
+                    "planner",
+                    "secretary",
                     "coder",
                     "architect",
                     "debugger",
@@ -587,18 +596,14 @@ HIVE_SPAWN = {
                     "designer",
                     "documenter",
                     "editor",
-                    "coordinator",
-                    "lead",
-                    "planner",
-                    "secretary",
                     "chore",
                 ],
                 "description": (
-                    "Capability profile — engineering: coder, architect, debugger, security, perf, devops, refinery (integrator); "
+                    "Capability profile — root lead: coordinator; coordinator helpers: lead (sub-swarm), planner, secretary; "
+                    "engineering: coder, architect, debugger, security, perf, devops, refinery (integrator); "
                     "QA/review: verifier, auditor, breaker, critic; "
                     "research/strategy: researcher, librarian, briefer, analyst, strategist, synthesizer; "
-                    "design/writing: designer, documenter, editor; "
-                    "coordination/support: coordinator, lead, planner, secretary, chore."
+                    "design/writing: designer, documenter, editor; support: chore."
                 ),
             },
             "step_id": {

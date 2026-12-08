@@ -118,8 +118,9 @@ def v71_env(tmp_path, monkeypatch):
 
 def test_scenario_a_persistent_lifecycle_find_or_spawn_and_concurrent_reserve(v71_env):
     _, db, conn, _ = v71_env
-    sc = bus.scope_open(conn, root_swarm_id="sw_a", owner_session="coord", tier="B", vision_anchor="Scenario A", scope_id="sw_a")
+    sc = bus.scope_open(conn, root_swarm_id="sw_a", owner_session="primary", tier="B", vision_anchor="Scenario A", scope_id="sw_a")
     sid = sc["scope_id"]
+    bus.roster_upsert(conn, sid, "coord", role_name="coordinator", role_profile="coordinator", parent_session="primary")
     bus.close_pooled(db)
 
     # 1. Concurrent roster_try_reserve_spawn race for same @cli role -> exactly 1 winner

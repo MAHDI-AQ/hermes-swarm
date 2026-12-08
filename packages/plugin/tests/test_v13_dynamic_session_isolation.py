@@ -204,13 +204,13 @@ def v13_env(tmp_path, monkeypatch):
 
 
 def test_v13_version_lockstep_and_tool_namespaces():
-    assert init.VERSION == "13.2.0"
-    assert bus.VERSION == "13.2.0"
-    assert 'version: "13.2.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert 'version: "13.2.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'version: "13.2.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    assert init.VERSION == "14.0.0"
+    assert bus.VERSION == "14.0.0"
+    assert 'version: "14.0.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    assert 'version: "14.0.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'version: "14.0.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     pkg_meta = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert pkg_meta["version"] == "13.2.0"
+    assert pkg_meta["version"] == "14.0.0"
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "check_tool_namespaces.py")],
@@ -260,16 +260,28 @@ def test_v13_dynamic_relaylab_activation_kv_cache_sticky_and_same_turn(v13_env):
     assert init._is_opted_in_ram(sid) is True
     assert init._resolve_swarm_coords(sid) == ("sw-relay-dyn", "sw-relay-dyn")
 
-    # Follow-up spawn on same fresh path: reuses existing scope (no duplicate orchestration_guidance), whereas
-    # an auto-open hive_spawn on a brand-new dynamic session returns orchestration_guidance!
+    # Follow-up spawn on same fresh path: specialist auto-open is rejected; mandatory @coordinator auto-open
+    # on a brand-new dynamic session returns orchestration_guidance!
     sid_spawn = "sess_relaylab_spawn"
     assert ctx.hooks["pre_llm_call"](session_id=sid_spawn, platform="desktop", user_message=prompt) is None
     assert ctx.prompt_sections["hermes-swarm"]({"platform": "desktop", "session_id": sid_spawn}) == ""
+    rej_spec = json.loads(
+        tools.hive_spawn(
+            {
+                "name": "researcher",
+                "role": "researcher",
+                "brief": "Inspect existing specs before coding.",
+                "paths": [str(ws_dir)],
+            },
+            session_id=sid_spawn,
+        )
+    )
+    assert rej_spec["ok"] is False and "Spawn @coordinator first" in rej_spec["error"]
     sp_raw = tools.hive_spawn(
         {
-            "name": "researcher",
-            "role": "researcher",
-            "brief": "Inspect existing specs before coding.",
+            "name": "coordinator",
+            "role": "coordinator",
+            "brief": "Coordinate RelayLab exploration and delivery.",
             "paths": [str(ws_dir)],
         },
         session_id=sid_spawn,
@@ -278,7 +290,7 @@ def test_v13_dynamic_relaylab_activation_kv_cache_sticky_and_same_turn(v13_env):
     assert sp["ok"] is True and sp.get("orchestration_guidance")
     ctx.hooks["post_tool_call"](
         tool_name="hive_spawn",
-        args={"name": "researcher", "role": "researcher", "brief": "Inspect existing specs"},
+        args={"name": "coordinator", "role": "coordinator", "brief": "Coordinate RelayLab exploration and delivery."},
         result=sp_raw,
         session_id=sid_spawn,
     )
@@ -499,11 +511,18 @@ def test_v13_unconditional_storage_and_foreign_scratch_blocks(v13_env):
     legacy_file = legacy_scratch / "legacy.txt"
     legacy_file.write_text("legacy", encoding="utf-8")
 
-    # Session A can inspect its own blob and read/write its own scratch (while raw DB/lineage reads stay blocked)
+    # Session A Primary inspects its own blob & scratch read-only; active worker can write its own scratch while raw DB/lineage & Primary writes stay blocked
+    conn_sa = bus.connect(db_a)
+    try:
+        bus.roster_upsert(conn_sa, "sw-store-a", "worker_a", role_name="worker-a", role_profile="coder", parent_session=owner_a, allowed_paths=[str(own_scratch / "**")])
+    finally:
+        bus.close_pooled(db_a)
     assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(own_shot)}, session_id=owner_a) is None
     assert ctx.hooks["pre_tool_call"](tool_name="vision_analyze", args={"path": blob_rec["uri"]}, session_id=owner_a) is None
     assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(own_scr_file)}, session_id=owner_a) is None
-    assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_scratch / "new.md"), "content": "ok"}, session_id=owner_a) is None
+    blk_owner_w = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_scratch / "new.md"), "content": "ok"}, session_id=owner_a)
+    assert isinstance(blk_owner_w, dict) and blk_owner_w.get("action") == "block" and "Vision-Only Primary" in blk_owner_w["message"]
+    assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_scratch / "new.md"), "content": "ok"}, session_id="worker_a") is None
     assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-store-a", "kind": "report", "path": str(legacy_file)}, session_id=owner_a))["ok"] is False
 
     # Both cold session C and active Session B are unconditionally blocked from raw swarm-bus/, DBs, lineage, blobs/A, scratch/A, legacy cache/scratch
@@ -861,7 +880,12 @@ def test_v13_wave35_p0_2_raw_storage_bypass_vectors_blocked(v13_env):
 
     try:
         # Allowed non-sensitive paths: <HERMES_HOME>/config.yaml, workspace search_files, workspace os.walk('.'), workspace app.db?mode=ro
-        for caller in (cold_c, owner_a):
+        conn_p02 = bus.connect(db_a)
+        try:
+            bus.roster_upsert(conn_p02, "sw-p02-a", "coder_p02_a", role_name="coder", role_profile="coder", parent_session=owner_a, allowed_paths=[str(ws_dir / "**")])
+        finally:
+            bus.close_pooled(db_a)
+        for caller in (cold_c, "coder_p02_a"):
             assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(config_yaml)}, session_id=caller) is None
             assert ctx.hooks["pre_tool_call"](tool_name="search_files", args={"target": "print", "path": str(ws_dir)}, session_id=caller) is None
             assert ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "import os; print(list(os.walk('.')))"}, session_id=caller) is None
@@ -870,6 +894,10 @@ def test_v13_wave35_p0_2_raw_storage_bypass_vectors_blocked(v13_env):
                 args={"command": f'python -c "import sqlite3; print(sqlite3.connect(\'file:{app_db.as_posix()}?mode=ro\', uri=True).execute(\'SELECT 1\').fetchall())"'},
                 session_id=caller,
             ) is None
+        assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(config_yaml)}, session_id=owner_a) is None
+        assert ctx.hooks["pre_tool_call"](tool_name="search_files", args={"target": "print", "path": str(ws_dir)}, session_id=owner_a) is None
+        blk_owner_exec = ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "import os; print(list(os.walk('.')))"}, session_id=owner_a)
+        assert isinstance(blk_owner_exec, dict) and blk_owner_exec.get("action") == "block" and "Vision-Only Primary" in blk_owner_exec["message"]
 
         b64_bus = base64.b64encode(b"swarm-bus").decode("ascii")
         hex_bus = b"swarm-bus".hex()
@@ -1055,8 +1083,8 @@ def test_v13_1_windows_write_lockout_shield_primary_guard_and_junk_evidence_filt
     sid = "sess_v131_shield"
     scope_id = "sw-v131-shield"
 
-    # 1. Open swarm with specialist workers ONLY (0 coordinators): Primary MUST NOT be blocked with phantom @coordinator!
-    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": "No coord test"}, session_id=sid))["ok"] is True
+    # 1. Open explicit root swarm -> Primary is ALWAYS Vision-Only (even before @coordinator joins; once @coordinator joins, redirects to hive_post)
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": "Vision-Primary guard test"}, session_id=sid))["ok"] is True
     conn = bus.connect(bus.db_path_for_owner(sid))
     try:
         bus.roster_upsert(conn, scope_id, "arch_1", role_name="architect", role_profile="architect", parent_session=sid)
@@ -1064,10 +1092,15 @@ def test_v13_1_windows_write_lockout_shield_primary_guard_and_junk_evidence_filt
     finally:
         bus.close_pooled(bus.db_path_for_owner(sid))
 
-    assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(ws_dir / "main.py"), "content": "x=1\n"}, session_id=sid) is None
-    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "python -m pytest -q"}, session_id=sid) is None
+    assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(ws_dir / "main.py")}, session_id=sid) is None
+    blk_pre_coord = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(ws_dir / "main.py"), "content": "x=1\n"}, session_id=sid)
+    assert isinstance(blk_pre_coord, dict) and blk_pre_coord.get("action") == "block" and "Spawn @coordinator" in blk_pre_coord["message"]
+    blk_pre_exec = ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "print('solo')"}, session_id=sid)
+    assert isinstance(blk_pre_exec, dict) and blk_pre_exec.get("action") == "block"
+    blk_pre_qa = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "python -m pytest -q"}, session_id=sid)
+    assert isinstance(blk_pre_qa, dict) and blk_pre_qa.get("action") == "block"
 
-    # Adding an active @coordinator DOES re-engage the coordinator delegation guard for Primary
+    # Adding an active @coordinator transitions Primary redirect to @coordinator delegation guard
     conn = bus.connect(bus.db_path_for_owner(sid))
     try:
         bus.roster_upsert(conn, scope_id, "coord_1", role_name="coordinator", role_profile="coordinator", parent_session=sid)
@@ -1407,11 +1440,37 @@ def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env)
     for label, txt in guidance_surfaces.items():
         assert "hive_wake" not in txt.lower(), f"Unexpected hive_wake reference in {label}"
 
-    # 2. Structural Board dispatch on hive_spawn: launched=True writes 1-line header-stripped info post with 0 duplicate wakes,
-    #    while queued/deferred spawns (depends_on=[...]) emit 0 dispatch posts until launched
+    # 2. Structural Board dispatch on hive_spawn: @coordinator is spawned first at root, promotes cleanly, and then spawns launched + queued specialists
     owner = "sess_v132_dispatch"
     scope_id = "sw-v132-disp"
     assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": f"Dispatch in {ws_dir}"}, session_id=owner))["ok"] is True
+
+    sp_c0 = json.loads(
+        tools.hive_spawn(
+            {
+                "scope_id": scope_id,
+                "name": "coordinator",
+                "role": "coordinator",
+                "brief": "Coordinate architecture and implementation.",
+            },
+            session_id=owner,
+        )
+    )
+    assert sp_c0["ok"] is True and sp_c0["launched"] is True
+    db_file = bus.db_path_for_owner(owner)
+    conn = bus.connect(db_file)
+    try:
+        c0_sub = str(conn.execute("SELECT subagent_id FROM roster WHERE scope_id=? AND role_name='coordinator'", (scope_id,)).fetchone()[0])
+    finally:
+        bus.close_pooled(db_file)
+    c0_sess = "20261208_214000_dcoord_main"
+    ctx.hooks["subagent_start"](
+        parent_session_id=owner,
+        child_session_id=c0_sess,
+        child_subagent_id=c0_sub,
+        child_role="coordinator",
+        child_goal="Coordinate architecture and implementation.",
+    )
 
     long_md_brief = (
         "### Architecture Plan\n"
@@ -1427,7 +1486,7 @@ def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env)
                 "brief": long_md_brief,
                 "paths": [str(ws_dir / "arch.md")],
             },
-            session_id=owner,
+            session_id=c0_sess,
         )
     )
     assert sp_launch["ok"] is True and sp_launch["launched"] is True and sp_launch["status"] == "launched"
@@ -1442,17 +1501,17 @@ def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env)
                 "paths": [str(ws_dir / "src")],
                 "depends_on": ["architect"],
             },
-            session_id=owner,
+            session_id=c0_sess,
         )
     )
     assert sp_queued["ok"] is True and sp_queued["queued"] is True and sp_queued["launched"] is False
 
-    db_file = bus.db_path_for_owner(owner)
     conn = bus.connect(db_file)
     try:
         msgs = conn.execute("SELECT id, kind, body, to_session, wake_exempt FROM messages WHERE scope_id=? ORDER BY id ASC", (scope_id,)).fetchall()
-        assert len(msgs) == 1
-        m = msgs[0]
+        assert len(msgs) == 2
+        assert msgs[0]["kind"] == "info" and int(msgs[0]["wake_exempt"]) == 1 and str(msgs[0]["body"]).startswith("Assigned @coordinator (coordinator)")
+        m = msgs[1]
         assert m["kind"] == "info" and int(m["wake_exempt"]) == 1
         assert str(m["body"]).startswith("Assigned @architect (architect) — Architecture Plan")
         assert "###" not in m["body"] and "Details on line 2" not in m["body"]
@@ -1469,7 +1528,7 @@ def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env)
     # Promote architect via subagent_start (real Hermes runtime flow), then verify Board & hive_inbox visibility + 0 unread_mentions_for / roster_park
     arch_sess = "20261208_214000_arch"
     ctx.hooks["subagent_start"](
-        parent_session_id=owner,
+        parent_session_id=c0_sess,
         child_session_id=arch_sess,
         child_subagent_id=arch_sub_id,
         child_role="architect",
@@ -1478,7 +1537,7 @@ def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env)
     conn = bus.connect(db_file)
     try:
         pay, refused = board_state.payload_for(conn, swarm_ref=scope_id, viewer=owner)
-        assert refused is False and len(pay["messages"]) == 1 and "Assigned @architect" in pay["messages"][0]["body"]
+        assert refused is False and len(pay["messages"]) == 2 and any("Assigned @architect" in x["body"] for x in pay["messages"])
         ib = json.loads(tools.hive_inbox({"scope_id": scope_id}, session_id=arch_sess))
         assert ib["ok"] is True and any("Assigned @architect" in x["body"] for x in ib["messages"])
         assert bus.unread_mentions_for(conn, scope_id, arch_sess, after_seq=0, include_broadcast=False) == []

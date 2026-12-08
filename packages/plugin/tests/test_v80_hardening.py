@@ -137,7 +137,9 @@ def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
     # Toolset inheritance narrows to RoleProfile.allowed_toolsets & disallowed_parent_mcp_toolsets strips unrequested MCPs
     parent_ts = ["file", "terminal", "vision", "notes", "mcp__kb", "mcp-playwright", "delegate_task", "swarm-manage"]
     leaf_ts = policies.resolve_child_toolsets("librarian", parent_toolsets=parent_ts)
-    assert {"file", "terminal", "notes", "swarm-leaf", "swarm-collab"} <= set(leaf_ts)
+    assert {"file", "terminal", "swarm-leaf", "swarm-collab"} <= set(leaf_ts)
+    assert "notes" not in leaf_ts
+    assert "notes" not in policies.resolve_child_toolsets("secretary", parent_toolsets=parent_ts)
     for blocked_ts in ("vision", "mcp__kb", "mcp-playwright", "delegate_task", "swarm-manage"):
         assert blocked_ts not in leaf_ts
     opt_in_ts = policies.resolve_child_toolsets("librarian", parent_toolsets=parent_ts, explicit_toolsets=["vision", "mcp__kb"])
