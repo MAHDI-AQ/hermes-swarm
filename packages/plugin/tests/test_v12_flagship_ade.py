@@ -728,3 +728,252 @@ def test_v12_zero_slop_envelopes_board_state_api_and_hygiene(v12_env):
         for fpath in files:
             txt = fpath.read_text(encoding="utf-8", errors="ignore")
             assert not forbidden_name_re.search(txt), f"Forbidden term found in {fpath}"
+
+
+# ── 4. Wave 3.5 Security, Isolation & Validation Hardening (P1-A..E, P2-A..C) ──
+
+
+def test_v12_wave35_cross_scope_idor_and_path_confinement(v12_env, monkeypatch):
+    tmp_path, _, conn, _, _ = v12_env
+    ws_a = tmp_path / "proj_a"
+    ws_b = tmp_path / "proj_b"
+    outside_dir = tmp_path / "outside"
+    scratch_root = tmp_path / "scratch"
+    for d in (ws_a, ws_b, outside_dir, scratch_root):
+        d.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(ws_a)
+
+    # P1-A setup: Two isolated swarms (A with child A:sub, and B)
+    bus.scope_open(conn, root_swarm_id="sw-idor-a", owner_session="prim_a", loop_spec={"cwd": str(ws_a)}, vision_anchor="A", scope_id="sw-idor-a")
+    bus.roster_upsert(conn, "sw-idor-a", "coord_a", role_name="coordinator", role_profile="coordinator", parent_session="prim_a")
+    bus.roster_upsert(conn, "sw-idor-a", "w_a", role_name="w-a", role_profile="coder", parent_session="coord_a")
+    bus.scope_open(conn, root_swarm_id="sw-idor-a", parent_scope_id="sw-idor-a", owner_session="coord_a", vision_anchor="Child A", scope_id="sw-idor-a:sub")
+    bus.roster_upsert(conn, "sw-idor-a:sub", "sub_a", role_name="sub-a", role_profile="coder", parent_session="coord_a")
+
+    bus.scope_open(conn, root_swarm_id="sw-idor-b", owner_session="prim_b", loop_spec={"cwd": str(ws_b)}, vision_anchor="B", scope_id="sw-idor-b")
+    bus.roster_upsert(conn, "sw-idor-b", "w_b", role_name="w-b", role_profile="coder", parent_session="prim_b")
+
+    # Seed private resources inside sw-idor-a and sw-idor-a:sub
+    ws_file = ws_a / "notes.md"
+    ws_file.write_text("workspace doc\n", encoding="utf-8")
+    f_a = json.loads(tools.hive_memory({"action": "put", "scope_id": "sw-idor-a", "key": "secret_k", "value": "secret_v", "kind": "contract"}, session_id="w_a"))
+    assert f_a["ok"] is True
+    art_a = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "name": "notes.md", "path": str(ws_file)}, session_id="w_a"))
+    assert art_a["ok"] is True
+    rev_a = json.loads(tools.hive_review({"action": "open", "scope_id": "sw-idor-a", "artifact_ref": "notes.md", "reviewers": ["@coordinator"]}, session_id="w_a"))
+    assert rev_a["ok"] is True
+    bus.post_msg(conn, "sw-idor-a", "prim_a", "primary", "info", "Internal message A")
+
+    # Unauthorized w_b passing explicit args["scope_id"] = "sw-idor-a" is blocked across ALL hive_* handlers
+    for fn, payload in (
+        (tools.hive_memory, {"action": "query", "scope_id": "sw-idor-a"}),
+        (tools.hive_memory, {"action": "retract", "scope_id": "sw-idor-a", "fact_id": f_a["fact_id"], "reason": "tamper"}),
+        (tools.hive_artifact, {"action": "fetch", "scope_id": "sw-idor-a", "artifact_id": art_a["artifact_id"]}),
+        (tools.hive_review, {"action": "vote", "scope_id": "sw-idor-a", "review_id": rev_a["review_id"], "decision": "request_changes"}),
+        (tools.hive_inbox, {"scope_id": "sw-idor-a", "since_seq": 0}),
+        (tools.hive_post, {"scope_id": "sw-idor-a", "message": "Spoofed cross-scope post"}),
+        (tools.hive_scope, {"action": "status", "scope_id": "sw-idor-a"}),
+    ):
+        resp = json.loads(fn(payload, session_id="w_b"))
+        assert resp["ok"] is False and "not authorized" in resp["error"].lower(), (fn.__name__, resp)
+
+    # Confirm private fact & review in sw-idor-a remained untouched
+    q_a = json.loads(tools.hive_memory({"action": "query", "scope_id": "sw-idor-a"}, session_id="w_a"))
+    assert q_a["count"] == 1 and q_a["facts"][0]["value"] == "secret_v"
+    r_a = json.loads(tools.hive_review({"action": "status", "scope_id": "sw-idor-a", "review_id": rev_a["review_id"]}, session_id="w_a"))
+    assert r_a["state"] == "open" and r_a["votes_cast_count"] == 0
+
+    # Nonexistent scope oracle returns same unauthorized message, while legitimate member & ancestor coordinator succeed
+    oracle = json.loads(tools.hive_scope({"action": "status", "scope_id": "sw-nonexistent"}, session_id="w_b"))
+    assert oracle["ok"] is False and "not authorized" in oracle["error"].lower()
+    assert json.loads(tools.hive_scope({"action": "status", "scope_id": "sw-idor-a:sub"}, session_id="sub_a"))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "status", "scope_id": "sw-idor-a:sub"}, session_id="coord_a"))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "status", "scope_id": "sw-idor-a:sub"}, session_id="prim_a"))["ok"] is True
+
+    # P1-B: Path confinement rejects ../outside/secret.txt, absolute outside, HERMES_HOME/state.db, and outside symlinks
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_text("TOP_SECRET", encoding="utf-8")
+    fake_state = tmp_path / "state.db"
+    fake_state.write_text("SECRET_DB", encoding="utf-8")
+
+    bad_paths: list[str] = ["../outside/secret.txt", str(outside_secret), str(fake_state)]
+    symlink_file = ws_a / "escape_link.txt"
+    try:
+        symlink_file.symlink_to(outside_secret)
+        bad_paths.append(str(symlink_file))
+    except OSError:
+        pass
+
+    for bad_p in bad_paths:
+        res_art = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "file", "path": bad_p}, session_id="w_a"))
+        assert res_art["ok"] is False and "outside" in res_art["error"].lower(), (bad_p, res_art)
+        res_post = json.loads(tools.hive_post({"scope_id": "sw-idor-a", "message": "Leaking", "attachments": [bad_p]}, session_id="w_a"))
+        assert res_post["ok"] is False and "outside" in res_post["error"].lower(), (bad_p, res_post)
+
+    # Scratch files and workspace relative files are allowed
+    scratch_ok = scratch_root / "note.txt"
+    scratch_ok.write_text("scratch artifact", encoding="utf-8")
+    assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": str(scratch_ok)}, session_id="w_a"))["ok"] is True
+    assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": "notes.md"}, session_id="w_a"))["ok"] is True
+
+
+def test_v12_wave35_blinding_outsiders_split_and_validation(v12_env):
+    tmp_path, _, conn, _, _ = v12_env
+    ws = tmp_path / "ws_w35"
+    ws.mkdir(parents=True, exist_ok=True)
+    sid = "sw-w35-hardening"
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_h", loop_spec={"cwd": str(ws)}, vision_anchor="W35", scope_id=sid)
+    bus.roster_upsert(conn, sid, "coord_h", role_name="coordinator", role_profile="coordinator", parent_session="prim_h")
+    bus.roster_upsert(conn, sid, "auth_h", role_name="coder", role_profile="coder", parent_session="coord_h")
+    bus.roster_upsert(conn, sid, "out_h", role_name="outsider", role_profile="coder", parent_session="coord_h")
+    bus.roster_upsert(conn, sid, "r1_h", role_name="rev1", role_profile="verifier", parent_session="coord_h")
+    bus.roster_upsert(conn, sid, "r2_h", role_name="rev2", role_profile="auditor", parent_session="coord_h")
+    bus.roster_upsert(conn, sid, "r3_h", role_name="rev3", role_profile="breaker", parent_session="coord_h")
+
+    # P1-C + P1-D: Sealed blinding in board_state.state_payload & outsider rejection in hive_review
+    op = json.loads(
+        tools.hive_review(
+            {
+                "action": "open",
+                "scope_id": sid,
+                "artifact_ref": "app.py",
+                "reviewers": ["@rev1", "@rev2", "@rev3"],
+                "quorum_mode": "majority",
+                "min_votes": 2,
+                "blind": True,
+                "max_rounds": 2,
+            },
+            session_id="auth_h",
+        )
+    )
+    assert op["ok"] is True
+    rid = op["review_id"]
+
+    # Unlisted outsider cannot critique, vote, or resolve
+    assert json.loads(tools.hive_review({"action": "critique", "scope_id": sid, "review_id": rid, "severity": "blocker", "body": "Nope"}, session_id="out_h"))["ok"] is False
+    assert json.loads(tools.hive_review({"action": "vote", "scope_id": sid, "review_id": rid, "decision": "approve"}, session_id="out_h"))["ok"] is False
+    assert json.loads(tools.hive_review({"action": "resolve", "scope_id": sid, "review_id": rid, "body": "Bypass"}, session_id="out_h"))["ok"] is False
+
+    # Listed rev1 submits critique mentioning @rev1 + r1_h and votes request_changes (still open & sealed since 1 <= 3-2)
+    cr_ok = json.loads(tools.hive_review({"action": "critique", "scope_id": sid, "review_id": rid, "severity": "blocker", "target": "L12-L14", "body": "@rev1 (r1_h) found bug"}, session_id="r1_h"))
+    assert cr_ok["ok"] is True
+    v1_ok = json.loads(tools.hive_review({"action": "vote", "scope_id": sid, "review_id": rid, "decision": "request_changes", "body": "Fix @rev1 finding"}, session_id="r1_h"))
+    assert v1_ok["ok"] is True and v1_ok["state"] == "open" and v1_ok["sealed"] is True
+
+    # Inspect board_state.state_payload for peer (r2_h), author (auth_h), owner (prim_h), and self (r1_h)
+    for masked_viewer in ("r2_h", "auth_h", "prim_h"):
+        st_masked = board_state.state_payload(conn, sid, viewer=masked_viewer)["blackboard"]["reviews"][0]
+        assert st_masked["sealed"] is True and st_masked["votes"] == []
+        cr_masked = st_masked["change_requests"][0]
+        assert cr_masked["reviewer_session"] == "" and cr_masked["reviewer_name"] == "blinded"
+        assert "r1_h" not in cr_masked["summary"] and "@rev1" not in cr_masked["summary"]
+
+    st_self = board_state.state_payload(conn, sid, viewer="r1_h")["blackboard"]["reviews"][0]
+    assert st_self["sealed"] is True and len(st_self["votes"]) == 1 and st_self["change_requests"][0]["reviewer_session"] == "r1_h"
+
+    # Second request_changes flips to changes_requested -> unseals; resolve opens round 2 -> re-seals
+    assert json.loads(tools.hive_review({"action": "vote", "scope_id": sid, "review_id": rid, "decision": "request_changes", "body": "Confirmed"}, session_id="r2_h"))["state"] == "changes_requested"
+    st_unsealed = board_state.state_payload(conn, sid, viewer="auth_h")["blackboard"]["reviews"][0]
+    assert st_unsealed["sealed"] is False and len(st_unsealed["votes"]) == 2
+    assert st_unsealed["change_requests"][0]["reviewer_session"] == "r1_h"
+
+    assert json.loads(tools.hive_review({"action": "resolve", "scope_id": sid, "review_id": rid, "body": "Fixed bug"}, session_id="auth_h"))["round"] == 2
+    assert json.loads(tools.hive_review({"action": "critique", "scope_id": sid, "review_id": rid, "severity": "nit", "body": "@rev2 round2 note"}, session_id="r2_h"))["ok"] is True
+    st_r2 = board_state.state_payload(conn, sid, viewer="r1_h")["blackboard"]["reviews"][0]
+    assert st_r2["round"] == 2 and st_r2["sealed"] is True and st_r2["votes_count"] == 0
+    assert all(v["reviewer_session"] == "r1_h" for v in st_r2["votes"])
+    assert st_r2["change_requests"][1]["reviewer_name"] == "blinded"
+    st_r2_r3 = board_state.state_payload(conn, sid, viewer="r3_h")["blackboard"]["reviews"][0]
+    assert st_r2_r3["sealed"] is True and st_r2_r3["votes"] == []
+    assert json.loads(tools.hive_review({"action": "vote", "scope_id": sid, "review_id": rid, "decision": "approve"}, session_id="r1_h"))["state"] == "open"
+    assert json.loads(tools.hive_review({"action": "vote", "scope_id": sid, "review_id": rid, "decision": "approve"}, session_id="r3_h"))["state"] == "converged"
+    assert board_state.state_payload(conn, sid, viewer="auth_h")["blackboard"]["reviews"][0]["sealed"] is False
+
+    # P1-E: split mixed deps preserved + cross-step transitive cycle rejected atomically
+    s_parent = bus.step_create(conn, sid, name="split-parent", role_profile="coder")
+    s_ext = bus.step_create(conn, sid, name="ext-dep", role_profile="coder")
+    s_down = bus.step_create(conn, sid, name="down-mid", role_profile="coder", depends_on=[s_parent])
+    s_leaf = bus.step_create(conn, sid, name="down-leaf", role_profile="coder", depends_on=[s_down])
+
+    # Attempting to depend on transitive downstream @down-leaf rejects atomically with 0 new rows
+    pre_steps_cnt = conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=?", (sid,)).fetchone()[0]
+    cyc_res = json.loads(
+        tools.hive_task(
+            {
+                "action": "split",
+                "scope_id": sid,
+                "task": "@split-parent",
+                "subtasks": [
+                    {"name": "cyc-a", "objective": "First"},
+                    {"name": "cyc-b", "objective": "Cycle", "depends_on": ["cyc-a", "@down-leaf"]},
+                ],
+            },
+            session_id="coord_h",
+        )
+    )
+    assert cyc_res["ok"] is False and "cycle" in cyc_res["error"].lower()
+    assert conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=?", (sid,)).fetchone()[0] == pre_steps_cnt
+    assert bus.step_get(conn, sid, s_parent)["status"] == "pending"
+
+    # Mixed intra-split + external dependency preserves BOTH
+    mix_res = json.loads(
+        tools.hive_task(
+            {
+                "action": "split",
+                "scope_id": sid,
+                "task": "@split-parent",
+                "subtasks": [
+                    {"name": "mix-a", "objective": "Part A"},
+                    {"name": "mix-b", "objective": "Part B", "depends_on": ["mix-a", "@ext-dep"]},
+                ],
+            },
+            session_id="coord_h",
+        )
+    )
+    assert mix_res["ok"] is True
+    mix_a_id, mix_b_id = mix_res["created_steps"][0]["step_id"], mix_res["created_steps"][1]["step_id"]
+    deps_b = json.loads(bus.step_get(conn, sid, mix_b_id)["depends_on_json"])
+    assert mix_a_id in deps_b and s_ext in deps_b and s_leaf > 0
+
+    # P2-A: hive_memory strict kind and finite confidence validation
+    for bad_mem in (
+        {"action": "put", "scope_id": sid, "key": "k1", "value": "v", "kind": "invalid_kind_xyz"},
+        {"action": "put", "scope_id": sid, "key": "k2", "value": "v", "kind": "env", "confidence": -0.5},
+        {"action": "put", "scope_id": sid, "key": "k3", "value": "v", "kind": "env", "confidence": 1.5},
+        {"action": "put", "scope_id": sid, "key": "k4", "value": "v", "kind": "env", "confidence": True},
+        {"action": "put", "scope_id": sid, "key": "k5", "value": "v", "kind": "env", "confidence": "bad"},
+        {"action": "put", "scope_id": sid, "key": "k6", "value": "v", "kind": "env", "confidence": float("nan")},
+        {"action": "put", "scope_id": sid, "key": "k7", "value": "v", "kind": "env", "confidence": float("inf")},
+    ):
+        m_resp = json.loads(tools.hive_memory(bad_mem, session_id="auth_h"))
+        assert m_resp["ok"] is False, bad_mem
+    assert bus.fact_put(conn, sid, "direct", "v", kind="bogus")["ok"] is False
+    assert bus.fact_put(conn, sid, "direct", "v", kind="env", confidence=float("nan"))["ok"] is False
+
+    # P2-B: Binary .bin blob rejected on hive_artifact(slice)
+    bin_file = ws / "blob.bin"
+    bin_file.write_bytes(b"\x00\xff\x00\xfeBINARY")
+    bin_pub = json.loads(tools.hive_artifact({"action": "publish", "scope_id": sid, "kind": "data", "name": "blob.bin", "path": str(bin_file)}, session_id="auth_h"))
+    assert bin_pub["ok"] is True
+    bin_slice = json.loads(tools.hive_artifact({"action": "slice", "scope_id": sid, "artifact_id": bin_pub["artifact_id"], "start_line": 1, "end_line": 2}, session_id="auth_h"))
+    assert bin_slice["ok"] is False and "binary" in bin_slice["error"].lower()
+
+    # P2-C: Lease transfer blocks non-holder tampering, same-holder transfer, and unclaimed path minting
+    locked_p = str(ws / "locked.py")
+    unclaimed_p = str(ws / "unclaimed.py")
+    bus.claim_upsert(conn, sid, locked_p, "auth_h", ttl=600)
+    gen_before = conn.execute("SELECT lease_gen, holder_session FROM claims WHERE scope_id=?", (sid,)).fetchone()
+    assert int(gen_before["lease_gen"]) == 1 and gen_before["holder_session"] == "auth_h"
+
+    # Non-holder out_h cannot transfer auth_h's lock or bump lease_gen
+    t_tamper = json.loads(tools.hive_task({"action": "lease", "scope_id": sid, "op": "transfer", "paths": [locked_p], "to": "@rev1"}, session_id="out_h"))
+    assert t_tamper["ok"] is False
+    # Non-holder out_h cannot spoof to='@coder' on unclaimed path to mint claims
+    t_mint = json.loads(tools.hive_task({"action": "lease", "scope_id": sid, "op": "transfer", "paths": [unclaimed_p], "to": "@coder"}, session_id="out_h"))
+    assert t_mint["ok"] is False
+    # Holder cannot self-transfer to bump lease_gen
+    t_self = json.loads(tools.hive_task({"action": "lease", "scope_id": sid, "op": "transfer", "paths": [locked_p], "to": "@coder"}, session_id="auth_h"))
+    assert t_self["ok"] is False
+
+    gen_after = conn.execute("SELECT lease_gen, holder_session, COUNT(*) AS cnt FROM claims WHERE scope_id=?", (sid,)).fetchone()
+    assert int(gen_after["lease_gen"]) == 1 and gen_after["holder_session"] == "auth_h" and int(gen_after["cnt"]) == 1
