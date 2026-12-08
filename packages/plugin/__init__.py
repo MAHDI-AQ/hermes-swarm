@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "9.0.0"
+VERSION = "9.0.1"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -418,19 +418,104 @@ _LOOPBACK_URL_RE = re.compile(
 _FILE_URL_RE = re.compile(r"file:///?([^\s\"'`<>)]+)", re.IGNORECASE)
 
 
+_ATTACHED_CONTEXT_SPLIT_RE = re.compile(r"(?:^|\r?\n)--- Attached Context ---(?:\r?\n|$)")
+_CONTEXT_WARNINGS_SPLIT_RE = re.compile(r"(?:^|\r?\n)--- Context Warnings ---(?:\r?\n|$)")
+_ATTACHED_HEADER_SPLIT_RE = re.compile(
+    r"(?=(?:^|\r?\n)(?:📄\s+@file:|📁\s+@folder:|🌐\s+@url:|📌\s+@|🧾\s+git\s+)\S+[^\r\n]*\([^\r\n)]+\)\s*(?:\r?\n|$))"
+)
+_COMPOSER_PASTE_HEADER_RE = re.compile(r"^📄\s+@file:(?P<path>.+?)\s+\([\d,]+\s+tokens?\)\s*$")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,})[^\r\n]*\r?\n(.*)$", re.DOTALL)
+
+
+def _extract_message_text(value: Any, limit: int = 65536) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, (list, tuple)):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str) and item:
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        if parts:
+            return "\n".join(parts)[:limit]
+    return _coerce_text(value, limit)
+
+
+def _is_composer_paste_ref(raw_path: str) -> bool:
+    clean = str(raw_path or "").strip().strip("\"'`")
+    if not clean:
+        return False
+    segs = [seg for seg in re.split(r"[\\/]+", clean) if seg]
+    if len(segs) < 2 or ".." in segs:
+        return False
+    return (
+        segs[-2].lower() == "composer-pastes"
+        and segs[-1].lower().startswith("pasted_content_")
+        and segs[-1].lower().endswith(".txt")
+    )
+
+
+def _split_user_body_and_composer_pastes(raw: str) -> tuple[str, list[str]]:
+    parts = _ATTACHED_CONTEXT_SPLIT_RE.split(raw, maxsplit=1)
+    user_body = _CONTEXT_WARNINGS_SPLIT_RE.split(parts[0], maxsplit=1)[0]
+    if len(parts) < 2 or not parts[1]:
+        return user_body, []
+    pastes: list[str] = []
+    for chunk in _ATTACHED_HEADER_SPLIT_RE.split(parts[1]):
+        trimmed = chunk.lstrip("\r\n")
+        if not trimmed or "\n" not in trimmed:
+            continue
+        header, rest = trimmed.split("\n", 1)
+        m_hdr = _COMPOSER_PASTE_HEADER_RE.match(header.rstrip("\r"))
+        if not m_hdr or not _is_composer_paste_ref(m_hdr.group("path")):
+            continue
+        body_raw = rest.rstrip()
+        m_open = _FENCE_OPEN_RE.match(body_raw)
+        if not m_open:
+            continue
+        fence = m_open.group(1)
+        inner = m_open.group(2)
+        if inner == fence:
+            inner = ""
+        elif inner.endswith(f"\n{fence}"):
+            inner = inner[: -(len(fence) + 1)].rstrip("\r")
+        pastes.append(inner)
+    return user_body, pastes
+
+
+def _is_opt_in_text_segment(segment: str) -> bool:
+    s = str(segment or "").strip()
+    if not s:
+        return False
+    if _SWARM_STATUS_CMD_RE.match(s):
+        return False
+    if s.startswith(("Start a persistent-teammate swarm for ", "[swarm] Start an autonomous")):
+        return True
+    if _SKILL_SWARM_INVOKED_RE.search(s):
+        return True
+    if _OPT_IN_NEGATION_RE.search(s) or _OPT_IN_QUESTION_RE.search(s):
+        return False
+    return bool(_OPT_IN_LAUNCH_RE.search(s))
+
+
 def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
-    raw = _coerce_text(text, 4000).strip()
+    raw = _extract_message_text(text, 65536).strip()
     if not raw:
         return False
-    if _SWARM_STATUS_CMD_RE.match(raw):
+    user_body, paste_texts = _split_user_body_and_composer_pastes(raw)
+    body_clean = user_body.strip()
+    if _SWARM_STATUS_CMD_RE.match(body_clean):
         return False
-    if raw.startswith(("Start a persistent-teammate swarm for ", "[swarm] Start an autonomous")):
+    if _is_opt_in_text_segment(body_clean):
         return True
-    if _SKILL_SWARM_INVOKED_RE.search(raw):
-        return True
-    if _OPT_IN_NEGATION_RE.search(raw) or _OPT_IN_QUESTION_RE.search(raw):
+    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_QUESTION_RE.search(body_clean):
         return False
-    return bool(_OPT_IN_LAUNCH_RE.search(raw))
+    return any(_is_opt_in_text_segment(p) for p in paste_texts)
 
 
 def mark_swarm_opt_in(session_id: str) -> None:

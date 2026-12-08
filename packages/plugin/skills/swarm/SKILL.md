@@ -1,6 +1,6 @@
 ---
 name: swarm
-version: "9.0.0"
+version: "9.0.1"
 description: "Launch and steer a persistent multi-agent swarm when the user invokes /swarm or asks for parallel teammates. Keep dormant for ordinary single-agent tasks."
 license: MIT
 ---
