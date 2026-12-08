@@ -262,7 +262,7 @@ def test_v72_post_done_followup_evidence_and_cmd_satisfies(v72_env, tmp_path, mo
 def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
     _, _, conn, ctx = v72_env
     sid = "sw_cap"
-    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_cap", tier="B", vision_anchor="Cap & Guards", scope_id=sid)
+    bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_cap", tier="B", vision_anchor="Cap & Guards", max_members=8, scope_id=sid)
     bus.roster_upsert(conn, sid, "coord_cap", role_name="coordinator", role_profile="coordinator", parent_session="prim_cap")
     for idx in range(7):
         bus.roster_upsert(conn, sid, f"w_{idx}", role_name=f"lane-{idx}", role_profile="coder", parent_session="coord_cap", subagent_id=f"sa-{idx}", allowed_paths=[f"src/m{idx}.js"])
@@ -323,7 +323,7 @@ def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
 
     # 4. transform_terminal_output handles returncode=None without raising, and MAX_BODY == 6000 preserves 4500-char report
     assert ctx.hooks["transform_terminal_output"](tool_name="terminal", command="npm run dev", output="started", returncode=None, session_id="w_0") is None
-    assert bus.MAX_BODY == 6000
+    assert bus.MAX_BODY == 64_000
     long_report = "FINAL REPORT: " + ("x" * 4486)
     p_long = json.loads(tools.hive_post({"scope_id": sid, "to": "coordinator", "body": long_report}, session_id="w_0"))
     assert p_long["ok"] is True

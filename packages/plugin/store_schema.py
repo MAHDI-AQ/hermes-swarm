@@ -1,4 +1,4 @@
-"""Swarm bus v7.0 SQLite schema (7 tables, 0 views, 0 counters) and lossless v6->v7 migration."""
+"""Swarm bus SQLite schema (7 tables, 0 views, 0 counters) and lossless v6/v7->v10 migration."""
 from __future__ import annotations
 
 import json, os, sqlite3, time
@@ -25,7 +25,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         depends_on_json TEXT NOT NULL DEFAULT '[]', work_packet_json TEXT NOT NULL DEFAULT '{}',
         requires_verdict INTEGER NOT NULL DEFAULT 0, evidence_cmd TEXT NOT NULL DEFAULT '',
         git_base_sha TEXT NOT NULL DEFAULT '', child_session TEXT, subagent_id TEXT,
-        lane_key TEXT, started_ts REAL, ended_ts REAL, escalation_json TEXT
+        lane_key TEXT, started_ts REAL, ended_ts REAL, escalation_json TEXT,
+        race_group TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS idx_steps_scope ON steps(scope_id, status, step_id)",
     """CREATE TABLE IF NOT EXISTS roster (
@@ -53,7 +54,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         channel TEXT NOT NULL DEFAULT 'main', verdict_of_step INTEGER NOT NULL DEFAULT 0,
         verdict_of_attempt INTEGER NOT NULL DEFAULT 0, steer_delivered_ts REAL, ts REAL NOT NULL,
         audience TEXT NOT NULL DEFAULT '', resolved_ts REAL, resolved_by TEXT NOT NULL DEFAULT '',
-        board_seq INTEGER NOT NULL DEFAULT 0
+        board_seq INTEGER NOT NULL DEFAULT 0,
+        attachments_json TEXT NOT NULL DEFAULT '[]', reply_to INTEGER NOT NULL DEFAULT 0,
+        thread_id TEXT NOT NULL DEFAULT '', urgency TEXT NOT NULL DEFAULT 'normal',
+        pinned INTEGER NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(scope_id, id)",
     "CREATE TABLE IF NOT EXISTS cursors (scope_id TEXT NOT NULL, child_session TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '*', last_read INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope_id, child_session, channel))",
@@ -64,7 +68,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         name TEXT NOT NULL, type TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
         meta_json TEXT NOT NULL DEFAULT '{}', git_tree_sha TEXT NOT NULL DEFAULT '',
         producer_session TEXT NOT NULL, created_ts REAL NOT NULL,
-        UNIQUE (scope_id, producer_session, step_id, name, attempt)
+        mime_type TEXT NOT NULL DEFAULT '', byte_size INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL DEFAULT '',
+        message_id INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1,
+        UNIQUE (scope_id, producer_session, step_id, name, attempt, version)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_step ON artifacts(scope_id, step_id, attempt, id DESC)",
 )
@@ -97,6 +104,26 @@ _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("board_seq", "INTEGER NOT NULL DEFAULT 0"),
     ),
 }
+_V10_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "steps": (
+        ("race_group", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "messages": (
+        ("attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("reply_to", "INTEGER NOT NULL DEFAULT 0"),
+        ("thread_id", "TEXT NOT NULL DEFAULT ''"),
+        ("urgency", "TEXT NOT NULL DEFAULT 'normal'"),
+        ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "artifacts": (
+        ("mime_type", "TEXT NOT NULL DEFAULT ''"),
+        ("byte_size", "INTEGER NOT NULL DEFAULT 0"),
+        ("sha256", "TEXT NOT NULL DEFAULT ''"),
+        ("uri", "TEXT NOT NULL DEFAULT ''"),
+        ("message_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("version", "INTEGER NOT NULL DEFAULT 1"),
+    ),
+}
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
 _KEEP_KINDS = frozenset({"need_decision", "verdict", "steer"})
 _ART_MAP = {"context_pack": "context_pack", "plan": "context_pack", "hypothesis": "hypothesis",
@@ -120,7 +147,7 @@ def _objects(conn: sqlite3.Connection) -> dict[str, set[str]]:
     return out
 
 
-def _begin_immediate(conn: sqlite3.Connection, attempts: int = 8) -> None:
+def _begin_immediate(conn: sqlite3.Connection, attempts: int = 16) -> None:
     if conn.in_transaction:
         conn.commit()
     last: Exception | None = None
@@ -344,8 +371,51 @@ def _backfill_board_seq(conn: sqlite3.Connection) -> None:
         conn.executemany("UPDATE messages SET board_seq=? WHERE id=?", updates)
 
 
+def ensure_v10_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add v10.0 additive columns, indexes, and append-only artifact version key."""
+    for table, specs in _V10_COLUMNS.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+    art_ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone()
+    if art_ddl and ", version)" not in str(art_ddl[0] or "").lower():
+        for stmt in (
+            "DROP TABLE IF EXISTS _v10_artifacts_new",
+            """CREATE TABLE _v10_artifacts_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+                step_id INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 1,
+                name TEXT NOT NULL, type TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+                meta_json TEXT NOT NULL DEFAULT '{}', git_tree_sha TEXT NOT NULL DEFAULT '',
+                producer_session TEXT NOT NULL, created_ts REAL NOT NULL,
+                mime_type TEXT NOT NULL DEFAULT '', byte_size INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL DEFAULT '',
+                message_id INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1,
+                UNIQUE (scope_id, producer_session, step_id, name, attempt, version)
+            )""",
+            """INSERT INTO _v10_artifacts_new(
+                id, scope_id, step_id, attempt, name, type, body, meta_json,
+                git_tree_sha, producer_session, created_ts, mime_type, byte_size,
+                sha256, uri, message_id, version
+            )
+            SELECT
+                id, scope_id, step_id, attempt, name, type, body, meta_json,
+                git_tree_sha, producer_session, created_ts, mime_type, byte_size,
+                sha256, uri, message_id, COALESCE(version, 1)
+            FROM artifacts""",
+            "DROP TABLE artifacts",
+            "ALTER TABLE _v10_artifacts_new RENAME TO artifacts",
+            "CREATE INDEX IF NOT EXISTS idx_artifacts_step ON artifacts(scope_id, step_id, attempt, id DESC)",
+        ):
+            conn.execute(stmt)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_steps_race ON steps(scope_id, race_group, status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(scope_id, thread_id, pinned, id)")
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
-    """Idempotently add v7.1/v7.2 additive columns, indexes, and per-root board_seq backfill."""
+    """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     for table, specs in _V71_COLUMNS.items():
         existing = _cols(conn, table)
         if not existing:
@@ -354,6 +424,7 @@ def ensure_v7_columns(conn: sqlite3.Connection) -> None:
             if col not in existing:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
     conn.execute("CREATE INDEX IF NOT EXISTS idx_roster_tip ON roster(tip_session_id)")
+    ensure_v10_columns(conn)
     _backfill_board_seq(conn)
 
 

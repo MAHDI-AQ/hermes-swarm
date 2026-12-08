@@ -39,6 +39,7 @@ class RoleProfile:
     default_model_tier: str = "fast"
     max_attempts: int = 2
     ephemeral: bool = False
+    blinded_review: bool = False
 
     # Backward-compatible attribute aliases for v7 callers
     @property
@@ -133,7 +134,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="reasoning",
-        max_attempts=2,
+        max_attempts=3,
         ephemeral=False,
     ),
     "strategist": RoleProfile(
@@ -201,7 +202,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="coding",
-        max_attempts=2,
+        max_attempts=3,
         ephemeral=False,
     ),
     "designer": RoleProfile(
@@ -216,9 +217,9 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=True,
         requires_evidence_by_default=True,
         default_path_globs=("**",),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
         default_model_tier="coding",
-        max_attempts=2,
+        max_attempts=3,
         ephemeral=False,
     ),
     "documenter": RoleProfile(
@@ -235,7 +236,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("docs/**", "*.md", "**/*.md"),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="fast",
-        max_attempts=2,
+        max_attempts=3,
         ephemeral=False,
     ),
     "auditor": RoleProfile(
@@ -252,7 +253,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=(),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="reasoning",
-        max_attempts=1,
+        max_attempts=3,
         ephemeral=False,
     ),
     "verifier": RoleProfile(
@@ -267,10 +268,28 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=(),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
         default_model_tier="coding",
-        max_attempts=1,
+        max_attempts=3,
         ephemeral=False,
+    ),
+    "breaker": RoleProfile(
+        name="breaker",
+        hermes_role="reviewer",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=True,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
+        default_model_tier="coding",
+        max_attempts=2,
+        ephemeral=False,
+        blinded_review=True,
     ),
     "refinery": RoleProfile(
         name="refinery",
@@ -286,7 +305,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="coding",
-        max_attempts=2,
+        max_attempts=3,
         ephemeral=False,
     ),
 }
@@ -339,7 +358,13 @@ ROLE_ALIASES: dict[str, str] = {
     "judge": "verifier",
     "reviewer": "verifier",
     "tester": "verifier",
+    "verifier": "verifier",
     "qa": "verifier",
+    "breaker": "breaker",
+    "fuzzer": "breaker",
+    "red-team": "breaker",
+    "redteam": "breaker",
+    "adversarial": "breaker",
     # Integration
     "integrator": "refinery",
     "merger": "refinery",
@@ -619,7 +644,7 @@ def is_leaf_role(role_profile: str) -> bool:
 
 
 def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
-    """Map role_name / role_profile cleanly to one of the 13 canonical UI/bus roles."""
+    """Map role_name / role_profile cleanly to one of the canonical UI/bus roles."""
     for candidate in (role_profile, role_name):
         raw = str(candidate or "").strip().lower()
         if not raw:
@@ -645,6 +670,8 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
         return "briefer"
     if "design" in rn or "visual" in rn or "ui" in rn or "ux" in rn or "css" in rn:
         return "designer"
+    if "break" in rn or "fuzz" in rn or "red-team" in rn or "redteam" in rn or "adversar" in rn:
+        return "breaker"
     if "audit" in rn:
         return "auditor"
     if "verif" in rn or "review" in rn or "test" in rn or "qa" in rn:

@@ -29,7 +29,7 @@ POLICIES_MODULE_KEY = "hermes_swarm_policies_for_api"
 EVENT_HUB_MODULE_KEY = "hermes_swarm_event_hub_for_api"
 
 API_VERSION = 3
-FEED_LIMIT = 200
+FEED_LIMIT = 600
 STALL_AFTER_SECONDS = 900
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
@@ -613,17 +613,19 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
 
     msg_cols = _table_columns(conn, "messages")
     if "resolved_ts" in msg_cols:
+        pin_expr = ", COALESCE(SUM(CASE WHEN COALESCE(pinned,0)!=0 THEN 1 ELSE 0 END),0)" if "pinned" in msg_cols else ", 0"
         msg_row = conn.execute(
             f"SELECT COUNT(*), COALESCE(MAX(id),0), "
             f"COALESCE(SUM(CASE WHEN resolved_ts IS NOT NULL THEN 1 ELSE 0 END),0), "
-            f"COALESCE(MAX(resolved_ts),0) FROM messages WHERE scope_id IN ({marks})",
+            f"COALESCE(MAX(resolved_ts),0){pin_expr} FROM messages WHERE scope_id IN ({marks})",
             scope_ids,
         ).fetchone()
         msg_cnt = int(msg_row[0]) if msg_row else 0
         msg_max = int(msg_row[1]) if msg_row else 0
         msg_res_cnt = int(msg_row[2]) if msg_row else 0
         msg_res_max = msg_row[3] if msg_row else 0
-        h.update(f"msg:{msg_cnt}:{msg_max}:{msg_res_cnt}:{msg_res_max}|".encode("utf-8"))
+        msg_pin_cnt = int(msg_row[4]) if msg_row and len(msg_row) > 4 else 0
+        h.update(f"msg:{msg_cnt}:{msg_max}:{msg_res_cnt}:{msg_res_max}:{msg_pin_cnt}|".encode("utf-8"))
     else:
         msg_row = conn.execute(
             f"SELECT COUNT(*), COALESCE(MAX(id),0) FROM messages WHERE scope_id IN ({marks})",
@@ -660,13 +662,16 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     ):
         h.update(f"cl:{r[0]}:{r[1]}:{r[2]}:{r[3]}:{r[4]}:{r[5]}:{r[6]}|".encode("utf-8"))
 
+    art_cols_h = _table_columns(conn, "artifacts")
+    ver_expr = ", COALESCE(MAX(version),1)" if "version" in art_cols_h else ", 1"
     art_row = conn.execute(
-        f"SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(MAX(created_ts),0) "
+        f"SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(MAX(created_ts),0){ver_expr} "
         f"FROM artifacts WHERE scope_id IN ({marks})",
         scope_ids,
     ).fetchone()
     if art_row:
-        h.update(f"ar:{art_row[0]}:{art_row[1]}:{art_row[2]}|".encode("utf-8"))
+        ver_val = art_row[3] if len(art_row) > 3 else 1
+        h.update(f"ar:{art_row[0]}:{art_row[1]}:{art_row[2]}:{ver_val}|".encode("utf-8"))
 
     return f"{msg_max}:{h.hexdigest()[:12]}"
 
@@ -706,6 +711,8 @@ def _normalize_avatar_role(profile: str, role_name: str = "") -> str:
         return p
     if p in ("cto", "orchestrator", "primary"):
         return "coordinator"
+    if p == "breaker":
+        return "verifier"
     if p in ("manager", "supervisor"):
         return "lead"
     if p in ("librarian", "researcher", "architect", "strategist", "analyst", "planner", "scout", "explorer"):
@@ -713,7 +720,7 @@ def _normalize_avatar_role(profile: str, role_name: str = "") -> str:
     rn = str(role_name or "").strip().lower()
     if "brief" in rn or "architect" in rn:
         return "briefer"
-    if "verif" in rn or "review" in rn or "audit" in rn:
+    if "verif" in rn or "review" in rn or "audit" in rn or "break" in rn:
         return "verifier"
     if "doc" in rn or "readme" in rn:
         return "documenter"
@@ -789,34 +796,179 @@ def _clean_objective(raw: str, fallback: str = "") -> str:
     return _clean_preview(first_line, 90) or fallback
 
 
-def _session_models_from_state_db(sessions: set[str]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    if not sessions:
-        return out
+_DELIVERABLE_ARTIFACT_TYPES = frozenset({
+    "verdict", "delta", "scope_digest", "context_pack",
+    "image", "screenshot", "visual_diff", "file", "diff", "log", "report", "url", "data", "note",
+})
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_DIFF_EXTS = frozenset({".diff", ".patch"})
+
+
+def _infer_attachment_kind(
+    mime: str = "",
+    raw_kind: str = "",
+    name: str = "",
+    uri: str = "",
+    path: str = "",
+) -> str:
+    k = str(raw_kind or "").strip().lower()
+    if k in ("image", "screenshot", "visual_diff", "media"):
+        return "image"
+    if k in ("diff", "patch"):
+        return "diff"
+    if k in ("url", "link"):
+        return "url"
+    if k in ("log", "report", "data", "note", "file", "verdict", "delta", "scope_digest", "context_pack"):
+        return k
+    m = str(mime or "").strip().lower()
+    if m.startswith("image/") and "svg" not in m:
+        return "image"
+    if "diff" in m or "patch" in m:
+        return "diff"
+    hint = f"{name} {path}".strip().lower()
+    ext = os.path.splitext(hint)[1] if hint else ""
+    if ext in _IMAGE_EXTS:
+        return "image"
+    if ext in _DIFF_EXTS:
+        return "diff"
+    if uri.startswith(("http://", "https://")):
+        return "url"
+    return "file"
+
+
+def _slim_attachment_descriptor(raw_att: Any, *, fallback_id: int = 0) -> dict[str, Any] | None:
+    if isinstance(raw_att, str):
+        s = raw_att.strip()
+        if not s:
+            return None
+        nm = os.path.basename(s) or s
+        return {
+            "artifact_id": int(fallback_id or 0),
+            "kind": _infer_attachment_kind(name=nm, path=s),
+            "name": nm[:128],
+            "mime": "",
+            "sha256": "",
+            "bytes": 0,
+            "path": s[:300],
+            "uri": "",
+            "caption": "",
+        }
+    if not isinstance(raw_att, dict):
+        return None
+    art_id = int(raw_att.get("artifact_id") or raw_att.get("id") or fallback_id or 0)
+    mime = str(raw_att.get("mime") or raw_att.get("mime_type") or "")[:96].strip()
+    sha = str(raw_att.get("sha256") or "")[:64].strip()
+    path = str(raw_att.get("path") or raw_att.get("file_path") or "")[:300].strip()
+    uri = str(raw_att.get("uri") or raw_att.get("url") or "")[:300].strip()
+    name = str(raw_att.get("name") or raw_att.get("filename") or (os.path.basename(path) if path else "") or "")[:128].strip()
+    raw_kind = str(raw_att.get("kind") or raw_att.get("type") or "")
+    kind = _infer_attachment_kind(mime=mime, raw_kind=raw_kind, name=name, uri=uri, path=path)
+    byte_sz = int(raw_att.get("bytes") or raw_att.get("byte_size") or raw_att.get("size") or 0)
+    caption = _clean_preview(str(raw_att.get("caption") or raw_att.get("alt") or ""), 160)
+    if not (art_id or sha or uri or path or name):
+        return None
+    return {
+        "artifact_id": art_id,
+        "kind": kind,
+        "name": name or (f"artifact-{art_id}" if art_id else sha[:12]),
+        "mime": mime,
+        "sha256": sha,
+        "bytes": byte_sz,
+        "path": path,
+        "uri": uri,
+        "caption": caption,
+    }
+
+
+def _extract_dep_edges(raw_deps: Any) -> tuple[list[int], list[tuple[int, str]]]:
+    """Parse list or dynamic dict ``depends_on_json`` into flat ids and ``(dep_step_id, edge_kind)``."""
+    flat: list[int] = []
+    edges: list[tuple[int, str]] = []
+    seen_flat: set[int] = set()
+    seen_edges: set[tuple[int, str]] = set()
+
+    def _add(val: Any, kind: str) -> None:
+        try:
+            sid = int(val)
+        except (TypeError, ValueError):
+            return
+        if sid <= 0:
+            return
+        if sid not in seen_flat:
+            seen_flat.add(sid)
+            flat.append(sid)
+        ek = (sid, kind)
+        if ek not in seen_edges:
+            seen_edges.add(ek)
+            edges.append(ek)
+
+    if isinstance(raw_deps, list):
+        for item in raw_deps:
+            _add(item, "all")
+    elif isinstance(raw_deps, dict):
+        for key in ("all", "any", "on_fail"):
+            vals = raw_deps.get(key)
+            if isinstance(vals, list):
+                for item in vals:
+                    _add(item, key)
+        quorum = raw_deps.get("quorum")
+        if isinstance(quorum, dict) and isinstance(quorum.get("of"), list):
+            for item in quorum["of"]:
+                _add(item, "quorum")
+    return flat, edges
+
+
+def _session_models_and_activity_from_state_db(
+    model_sessions: set[str],
+    activity_sessions: set[str],
+    bin_start_ts: float,
+    bin_end_ts: float,
+) -> tuple[dict[str, str], dict[str, list[float]]]:
+    models_out: dict[str, str] = {}
+    ts_out: dict[str, list[float]] = {}
+    all_s = model_sessions | activity_sessions
+    if not all_s:
+        return models_out, ts_out
     state_path = _state_db_path()
     if not state_path.exists():
-        return out
+        return models_out, ts_out
     try:
         sconn = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
         sconn.execute("PRAGMA busy_timeout=5000")
         try:
-            s_list = sorted(s for s in sessions if s)
-            if not s_list:
-                return out
-            marks = ",".join("?" * len(s_list))
-            for sid, model in sconn.execute(
-                f"SELECT id, model FROM sessions WHERE id IN ({marks})",
-                s_list,
-            ):
-                if model:
-                    out[str(sid)] = str(model)
+            if model_sessions:
+                m_list = sorted(s for s in model_sessions if s)
+                if m_list:
+                    marks = ",".join("?" * len(m_list))
+                    for sid, model in sconn.execute(
+                        f"SELECT id, model FROM sessions WHERE id IN ({marks})",
+                        m_list,
+                    ):
+                        if model:
+                            models_out[str(sid)] = str(model)
+            if activity_sessions and bin_end_ts > bin_start_ts:
+                a_list = sorted(s for s in activity_sessions if s)
+                if a_list:
+                    marks = ",".join("?" * len(a_list))
+                    for sid, ts_val in sconn.execute(
+                        f"SELECT session_id, timestamp FROM messages "
+                        f"WHERE session_id IN ({marks}) AND timestamp>=? AND timestamp<=?",
+                        (*a_list, float(bin_start_ts), float(bin_end_ts)),
+                    ):
+                        if ts_val is not None:
+                            ts_out.setdefault(str(sid), []).append(float(ts_val))
         except sqlite3.OperationalError:
             pass
         finally:
             sconn.close()
     except Exception:
         pass
-    return out
+    return models_out, ts_out
+
+
+def _session_models_from_state_db(sessions: set[str]) -> dict[str, str]:
+    models_out, _ = _session_models_and_activity_from_state_db(sessions, set(), 0.0, 0.0)
+    return models_out
 
 
 _WS_VERIF_RE = re.compile(r"\b(verify|verifier|verif|audit|auditor|review|reviewer|test|tests|testing|smoke|qa|e2e|conformance)\b", re.IGNORECASE)
@@ -1061,7 +1213,7 @@ def _normalize_thread_state(raw: str) -> str:
         return "done"
     if s in ("blocked", "failed", "frozen", "error"):
         return "blocked"
-    if s in ("waiting", "idle", "sleeping", "waiting_escalation"):
+    if s in ("waiting", "paused", "idle", "sleeping", "waiting_escalation"):
         return "waiting"
     if s in ("review", "verifying"):
         return "review"
@@ -1105,10 +1257,12 @@ def state_payload(
     marks = ",".join("?" * len(all_scope_ids))
 
     # Fetch all steps across the root tree once for sub-progress + tree labels
+    step_cols = _table_columns(conn, "steps")
+    rg_col = "race_group" if "race_group" in step_cols else "'' AS race_group"
     all_steps_rows = conn.execute(
         f"SELECT step_id, scope_id, name, role_profile, kind, status, attempt, max_attempts, "
         f"depends_on_json, work_packet_json, requires_verdict, evidence_cmd, git_base_sha, "
-        f"child_session, subagent_id, lane_key, started_ts, ended_ts, escalation_json "
+        f"child_session, subagent_id, lane_key, started_ts, ended_ts, escalation_json, {rg_col} "
         f"FROM steps WHERE scope_id IN ({marks}) ORDER BY step_id ASC",
         all_scope_ids,
     ).fetchall()
@@ -1438,7 +1592,26 @@ def state_payload(
     model_query_sessions = {str(rr["child_session"]) for rr in roster_rows if rr["child_session"]} | {
         str(rr["tip_session_id"]) for rr in roster_rows if rr["tip_session_id"]
     }
-    session_models = _session_models_from_state_db(model_query_sessions)
+    any_scope_closed = bool(
+        active_row.get("state") == "closed"
+        or active_row.get("closed_ts") is not None
+        or root_scope.get("state") == "closed"
+        or root_scope.get("closed_ts") is not None
+    )
+    any_roster_active = any(str(rr["state"] or "").lower() in ("active", "spawning") for rr in roster_rows)
+    if any_scope_closed:
+        bin_end_ts = float(active_row.get("closed_ts") or root_scope.get("closed_ts") or now)
+    elif any_roster_active:
+        bin_end_ts = now
+    else:
+        bin_end_ts = max(
+            (float(rr["last_seen_ts"] or rr["started_ts"] or 0.0) for rr in roster_rows),
+            default=now,
+        ) or now
+    bin_start_ts = bin_end_ts - 180.0
+    session_models, state_msg_ts = _session_models_and_activity_from_state_db(
+        model_query_sessions, model_query_sessions, bin_start_ts, bin_end_ts
+    )
     msg_cols = _table_columns(conn, "messages")
     bseq_by_id, board_head_seq = _board_seq_map_for_root(conn, all_scope_ids, msg_cols)
     live_rev, raw_live_activity = _live_activity_snapshot()
@@ -1698,28 +1871,68 @@ def state_payload(
         )
 
     # Artifacts for target_scope_ids (slim preview cap + bounded raw evidence to keep /state < 80KB)
+    art_cols = _table_columns(conn, "artifacts")
+    art_mime_col = "mime_type" if "mime_type" in art_cols else "'' AS mime_type"
+    art_byte_col = "byte_size" if "byte_size" in art_cols else "0 AS byte_size"
+    art_sha_col = "sha256" if "sha256" in art_cols else "'' AS sha256"
+    art_uri_col = "uri" if "uri" in art_cols else "'' AS uri"
+    art_mid_col = "message_id" if "message_id" in art_cols else "0 AS message_id"
+    art_ver_col = "version" if "version" in art_cols else "1 AS version"
     artifact_rows = conn.execute(
         f"SELECT id, scope_id, step_id, attempt, name, type, "
         f"SUBSTR(COALESCE(body,''), 1, 401) AS body_prefix, "
         f"LENGTH(COALESCE(body,'')) AS body_len, meta_json, "
-        f"git_tree_sha, producer_session, created_ts "
-        f"FROM artifacts WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 100",
+        f"git_tree_sha, producer_session, created_ts, "
+        f"{art_mime_col}, {art_byte_col}, {art_sha_col}, {art_uri_col}, {art_mid_col}, {art_ver_col} "
+        f"FROM artifacts WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 200",
         target_scope_ids,
     ).fetchall()
     artifacts: list[dict[str, Any]] = []
+    artifacts_by_message_id: dict[int, list[dict[str, Any]]] = {}
     evidence_steps: set[int] = set()
     verdict_steps: set[int] = set()
     ev_included = 0
     for ar in artifact_rows:
         ad = dict(ar)
+        art_id = int(ad["id"])
         stype = str(ad.get("type") or "")
         st_id = int(ad.get("step_id") or 0)
         if stype in ("evidence", "delta") and st_id:
             evidence_steps.add(st_id)
         if stype == "verdict" and st_id:
             verdict_steps.add(st_id)
+        raw_meta = ad.get("meta_json")
+        parsed_meta = _json_load(raw_meta, {})
+        meta_dict = parsed_meta if isinstance(parsed_meta, dict) else {}
+        mime_val = str(ad.get("mime_type") or meta_dict.get("mime") or meta_dict.get("mime_type") or "").strip()[:96]
+        byte_sz = int(ad.get("byte_size") or meta_dict.get("bytes") or meta_dict.get("byte_size") or ad.get("body_len") or 0)
+        sha_val = str(ad.get("sha256") or meta_dict.get("sha256") or "").strip()[:64]
+        uri_val = str(ad.get("uri") or meta_dict.get("uri") or meta_dict.get("url") or "").strip()[:300]
+        path_val = str(meta_dict.get("path") or meta_dict.get("file_path") or "").strip()[:300]
+        caption_val = _clean_preview(str(meta_dict.get("caption") or meta_dict.get("alt") or ""), 160)
+        msg_id_val = int(ad.get("message_id") or meta_dict.get("message_id") or 0)
+        ver_val = int(ad.get("version") or meta_dict.get("version") or 1)
+        art_name = str(ad.get("name") or "")
+        att_kind = _infer_attachment_kind(mime=mime_val, raw_kind=stype, name=art_name, uri=uri_val, path=path_val)
+        desc = _slim_attachment_descriptor(
+            {
+                "artifact_id": art_id,
+                "kind": att_kind,
+                "name": art_name,
+                "mime": mime_val,
+                "sha256": sha_val,
+                "bytes": byte_sz,
+                "path": path_val,
+                "uri": uri_val,
+                "caption": caption_val,
+            },
+            fallback_id=art_id,
+        )
+        if msg_id_val > 0 and desc is not None and stype != "evidence":
+            artifacts_by_message_id.setdefault(msg_id_val, []).append(desc)
+
         if stype == "evidence":
-            if ev_included >= 15:
+            if ev_included >= 20:
                 continue
             ev_included += 1
         ad_scope_id = str(ad["scope_id"])
@@ -1728,8 +1941,6 @@ def state_payload(
         meta_str_limit = 160 if stype == "evidence" else 240
         body_prefix = str(ad.get("body_prefix") or "")
         body_len = int(ad.get("body_len") or len(body_prefix))
-        raw_meta = ad.get("meta_json")
-        parsed_meta = _json_load(raw_meta, {})
         if isinstance(parsed_meta, dict):
             meta_val: Any = {}
             for k, v in parsed_meta.items():
@@ -1747,13 +1958,25 @@ def state_payload(
             meta_val = parsed_meta if not isinstance(parsed_meta, str) or len(parsed_meta) <= meta_str_limit else parsed_meta[:meta_str_limit]
         artifacts.append(
             {
-                "id": int(ad["id"]),
+                "id": art_id,
+                "artifact_id": art_id,
                 "scope_id": ad_scope_id,
                 "scope_label": ad_scope["label"],
                 "step_id": st_id,
                 "attempt": int(ad.get("attempt") or 1),
-                "name": str(ad.get("name") or ""),
+                "version": ver_val,
+                "name": art_name,
                 "type": stype,
+                "kind": att_kind,
+                "mime": mime_val,
+                "bytes": byte_sz,
+                "byte_size": byte_sz,
+                "sha256": sha_val,
+                "uri": uri_val,
+                "path": path_val,
+                "caption": caption_val,
+                "message_id": msg_id_val,
+                "attachment": desc,
                 "body": body_prefix[:body_limit],
                 "body_len": body_len,
                 "truncated": body_len > body_limit,
@@ -1777,9 +2000,9 @@ def state_payload(
         wp = _json_load(st.get("work_packet_json"), {})
         if not isinstance(wp, dict):
             wp = {}
-        deps = _json_load(st.get("depends_on_json"), [])
-        if not isinstance(deps, list):
-            deps = []
+        raw_deps = _json_load(st.get("depends_on_json"), [])
+        deps, dep_edge_refs = _extract_dep_edges(raw_deps)
+        deps_spec = raw_deps if isinstance(raw_deps, dict) else None
         esc = _json_load(st.get("escalation_json"), None)
         started = st.get("started_ts")
         ended = st.get("ended_ts")
@@ -1845,6 +2068,9 @@ def state_payload(
                 "attempt": int(st.get("attempt") or 1),
                 "max_attempts": int(st.get("max_attempts") or 2),
                 "depends_on": deps,
+                "depends_on_spec": deps_spec,
+                "_dep_edge_refs": dep_edge_refs,
+                "race_group": str(st.get("race_group") or ""),
                 "workstream": str(st.get("workstream") or wp.get("workstream") or wp.get("domain") or st.get("group") or wp.get("group") or ""),
                 "goal": str(wp.get("objective") or wp.get("brief") or ""),
                 "requires_verdict": bool(st.get("requires_verdict")),
@@ -1884,9 +2110,15 @@ def state_payload(
     aud_col = "audience" if "audience" in msg_cols else "'' AS audience"
     res_ts_col = "resolved_ts" if "resolved_ts" in msg_cols else "NULL AS resolved_ts"
     res_by_col = "resolved_by" if "resolved_by" in msg_cols else "'' AS resolved_by"
+    att_col = "attachments_json" if "attachments_json" in msg_cols else "'[]' AS attachments_json"
+    reply_col = "reply_to" if "reply_to" in msg_cols else "0 AS reply_to"
+    thread_col = "thread_id" if "thread_id" in msg_cols else "'' AS thread_id"
+    urg_col = "urgency" if "urgency" in msg_cols else "'normal' AS urgency"
+    pin_col = "pinned" if "pinned" in msg_cols else "0 AS pinned"
     msg_rows = conn.execute(
         f"SELECT id, scope_id, sender_session, sender_name, kind, body, to_session, channel, "
-        f"verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts, {aud_col}, {res_ts_col}, {res_by_col} "
+        f"verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts, "
+        f"{aud_col}, {res_ts_col}, {res_by_col}, {att_col}, {reply_col}, {thread_col}, {urg_col}, {pin_col} "
         f"FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT ?",
         (*target_scope_ids, int(feed_limit or FEED_LIMIT)),
     ).fetchall()
@@ -1905,6 +2137,38 @@ def state_payload(
         canon_sender_id, sender_label = _resolve_identity(ss, sn)
         to_s = md.get("to_session")
         canon_to_id, to_label = _resolve_identity(str(to_s)) if to_s else ("", None)
+        parsed_atts_raw = _json_load(md.get("attachments_json"), [])
+        msg_atts: list[dict[str, Any]] = []
+        att_idx_by_key: dict[tuple[Any, ...], int] = {}
+
+        def _append_or_merge_att(desc: dict[str, Any]) -> None:
+            keys: list[tuple[Any, ...]] = []
+            if int(desc.get("artifact_id") or 0) > 0:
+                keys.append(("id", int(desc["artifact_id"])))
+            if desc.get("sha256"):
+                keys.append(("sha", str(desc["sha256"]).lower()))
+            keys.append(("ref", str(desc.get("uri") or ""), str(desc.get("path") or ""), str(desc.get("name") or "")))
+            for k in keys:
+                if k in att_idx_by_key:
+                    existing = msg_atts[att_idx_by_key[k]]
+                    for fld in ("artifact_id", "mime", "sha256", "bytes", "path", "uri", "caption", "name"):
+                        if not existing.get(fld) and desc.get(fld):
+                            existing[fld] = desc[fld]
+                    for mk in keys:
+                        att_idx_by_key.setdefault(mk, att_idx_by_key[k])
+                    return
+            idx = len(msg_atts)
+            msg_atts.append(desc)
+            for k in keys:
+                att_idx_by_key[k] = idx
+
+        if isinstance(parsed_atts_raw, list):
+            for ra in parsed_atts_raw:
+                desc = _slim_attachment_descriptor(ra)
+                if desc is not None:
+                    _append_or_merge_att(desc)
+        for adesc in artifacts_by_message_id.get(raw_mid, ()):
+            _append_or_merge_att(dict(adesc))
         messages.append(
             {
                 "seq": bseq,
@@ -1932,6 +2196,11 @@ def state_payload(
                 "audience": str(md.get("audience") or "").strip().lower(),
                 "resolved_ts": md.get("resolved_ts"),
                 "resolved_by": str(md.get("resolved_by") or ""),
+                "attachments": msg_atts,
+                "reply_to": int(md.get("reply_to") or 0),
+                "thread_id": str(md.get("thread_id") or ""),
+                "urgency": str(md.get("urgency") or "normal").strip().lower() or "normal",
+                "pinned": bool(md.get("pinned")),
             }
         )
 
@@ -2243,11 +2512,57 @@ def state_payload(
                 esc.get("audience") or ("primary" if assignee_k in coord_sessions else "coordinator")
             ).lower()
 
+    # Compute rolling 12 x 15s activity cadence bins + triage_tier after waiting_on is resolved
+    member_ev_ts: dict[str, list[float]] = {}
+    for raw_sid, ts_list in state_msg_ts.items():
+        canon_sid = tip_to_canonical.get(raw_sid, raw_sid)
+        member_ev_ts.setdefault(canon_sid, []).extend(ts_list)
+    if target_scope_ids and bin_end_ts > bin_start_ts:
+        need_sql_ts = bool(len(msg_rows) >= int(feed_limit or FEED_LIMIT) and messages and float(messages[0].get("ts") or 0.0) > bin_start_ts)
+        if need_sql_ts:
+            for b_r in conn.execute(
+                f"SELECT sender_session, sender_name, ts FROM messages WHERE scope_id IN ({target_marks}) AND ts>=? AND ts<=?",
+                (*target_scope_ids, bin_start_ts, bin_end_ts),
+            ):
+                cs_b, _ = _resolve_identity(str(b_r[0] or ""), str(b_r[1] or ""))
+                if cs_b and b_r[2] is not None:
+                    member_ev_ts.setdefault(cs_b, []).append(float(b_r[2]))
+        else:
+            for m in messages:
+                mts = m.get("ts")
+                if mts is not None and bin_start_ts <= float(mts) <= bin_end_ts:
+                    cs_b = str(m.get("sender_canonical") or m.get("sender_session") or "")
+                    if cs_b:
+                        member_ev_ts.setdefault(cs_b, []).append(float(mts))
+
     for mem in members:
         if mem["group"] != "retired" and mem["session"] in member_waiting_on:
             mem["waiting_on"] = member_waiting_on[mem["session"]]
             if mem["state"] == "waiting":
                 mem["display_state"] = "waiting_escalation"
+        if mem["group"] == "retired":
+            triage_tier = "standby"
+        elif (
+            mem["stalled"]
+            or mem["state"] == "error"
+            or mem.get("display_state") == "waiting_escalation"
+            or bool(mem.get("waiting_on"))
+            or int(mem.get("unread") or 0) > 0
+            or str((mem.get("active_task") or {}).get("status") or "").lower() in ("failed", "blocked")
+        ):
+            triage_tier = "attention"
+        elif mem["state"] == "active":
+            triage_tier = "active"
+        else:
+            triage_tier = "standby"
+        mem["triage_tier"] = triage_tier
+
+        bins = [0] * 12
+        for ev_t in member_ev_ts.get(mem["session"], ()):
+            if bin_start_ts <= ev_t <= bin_end_ts:
+                idx = min(11, max(0, int((ev_t - bin_start_ts) / 15.0)))
+                bins[idx] += 1
+        mem["activity_bins"] = bins
 
     # needs_you: strictly human-only (audience=='human' OR @primary's open human-targeted '?' message)
     if closed or root_closed:
@@ -2314,7 +2629,7 @@ def state_payload(
         if a_type_k == "evidence":
             total_raw_evidence += cnt_k
             raw_ev_cnt_by_step[st_id_k] = raw_ev_cnt_by_step.get(st_id_k, 0) + cnt_k
-        elif a_type_k in ("verdict", "delta", "scope_digest", "context_pack"):
+        elif a_type_k in _DELIVERABLE_ARTIFACT_TYPES:
             deliverable_cnt_by_step[st_id_k] = deliverable_cnt_by_step.get(st_id_k, 0) + cnt_k
 
     coord_member = next(
@@ -2469,9 +2784,9 @@ def state_payload(
         ordered_ids = [b for b in bucket_order if b in buckets] + sorted(
             b for b in buckets if b not in bucket_order
         )
-        if len(ordered_ids) > 6:
-            keep = ordered_ids[:5]
-            overflow = ordered_ids[5:]
+        if len(ordered_ids) > 8:
+            keep = ordered_ids[:7]
+            overflow = ordered_ids[7:]
             other_bucket = buckets.setdefault("other", {"id": "other", "title": "Other", "steps": []})
             for ob in overflow:
                 if ob != "other":
@@ -2626,7 +2941,7 @@ def state_payload(
         )
 
     deliverables = [
-        a for a in artifacts if a.get("type") in ("verdict", "delta", "scope_digest", "context_pack")
+        a for a in artifacts if a.get("type") in _DELIVERABLE_ARTIFACT_TYPES
     ]
     claims_summary = {
         "active": claims,
@@ -2761,6 +3076,7 @@ def state_payload(
                 "started_ts": root_scope.get("created_ts"),
                 "ended_ts": root_scope.get("closed_ts") if root_closed else None,
                 "last_seq": last_msg_by_sender.get(root_owner, (None, ""))[0],
+                "telemetry": dict(session_tele.get(root_owner) or {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0}),
             }
         )
     elif root_owner:
@@ -2773,6 +3089,10 @@ def state_payload(
         known_node_ids.add(m["session"])
         is_ret = m["group"] == "retired"
         ret_ts = m["stopped_ts"] if is_ret else None
+        top_mem_step_id = int(
+            (m.get("active_task") or {}).get("step_id")
+            or ((m.get("task_history") or [{}])[0].get("step_id") or 0)
+        )
         graph_nodes.append(
             {
                 "id": m["session"],
@@ -2792,6 +3112,8 @@ def state_payload(
                 "started_ts": m["started_ts"],
                 "ended_ts": ret_ts,
                 "last_seq": m["last_seq"],
+                "step_id": top_mem_step_id,
+                "telemetry": dict(m["telemetry"]),
             }
         )
 
@@ -2800,6 +3122,37 @@ def state_payload(
         for s in steps
         if s.get("assignee")
     }
+    step_map_by_id = {int(s["id"]): s for s in steps}
+    dep_edges: list[dict[str, Any]] = []
+    seen_dep_edges: set[tuple[str, str, int, int, str]] = set()
+    for s in steps:
+        to_sid_int = int(s["id"])
+        to_sess = step_assignee_by_id.get(to_sid_int, "")
+        for dep_sid_int, dep_kind in s.pop("_dep_edge_refs", ()):
+            from_sess = step_assignee_by_id.get(dep_sid_int, "")
+            dep_step = step_map_by_id.get(dep_sid_int)
+            dep_status = str((dep_step or {}).get("status") or "").lower()
+            dep_state = (
+                "satisfied" if dep_status in ("done", "skipped") else (
+                    "blocked" if dep_status in ("failed", "blocked") else "pending"
+                )
+            )
+            dk = (from_sess, to_sess, dep_sid_int, to_sid_int, dep_kind)
+            if dk in seen_dep_edges:
+                continue
+            seen_dep_edges.add(dk)
+            dep_edges.append(
+                {
+                    "from_id": from_sess,
+                    "to_id": to_sess,
+                    "from_step_id": dep_sid_int,
+                    "to_step_id": to_sid_int,
+                    "from_label": step_names_by_id.get(dep_sid_int, f"step-{dep_sid_int}"),
+                    "to_label": str(s.get("name") or f"step-{to_sid_int}"),
+                    "kind": dep_kind,
+                    "state": dep_state,
+                }
+            )
     timeline_events: list[dict[str, Any]] = []
     edge_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     for m in messages:
@@ -2851,6 +3204,7 @@ def state_payload(
                 "kind": ev_kind,
                 "audience": m.get("audience") or "",
                 "step_id": step_target,
+                "attachment_count": len(m.get("attachments") or ()),
                 "summary": _clean_preview(m["body"], 120),
             }
         )
@@ -2867,6 +3221,11 @@ def state_payload(
     worker_tasks = [t for t in overview_tasks if not (coord_member and str(t.get("role_profile") or "").lower() == "coordinator")]
     center_done = sum(1 for t in worker_tasks if t["state"] == "done") if worker_tasks else summary_progress["done"]
     center_total = len(worker_tasks) if worker_tasks else summary_progress["total"]
+    center_tele = (
+        dict(coord_member["telemetry"])
+        if coord_member
+        else dict(session_tele.get(root_owner) or {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0})
+    )
     graph_payload = {
         "center": {
             "id": center_id,
@@ -2876,10 +3235,12 @@ def state_payload(
             "done": center_done,
             "total": center_total,
             "state": center_state,
+            "telemetry": center_tele,
         },
         "clusters": graph_clusters,
         "nodes": graph_nodes,
         "edges": list(edge_agg.values()),
+        "dep_edges": dep_edges,
         "timeline": {
             "total_posts": len(timeline_events),
             "start_ts": start_ts,
@@ -2938,6 +3299,17 @@ def state_payload(
         )
         for e in graph_payload["edges"]
     )
+    dep_edges_digest = [
+        (
+            d.get("from_id"),
+            d.get("to_id"),
+            int(d.get("from_step_id") or 0),
+            int(d.get("to_step_id") or 0),
+            d.get("kind"),
+            d.get("state"),
+        )
+        for d in dep_edges
+    ]
     tl_events = graph_payload["timeline"]["events"]
     last_ev_seq = int(tl_events[-1]["seq"]) if tl_events else 0
     overview_claims_stable = [
@@ -2959,6 +3331,7 @@ def state_payload(
                 m["session"],
                 m["state"],
                 m["display_state"],
+                m["triage_tier"],
                 m["wake_count"],
                 m["last_seq"],
                 m["tasks_done"],
@@ -2976,6 +3349,7 @@ def state_payload(
                 clusters_digest,
                 nodes_digest,
                 edges_digest,
+                dep_edges_digest,
                 len(tl_events),
                 last_ev_seq,
             )

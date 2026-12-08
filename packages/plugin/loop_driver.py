@@ -39,13 +39,13 @@ from .policies import (
 
 logger = logging.getLogger(__name__)
 
-WORK_PACKET_MAX_CHARS = 32000  # preserve full user specs without mid-brief truncation
-SCOPE_DIGEST_MAX_CHARS = 800
+WORK_PACKET_MAX_CHARS = 131072  # preserve huge full-repo specs without truncation
+SCOPE_DIGEST_MAX_CHARS = 8000
 MIN_WAKE_COOLDOWN_S = 1.0
-MAX_PAIR_BOUNCES = 4
-MAX_WAKES_PER_MEMBER = 20
-MAX_ACTIVE_WORKERS = min(int(getattr(_bus, "CHILDREN_MAX", 6) or 6), 5)
-MAX_TREE_ACTIVE_WORKERS = 6
+MAX_PAIR_BOUNCES = 10
+MAX_WAKES_PER_MEMBER = 80
+MAX_ACTIVE_WORKERS = 16
+MAX_TREE_ACTIVE_WORKERS = 24
 
 try:
     from agent.subagent_lifecycle import (
@@ -232,14 +232,42 @@ def _publish_lifecycle_event(
         )
 
 
+def _tool_verb(tool_name: str) -> str:
+    """Return a clean short verb category for UI tool cards."""
+    low = (tool_name or "").strip().lower()
+    if low in ("terminal", "shell", "bash", "exec", "run_command", "process", "process_manage"):
+        return "Terminal"
+    if low in ("read_file", "view_file", "cat", "head"):
+        return "Read"
+    if low in ("patch", "edit_file", "replace_file_content", "multi_replace_file_content"):
+        return "Patch"
+    if low in ("write_file", "create_file"):
+        return "Write"
+    if low in ("search_files", "find_by_name", "grep_search", "grep", "glob", "web_search", "search_web", "web_extract"):
+        return "Search"
+    if low.startswith("browser") or "playwright" in low:
+        return "Browser"
+    if low.startswith("vision") or "image" in low:
+        return "Vision"
+    if low.startswith("hive_"):
+        return "Hive"
+    if low in ("execute_code", "python"):
+        return "Python"
+    if low in ("skill_view", "skills_list", "skill_manage"):
+        return "Skill"
+    if low == "delegate_task":
+        return "Delegate"
+    return (tool_name or "").strip() or "Tool"
+
+
 def _tool_preview_str(tool_name: str, preview: Any, args: Any) -> str:
     if preview:
-        return str(preview)[:200]
+        return str(preview)[:512]
     if isinstance(args, dict):
         for k in ("path", "file_path", "target_file", "Path", "TargetFile", "command", "CommandLine", "query", "pattern", "to", "name"):
             v = args.get(k)
             if v:
-                return str(v)[:200]
+                return str(v)[:512]
     return ""
 
 
@@ -347,7 +375,7 @@ def _attach_child_stream_callbacks(
                     tid,
                     inner_fn or "tool",
                     emoji=_tool_emoji(inner_fn),
-                    label=_tool_preview_str(inner_fn, preview, inner_args) or inner_fn,
+                    label=_tool_verb(inner_fn),
                     args_preview=_tool_preview_str(inner_fn, preview, inner_args),
                     root_swarm_id=root_swarm_id,
                     scope_id=scope_id,
@@ -426,9 +454,9 @@ def _get_executor() -> Any:
         if _PLUGIN_EXECUTOR is None:
             pool_cls = _get_pool_cls()
             try:
-                _PLUGIN_EXECUTOR = pool_cls(max_workers=8, thread_name_prefix="hermes-swarm")
+                _PLUGIN_EXECUTOR = pool_cls(max_workers=32, thread_name_prefix="hermes-swarm")
             except TypeError:
-                _PLUGIN_EXECUTOR = pool_cls(max_workers=8)
+                _PLUGIN_EXECUTOR = pool_cls(max_workers=32)
         return _PLUGIN_EXECUTOR
 
 
@@ -854,6 +882,119 @@ def _reopen_closing_scope(conn: Any, scope_id: str) -> None:
     )
 
 
+def _normalize_depends_on_compat(depends_on: Any) -> Any:
+    """Normalize depends_on into a list of ints or dynamic DAG predicate dict."""
+    fn = getattr(_bus, "_normalize_depends_on", None)
+    if callable(fn):
+        try:
+            return fn(depends_on)
+        except Exception:
+            pass
+    if not depends_on:
+        return []
+    if isinstance(depends_on, (list, tuple)):
+        return [int(d) for d in depends_on if d is not None]
+    if isinstance(depends_on, dict):
+        return dict(depends_on)
+    return []
+
+
+def _dep_step_ids(expr: Any) -> list[int]:
+    """Extract unique referenced step IDs from either list or dynamic DAG predicate expressions."""
+    seen: list[int] = []
+    seen_set: set[int] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, bool) or node is None:
+            return
+        if isinstance(node, (int, str)):
+            try:
+                val = int(node)
+            except (TypeError, ValueError):
+                return
+            if val not in seen_set:
+                seen_set.add(val)
+                seen.append(val)
+        elif isinstance(node, (list, tuple, set)):
+            for item in node:
+                _walk(item)
+        elif isinstance(node, dict):
+            for k in ("all", "any", "on_fail"):
+                if k in node:
+                    _walk(node[k])
+            if isinstance(node.get("quorum"), dict):
+                _walk(node["quorum"].get("of"))
+
+    _walk(expr)
+    return seen
+
+
+def _load_depends_on_expr(raw: Any) -> Any:
+    """Decode depends_on_json cleanly whether encoded as list, dynamic DAG predicate dict, or scalar."""
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, (dict, list, int)) else []
+    except Exception:
+        return []
+
+
+def _deps_satisfied_compat(step_or_expr: Any, smap: dict[int, str]) -> bool:
+    """Evaluate list or dynamic DAG predicate dependency satisfaction against step statuses."""
+    deps_fn = getattr(_bus, "_deps_satisfied", None)
+    if isinstance(step_or_expr, dict) and "depends_on_json" in step_or_expr and callable(deps_fn):
+        try:
+            return bool(deps_fn(step_or_expr, smap))
+        except Exception:
+            pass
+    expr = (
+        _load_depends_on_expr(step_or_expr.get("depends_on_json"))
+        if isinstance(step_or_expr, dict) and "depends_on_json" in step_or_expr
+        else step_or_expr
+    )
+    eval_fn = getattr(_bus, "_eval_dep_expr", None)
+    if callable(eval_fn):
+        try:
+            return bool(eval_fn(expr, smap))
+        except Exception:
+            pass
+    if isinstance(expr, (int, str)) and not isinstance(expr, bool):
+        try:
+            return smap.get(int(expr)) in ("done", "skipped")
+        except (TypeError, ValueError):
+            return False
+    if isinstance(expr, list):
+        return all(_deps_satisfied_compat(item, smap) for item in expr)
+    if isinstance(expr, dict):
+        if "all" in expr:
+            items = expr["all"] if isinstance(expr["all"], list) else [expr["all"]]
+            if not all(_deps_satisfied_compat(item, smap) for item in items):
+                return False
+        if "any" in expr:
+            items = expr["any"] if isinstance(expr["any"], list) else [expr["any"]]
+            if items and not any(_deps_satisfied_compat(item, smap) for item in items):
+                return False
+        if "quorum" in expr:
+            q = expr["quorum"] if isinstance(expr["quorum"], dict) else {}
+            req_k = max(0, int(q.get("k", 1)))
+            of_items = q.get("of", [])
+            if not isinstance(of_items, list):
+                of_items = [of_items]
+            if req_k > 0 and sum(1 for item in of_items if _deps_satisfied_compat(item, smap)) < req_k:
+                return False
+        if "on_fail" in expr:
+            fail_items = expr["on_fail"] if isinstance(expr["on_fail"], list) else [expr["on_fail"]]
+            if fail_items and not any(
+                smap.get(d) in ("failed", "blocked") for d in _dep_step_ids(fail_items)
+            ):
+                return False
+        return True
+    return False
+
+
 def _create_step(
     conn: Any,
     scope_id: str,
@@ -864,10 +1005,11 @@ def _create_step(
     allowed_paths: list[str] | tuple[str, ...] = (),
     out_of_scope: str = "",
     acceptance_cmd: str = "",
-    depends_on: list[int] | tuple[int, ...] = (),
+    depends_on: Any = (),
     requires_verdict: bool = False,
     max_attempts: int | None = None,
     lane_key: str = "",
+    race_group: str = "",
     extra_packet: dict[str, Any] | None = None,
 ) -> int:
     """Create a step via ``bus.step_create`` (signature-adapted) or direct SQL fallback."""
@@ -875,6 +1017,7 @@ def _create_step(
     profile = get_role_profile(role_profile)
     attempts = int(max_attempts if max_attempts is not None else profile.max_attempts)
     lane = (lane_key or name or profile.name).strip()
+    rg = (race_group or "").strip()
     packet = {
         "objective": objective.strip(),
         "allowed_paths": [str(p) for p in allowed_paths if p],
@@ -882,9 +1025,11 @@ def _create_step(
         "acceptance_cmd": acceptance_cmd.strip(),
         "lane_key": lane,
     }
+    if rg:
+        packet["race_group"] = rg
     if extra_packet:
         packet.update(extra_packet)
-    deps = [int(d) for d in depends_on if d is not None]
+    deps = _normalize_depends_on_compat(depends_on)
 
     fn = getattr(_bus, "step_create", None)
     if callable(fn):
@@ -904,6 +1049,7 @@ def _create_step(
                 "requires_verdict": 1 if requires_verdict else 0,
                 "evidence_cmd": acceptance_cmd.strip(),
                 "lane_key": lane,
+                **({"race_group": rg} if rg else {}),
             }
             kwargs = {k: v for k, v in candidates.items() if has_varkw or k in params}
             # Avoid passing both depends_on and depends_on_json unless accepted
@@ -1031,36 +1177,48 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     else:
         review_paths = list(packet.get("review_paths") or eff.review_paths)
         allowed_paths = []
+    is_blinded = bool(getattr(profile, "blinded_review", False) or profile.name == "breaker" or packet.get("is_blinded"))
     out_of_scope = str(packet.get("out_of_scope") or "").strip()
     acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
-    failure_delta = str(packet.get("failure_delta") or packet.get("last_failure") or "").strip()
+    failure_delta = "" if is_blinded else str(packet.get("failure_delta") or packet.get("last_failure") or "").strip()
 
-    # Context pointers from prior explorers in this scope (latest 3), plus parent scope inheritance
-    ctx_rows = list(
-        conn.execute(
-            "SELECT name, body, meta_json FROM artifacts "
-            "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT 3",
-            (scope_id,),
-        ).fetchall()
-    )
-    parent_scope_id = str(scope.get("parent_scope_id") or "").strip()
-    if parent_scope_id and len(ctx_rows) < 3:
-        need = 3 - len(ctx_rows)
-        ctx_rows.extend(
+    if is_blinded and objective:
+        # Strip persuasive maker commentary so blinded breakers verify purely from spec, diff, and checks
+        objective_lines = []
+        for ln in objective.splitlines():
+            low_ln = ln.strip().lower()
+            if low_ln.startswith(("maker summary:", "builder claims:", "author rationale:", "why it works:")):
+                break
+            objective_lines.append(ln)
+        objective = "\n".join(objective_lines).strip()
+
+    # Context pointers from prior explorers in this scope (latest 10, chronological ASC), skipped for blinded review
+    context_ptrs: list[str] = []
+    if not is_blinded:
+        ctx_rows = list(
             conn.execute(
                 "SELECT name, body, meta_json FROM artifacts "
-                "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT ?",
-                (parent_scope_id, need),
+                "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT 10",
+                (scope_id,),
             ).fetchall()
         )
-    context_ptrs: list[str] = []
-    for r in ctx_rows:
-        rd = dict(r)
-        meta = _json_loads(rd.get("meta_json"), {})
-        paths = meta.get("paths") or meta.get("files") or ""
-        snippet = _clip(str(rd.get("body") or ""), 600)
-        ptr = f"{rd.get('name', 'notes')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
-        context_ptrs.append(ptr)
+        parent_scope_id = str(scope.get("parent_scope_id") or "").strip()
+        if parent_scope_id and len(ctx_rows) < 10:
+            need = 10 - len(ctx_rows)
+            ctx_rows.extend(
+                conn.execute(
+                    "SELECT name, body, meta_json FROM artifacts "
+                    "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT ?",
+                    (parent_scope_id, need),
+                ).fetchall()
+            )
+        for r in reversed(ctx_rows):
+            rd = dict(r)
+            meta = _json_loads(rd.get("meta_json"), {})
+            paths = meta.get("paths") or meta.get("files") or ""
+            snippet = _clip(str(rd.get("body") or ""), 4000)
+            ptr = f"{rd.get('name', 'notes')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
+            context_ptrs.append(ptr)
 
     if is_coordinator_role(profile.name):
         header = (
@@ -1069,28 +1227,34 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         )
         guidance = (
             "How your team works:\n"
-            "- Split independent work across 3-5 named teammates via hive_spawn(name, role, brief, paths, workstream) "
+            "- Split independent work across named teammates via hive_spawn(name, role, brief, paths, workstream) "
             "with disjoint paths so two writers never edit the same file. Pass complete, self-contained briefs.\n"
             "- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave application "
             "implementation files to your builders.\n"
-            "- Mentioning @name in hive_post wakes parked teammates or steers active ones automatically.\n"
+            "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
             "or submits finished work.\n"
-            "- Have a separate verifier or auditor check completed work (outcome='pass'|'fail'|'needs_info') before wrapping up. "
-            "Retire finished teammates via hive_scope(action='retire', target='@name'), call hive_submit(outcome='done', summary=...), "
-            "and post a concise summary to @primary.\n"
+            "- Have a separate verifier or breaker inspect completed work (outcome='pass'|'fail'|'needs_info') before wrapping up. "
+            "Shut down any temporary dev servers started for QA, retire finished teammates via hive_scope(action='retire', target='@name'), "
+            "and close the swarm yourself via hive_scope(action='close', summary=..., attachments=[...]) so the user gets a verified final report directly.\n"
             "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
         )
     elif profile.can_judge:
         target_hint = str(packet.get("verify_of_lane") or packet.get("target") or "").strip().lstrip("@")
         target_part = f", target='@{target_hint}'" if target_hint else ""
         header = f"You are @{lane_key} ({profile.name})."
+        blind_note = (
+            "- Blinded review: rely strictly on the specification, code/diff, and live execution checks (run adversarial edge cases or mutants yourself without trusting peer summaries).\n"
+            if is_blinded
+            else "- Inspect the implementation independently without editing source files and run relevant verification checks.\n"
+        )
         guidance = (
             "How to finish:\n"
-            "- Inspect the implementation independently without editing source files and run relevant verification checks.\n"
-            f"- Submit your findings via hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...]).\n"
+            + blind_note
+            + f"- Use {scratch_dir} for any temporary test scripts or screenshots, and submit your findings via "
+            f"hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...], attachments=[...]).\n"
             "- If you hit a blocker or need missing context, ask via hive_post(to='coordinator', decision=True, message=...).\n"
-            "- Ending your turn pauses your session automatically until someone addresses you."
+            "- Ending your turn waits for updates until someone addresses you."
         )
     elif profile.name in ("briefer", "researcher", "librarian"):
         header = f"You are @{lane_key} ({profile.name})."
@@ -2084,7 +2248,23 @@ def wake_teammate(
     if wakeup_text:
         lines.append(wakeup_text)
     if unread:
-        extra = [f"@{m.get('sender_name') or m.get('sender_session')}: {_clip(str(m.get('body') or ''), 400)}" for m in unread[-6:]]
+        extra: list[str] = []
+        for m in unread[-20:]:
+            sender = m.get("sender_name") or m.get("sender_session")
+            snippet = _clip(str(m.get("body") or ""), 2000)
+            att_notes: list[str] = []
+            atts = m.get("attachments")
+            if isinstance(atts, list):
+                for att in atts:
+                    if not isinstance(att, dict):
+                        continue
+                    akind = str(att.get("kind") or "file").lower()
+                    apath = str(att.get("path") or "")
+                    aname = str(att.get("name") or apath or "attachment")
+                    hint = "inspect with vision_analyze" if akind in ("image", "screenshot", "visual_diff") else "inspect with read_file"
+                    att_notes.append(f"[{akind}: {aname} ({apath}) — {hint}]" if apath else f"[{akind}: {aname}]")
+            att_suffix = (" " + " ".join(att_notes)) if att_notes else ""
+            extra.append(f"@{sender}: {snippet}{att_suffix}")
         lines.append("Unread messages:\n" + "\n".join(extra))
     full_wake_msg = "\n\n".join(lines)
 
@@ -2298,13 +2478,34 @@ def notify_owner_or_wake(
     dest = route_key or resolved_target or root_owner
     if dest.lstrip("@").lower() in ("owner", "primary"):
         dest = route_key or root_owner
-    if message.startswith(("[swarm-notice ", "<!-- swarm ")):
+    is_final_closed = bool(
+        allow_closed
+        and (
+            scope.get("state") == "closed"
+            or scope.get("closed_ts")
+            or (root_scope and (root_scope.get("state") == "closed" or root_scope.get("closed_ts")))
+        )
+    )
+    if message.startswith(("[System note: swarm", "[swarm-notice ", "<!-- swarm ")):
         notice_body = message
+        if is_final_closed and notice_body.startswith("[System note: swarm"):
+            hdr_end = notice_body.find("]")
+            if hdr_end != -1:
+                hdr = notice_body[:hdr_end]
+                extra_toks: list[str] = []
+                if ticket_int > 0 and "msg_id=" not in hdr and "id=" not in hdr:
+                    extra_toks.append(f"msg_id={ticket_int}")
+                if "final=" not in hdr:
+                    extra_toks.append("final=1")
+                if extra_toks:
+                    notice_body = hdr + " " + " ".join(extra_toks) + notice_body[hdr_end:]
     else:
         meta_parts = [f"scope={scope_id}"]
         if ticket_int > 0:
             meta_parts.append(f"msg_id={ticket_int}")
-        notice_body = f"<!-- swarm {' '.join(meta_parts)} -->\n{message}".strip()
+        if is_final_closed:
+            meta_parts.append("final=1")
+        notice_body = f"[System note: swarm {' '.join(meta_parts)}]\n{message}".strip()
     injected = False
     if ctx is not None and hasattr(ctx, "inject_message") and dest:
         with contextlib.suppress(Exception):
@@ -2434,21 +2635,22 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             prev_cs = ""
             prev_m = None
 
-    # Dependency check
-    deps = _json_loads(step.get("depends_on_json"), [])
-    if deps:
-        placeholders = ",".join("?" for _ in deps)
+    # Dependency check (list[int] or v10 dynamic DAG predicates via bus._deps_satisfied)
+    deps = _load_depends_on_expr(step.get("depends_on_json"))
+    dep_ids = _dep_step_ids(deps)
+    if dep_ids:
+        placeholders = ",".join("?" for _ in dep_ids)
         dep_rows = conn.execute(
             f"SELECT step_id, name, lane_key, status FROM steps WHERE scope_id = ? AND step_id IN ({placeholders})",
-            (scope_id, *[int(d) for d in deps]),
+            (scope_id, *dep_ids),
         ).fetchall()
-        by_id = {int(r["step_id"]): r["status"] for r in dep_rows}
+        by_id = {int(r["step_id"]): str(r["status"] or "").lower() for r in dep_rows}
         name_by_id = {
             int(r["step_id"]): str(r["lane_key"] or r["name"] or r["step_id"])
             for r in dep_rows
         }
-        unmet = [int(d) for d in deps if by_id.get(int(d)) not in ("done", "skipped")]
-        if unmet:
+        if not _deps_satisfied_compat(step, by_id):
+            unmet = [d for d in dep_ids if by_id.get(d) not in ("done", "skipped")] or dep_ids
             waiting_on = [f"@{name_by_id[d]}" if d in name_by_id else str(d) for d in unmet]
             if overrides.get("queue_if_unmet"):
                 pkt_q = _json_loads(step.get("work_packet_json"), {})
@@ -3000,7 +3202,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         _notify_parent(
                             ctx,
                             scope,
-                            f"[Step Ready] scope={scope_id} step={step_id} ({lane_key}) awaits parent spawn.",
+                            f"[System note: swarm scope={scope_id} step_ready={step_id}]\nTask @{lane_key} awaits parent launch.",
                         )
                         return {
                             "ok": False,
@@ -3850,19 +4052,43 @@ def _latest_verdict_for(conn: Any, scope_id: str, step_id: int, attempt: int) ->
 def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
     done = sum(1 for s in steps if s.get("status") == "done")
     total = len(steps)
-    failed = [s.get("name") or s.get("step_id") for s in steps if s.get("status") in ("failed", "waiting")]
-    goal = _clip(str(_json_loads(scope.get("vision_anchor_json"), {}).get("goal") or ""), 240)
+    failed = [s.get("name") or s.get("step_id") for s in steps if s.get("status") in ("failed", "blocked", "waiting")]
+    goal = _clip(str(_json_loads(scope.get("vision_anchor_json"), {}).get("goal") or ""), 600)
     parts = [f"Completed {done}/{total} tasks."]
     if goal:
         parts.append(f"Goal: {goal}")
     if failed:
-        parts.append(f"Needs attention: {', '.join(str(x) for x in failed[:4])}")
+        parts.append(f"Needs attention: {', '.join(str(x) for x in failed[:12])}")
+    scope_id = str(scope.get("scope_id") or "")
+    if scope_id:
+        try:
+            verdict_rows = conn.execute(
+                "SELECT name, meta_json, body FROM artifacts WHERE scope_id = ? AND type = 'verdict' ORDER BY id DESC LIMIT 12",
+                (scope_id,),
+            ).fetchall()
+            if verdict_rows:
+                pass_n = sum(1 for r in verdict_rows if "PASS" in str(_json_loads(r["meta_json"], {}).get("verdict") or "").upper())
+                parts.append(f"Verifications recorded: {pass_n}/{len(verdict_rows)} passed.")
+            att_rows = conn.execute(
+                "SELECT name, type, uri, body FROM artifacts WHERE scope_id = ? "
+                "AND type IN ('image', 'screenshot', 'visual_diff', 'file', 'diff', 'report', 'log') "
+                "ORDER BY id DESC LIMIT 12",
+                (scope_id,),
+            ).fetchall()
+            if att_rows:
+                labels = [str(r["name"] or r["uri"] or r["type"]) for r in att_rows]
+                parts.append("Shared deliverables: " + ", ".join(labels))
+        except Exception:
+            pass
     return _clip(" ".join(parts), SCOPE_DIGEST_MAX_CHARS)
 
 
 def _notify_parent(ctx: Any, scope: dict, text: str) -> None:
     route_key = str(_json_loads(scope.get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
     target_key = route_key or str(scope.get("owner_session") or "")
+    if not text.startswith(("[System note:", "[swarm-notice ", "<!-- swarm ")):
+        scope_id = str(scope.get("scope_id") or "")
+        text = f"[System note: swarm scope={scope_id}]\n{text}".strip()
     if ctx is not None and hasattr(ctx, "inject_message") and target_key:
         with contextlib.suppress(Exception):
             ctx.inject_message(text, session_key=target_key)
@@ -3929,30 +4155,40 @@ def _escalate_freeze(
     scope_id = str(scope["scope_id"])
     root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
     parent_scope_id = scope.get("parent_scope_id")
+    st_row = _step_fetch(conn, scope_id, step_id) or {}
+    step_label = str(st_row.get("lane_key") or st_row.get("name") or f"task-{step_id}")
     freeze_msg = (
-        f"[2-Fail Freeze] scope={scope_id} step={step_id} froze after {attempt}/{max_attempts} "
-        f"attempts: {_clip(reason, 250)}"
+        f"@{step_label} froze after {attempt}/{max_attempts} attempts: {_clip(reason, 1000)}"
     )
     if parent_scope_id:
+        p_sid = str(parent_scope_id)
+        parent_scope = _bus.scope_get(conn, p_sid)
+        coord_parent = conn.execute(
+            "SELECT child_session FROM roster WHERE scope_id = ? "
+            "AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+            "ORDER BY started_ts ASC LIMIT 1",
+            (p_sid,),
+        ).fetchone()
+        parent_target = str(coord_parent["child_session"]) if coord_parent is not None else str((parent_scope or {}).get("owner_session") or "")
         _bus.post_msg(
             conn,
-            str(parent_scope_id),
+            p_sid,
             sender_session=scope.get("owner_session") or scope_id,
             sender_name=scope_id,
             kind="need_decision",
             body=freeze_msg,
-            audience="primary",
+            to_session=parent_target or None,
+            audience="coordinator",
         )
-        parent_scope = _bus.scope_get(conn, str(parent_scope_id))
-        if parent_scope and parent_scope.get("owner_session"):
+        if parent_target:
             notify_owner_or_wake(
                 conn,
                 root_swarm_id,
-                str(parent_scope_id),
-                str(parent_scope["owner_session"]),
+                p_sid,
+                parent_target,
                 freeze_msg,
                 ctx=ctx,
-                audience="primary",
+                audience="coordinator",
                 by_session=str(scope.get("owner_session") or scope_id),
             )
     owner_sid = str(scope.get("owner_session") or "")
@@ -4287,8 +4523,38 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                     attempt_hint=target_attempt,
                 )
 
-    # 2b. Unblock any pending queued steps whose dependencies are now satisfied
-    if status in ("done", "skipped") and scope.get("state") == "open" and not scope.get("closed_ts"):
+    # 2a-race. Read-only race_group winner cancels sibling racers cleanly
+    rg_name = str(step.get("race_group") or packet.get("race_group") or "").strip()
+    if rg_name and not eff_step.can_write and status in ("done", "skipped"):
+        sib_fn = getattr(_bus, "step_siblings_in_race_group", None)
+        if callable(sib_fn):
+            try:
+                siblings = sib_fn(conn, scope_id, rg_name, exclude_step_id=int(step_id))
+            except Exception:
+                siblings = []
+            winner_name = str(step.get("lane_key") or step.get("name") or f"step-{step_id}")
+            for sib in siblings:
+                st_s = str(sib.get("status") or "").lower()
+                if st_s in ("done", "skipped", "failed", "blocked"):
+                    continue
+                sib_cs = str(sib.get("child_session") or "").strip()
+                sib_id = int(sib.get("step_id") or 0)
+                if sib_cs:
+                    with contextlib.suppress(Exception):
+                        wake_member(
+                            ctx,
+                            conn,
+                            scope_id,
+                            sib_cs,
+                            "cancel",
+                            message=f"@{winner_name} finished first for race group '{rg_name}'.",
+                            by_session=str(step.get("child_session") or ""),
+                        )
+                if sib_id:
+                    _mark_step_terminal(conn, scope_id, sib_id, "skipped")
+
+    # 2b. Unblock any pending queued steps whose dependencies are now satisfied (including on_fail)
+    if status in ("done", "skipped", "failed", "blocked") and scope.get("state") == "open" and not scope.get("closed_ts"):
         pending_steps = conn.execute(
             "SELECT * FROM steps WHERE scope_id = ? AND status = 'pending' "
             "AND (child_session IS NULL OR child_session = '') ORDER BY step_id ASC",
@@ -4303,10 +4569,10 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             ready_names: list[str] = []
             for ps_row in pending_steps:
                 ps = dict(ps_row)
-                ps_deps = _json_loads(ps.get("depends_on_json"), [])
-                if not ps_deps:
+                ps_deps = _load_depends_on_expr(ps.get("depends_on_json"))
+                if not _dep_step_ids(ps_deps):
                     continue
-                if all(st_by_id.get(int(d)) in ("done", "skipped") for d in ps_deps):
+                if _deps_satisfied_compat(ps, st_by_id):
                     ps_pkt = _json_loads(ps.get("work_packet_json"), {})
                     if ps_pkt.get("auto_spawn_on_ready"):
                         if ctx is not None:
@@ -4344,12 +4610,17 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             s for s in steps if not is_coordinator_role(s.get("role_profile"))
         ]
         st_lookup = {int(s["step_id"]): str(s.get("status") or "").lower() for s in steps}
+        optimistic_lookup = {
+            k: ("done" if v in ("pending", "active", "waiting") else v)
+            for k, v in st_lookup.items()
+        }
         no_live_workers = not any(
             str(s.get("status") or "").lower() in ("active", "waiting")
             for s in worker_steps
         )
         all_pending_blocked = all(
-            any(st_lookup.get(int(d)) in ("failed", "blocked") for d in (_json_loads(s.get("depends_on_json"), []) or []))
+            not _deps_satisfied_compat(s, st_lookup)
+            and not _deps_satisfied_compat(s, optimistic_lookup)
             for s in worker_steps
             if str(s.get("status") or "").lower() == "pending" and not s.get("child_session")
         )
@@ -4477,7 +4748,7 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             str(scope.get("root_swarm_id") or scope_id),
             str(target_scope),
             str(scope.get("owner_session") or ""),
-            f"<!-- swarm scope={scope_id} kind=scope_ready -->\nTeam update: {digest}",
+            f"[System note: swarm scope={scope_id} kind=scope_ready]\nTeam update: {digest}",
             ctx=ctx,
             audience="primary" if not scope.get("parent_scope_id") else "coordinator",
         )

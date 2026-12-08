@@ -1,7 +1,7 @@
 """Swarm bus v7.0 storage: thread-local SQLite WAL pool, scopes, steps, gates, claims, and inbox."""
 from __future__ import annotations
 
-import ctypes, hashlib, importlib.util, json, logging, os, re, sqlite3, subprocess, sys, threading, time, uuid
+import ctypes, hashlib, importlib.util, json, logging, mimetypes, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +37,8 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "9.0.1"
-ensure_v7_columns = _schema.ensure_v7_columns
+version = VERSION = "10.0.0"
+ensure_v7_columns, ensure_v10_columns = _schema.ensure_v7_columns, _schema.ensure_v10_columns
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
 ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER)
@@ -64,14 +64,21 @@ STEP_OPEN, STEP_STATES = ("pending", "active", "waiting"), ("pending", "active",
 DONE_STATUSES = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
 FAILED_STATUSES = frozenset({"failed", "error", "errored", "timeout", "timed_out", "cancelled", "canceled", "killed", "interrupted"})
 MESSAGE_KINDS = ("info", "need_decision", "verdict", "steer")
-ARTIFACT_TYPES = frozenset({"context_pack", "hypothesis", "delta", "verdict", "evidence", "scope_digest"})
+ARTIFACT_TYPES = frozenset({
+    "context_pack", "hypothesis", "delta", "verdict", "evidence", "scope_digest",
+    "image", "screenshot", "visual_diff", "file", "diff", "log", "report", "url", "data", "note",
+})
+URGENCIES = frozenset({"low", "normal", "high", "urgent"})
+_URGENCY_ORDER = ("low", "normal", "high", "urgent")
+_URGENCY_RANK = {u: idx for idx, u in enumerate(_URGENCY_ORDER)}
 DEFAULT_CHANNEL, CURSOR_ALL, OWNER, CHANNEL_RE = "main", "*", "owner", re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
-JOURNAL_SIZE_LIMIT, MAX_BODY, MAX_CLAIM_TTL, DEFAULT_CLAIM_TTL, RETAIN_MESSAGES = 8 * 1024 * 1024, 6000, 3600, 600, 500
-MAX_ARTIFACT_BODY, SCOPE_DIGEST_MAX_CHARS, PREVIEW_BODY_CHARS = 8000, 600, 240
-DEPTH_LIMIT, CHILDREN_MAX, WORKERS_MAX, LIMITS_SOURCE = 4, 6, 5, "fallback"
-SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 8, 2, 24
+JOURNAL_SIZE_LIMIT, MAX_BODY, MAX_CLAIM_TTL, DEFAULT_CLAIM_TTL, RETAIN_MESSAGES = 32 * 1024 * 1024, 64_000, 14_400, 1_800, 5_000
+MAX_ARTIFACT_BODY, SCOPE_DIGEST_MAX_CHARS, PREVIEW_BODY_CHARS = 512_000, 8_000, 1_200
+_BLOB_MAX_BYTES = 25 * 1024 * 1024
+DEPTH_LIMIT, CHILDREN_MAX, WORKERS_MAX, LIMITS_SOURCE = 6, 24, 24, "fallback"
+SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 16, 2, 32
 CLAIM_ENFORCEMENT, CLAIM_MODES, _RETENTION_DAYS = "warn", ("off", "warn", "refuse"), None
-_POOL, _INIT_LOCK, _INITIALIZED, _INIT_ATTEMPTS = threading.local(), threading.Lock(), set(), 6
+_POOL, _INIT_LOCK, _INITIALIZED, _INIT_ATTEMPTS, _TX_ATTEMPTS = threading.local(), threading.Lock(), set(), 6, 16
 _TX_LOCK, _TX_DEPTH, _TX_CONN_LOCKS = threading.Lock(), {}, {}
 _GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), {}
 
@@ -268,7 +275,7 @@ def _pool_key(path: str | os.PathLike[str]) -> str:
 
 def _configure_conn(conn: sqlite3.Connection, *, readonly: bool = False) -> None:
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=ON")
     if readonly:
         conn.execute("PRAGMA query_only=ON")
@@ -331,6 +338,9 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                     or int(conn.execute("PRAGMA user_version").fetchone()[0]) != _schema.SCHEMA_VERSION
                     or "owner_pid" not in _schema._cols(conn, "roster")
                     or "board_seq" not in _schema._cols(conn, "messages")
+                    or "attachments_json" not in _schema._cols(conn, "messages")
+                    or "version" not in _schema._cols(conn, "artifacts")
+                    or "race_group" not in _schema._cols(conn, "steps")
                     or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarms'").fetchone() is not None):
                     raise sqlite3.OperationalError("re-migrate needed")
             except sqlite3.OperationalError:
@@ -355,7 +365,7 @@ def close_pooled(path: str | os.PathLike[str] | None = None) -> None:
             except Exception:
                 pass
 
-def _run_immediate(conn: sqlite3.Connection, fn: Any, attempts: int = 8) -> Any:
+def _run_immediate(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMPTS) -> Any:
     cid = id(conn)
     tx_key = (cid, threading.get_ident())
     with _TX_LOCK:
@@ -431,9 +441,9 @@ def set_member_cap(value: Any) -> int:
 
 def set_limits(children_max: int | None = None, spawn_depth: int | None = None, workers_max: int | None = None, source: str = "config") -> dict[str, Any]:
     global CHILDREN_MAX, WORKERS_MAX, DEPTH_LIMIT, LIMITS_SOURCE
-    CHILDREN_MAX = max(1, int(children_max)) if children_max and int(children_max) > 0 else 6
+    CHILDREN_MAX = max(1, int(children_max)) if children_max and int(children_max) > 0 else 24
     WORKERS_MAX = max(0, int(workers_max)) if (workers_max and int(workers_max) > 0) else max(0, CHILDREN_MAX - 1)
-    DEPTH_LIMIT = max(1, int(spawn_depth)) if spawn_depth and int(spawn_depth) > 0 else 4
+    DEPTH_LIMIT = max(1, int(spawn_depth)) if spawn_depth and int(spawn_depth) > 0 else 6
     LIMITS_SOURCE = source or "config"
     return limits()
 
@@ -476,7 +486,10 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
             if parent is None:
                 raise ValueError(f"parent scope {parent_id!r} does not exist")
             sid = (scope_id or "").strip() or f"{root_id}:{uuid.uuid4().hex[:8]}"
-            depth, spath = int(parent["depth"] or 0) + 1, scope_path or f"{str(parent['scope_path']).rstrip('/')}/{sid}"
+            depth = int(parent["depth"] or 0) + 1
+            if depth >= DEPTH_LIMIT:
+                raise ValueError(f"scope depth {depth} reaches DEPTH_LIMIT={DEPTH_LIMIT}")
+            spath = scope_path or f"{str(parent['scope_path']).rstrip('/')}/{sid}"
         else:
             sid, depth, spath = (scope_id or "").strip() or root_id, 0, scope_path or "/"
         conn.execute(
@@ -870,7 +883,7 @@ def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
         row = conn.execute(
             "SELECT id, meta_json FROM artifacts"
             " WHERE scope_id=? AND step_id=0 AND attempt=1 AND name=? AND type='scope_digest'"
-            " ORDER BY id DESC LIMIT 1",
+            " ORDER BY version DESC, id DESC LIMIT 1",
             (target_scope, dig_name),
         ).fetchone()
         if row is not None:
@@ -906,19 +919,70 @@ def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
     return bool(_run_immediate(conn, _op))
 
 
-# ── Steps ────────────────────────────────────────────────────────────────────
+# ── Steps & Dynamic DAG Predicates ───────────────────────────────────────────
+def _normalize_depends_on(depends_on: Any) -> Any:
+    """Normalize depends_on into compact JSON-serializable int list or predicate dict."""
+    if depends_on is None or depends_on == "":
+        return []
+    if isinstance(depends_on, str):
+        raw_s = depends_on.strip()
+        if not raw_s:
+            return []
+        try:
+            depends_on = json.loads(raw_s)
+        except Exception:
+            return []
+    if isinstance(depends_on, (list, tuple, set)):
+        out: list[Any] = []
+        for x in depends_on:
+            if isinstance(x, (dict, list, tuple)):
+                out.append(_normalize_depends_on(x))
+            else:
+                try:
+                    out.append(int(x))
+                except (TypeError, ValueError):
+                    pass
+        return out
+    if isinstance(depends_on, dict):
+        norm: dict[str, Any] = {}
+        for k in ("all", "any", "on_fail"):
+            if k in depends_on:
+                val = depends_on[k]
+                norm[k] = _normalize_depends_on(val if isinstance(val, (list, tuple, set)) else [val])
+        if "quorum" in depends_on and isinstance(depends_on["quorum"], dict):
+            q = depends_on["quorum"]
+            try:
+                req_k = max(0, int(q.get("k", 1)))
+            except (TypeError, ValueError):
+                req_k = 1
+            of_raw = q.get("of", [])
+            norm["quorum"] = {"k": req_k, "of": _normalize_depends_on(of_raw if isinstance(of_raw, (list, tuple, set)) else [of_raw])}
+        return norm
+    try:
+        return [int(depends_on)]
+    except (TypeError, ValueError):
+        return []
+
 def step_create(conn: sqlite3.Connection, scope_id: str, name: str = "", *, role_profile: str = "coder",
-                kind: str = "lane", max_attempts: int = 2, depends_on: list[int] | None = None, work_packet: Any = None,
-                requires_verdict: bool | int = 0, evidence_cmd: str = "", git_base_sha: str = "", lane_key: str | None = None) -> int:
+                kind: str = "lane", max_attempts: int | None = None, depends_on: list[int] | dict[str, Any] | None = None,
+                work_packet: Any = None, requires_verdict: bool | int = 0, evidence_cmd: str = "",
+                git_base_sha: str = "", lane_key: str | None = None, race_group: str = "") -> int:
+    resolved_max = (
+        max(1, int(max_attempts))
+        if max_attempts is not None
+        else max(1, int(_policies.resolve_role_profile(role_profile).max_attempts))
+    )
+    deps_json = json.dumps(_normalize_depends_on(depends_on), ensure_ascii=False)
     def _op() -> int:
         if scope_get(conn, scope_id) is None:
             raise ValueError(f"no such scope {scope_id!r}")
         cur = conn.execute(
             "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"
-            " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key) VALUES(?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?)",
-            (scope_id, (name or "").strip()[:80], (role_profile or "coder").strip().lower(), (kind or "lane").strip().lower(),
-             max(1, int(max_attempts or 2)), json.dumps([int(x) for x in (depends_on or [])]), _to_json(work_packet, "{}"),
-             1 if requires_verdict else 0, (evidence_cmd or "").strip(), (git_base_sha or "").strip(), lane_key))
+            " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key, race_group)"
+            " VALUES(?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (scope_id, (name or "").strip()[:128], (role_profile or "coder").strip().lower(), (kind or "lane").strip().lower(),
+             resolved_max, deps_json, _to_json(work_packet, "{}"), 1 if requires_verdict else 0,
+             (evidence_cmd or "").strip(), (git_base_sha or "").strip(), lane_key, (race_group or "").strip()[:128]))
         return int(cur.lastrowid or 0)
     return int(_run_immediate(conn, _op))
 
@@ -974,12 +1038,168 @@ def resolve_step_id_by_name(conn: sqlite3.Connection, scope_id: str, name: Any) 
             return int(m_row["step_id"])
     return None
 
+def _eval_dep_expr(expr: Any, smap: dict[int, str]) -> bool:
+    if isinstance(expr, bool):
+        return bool(expr)
+    if isinstance(expr, (int, str)):
+        try:
+            return smap.get(int(expr)) in ("done", "skipped")
+        except (TypeError, ValueError):
+            return False
+    if isinstance(expr, list):
+        return all(_eval_dep_expr(d, smap) for d in expr)
+    if isinstance(expr, dict):
+        if "all" in expr:
+            items = expr["all"] if isinstance(expr["all"], list) else [expr["all"]]
+            if not all(_eval_dep_expr(d, smap) for d in items):
+                return False
+        if "any" in expr:
+            items = expr["any"] if isinstance(expr["any"], list) else [expr["any"]]
+            if items and not any(_eval_dep_expr(d, smap) for d in items):
+                return False
+        if "quorum" in expr:
+            q = expr["quorum"] if isinstance(expr["quorum"], dict) else {}
+            try:
+                req_k = max(0, int(q.get("k", 1)))
+            except (TypeError, ValueError):
+                req_k = 1
+            of_items = q.get("of", [])
+            if not isinstance(of_items, list):
+                of_items = [of_items]
+            if req_k > 0 and sum(1 for d in of_items if _eval_dep_expr(d, smap)) < req_k:
+                return False
+        if "on_fail" in expr:
+            fail_items = expr["on_fail"] if isinstance(expr["on_fail"], list) else [expr["on_fail"]]
+            if fail_items:
+                hit_fail = False
+                for d in fail_items:
+                    try:
+                        if smap.get(int(d)) in ("failed", "blocked"):
+                            hit_fail = True
+                            break
+                    except (TypeError, ValueError):
+                        continue
+                if not hit_fail:
+                    return False
+        return True
+    return False
+
 def _deps_satisfied(row: sqlite3.Row | dict[str, Any], smap: dict[int, str]) -> bool:
     try:
         deps = json.loads(row["depends_on_json"] or "[]")
     except Exception:
         deps = []
-    return all(smap.get(int(d)) in ("done", "skipped") for d in deps)
+    return _eval_dep_expr(deps, smap)
+
+def step_siblings_in_race_group(conn: sqlite3.Connection, scope_id: str, race_group: str, *, exclude_step_id: int = 0) -> list[dict[str, Any]]:
+    """Return all steps in scope_id sharing race_group (optionally excluding exclude_step_id)."""
+    rg = (race_group or "").strip()
+    if not scope_id or not rg:
+        return []
+    sql = "SELECT * FROM steps WHERE scope_id=? AND race_group=?"
+    params: list[Any] = [scope_id, rg]
+    if int(exclude_step_id or 0) > 0:
+        sql += " AND step_id!=?"
+        params.append(int(exclude_step_id))
+    return [dict(r) for r in conn.execute(sql + " ORDER BY step_id ASC", params).fetchall()]
+
+def scope_rollup_to_parent(conn: sqlite3.Connection, child_scope_id: str, *, summary: str = "", verified: bool = True) -> dict[str, Any]:
+    """Roll up child scope completion/summary into parent scope's step & newly ready downstream DAG steps."""
+    if not child_scope_id:
+        return {"rolled_up": False, "parent_scope_id": None, "parent_step_id": 0, "newly_ready_steps": []}
+    def _op() -> dict[str, Any]:
+        child = scope_get(conn, child_scope_id)
+        if child is None or not child.get("parent_scope_id"):
+            return {
+                "rolled_up": False,
+                "parent_scope_id": None,
+                "parent_step_id": int(child.get("parent_step_id") or 0) if child else 0,
+                "newly_ready_steps": [],
+            }
+        parent_scope_id = str(child["parent_scope_id"])
+        parent_step_id = int(child.get("parent_step_id") or 0)
+        parent = scope_get(conn, parent_scope_id)
+        if parent is None:
+            return {"rolled_up": False, "parent_scope_id": parent_scope_id, "parent_step_id": parent_step_id, "newly_ready_steps": []}
+        before_steps = step_list(conn, parent_scope_id)
+        before_map = {int(s["step_id"]): str(s["status"]) for s in before_steps}
+        ready_before = {int(s["step_id"]) for s in before_steps if s["status"] == "pending" and _deps_satisfied(s, before_map)}
+        child_steps = step_list(conn, child_scope_id)
+        sum_txt = (summary or "").strip() or str(child.get("summary") or "").strip()
+        digest = _compile_scope_digest(child, child_steps, sum_txt, bool(verified))
+        producer = str(child.get("owner_session") or child_scope_id)
+        dig_name = f"scope_digest:{child_scope_id}"
+        dig_meta: dict[str, Any] = {"child_scope_id": child_scope_id, "verified": bool(verified), "rolled_up": True}
+        prev_dig = conn.execute(
+            "SELECT meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=1 AND name=? AND type='scope_digest'"
+            " ORDER BY COALESCE(version, 1) DESC, id DESC LIMIT 1",
+            (parent_scope_id, parent_step_id, dig_name),
+        ).fetchone()
+        if prev_dig is not None:
+            prev_meta = _parse_meta(prev_dig["meta_json"])
+            for k in ("wave_fingerprint", "wave_steps", "claimed_ts"):
+                if k in prev_meta:
+                    dig_meta[k] = prev_meta[k]
+        artifact_add(
+            conn,
+            parent_scope_id,
+            producer,
+            dig_name,
+            type_value="scope_digest",
+            body=digest,
+            meta=dig_meta,
+            step_id=parent_step_id,
+            attempt=1,
+        )
+        if parent_step_id > 0:
+            pstep = step_get(conn, parent_scope_id, parent_step_id)
+            if pstep is not None and pstep["status"] in ("pending", "active", "waiting"):
+                p_att = max(1, int(pstep.get("attempt") or 1))
+                now = _now()
+                if verified:
+                    d_prod = str(pstep.get("child_session") or producer or "rollup")
+                    artifact_add(
+                        conn,
+                        parent_scope_id,
+                        d_prod,
+                        f"rollup:{child_scope_id}",
+                        type_value="delta",
+                        body=digest[:MAX_ARTIFACT_BODY],
+                        meta={"status": "done", "child_scope_id": child_scope_id, "verified": True},
+                        step_id=parent_step_id,
+                        attempt=p_att,
+                    )
+                    need_v = bool(int(pstep.get("requires_verdict") or 0))
+                    new_st = "waiting" if (need_v and not _has_valid_verdict(conn, parent_scope_id, pstep, p_att)) else "done"
+                    if new_st == "done":
+                        conn.execute("UPDATE steps SET status='done', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND step_id=?", (now, parent_scope_id, parent_step_id))
+                    else:
+                        conn.execute("UPDATE steps SET status='waiting' WHERE scope_id=? AND step_id=?", (parent_scope_id, parent_step_id))
+                else:
+                    conn.execute("UPDATE steps SET status='failed', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND step_id=?", (now, parent_scope_id, parent_step_id))
+        after_steps = step_list(conn, parent_scope_id)
+        after_map = {int(s["step_id"]): str(s["status"]) for s in after_steps}
+        newly_ready = [int(s["step_id"]) for s in after_steps if s["status"] == "pending" and int(s["step_id"]) not in ready_before and _deps_satisfied(s, after_map)]
+        return {
+            "rolled_up": True,
+            "parent_scope_id": parent_scope_id,
+            "parent_step_id": parent_step_id,
+            "newly_ready_steps": newly_ready,
+            "root_swarm_id": str(parent.get("root_swarm_id") or parent_scope_id),
+        }
+    res = _run_immediate(conn, _op)
+    if res.get("rolled_up"):
+        try:
+            EVENT_HUB.publish(
+                "scope.rollup",
+                root_swarm_id=str(res.get("root_swarm_id") or res.get("parent_scope_id") or child_scope_id),
+                scope_id=str(res.get("parent_scope_id") or child_scope_id),
+                payload={"child_scope_id": child_scope_id, "parent_step_id": res["parent_step_id"], "newly_ready_count": len(res["newly_ready_steps"])},
+            )
+        except Exception:
+            pass
+    res.pop("root_swarm_id", None)
+    return res
 
 def step_ready(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
     rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
@@ -1037,7 +1257,7 @@ def step_mark_failed_if_active(conn: sqlite3.Connection, scope_id: str, step_id:
             return False
         pkt = _parse_meta(step.get("work_packet_json"))
         if reason:
-            pkt["last_failure"] = reason[:500]
+            pkt["last_failure"] = reason[:4000]
         return conn.execute("UPDATE steps SET status='failed', ended_ts=?, work_packet_json=? WHERE scope_id=? AND step_id=? AND status='active'",
                             (_now(), json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id))).rowcount == 1
     return bool(_run_immediate(conn, _op))
@@ -1148,7 +1368,7 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
             nxt = attempt + 1
             pkt = _parse_meta(step["work_packet_json"])
             if reason:
-                pkt["last_failure"] = reason[:500]
+                pkt["last_failure"] = reason[:4000]
             conn.execute("UPDATE steps SET status='pending', attempt=?, child_session=NULL, subagent_id=NULL, started_ts=NULL, ended_ts=NULL, work_packet_json=? WHERE scope_id=? AND step_id=?",
                          (nxt, json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id)))
             return {"ok": True, "action": "retry", "scope_id": scope_id, "step_id": int(step_id), "attempt": nxt, "max_attempts": max_att, "status": "pending", "reason": reason}
@@ -1160,9 +1380,9 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
             if parent and parent.get("owner_session"):
                 holder = str(parent["owner_session"])
         has_coord_anc = _has_coordinator_ancestor(conn, scope_id, scope)
-        if int(scope.get("depth") or 0) >= 2 and (has_coord_anc or (holder and holder not in (OWNER, root_owner))):
+        if scope.get("parent_scope_id") or (int(scope.get("depth") or 0) >= 2 and (has_coord_anc or (holder and holder not in (OWNER, root_owner)))):
             aud = "coordinator"
-        elif scope.get("parent_scope_id") or holder in (OWNER, root_owner):
+        elif holder in (OWNER, root_owner):
             aud = "primary"
         else:
             aud = "coordinator"
@@ -1185,8 +1405,8 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
         esc: dict[str, Any] = {
             "state": "open", "holder": holder, "audience": aud,
             "asked_by": step.get("child_session") or scope.get("owner_session") or "",
-            "question": f"Step {step.get('name') or step_id} frozen after {attempt}/{max_att} attempts: {reason}",
-            "tried": reason[:1000], "created_ts": now, "updated_ts": now,
+            "question": f"Step {step.get('name') or step_id} frozen after {attempt}/{max_att} attempts: {reason}"[:4000],
+            "tried": reason[:4000], "created_ts": now, "updated_ts": now,
         }
         if msg_id > 0:
             esc.update({"msg_id": msg_id, "board_seq": bseq})
@@ -1252,7 +1472,7 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
         jm = member_row(conn, scope_id, judge_session)
         canon = str(jm["child_session"]) if jm else judge_session
         step_role = str(step.get("role_profile") or "").lower()
-        step_can_judge = bool(step_role in ("verifier", "auditor") or (step_role in _policies.ROLE_PROFILES and _policies.resolve_role_profile(step_role).can_judge))
+        step_can_judge = bool(step_role in ("verifier", "auditor", "breaker") or (step_role in _policies.ROLE_PROFILES and _policies.resolve_role_profile(step_role).can_judge))
         is_standalone_verifier = bool(standalone and step_can_judge)
         if canon == (scope.get("owner_session") or "") or (not is_standalone_verifier and canon == (step.get("child_session") or "")):
             raise ValueError("judge cannot be step author or scope owner_session")
@@ -1263,7 +1483,7 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             "SELECT 1 FROM artifacts a LEFT JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
             " WHERE a.scope_id=? AND a.producer_session IN (?, ?) AND a.type='delta'"
             " AND a.name NOT LIKE 'report:%'"
-            " AND ((?=0 AND a.step_id=?) OR COALESCE(lower(s.role_profile), 'coder') NOT IN ('verifier', 'auditor'))"
+            " AND ((?=0 AND a.step_id=?) OR COALESCE(lower(s.role_profile), 'coder') NOT IN ('verifier', 'auditor', 'breaker'))"
             " LIMIT 1",
             (scope_id, canon, judge_session, 1 if is_standalone_verifier else 0, int(step_id)),
         ).fetchone()
@@ -1290,11 +1510,13 @@ def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, 
     owner, author = (scope.get("owner_session") or "") if scope else "", step.get("child_session") or ""
     step_role = str(step.get("role_profile") or "").lower()
     step_can_judge = bool(
-        step_role in ("verifier", "auditor")
+        step_role in ("verifier", "auditor", "breaker")
         or (step_role in _policies.ROLE_PROFILES and _policies.resolve_role_profile(step_role).can_judge)
     )
-    for r in conn.execute("SELECT producer_session, meta_json, body FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='verdict' ORDER BY id DESC",
-                          (scope_id, int(step["step_id"]), attempt)).fetchall():
+    for r in conn.execute(
+        "SELECT producer_session, meta_json, body FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
+        (scope_id, int(step["step_id"]), attempt),
+    ).fetchall():
         prod = str(r["producer_session"] or "")
         if not prod or prod == owner or (not step_can_judge and prod == author):
             continue
@@ -1370,22 +1592,34 @@ def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
     return bool(need_nt != need and need_nt in ran)
 
 def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any]:
-    """Evaluate step gate strictly scoped to current attempt and git_tree_sha."""
+    """Evaluate step gate allowing >= step.attempt evidence/verdicts while enforcing tree SHA and invalidation."""
     step = step_get(conn, scope_id, step_id)
     if step is None:
         return {"ok": False, "step_id": int(step_id), "reason": "step not found"}
     attempt = int(step["attempt"] or 1)
     if step["status"] in ("skipped", "failed", "blocked"):
         return {"ok": step["status"] == "skipped", "step_id": int(step_id), "attempt": attempt, "reason": step["status"]}
-    delta = conn.execute("SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='delta' ORDER BY id DESC LIMIT 1",
-                         (scope_id, int(step_id), attempt)).fetchone()
+    delta = conn.execute(
+        "SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='delta'"
+        " ORDER BY attempt DESC, version DESC, id DESC LIMIT 1",
+        (scope_id, int(step_id), attempt),
+    ).fetchone()
     expected_sha = (delta["git_tree_sha"] if delta else "") or ""
-    ev_rows = conn.execute("SELECT git_tree_sha, meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='evidence' ORDER BY id DESC",
-                           (scope_id, int(step_id), attempt)).fetchall()
+    ev_rows = conn.execute(
+        "SELECT attempt, producer_session, name, git_tree_sha, meta_json FROM artifacts"
+        " WHERE scope_id=? AND step_id=? AND attempt>=? AND type='evidence'"
+        " ORDER BY attempt DESC, version DESC, id DESC",
+        (scope_id, int(step_id), attempt),
+    ).fetchall()
     need_raw, evidence_ok, ev_reason = (step.get("evidence_cmd") or "").strip(), True, ""
     if need_raw or ev_rows:
         evidence_ok = False
+        latest_by_cmd: dict[tuple[str, str], sqlite3.Row] = {}
         for r in ev_rows:
+            key = (str(r["producer_session"] or ""), str(r["name"] or ""))
+            if key not in latest_by_cmd:
+                latest_by_cmd[key] = r
+        for r in latest_by_cmd.values():
             meta = _parse_meta(r["meta_json"])
             if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
                 continue
@@ -1538,26 +1772,278 @@ def board_head_seq(conn: sqlite3.Connection, scope_id: str) -> int:
     return int(row["n"]) if row else 0
 
 
+# ── CAS Multi-Modal Blob Vault ───────────────────────────────────────────────
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
+
+def _safe_blob_root(scope_or_root_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(scope_or_root_id or "").strip()).replace("..", "_").strip("._-")
+    return (clean[:96] or "default")
+
+def _conn_db_path(conn: sqlite3.Connection) -> str | None:
+    try:
+        for _seq, name, filename in conn.execute("PRAGMA database_list").fetchall():
+            if str(name) == "main":
+                fpath = str(filename or "").strip()
+                if fpath:
+                    return fpath
+                return str(Path(tempfile.gettempdir()) / "hermes-swarm-mem-blobs" / "swarm_bus.db")
+    except Exception:
+        pass
+    return None
+
+def blob_vault_dir(scope_or_root_id: str, db_path: str | os.PathLike[str] | None = None) -> Path:
+    """Return confined CAS blob vault directory <db_dir>/blobs/<safe_root>."""
+    base_p = Path(os.fspath(db_path)).resolve() if db_path is not None else Path(_default_db_path()).resolve()
+    db_dir = base_p if base_p.is_dir() else base_p.parent
+    blobs_root = (db_dir / "blobs").resolve()
+    vault = (blobs_root / _safe_blob_root(scope_or_root_id)).resolve()
+    if not vault.is_relative_to(blobs_root):
+        raise ValueError("invalid blob vault path")
+    return vault
+
+def _safe_blob_ext(raw_ext: str, default: str = ".bin") -> str:
+    cleaned = "." + re.sub(r"[^a-z0-9]", "", str(raw_ext or "").strip().lower().lstrip("."))[:10]
+    return cleaned if _SAFE_EXT_RE.match(cleaned) else default
+
+def _is_utf8_text(sample: bytes) -> bool:
+    if not sample or b"\x00" in sample:
+        return False
+    try:
+        sample.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+def _detect_blob_mime_ext(data: bytes, *, filename: str = "", default_ext: str = ".txt", default_mime: str = "text/plain") -> tuple[str, str]:
+    head = data[:64]
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", ".gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf", ".pdf"
+    src_ext = _safe_blob_ext(Path(filename).suffix, "") if filename else _safe_blob_ext(default_ext, "")
+    if src_ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico"):
+        return ("text/plain", ".txt") if _is_utf8_text(data[:4096]) else ("application/octet-stream", ".bin")
+    if src_ext == ".svg":
+        return "image/svg+xml", ".svg"
+    if src_ext in (".diff", ".patch"):
+        return "text/x-diff", src_ext
+    if src_ext in (".md", ".markdown"):
+        return "text/markdown", src_ext
+    if src_ext == ".json":
+        return "application/json", ".json"
+    if src_ext in (".log", ".txt", ".csv", ".py", ".js", ".mjs", ".ts", ".css", ".html", ".xml", ".yaml", ".yml", ".toml", ".ini"):
+        guessed, _ = mimetypes.guess_type("x" + src_ext)
+        return guessed or "text/plain", src_ext
+    if _is_utf8_text(data[:4096]):
+        return (default_mime or "text/plain"), (src_ext or _safe_blob_ext(default_ext, ".txt"))
+    return (default_mime or "application/octet-stream"), (src_ext or _safe_blob_ext(default_ext, ".bin"))
+
+def _infer_blob_kind(explicit_kind: str, mime: str, safe_ext: str, name: str) -> str:
+    k = (explicit_kind or "").strip().lower()
+    if k in ARTIFACT_TYPES:
+        return k
+    if mime in ("image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"):
+        return "screenshot" if any(tok in (name or "").lower() for tok in ("shot", "screen", "preview")) else "image"
+    if safe_ext in (".diff", ".patch"):
+        return "diff"
+    if safe_ext == ".log":
+        return "log"
+    if safe_ext in (".md", ".markdown"):
+        return "report"
+    return "file"
+
+def blob_resolve(scope_or_root_id: str, sha256: str, *, db_path: str | os.PathLike[str] | None = None) -> Path | None:
+    """Resolve a CAS sha256 inside the confined blob vault, returning None on traversal or missing blob."""
+    clean_sha = str(sha256 or "").strip().lower()
+    if not _HEX64_RE.match(clean_sha):
+        return None
+    vault = blob_vault_dir(scope_or_root_id, db_path=db_path)
+    if not vault.is_dir():
+        return None
+    vault_res = vault.resolve()
+    for cand in sorted(vault_res.glob(f"{clean_sha}*")):
+        if cand.name != clean_sha and not cand.name.startswith(clean_sha + "."):
+            continue
+        if cand.is_symlink():
+            continue
+        try:
+            rp = cand.resolve(strict=True)
+        except OSError:
+            continue
+        if rp.is_file() and rp.is_relative_to(vault_res):
+            return rp
+    return None
+
+def _write_cas_blob(raw_bytes: bytes, scope_or_root_id: str, *, mime: str, safe_ext: str, kind: str, name: str, caption: str, db_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    safe_root = _safe_blob_root(scope_or_root_id)
+    vault = blob_vault_dir(scope_or_root_id, db_path=db_path)
+    vault.mkdir(parents=True, exist_ok=True)
+    vault_res = vault.resolve()
+    existing = blob_resolve(scope_or_root_id, sha256, db_path=db_path)
+    if existing is not None:
+        dest = existing
+    else:
+        dest = (vault_res / f"{sha256}{safe_ext}").resolve()
+        if not dest.is_relative_to(vault_res):
+            raise ValueError("invalid CAS target path")
+        tmp = vault_res / f".tmp-{uuid.uuid4().hex}"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(raw_bytes)
+            os.replace(tmp, dest)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    clean_name = Path(name or f"{sha256[:12]}{safe_ext}").name[:128] or f"{sha256[:12]}{safe_ext}"
+    return {
+        "sha256": sha256,
+        "kind": _infer_blob_kind(kind, mime, safe_ext, clean_name),
+        "name": clean_name,
+        "mime": mime,
+        "bytes": len(raw_bytes),
+        "path": str(dest),
+        "uri": f"swarm-blob://{safe_root}/{sha256}",
+        "caption": (caption or "")[:500],
+    }
+
+def blob_store_bytes(
+    data: bytes,
+    scope_or_root_id: str,
+    *,
+    ext: str = ".txt",
+    kind: str = "report",
+    name: str = "",
+    mime: str = "text/plain",
+    caption: str = "",
+    db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Store raw bytes in CAS blob vault with magic-byte verification."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("data must be bytes")
+    raw = bytes(data)
+    if len(raw) > _BLOB_MAX_BYTES:
+        raise ValueError(f"blob exceeds max size {_BLOB_MAX_BYTES} bytes")
+    det_mime, det_ext = _detect_blob_mime_ext(raw, filename=name or f"blob{ext}", default_ext=ext or ".txt", default_mime=mime or "text/plain")
+    return _write_cas_blob(
+        raw,
+        scope_or_root_id,
+        mime=det_mime,
+        safe_ext=det_ext,
+        kind=kind,
+        name=name,
+        caption=caption,
+        db_path=db_path,
+    )
+
+def blob_store_file(
+    src_path: str | os.PathLike[str],
+    scope_or_root_id: str,
+    *,
+    kind: str = "",
+    name: str = "",
+    caption: str = "",
+    db_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Safely store a regular non-symlink file in the CAS blob vault with magic-byte image detection."""
+    raw_p = Path(os.fspath(src_path))
+    if raw_p.is_symlink():
+        raise ValueError(f"refusing symlink source for blob_store_file: {src_path!r}")
+    resolved = raw_p.resolve(strict=True)
+    st = resolved.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"blob source is not a regular file: {src_path!r}")
+    if st.st_size > _BLOB_MAX_BYTES:
+        raise ValueError(f"blob exceeds max size {_BLOB_MAX_BYTES} bytes")
+    raw = resolved.read_bytes()
+    det_mime, det_ext = _detect_blob_mime_ext(raw, filename=resolved.name, default_ext=resolved.suffix or ".bin", default_mime="application/octet-stream")
+    return _write_cas_blob(
+        raw,
+        scope_or_root_id,
+        mime=det_mime,
+        safe_ext=det_ext,
+        kind=kind,
+        name=name or resolved.name,
+        caption=caption,
+        db_path=db_path,
+    )
+
+
+def _normalize_attachments(raw: Any) -> list[dict[str, Any]]:
+    if not raw or not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        desc: dict[str, Any] = {}
+        for k in ("artifact_id", "sha256", "kind", "name", "mime", "bytes", "path", "uri", "caption"):
+            if k in item and item[k] not in (None, ""):
+                desc[k] = int(item[k]) if k in ("artifact_id", "bytes") else str(item[k])
+        if desc:
+            out.append(desc)
+    return out
+
+
 def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sender_name: str, kind: str, body: str,
              *, to_session: str | None = None, channel: str = DEFAULT_CHANNEL, verdict_of_step: int = 0,
-             verdict_of_attempt: int = 0, audience: str = "", parse_mentions: bool = True) -> MsgRef:
+             verdict_of_attempt: int = 0, audience: str = "", parse_mentions: bool = True,
+             attachments: list[dict[str, Any]] | None = None, reply_to: int = 0, thread_id: str = "",
+             urgency: str = "normal", pin: bool = False) -> MsgRef:
     if kind not in MESSAGE_KINDS:
         raise ValueError(f"kind must be one of {', '.join(MESSAGE_KINDS)}")
-    body = (body or "").strip()
-    if not body or len(body) > MAX_BODY:
-        raise ValueError(f"body is required and must be <= {MAX_BODY} chars")
+    att_list = _normalize_attachments(attachments)
+    raw_body = (body or "").strip()
+    if not raw_body and not att_list:
+        raise ValueError("body is required when no attachments are provided")
+    if not raw_body and att_list:
+        names = ", ".join(str(a.get("name") or a.get("kind") or "attachment") for a in att_list[:4])
+        raw_body = f"Attached {len(att_list)} item(s): {names}"
     aud = (audience or "").strip().lower()
     if aud not in AUDIENCES:
         raise ValueError(f"invalid audience {audience!r}")
-    def _op() -> MsgRef:
+    urg = (urgency or "normal").strip().lower()
+    if urg not in URGENCIES:
+        raise ValueError(f"invalid urgency {urgency!r}")
+    reply_id = max(0, int(reply_to or 0))
+    req_thread = (thread_id or "").strip()[:128]
+    pinned_int = 1 if pin else 0
+    def _op() -> tuple[MsgRef, str, str | None, list[dict[str, Any]]]:
         scope = scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
+        root_id = str(scope.get("root_swarm_id") or scope_id)
+        stored_body = raw_body
+        local_atts = [dict(a) for a in att_list]
+        if len(raw_body) > MAX_BODY:
+            spill_desc = blob_store_bytes(
+                raw_body.encode("utf-8", errors="replace"),
+                root_id,
+                ext=".md",
+                kind="report",
+                name="message_full.md",
+                mime="text/markdown",
+                caption=f"Full message body ({len(raw_body)} chars)",
+                db_path=_conn_db_path(conn),
+            )
+            local_atts.append(spill_desc)
+            keep_n = max(64, MAX_BODY - 180)
+            stored_body = raw_body[:keep_n].rstrip() + f"\n\n[Body truncated at {keep_n} chars; full {len(raw_body)} chars stored in CAS {spill_desc['sha256'][:12]}]"
         chan = normalise_channel(channel)
         sm = member_row(conn, scope_id, sender_session) if sender_session else None
         sender_ids = {x for x in (sender_session, str(sm["child_session"]) if sm else "") if x}
         if parse_mentions:
-            named, _b, named_chan = _parse_mentions(body, _roster_names(conn, scope_id))
+            named, _b, named_chan = _parse_mentions(stored_body, _roster_names(conn, scope_id))
             named = [x for x in named if x not in sender_ids]
         else:
             named, named_chan = [], ""
@@ -1576,8 +2062,17 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
                 owners = {x for x in (scope.get("owner_session"), root.get("owner_session") if root else None, parent.get("owner_session") if parent else None) if x}
                 if target not in owners:
                     raise ValueError(f"addressee {target!r} is not a live member of scope {scope_id!r}")
+        eff_thread = req_thread
+        if reply_id > 0 and not eff_thread:
+            prow = conn.execute(
+                "SELECT id, board_seq, thread_id FROM messages WHERE scope_id=? AND (id=? OR board_seq=?) ORDER BY (id=?) DESC LIMIT 1",
+                (scope_id, reply_id, reply_id, reply_id),
+            ).fetchone()
+            if prow is not None:
+                eff_thread = str(prow["thread_id"] or "").strip()[:128] or f"thread-{int(prow['board_seq'] or prow['id'])}"
+            else:
+                eff_thread = f"thread-{reply_id}"
         now = _now()
-        root_id = str(scope.get("root_swarm_id") or scope_id)
         bseq_row = conn.execute(
             "SELECT COALESCE(MAX(m.board_seq), 0) AS n FROM messages m LEFT JOIN scopes s ON m.scope_id=s.scope_id"
             " WHERE COALESCE(NULLIF(s.root_swarm_id, ''), m.scope_id)=?",
@@ -1585,20 +2080,51 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
         ).fetchone()
         bseq = int(bseq_row["n"] if bseq_row else 0) + 1
         msg_id = int(conn.execute(
-            "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session, channel, verdict_of_step, verdict_of_attempt, ts, audience, board_seq)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (scope_id, sender_session or "", (sender_name or "")[:80], kind, body, target, chan, int(verdict_of_step or 0), int(verdict_of_attempt or 0), now, aud, bseq),
+            "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session, channel, verdict_of_step, verdict_of_attempt, ts, audience, board_seq, attachments_json, reply_to, thread_id, urgency, pinned)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (scope_id, sender_session or "", (sender_name or "")[:128], kind, stored_body, target, chan,
+             int(verdict_of_step or 0), int(verdict_of_attempt or 0), now, aud, bseq,
+             json.dumps(local_atts, ensure_ascii=False), reply_id, eff_thread, urg, pinned_int),
         ).lastrowid or 0)
-        conn.execute(
-            "DELETE FROM messages WHERE scope_id=? AND NOT (kind='need_decision' AND resolved_ts IS NULL)"
-            " AND id NOT IN (SELECT id FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT ?)",
-            (scope_id, scope_id, RETAIN_MESSAGES),
-        )
+        art_producer = sender_session or str(scope.get("owner_session") or "") or "system"
+        atts_changed = False
+        for idx, desc in enumerate(local_atts):
+            if "artifact_id" not in desc and any(desc.get(k) for k in ("sha256", "path", "uri", "name")):
+                akind = str(desc.get("kind") or "file").strip().lower()
+                if akind not in ARTIFACT_TYPES:
+                    akind = "file"
+                aname = str(desc.get("name") or f"attachment-{msg_id}-{idx}")[:128]
+                art = artifact_add(
+                    conn,
+                    scope_id,
+                    art_producer,
+                    aname,
+                    type_value=akind,
+                    body=str(desc.get("caption") or "")[:MAX_ARTIFACT_BODY],
+                    meta={"source": "message", "message_id": msg_id, "path": str(desc.get("path") or ""), "caption": str(desc.get("caption") or "")},
+                    step_id=0,
+                    attempt=1,
+                    mime_type=str(desc.get("mime") or ""),
+                    byte_size=int(desc.get("bytes") or 0),
+                    sha256=str(desc.get("sha256") or ""),
+                    uri=str(desc.get("uri") or ""),
+                    message_id=msg_id,
+                )
+                desc["artifact_id"] = int(art["id"])
+                atts_changed = True
+        if atts_changed:
+            conn.execute("UPDATE messages SET attachments_json=? WHERE id=?", (json.dumps(local_atts, ensure_ascii=False), msg_id))
+        if str(scope.get("state") or "open") != "open":
+            conn.execute(
+                "DELETE FROM messages WHERE scope_id=? AND NOT (kind='need_decision' AND resolved_ts IS NULL)"
+                " AND id NOT IN (SELECT id FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT ?)",
+                (scope_id, scope_id, RETAIN_MESSAGES),
+            )
         if sender_session:
             conn.execute("UPDATE roster SET last_seen_ts=? WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?))",
                          (now, scope_id, sender_session, sender_session))
-        return MsgRef(msg_id, bseq), root_id, target
-    ref, root_id, target = _run_immediate(conn, _op)
+        return MsgRef(msg_id, bseq), root_id, target, local_atts
+    ref, root_id, target, final_atts = _run_immediate(conn, _op)
     try:
         EVENT_HUB.publish(
             "board.post",
@@ -1610,9 +2136,13 @@ def post_msg(conn: sqlite3.Connection, scope_id: str, sender_session: str, sende
                 "message_id": int(ref),
                 "board_seq": ref.board_seq,
                 "kind": kind,
-                "sender_name": (sender_name or "")[:80],
+                "sender_name": (sender_name or "")[:128],
                 "to_session": target,
                 "audience": aud,
+                "urgency": urg,
+                "pinned": bool(pinned_int),
+                "reply_to": reply_id,
+                "attachments": final_atts,
             },
         )
     except Exception:
@@ -1666,13 +2196,25 @@ def head_seq(conn: sqlite3.Connection, scope_id: str) -> int:
     return int(row["n"]) if row else 0
 
 def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, since_seq: int | None = None,
-                  channel: str = DEFAULT_CHANNEL, limit: int = 10, advance: bool = True, preview_chars: int = PREVIEW_BODY_CHARS) -> dict[str, Any]:
-    """Bounded inbox read: defaults limit=10, per-channel cursor, explicit since_seq catchup via board_seq."""
-    lim = max(1, min(int(limit or 10), 50))
+                  channel: str = DEFAULT_CHANNEL, limit: int = 40, advance: bool = True, preview_chars: int = PREVIEW_BODY_CHARS,
+                  thread_id: str | None = None, pinned_only: bool = False, min_urgency: str | None = None) -> dict[str, Any]:
+    """Bounded inbox read: defaults limit=40 (max 200), per-channel cursor, thread/pin/urgency filters, CAS attachments."""
+    lim = max(1, min(int(limit or 40), 200))
     raw_ch = (channel or "").strip()
     chan = "" if raw_ch in ("", CURSOR_ALL) else normalise_channel(raw_ch)
     m = member_row(conn, scope_id, session_id) if session_id else None
     canon = str(m["child_session"]) if m else session_id
+    extra_clauses, extra_params = "", []
+    if thread_id:
+        extra_clauses += " AND m.thread_id=?"
+        extra_params.append(str(thread_id).strip()[:128])
+    if pinned_only:
+        extra_clauses += " AND COALESCE(m.pinned, 0)=1"
+    if min_urgency:
+        min_rank = _URGENCY_RANK.get(str(min_urgency).strip().lower(), 1)
+        allowed_u = [u for u, r in _URGENCY_RANK.items() if r >= min_rank]
+        extra_clauses += f" AND COALESCE(NULLIF(lower(m.urgency), ''), 'normal') IN ({','.join('?' * len(allowed_u))})"
+        extra_params.extend(allowed_u)
     if since_seq is not None:
         seq_floor = max(0, int(since_seq))
         sql = (
@@ -1680,11 +2222,12 @@ def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, s
             " AND (m.to_session IS NULL OR m.to_session='' OR m.to_session=?)"
             " AND COALESCE(NULLIF(m.board_seq, 0), m.id) > ?"
             + (" AND m.channel=?" if chan else "")
+            + extra_clauses
         )
-        params: list[Any] = [scope_id, canon, canon, seq_floor] + ([chan] if chan else [])
+        params: list[Any] = [scope_id, canon, canon, seq_floor] + ([chan] if chan else []) + extra_params
     else:
-        sql = "SELECT * FROM messages m WHERE " + _UNREAD_FILTER + (" AND m.channel=?" if chan else "")
-        params = [scope_id, canon, canon, canon] + ([chan] if chan else [])
+        sql = "SELECT * FROM messages m WHERE " + _UNREAD_FILTER + (" AND m.channel=?" if chan else "") + extra_clauses
+        params = [scope_id, canon, canon, canon] + ([chan] if chan else []) + extra_params
     rows = conn.execute(sql + " ORDER BY m.id ASC LIMIT ?", (*params, lim + 1)).fetchall()
     has_more, msgs, steer_ids, max_non_steer = len(rows) > lim, [], [], 0
     for r in rows[:lim]:
@@ -1693,6 +2236,15 @@ def inbox_bounded(conn: sqlite3.Connection, scope_id: str, session_id: str, *, s
         compact = " ".join(str(d.get("body") or "").split())
         d["truncated"] = len(compact) > preview_chars
         d["preview"] = (compact[: max(1, preview_chars - 3)].rstrip() + "...") if d["truncated"] else compact
+        try:
+            atts = json.loads(d.get("attachments_json") or "[]")
+            d["attachments"] = atts if isinstance(atts, list) else []
+        except Exception:
+            d["attachments"] = []
+        d["reply_to"] = int(d.get("reply_to") or 0)
+        d["thread_id"] = str(d.get("thread_id") or "")
+        d["urgency"] = str(d.get("urgency") or "normal")
+        d["pinned"] = bool(int(d.get("pinned") or 0))
         msgs.append(d)
         if d["kind"] == "steer":
             steer_ids.append(int(d["id"]))
@@ -1727,29 +2279,63 @@ def _paths_overlap(a: str, b: str) -> bool:
     pref_b = "/" if nb_trim == "/" else (nb_trim + "/")
     return na_trim == nb_trim or na_trim.startswith(pref_b) or nb_trim.startswith(pref_a)
 
-def _sweep_expired_claims(conn: sqlite3.Connection, scope_id: str, now: float) -> int:
-    return int(conn.execute("UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE scope_id=? AND expires_ts<=? AND holder_session!=''", (scope_id, now)).rowcount or 0)
+def _sweep_expired_claims(conn: sqlite3.Connection, scope_id: str | None = None, now: float | None = None) -> int:
+    ts = _now() if now is None else float(now)
+    if scope_id:
+        return int(conn.execute("UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE scope_id=? AND expires_ts<=? AND holder_session!=''", (scope_id, ts)).rowcount or 0)
+    return int(conn.execute("UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE expires_ts<=? AND holder_session!=''", (ts,)).rowcount or 0)
+
+def sweep_expired_claims(conn: sqlite3.Connection, scope_id: str | None = None, now: float | None = None) -> int:
+    """Atomically release expired claim leases and bump lease_gen under BEGIN IMMEDIATE."""
+    return int(_run_immediate(conn, lambda: _sweep_expired_claims(conn, scope_id, now)))
+
+def _session_race_ro_map(conn: sqlite3.Connection, scope_id: str) -> dict[str, tuple[str, bool]]:
+    out: dict[str, tuple[str, bool]] = {}
+    ro_by_sess: dict[str, bool] = {}
+    for m in roster_list(conn, scope_id):
+        rp = str(m.get("role_profile") or "")
+        is_ro = not _policies.resolve_role_profile(rp).allow_write_by_default
+        for key in (m.get("child_session"), m.get("tip_session_id")):
+            if key:
+                ro_by_sess[str(key)] = is_ro
+    for st in step_list(conn, scope_id):
+        rg = str(st.get("race_group") or "").strip()
+        if not rg:
+            continue
+        rp = str(st.get("role_profile") or "")
+        pkt = _parse_meta(st.get("work_packet_json"))
+        is_ro = bool(pkt.get("read_only")) or (not _policies.resolve_role_profile(rp).allow_write_by_default)
+        for key in (st.get("child_session"), f"step:{int(st['step_id'])}"):
+            if key:
+                sk = str(key)
+                out[sk] = (rg, is_ro or ro_by_sess.get(sk, False))
+    return out
 
 def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: str, paths: list[str]) -> list[dict[str, Any]]:
-    """Detect conflicts across normalized paths and directory containment; bumps lease_gen on sweep."""
+    """Read-only prefix/containment conflict check across active claims (zero WAL write locks)."""
     wanted = [normalize_claim_item(p) for p in (paths or []) if normalize_claim_item(p)]
     if not wanted or not session_id:
         return []
     now = _now()
-    try:
-        _run_immediate(conn, lambda: _sweep_expired_claims(conn, scope_id, now))
-    except sqlite3.OperationalError:
-        pass
     rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?", (scope_id, now, session_id)).fetchall()
+    if not rows:
+        return []
     labels = {m["child_session"]: (m.get("role_name") or m["child_session"][-8:]) for m in roster_list(conn, scope_id)}
+    rg_map = _session_race_ro_map(conn, scope_id)
+    caller_rg, caller_ro = rg_map.get(session_id, ("", False))
     conflicts, seen = [], set()
     for r in rows:
+        holder_sess = str(r["holder_session"])
+        if caller_rg:
+            holder_rg, holder_ro = rg_map.get(holder_sess, ("", False))
+            if holder_rg == caller_rg and (caller_ro or holder_ro):
+                continue
         held = normalize_claim_item(str(r["item"]))
         for req in wanted:
-            if _paths_overlap(req, held) and (held, str(r["holder_session"])) not in seen:
-                seen.add((held, str(r["holder_session"])))
-                conflicts.append({"item": r["item"], "requested": req, "holder": r["holder_session"], "holder_session": r["holder_session"],
-                                  "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))})
+            if _paths_overlap(req, held) and (held, holder_sess) not in seen:
+                seen.add((held, holder_sess))
+                conflicts.append({"item": r["item"], "requested": req, "holder": holder_sess, "holder_session": holder_sess,
+                                  "holder_label": labels.get(holder_sess, ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))})
     return conflicts
 
 def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL) -> dict[str, Any]:
@@ -2008,8 +2594,8 @@ def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0
         msg_ref = post_msg(conn, scope_id, canon_asked, _resolve_sender_name(conn, scope_id, canon_asked, scope=scope, member=am), "need_decision",
                            question[:MAX_BODY], to_session=msg_to, audience=aud)
         msg_id = int(msg_ref)
-        esc = {"state": "open", "holder": holder, "audience": aud, "asked_by": canon_asked, "question": question[:1000],
-               "tried": (tried or "")[:1000], "msg_id": msg_id, "board_seq": msg_ref.board_seq, "created_ts": now, "updated_ts": now}
+        esc = {"state": "open", "holder": holder, "audience": aud, "asked_by": canon_asked, "question": question[:4000],
+               "tried": (tried or "")[:4000], "msg_id": msg_id, "board_seq": msg_ref.board_seq, "created_ts": now, "updated_ts": now}
         if sid > 0:
             conn.execute("UPDATE steps SET escalation_json=?, status=CASE WHEN status='active' THEN 'waiting' ELSE status END WHERE scope_id=? AND step_id=?",
                          (json.dumps(esc, ensure_ascii=False), scope_id, sid))
@@ -2037,7 +2623,7 @@ def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by
         elif not by_session or by_session not in {x for x in (holder, str(scope.get("owner_session") or ""), root_owner) if x}:
             raise PermissionError(f"escalation on step {step_id} is held by {holder!r}")
         now = _now()
-        esc.update({"state": "resolved", "answer": ans[:2000], "resolved_by": by_session, "resolved_ts": now, "updated_ts": now})
+        esc.update({"state": "resolved", "answer": ans[:8000], "resolved_by": by_session, "resolved_ts": now, "updated_ts": now})
         conn.execute("UPDATE steps SET escalation_json=?, status=CASE WHEN status='waiting' THEN 'active' ELSE status END WHERE scope_id=? AND step_id=?",
                      (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)))
         mid = int(esc.get("msg_id") or 0)
@@ -2053,7 +2639,7 @@ def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by
                      to_session=str(esc.get("asked_by") or step.get("child_session") or "") or None)
         except Exception:
             pass
-        return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "state": "resolved", "answer": ans[:2000], "resolved_by": by_session}
+        return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "state": "resolved", "answer": ans[:8000], "resolved_by": by_session}
     return _run_immediate(conn, _op)
 
 def escalation_resolve_msg(conn: sqlite3.Connection, scope_id: str, msg_id: int, by_session: str, answer: str = "") -> dict[str, Any]:
@@ -2185,7 +2771,7 @@ def roster_try_reserve_spawn(
     """Atomically check open scope, active role_name uniqueness, and budget, reserving a spawning slot."""
     if not placeholder_session:
         raise ValueError("placeholder_session is required")
-    clean_name = (role_name or "").strip()[:80]
+    clean_name = (role_name or "").strip()[:128]
     prof = (role_profile or "coder").strip().lower()
     paths_s = _to_json(list(allowed_paths) if isinstance(allowed_paths, (list, tuple, set)) else (allowed_paths or []), "[]")
     def _op() -> tuple[bool, dict[str, Any] | None, str]:
@@ -2309,7 +2895,7 @@ def roster_upsert(
             " tip_session_id=CASE WHEN ?='' THEN roster.tip_session_id ELSE excluded.tip_session_id END,"
             " allowed_paths_json=CASE WHEN excluded.allowed_paths_json IN ('','[]') THEN roster.allowed_paths_json ELSE excluded.allowed_paths_json END,"
             " root_parent_session_id=CASE WHEN roster.root_parent_session_id='' THEN excluded.root_parent_session_id ELSE roster.root_parent_session_id END",
-            (scope_id, canon, subagent_id, (role_name or "").strip()[:80], (role_profile or "coder").strip().lower(),
+            (scope_id, canon, subagent_id, (role_name or "").strip()[:128], (role_profile or "coder").strip().lower(),
              parent_session or "", model or "", provider or "", worktree_path or "", 1 if ephemeral else 0, st, stored_ch, now, now,
              goal or "", context or "", ts_json, endpoint or "", tip, ap_json, root_parent_session_id or "", pid, tip_session_id or ""),
         )
@@ -2719,35 +3305,79 @@ def resolve_member(conn: sqlite3.Connection, scope_id: str, ref: str) -> dict[st
             return hits[0]
     return None
 
-def artifact_add(conn: sqlite3.Connection, scope_id: str, producer_session: str, name: str, type_value: str = "delta",
-                 body: str = "", meta: Any = None, step_id: int = 0, attempt: int = 1, git_tree_sha: str = "") -> dict[str, Any]:
-    clean_name, tv = (name or "").strip()[:80], (type_value or "delta").strip().lower()
+def artifact_add(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    producer_session: str,
+    name: str,
+    type_value: str = "delta",
+    body: str = "",
+    meta: Any = None,
+    step_id: int = 0,
+    attempt: int = 1,
+    git_tree_sha: str = "",
+    *,
+    mime_type: str = "",
+    byte_size: int = 0,
+    sha256: str = "",
+    uri: str = "",
+    message_id: int = 0,
+) -> dict[str, Any]:
+    clean_name, tv = (name or "").strip()[:128], (type_value or "delta").strip().lower()
     if not producer_session or not clean_name or tv not in ARTIFACT_TYPES or len(body or "") > MAX_ARTIFACT_BODY:
         raise ValueError("invalid artifact parameters")
     att, sid, meta_s = max(1, int(attempt or 1)), int(step_id or 0), _to_json(meta, "{}")
+    mime_s = (mime_type or "").strip()[:128]
+    sha_s = (sha256 or "").strip().lower()[:128]
+    uri_s = (uri or "").strip()[:512]
+    bsize = max(0, int(byte_size or 0)) or len((body or "").encode("utf-8", errors="replace"))
+    msg_int = max(0, int(message_id or 0))
+    tree_s = (git_tree_sha or "").strip()
     def _op() -> dict[str, Any]:
         now = _now()
-        row = conn.execute("SELECT id FROM artifacts WHERE scope_id=? AND producer_session=? AND step_id=? AND name=? AND attempt=?", (scope_id, producer_session, sid, clean_name, att)).fetchone()
-        replaced = row is not None
-        if row is not None:
+        row = conn.execute(
+            "SELECT id, COALESCE(version, 1) AS version FROM artifacts"
+            " WHERE scope_id=? AND producer_session=? AND step_id=? AND name=? AND attempt=?"
+            " ORDER BY COALESCE(version, 1) DESC, id DESC LIMIT 1",
+            (scope_id, producer_session, sid, clean_name, att),
+        ).fetchone()
+        next_ver = (int(row["version"] or 1) + 1) if row is not None else 1
+        replaced = False
+        try:
+            art_id = int(conn.execute(
+                "INSERT INTO artifacts(scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts,"
+                " mime_type, byte_size, sha256, uri, message_id, version)"
+                " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (scope_id, sid, att, clean_name, tv, body or "", meta_s, tree_s, producer_session, now,
+                 mime_s, bsize, sha_s, uri_s, msg_int, next_ver),
+            ).lastrowid or 0)
+        except sqlite3.IntegrityError:
+            if row is None:
+                raise
             art_id = int(row["id"])
-            conn.execute("UPDATE artifacts SET type=?, body=?, meta_json=?, git_tree_sha=?, created_ts=? WHERE id=?", (tv, body or "", meta_s, (git_tree_sha or "").strip(), now, art_id))
-        else:
-            art_id = int(conn.execute("INSERT INTO artifacts(scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                      (scope_id, sid, att, clean_name, tv, body or "", meta_s, (git_tree_sha or "").strip(), producer_session, now)).lastrowid or 0)
-        return {"id": art_id, "name": clean_name, "type": tv, "step_id": sid, "attempt": att, "replaced": replaced}
+            replaced = True
+            conn.execute(
+                "UPDATE artifacts SET type=?, body=?, meta_json=?, git_tree_sha=?, created_ts=?,"
+                " mime_type=?, byte_size=?, sha256=?, uri=?, message_id=?, version=? WHERE id=?",
+                (tv, body or "", meta_s, tree_s, now, mime_s, bsize, sha_s, uri_s, msg_int, next_ver, art_id),
+            )
+        return {
+            "id": art_id, "name": clean_name, "type": tv, "step_id": sid, "attempt": att,
+            "version": next_ver, "replaced": replaced, "mime_type": mime_s, "byte_size": bsize,
+            "sha256": sha_s, "uri": uri_s, "message_id": msg_int,
+        }
     return _run_immediate(conn, _op)
 
 def artifact_list(conn: sqlite3.Connection, scope_id: str, *, step_id: int | None = None,
-                  attempt: int | None = None, type_value: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+                  attempt: int | None = None, type_value: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
     sql, params = "SELECT * FROM artifacts WHERE scope_id=?", [scope_id]
     for col, val in (("step_id", int(step_id) if step_id is not None else None), ("attempt", int(attempt) if attempt is not None else None), ("type", type_value)):
         if val is not None and val != "":
             sql, params = sql + f" AND {col}=?", [*params, val]
-    return [dict(r) for r in conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, max(1, int(limit)))).fetchall()]
+    return [dict(r) for r in conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, max(1, int(limit or 200)))).fetchall()]
 
 def artifact_get(conn: sqlite3.Connection, scope_id: str, name: str, step_id: int = 0, attempt: int | None = None) -> dict[str, Any] | None:
     sql = "SELECT * FROM artifacts WHERE scope_id=? AND step_id=? AND name=?" + (" AND attempt=?" if attempt is not None else "")
     params: list[Any] = [scope_id, int(step_id or 0), (name or "").strip()] + ([int(attempt)] if attempt is not None else [])
-    row = conn.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone()
+    row = conn.execute(sql + " ORDER BY COALESCE(version, 1) DESC, id DESC LIMIT 1", params).fetchone()
     return dict(row) if row else None

@@ -20,6 +20,47 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { deflateSync } from 'node:zlib'
+
+function crc32(buf) {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i]
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type, data) {
+  const tBuf = Buffer.from(type, 'ascii')
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(data.length, 0)
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(Buffer.concat([tBuf, data])), 0)
+  return Buffer.concat([len, tBuf, data, crc])
+}
+
+function makeSamplePngBase64(w = 48, h = 48) {
+  const raw = Buffer.alloc((w * 4 + 1) * h)
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * (w * 4 + 1)
+    raw[rowOff] = 0
+    for (let x = 0; x < w; x++) {
+      const px = rowOff + 1 + x * 4
+      raw[px] = Math.round((x / w) * 180 + 40)
+      raw[px + 1] = Math.round((y / h) * 160 + 60)
+      raw[px + 2] = 220
+      raw[px + 3] = 255
+    }
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(w, 0)
+  ihdr.writeUInt32BE(h, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]).toString('base64')
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_PLUGIN = resolve(HERE, '..', 'plugin.js')
@@ -270,7 +311,21 @@ const testState = {
   stateData: null,
   telemetryData: { ok: true, totals: { tool_calls: 0, proc: 0, cost_usd: 0, cacheHitRate: 0 }, members: [] },
   transcriptByMember: {},
-  openedSessions: []
+  attachmentsByKey: {},
+  artifactsByKey: {},
+  openedSessions: [],
+  sayCalls: [],
+  restCalls: [],
+  revokedUrls: []
+}
+
+if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function' && !URL.__hswSpyInstalled) {
+  const origRevoke = URL.revokeObjectURL.bind(URL)
+  URL.revokeObjectURL = url => {
+    testState.revokedUrls.push(String(url || ''))
+    return origRevoke(url)
+  }
+  URL.__hswSpyInstalled = true
 }
 
 const ctx = {
@@ -298,9 +353,35 @@ const ctx = {
       if (wsListener === onMsg) wsListener = null
     }
   },
-  rest: async url => {
+  rest: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET'
+    let parsedBody = opts ? opts.body : undefined
+    if (typeof parsedBody === 'string') {
+      try {
+        parsedBody = JSON.parse(parsedBody)
+      } catch {
+        /* keep string */
+      }
+    }
+    testState.restCalls.push({ url, method, body: parsedBody ?? null })
+    if (url.startsWith('/say')) {
+      testState.sayCalls.push(parsedBody || {})
+      return { ok: true, seq: 900 + testState.sayCalls.length, action: (parsedBody && parsedBody.action) || 'say' }
+    }
+    if (url.startsWith('/attachment')) {
+      const m = url.match(/[?&]sha256=([^&]+)/)
+      const sha = m ? decodeURIComponent(m[1]) : ''
+      const hit = testState.attachmentsByKey[sha]
+      return hit ? { ...hit } : { ok: false, error: 'attachment_not_found' }
+    }
+    if (url.startsWith('/artifact')) {
+      const m = url.match(/[?&]id=([^&]+)/)
+      const aid = m ? decodeURIComponent(m[1]) : ''
+      const hit = testState.artifactsByKey[aid]
+      return hit ? { ...hit } : { ok: false, error: 'artifact_not_found' }
+    }
     if (url.startsWith('/state')) {
-      return testState.stateData || { ok: false, error: 'none' }
+      return testState.stateData ? { ...testState.stateData } : { ok: false, error: 'none' }
     }
     if (url.startsWith('/telemetry')) {
       return testState.telemetryData
@@ -330,6 +411,9 @@ const root = createRoot(document.getElementById('mount-top'))
 
 window.__HSW_TEST = {
   openedSessions: testState.openedSessions,
+  sayCalls: testState.sayCalls,
+  restCalls: testState.restCalls,
+  revokedUrls: testState.revokedUrls,
   mount(initialState, initialTelemetry, initialTranscripts = {}) {
     testState.stateData = initialState
     if (initialTelemetry) testState.telemetryData = initialTelemetry
@@ -348,6 +432,17 @@ window.__HSW_TEST = {
     if (nextTranscripts !== undefined) {
       testState.transcriptByMember = nextTranscripts
     }
+  },
+  setAttachment(sha, data) {
+    testState.attachmentsByKey[sha] = data
+  },
+  setArtifact(id, data) {
+    testState.artifactsByKey[String(id)] = data
+  },
+  resetSpies() {
+    testState.sayCalls.length = 0
+    testState.restCalls.length = 0
+    testState.revokedUrls.length = 0
   },
   pushWs(msg) {
     if (msg && msg.type === 'hello' && msg.state) {
@@ -1720,6 +1815,611 @@ try {
   assertCheck(
     'LaneDetail preserves settled stream text without blank blink',
     settledText.includes('All narrowphase solver assertions passed.')
+  )
+
+  // ── SUITE 5: v10.0.0 Bug #1 Fixed (Commentary, Draft Hoist Guard, Dup Preview, Docked Footer) ──
+  const nowV10 = Math.floor(Date.now() / 1000)
+  const s5State = structuredClone(makeStressState())
+  s5State.board_head_seq = 100
+  s5State.live_rev = 100
+  s5State.rev = 'r100'
+  s5State.slice_revs = { overview: 100, members: 100, board: 100, graph: 100, activity: 100 }
+  const solverV10Member = {
+    session: 's-live-v10',
+    child: 'solver-v10',
+    scope_id: 'sc-root',
+    scope_label: 'Primary',
+    name: 'solver-v10',
+    role: 'solver-v10',
+    kind: 'coder',
+    role_profile: 'coder',
+    avatar_role: 'coder',
+    group: 'team',
+    state: 'active',
+    display_state: 'working',
+    triage_tier: 'active',
+    activity_bins: [1, 3, 2, 5, 4, 6],
+    objective: 'Verify collision solver and fix stability regressions.',
+    model: 'gemini-4-hydrogen',
+    wake_count: 3,
+    tasks_done: 1,
+    tasks_total: 2,
+    telemetry: { tool_calls: 24, proc: 18400 },
+    live_stream: {
+      phase: 'thinking',
+      thinking_text: 'Checking boundary tolerances across solver substeps before responding...',
+      assistant_draft: 'STALE_EARLIER_ROUND_DRAFT_SHOULD_NOT_HOIST',
+      active_tools: [
+        { tool_call_id: 'tc_v10_run', tool_name: 'terminal', label: 'git diff --stat', args_preview: 'git diff --stat', started_ts: nowV10 - 5 }
+      ],
+      updated_ts: nowV10
+    }
+  }
+  s5State.members = [solverV10Member, ...s5State.members]
+  const longFillerItems = []
+  for (let i = 1; i <= 8; i++) {
+    longFillerItems.push({
+      id: 10 + i * 2,
+      role: 'user',
+      content: `Check narrowphase invariant shard #${i} across 128 substeps and report bounds.`,
+      ts: nowV10 - 200 + i * 10
+    })
+    longFillerItems.push({
+      id: 11 + i * 2,
+      role: 'assistant',
+      is_commentary: true,
+      tool_calls: [{ id: `tc_fill_${i}`, name: 'read_file', arguments: { path: `src/shard_${i}.rs` } }],
+      tool_call_labels: { [`tc_fill_${i}`]: [{ emoji: '📄', text: `Read shard_${i}.rs`, kind: 'read' }] },
+      content: `Inspecting shard_${i}.rs tolerance boundaries and clamp invariants now.`,
+      ts: nowV10 - 195 + i * 10
+    })
+    longFillerItems.push({
+      id: 100 + i,
+      role: 'tool',
+      tool_call_id: `tc_fill_${i}`,
+      tool_name: 'read_file',
+      content: `shard_${i} verified OK`,
+      ts: nowV10 - 194 + i * 10
+    })
+  }
+  const s5Transcript = {
+    ok: true,
+    name: 'solver-v10',
+    head: 40,
+    items: [
+      { id: 1, role: 'user', content: 'Verify collision solver and confirm zero regressions.', ts: nowV10 - 300 },
+      {
+        id: 2,
+        role: 'assistant',
+        is_commentary: true,
+        tool_calls: [{ id: 'tc_c1', name: 'terminal', arguments: { command: 'cargo test --workspace' } }],
+        tool_call_labels: {
+          tc_c1: [{ emoji: '⚡', text: 'cargo test --workspace', preview: 'cargo test --workspace', kind: 'exec' }]
+        },
+        content: 'COMM_STEP_NOTE Running full workspace test battery first.',
+        ts: nowV10 - 290
+      },
+      { id: 3, role: 'tool', tool_call_id: 'tc_c1', tool_name: 'terminal', content: '42 passed in 0.8s', ts: nowV10 - 289 },
+      ...longFillerItems,
+      {
+        id: 200,
+        role: 'assistant',
+        is_commentary: false,
+        content: 'FINAL_SOLVER_PROSE All narrowphase solver invariants passed cleanly with zero drift.',
+        ts: nowV10 - 12
+      }
+    ]
+  }
+  const s5TxMap = { ...makeStressTranscripts(), 's-live-v10': s5Transcript }
+  await page.evaluate(
+    ({ st, tx }) => {
+      window.__HSW_TEST.setWidth(1024)
+      window.__HSW_TEST.setScenario(st, undefined, tx)
+      window.__HSW_TEST.pushWs({ type: 'hello', state: st })
+    },
+    { st: s5State, tx: s5TxMap }
+  )
+  await page.getByRole('tab', { name: /Members/i }).click()
+  await page.waitForSelector('.hsw-member-card')
+  await page.locator('.hsw-member-card', { hasText: '@solver-v10' }).first().click()
+  await page.waitForSelector('.hsw-lane-body')
+  await page.waitForSelector('.hsw-turn-prose')
+  await page.waitForTimeout(120)
+
+  const s5Checks = await page.evaluate(() => {
+    const drawer = document.querySelector('.hsw-drawer')
+    const txt = drawer ? drawer.innerText : ''
+    const commentary = drawer ? drawer.querySelectorAll('.hsw-commentary') : []
+    const firstHead = commentary[0] ? commentary[0].querySelector('.hsw-commentary-head') : null
+    const cargoMatches = (txt.match(/cargo test --workspace/g) || []).length
+    const diffMatches = (txt.match(/git diff --stat/g) || []).length
+    return {
+      commentaryCount: commentary.length,
+      firstCollapsed: firstHead ? firstHead.getAttribute('aria-expanded') === 'false' : false,
+      bodyHiddenInitially: document.querySelectorAll('.hsw-commentary-body').length === 0,
+      hasFinalProse: Boolean(drawer && drawer.querySelector('.hsw-turn-prose') && txt.includes('FINAL_SOLVER_PROSE')),
+      hasThinking: Boolean(drawer && drawer.querySelector('.hsw-thinking-block') && txt.includes('Checking boundary tolerances')),
+      noStaleDraft: !txt.includes('STALE_EARLIER_ROUND_DRAFT_SHOULD_NOT_HOIST'),
+      cargoMatches,
+      diffMatches
+    }
+  })
+  assertCheck(
+    'v10 Bug #1: Commentary collapsed by default while final prose renders full, stale draft suppressed & dup preview deduped',
+    s5Checks.commentaryCount >= 1 &&
+      s5Checks.firstCollapsed &&
+      s5Checks.bodyHiddenInitially &&
+      s5Checks.hasFinalProse &&
+      s5Checks.hasThinking &&
+      s5Checks.noStaleDraft &&
+      s5Checks.cargoMatches === 1 &&
+      s5Checks.diffMatches === 1,
+    JSON.stringify(s5Checks)
+  )
+
+  // Click commentary header -> expands .hsw-commentary-body cleanly
+  await page.locator('.hsw-commentary-head').first().click()
+  await page.waitForSelector('.hsw-commentary-body')
+  const expandedCommText = await page.locator('.hsw-commentary-body').first().innerText()
+  assertCheck(
+    'v10 Bug #1: Clicking collapsed TurnCommentaryCard expands full intermediate commentary text',
+    expandedCommText.includes('COMM_STEP_NOTE')
+  )
+
+  // Scroll up in .hsw-lane-body -> docked .hsw-lane-footer (.hsw-jump-latest) mounts with zero overlap
+  const scrollMetrics = await page.evaluate(() => {
+    const body = document.querySelector('.hsw-lane-body')
+    if (!body) return null
+    const canScroll = body.scrollHeight > body.clientHeight + 20
+    body.scrollTop = 0
+    body.dispatchEvent(new Event('scroll'))
+    return { canScroll, scrollHeight: body.scrollHeight, clientHeight: body.clientHeight }
+  })
+  await page.waitForSelector('.hsw-lane-footer .hsw-jump-latest', { timeout: 3000 })
+  await page.waitForTimeout(80)
+  const footerOverlap = await page.evaluate(() => {
+    const wrap = document.querySelector('.hsw-lane-scroll-wrap')
+    const footer = document.querySelector('.hsw-lane-footer')
+    const jump = document.querySelector('.hsw-jump-latest')
+    if (!wrap || !footer || !jump) return { ok: false, reason: 'missing_el' }
+    const wr = wrap.getBoundingClientRect()
+    const fr = footer.getBoundingClientRect()
+    const jr = jump.getBoundingClientRect()
+    return {
+      ok: fr.top >= wr.bottom - 1 && jr.top >= wr.bottom - 1 && fr.height > 0,
+      wrapBottom: Math.round(wr.bottom),
+      footerTop: Math.round(fr.top),
+      jumpTop: Math.round(jr.top)
+    }
+  })
+  assertCheck(
+    'v10 Bug #1: Docked .hsw-lane-footer renders Jump to latest with ZERO overlap against .hsw-lane-scroll-wrap',
+    Boolean(scrollMetrics && scrollMetrics.canScroll && footerOverlap.ok),
+    JSON.stringify({ scrollMetrics, footerOverlap })
+  )
+  if (screenshotsDir) {
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v10_live_session_fixed.png') })
+  }
+  // Clicking Jump to latest scrolls cleanly back to bottom and hides docked footer
+  await page.locator('.hsw-jump-latest').click()
+  await page.waitForTimeout(160)
+
+  // Verify isPersistedTailDup during active tool_running with matching draft
+  const s5DupState = structuredClone(s5State)
+  s5DupState.board_head_seq = 101
+  s5DupState.live_rev = 101
+  s5DupState.rev = 'r101'
+  s5DupState.slice_revs.members = 101
+  s5DupState.members[0].live_stream = {
+    phase: 'tool_running',
+    thinking_text: '',
+    assistant_draft: 'FINAL_SOLVER_PROSE All narrowphase solver invariants passed cleanly with zero drift.',
+    active_tools: [{ tool_call_id: 'tc_dup_live', tool_name: 'terminal', label: 'Verify checksums', started_ts: nowV10 }],
+    updated_ts: nowV10
+  }
+  await page.evaluate(st => {
+    window.__HSW_TEST.setScenario(st)
+    window.__HSW_TEST.pushWs({
+      type: 'patch',
+      rev: st.rev,
+      live_rev: st.live_rev,
+      slice_revs: st.slice_revs,
+      data: { board_head_seq: st.board_head_seq, members: st.members, slice_revs: st.slice_revs }
+    })
+  }, s5DupState)
+  await page.waitForTimeout(100)
+  const dupCount = await page.evaluate(() => {
+    const txt = document.querySelector('.hsw-drawer')?.innerText || ''
+    return (txt.match(/FINAL_SOLVER_PROSE/g) || []).length
+  })
+  assertCheck('v10 Bug #1: isPersistedTailDup dedups matching live draft during active tool_running', dupCount === 1, `dupCount=${dupCount}`)
+
+  // ── SUITE 6: Multi-Modal Attachments, Lightbox Esc/Revoke, Show all(14/22), Approve & Unit Controls ──
+  const samplePngB64 = makeSamplePngBase64(48, 48)
+  const s6State = structuredClone(makeStressState())
+  s6State.board_head_seq = 200
+  s6State.live_rev = 200
+  s6State.rev = 'r200'
+  s6State.slice_revs = { overview: 200, members: 200, board: 200, graph: 200, activity: 200 }
+  s6State.awaiting = {
+    needs_you: true,
+    steps: 1,
+    escalations: 1,
+    total: 1,
+    human_escalations: [],
+    escalations_resolved: [
+      { seq: 99, scope_id: 'sc-root', sender_label: 'primary', audience: 'human', resolved: false, summary: 'Approve shard router rollout & diff?' }
+    ],
+    internal_escalations: []
+  }
+  const delivs14 = []
+  for (let d = 1; d <= 14; d++) {
+    delivs14.push({
+      id: 500 + d,
+      name: `deliverable-${d}.png`,
+      type: 'delta',
+      mime: 'image/png',
+      bytes: 1024 + d,
+      producer_label: 'physics-solver',
+      scope_id: 'sc-root',
+      step_id: 10,
+      sha256: `sha_deliv_${d}`
+    })
+  }
+  const ev22 = []
+  for (let e = 1; e <= 22; e++) {
+    ev22.push({
+      id: 700 + e,
+      name: `evidence-${e}.log`,
+      type: 'evidence',
+      mime: 'text/plain',
+      bytes: 256,
+      producer_label: 'physics-solver',
+      scope_id: 'sc-root',
+      step_id: 10
+    })
+  }
+  s6State.overview.workstreams[0] = {
+    id: 'ws-phys',
+    title: 'Shard Router & Solver Verification',
+    state: 'active',
+    done: 2,
+    total: 4,
+    scope_id: 'sc-root',
+    step_ids: [10],
+    deliverables_count: 14,
+    raw_evidence_count: 22,
+    telemetry: { tool_calls: 120, tokens: 42000 },
+    members: [
+      { session: 's-coord', name: 'coordinator', role: 'coordinator', state: 'working' },
+      { session: 's-phy', name: 'physics-solver', role: 'coder', state: 'working' }
+    ]
+  }
+  s6State.overview.claims_summary = { active: [], deliverables: delivs14, raw_evidence_count: 22 }
+  s6State.artifacts = [...delivs14, ...ev22]
+  s6State.messages = [
+    {
+      seq: 98,
+      scope_id: 'sc-root',
+      scope_label: 'Primary',
+      sender: 'physics-solver',
+      sender_session: 's-phy',
+      sender_label: 'physics-solver',
+      to_session: 's-coord',
+      to_label: 'coordinator',
+      kind: 'result',
+      channel: 'main',
+      ts: nowV10 - 30,
+      body: 'Patched shard router.\n\n```diff\n@@ -10,2 +10,2 @@\n-old_route()\n+new_route()\n```\n',
+      attachments: [
+        { sha256: 'sha_png_v10', name: 'proof.png', mime: 'image/png', bytes: 2048, caption: 'Rendered UI proof' },
+        { sha256: 'sha_svg_v10', name: 'diagram.svg', mime: 'image/svg+xml', bytes: 640 },
+        { sha256: 'sha_diff_v10', name: 'router.diff', mime: 'text/x-diff', bytes: 512, text: 'diff --git a/router.py b/router.py\n@@ -1 +1 @@\n-old_route()\n+new_route()' }
+      ]
+    },
+    ...(s6State.messages || [])
+  ]
+  await page.evaluate(
+    ({ st, pngB64 }) => {
+      window.__HSW_TEST.resetSpies()
+      window.__HSW_TEST.setWidth(1024)
+      window.__HSW_TEST.setAttachment('sha_png_v10', { ok: true, name: 'proof.png', mime: 'image/png', data_b64: pngB64 })
+      for (let d = 1; d <= 14; d++) {
+        window.__HSW_TEST.setAttachment(`sha_deliv_${d}`, { ok: true, name: `deliverable-${d}.png`, mime: 'image/png', data_b64: pngB64 })
+      }
+      window.__HSW_TEST.setAttachment('sha_svg_v10', { ok: true, name: 'diagram.svg', mime: 'text/plain', text: '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>' })
+      window.__HSW_TEST.setAttachment('sha_diff_v10', { ok: true, name: 'router.diff', mime: 'text/x-diff', text: 'diff --git a/router.py b/router.py\n@@ -1 +1 @@\n-old_route()\n+new_route()' })
+      window.__HSW_TEST.setScenario(st)
+      window.__HSW_TEST.pushWs({ type: 'hello', state: st })
+    },
+    { st: s6State, pngB64: samplePngB64 }
+  )
+
+  // Overview: Approve Decision Card + WorkstreamDetail Show all (14) / (22)
+  await page.getByRole('tab', { name: /Overview/i }).click()
+  await page.waitForSelector('.hsw-esc-card .hsw-esc-btn.is-approve')
+  await page.locator('.hsw-esc-btn.is-approve').first().click()
+  await page.waitForTimeout(80)
+  const approveState = await page.evaluate(() => {
+    const btn = document.querySelector('.hsw-esc-btn.is-approve')
+    const calls = window.__HSW_TEST.sayCalls
+    return {
+      btnText: btn ? btn.innerText.trim() : '',
+      btnDisabled: btn ? btn.disabled : false,
+      hasDoneClass: Boolean(btn && btn.classList.contains('is-done')),
+      sentApprove: calls.some(c => Number(c.reply_to_seq) === 99 && c.action === 'say')
+    }
+  })
+  assertCheck(
+    'v10 NeedsYou Decision Card Approve sends POST /say (reply_to_seq=99) & flips to Approved',
+    approveState.sentApprove && approveState.btnDisabled && approveState.hasDoneClass && approveState.btnText.includes('Approved'),
+    JSON.stringify(approveState)
+  )
+
+  await page.locator('.hsw-ws-card').first().click()
+  await page.waitForSelector('.hsw-drill-head')
+  const showAll14Btn = page.getByRole('button', { name: /Show all \(14\)/i })
+  assertCheck('v10 WorkstreamDetail renders Show all (14) deliverables toggle', (await showAll14Btn.count()) === 1)
+  await showAll14Btn.click()
+  await page.waitForTimeout(60)
+  const evToggleBtn = page.locator('.hsw-evidence-collapse .hsw-accordion-btn')
+  await evToggleBtn.click()
+  await page.waitForTimeout(60)
+  const showAll22Btn = page.locator('.hsw-evidence-collapse').getByRole('button', { name: /Show all \(22\)/i })
+  assertCheck('v10 WorkstreamDetail renders Show all (22) raw evidence toggle', (await showAll22Btn.count()) === 1)
+  await showAll22Btn.click()
+  await page.waitForTimeout(50)
+  await page.locator('.hsw-drill-head .hsw-back-btn').click()
+  await page.waitForSelector('.hsw-ws-card')
+
+  // Board: PNG blob: image, inert SVG FileChip (no <img>), InlineDiffBlock, FilePreviewDrawer, MediaLightbox + Escape + revokeObjectURL
+  await page.getByRole('tab', { name: /Board/i }).click()
+  await page.waitForSelector('.hsw-board-card .hsw-diff-block')
+  await page.waitForSelector('.hsw-attach-thumb img[src^="blob:"]')
+  await page.waitForTimeout(80)
+
+  const boardMediaCheck = await page.evaluate(() => {
+    const thumbImgs = [...document.querySelectorAll('.hsw-attach-thumb img')]
+    const chipImgs = document.querySelectorAll('.hsw-file-chip img')
+    const svgChips = [...document.querySelectorAll('.hsw-file-chip')].filter(el => (el.innerText || '').includes('diagram.svg'))
+    const diffLinesAdd = document.querySelectorAll('.hsw-board-card .hsw-diff-line.is-add').length
+    const diffLinesDel = document.querySelectorAll('.hsw-board-card .hsw-diff-line.is-del').length
+    return {
+      pngLoaded: thumbImgs.length === 1 && thumbImgs[0].src.startsWith('blob:') && thumbImgs[0].complete && thumbImgs[0].naturalWidth === 48,
+      svgChipCount: svgChips.length,
+      zeroChipImgs: chipImgs.length === 0,
+      hasDiffLines: diffLinesAdd > 0 && diffLinesDel > 0
+    }
+  })
+  const boardIssues = await measureOverflow(['.hsw-board-card', '.hsw-diff-block', '.hsw-attach-strip', '.hsw-file-chip'])
+  assertCheck(
+    'v10 Board renders InlineDiffBlock, valid 48x48 PNG blob thumb, inert SVG FileChip (0 <img>), zero overflow',
+    boardMediaCheck.pngLoaded && boardMediaCheck.svgChipCount === 1 && boardMediaCheck.zeroChipImgs && boardMediaCheck.hasDiffLines && boardIssues.length === 0,
+    JSON.stringify({ boardMediaCheck, boardIssues })
+  )
+
+  // Open .diff FilePreviewDrawer
+  await page.locator('.hsw-file-chip.is-diff').first().click()
+  await page.waitForSelector('.hsw-file-preview .hsw-diff-block')
+  const previewDiffText = await page.locator('.hsw-file-preview').innerText()
+  assertCheck('v10 FileChip opens FilePreviewDrawer with unified InlineDiffBlock', previewDiffText.includes('new_route()'))
+  await page.locator('.hsw-file-preview .hsw-copy-fallback').last().click()
+  await page.waitForSelector('.hsw-file-preview', { state: 'detached' })
+
+  // Open MediaLightbox -> inspect blob image -> screenshot -> Escape closes ONLY Lightbox -> revokeObjectURL fires
+  const revokedBeforeEsc = await page.evaluate(() => window.__HSW_TEST.revokedUrls.length)
+  await page.locator('.hsw-attach-thumb').first().click()
+  await page.waitForSelector('.hsw-lightbox[role="dialog"] .hsw-lightbox-img[src^="blob:"]')
+  await page.waitForTimeout(80)
+  const lightboxDims = await page.evaluate(() => {
+    const img = document.querySelector('.hsw-lightbox-img')
+    return { ok: Boolean(img && img.src.startsWith('blob:') && img.complete && img.naturalWidth === 48) }
+  })
+  assertCheck('v10 MediaLightbox opens on thumb click with decoded blob image', lightboxDims.ok, JSON.stringify(lightboxDims))
+  if (screenshotsDir) {
+    await page.screenshot({ path: join(screenshotsDir, 'v10_board_attachments_lightbox.png') })
+  }
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('.hsw-lightbox', { state: 'detached' })
+  await page.waitForTimeout(100)
+  const afterEscState = await page.evaluate(before => ({
+    panelStillOpen: document.querySelectorAll('.hsw-panel').length === 1,
+    lightboxGone: document.querySelectorAll('.hsw-lightbox').length === 0,
+    revokedDelta: window.__HSW_TEST.revokedUrls.length - before
+  }), revokedBeforeEsc)
+  assertCheck(
+    'v10 Escape closes ONLY MediaLightbox (Panel remains open) and revokes blob URL via URL.revokeObjectURL',
+    afterEscState.panelStillOpen && afterEscState.lightboxGone && afterEscState.revokedDelta >= 1,
+    JSON.stringify(afterEscState)
+  )
+
+  // Unit Controls (Nudge / Pause / Resume)
+  await page.evaluate(() => window.__HSW_TEST.resetSpies())
+  await page.getByRole('tab', { name: /Members/i }).click()
+  await page.waitForSelector('.hsw-member-card')
+  await page.locator('.hsw-member-card', { hasText: '@physics-solver' }).first().click()
+  await page.waitForSelector('.hsw-unit-controls')
+  await page.locator('.hsw-unit-btn', { hasText: /^Nudge$/i }).click()
+  await page.locator('.hsw-unit-btn', { hasText: /^Pause$/i }).click()
+  await page.waitForTimeout(80)
+  const s6PausedState = structuredClone(s6State)
+  s6PausedState.board_head_seq = 201
+  s6PausedState.live_rev = 201
+  s6PausedState.rev = 'r201'
+  s6PausedState.slice_revs.members = 201
+  s6PausedState.members = s6PausedState.members.map(m =>
+    m.session === 's-phy' ? { ...m, state: 'paused', display_state: 'paused' } : m
+  )
+  await page.evaluate(st => {
+    window.__HSW_TEST.setScenario(st)
+    window.__HSW_TEST.pushWs({
+      type: 'patch',
+      rev: st.rev,
+      live_rev: st.live_rev,
+      slice_revs: st.slice_revs,
+      data: { board_head_seq: st.board_head_seq, members: st.members, slice_revs: st.slice_revs }
+    })
+  }, s6PausedState)
+  await page.waitForSelector('.hsw-unit-btn.is-resume')
+  await page.locator('.hsw-unit-btn.is-resume').click()
+  await page.waitForTimeout(80)
+  const unitActions = await page.evaluate(() => window.__HSW_TEST.sayCalls.map(c => c.action))
+  assertCheck(
+    'v10 Unit Controls Nudge/Pause/Resume send POST /say actions cleanly',
+    unitActions.includes('nudge') && unitActions.includes('pause') && unitActions.includes('resume'),
+    JSON.stringify(unitActions)
+  )
+
+  // ── SUITE 7: 16-Agent Cockpit Triage, 280px & 1200px Zero Overflow, 36-Node Graph ──
+  const members16 = []
+  const graphNodes36 = []
+  const graphClusters8 = []
+  let gNum = 1
+  for (let c = 0; c < 8; c++) {
+    const clIds = []
+    const perCluster = c < 4 ? 4 : 5
+    for (let k = 0; k < perCluster; k++) {
+      const idx = gNum++
+      const id = `s-g${idx}`
+      clIds.push(id)
+      graphNodes36.push({
+        id,
+        session: id,
+        label: `shard-${idx}`,
+        role_profile: k === 0 ? 'verifier' : idx % 9 === 0 ? 'breaker' : 'coder',
+        avatar_role: k === 0 ? 'verifier' : idx % 9 === 0 ? 'breaker' : 'coder',
+        cluster_id: `cl-${c}`,
+        state: idx % 3 === 0 ? 'waiting' : 'active',
+        wake_count: (idx % 3) + 1
+      })
+    }
+    graphClusters8.push({ id: `cl-${c}`, title: `Shard ${c + 1}`, member_ids: clIds, state: 'active' })
+  }
+  for (let i = 1; i <= 16; i++) {
+    const tier = i <= 4 ? 'attention' : i <= 10 ? 'active' : 'standby'
+    const stName = i <= 2 ? 'blocked' : i <= 4 ? 'paused' : i <= 10 ? 'active' : 'waiting'
+    members16.push({
+      session: `s-w${i}`,
+      child: `w${i}`,
+      scope_id: `sc-${(i - 1) % 8}`,
+      scope_label: `Shard ${((i - 1) % 8) + 1}`,
+      name: `worker-${i}`,
+      role: `worker-${i}`,
+      kind: i % 4 === 0 ? 'verifier' : i % 5 === 0 ? 'breaker' : 'coder',
+      role_profile: i % 4 === 0 ? 'verifier' : i % 5 === 0 ? 'breaker' : 'coder',
+      avatar_role: i % 4 === 0 ? 'verifier' : i % 5 === 0 ? 'breaker' : 'coder',
+      group: 'team',
+      state: stName,
+      display_state: i <= 2 ? 'blocked' : i <= 4 ? 'paused' : i <= 10 ? 'working' : 'waiting',
+      triage_tier: tier,
+      activity_bins: [1, 4, 2, 6, 3, (i % 5) + 1],
+      objective: `Execute shard ${i} verification pass`,
+      model: 'gemini-4-hydrogen',
+      wake_count: (i % 3) + 1,
+      tasks_done: i % 2,
+      tasks_total: 2,
+      telemetry: { tool_calls: i * 3, proc: i * 1200 }
+    })
+  }
+  members16.push(
+    { session: 's-ret1', child: 'ret1', scope_id: 'sc-0', scope_label: 'Shard 1', name: 'archived-1', kind: 'documenter', role_profile: 'documenter', avatar_role: 'documenter', group: 'retired', state: 'retired', display_state: 'retired', status: 'departed', last_message_preview: 'Done.' },
+    { session: 's-ret2', child: 'ret2', scope_id: 'sc-1', scope_label: 'Shard 2', name: 'archived-2', kind: 'verifier', role_profile: 'verifier', avatar_role: 'verifier', group: 'retired', state: 'retired', display_state: 'retired', status: 'departed', last_message_preview: 'Verified.' }
+  )
+  const s7State = structuredClone(makeStressState())
+  s7State.board_head_seq = 300
+  s7State.live_rev = 300
+  s7State.rev = 'r300'
+  s7State.slice_revs = { overview: 300, members: 300, board: 300, graph: 300, activity: 300 }
+  s7State.counts = { active: 6, members: 18, messages: 42 }
+  s7State.members = members16
+  s7State.graph = {
+    center: { id: 's-coord', session: 's-coord', label: 'coordinator', avatar_role: 'coordinator' },
+    nodes: graphNodes36,
+    edges: [
+      { from_id: 's-g1', to_id: 's-g2', kind: 'steer', count: 3 },
+      { from_id: 's-g5', to_id: 's-g1', kind: 'result', count: 1 }
+    ],
+    dep_edges: [
+      { from_id: 's-g1', to_id: 's-g5', step_id: 301, status: 'pending' },
+      { from_id: 's-g2', to_id: 's-g9', step_id: 302, status: 'pending' }
+    ],
+    clusters: graphClusters8,
+    timeline: [
+      { seq: 110, from_id: 's-g1', from_label: 'shard-1', to_id: 's-g2', to_label: 'shard-2', kind: 'steer', summary: 'Run parity pass', ts: nowV10 }
+    ]
+  }
+  await page.evaluate(st => {
+    window.__HSW_TEST.setWidth(1200)
+    window.__HSW_TEST.setScenario(st)
+    window.__HSW_TEST.pushWs({ type: 'hello', state: st })
+  }, s7State)
+  await page.getByRole('tab', { name: /Members/i }).click()
+  await page.waitForSelector('.hsw-triage-bar')
+  await page.waitForTimeout(100)
+
+  const triageInit = await page.evaluate(() => ({
+    pills: document.querySelectorAll('.hsw-triage-pill').length,
+    compactCards: document.querySelectorAll('.hsw-member-card.is-compact').length,
+    sparklines: document.querySelectorAll('svg.hsw-spark-svg polyline').length
+  }))
+  // Filter interactively across Attention (4) -> Active (6) -> Standby (6) -> Off (16)
+  // Note: when filtered subset <= 8, denseMode flips off intentionally (full rich cards), while All (16 > 8) restores compact mode
+  await page.locator('.hsw-triage-pill', { hasText: /Attention/i }).click()
+  await page.waitForTimeout(40)
+  const cntAtt = await page.locator('.hsw-member-card:not(.is-retired)').count()
+  await page.locator('.hsw-triage-pill', { hasText: /Active/i }).click()
+  await page.waitForTimeout(40)
+  const cntAct = await page.locator('.hsw-member-card:not(.is-retired)').count()
+  await page.locator('.hsw-triage-pill', { hasText: /Standby/i }).click()
+  await page.waitForTimeout(40)
+  const cntStd = await page.locator('.hsw-member-card:not(.is-retired)').count()
+  await page.locator('.hsw-triage-pill', { hasText: /Standby/i }).click()
+  await page.waitForTimeout(40)
+  const cntAll = await page.locator('.hsw-member-card.is-compact').count()
+  assertCheck(
+    'v10 Members 16-agent TriageBar (Attention/Active/Standby), compact cards & sparklines filter accurately',
+    triageInit.pills === 3 &&
+      triageInit.compactCards === 16 &&
+      triageInit.sparklines >= 16 &&
+      cntAtt === 4 &&
+      cntAct === 6 &&
+      cntStd === 6 &&
+      cntAll === 16,
+    JSON.stringify({ triageInit, cntAtt, cntAct, cntStd, cntAll })
+  )
+
+  const issues1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-triage-bar', '.hsw-member-card', '.hsw-drawer'])
+  assertCheck('v10 Overflow [1200px] 16-agent cockpit', issues1200.length === 0, issues1200.slice(0, 3).join('; '))
+  if (screenshotsDir) {
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v10_cockpit_16_agents.png') })
+  }
+
+  await page.evaluate(() => window.__HSW_TEST.setWidth(280))
+  await page.waitForTimeout(90)
+  const issues280 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-triage-bar', '.hsw-member-card'])
+  assertCheck('v10 Overflow [280px] 16-agent triage cockpit', issues280.length === 0, issues280.slice(0, 3).join('; '))
+
+  // Graph 36-node + dep_edges
+  await page.evaluate(() => window.__HSW_TEST.setWidth(1000))
+  await page.getByRole('tab', { name: /Graph/i }).click()
+  await page.waitForSelector('.hsw-hive-svg')
+  await page.waitForTimeout(80)
+  const hive36 = await page.evaluate(() => ({
+    clusters: document.querySelectorAll('.hsw-hex-group:not(.is-center)').length,
+    depLinks: document.querySelectorAll('line.hsw-hex-dep-link').length
+  }))
+  await page.getByRole('button', { name: /Message flow/i }).click()
+  await page.waitForSelector('.hsw-mentions-svg')
+  await page.waitForTimeout(80)
+  const mentions36 = await page.evaluate(() => ({
+    nodes: document.querySelectorAll('.hsw-mnode').length,
+    rings: document.querySelectorAll('.hsw-mentions-ring').length,
+    depEdges: document.querySelectorAll('path.hsw-dep-edge').length
+  }))
+  assertCheck(
+    'v10 Graph renders 36+ nodes dual-ring + dep_edges + 8-cluster Hive dep links',
+    hive36.clusters === 8 && hive36.depLinks >= 1 && mentions36.nodes >= 36 && mentions36.rings >= 2 && mentions36.depEdges >= 2,
+    JSON.stringify({ hive36, mentions36 })
   )
 
   assertCheck('Zero console errors during Chromium verification', consoleErrors.length === 0, consoleErrors.join(' | '))

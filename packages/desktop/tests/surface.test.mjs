@@ -1138,5 +1138,314 @@ check('v8.2.1 num() high-precision formatting renders 3.684M, 14.25K, and 4,825'
   `has3.684M=${collapsedWithBandTele.includes('3.684M')} has4825=${collapsedWithBandTele.includes('4,825')} has14.25K=${expandedMidTok.includes('14.25K')}`
 )
 
+// 12. v10.0.0 Deep Contracts (Live Session Commentary/Dup/Draft/Docked Footer, Attachments/Diffs/SVG Security, Triage, Unit Controls, 36-Node Graph)
+const v10ThinkingTranscript = {
+  ok: true,
+  name: 'backend',
+  items: [
+    { id: 1, role: 'user', content: 'Verify auth solver and inspect patch.', timestamp: 1796594500 },
+    {
+      id: 2,
+      role: 'assistant',
+      is_commentary: true,
+      reasoning: 'Inspecting test runner first.',
+      content: 'INTERMEDIATE_COMMENTARY_TEXT Running pytest next.',
+      tool_calls: [{ id: 'tc_v10_1', name: 'terminal', arguments: { command: 'pytest -q' } }],
+      tool_call_labels: {
+        tc_v10_1: [{ emoji: '⚡', text: 'pytest -q', preview: 'pytest -q', kind: 'exec' }]
+      },
+      timestamp: 1796594505
+    },
+    { id: 3, role: 'tool', tool_call_id: 'tc_v10_1', tool_name: 'terminal', content: '8 passed in 0.14s', timestamp: 1796594506 },
+    {
+      id: 4,
+      role: 'assistant',
+      is_commentary: false,
+      content: 'FINAL_PROSE_TEXT All narrowphase assertions passed.',
+      timestamp: 1796594510
+    }
+  ]
+}
+const v10ThinkingMember = {
+  ...activeMember,
+  live_stream: {
+    phase: 'thinking',
+    thinking_text: 'Checking edge boundaries before finishing...',
+    assistant_draft: 'STALE_EARLIER_DRAFT_SHOULD_NOT_HOIST',
+    active_tools: [
+      { tool_call_id: 'tc_v10_live', tool_name: 'terminal', label: 'git status', args_preview: 'git status', started_ts: 1796594512 }
+    ],
+    updated_ts: 1796594513
+  }
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'lane') return { data: v10ThinkingTranscript, isError: false }
+  return { data: makeState(''), isError: false }
+}
+const v10LaneHtml = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn,
+  ctx,
+  viewer: 'rt-this-chat',
+  scopeId: 'all',
+  member: v10ThinkingMember,
+  telemetry: { tool_calls: 3, proc: 900 },
+  artifacts: [{ id: 77, name: 'report.png', mime: 'image/png', bytes: 2048, producer_session: 'rt-a', producer_label: 'backend' }],
+  closed: false,
+  isRootOwner: false,
+  onBack: () => {},
+  onAsk: () => {},
+  onOpenSession: () => {},
+  onMutate: () => {}
+}))
+const pytestCount = (v10LaneHtml.match(/pytest -q/g) || []).length
+const gitStatusCount = (v10LaneHtml.match(/git status/g) || []).length
+check('v10 Bug #1: TurnCommentaryCard collapses commentary while final prose renders full hsw-turn-prose',
+  v10LaneHtml.includes('hsw-commentary') &&
+  v10LaneHtml.includes('aria-expanded="false"') &&
+  v10LaneHtml.includes('hsw-commentary-tag">Note<') &&
+  v10LaneHtml.includes('INTERMEDIATE_COMMENTARY_TEXT') &&
+  !v10LaneHtml.includes('hsw-commentary-body') &&
+  v10LaneHtml.includes('hsw-turn-prose') &&
+  v10LaneHtml.includes('FINAL_PROSE_TEXT')
+)
+check('v10 Bug #1: Thinking phase suppresses stale assistant_draft below Thinking and dedupToolPreview prevents echo',
+  v10LaneHtml.includes('Checking edge boundaries before finishing...') &&
+  !v10LaneHtml.includes('STALE_EARLIER_DRAFT_SHOULD_NOT_HOIST') &&
+  pytestCount === 1 &&
+  gitStatusCount === 1,
+  `pytestCount=${pytestCount} gitStatusCount=${gitStatusCount}`
+)
+
+const v10DupTranscript = {
+  ok: true,
+  name: 'backend',
+  items: [
+    { id: 1, role: 'user', content: 'Run checks', timestamp: 1796594500 },
+    { id: 2, role: 'assistant', is_commentary: false, content: 'DEDUP_MATCH_PROSE checks green.', timestamp: 1796594508 }
+  ]
+}
+const v10DupMember = {
+  ...activeMember,
+  live_stream: {
+    phase: 'tool_running',
+    thinking_text: '',
+    assistant_draft: 'DEDUP_MATCH_PROSE checks green.',
+    active_tools: [{ tool_call_id: 'tc_dup', tool_name: 'terminal', label: 'Run checks', started_ts: 1796594509 }],
+    updated_ts: 1796594510
+  }
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'lane') return { data: v10DupTranscript, isError: false }
+  return { data: makeState(''), isError: false }
+}
+const v10DupHtml = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: v10DupMember, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+const dedupMatchCount = (v10DupHtml.match(/DEDUP_MATCH_PROSE/g) || []).length
+check('v10 Bug #1: isPersistedTailDup suppresses duplicate live assistant draft while !streamSettled',
+  dedupMatchCount === 1,
+  `dedupMatchCount=${dedupMatchCount}`
+)
+
+const pausedMember = { ...activeMember, state: 'paused', display_state: 'paused' }
+const v10PausedLaneHtml = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: pausedMember, telemetry: {}, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+check('v10 LaneDetail renders docked hsw-lane-sentinel, Nudge/Pause/Resume controls & memberArtifacts toggle',
+  v10LaneHtml.includes('hsw-lane-scroll-wrap') &&
+  v10LaneHtml.includes('hsw-lane-sentinel') &&
+  v10LaneHtml.includes('hsw-unit-controls') &&
+  v10LaneHtml.includes('>Nudge<') &&
+  v10LaneHtml.includes('>Pause<') &&
+  v10LaneHtml.includes('hsw-drawer-artifacts') &&
+  v10PausedLaneHtml.includes('hsw-unit-btn is-resume') &&
+  v10PausedLaneHtml.includes('>Resume<')
+)
+
+const jumpLatestCssRule = css.slice(css.indexOf('.hsw-jump-latest{'), css.indexOf('}', css.indexOf('.hsw-jump-latest{')) + 1)
+check('v10 Docked .hsw-lane-footer CSS eliminates position:absolute overlap on .hsw-jump-latest and disables scroll anchoring',
+  css.includes('.hsw-lane-scroll-wrap{position:relative;display:flex;flex:1;min-height:0;flex-direction:column}') &&
+  css.includes('overflow-anchor:none') &&
+  css.includes('.hsw-lane-sentinel{height:1px;width:100%;flex:none;pointer-events:none}') &&
+  css.includes('.hsw-lane-footer{display:flex;') &&
+  css.includes('flex:none}') &&
+  jumpLatestCssRule.length > 0 &&
+  !jumpLatestCssRule.includes('position:absolute')
+)
+
+// v10 Board attachments (PNG thumb, SVG FileChip inert security, .diff FileChip, inline ```diff block) + Overview Approve escalation_resolved + 16-agent Triage + Sparkline
+const makeV10ScaleState = () => {
+  const st = makeState('', { closed: false, needsYou: true })
+  st.awaiting = {
+    needs_you: true,
+    steps: 1,
+    escalations: 1,
+    total: 1,
+    human_escalations: [],
+    escalations_resolved: [
+      { seq: 99, scope_id: 'scope-coord', sender_label: 'primary', audience: 'human', resolved: false, summary: 'Approve shard migration rollout?' }
+    ],
+    internal_escalations: []
+  }
+  st.messages = [
+    ...st.messages,
+    {
+      seq: 98,
+      scope_id: 'scope-coord',
+      scope_label: 'Coordinator',
+      sender: 'backend',
+      sender_session: 'rt-a',
+      sender_label: 'backend',
+      to_session: 'rt-coord',
+      to_label: 'coordinator',
+      kind: 'result',
+      channel: 'main',
+      ts: 1796595600,
+      body: 'Patched shard router.\n\n```diff\n@@ -10,2 +10,2 @@\n-route = legacy()\n+route = sharded()\n```\n',
+      attachments: [
+        { sha256: 'sha_png_1', name: 'proof.png', mime: 'image/png', bytes: 4096, caption: 'Rendered UI' },
+        { sha256: 'sha_svg_1', name: 'topology.svg', mime: 'image/svg+xml', bytes: 1024 },
+        { sha256: 'sha_diff_1', name: 'router.diff', mime: 'text/x-diff', bytes: 512, text: 'diff --git a/r.py b/r.py\n-a\n+b' }
+      ]
+    }
+  ]
+  const members16 = []
+  for (let i = 1; i <= 16; i++) {
+    const tier = i <= 4 ? 'attention' : i <= 10 ? 'active' : 'standby'
+    const stName = i <= 2 ? 'blocked' : i <= 4 ? 'paused' : i <= 10 ? 'active' : 'waiting'
+    members16.push({
+      session: `rt-w${i}`,
+      child: `w${i}`,
+      scope_id: `scope-c${(i - 1) % 8}`,
+      scope_label: `cluster-${(i - 1) % 8}`,
+      name: `worker-${i}`,
+      role: `worker-${i}`,
+      kind: i % 3 === 0 ? 'verifier' : 'coder',
+      role_profile: i % 3 === 0 ? 'verifier' : 'coder',
+      avatar_role: i % 3 === 0 ? 'verifier' : 'coder',
+      group: 'team',
+      state: stName,
+      display_state: i <= 2 ? 'blocked' : i <= 4 ? 'paused' : i <= 10 ? 'working' : 'waiting',
+      triage_tier: tier,
+      activity_bins: [1, 3, 2, 5, 4, (i % 5) + 1],
+      objective: `Shard lane ${i}`,
+      model: 'gemini-4-hydrogen',
+      wake_count: i,
+      tasks_done: 1,
+      tasks_total: 2,
+      last_seq: 90 + i,
+      last_seen_s: i * 3
+    })
+  }
+  st.members = members16
+  return st
+}
+const v10ScaleState = makeV10ScaleState()
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+  if (queryKey[1] === 'lane') return { data: v10ThinkingTranscript, isError: false }
+  return { data: v10ScaleState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const v10OverviewHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('v10 Overview NeedsYou renders escalations_resolved Decision Card with Approve button',
+  v10OverviewHtml.includes('hsw-esc-card') &&
+  v10OverviewHtml.includes('hsw-esc-btn is-approve') &&
+  v10OverviewHtml.includes('>Approve<') &&
+  v10OverviewHtml.includes('#99')
+)
+
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'board' }, scopeId: {}, openSteps: {} }
+const v10BoardHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('v10 Board renders InlineDiffBlock, PNG AttachmentThumb, inert SVG FileChip (never <img>) & .diff FileChip',
+  v10BoardHtml.includes('hsw-diff-block') &&
+  v10BoardHtml.includes('hsw-diff-line is-hunk') &&
+  v10BoardHtml.includes('hsw-diff-line is-del') &&
+  v10BoardHtml.includes('hsw-diff-line is-add') &&
+  v10BoardHtml.includes('hsw-attach-thumb') &&
+  v10BoardHtml.includes('proof.png') &&
+  v10BoardHtml.includes('hsw-file-chip') &&
+  v10BoardHtml.includes('topology.svg') &&
+  v10BoardHtml.includes('hsw-file-chip is-diff') &&
+  v10BoardHtml.includes('router.diff') &&
+  !v10BoardHtml.includes('<img')
+)
+
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
+const v10MembersHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('v10 Members with 16 agents renders 3-pill TriageBar (Attention/Active/Standby), compact cards & MemberSparkline SVG',
+  v10MembersHtml.includes('hsw-triage-bar') &&
+  v10MembersHtml.includes('Attention') &&
+  v10MembersHtml.includes('Active') &&
+  v10MembersHtml.includes('Standby') &&
+  v10MembersHtml.includes('hsw-member-card is-compact') &&
+  v10MembersHtml.includes('hsw-spark-svg') &&
+  v10MembersHtml.includes('<polyline')
+)
+
+// v10 GraphTab: 36 nodes distributed across 8 clusters (4+4+4+4+5+5+5+5 = 36), dual concentric rings, dep_edges
+const v10GraphNodes = []
+const v10GraphClusters = []
+let gIdx = 1
+for (let c = 0; c < 8; c++) {
+  const cIds = []
+  const count = c < 4 ? 4 : 5
+  for (let m = 0; m < count; m++) {
+    const idx = gIdx++
+    const id = `rt-g${idx}`
+    cIds.push(id)
+    v10GraphNodes.push({
+      id,
+      session: id,
+      label: `agent-${idx}`,
+      role_profile: m === 0 ? 'verifier' : idx % 9 === 0 ? 'breaker' : 'coder',
+      avatar_role: m === 0 ? 'verifier' : idx % 9 === 0 ? 'breaker' : 'coder',
+      cluster_id: `cl-${c}`,
+      state: idx % 3 === 0 ? 'waiting' : 'active',
+      wake_count: (idx % 4) + 1
+    })
+  }
+  v10GraphClusters.push({ id: `cl-${c}`, title: `Shard ${c + 1}`, member_ids: cIds, state: 'active' })
+}
+const v10GraphState = {
+  ...v10ScaleState,
+  graph: {
+    center: { id: 'rt-coord', session: 'rt-coord', label: 'coordinator', avatar_role: 'coordinator' },
+    nodes: v10GraphNodes,
+    edges: [
+      { from_id: 'rt-g1', to_id: 'rt-g2', kind: 'steer', count: 2 },
+      { from_id: 'rt-g5', to_id: 'rt-g1', kind: 'result', count: 1 }
+    ],
+    dep_edges: [
+      { from_id: 'rt-g1', to_id: 'rt-g5', step_id: 201, status: 'pending' },
+      { from_id: 'rt-g2', to_id: 'rt-g9', step_id: 202, status: 'pending' }
+    ],
+    clusters: v10GraphClusters,
+    timeline: [
+      { seq: 101, from_id: 'rt-g1', from_label: 'agent-1', to_id: 'rt-g2', to_label: 'agent-2', kind: 'steer', summary: 'Shard check', ts: 1796595601 }
+    ]
+  }
+}
+const v10Mentions36 = renderToStaticMarkup(h(GraphTab, {
+  state: v10GraphState, initialMode: 'mentions', initialWidth: 960, onSelectMember: () => {}, onOpenBoardSeq: () => {}, onSelectWorkstream: () => {}, t: tFn
+}))
+const v10Hive8 = renderToStaticMarkup(h(GraphTab, {
+  state: v10GraphState, initialMode: 'hive', initialWidth: 960, onSelectMember: () => {}, onOpenBoardSeq: () => {}, onSelectWorkstream: () => {}, t: tFn
+}))
+const ringCount = (v10Mentions36.match(/hsw-mentions-ring/g) || []).length
+const depEdgeCount = (v10Mentions36.match(/hsw-dep-edge/g) || []).length
+const hexClusterCount = (v10Hive8.match(/class="hsw-hex-group"/g) || []).length
+const nodeCount = (v10Mentions36.match(/hsw-mnode\b/g) || []).length
+check('v10 GraphTab renders 36-node dual concentric rings, is-dense pills, dep_edges & 8-cluster Hive dep links',
+  ringCount >= 2 &&
+  depEdgeCount >= 2 &&
+  nodeCount >= 36 &&
+  v10Mentions36.includes('hsw-mnode is-dense') &&
+  v10Mentions36.includes('agent-36') &&
+  hexClusterCount === 8 &&
+  v10Hive8.includes('hsw-hex-dep-link'),
+  `rings=${ringCount} nodes=${nodeCount} depEdges=${depEdgeCount} clusters=${hexClusterCount}`
+)
+
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

@@ -48,10 +48,10 @@ const WS_FALLBACK_PROBE_MS = 3500
 const LANE_MS = 10000
 const LANE_LIVE_MS = 12000
 const SETTLED_HOLD_S = 2.5
-const FEED_LIMIT = 80
-const MD_CACHE_MAX = 250
-const STREAM_MAX_CHARS = 16000
-const STREAM_MAX_SESSIONS = 32
+const FEED_LIMIT = 160
+const MD_CACHE_MAX = 600
+const STREAM_MAX_CHARS = 64000
+const STREAM_MAX_SESSIONS = 96
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 180
@@ -86,6 +86,9 @@ const createMiniStore = initial => {
 const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {} })
 const $liveStreams = createMiniStore({})
 const $swarmStatus = createMiniStore({})
+const $lightbox = createMiniStore(null)
+const openLightbox = item => $lightbox.set(item || null)
+const closeLightbox = () => $lightbox.set(null)
 const FX_MODE_KEY = 'hsw:fxMode'
 const readStoredFxMode = () => {
   try {
@@ -497,7 +500,7 @@ const applyLiveStreamEvent = (evtName, payload) => {
       tool_name: String((payload && payload.tool_name) || ''),
       emoji: String((payload && payload.emoji) || ''),
       label: String((payload && (payload.label || payload.tool_name)) || 'Running tool'),
-      args_preview: String((payload && payload.args_preview) || '').slice(0, 240),
+      args_preview: String((payload && payload.args_preview) || '').slice(0, 512),
       started_ts: Number(payload && payload.started_ts) || nowSec
     }
     nextEntry.phase = 'tool_running'
@@ -519,7 +522,7 @@ const applyLiveStreamEvent = (evtName, payload) => {
     }
     const filteredRecent = nextEntry.recent_tools.filter(rt => !doneEntry.tool_call_id || rt.tool_call_id !== doneEntry.tool_call_id)
     filteredRecent.push(doneEntry)
-    nextEntry.recent_tools = filteredRecent.slice(-8)
+    nextEntry.recent_tools = filteredRecent.slice(-12)
     nextEntry.phase = Object.keys(nextEntry.active_tools).length ? 'tool_running' : (payload && payload.phase) || 'awaiting_tool'
     notifyLane()
   } else {
@@ -567,12 +570,12 @@ const mergeTranscriptData = (prev, next, fallbackKey = '') => {
   for (const it of prevItems) if (it && it.id != null) byId.set(Number(it.id), it)
   for (const it of nextItems) if (it && it.id != null) byId.set(Number(it.id), it)
   const mergedItems = byId.size ? [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id)) : nextItems
-  const capped = mergedItems.length > 200 ? mergedItems.slice(-200) : mergedItems
+  const capped = mergedItems.length > 240 ? mergedItems.slice(-240) : mergedItems
   const maxItemId = capped.length ? Number(capped[capped.length - 1].id) || 0 : 0
   const head = Math.max(Number((prev && prev.head) || 0), Number(next.head || 0), maxItemId)
   const merged = { ...(prev && prev.ok ? prev : {}), ...next, items: capped, head, count: capped.length }
   if (fallbackKey) {
-    if (txCacheByKey.size >= 24) {
+    if (txCacheByKey.size >= 64) {
       const oldest = txCacheByKey.keys().next().value
       if (oldest !== undefined) txCacheByKey.delete(oldest)
     }
@@ -792,6 +795,7 @@ const stateWord = (t, m) => {
   if (ds === 'error' || state === 'error') return t('state.error')
   if (ds === 'working' || state === 'active' || state === 'working') return t('state.active')
   if (ds === 'waiting_escalation') return t('state.needsReply')
+  if (ds === 'paused' || state === 'paused') return t('state.paused')
   if (ds === 'waiting' || isParkedState(state)) return t('state.waiting')
   if (status === 'done' || state === 'done') return t('state.done')
   if (state === 'blocked') return t('state.blocked')
@@ -812,7 +816,7 @@ const normalizeAvatarRole = (explicit, roleProfile, name) => {
   if (/\b(coordinator|primary|orchestrator)\b/.test(combined)) return 'coordinator'
   if (/\b(lead|architect|manager|cto)\b/.test(combined)) return 'lead'
   if (/\b(briefer|brief|planner|research|strategist|librarian|curator|inspector|forensics)\b/.test(combined)) return 'briefer'
-  if (/\b(verifier|verify|tester|qa|audit|skeptic|review)\b/.test(combined)) return 'verifier'
+  if (/\b(verifier|verify|tester|qa|audit|skeptic|review|breaker|fuzzer|red-team|redteam|adversarial)\b/.test(combined)) return 'verifier'
   if (/\b(documenter|doc|docs|readme|writer)\b/.test(combined)) return 'documenter'
   if (/\b(refinery|merge|integrat)\b/.test(combined)) return 'refinery'
   return 'coder'
@@ -980,8 +984,16 @@ function parseMdBlocks(raw) {
   segments.forEach((seg, segIdx) => {
     if (!seg) return
     if (seg.startsWith('```') && seg.endsWith('```') && seg.length >= 6) {
-      const inner = seg.slice(3, -3).replace(/^[a-zA-Z0-9_-]+\r?\n/, '')
-      blocks.push({ type: 'pre', key: `pre-${segIdx}`, text: inner.trimEnd() })
+      const sliced = seg.slice(3, -3)
+      const langMatch = sliced.match(/^([a-zA-Z0-9_-]+)\r?\n([\s\S]*)$/)
+      const lang = langMatch ? langMatch[1].toLowerCase() : ''
+      const inner = langMatch ? langMatch[2] : sliced.replace(/^[a-zA-Z0-9_-]+\r?\n/, '')
+      blocks.push({
+        type: lang === 'diff' || lang === 'patch' ? 'diff' : 'pre',
+        lang,
+        key: `pre-${segIdx}`,
+        text: inner.trimEnd()
+      })
       return
     }
     const lines = seg.split(/\r?\n/)
@@ -1020,11 +1032,37 @@ function parseMdBlocks(raw) {
   return blocks
 }
 
+const InlineDiffBlock = memo(function InlineDiffBlock({ text }) {
+  const lines = useMemo(() => String(text || '').replace(/\r\n/g, '\n').split('\n'), [text])
+  return jsx('pre', {
+    className: 'hsw-diff-block',
+    children: jsx('code', {
+      className: 'hsw-diff-code',
+      children: lines.map((ln, idx) => {
+        const cls =
+          ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ')
+            ? 'is-meta'
+            : ln.startsWith('@@')
+              ? 'is-hunk'
+              : ln.startsWith('+')
+                ? 'is-add'
+                : ln.startsWith('-')
+                  ? 'is-del'
+                  : 'is-ctx'
+        return jsx('span', { className: cn('hsw-diff-line', cls), children: ln || ' ' }, `dl-${idx}`)
+      })
+    })
+  })
+})
+
 const MdText = memo(function MdText({ text }) {
   const raw = String(text || '')
-  if (!raw.trim()) return null
-  const parsed = useMemo(() => parseMdBlocks(raw), [raw])
+  const parsed = useMemo(() => (raw.trim() ? parseMdBlocks(raw) : []), [raw])
+  if (!parsed.length) return null
   const blocks = parsed.map(b => {
+    if (b.type === 'diff') {
+      return jsx(InlineDiffBlock, { text: b.text }, b.key)
+    }
     if (b.type === 'pre') {
       return jsx('pre', { className: 'hsw-md-pre', children: jsx('code', { children: b.text }) }, b.key)
     }
@@ -1044,6 +1082,438 @@ const MdText = memo(function MdText({ text }) {
     return jsx('p', { className: 'hsw-md-p', children: renderInlineMd(b.text, b.key) }, b.key)
   })
   return jsxs('div', { className: 'hsw-md', children: blocks })
+})
+
+// ── multimodal attachments, inline diffs & WAAPI lightbox ─────────────────
+
+const RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'])
+
+const isRasterImageAttachment = att => {
+  if (!att || typeof att !== 'object') return false
+  const mime = String(att.mime || att.mime_type || '').toLowerCase()
+  const name = String(att.name || att.path || '').toLowerCase()
+  const kind = String(att.kind || att.type || '').toLowerCase()
+  if (mime.includes('svg') || name.endsWith('.svg')) return false
+  if (RASTER_MIMES.has(mime)) return true
+  if (/\.(png|jpe?g|webp|gif)$/i.test(name)) return true
+  return kind === 'image' && !mime
+}
+
+const isDiffAttachment = (att, loadedText = '') => {
+  if (!att || typeof att !== 'object') return false
+  const kind = String(att.kind || att.type || '').toLowerCase()
+  const mime = String(att.mime || att.mime_type || '').toLowerCase()
+  const name = String(att.name || att.path || '').toLowerCase()
+  if (kind === 'diff' || mime === 'text/x-diff' || mime === 'text/x-patch' || /\.(diff|patch)$/i.test(name)) return true
+  return Boolean(loadedText && /^(?:diff --git |@@ -\d+|\+\+\+ |--- )/m.test(loadedText))
+}
+
+const formatBytesShort = bytes => {
+  const n = Number(bytes) || 0
+  if (n <= 0) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+const decodeBase64ToBlobUrl = (b64, mime) => {
+  if (!b64 || typeof atob !== 'function' || typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return ''
+  }
+  try {
+    const clean = String(b64).replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '')
+    const bin = atob(clean)
+    const len = bin.length
+    const bytes = new Uint8Array(len)
+    for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i)
+    const safeMime = RASTER_MIMES.has(String(mime || '').toLowerCase()) ? String(mime).toLowerCase() : 'image/png'
+    return URL.createObjectURL(new Blob([bytes], { type: safeMime }))
+  } catch {
+    return ''
+  }
+}
+
+function useAttachmentContent(ctx, scopeId, att, shouldLoad) {
+  const isImage = isRasterImageAttachment(att)
+  const inlineText = typeof (att && (att.text ?? att.body)) === 'string' ? String(att.text ?? att.body) : ''
+  const inlineB64 = att && typeof att.data_b64 === 'string' ? att.data_b64 : ''
+  const sha = String((att && att.sha256) || '').trim()
+  const artId = String((att && (att.artifact_id || att.id)) || '').trim()
+  const attName = String((att && (att.name || att.path)) || '')
+  const attMime = String((att && (att.mime || att.mime_type)) || '')
+  const restFn = ctx && typeof ctx.rest === 'function' ? ctx.rest : null
+
+  const [state, setState] = useState(() => ({
+    loading: false,
+    error: '',
+    text: inlineText,
+    blobUrl: ''
+  }))
+
+  useEffect(() => {
+    let cancelled = false
+    let activeBlobUrl = ''
+
+    const commitBlob = b64 => {
+      const url = decodeBase64ToBlobUrl(b64, attMime)
+      if (!url) return ''
+      if (cancelled) {
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url)
+        return ''
+      }
+      activeBlobUrl = url
+      return url
+    }
+
+    if (inlineB64 && isImage) {
+      const url = commitBlob(inlineB64)
+      setState({ loading: false, error: url ? '' : 'decode_failed', text: '', blobUrl: url })
+      return () => {
+        cancelled = true
+        if (activeBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(activeBlobUrl)
+        }
+      }
+    }
+
+    if (!isImage && inlineText) {
+      setState({ loading: false, error: '', text: inlineText, blobUrl: '' })
+      return undefined
+    }
+
+    if (!shouldLoad || (!sha && !artId) || !restFn) {
+      setState({ loading: false, error: '', text: inlineText, blobUrl: '' })
+      return undefined
+    }
+
+    setState(prev => ({ ...prev, loading: true, error: '' }))
+    const qsScope = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
+    const urlPath = sha
+      ? `/attachment?sha256=${encodeURIComponent(sha)}${qsScope}`
+      : `/artifact?id=${encodeURIComponent(artId)}${qsScope}`
+
+    Promise.resolve(restFn(urlPath))
+      .then(res => {
+        if (cancelled) return
+        if (!res || res.ok === false) {
+          setState({ loading: false, error: String((res && res.error) || 'unavailable'), text: '', blobUrl: '' })
+          return
+        }
+        const rawText = typeof res.text === 'string' ? res.text : typeof res.body === 'string' ? res.body : ''
+        if (isImage && res.data_b64) {
+          const url = commitBlob(res.data_b64)
+          setState({ loading: false, error: url ? '' : 'decode_failed', text: rawText, blobUrl: url })
+          return
+        }
+        setState({ loading: false, error: '', text: rawText, blobUrl: '' })
+      })
+      .catch(err => {
+        if (cancelled) return
+        setState({ loading: false, error: String((err && err.message) || 'unavailable'), text: '', blobUrl: '' })
+      })
+
+    return () => {
+      cancelled = true
+      if (activeBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(activeBlobUrl)
+      }
+    }
+  }, [shouldLoad, isImage, inlineText, inlineB64, sha, artId, attName, attMime, scopeId, restFn])
+
+  return state
+}
+
+const AttachmentThumb = memo(function AttachmentThumb({ t, ctx, scopeId, att }) {
+  const name = String((att && (att.name || att.caption || att.path)) || t('attachments.image'))
+  const bytesTxt = formatBytesShort(att && (att.bytes ?? att.byte_size))
+  const content = useAttachmentContent(ctx, scopeId, att, true)
+
+  return jsxs('button', {
+    type: 'button',
+    className: cn('hsw-attach-thumb', content.loading && 'is-loading', content.error && 'is-err'),
+    title: att && att.caption ? `${name} — ${att.caption}` : name,
+    'aria-label': `${t('attachments.openMedia')}: ${name}`,
+    onClick: () => openLightbox({ att, scopeId }),
+    children: [
+      jsx(
+        'div',
+        {
+          className: 'hsw-attach-frame',
+          children: content.blobUrl
+            ? jsx('img', { className: 'hsw-attach-img', src: content.blobUrl, alt: name, loading: 'lazy' }, 'img')
+            : jsx(
+                'span',
+                {
+                  className: 'hsw-attach-placeholder',
+                  children: content.error ? '!' : '🖼'
+                },
+                'ph'
+              )
+        },
+        'frame'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-attach-cap',
+          children: [
+            jsx('span', { className: 'hsw-ellipsis', children: shortPath(name) }, 'nm'),
+            bytesTxt ? jsx('span', { className: 'hsw-mono hsw-dim', children: bytesTxt }, 'sz') : null
+          ]
+        },
+        'cap'
+      )
+    ]
+  })
+})
+
+const FileChip = memo(function FileChip({ t, ctx, scopeId, att, expanded, onToggle }) {
+  const name = String((att && (att.name || att.path || att.artifact_id || att.id)) || t('attachments.file'))
+  const bytesTxt = formatBytesShort(att && (att.bytes ?? att.byte_size))
+  const canOpen = Boolean((att && (att.sha256 || att.artifact_id || att.id || att.text || att.body)) && onToggle)
+  const kindLabel = String((att && (att.kind || att.type)) || '').toLowerCase()
+  const iconChar = isDiffAttachment(att) || kindLabel === 'diff' ? '±' : kindLabel === 'log' ? '≡' : '📎'
+
+  return jsxs('button', {
+    type: 'button',
+    className: cn('hsw-file-chip', expanded && 'is-open', isDiffAttachment(att) && 'is-diff'),
+    'aria-expanded': canOpen ? Boolean(expanded) : undefined,
+    title: name,
+    onClick: canOpen ? onToggle : undefined,
+    children: [
+      jsx('span', { className: 'hsw-file-ico', 'aria-hidden': 'true', children: iconChar }, 'ico'),
+      jsx('span', { className: 'hsw-file-name hsw-mono', children: shortPath(name) }, 'nm'),
+      bytesTxt ? jsx('span', { className: 'hsw-file-bytes hsw-mono hsw-dim', children: bytesTxt }, 'sz') : null,
+      canOpen ? jsx('span', { className: 'hsw-file-caret hsw-dim', 'aria-hidden': 'true', children: expanded ? '⌄' : '›' }, 'cr') : null
+    ]
+  })
+})
+
+const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, scopeId, att, onClose }) {
+  const content = useAttachmentContent(ctx, scopeId, att, true)
+  const name = String((att && (att.name || att.path)) || t('attachments.file'))
+  const bodyText = content.text || ''
+  const isDiff = isDiffAttachment(att, bodyText)
+
+  return jsxs('div', {
+    className: 'hsw-file-preview',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-file-preview-head',
+          children: [
+            jsx('span', { className: 'hsw-mono hsw-ellipsis', children: name }, 'nm'),
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            bodyText ? jsx(LaneCopyBtn, { text: bodyText, label: t('lane.copy') }, 'cp') : null,
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-copy-fallback',
+                onClick: onClose,
+                children: t('lane.collapse')
+              },
+              'cl'
+            )
+          ]
+        },
+        'hd'
+      ),
+      content.loading
+        ? jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.loading') }, 'ld')
+        : content.error
+          ? jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.unavailable') }, 'err')
+          : bodyText
+            ? isDiff
+              ? jsx(InlineDiffBlock, { text: bodyText }, 'diff')
+              : jsx('pre', { className: 'hsw-attach-pre', children: bodyText }, 'pre')
+            : jsx('div', { className: 'hsw-file-preview-msg hsw-dim', children: t('attachments.emptyPreview') }, 'emp')
+    ]
+  })
+})
+
+const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, scopeId, attachments, maxInitial = 6 }) {
+  const list = useMemo(() => (Array.isArray(attachments) ? attachments.filter(Boolean) : []), [attachments])
+  const [openKey, setOpenKey] = useState('')
+  const [showAll, setShowAll] = useState(false)
+
+  if (!list.length) return null
+  const shown = showAll || list.length <= maxInitial ? list : list.slice(0, maxInitial)
+  const activeEntry = shown.find((att, idx) => String(att.sha256 || att.artifact_id || att.id || att.name || idx) === openKey) || null
+
+  return jsxs('div', {
+    className: 'hsw-attach-strip-wrap',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-attach-strip',
+          children: [
+            ...shown.map((att, idx) => {
+              const key = String(att.sha256 || att.artifact_id || att.id || att.name || idx)
+              if (isRasterImageAttachment(att)) {
+                return jsx(AttachmentThumb, { t, ctx, scopeId: att.scope_id || scopeId, att }, key)
+              }
+              return jsx(
+                FileChip,
+                {
+                  t,
+                  ctx,
+                  scopeId: att.scope_id || scopeId,
+                  att,
+                  expanded: openKey === key,
+                  onToggle: () => setOpenKey(cur => (cur === key ? '' : key))
+                },
+                key
+              )
+            }),
+            !showAll && list.length > maxInitial
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link',
+                    onClick: () => setShowAll(true),
+                    children: t('attachments.showAll', list.length)
+                  },
+                  'all'
+                )
+              : showAll && list.length > maxInitial
+                ? jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-link',
+                      onClick: () => setShowAll(false),
+                      children: t('lane.collapse')
+                    },
+                    'col'
+                  )
+                : null
+          ]
+        },
+        'row'
+      ),
+      activeEntry
+        ? jsx(
+            FilePreviewDrawer,
+            {
+              t,
+              ctx,
+              scopeId: activeEntry.scope_id || scopeId,
+              att: activeEntry,
+              onClose: () => setOpenKey('')
+            },
+            `pv-${openKey}`
+          )
+        : null
+    ]
+  })
+})
+
+const MediaLightbox = memo(function MediaLightbox({ t, ctx, fxMode }) {
+  const item = useSyncExternalStore($lightbox.subscribe, $lightbox.get, $lightbox.get)
+  const cardRef = useRef(null)
+  const att = item ? item.att : null
+  const scopeId = item ? item.scopeId || '' : ''
+  const content = useAttachmentContent(ctx, scopeId, att, Boolean(att))
+
+  useEffect(() => {
+    if (!att || typeof window === 'undefined') return undefined
+    const onKey = ev => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation()
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
+        closeLightbox()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [att])
+
+  useEffect(() => {
+    const el = cardRef.current
+    if (!att || !el || fxMode === 'lite' || prefersReducedMotion() || typeof el.animate !== 'function') return
+    try {
+      const anim = el.animate(
+        [
+          { opacity: 0, transform: 'scale(0.95)' },
+          { opacity: 1, transform: 'scale(1)' }
+        ],
+        { duration: 180, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+      )
+      return () => {
+        try {
+          anim.cancel()
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      return undefined
+    }
+  }, [att, fxMode])
+
+  if (!att) return null
+  const name = String(att.name || att.path || t('attachments.image'))
+  const bytesTxt = formatBytesShort(att.bytes ?? att.byte_size)
+  const caption = String(att.caption || '').trim()
+
+  return jsx('div', {
+    className: 'hsw-lightbox',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': name,
+    onClick: e => {
+      if (e.target === e.currentTarget) closeLightbox()
+    },
+    children: jsxs('div', {
+      ref: cardRef,
+      className: 'hsw-lightbox-card',
+      children: [
+        jsxs(
+          'div',
+          {
+            className: 'hsw-lightbox-head',
+            children: [
+              jsx('span', { className: 'hsw-mono hsw-ellipsis', children: name }, 'nm'),
+              bytesTxt ? jsx('span', { className: 'hsw-mono hsw-dim', children: bytesTxt }, 'sz') : null,
+              jsx('span', { className: 'hsw-spacer' }, 'sp'),
+              jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-retire-btn',
+                  onClick: closeLightbox,
+                  children: t('attachments.close')
+                },
+                'close'
+              )
+            ]
+          },
+          'hd'
+        ),
+        jsx(
+          'div',
+          {
+            className: 'hsw-lightbox-body',
+            children: content.loading
+              ? jsx('div', { className: 'hsw-dim', children: t('attachments.loading') }, 'ld')
+              : content.blobUrl
+                ? jsx('img', { className: 'hsw-lightbox-img', src: content.blobUrl, alt: name }, 'img')
+                : content.text
+                  ? isDiffAttachment(att, content.text)
+                    ? jsx(InlineDiffBlock, { text: content.text }, 'diff')
+                    : jsx('pre', { className: 'hsw-attach-pre', children: content.text }, 'pre')
+                  : jsx('div', { className: 'hsw-dim', children: t('attachments.unavailable') }, 'err')
+          },
+          'bd'
+        ),
+        caption ? jsx('div', { className: 'hsw-lightbox-cap', children: caption }, 'cap') : null
+      ]
+    })
+  })
 })
 
 // ── live activity & animated telemetry helpers ─────────────────────────────
@@ -3192,8 +3662,10 @@ function progressTone(state, done, total) {
   return 'muted'
 }
 
-function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
+function WorkstreamDetail({ t, ctx, scopeId, data, workstream, onBack, onSelectScope }) {
   const [showRawEvidence, setShowRawEvidence] = useState(false)
+  const [showAllDeliv, setShowAllDeliv] = useState(false)
+  const [showAllEv, setShowAllEv] = useState(false)
   const allSteps = data.steps || []
   const stepIdSet = new Set((workstream.step_ids || []).map(Number))
   const scopedSteps = stepIdSet.size
@@ -3397,7 +3869,7 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                   },
                   'lbl'
                 ),
-                ...deliverables.slice(0, 12).map(a =>
+                ...(showAllDeliv ? deliverables : deliverables.slice(0, 12)).map(a =>
                   jsxs(
                     'div',
                     {
@@ -3411,7 +3883,36 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                     },
                     `art-${a.id || a.name}`
                   )
-                )
+                ),
+                deliverables.length > 12
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-link',
+                        onClick: () => setShowAllDeliv(v => !v),
+                        children: showAllDeliv ? t('lane.collapse') : t('attachments.showAll', deliverables.length)
+                      },
+                      'more-deliv'
+                    )
+                  : null,
+                deliverables.some(a => a && (a.sha256 || a.data_b64 || a.text || a.body || a.mime || a.mime_type || a.id))
+                  ? jsx(
+                      AttachmentStrip,
+                      {
+                        t,
+                        ctx,
+                        scopeId: workstream.scope_id || (scopeId === 'all' ? '' : scopeId || ''),
+                        attachments: (showAllDeliv ? deliverables : deliverables.slice(0, 12)).map(a => ({
+                          ...a,
+                          artifact_id: a.artifact_id || a.id,
+                          kind: a.kind || a.type
+                        })),
+                        maxInitial: deliverables.length + 1
+                      },
+                      'deliv-strip'
+                    )
+                  : null
               ]
             },
             'deliv-sec'
@@ -3453,24 +3954,55 @@ function WorkstreamDetail({ t, data, workstream, onBack, onSelectScope }) {
                   'tgl'
                 ),
                 showRawEvidence && rawEvidence.length
-                  ? jsx(
+                  ? jsxs(
                       'div',
                       {
                         className: 'hsw-accordion-body',
-                        children: rawEvidence.slice(0, 20).map(a =>
-                          jsxs(
-                            'div',
-                            {
-                              className: 'hsw-task-row',
-                              children: [
-                                jsx('span', { className: 'hsw-mono hsw-muted', children: a.name }, 'nm'),
-                                jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                                a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }, 'pr') : null
-                              ]
-                            },
-                            `ev-${a.id || a.name}`
-                          )
-                        )
+                        children: [
+                          ...(showAllEv ? rawEvidence : rawEvidence.slice(0, 20)).map(a =>
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-task-row',
+                                children: [
+                                  jsx('span', { className: 'hsw-mono hsw-muted', children: a.name }, 'nm'),
+                                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                  a.producer_label ? jsx('span', { className: 'hsw-muted', children: `@${a.producer_label}` }, 'pr') : null
+                                ]
+                              },
+                              `ev-${a.id || a.name}`
+                            )
+                          ),
+                          rawEvidence.length > 20
+                            ? jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link',
+                                  onClick: () => setShowAllEv(v => !v),
+                                  children: showAllEv ? t('lane.collapse') : t('attachments.showAll', rawEvidence.length)
+                                },
+                                'more-ev'
+                              )
+                            : null,
+                          rawEvidence.some(a => a && (a.sha256 || a.data_b64 || a.text || a.body || a.mime || a.mime_type || a.id))
+                            ? jsx(
+                                AttachmentStrip,
+                                {
+                                  t,
+                                  ctx,
+                                  scopeId: workstream.scope_id || (scopeId === 'all' ? '' : scopeId || ''),
+                                  attachments: (showAllEv ? rawEvidence : rawEvidence.slice(0, 20)).map(a => ({
+                                    ...a,
+                                    artifact_id: a.artifact_id || a.id,
+                                    kind: a.kind || a.type
+                                  })),
+                                  maxInitial: rawEvidence.length + 1
+                                },
+                                'ev-strip'
+                              )
+                            : null
+                        ]
                       },
                       'body'
                     )
@@ -3810,16 +4342,24 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
 
 const Overview = memo(function Overview({
   t,
+  ctx,
+  viewer,
+  scopeId,
   data,
   telemetry,
   activeWorkstreamId,
   onSelectWorkstream,
   onSelectScope,
   onSelectMember,
-  onOpenBoardSeq
+  onOpenBoardSeq,
+  onMutate
 }) {
   const [tasksOpen, setTasksOpen] = useState(false)
   const [goalExpanded, setGoalExpanded] = useState(false)
+  const [escHandled, setEscHandled] = useState({})
+  const [escReplySeq, setEscReplySeq] = useState(null)
+  const [escReplyDraft, setEscReplyDraft] = useState('')
+  const [escSending, setEscSending] = useState(null)
 
   const overview = data.overview || {}
   const isClosed = Boolean((data.status || {}).closed)
@@ -3857,23 +4397,6 @@ const Overview = memo(function Overview({
     return (preferred.length ? preferred : members).slice(0, 3)
   }, [overview.team_preview, data.members])
 
-  const selectedWs = activeWorkstreamId ? workstreams.find(w => w.id === activeWorkstreamId) || null : null
-  if (selectedWs) {
-    return jsx(WorkstreamDetail, {
-      t,
-      data,
-      workstream: selectedWs,
-      onBack: () => onSelectWorkstream(null),
-      onSelectScope
-    })
-  }
-
-  const anchor = overview.vision_anchor || (data.active_scope || {}).vision_anchor || {}
-  const anchorTitle = typeof anchor === 'object' ? String(anchor.title || anchor.anchor || '').trim() : ''
-  const fallbackGoal = splitGoalFallback(overview.goal)
-  const goalTitle = String(overview.goal_title || fallbackGoal.title || '').trim()
-  const goalSubtitle = String(overview.goal_subtitle !== undefined ? overview.goal_subtitle : fallbackGoal.subtitle || '').trim()
-
   const summaryProg = overview.summary_progress || {}
   const rawTotalTasks = Number(summaryProg.total ?? steps.length) || 0
   const skippedTasks =
@@ -3887,6 +4410,56 @@ const Overview = memo(function Overview({
   const totalTasks = Number(summaryProg.active_total ?? Math.max(0, rawTotalTasks - skippedTasks)) || rawTotalTasks
   const skippedOrigin = useZeroOrigin(skippedTasks)
   const locksOrigin = useZeroOrigin(claims.length)
+
+  const selectedWs = activeWorkstreamId ? workstreams.find(w => w.id === activeWorkstreamId) || null : null
+  if (selectedWs) {
+    return jsx(WorkstreamDetail, {
+      t,
+      ctx,
+      scopeId,
+      data,
+      workstream: selectedWs,
+      onBack: () => onSelectWorkstream(null),
+      onSelectScope
+    })
+  }
+
+  const submitEscalationDecision = async (esc, bodyText, statusTag) => {
+    const body = String(bodyText || '').trim()
+    if (!body || !ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
+    setEscSending(esc.seq)
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: {
+          viewer,
+          scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
+          to: esc.sender_session || esc.sender_label || 'coordinator',
+          action: 'say',
+          wake: true,
+          kind: 'steer',
+          reply_to_seq: esc.seq,
+          body
+        }
+      })
+      if (out && out.ok) {
+        setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
+        if (escReplySeq === esc.seq) {
+          setEscReplySeq(null)
+          setEscReplyDraft('')
+        }
+        if (onMutate) onMutate()
+      }
+    } finally {
+      setEscSending(null)
+    }
+  }
+
+  const anchor = overview.vision_anchor || (data.active_scope || {}).vision_anchor || {}
+  const anchorTitle = typeof anchor === 'object' ? String(anchor.title || anchor.anchor || '').trim() : ''
+  const fallbackGoal = splitGoalFallback(overview.goal)
+  const goalTitle = String(overview.goal_title || fallbackGoal.title || '').trim()
+  const goalSubtitle = String(overview.goal_subtitle !== undefined ? overview.goal_subtitle : fallbackGoal.subtitle || '').trim()
 
   if (!goalTitle && !workstreams.length && !steps.length && !teamPreview.length && !needsYou) {
     return jsx(PanelEmpty, {
@@ -3921,22 +4494,120 @@ const Overview = memo(function Overview({
                             'div',
                             {
                               className: 'hsw-needs-you-list',
-                              children: humanEscalations.map(esc =>
-                                jsxs(
-                                  'button',
+                              children: humanEscalations.map(esc => {
+                                const handled = escHandled[esc.seq]
+                                const sending = escSending === esc.seq
+                                const replyOpen = escReplySeq === esc.seq
+                                return jsxs(
+                                  'div',
                                   {
-                                    type: 'button',
-                                    className: 'hsw-esc-chip',
-                                    onClick: () => onOpenBoardSeq(esc.seq),
+                                    className: 'hsw-esc-card',
                                     children: [
-                                      jsx('span', { className: 'hsw-mono', children: `#${esc.seq}` }, 'seq'),
-                                      jsx('span', { children: `@${esc.sender_label || 'primary'}` }, 'snd'),
-                                      esc.summary ? jsx('span', { className: 'hsw-muted', children: `· ${esc.summary}` }, 'sum') : null
+                                      jsxs(
+                                        'div',
+                                        {
+                                          className: 'hsw-esc-row',
+                                          children: [
+                                            jsxs(
+                                              'button',
+                                              {
+                                                type: 'button',
+                                                className: 'hsw-esc-chip',
+                                                onClick: () => onOpenBoardSeq(esc.seq),
+                                                children: [
+                                                  jsx('span', { className: 'hsw-mono', children: `#${esc.seq}` }, 'seq'),
+                                                  jsx('span', { children: `@${esc.sender_label || 'primary'}` }, 'snd'),
+                                                  esc.summary ? jsx('span', { className: 'hsw-muted', children: `· ${esc.summary}` }, 'sum') : null
+                                                ]
+                                              },
+                                              'chip'
+                                            ),
+                                            ctx && viewer
+                                              ? jsxs(
+                                                  'div',
+                                                  {
+                                                    className: 'hsw-esc-actions',
+                                                    children: [
+                                                      jsx(
+                                                        'button',
+                                                        {
+                                                          type: 'button',
+                                                          className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
+                                                          disabled: Boolean(handled || sending),
+                                                          onClick: () =>
+                                                            submitEscalationDecision(esc, t('overview.approveBody', esc.seq), 'approved'),
+                                                          children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
+                                                        },
+                                                        'app'
+                                                      ),
+                                                      jsx(
+                                                        'button',
+                                                        {
+                                                          type: 'button',
+                                                          className: cn('hsw-esc-btn', replyOpen && 'is-open', handled === 'replied' && 'is-done'),
+                                                          disabled: Boolean(handled || sending),
+                                                          onClick: () => {
+                                                            setEscReplySeq(cur => (cur === esc.seq ? null : esc.seq))
+                                                            setEscReplyDraft('')
+                                                          },
+                                                          children: handled === 'replied' ? t('overview.replied') : t('feed.reply')
+                                                        },
+                                                        'rep'
+                                                      )
+                                                    ]
+                                                  },
+                                                  'acts'
+                                                )
+                                              : null
+                                          ]
+                                        },
+                                        'row'
+                                      ),
+                                      replyOpen && !handled
+                                        ? jsxs(
+                                            'div',
+                                            {
+                                              className: 'hsw-esc-reply-row',
+                                              children: [
+                                                jsx(
+                                                  'input',
+                                                  {
+                                                    type: 'text',
+                                                    className: 'hsw-say-input',
+                                                    value: escReplyDraft,
+                                                    placeholder: t('overview.replyPlaceholder', esc.seq),
+                                                    'aria-label': t('overview.replyPlaceholder', esc.seq),
+                                                    onChange: ev => setEscReplyDraft(ev.target.value),
+                                                    onKeyDown: ev => {
+                                                      if (ev.key === 'Enter' && escReplyDraft.trim()) {
+                                                        ev.preventDefault()
+                                                        submitEscalationDecision(esc, escReplyDraft, 'replied')
+                                                      }
+                                                    }
+                                                  },
+                                                  'inp'
+                                                ),
+                                                jsx(
+                                                  'button',
+                                                  {
+                                                    type: 'button',
+                                                    className: 'hsw-say-send',
+                                                    disabled: Boolean(sending || !escReplyDraft.trim()),
+                                                    onClick: () => submitEscalationDecision(esc, escReplyDraft, 'replied'),
+                                                    children: t('say.send')
+                                                  },
+                                                  'snd'
+                                                )
+                                              ]
+                                            },
+                                            'rrow'
+                                          )
+                                        : null
                                     ]
                                   },
                                   String(esc.seq)
                                 )
-                              )
+                              })
                             },
                             'list'
                           )
@@ -4270,6 +4941,8 @@ function resolveToLabel(m, memberBySession) {
 
 const BoardCard = memo(function BoardCard({
   t,
+  ctx,
+  scopeId,
   m,
   senderLabel,
   toLabel,
@@ -4342,6 +5015,18 @@ const BoardCard = memo(function BoardCard({
               'meta'
             ),
             jsx('div', { className: 'hsw-feed-body-text', children: jsx(MdText, { text: shownBody }) }, 'body'),
+            Array.isArray(m.attachments) && m.attachments.length
+              ? jsx(
+                  AttachmentStrip,
+                  {
+                    t,
+                    ctx,
+                    scopeId: m.scope_id || (scopeId === 'all' ? '' : scopeId || ''),
+                    attachments: m.attachments
+                  },
+                  'att'
+                )
+              : null,
             jsxs(
               'div',
               {
@@ -4381,7 +5066,7 @@ const BoardCard = memo(function BoardCard({
   })
 })
 
-const Board = memo(function Board({ t, data, onAsk, onSelectScope, highlightSeq, onClearHighlight }) {
+const Board = memo(function Board({ t, ctx, scopeId, data, onAsk, onSelectScope, highlightSeq, onClearHighlight }) {
   const [query, setQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
   const [kindFilter, setKindFilter] = useState('all')
@@ -4623,6 +5308,8 @@ const Board = memo(function Board({ t, data, onAsk, onSelectScope, highlightSeq,
                   BoardCard,
                   {
                     t,
+                    ctx,
+                    scopeId,
                     m,
                     senderLabel,
                     toLabel,
@@ -4845,13 +5532,23 @@ const describeToolCall = (rawName, rawArgs, labelObj = null) => {
     preview = rawArgs.trim()
   }
   preview = preview.replace(/\s+/g, ' ').trim().slice(0, 120)
+  const cleanPreview =
+    title && preview && preview.toLowerCase() === String(title).replace(/\s+/g, ' ').trim().toLowerCase() ? '' : preview
   const prettyArgs =
     parsedArgs && typeof parsedArgs === 'object'
       ? JSON.stringify(parsedArgs, null, 2)
       : typeof rawArgs === 'string'
         ? rawArgs
         : ''
-  return { name, kind, emoji, title, preview, prettyArgs }
+  return { name, kind, emoji, title, preview: cleanPreview, prettyArgs }
+}
+
+const dedupToolPreview = (title, preview) => {
+  const tNorm = String(title || '').replace(/\s+/g, ' ').trim().toLowerCase()
+  const pClean = String(preview || '').replace(/\s+/g, ' ').trim()
+  if (!pClean) return ''
+  if (tNorm && pClean.toLowerCase() === tNorm) return ''
+  return pClean
 }
 
 const parseToolOutput = rawContent => {
@@ -5200,6 +5897,47 @@ const TurnProseCard = memo(function TurnProseCard({ entry, t }) {
   })
 })
 
+const TurnCommentaryCard = memo(function TurnCommentaryCard({ entry, t }) {
+  const [open, setOpen] = useState(false)
+  const text = String(entry.text || '').trim()
+  const preview = text ? text.replace(/\s+/g, ' ').slice(0, 110) : ''
+
+  return jsxs('div', {
+    className: cn('hsw-commentary', open && 'is-open'),
+    children: [
+      jsxs(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-commentary-head',
+          'aria-expanded': open,
+          onClick: () => setOpen(v => !v),
+          children: [
+            jsx(CaretIcon, { open, className: 'hsw-thinking-caret' }, 'caret'),
+            jsx('span', { className: 'hsw-commentary-tag', children: t('lane.commentary') }, 'tag'),
+            !open && preview ? jsx('span', { className: 'hsw-commentary-preview', children: preview }, 'pv') : null,
+            entry.ts ? jsx('span', { className: 'hsw-mono hsw-dim hsw-commentary-ts', children: clockOf(entry.ts) }, 'ts') : null
+          ]
+        },
+        'head'
+      ),
+      open && text
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-commentary-body',
+              children: [
+                jsx('div', { className: 'hsw-commentary-text', children: jsx(LaneProse, { text, streaming: false }) }, 'txt'),
+                jsx('div', { className: 'hsw-thinking-foot', children: jsx(LaneCopyBtn, { text, label: t('lane.copy') }) }, 'foot')
+              ]
+            },
+            'body'
+          )
+        : null
+    ]
+  })
+})
+
 function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThinking) {
   const sorted = Array.isArray(rawItems)
     ? rawItems.slice().sort((a, b) => (Number(a && a.id) || 0) - (Number(b && b.id) || 0))
@@ -5255,6 +5993,12 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
       }
 
       const rawCalls = Array.isArray(row.tool_calls) ? row.tool_calls : []
+      const proseTxt = String(row.content || '').trim()
+      const isCommentary = Boolean(row.is_commentary || (rawCalls.length > 0 && row.finish_reason !== 'stop'))
+      if (proseTxt && rawCalls.length > 0) {
+        flushToolRun(`pre-cm-${rid}`)
+        entries.push({ type: 'commentary', key: `cm-${rid}`, text: proseTxt, ts: row.ts, streaming: false })
+      }
       if (rawCalls.length && showTools) {
         const labelMap = row.tool_call_labels && typeof row.tool_call_labels === 'object' ? row.tool_call_labels : null
         rawCalls.forEach((tc, idx) => {
@@ -5338,10 +6082,15 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
         }
       }
 
-      const proseTxt = String(row.content || '').trim()
-      if (proseTxt) {
+      if (proseTxt && rawCalls.length === 0) {
         flushToolRun(`pre-pr-${rid}`)
-        entries.push({ type: 'prose', key: `pr-${rid}`, text: proseTxt, ts: row.ts, streaming: false })
+        entries.push({
+          type: isCommentary ? 'commentary' : 'prose',
+          key: `${isCommentary ? 'cm' : 'pr'}-${rid}`,
+          text: proseTxt,
+          ts: row.ts,
+          streaming: false
+        })
       }
       continue
     }
@@ -5381,25 +6130,27 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
 
   if (streamAlive && liveStream) {
     const turnStart = Number(liveStream.turn_started_ts) || 0
-    const settledDupCheck = text => {
-      if (!streamSettled || !text) return false
-      const norm = String(text).trim()
+    const isPersistedTailDup = text => {
+      const norm = String(text || '').replace(/\s+/g, ' ').trim()
       if (!norm) return false
-      for (let i = sorted.length - 1; i >= Math.max(0, sorted.length - 4); i--) {
+      for (let i = sorted.length - 1; i >= Math.max(0, sorted.length - 6); i--) {
         const r = sorted[i]
         if (!r || String(r.role || '').toLowerCase() !== 'assistant') continue
         const rowTs = Number(r.ts) || 0
-        if (turnStart > 0 && rowTs > 0 && rowTs + 1.5 < turnStart) continue
-        const rProse = String(r.content || '').trim()
-        const rThink = String(r.reasoning || r.reasoning_content || '').trim()
-        if ((rProse && (rProse === norm || rProse.endsWith(norm))) || (rThink && (rThink === norm || rThink.endsWith(norm)))) {
+        if (turnStart > 0 && rowTs > 0 && rowTs + 2.0 < turnStart) continue
+        const rProse = String(r.content || '').replace(/\s+/g, ' ').trim()
+        const rThink = String(r.reasoning || r.reasoning_content || '').replace(/\s+/g, ' ').trim()
+        if (
+          (rProse && (rProse === norm || rProse.endsWith(norm) || (norm.length >= 24 && rProse.includes(norm)))) ||
+          (rThink && (rThink === norm || rThink.endsWith(norm) || (norm.length >= 24 && rThink.includes(norm))))
+        ) {
           return true
         }
       }
       return false
     }
     const liveThink = String(liveStream.thinking_text || '').trim()
-    if (showThinking && (liveThink || (!streamSettled && streamPhase === 'thinking')) && !settledDupCheck(liveThink)) {
+    if (showThinking && (liveThink || (!streamSettled && streamPhase === 'thinking')) && !isPersistedTailDup(liveThink)) {
       entries.push({
         type: 'thinking',
         key: `live-th-${liveStream.turn_started_ts || liveStream.thinking_started_ts || 'cur'}`,
@@ -5409,21 +6160,24 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
       })
     }
 
+    const liveToolCards = []
+    const activeList = Object.values((liveStream && liveStream.active_tools) || {})
     if (showTools) {
-      const liveToolCards = []
       const recentList = Array.isArray(liveStream.recent_tools) ? liveStream.recent_tools : []
       for (const rt of recentList) {
         const tid = String((rt && rt.tool_call_id) || '')
         if (tid && persistedToolIds.has(tid)) continue
         const desc = describeToolCall((rt && rt.tool_name) || 'tool', null, rt && rt.label)
+        const title = (rt && rt.label) || desc.title
+        const preview = dedupToolPreview(title, (rt && rt.args_preview) || desc.preview)
         liveToolCards.push({
           key: `lrt-${tid || rt.started_ts || liveToolCards.length}`,
           id: tid,
           toolName: desc.name,
-          title: (rt && rt.label) || desc.title,
+          title,
           emoji: (rt && rt.emoji) || desc.emoji,
           kind: desc.kind,
-          preview: (rt && rt.args_preview) || desc.preview,
+          preview,
           prettyArgs: '',
           startedTs: Number(rt && rt.started_ts) || 0,
           durationS: Number(rt && rt.duration_s) || 0,
@@ -5435,18 +6189,19 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
           resultText: ''
         })
       }
-      const activeList = Object.values((liveStream && liveStream.active_tools) || {})
       for (const at of activeList) {
         const tid = String((at && at.tool_call_id) || '')
         const desc = describeToolCall((at && at.tool_name) || 'tool', null, at && at.label)
+        const title = (at && at.label) || desc.title
+        const preview = dedupToolPreview(title, (at && at.args_preview) || desc.preview)
         liveToolCards.push({
           key: `lat-${tid || at.started_ts || liveToolCards.length}`,
           id: tid,
           toolName: desc.name,
-          title: (at && at.label) || desc.title,
+          title,
           emoji: (at && at.emoji) || desc.emoji,
           kind: desc.kind,
-          preview: (at && at.args_preview) || desc.preview,
+          preview,
           prettyArgs: '',
           startedTs: Number(at && at.started_ts) || (liveAct && liveAct.since_ts) || 0,
           durationS: 0,
@@ -5459,6 +6214,7 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
         })
       }
       if (!activeList.length && liveAct && String(liveAct.kind || '').toLowerCase() !== 'think') {
+        const preview = dedupToolPreview(liveAct.label, liveAct.detail)
         liveToolCards.push({
           key: `lact-${liveAct.since_ts || liveAct.label}`,
           id: `lact-${liveAct.label}`,
@@ -5466,7 +6222,7 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
           title: liveAct.label,
           emoji: '',
           kind: String(liveAct.kind || 'run').toLowerCase(),
-          preview: String(liveAct.detail || ''),
+          preview,
           prettyArgs: '',
           startedTs: Number(liveAct.since_ts) || 0,
           durationS: 0,
@@ -5478,13 +6234,28 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
           resultText: ''
         })
       }
-      if (liveToolCards.length) {
-        entries.push({ type: 'tool_run', key: 'tr-live', tools: liveToolCards })
-      }
     }
 
     const draftTxt = String(liveStream.assistant_draft || '')
-    if (draftTxt.trim() && !(streamSettled && settledDupCheck(draftTxt))) {
+    const hasDraft = Boolean(draftTxt.trim()) && !isPersistedTailDup(draftTxt)
+    const isThinkingActive = !streamSettled && streamPhase === 'thinking'
+    const isToolsActive = !streamSettled && (activeList.length > 0 || streamPhase === 'tool_running' || streamPhase === 'awaiting_tool')
+
+    if (hasDraft && isToolsActive && !isThinkingActive) {
+      entries.push({
+        type: 'commentary',
+        key: `live-cm-${liveStream.turn_started_ts || 'cur'}`,
+        text: draftTxt,
+        ts: 0,
+        streaming: false
+      })
+    }
+
+    if (showTools && liveToolCards.length) {
+      entries.push({ type: 'tool_run', key: 'tr-live', tools: liveToolCards })
+    }
+
+    if (hasDraft && !isThinkingActive && !isToolsActive) {
       entries.push({
         type: 'prose',
         key: `live-pr-${liveStream.turn_started_ts || 'cur'}`,
@@ -5629,6 +6400,7 @@ export function LaneDetail({
   isRootOwner,
   boardMessages = [],
   allMembers = [],
+  artifacts = [],
   wsLive = false,
   showBack = true,
   onSelectScope = null,
@@ -5637,8 +6409,10 @@ export function LaneDetail({
   onOpenSession,
   onMutate
 }) {
-  const [retiring, setRetiring] = useState(false)
+  const [unitBusy, setUnitBusy] = useState('')
+  const [unitHint, setUnitHint] = useState('')
   const [tasksExpanded, setTasksExpanded] = useState(false)
+  const [artifactsOpen, setArtifactsOpen] = useState(false)
   const [viewMode, setViewMode] = useState('session')
   const [showTools, setShowTools] = useState(true)
   const [showThinking, setShowThinking] = useState(true)
@@ -5647,6 +6421,7 @@ export function LaneDetail({
   const [unseenCount, setUnseenCount] = useState(0)
 
   const laneBodyRef = useRef(null)
+  const laneSentinelRef = useRef(null)
   const nearBottomRef = useRef(true)
   const prevMemberRef = useRef(member.session || '')
   const prevCountRef = useRef(0)
@@ -5658,6 +6433,8 @@ export function LaneDetail({
   const tel = telemetry || member.telemetry || {}
   const avatarRole = normalizeAvatarRole(member.avatar_role, member.role_profile || member.kind, name)
   const retired = isRetiredMember(member)
+  const rawStateLower = String(member.display_state || member.state || '').toLowerCase()
+  const paused = !retired && (rawStateLower === 'paused' || rawStateLower === 'frozen')
   const working = !retired && isWorkingState(member.display_state || member.state)
   const liveStream = useMemberLiveStream(member.session, tipSessionId, (q.data || {}).live_stream || member.live_stream)
   const liveAct = working && member.live_activity && member.live_activity.label ? member.live_activity : null
@@ -5672,6 +6449,22 @@ export function LaneDetail({
   const callsOrigin = useZeroOrigin(laneCalls)
   const tokOrigin = useZeroOrigin(laneTokens)
   const waitClean = cleanHandle(member.waiting_on_label)
+
+  const memberArtifacts = useMemo(() => {
+    const list = Array.isArray(artifacts) ? artifacts : []
+    const sid = String(member.session || '')
+    const nm = String(name || '').toLowerCase()
+    return list
+      .filter(a => {
+        if (!a) return false
+        const ps = String(a.producer_session || a.session || '')
+        const pl = String(a.producer_label || a.producer || '').toLowerCase()
+        if (sid && ps && ps === sid) return true
+        if (nm && pl && pl === nm) return true
+        return false
+      })
+      .map(a => ({ ...a, artifact_id: a.artifact_id || a.id, kind: a.kind || a.type }))
+  }, [artifacts, member.session, name])
 
   const sessionEntries = useMemo(
     () => buildLiveTurnEntries((q.data || {}).items || [], liveStream, member, showTools, showThinking),
@@ -5767,19 +6560,49 @@ export function LaneDetail({
     return undefined
   }, [member.session, viewMode, tailSig, sessionEntries.length])
 
-  const handleRetire = useCallback(async () => {
-    if (retiring || retired || closed || isRootOwner || !viewer) return
-    setRetiring(true)
-    try {
-      const out = await ctx.rest('/say', {
-        method: 'POST',
-        body: { viewer, scope_id: effectiveScopeId, to: member.session || name, action: 'retire' }
-      })
-      if (out && out.ok && onMutate) onMutate()
-    } finally {
-      setRetiring(false)
-    }
-  }, [retiring, retired, closed, isRootOwner, viewer, ctx, effectiveScopeId, member, name, onMutate])
+  useEffect(() => {
+    if (viewMode !== 'session' || typeof IntersectionObserver === 'undefined') return undefined
+    const root = laneBodyRef.current
+    const sentinel = laneSentinelRef.current
+    if (!root || !sentinel) return undefined
+    const io = new IntersectionObserver(
+      entries => {
+        const hit = entries[0]
+        if (!hit) return
+        const vis = Boolean(hit.isIntersecting)
+        if (vis !== nearBottomRef.current) {
+          nearBottomRef.current = vis
+          setPinnedBottom(vis)
+          if (vis) setUnseenCount(0)
+        }
+      },
+      { root, threshold: 0.05 }
+    )
+    io.observe(sentinel)
+    return () => io.disconnect()
+  }, [viewMode, member.session])
+
+  const handleUnitAction = useCallback(
+    async action => {
+      if (unitBusy || retired || closed || isRootOwner || !viewer) return
+      setUnitBusy(action)
+      setUnitHint('')
+      try {
+        const out = await ctx.rest('/say', {
+          method: 'POST',
+          body: { viewer, scope_id: effectiveScopeId, to: member.session || name, action }
+        })
+        if (out && out.ok) {
+          setUnitHint(action === 'pause' ? t('lane.pausedAck') : action === 'resume' ? t('lane.resumedAck') : action === 'nudge' ? t('lane.nudgedAck') : '')
+          if (typeof q.refetch === 'function') q.refetch()
+          if (onMutate) onMutate()
+        }
+      } finally {
+        setUnitBusy('')
+      }
+    },
+    [unitBusy, retired, closed, isRootOwner, viewer, ctx, effectiveScopeId, member, name, q, onMutate, t]
+  )
 
   return jsxs('section', {
     className: 'hsw-drawer',
@@ -5888,18 +6711,52 @@ export function LaneDetail({
               {
                 className: 'hsw-drawer-actions',
                 children: [
+                  unitHint ? jsx('span', { className: 'hsw-unit-feedback', children: unitHint }, 'ufb') : null,
                   !closed && !retired && !isRootOwner
-                    ? jsx(
-                        'button',
+                    ? jsxs(
+                        'div',
                         {
-                          type: 'button',
-                          className: 'hsw-retire-btn',
-                          disabled: retiring,
-                          onClick: handleRetire,
-                          title: t('lane.retireHint'),
-                          children: retiring ? '…' : t('lane.retire')
+                          className: 'hsw-unit-controls',
+                          children: [
+                            jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'hsw-unit-btn',
+                                disabled: Boolean(unitBusy),
+                                onClick: () => handleUnitAction('nudge'),
+                                title: t('lane.nudgeHint'),
+                                children: t('lane.nudge')
+                              },
+                              'nudge'
+                            ),
+                            jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: cn('hsw-unit-btn', paused && 'is-resume'),
+                                disabled: Boolean(unitBusy),
+                                onClick: () => handleUnitAction(paused ? 'resume' : 'pause'),
+                                title: paused ? t('lane.resumeHint') : t('lane.pauseHint'),
+                                children: paused ? t('lane.resume') : t('lane.pause')
+                              },
+                              'pause-res'
+                            ),
+                            jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'hsw-retire-btn',
+                                disabled: Boolean(unitBusy),
+                                onClick: () => handleUnitAction('retire'),
+                                title: t('lane.retireHint'),
+                                children: t('lane.retire')
+                              },
+                              'retire'
+                            )
+                          ]
                         },
-                        'retire'
+                        'u-ctrl'
                       )
                     : null,
                   jsx(
@@ -6114,82 +6971,123 @@ export function LaneDetail({
             'claims'
           )
         : null,
-      jsxs(
+      memberArtifacts.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-drawer-artifacts',
+              children: [
+                jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-drawer-tasks-toggle',
+                    'aria-expanded': artifactsOpen,
+                    onClick: () => setArtifactsOpen(v => !v),
+                    children: [
+                      jsx('span', { className: 'hsw-section-label-inline', children: t('attachments.memberArtifacts') }, 'lbl'),
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: String(memberArtifacts.length) }, 'cnt'),
+                      jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                      jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: artifactsOpen ? '⌄' : '›' }, 'chv')
+                    ]
+                  },
+                  'tgl'
+                ),
+                artifactsOpen
+                  ? jsx(AttachmentStrip, { t, ctx, scopeId: effectiveScopeId, attachments: memberArtifacts, maxInitial: 8 }, 'strip')
+                  : null
+              ]
+            },
+            'artifacts'
+          )
+        : null,
+      jsx(
         'div',
         {
           className: 'hsw-lane-scroll-wrap',
-          children: [
-            jsx(
-              'div',
-              {
-                ref: laneBodyRef,
-                className: 'hsw-lane-body',
-                onScroll: viewMode === 'session' ? handleScroll : undefined,
-                children:
-                  viewMode === 'board'
-                    ? memberBoardPosts.length
-                      ? memberBoardPosts.map(m => {
-                          const senderLabel = resolveSenderLabel(m, memberBySession)
-                          const toLabel = resolveToLabel(m, memberBySession)
-                          const senderMem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
-                          const seqNum = m.board_seq ?? m.seq
-                          return jsx(
-                            BoardCard,
-                            {
-                              t,
-                              m,
-                              senderLabel,
-                              toLabel,
-                              avatarRole: normalizeAvatarRole(
-                                senderMem && senderMem.avatar_role,
-                                senderMem && senderMem.role_profile,
-                                senderLabel
-                              ),
-                              retired: isRetiredMember(senderMem),
-                              isAllView: false,
-                              isHighlighted: false,
-                              isExpanded: Boolean(expandedBoardSeqs[seqNum]),
-                              onSelectScope: onSelectScope || (() => {}),
-                              onToggleExpand: seq => setExpandedBoardSeqs(p => ({ ...p, [seq]: !p[seq] })),
-                              onAsk,
-                              onClearHighlight: null
-                            },
-                            `mb-${m.db_id || seqNum}`
-                          )
-                        })
-                      : jsx(PanelEmpty, { icon: 'comment', title: t('lane.boardEmpty'), description: t('lane.boardEmptyHint') }, 'b-empty')
-                    : q.isLoading && !q.data && !liveStream
-                      ? jsx('div', { className: 'hsw-lane-loading', children: t('lane.loading') }, 'loading')
-                      : q.isError || apiError
-                        ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: apiError || t('lane.errorHint') }, 'err')
-                        : sessionEntries.length
-                          ? sessionEntries.map(entry => {
+          children: jsx(
+            'div',
+            {
+              ref: laneBodyRef,
+              className: 'hsw-lane-body',
+              onScroll: viewMode === 'session' ? handleScroll : undefined,
+              children:
+                viewMode === 'board'
+                  ? memberBoardPosts.length
+                    ? memberBoardPosts.map(m => {
+                        const senderLabel = resolveSenderLabel(m, memberBySession)
+                        const toLabel = resolveToLabel(m, memberBySession)
+                        const senderMem = m.sender_session ? memberBySession.get(String(m.sender_session)) : null
+                        const seqNum = m.board_seq ?? m.seq
+                        return jsx(
+                          BoardCard,
+                          {
+                            t,
+                            ctx,
+                            scopeId: effectiveScopeId,
+                            m,
+                            senderLabel,
+                            toLabel,
+                            avatarRole: normalizeAvatarRole(
+                              senderMem && senderMem.avatar_role,
+                              senderMem && senderMem.role_profile,
+                              senderLabel
+                            ),
+                            retired: isRetiredMember(senderMem),
+                            isAllView: false,
+                            isHighlighted: false,
+                            isExpanded: Boolean(expandedBoardSeqs[seqNum]),
+                            onSelectScope: onSelectScope || (() => {}),
+                            onToggleExpand: seq => setExpandedBoardSeqs(p => ({ ...p, [seq]: !p[seq] })),
+                            onAsk,
+                            onClearHighlight: null
+                          },
+                          `mb-${m.db_id || seqNum}`
+                        )
+                      })
+                    : jsx(PanelEmpty, { icon: 'comment', title: t('lane.boardEmpty'), description: t('lane.boardEmptyHint') }, 'b-empty')
+                  : q.isLoading && !q.data && !liveStream
+                    ? jsx('div', { className: 'hsw-lane-loading', children: t('lane.loading') }, 'loading')
+                    : q.isError || apiError
+                      ? jsx(PanelEmpty, { icon: 'warning', title: t('lane.error'), description: apiError || t('lane.errorHint') }, 'err')
+                      : sessionEntries.length
+                        ? [
+                            ...sessionEntries.map(entry => {
                               if (entry.type === 'thinking') return jsx(ThinkingAccordion, { entry, t }, entry.key)
                               if (entry.type === 'tool_run') return jsx(ToolRunGroup, { tools: entry.tools, t }, entry.key)
                               if (entry.type === 'user') return jsx(TurnUserCard, { entry, t }, entry.key)
                               if (entry.type === 'system') return jsx(TurnSystemCard, { entry, t }, entry.key)
+                              if (entry.type === 'commentary') return jsx(TurnCommentaryCard, { entry, t }, entry.key)
                               return jsx(TurnProseCard, { entry, t }, entry.key)
-                            })
-                          : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') }, 'empty')
-              },
-              'body'
-            ),
-            viewMode === 'session' && !pinnedBottom
-              ? jsx(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'hsw-jump-latest',
-                    onClick: scrollToLatest,
-                    children: unseenCount > 0 ? t('lane.jumpLatestN', unseenCount) : t('lane.jumpLatest')
-                  },
-                  'jump'
-                )
-              : null
-          ]
+                            }),
+                            jsx('div', { ref: laneSentinelRef, className: 'hsw-lane-sentinel', 'aria-hidden': 'true' }, 'sentinel')
+                          ]
+                        : jsx(PanelEmpty, { icon: 'comment-discussion', title: t('lane.empty'), description: t('lane.emptyHint') }, 'empty')
+            },
+            'body'
+          )
         },
         'scroll'
       ),
+      viewMode === 'session' && !pinnedBottom
+        ? jsx(
+            'div',
+            {
+              className: 'hsw-lane-footer',
+              children: jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-jump-latest',
+                  onClick: scrollToLatest,
+                  children: unseenCount > 0 ? t('lane.jumpLatestN', unseenCount) : t('lane.jumpLatest')
+                },
+                'jump'
+              )
+            },
+            'footer'
+          )
+        : null,
       jsx(
         LaneSay,
         {
@@ -6208,7 +7106,71 @@ export function LaneDetail({
   })
 }
 
-const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSelect, onSelectScope }) {
+const resolveMemberTriageTier = m => {
+  const raw = String((m && m.triage_tier) || '').toLowerCase()
+  if (raw === 'attention' || raw === 'active' || raw === 'standby') return raw
+  const st = String((m && (m.display_state || m.state)) || '').toLowerCase()
+  if (
+    Boolean(m && m.waiting_on_label) ||
+    (Number(m && m.unread) || 0) > 0 ||
+    st === 'waiting_escalation' ||
+    st === 'blocked' ||
+    st === 'failed' ||
+    st === 'error'
+  ) {
+    return 'attention'
+  }
+  if (m && !isRetiredMember(m) && isWorkingState(m.display_state || m.state)) return 'active'
+  return 'standby'
+}
+
+const TRIAGE_ORDER = { attention: 0, active: 1, standby: 2 }
+
+const MemberSparkline = memo(function MemberSparkline({ bins, tone = 'info' }) {
+  const pts = useMemo(() => {
+    if (!Array.isArray(bins) || bins.length < 2) return ''
+    const nums = bins.map(v => Math.max(0, Number(v) || 0))
+    const max = Math.max(1, ...nums)
+    const w = 36
+    const h = 12
+    const padY = 1.5
+    return nums
+      .map((val, idx) => {
+        const x = nums.length === 1 ? w : (idx / (nums.length - 1)) * w
+        const y = h - padY - (val / max) * (h - padY * 2)
+        return `${x.toFixed(1)},${y.toFixed(1)}`
+      })
+      .join(' ')
+  }, [bins])
+  if (!pts) return null
+  return jsx(
+    'span',
+    {
+      className: cn('hsw-spark-wrap', `is-${tone}`),
+      'aria-hidden': 'true',
+      children: jsx(
+        'svg',
+        {
+          className: 'hsw-spark-svg',
+          width: '36',
+          height: '12',
+          viewBox: '0 0 36 12',
+          children: jsx('polyline', {
+            points: pts,
+            fill: 'none',
+            stroke: 'currentColor',
+            strokeWidth: '1.4',
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round'
+          })
+        },
+        'svg'
+      )
+    }
+  )
+})
+
+const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, compact = false, onSelect, onSelectScope }) {
   const name = label(m)
   const retired = isRetiredMember(m)
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
@@ -6337,7 +7299,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
 
   return jsxs('button', {
     type: 'button',
-    className: cn('hsw-member-card', retired && 'is-retired', working && 'is-live', active && 'is-selected'),
+    className: cn('hsw-member-card', compact && 'is-compact', retired && 'is-retired', working && 'is-live', active && 'is-selected'),
     onClick: () => onSelect(m),
     children: [
       jsx(RoleAvatar, { role: avatarRole, size: 32, retired }, 'av'),
@@ -6430,6 +7392,9 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
                         'unread'
                       )
                     : null,
+                  Array.isArray(m.activity_bins) && m.activity_bins.length >= 2
+                    ? jsx(MemberSparkline, { bins: m.activity_bins, tone: working ? 'good' : stateTone }, 'spark')
+                    : null,
                   metaNodes.length
                     ? jsx(
                         'span',
@@ -6458,6 +7423,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, onSe
 
 const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry, wsLive = false, selected, onSelect, onSelectScope, onAsk, onOpenSession, onMutate }) {
   const [query, setQuery] = useState('')
+  const [triageFilter, setTriageFilter] = useState('all')
   const [cursorSession, setCursorSession] = useState(null)
   const [retiredOpen, setRetiredOpen] = useState(null)
   const [isWide, setIsWide] = useState(false)
@@ -6491,7 +7457,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
   }, [telemetry])
 
   const q = query.trim().toLowerCase()
-  const filtered = useMemo(() => {
+  const searchMatched = useMemo(() => {
     if (!q) return members
     return members.filter(m =>
       [label(m), m.role, m.kind, m.role_profile, m.objective, m.goal, m.last_message_preview, m.model]
@@ -6499,8 +7465,35 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
     )
   }, [members, q])
 
-  const teamRows = useMemo(() => filtered.filter(m => !isRetiredMember(m)), [filtered])
-  const retiredRows = useMemo(() => filtered.filter(m => isRetiredMember(m)), [filtered])
+  const triageCounts = useMemo(() => {
+    const counts = { attention: 0, active: 0, standby: 0 }
+    for (const m of searchMatched) {
+      if (isRetiredMember(m)) continue
+      const tier = resolveMemberTriageTier(m)
+      if (counts[tier] != null) counts[tier]++
+    }
+    return counts
+  }, [searchMatched])
+
+  const teamRows = useMemo(() => {
+    const activeList = searchMatched.filter(m => !isRetiredMember(m))
+    const byTier =
+      triageFilter === 'all' ? activeList : activeList.filter(m => resolveMemberTriageTier(m) === triageFilter)
+    if (byTier.length <= 8) return byTier
+    return byTier.slice().sort((a, b) => {
+      const da = TRIAGE_ORDER[resolveMemberTriageTier(a)] ?? 9
+      const db = TRIAGE_ORDER[resolveMemberTriageTier(b)] ?? 9
+      if (da !== db) return da - db
+      return String(label(a)).localeCompare(String(label(b)))
+    })
+  }, [searchMatched, triageFilter])
+
+  const retiredRows = useMemo(() => {
+    if (triageFilter !== 'all') return []
+    return searchMatched.filter(m => isRetiredMember(m))
+  }, [searchMatched, triageFilter])
+  const denseMode = teamRows.length > 8
+  const filtered = useMemo(() => [...teamRows, ...retiredRows], [teamRows, retiredRows])
   const showRetired = retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q)
   const navRows = useMemo(() => (showRetired ? [...teamRows, ...retiredRows] : teamRows), [teamRows, retiredRows, showRetired])
 
@@ -6568,6 +7561,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
           isRootOwner: Boolean(rootOwner && selectedMember.session === rootOwner),
           boardMessages: data.messages || [],
           allMembers: members,
+          artifacts: data.artifacts || [],
           wsLive,
           showBack: true,
           onSelectScope,
@@ -6603,6 +7597,35 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                 })
               },
               'search'
+            ),
+            jsx(
+              'div',
+              {
+                className: 'hsw-triage-bar',
+                role: 'group',
+                'aria-label': t('members.triageLabel'),
+                children: [
+                  { id: 'attention', label: t('members.triageAttention'), count: triageCounts.attention, cls: 'is-attn' },
+                  { id: 'active', label: t('members.triageActive'), count: triageCounts.active, cls: 'is-act' },
+                  { id: 'standby', label: t('members.triageStandby'), count: triageCounts.standby, cls: 'is-std' }
+                ].map(tier =>
+                  jsxs(
+                    'button',
+                    {
+                      type: 'button',
+                      className: cn('hsw-triage-pill', tier.cls, triageFilter === tier.id && 'is-on'),
+                      'aria-pressed': triageFilter === tier.id,
+                      onClick: () => setTriageFilter(cur => (cur === tier.id ? 'all' : tier.id)),
+                      children: [
+                        jsx('span', { children: tier.label }, 'lbl'),
+                        jsx('span', { className: 'hsw-triage-cnt hsw-mono', children: String(tier.count) }, 'cnt')
+                      ]
+                    },
+                    tier.id
+                  )
+                )
+              },
+              'triage'
             )
           ]
         },
@@ -6619,7 +7642,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                   ? jsxs(
                       'section',
                       {
-                        className: 'hsw-section',
+                        className: cn('hsw-section', denseMode && 'is-dense'),
                         children: [
                           jsxs(
                             'div',
@@ -6656,6 +7679,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                                 tel: telFor[m.session],
                                 isAllView,
                                 active: m.session === highlightedSession,
+                                compact: denseMode,
                                 onSelect,
                                 onSelectScope
                               },
@@ -6671,7 +7695,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
                   ? jsxs(
                       'section',
                       {
-                        className: 'hsw-section',
+                        className: cn('hsw-section', denseMode && 'is-dense'),
                         children: [
                           jsxs(
                             'button',
@@ -6752,6 +7776,7 @@ const Members = memo(function Members({ t, ctx, viewer, scopeId, data, telemetry
               isRootOwner: Boolean(rootOwner && detailMember.session === rootOwner),
               boardMessages: data.messages || [],
               allMembers: members,
+              artifacts: data.artifacts || [],
               wsLive,
               showBack: false,
               onSelectScope,
@@ -6839,6 +7864,7 @@ function normalizeGraphData(state) {
       clusters: Array.isArray(g.clusters) ? g.clusters : [],
       nodes: Array.isArray(g.nodes) ? g.nodes : [],
       edges: Array.isArray(g.edges) ? g.edges : [],
+      dep_edges: Array.isArray(g.dep_edges) ? g.dep_edges : [],
       timeline: g.timeline || { total_posts: 0, start_ts: 0, end_ts: 0, span_seconds: 0, events: [] }
     }
   }
@@ -6875,7 +7901,7 @@ function normalizeGraphData(state) {
     if (!byScope.has(cid)) byScope.set(cid, [])
     byScope.get(cid).push(n)
   }
-  const clusters = [...byScope.entries()].slice(0, 6).map(([cid, list]) => {
+  const clusters = [...byScope.entries()].slice(0, 8).map(([cid, list]) => {
     const scopeSteps = steps.filter(s => (s.scope_id || 'other') === cid)
     const cDone = scopeSteps.length
       ? scopeSteps.filter(s => s.status === 'done' || s.status === 'skipped').length
@@ -6894,6 +7920,25 @@ function normalizeGraphData(state) {
       step_ids: scopeSteps.map(s => s.id)
     }
   })
+
+  const stepOwnerById = new Map()
+  for (const s of steps) {
+    const sid = Number(s.id || s.step_id)
+    const owner = s.owner_session || s.assigned_to || ''
+    if (sid && owner) stepOwnerById.set(sid, owner)
+  }
+  const dep_edges = []
+  for (const s of steps) {
+    const toId = s.owner_session || s.assigned_to || ''
+    const deps = Array.isArray(s.depends_on) ? s.depends_on : []
+    if (!toId || !deps.length) continue
+    for (const depStepId of deps) {
+      const fromId = stepOwnerById.get(Number(depStepId))
+      if (fromId && fromId !== toId) {
+        dep_edges.push({ from_id: fromId, to_id: toId, step_id: s.id || s.step_id, status: s.status || 'pending' })
+      }
+    }
+  }
 
   const events = messages.map(m => ({
     seq: m.seq,
@@ -6923,6 +7968,7 @@ function normalizeGraphData(state) {
     clusters,
     nodes,
     edges: [],
+    dep_edges,
     timeline: {
       total_posts: events.length,
       start_ts: startTs,
@@ -7033,17 +8079,29 @@ function computeHiveLayout(clusterCount) {
     ]
     return { viewW: 620, viewH: 384, cx, cy, R, slots }
   }
-  const cx = 310
-  const cy = 276
-  const slots = [
-    [cx, cy - dyVert],
-    [cx + dxDiag, cy - dyDiag],
-    [cx + dxDiag, cy + dyDiag],
-    [cx, cy + dyVert],
-    [cx - dxDiag, cy + dyDiag],
-    [cx - dxDiag, cy - dyDiag]
-  ]
-  return { viewW: 620, viewH: 552, cx, cy, R, slots }
+  if (clusterCount <= 6) {
+    const cx = 310
+    const cy = 276
+    const slots = [
+      [cx, cy - dyVert],
+      [cx + dxDiag, cy - dyDiag],
+      [cx + dxDiag, cy + dyDiag],
+      [cx, cy + dyVert],
+      [cx - dxDiag, cy + dyDiag],
+      [cx - dxDiag, cy - dyDiag]
+    ]
+    return { viewW: 620, viewH: 552, cx, cy, R, slots }
+  }
+  const smallR = 82
+  const cx = 340
+  const cy = 300
+  const orbit = 228
+  const slots = []
+  for (let i = 0; i < 8; i++) {
+    const theta = -Math.PI / 2 + (i * Math.PI) / 4
+    slots.push([cx + orbit * Math.cos(theta), cy + orbit * Math.sin(theta)])
+  }
+  return { viewW: 680, viewH: 600, cx, cy, R: smallR, slots }
 }
 
 function computeZoomedViewBox(viewW, viewH, zoom, focusX, focusY) {
@@ -7176,7 +8234,28 @@ const HiveCanvas = memo(function HiveCanvas({
     }
     return out
   }, [graph.clusters, graph.center, replay.nodes, t])
-  const clusters = useMemo(() => nonEmptyClusters.slice(0, 6), [nonEmptyClusters])
+  const clusters = useMemo(() => nonEmptyClusters.slice(0, 8), [nonEmptyClusters])
+
+  const clusterDepLinks = useMemo(() => {
+    const deps = Array.isArray(graph.dep_edges) ? graph.dep_edges : []
+    if (!deps.length) return []
+    const nodeCluster = new Map()
+    for (const c of clusters) {
+      for (const mid of c.member_ids || []) nodeCluster.set(mid, c.id)
+    }
+    const seen = new Set()
+    const links = []
+    for (const de of deps) {
+      const c1 = nodeCluster.get(de.from_id)
+      const c2 = nodeCluster.get(de.to_id)
+      if (!c1 || !c2 || c1 === c2) continue
+      const key = `${c1}->${c2}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      links.push({ key, fromCluster: c1, toCluster: c2 })
+    }
+    return links
+  }, [graph.dep_edges, clusters])
 
   const staticGeo = useMemo(() => {
     const layout = computeHiveLayout(clusters.length)
@@ -7287,8 +8366,8 @@ const HiveCanvas = memo(function HiveCanvas({
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const isSelected = selectedClusterId === c.id
               const isDimmed = Boolean(selectedClusterId && !isSelected)
-              const visibleNodes = cNodes.slice(0, 8)
-              const overflow = Math.max(0, cNodes.length - 8)
+              const visibleNodes = isSelected ? cNodes : cNodes.slice(0, 12)
+              const overflow = Math.max(0, cNodes.length - visibleNodes.length)
 
               return jsxs(
                 'div',
@@ -7409,6 +8488,22 @@ const HiveCanvas = memo(function HiveCanvas({
           role: 'img',
           'aria-label': t('graph.hive'),
           children: [
+            ...clusterDepLinks.map(dl => {
+              const g1 = clusterGeos.find(g => g && g.id === dl.fromCluster)
+              const g2 = clusterGeos.find(g => g && g.id === dl.toCluster)
+              if (!g1 || !g2) return null
+              return jsx(
+                'line',
+                {
+                  x1: g1.hx,
+                  y1: g1.hy,
+                  x2: g2.hx,
+                  y2: g2.hy,
+                  className: 'hsw-hex-dep-link'
+                },
+                `cdep-${dl.key}`
+              )
+            }),
             ...clusters.map((c, idx) => {
               const geo = clusterGeos[idx]
               if (!geo) return null
@@ -7454,8 +8549,8 @@ const HiveCanvas = memo(function HiveCanvas({
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const isSelected = selectedClusterId === c.id
               const isDimmed = Boolean(selectedClusterId && !isSelected)
-              const visibleNodes = cNodes.slice(0, 6)
-              const overflow = Math.max(0, cNodes.length - 6)
+              const visibleNodes = cNodes.slice(0, isSelected ? 12 : 8)
+              const overflow = Math.max(0, cNodes.length - visibleNodes.length)
 
               return jsxs(
                 'g',
@@ -7523,7 +8618,7 @@ const HiveCanvas = memo(function HiveCanvas({
                             jsxs(
                               'div',
                               {
-                                className: cn('hsw-hex-members', visibleNodes.length <= 2 && 'is-few'),
+                                className: cn('hsw-hex-members', visibleNodes.length <= 2 && 'is-few', visibleNodes.length > 4 && 'is-dense'),
                                 children: [
                                   ...visibleNodes.map(n => {
                                     const isHot =
@@ -7746,10 +8841,46 @@ const MentionsSvgDefs = memo(function MentionsSvgDefs() {
           children: jsx('path', { d: 'M0,1 L9,5 L0,9 z', className: 'hsw-arr is-hot' })
         },
         'hot'
+      ),
+      jsx(
+        'marker',
+        {
+          id: 'hsw-arr-dep',
+          viewBox: '0 0 10 10',
+          refX: '8',
+          refY: '5',
+          markerWidth: '5',
+          markerHeight: '5',
+          orient: 'auto-start-reverse',
+          children: jsx('path', { d: 'M0,1 L9,5 L0,9 z', className: 'hsw-arr is-dep' })
+        },
+        'dep'
       )
     ]
   })
 })
+
+function computeEdgeCurve(p1, p2, maxBend = 34) {
+  const mx = (p1.x + p2.x) / 2
+  const my = (p1.y + p2.y) / 2
+  const dx = p2.x - p1.x
+  const dy = p2.y - p1.y
+  const len = Math.hypot(dx, dy) || 1
+  const padStart = p1.isCenter ? 28 : 20
+  const padEnd = p2.isCenter ? 32 : 23
+  const sx = p1.x + (dx / len) * padStart
+  const sy = p1.y + (dy / len) * padStart
+  const ex = p2.x - (dx / len) * padEnd
+  const ey = p2.y - (dy / len) * padEnd
+  const curve = Math.min(maxBend, len * 0.16)
+  const qx = mx - (dy / len) * curve
+  const qy = my + (dx / len) * curve
+  return {
+    d: `M${sx.toFixed(1)},${sy.toFixed(1)} Q${qx.toFixed(1)},${qy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`,
+    midX: 0.25 * sx + 0.5 * qx + 0.25 * ex,
+    midY: 0.25 * sy + 0.5 * qy + 0.25 * ey
+  }
+}
 
 const MentionsCanvas = memo(function MentionsCanvas({
   graph,
@@ -7764,36 +8895,18 @@ const MentionsCanvas = memo(function MentionsCanvas({
   isNarrow = false,
   t
 }) {
-  const viewW = 620
-  const viewH = 384
-  const cx = viewW / 2
-
   const selectedMemberSet = useMemo(() => {
     if (!selectedClusterId) return null
     const cl = (graph.clusters || []).find(c => c.id === selectedClusterId)
     return cl ? new Set(cl.member_ids || []) : null
   }, [graph.clusters, selectedClusterId])
 
-  const { nodePos, placedNodes, authorityNodes, ringCy, ringRx, ringRy } = useMemo(() => {
+  const { nodePos, placedNodes, authorityNodes, ringGuides, stageW, stageH, stageCx, ringCy, isDenseRing } = useMemo(() => {
     const pos = new Map()
     const auth = replay.nodes.filter(
       n => n.id !== graph.center.id && (n.is_authority || n.cluster_id === '__authority__')
     )
     const hasAuth = auth.length > 0
-    const rCy = hasAuth ? 218 : viewH / 2 - 4
-    const rRx = 228
-    const rRy = hasAuth ? 118 : 140
-
-    pos.set(graph.center.id, { x: cx, y: rCy, isCenter: true, isAuthority: false, data: graph.center })
-
-    if (hasAuth) {
-      const span = Math.min(180, (auth.length - 1) * 110)
-      auth.forEach((an, idx) => {
-        const ax = auth.length === 1 ? cx : cx - span / 2 + (idx * span) / (auth.length - 1)
-        pos.set(an.id, { x: ax, y: 44, isCenter: false, isAuthority: true, data: an })
-      })
-    }
-
     const clusterOrder = new Map(graph.clusters.map((c, idx) => [c.id, idx]))
     const ringNodes = replay.nodes
       .filter(n => n.id !== graph.center.id && !n.is_authority && n.cluster_id !== '__authority__')
@@ -7804,21 +8917,84 @@ const MentionsCanvas = memo(function MentionsCanvas({
         if (ca !== cb) return ca - cb
         return (a.started_ts || 0) - (b.started_ts || 0)
       })
-      .slice(0, 20)
+      .slice(0, 36)
 
-    const count = Math.max(1, ringNodes.length)
-    ringNodes.forEach((n, idx) => {
-      const theta = (hasAuth ? -Math.PI * 0.36 : -Math.PI / 2) + (idx * 2 * Math.PI) / count
-      pos.set(n.id, {
-        x: cx + rRx * Math.cos(theta),
-        y: rCy + rRy * Math.sin(theta),
-        isCenter: false,
-        isAuthority: false,
-        data: n
+    const dense = ringNodes.length > 16
+    const vW = dense ? 680 : 620
+    const vH = dense ? (hasAuth ? 452 : 424) : 384
+    const cx = vW / 2
+    const rCy = dense ? (hasAuth ? 256 : 216) : hasAuth ? 218 : vH / 2 - 4
+
+    pos.set(graph.center.id, { x: cx, y: rCy, isCenter: true, isAuthority: false, data: graph.center })
+
+    if (hasAuth) {
+      const span = Math.min(200, (auth.length - 1) * 110)
+      auth.forEach((an, idx) => {
+        const ax = auth.length === 1 ? cx : cx - span / 2 + (idx * span) / (auth.length - 1)
+        pos.set(an.id, { x: ax, y: 40, isCenter: false, isAuthority: true, data: an })
       })
-    })
-    return { nodePos: pos, placedNodes: ringNodes, authorityNodes: auth, ringCy: rCy, ringRx: rRx, ringRy: rRy }
-  }, [graph.center, graph.clusters, replay.nodes, cx, viewH])
+    }
+
+    const guides = []
+    if (dense) {
+      const innerCount = Math.min(14, ringNodes.length)
+      const innerNodes = ringNodes.slice(0, innerCount)
+      const outerNodes = ringNodes.slice(innerCount)
+      const rx1 = 154
+      const ry1 = hasAuth ? 86 : 98
+      const rx2 = 276
+      const ry2 = hasAuth ? 150 : 168
+      guides.push({ rx: rx1, ry: ry1 }, { rx: rx2, ry: ry2 })
+      innerNodes.forEach((n, idx) => {
+        const theta = -Math.PI / 2 + (idx * 2 * Math.PI) / Math.max(1, innerNodes.length)
+        pos.set(n.id, {
+          x: cx + rx1 * Math.cos(theta),
+          y: rCy + ry1 * Math.sin(theta),
+          isCenter: false,
+          isAuthority: false,
+          data: n
+        })
+      })
+      const outerTotal = Math.max(1, outerNodes.length)
+      outerNodes.forEach((n, idx) => {
+        const theta = -Math.PI / 2 + Math.PI / outerTotal + (idx * 2 * Math.PI) / outerTotal
+        pos.set(n.id, {
+          x: cx + rx2 * Math.cos(theta),
+          y: rCy + ry2 * Math.sin(theta),
+          isCenter: false,
+          isAuthority: false,
+          data: n
+        })
+      })
+    } else {
+      const rRx = 228
+      const rRy = hasAuth ? 118 : 140
+      guides.push({ rx: rRx, ry: rRy })
+      const count = Math.max(1, ringNodes.length)
+      ringNodes.forEach((n, idx) => {
+        const theta = (hasAuth ? -Math.PI * 0.36 : -Math.PI / 2) + (idx * 2 * Math.PI) / count
+        pos.set(n.id, {
+          x: cx + rRx * Math.cos(theta),
+          y: rCy + rRy * Math.sin(theta),
+          isCenter: false,
+          isAuthority: false,
+          data: n
+        })
+      })
+    }
+
+    return {
+      nodePos: pos,
+      placedNodes: ringNodes,
+      authorityNodes: auth,
+      ringGuides: guides,
+      stageW: vW,
+      stageH: vH,
+      stageCx: cx,
+      ringCy: rCy,
+      isDenseRing: dense
+    }
+  }, [graph.center, graph.clusters, replay.nodes])
 
   const activeEvent = replay.activeEvent
   const activeTargets = useMemo(() => new Set(eventTargets(activeEvent)), [activeEvent])
@@ -7829,22 +9005,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
       const p1 = nodePos.get(e.from_id)
       const p2 = nodePos.get(e.to_id)
       if (!p1 || !p2 || e.from_id === e.to_id) continue
-      const mx = (p1.x + p2.x) / 2
-      const my = (p1.y + p2.y) / 2
-      const dx = p2.x - p1.x
-      const dy = p2.y - p1.y
-      const len = Math.hypot(dx, dy) || 1
-      const padStart = p1.isCenter ? 28 : 22
-      const padEnd = p2.isCenter ? 32 : 25
-      const sx = p1.x + (dx / len) * padStart
-      const sy = p1.y + (dy / len) * padStart
-      const ex = p2.x - (dx / len) * padEnd
-      const ey = p2.y - (dy / len) * padEnd
-      const curve = Math.min(34, len * 0.16)
-      const qx = mx - (dy / len) * curve
-      const qy = my + (dx / len) * curve
-      const midX = 0.25 * sx + 0.5 * qx + 0.25 * ex
-      const midY = 0.25 * sy + 0.5 * qy + 0.25 * ey
+      const geo = computeEdgeCurve(p1, p2, 34)
       const isHot =
         activeEvent &&
         activeEvent.from_id === e.from_id &&
@@ -7854,9 +9015,9 @@ const MentionsCanvas = memo(function MentionsCanvas({
       const isClusterRelated = !selectedMemberSet || selectedMemberSet.has(e.from_id) || selectedMemberSet.has(e.to_id)
       out.push({
         key: `${e.from_id}->${e.to_id}:${e.kind}`,
-        d: `M${sx.toFixed(1)},${sy.toFixed(1)} Q${qx.toFixed(1)},${qy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`,
-        midX,
-        midY,
+        d: geo.d,
+        midX: geo.midX,
+        midY: geo.midY,
         tone: edgeTone(e.kind),
         isHot,
         dimmed: Boolean((hoverId && !isHoverRelated && !isHot) || (!hoverId && selectedMemberSet && !isClusterRelated && !isHot)),
@@ -7866,11 +9027,30 @@ const MentionsCanvas = memo(function MentionsCanvas({
     return out
   }, [replay.edges, nodePos, activeEvent, activeTargets, hoverId, selectedMemberSet])
 
+  const depEdgePaths = useMemo(() => {
+    const out = []
+    const deps = Array.isArray(graph.dep_edges) ? graph.dep_edges : []
+    for (let idx = 0; idx < deps.length; idx++) {
+      const de = deps[idx]
+      const p1 = nodePos.get(de.from_id)
+      const p2 = nodePos.get(de.to_id)
+      if (!p1 || !p2 || de.from_id === de.to_id) continue
+      const geo = computeEdgeCurve(p1, p2, -22)
+      const isHoverRelated = !hoverId || de.from_id === hoverId || de.to_id === hoverId
+      out.push({
+        key: `dep-${de.from_id}->${de.to_id}-${de.step_id || idx}`,
+        d: geo.d,
+        dimmed: Boolean(hoverId && !isHoverRelated)
+      })
+    }
+    return out
+  }, [graph.dep_edges, nodePos, hoverId])
+
   const allRenderNodes = useMemo(() => [...authorityNodes, ...placedNodes], [authorityNodes, placedNodes])
 
   const svgViewBox = useMemo(
-    () => computeZoomedViewBox(viewW, viewH, zoom, cx, ringCy),
-    [viewW, viewH, zoom, cx, ringCy]
+    () => computeZoomedViewBox(stageW, stageH, zoom, stageCx, ringCy),
+    [stageW, stageH, zoom, stageCx, ringCy]
   )
 
   const clusterGroups = useMemo(() => {
@@ -8106,7 +9286,20 @@ const MentionsCanvas = memo(function MentionsCanvas({
           'aria-label': t('graph.mentions'),
           children: [
             jsx(MentionsSvgDefs, {}, 'defs'),
-            jsx('ellipse', { cx, cy: ringCy, rx: ringRx, ry: ringRy, className: 'hsw-mentions-ring' }, 'ring'),
+            ...ringGuides.map((g, gi) =>
+              jsx('ellipse', { cx: stageCx, cy: ringCy, rx: g.rx, ry: g.ry, className: 'hsw-mentions-ring' }, `ring-${gi}`)
+            ),
+            ...depEdgePaths.map(dp =>
+              jsx(
+                'path',
+                {
+                  d: dp.d,
+                  className: cn('hsw-dep-edge', dp.dimmed && 'is-dimmed'),
+                  markerEnd: 'url(#hsw-arr-dep)'
+                },
+                dp.key
+              )
+            ),
             ...edgePaths.map(ep =>
               jsx(
                 'path',
@@ -8162,7 +9355,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
             jsx(
               'foreignObject',
               {
-                x: cx - 54,
+                x: stageCx - 54,
                 y: ringCy - 26,
                 width: 108,
                 height: 52,
@@ -8196,18 +9389,21 @@ const MentionsCanvas = memo(function MentionsCanvas({
                 ? t('overview.waitingOn', n.waiting_on)
                 : stateWord(t, { state: n.replayState, display_state: n.replayState })
               const wakeTxt = wakeCount > 1 ? ` · ${t('members.wakeCount', wakeCount)}` : ''
+              const foW = isDenseRing && !p.isAuthority ? 82 : 96
+              const foH = isDenseRing && !p.isAuthority ? 34 : 40
               return jsx(
                 'foreignObject',
                 {
-                  x: p.x - 48,
-                  y: p.y - 20,
-                  width: 96,
-                  height: 40,
+                  x: p.x - foW / 2,
+                  y: p.y - foH / 2,
+                  width: foW,
+                  height: foH,
                   className: 'hsw-hex-fo',
                   children: jsxs('button', {
                     type: 'button',
                     className: cn(
                       'hsw-mnode',
+                      isDenseRing && !p.isAuthority && 'is-dense',
                       p.isAuthority && 'is-authority',
                       n.replayRetired && 'is-retired',
                       n.replayQueued && 'is-queued',
@@ -9076,6 +10272,11 @@ const Panel = memo(function Panel({
   useEffect(() => {
     const onKey = event => {
       if (event.key !== 'Escape') return
+      if ($lightbox.get()) {
+        event.stopPropagation()
+        closeLightbox()
+        return
+      }
       if (selectedMember) {
         event.stopPropagation()
         onSelectMember(null)
@@ -9144,17 +10345,23 @@ const Panel = memo(function Panel({
     tab === 'overview'
       ? jsx(Overview, {
           t,
+          ctx,
+          viewer,
+          scopeId,
           data,
           telemetry,
           activeWorkstreamId,
           onSelectWorkstream: setActiveWorkstreamId,
           onSelectScope,
           onSelectMember: openMemberDrawer,
-          onOpenBoardSeq: openBoardSeq
+          onOpenBoardSeq: openBoardSeq,
+          onMutate
         })
       : tab === 'board'
         ? jsx(Board, {
             t,
+            ctx,
+            scopeId,
             data,
             onAsk,
             onSelectScope,
@@ -9210,7 +10417,8 @@ const Panel = memo(function Panel({
       jsx(Head, { t, data, tab, onTab, onClose }, 'head'),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
       jsx('div', { className: 'hsw-body', children: body }, 'body'),
-      jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot')
+      jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
+      jsx(MediaLightbox, { t, ctx }, 'lightbox')
     ]
   })
 })
@@ -9738,8 +10946,8 @@ const CSS = `
 .hsw-avatar.is-retired{opacity:.48;filter:grayscale(.75)}
 
 .hsw-feed,.hsw-members-root,.hsw-members-wrap{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column}
-.hsw-toolbar{display:flex;align-items:center;gap:8px;padding:10px 14px 6px}
-.hsw-search-wrap{flex:1;min-width:0}
+.hsw-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:10px 14px 6px}
+.hsw-search-wrap{flex:1 1 160px;min-width:0}
 .hsw-search{width:100%;background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);border-radius:8px;padding:4px 10px}
 .hsw-search input{background:transparent;border:0;color:var(--ui-text-primary);font-size:.74rem;outline:none}
 .hsw-filter-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.55);color:var(--ui-text-secondary);font-size:.9rem;cursor:pointer;flex:none}
@@ -9831,10 +11039,78 @@ const CSS = `
 .hsw-say-send:disabled{opacity:.45;cursor:default}
 .hsw-say-state{flex:none;font-size:.68rem;color:var(--ui-text-tertiary)}
 .hsw-lane-scroll-wrap{position:relative;display:flex;flex:1;min-height:0;flex-direction:column}
-.hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;padding:10px 14px}
+.hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:10px 14px}
+.hsw-lane-sentinel{height:1px;width:100%;flex:none;pointer-events:none}
 .hsw-lane-loading{padding:18px 12px;text-align:center;font-size:.73rem;color:var(--ui-text-tertiary)}
-.hsw-jump-latest{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:2;height:24px;padding:0 11px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:color-mix(in srgb,var(--ui-bg-elevated) 92%,#0b0b0c);color:var(--ui-text-primary);font-size:.68rem;font-weight:600;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+.hsw-lane-footer{display:flex;justify-content:center;align-items:center;padding:5px 12px;border-top:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.38);flex:none}
+.hsw-jump-latest{height:24px;padding:0 12px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:color-mix(in srgb,var(--ui-bg-elevated) 92%,#0b0b0c);color:var(--ui-text-primary);font-size:.68rem;font-weight:600;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.35)}
 .hsw-jump-latest:hover{border-color:var(--ui-accent);color:var(--ui-accent)}
+.hsw-commentary{display:flex;flex-direction:column;min-width:0;max-width:100%;border-left:2px solid var(--ui-stroke-tertiary);padding-left:8px;opacity:.78;transition:opacity .15s ease,border-color .15s ease}
+.hsw-commentary:hover,.hsw-commentary.is-open{opacity:1;border-left-color:var(--ui-stroke-secondary)}
+.hsw-commentary-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.7rem;text-align:left;cursor:pointer}
+.hsw-commentary-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
+.hsw-commentary-tag{flex:none;padding:0 5px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.59rem;font-weight:600;color:var(--ui-text-tertiary);text-transform:uppercase;letter-spacing:.03em}
+.hsw-commentary-preview{flex:1 1 80px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-quaternary);font-size:.69rem}
+.hsw-commentary-ts{flex:none;font-size:.63rem}
+.hsw-commentary-body{display:flex;flex-direction:column;gap:4px;margin-top:4px;padding:6px 8px;border-radius:6px;background:rgba(11,11,12,.42);border:1px solid var(--ui-stroke-tertiary);font-size:.72rem;color:var(--ui-text-secondary)}
+.hsw-commentary-text{min-width:0;word-break:break-word}
+.hsw-drawer-artifacts{display:flex;flex-direction:column;gap:5px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.22)}
+.hsw-unit-controls{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px}
+.hsw-unit-btn{flex:none;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.66rem;font-weight:550;cursor:pointer}
+.hsw-unit-btn:hover:not(:disabled){border-color:var(--ui-accent);color:var(--ui-accent)}
+.hsw-unit-btn.is-resume{border-color:rgba(34,197,94,.45);color:rgb(74,222,128)}
+.hsw-unit-btn:disabled{opacity:.45;cursor:default}
+.hsw-unit-feedback{font-size:.64rem;color:var(--ui-accent);white-space:nowrap}
+.hsw-triage-bar{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;max-width:100%}
+.hsw-triage-pill{display:inline-flex;align-items:center;gap:4px;height:23px;padding:0 7px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:rgba(11,11,12,.42);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer;min-width:0}
+.hsw-triage-pill:hover{border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
+.hsw-triage-pill.is-on{border-color:var(--ui-accent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 12%,rgba(11,11,12,.5))}
+.hsw-triage-pill.is-attn.is-on{border-color:rgb(245,158,11);color:rgb(251,191,36)}
+.hsw-triage-pill.is-act.is-on{border-color:rgb(34,197,94);color:rgb(74,222,128)}
+.hsw-triage-cnt{font-size:.62rem;opacity:.85}
+.hsw-spark-wrap{display:inline-flex;align-items:center;flex:none;width:36px;height:12px;color:var(--ui-accent);opacity:.88}
+.hsw-spark-wrap.is-good{color:rgb(74,222,128)}
+.hsw-spark-wrap.is-warn{color:rgb(251,191,36)}
+.hsw-spark-wrap.is-bad{color:rgb(248,113,113)}
+.hsw-section.is-dense{gap:4px}
+.hsw-member-card.is-compact{padding:6px 8px;gap:7px}
+.hsw-esc-card{display:flex;flex-direction:column;gap:5px;min-width:0;max-width:100%;padding:5px 7px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.35)}
+.hsw-esc-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.hsw-esc-actions{display:inline-flex;align-items:center;gap:4px;flex:none;margin-left:auto}
+.hsw-esc-btn{height:21px;padding:0 8px;border:1px solid var(--ui-stroke-secondary);border-radius:5px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.65rem;font-weight:600;cursor:pointer}
+.hsw-esc-btn.is-approve:hover:not(:disabled){border-color:rgba(34,197,94,.6);color:rgb(74,222,128)}
+.hsw-esc-btn.is-done{opacity:.68;cursor:default}
+.hsw-esc-reply-row{display:flex;align-items:center;gap:5px;min-width:0}
+.hsw-diff-block{margin:4px 0;padding:5px 0;overflow-x:auto;max-width:100%;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:rgba(11,11,12,.68);font-family:var(--dt-font-mono,monospace);font-size:.68rem;line-height:1.42}
+.hsw-diff-code{display:flex;flex-direction:column;min-width:max-content}
+.hsw-diff-line{display:block;padding:0 9px;white-space:pre;color:var(--ui-text-secondary)}
+.hsw-diff-line.is-add{color:rgb(74,222,128);background:rgba(34,197,94,.12)}
+.hsw-diff-line.is-del{color:rgb(248,113,113);background:rgba(239,68,68,.12)}
+.hsw-diff-line.is-hunk{color:rgb(56,189,248);background:rgba(56,189,248,.1)}
+.hsw-diff-line.is-meta{color:var(--ui-text-tertiary)}
+.hsw-attach-strip-wrap{display:flex;flex-direction:column;gap:6px;margin-top:6px;min-width:0;max-width:100%}
+.hsw-attach-strip{display:flex;align-items:stretch;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%}
+.hsw-attach-thumb{display:flex;flex-direction:column;width:112px;max-width:100%;flex:0 1 auto;padding:3px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.52);cursor:pointer;text-align:left;min-width:0}
+.hsw-attach-thumb:hover{border-color:var(--ui-accent)}
+.hsw-attach-frame{width:100%;aspect-ratio:16/10;border-radius:4px;overflow:hidden;background:rgba(255,255,255,.04);display:flex;align-items:center;justify-content:center}
+.hsw-attach-img{width:100%;height:100%;object-fit:cover;display:block}
+.hsw-attach-placeholder{font-size:.82rem;color:var(--ui-text-quaternary)}
+.hsw-attach-cap{display:flex;align-items:center;gap:4px;margin-top:3px;font-size:.63rem;color:var(--ui-text-secondary);min-width:0}
+.hsw-file-chip{display:inline-flex;align-items:center;gap:5px;max-width:100%;min-width:0;height:24px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:rgba(11,11,12,.5);color:var(--ui-text-secondary);font-size:.67rem;cursor:pointer}
+.hsw-file-chip:hover,.hsw-file-chip.is-open{border-color:var(--ui-accent);color:var(--ui-text-primary)}
+.hsw-file-chip.is-diff{border-color:rgba(56,189,248,.35)}
+.hsw-file-ico,.hsw-file-bytes,.hsw-file-caret{flex:none}
+.hsw-file-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.hsw-file-preview{display:flex;flex-direction:column;gap:5px;padding:7px 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.58);min-width:0;max-width:100%}
+.hsw-file-preview-head{display:flex;align-items:center;gap:6px;font-size:.68rem;min-width:0}
+.hsw-file-preview-msg{font-size:.68rem;padding:4px 0}
+.hsw-attach-pre{margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:var(--dt-font-mono,monospace);font-size:.68rem;line-height:1.4;color:var(--ui-text-secondary)}
+.hsw-lightbox{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.78);backdrop-filter:blur(4px)}
+.hsw-lightbox-card{display:flex;flex-direction:column;max-width:min(92vw,880px);max-height:88vh;min-width:0;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-elevated) 94%,#0b0b0c);overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,.65)}
+.hsw-lightbox-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);font-size:.73rem;min-width:0}
+.hsw-lightbox-body{display:flex;align-items:center;justify-content:center;flex:1;min-height:120px;overflow:auto;padding:12px;background:rgba(11,11,12,.6)}
+.hsw-lightbox-img{max-width:100%;max-height:72vh;object-fit:contain;border-radius:6px;display:block}
+.hsw-lightbox-cap{padding:7px 12px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.7rem;color:var(--ui-text-secondary)}
 .hsw-composer-btn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.71rem;font-weight:550;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
 .hsw-composer-btn:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
 .hsw-composer-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
@@ -10054,10 +11330,18 @@ const CSS = `
 .hsw-edge.is-wait{stroke:var(--ui-yellow,#d9a441);stroke-dasharray:4 3;opacity:.82}
 .hsw-edge.is-hot{stroke:var(--ui-blue,var(--ui-accent));stroke-width:2.5;opacity:1;stroke-dasharray:6 5;animation:hsw-flow-dash .9s linear infinite}
 .hsw-edge.is-dimmed{opacity:.12}
+.hsw-dep-edge{fill:none;stroke:rgba(148,163,184,.38);stroke-width:1.15;stroke-dasharray:4 3;transition:opacity .16s ease}
+.hsw-dep-edge.is-dimmed{opacity:.14}
+.hsw-hex-dep-link{stroke:rgba(148,163,184,.3);stroke-width:1.1;stroke-dasharray:4 3}
 .hsw-arr.is-info{fill:var(--ui-text-quaternary)}
 .hsw-arr.is-pass{fill:var(--ui-green)}
 .hsw-arr.is-wait{fill:var(--ui-yellow,#d9a441)}
 .hsw-arr.is-hot{fill:var(--ui-blue,var(--ui-accent))}
+.hsw-arr.is-dep{fill:rgba(148,163,184,.58)}
+.hsw-hex-members.is-dense{gap:2px 3px}
+.hsw-hex-members.is-dense .hsw-hex-member{width:34px;padding:1px}
+.hsw-hex-members.is-dense .hsw-hex-mname{max-width:33px;font-size:7.6px}
+.hsw-mnode.is-dense{padding:0 5px;font-size:8.4px}
 
 .hsw-mnode{display:flex;align-items:center;justify-content:center;gap:5px;width:100%;height:100%;padding:0 7px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:var(--ui-bg-secondary);color:var(--ui-text-primary);font-size:9.5px;font-weight:550;cursor:pointer;box-sizing:border-box}
 .hsw-mnode:hover:not(:disabled){background:var(--ui-row-hover-background);border-color:var(--ui-stroke-primary)}
@@ -10319,7 +11603,12 @@ const EN = {
     internalHandoffs: 'Pending handoffs',
     waitingOn: name => `Waiting on @${cleanHandle(name)}`,
     viewBoard: 'View in Board →',
-    parkedZero: 'Standby · $0'
+    parkedZero: 'Standby · $0',
+    approve: 'Approve',
+    approved: '✓ Approved',
+    replied: '✓ Replied',
+    approveBody: n => `Approved escalation #${n}`,
+    replyPlaceholder: n => `Reply to #${n}…`
   },
   await: n => `${n} waiting on you`,
   steps: {
@@ -10330,6 +11619,7 @@ const EN = {
     pending: 'Queued',
     queued: 'Queued',
     waiting: 'Standby',
+    paused: 'Paused',
     needsReply: 'Needs reply',
     review: 'Review',
     blocked: 'Blocked',
@@ -10355,7 +11645,22 @@ const EN = {
     noPostsYet: 'No board posts yet',
     tasksShort: 'tasks',
     wakeCount: n => `Woke ${n}×`,
-    tasksLabel: (done, total) => `Tasks (${done}/${total})`
+    tasksLabel: (done, total) => `Tasks (${done}/${total})`,
+    triageLabel: 'Filter by triage tier',
+    triageAttention: 'Attention',
+    triageActive: 'Active',
+    triageStandby: 'Standby'
+  },
+  attachments: {
+    image: 'Image',
+    file: 'File',
+    openMedia: 'Open media preview',
+    loading: 'Loading preview…',
+    unavailable: 'Preview unavailable',
+    emptyPreview: 'No inline preview content',
+    showAll: n => `Show all (${n})`,
+    close: 'Close',
+    memberArtifacts: 'Artifacts'
   },
   lane: {
     back: 'Back to Members',
@@ -10368,6 +11673,16 @@ const EN = {
     open: 'Open this member as its own session',
     retire: 'Retire',
     retireHint: 'Retire this teammate (stops future wakes)',
+    nudge: 'Nudge',
+    nudgeHint: 'Nudge this teammate to advance its active turn',
+    nudgedAck: 'Nudged',
+    pause: 'Pause',
+    pauseHint: 'Pause this teammate cleanly',
+    pausedAck: 'Paused',
+    resume: 'Resume',
+    resumeHint: 'Resume this paused teammate',
+    resumedAck: 'Resumed',
+    commentary: 'Note',
     expand: 'Show the full text',
     collapse: 'Collapse',
     viewLabel: 'Member detail views',
@@ -10541,7 +11856,12 @@ const AR = {
     internalHandoffs: 'تسليمات معلقة',
     waitingOn: name => `بانتظار @${cleanHandle(name)}`,
     viewBoard: 'عرض في اللوحة ←',
-    parkedZero: 'استعداد · $0'
+    parkedZero: 'استعداد · $0',
+    approve: 'موافقة',
+    approved: '✓ تمت الموافقة',
+    replied: '✓ تم الرد',
+    approveBody: n => `موافقة على التصعيد #${n}`,
+    replyPlaceholder: n => `رد على #${n}…`
   },
   await: n => `${n} بانتظارك`,
   steps: {
@@ -10552,6 +11872,7 @@ const AR = {
     pending: 'في الانتظار',
     queued: 'في الانتظار',
     waiting: 'استعداد',
+    paused: 'متوقف مؤقتاً',
     needsReply: 'بانتظار رد',
     review: 'مراجعة',
     blocked: 'معلّق',
@@ -10577,7 +11898,22 @@ const AR = {
     noPostsYet: 'لا توجد منشورات على اللوحة بعد',
     tasksShort: 'مهام',
     wakeCount: n => `إيقاظ ${n}×`,
-    tasksLabel: (done, total) => `المهام (${done}/${total})`
+    tasksLabel: (done, total) => `المهام (${done}/${total})`,
+    triageLabel: 'تصفية حسب الأولوية',
+    triageAttention: 'انتباه',
+    triageActive: 'نشط',
+    triageStandby: 'استعداد'
+  },
+  attachments: {
+    image: 'صورة',
+    file: 'ملف',
+    openMedia: 'فتح معاينة الوسائط',
+    loading: 'جارٍ تحميل المعاينة…',
+    unavailable: 'المعاينة غير متاحة',
+    emptyPreview: 'لا محتوى للمعاينة',
+    showAll: n => `عرض الكل (${n})`,
+    close: 'إغلاق',
+    memberArtifacts: 'المخرجات'
   },
   lane: {
     back: 'رجوع إلى الأعضاء',
@@ -10590,6 +11926,16 @@ const AR = {
     open: 'فتح هذا العضو كجلسة مستقلة',
     retire: 'تقاعد',
     retireHint: 'تقاعد هذا العضو (إيقاف الإيقاظات القادمة)',
+    nudge: 'تنبيه',
+    nudgeHint: 'تنبيه هذا العضو لمواصلة خطوته',
+    nudgedAck: 'تم التنبيه',
+    pause: 'إيقاف مؤقت',
+    pauseHint: 'إيقاف هذا العضو مؤقتاً',
+    pausedAck: 'تم الإيقاف مؤقتاً',
+    resume: 'استئناف',
+    resumeHint: 'استئناف عمل هذا العضو المتوقف مؤقتاً',
+    resumedAck: 'تم الاستئناف',
+    commentary: 'ملاحظة',
     expand: 'اعرض النص كاملاً',
     collapse: 'اطوِ',
     viewLabel: 'عروض تفاصيل العضو',
