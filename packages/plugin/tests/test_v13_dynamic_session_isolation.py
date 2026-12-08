@@ -1214,3 +1214,143 @@ def test_v13_1_board_state_honest_cancelled_states_primary_center_and_clean_chec
         assert all(w["state"] == "done" for w in race_pay["overview"]["workstreams"])
     finally:
         bus.close_pooled(db_file)
+
+
+def test_v13_1_wave35_workspace_confinement_blind_patch_retired_coord_and_member_states(v13_env, monkeypatch):
+    tmp_path, ws_dir, ctx = v13_env
+
+    # 1. #811 P0 confinement: reject crafted goals, poisoned facts, HERMES_HOME cwd fallback, and NTFS junctions
+    bus_root = bus.swarm_bus_root()
+    bus_root.mkdir(parents=True, exist_ok=True)
+    audit_log = bus_root / "audit.log"
+    audit_log.write_text("SECRET_AUDIT_LOG\n", encoding="utf-8")
+    hh_env = tmp_path / ".env"
+    hh_env.write_text("API_KEY=TOP_SECRET\n", encoding="utf-8")
+
+    # (a) Crafted goal pointing to <HERMES_HOME>/plugin-data/swarm-bus
+    sid_a = "sess_p0_goal_bus"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-p0-gb", "goal": f"Inspect {bus_root} logs"}, session_id=sid_a))["ok"] is True
+    r_a = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-p0-gb", "kind": "report", "path": "audit.log"}, session_id=sid_a))
+    assert r_a["ok"] is False
+
+    # (b) Poisoned hive_memory workspace fact pointing to <HERMES_HOME>/plugin-data/swarm-bus
+    sid_b = "sess_p0_fact_bus"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-p0-fb", "goal": "Clean goal"}, session_id=sid_b))["ok"] is True
+    assert json.loads(tools.hive_memory({"action": "put", "scope_id": "sw-p0-fb", "key": "workspace", "value": str(bus_root)}, session_id=sid_b))["ok"] is True
+    r_b = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-p0-fb", "kind": "report", "path": "audit.log"}, session_id=sid_b))
+    assert r_b["ok"] is False
+
+    # (c) Crafted goal pointing to <HERMES_HOME> (.env)
+    sid_c = "sess_p0_goal_hh"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-p0-gh", "goal": f"Read {tmp_path} env"}, session_id=sid_c))["ok"] is True
+    r_c = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-p0-gh", "kind": "report", "path": ".env"}, session_id=sid_c))
+    assert r_c["ok"] is False
+
+    # (d) Plain goal when os.getcwd() == <HERMES_HOME> and ctx.session_cwd() == <HERMES_HOME>
+    sid_d = "sess_p0_cwd_hh"
+    orig_cwd = ctx._cwd
+    try:
+        ctx._cwd = str(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-p0-cwd", "goal": "Audit auth module cleanly"}, session_id=sid_d))["ok"] is True
+        r_d = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-p0-cwd", "kind": "report", "path": ".env"}, session_id=sid_d))
+        assert r_d["ok"] is False
+    finally:
+        ctx._cwd = orig_cwd
+        monkeypatch.chdir(ws_dir)
+
+    # (e) NTFS mklink /J junction ws_dir/junc_bus -> <HERMES_HOME>/plugin-data/swarm-bus via goal & workspace fact
+    if os.name == "nt":
+        junc_bus = ws_dir / "junc_bus"
+        proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_bus), str(bus_root)], capture_output=True, text=True, timeout=10)
+        try:
+            if proc.returncode == 0 and junc_bus.exists():
+                sid_jg = "sess_p0_junc_goal"
+                assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-p0-jg", "goal": f"Inspect {junc_bus}"}, session_id=sid_jg))["ok"] is True
+                r_jg = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-p0-jg", "kind": "report", "path": "audit.log"}, session_id=sid_jg))
+                assert r_jg["ok"] is False
+
+                sid_jf = "sess_p0_junc_fact"
+                assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-p0-jf", "goal": "Safe goal"}, session_id=sid_jf))["ok"] is True
+                assert json.loads(tools.hive_memory({"action": "put", "scope_id": "sw-p0-jf", "key": "workspace", "value": str(junc_bus)}, session_id=sid_jf))["ok"] is True
+                r_jf = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-p0-jf", "kind": "report", "path": "audit.log"}, session_id=sid_jf))
+                assert r_jf["ok"] is False
+        finally:
+            with contextlib.suppress(Exception):
+                if junc_bus.exists():
+                    os.rmdir(junc_bus)
+
+    # 2. #811 P2 blind-patch lockout shield (stale_write_blocked=True + "without a full view")
+    blind_dict = {
+        "error": "Refusing to overwrite docs/DESIGN.md: Your patch changed this file without a full view of its current content.",
+        "stale_write_blocked": True,
+    }
+    partial_str = "Error (stale_write_blocked): Refusing to overwrite 'docs/DESIGN.md' — was last read with offset/limit pagination (partial view)."
+    sig_blind = init._normalize_error_signature(blind_dict, "patch")
+    sig_partial = init._normalize_error_signature(partial_str, "write_file")
+    # Same tool folds identical signature across lockouts; both contain non-empty normalized hash
+    sig_blind_wf = init._normalize_error_signature(blind_dict, "write_file")
+    assert sig_blind[0] and sig_blind_wf[0] == sig_partial[0]
+
+    sid_bp = "sess_p2_blind_patch"
+    ctx.hooks["post_tool_call"](
+        tool_name="patch",
+        args={"path": str(ws_dir / "docs" / "DESIGN.md")},
+        result=blind_dict,
+        status="error",
+        session_id=sid_bp,
+    )
+    bp_ctx = ctx.hooks["pre_llm_call"](session_id=sid_bp, platform="subagent", user_message="Continue")
+    assert isinstance(bp_ctx, dict) and "patch(path=..., old_string=..., new_string=...)" in bp_ctx.get("context", "")
+
+    # 3. #809 P1 retired-coordinator run_status & #810 P2 Members final_step_state
+    owner_p1 = "sess_v131_retired_coord"
+    sc_done = "sw-v131-coord-done"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": sc_done, "goal": "PulseLab style finish"}, session_id=owner_p1))["ok"] is True
+    db_p1 = bus.db_path_for_owner(owner_p1)
+    conn_p1 = bus.connect(db_p1)
+    try:
+        bus.roster_upsert(conn_p1, sc_done, "coord_p1", role_name="coordinator", role_profile="coordinator", parent_session=owner_p1)
+        bus.roster_upsert(conn_p1, sc_done, "c1_p1", role_name="coder-1", role_profile="coder", parent_session="coord_p1")
+        bus.roster_upsert(conn_p1, sc_done, "c2_p1", role_name="coder-2", role_profile="coder", parent_session="coord_p1")
+        st_c = bus.step_create(conn_p1, sc_done, name="coordinator", role_profile="coordinator", work_packet={"objective": "Coordinate"})
+        st_1 = bus.step_create(conn_p1, sc_done, name="coder-1", role_profile="coder", work_packet={"objective": "Build A"})
+        st_2 = bus.step_create(conn_p1, sc_done, name="coder-2", role_profile="coder", work_packet={"objective": "Build B"})
+        bus.step_claim_cas(conn_p1, sc_done, "coord_p1", role_name="coordinator", step_id=st_c)
+        bus.roster_retire(conn_p1, sc_done, "coord_p1", summary="Handed off", fail_waiting=False)
+        conn_p1.execute("UPDATE steps SET status='skipped' WHERE step_id=?", (st_c,))
+        conn_p1.commit()
+        bus.step_claim_cas(conn_p1, sc_done, "c1_p1", role_name="coder-1", step_id=st_1)
+        bus.step_submit(conn_p1, sc_done, st_1, "c1_p1", status="done", summary="A ready")
+        bus.roster_retire(conn_p1, sc_done, "c1_p1", summary="Done", fail_waiting=False)
+        bus.step_claim_cas(conn_p1, sc_done, "c2_p1", role_name="coder-2", step_id=st_2)
+        bus.step_submit(conn_p1, sc_done, st_2, "c2_p1", status="done", summary="B ready")
+        bus.roster_retire(conn_p1, sc_done, "c2_p1", summary="Done", fail_waiting=False)
+
+        pay_done, _ = board_state.payload_for(conn_p1, swarm_ref=sc_done, viewer=owner_p1)
+        assert pay_done["status"]["run_status"] == "done"
+        assert pay_done["overview"]["summary_progress"]["done"] == 2
+        assert pay_done["overview"]["summary_progress"]["cancelled"] == 0
+        assert all(w["state"] == "done" for w in pay_done["overview"]["workstreams"])
+        by_name_done = {m["name"]: m for m in pay_done["members"]}
+        assert by_name_done["coder-1"]["final_step_state"] == "done"
+        assert by_name_done["coder-2"]["final_step_state"] == "done"
+
+        # Genuinely cancelled swarm emits run_status="cancelled" AND final_step_state="cancelled" on skipped workers
+        sc_canc = "sw-v131-real-canc"
+        bus.scope_open(conn_p1, root_swarm_id=sc_canc, owner_session=owner_p1, vision_anchor="Cancelled check", scope_id=sc_canc)
+        bus.roster_upsert(conn_p1, sc_canc, "r_done", role_name="researcher", role_profile="researcher", parent_session=owner_p1)
+        bus.roster_upsert(conn_p1, sc_canc, "d_canc", role_name="designer", role_profile="designer", parent_session=owner_p1)
+        sr = bus.step_create(conn_p1, sc_canc, name="researcher", role_profile="researcher", work_packet={"objective": "Research"})
+        sd = bus.step_create(conn_p1, sc_canc, name="designer", role_profile="designer", work_packet={"objective": "Design"})
+        bus.step_claim_cas(conn_p1, sc_canc, "r_done", role_name="researcher", step_id=sr)
+        bus.step_submit(conn_p1, sc_canc, sr, "r_done", status="done", summary="Done")
+        bus.scope_cancel(conn_p1, sc_canc, reason="User halted")
+
+        pay_canc, _ = board_state.payload_for(conn_p1, swarm_ref=sc_canc, viewer=owner_p1)
+        assert pay_canc["status"]["run_status"] == "cancelled"
+        by_name_canc = {m["name"]: m for m in pay_canc["members"]}
+        assert by_name_canc["researcher"]["final_step_state"] == "done"
+        assert by_name_canc["designer"]["final_step_state"] == "cancelled"
+    finally:
+        bus.close_pooled(db_p1)

@@ -1510,15 +1510,37 @@ def _is_scope_cancelled(scope_row: dict[str, Any] | None) -> bool:
     return False
 
 
-def _step_counts_honest(step_rows: list[dict[str, Any]]) -> tuple[int, int, int]:
+_ORCH_ROLE_PROFILES = frozenset({"coordinator", "lead"})
+
+
+def _is_orch_skipped_step(step_row: dict[str, Any], scope_cancelled: bool) -> bool:
+    """True for retired coordinator/lead orchestration steps inside non-cancelled scopes."""
+    if scope_cancelled:
+        return False
+    rp = str(step_row.get("role_profile") or "").strip().lower()
+    st = str(step_row.get("status") or step_row.get("raw_status") or "").strip().lower()
+    return rp in _ORCH_ROLE_PROFILES and st in ("skipped", "cancelled", "canceled")
+
+
+def _step_counts_honest(
+    step_rows: list[dict[str, Any]],
+    *,
+    scope_cancelled: bool = False,
+) -> tuple[int, int, int]:
     """Return ``(done_count, cancelled_count, total_count)`` counting only true ``done`` steps."""
     done_n = sum(1 for x in step_rows if str(x.get("status") or "").lower() == "done")
     cancelled_n = sum(
         1
         for x in step_rows
-        if str(x.get("status") or "").lower() in ("skipped", "cancelled", "canceled") and not _step_is_superseded(x)
+        if str(x.get("status") or "").lower() in ("skipped", "cancelled", "canceled")
+        and not _step_is_superseded(x)
+        and not _is_orch_skipped_step(x, scope_cancelled)
     )
-    live_n = sum(1 for x in step_rows if not _step_is_superseded(x))
+    live_n = sum(
+        1
+        for x in step_rows
+        if not _step_is_superseded(x) and not _is_orch_skipped_step(x, scope_cancelled)
+    )
     return done_n, cancelled_n, (live_n if live_n > 0 else len(step_rows))
 
 
@@ -2083,9 +2105,9 @@ def state_payload(
                 "claim_count": claim_counts_by_scope.get(sid, 0),
                 "artifact_count": artifact_counts_by_scope.get(sid, 0),
                 "step_counts": {
-                    "total": _step_counts_honest(sc_steps)[2],
-                    "done": _step_counts_honest(sc_steps)[0],
-                    "cancelled": _step_counts_honest(sc_steps)[1],
+                    "total": _step_counts_honest(sc_steps, scope_cancelled=_is_scope_cancelled(sc))[2],
+                    "done": _step_counts_honest(sc_steps, scope_cancelled=_is_scope_cancelled(sc))[0],
+                    "cancelled": _step_counts_honest(sc_steps, scope_cancelled=_is_scope_cancelled(sc))[1],
                     "active": sum(1 for x in sc_steps if x["status"] == "active"),
                     "waiting": sum(1 for x in sc_steps if x["status"] == "waiting"),
                     "failed": sum(1 for x in sc_steps if x["status"] in ("failed", "blocked") and not x.get("superseded")),
@@ -2570,6 +2592,15 @@ def state_payload(
         else:
             mem_since_ts = d.get("last_turn_end_ts") or last_seen_ts or d.get("started_ts")
         mem_tele = session_tele.get(sid) or {"calls": 0, "tool_calls": 0, "tokens": 0, "cost_usd": 0.0}
+        raw_top_step = str(step_state_by_child.get(sid) or "").strip().lower()
+        if raw_top_step in ("skipped", "cancelled", "canceled"):
+            member_final_step_state = "cancelled"
+        elif raw_top_step:
+            member_final_step_state = raw_top_step
+        elif row_scope_closed and _is_scope_cancelled(row_scope):
+            member_final_step_state = "cancelled"
+        else:
+            member_final_step_state = eff_state
         members.append(
             {
                 "scope_id": row_scope_id,
@@ -2590,6 +2621,7 @@ def state_payload(
                 "status_raw": raw_state,
                 "state": eff_state,
                 "display_state": disp_state,
+                "final_step_state": member_final_step_state,
                 "waiting_on": "",
                 "live_activity": mem_live_act,
                 "live_stream": mem_live_stream,
@@ -2857,7 +2889,7 @@ def state_payload(
         if child_sc is not None:
             cs_id = str(child_sc["scope_id"])
             cs_steps = steps_by_scope.get(cs_id, [])
-            cs_done, cs_cancelled, cs_total = _step_counts_honest(cs_steps)
+            cs_done, cs_cancelled, cs_total = _step_counts_honest(cs_steps, scope_cancelled=_is_scope_cancelled(child_sc))
             cs_attempt = int(st.get("attempt") or 1)
             cs_max = int(st.get("max_attempts") or 2)
             parent_closed = bool(st_scope.get("state") == "closed" or st_scope.get("closed_ts") is not None)
@@ -3213,8 +3245,8 @@ def state_payload(
                 continue
             cs_steps = steps_by_scope.get(cs_id, [])
             cs_mems = [m for m in members if m.get("scope_id") == cs_id]
-            cs_done_t, cs_canc_t, cs_tot_t = _step_counts_honest(cs_steps)
             cs_is_canc = _is_scope_cancelled(cs)
+            cs_done_t, cs_canc_t, cs_tot_t = _step_counts_honest(cs_steps, scope_cancelled=cs_is_canc)
             if cs["state"] == "closed":
                 t_state = "cancelled" if (cs_is_canc or (cs_canc_t > 0 and cs_done_t < cs_tot_t)) else "done"
             else:
@@ -3518,7 +3550,9 @@ def state_payload(
     )
     cancelled_cnt = sum(
         1 for t in overview_tasks
-        if (t.get("raw_status") in ("skipped", "cancelled", "canceled") or t["state"] == "cancelled") and not t.get("superseded")
+        if (t.get("raw_status") in ("skipped", "cancelled", "canceled") or t["state"] == "cancelled")
+        and not t.get("superseded")
+        and not _is_orch_skipped_step(t, scope_cancelled)
     )
     skipped_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "skipped" or t.get("superseded"))
     failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") in ("failed", "blocked") and not t.get("superseded"))
@@ -3639,7 +3673,8 @@ def state_payload(
                 }
                 for x in steps_by_scope.get(cs_id, [])
             ]
-            done_n, cancelled_n, tot_n = _step_counts_honest(cs_steps)
+            cs_is_cancelled = _is_scope_cancelled(cs)
+            done_n, cancelled_n, tot_n = _step_counts_honest(cs_steps, scope_cancelled=cs_is_cancelled)
             s_ids = [int(x["id"]) for x in cs_steps]
             m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
                 cs_steps,
@@ -3653,7 +3688,6 @@ def state_payload(
                 ),
             )
             ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
-            cs_is_cancelled = _is_scope_cancelled(cs)
             if cs.get("state") == "closed":
                 ws_state = "cancelled" if (cs_is_cancelled or (cancelled_n > 0 and done_n < tot_n)) else "done"
                 ws_has_issues, ws_issue_cnt = False, 0
@@ -4381,14 +4415,18 @@ def state_payload(
 
     members_active = sum(1 for m in members if m["state"] == "active")
     members_pending = sum(1 for s in steps if s["status"] == "pending")
-    steps_done_cnt, steps_cancelled_cnt, steps_live_total = _step_counts_honest(steps)
+    steps_done_cnt, steps_cancelled_cnt, steps_live_total = _step_counts_honest(steps, scope_cancelled=scope_cancelled)
     if closed:
         run_status = "cancelled" if scope_cancelled else "closed"
     elif not members and not steps:
         run_status = "empty"
     elif members_active > 0 or any(s["status"] == "active" for s in steps):
         run_status = "running"
-    elif steps and steps_cancelled_cnt > 0 and (steps_done_cnt + steps_cancelled_cnt) >= steps_live_total:
+    elif (
+        steps
+        and (scope_cancelled or (steps_cancelled_cnt > 0 and steps_done_cnt == 0))
+        and (steps_done_cnt + steps_cancelled_cnt) >= steps_live_total
+    ):
         run_status = "cancelled"
     elif steps and steps_done_cnt >= steps_live_total and steps_live_total > 0:
         run_status = "done"
@@ -4503,11 +4541,7 @@ def state_payload(
                 "cluster_id": cluster_for_member.get(m["session"], default_cluster_id),
                 "state": m["state"],
                 "display_state": m["display_state"],
-                "final_step_state": (
-                    "cancelled"
-                    if step_state_by_child.get(m["session"]) == "skipped"
-                    else step_state_by_child.get(m["session"], m["state"])
-                ),
+                "final_step_state": m.get("final_step_state") or m["state"],
                 "retired": is_ret,
                 "retired_ts": ret_ts,
                 "wake_count": m["wake_count"],
@@ -4943,6 +4977,7 @@ def state_payload(
                 m["session"],
                 m["state"],
                 m["display_state"],
+                m.get("final_step_state"),
                 m["triage_tier"],
                 m.get("workstream_id"),
                 m["wake_count"],

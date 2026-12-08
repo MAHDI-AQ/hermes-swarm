@@ -14,8 +14,10 @@ import logging
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -578,40 +580,104 @@ _WS_TEXT_WIN_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]:[/\\][^\s\"'`()\[\]{}<
 _WS_TEXT_POSIX_RE = re.compile(r"(?<![:/A-Za-z0-9_.])(/[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+)+)")
 
 
-def _is_safe_workspace_dir(p: Path) -> bool:
-    """Reject system, symlink, bare-container, and Hermes internal runtime dirs."""
-    raw = str(p or "").strip()
-    if not raw or raw in ("/", "\\") or len(p.parts) < 2:
-        return False
-    if any(ch in raw for ch in ("\x00", "\r", "\n", "*", "?", "[", "]")):
-        return False
+def _is_symlink_or_reparse_point(p: Path) -> bool:
+    """Return True if *p* is a POSIX symlink OR Windows NTFS reparse point (junction/symlink)."""
     try:
         if p.is_symlink():
-            return False
+            return True
     except Exception:
-        return False
-    norm = raw.replace("\\", "/").lower().rstrip("/") + "/"
-    if any(norm.startswith(sp) for sp in _SYSTEM_WS_DIRS):
-        return False
-    if re.match(r"^[a-z]:/(?:windows|program files|program files \(x86\))/", norm):
-        return False
-    if len(p.parts) == 2 and p.parts[1].lower() in ("users", "home", "tmp", "var", "opt", "mnt"):
-        return False
+        return True
     try:
-        p_norm = os.path.normcase(str(p))
-        for special in (Path.home(), Path(tempfile.gettempdir())):
-            if p_norm == os.path.normcase(str(special)):
-                return False
-        hh = _hermes_home_path()
-        if p_norm == os.path.normcase(str(hh)):
-            return False
-        for internal_sub in ("plugin-data", "cache", "sessions", "memories", "blobs", "scratch"):
-            sub_p = hh / internal_sub
-            if p_norm == os.path.normcase(str(sub_p)) or _is_path_under_root(p, sub_p):
-                return False
+        st = os.lstat(p)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+            return True
+    except FileNotFoundError:
+        return False
     except Exception:
-        pass
-    return True
+        return True
+    return False
+
+
+def _has_reparse_or_symlink_ancestor(p: Path) -> bool:
+    """Return True if *p* or any component of *p* is a symlink or NTFS reparse point."""
+    try:
+        cur = Path(p.anchor) if p.anchor else Path("/")
+        parts = p.parts[1:] if p.anchor else p.parts
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            if os.name != "nt" and idx < 1 and cur.is_symlink():
+                continue
+            if _is_symlink_or_reparse_point(cur):
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _is_safe_workspace_dir(p: Path) -> bool:
+    """Reject system, symlink/junction, bare-container, home, tempdir root, and Hermes internal runtime dirs."""
+    try:
+        raw = str(p or "").strip()
+        if not raw or raw in ("/", "\\") or len(p.parts) < 2:
+            return False
+        if any(ch in raw for ch in ("\x00", "\r", "\n", "*", "?", "[", "]")):
+            return False
+        lex_p = Path(os.path.abspath(os.path.expanduser(raw)))
+        if len(lex_p.parts) < 2:
+            return False
+        if _is_symlink_or_reparse_point(lex_p) or _has_reparse_or_symlink_ancestor(lex_p):
+            return False
+        res = Path(os.path.realpath(lex_p))
+        if len(res.parts) < 2:
+            return False
+        if _is_symlink_or_reparse_point(res) or _has_reparse_or_symlink_ancestor(res):
+            return False
+
+        for cand in (lex_p, res):
+            norm = str(cand).replace("\\", "/").lower().rstrip("/") + "/"
+            if any(norm.startswith(sp) for sp in _SYSTEM_WS_DIRS):
+                return False
+            if re.match(r"^[a-z]:/(?:windows|program files|program files \(x86\))/", norm):
+                return False
+            if len(cand.parts) == 2 and cand.parts[1].lower() in ("users", "home", "tmp", "var", "opt", "mnt"):
+                return False
+
+        lex_norm = os.path.normcase(str(lex_p))
+        res_norm = os.path.normcase(str(res))
+        home_lex = Path(os.path.abspath(os.path.expanduser("~")))
+        home_res = Path(os.path.realpath(home_lex))
+        temp_lex = Path(os.path.abspath(tempfile.gettempdir()))
+        temp_res = Path(os.path.realpath(temp_lex))
+        hh_lex = Path(os.path.abspath(_hermes_home_path()))
+        hh_res = Path(os.path.realpath(hh_lex))
+
+        for forbidden_root in (home_lex, home_res, temp_lex, temp_res, hh_lex, hh_res):
+            f_norm = os.path.normcase(str(forbidden_root))
+            if lex_norm == f_norm or res_norm == f_norm:
+                return False
+
+        # Never allow any ancestor container that encloses HERMES_HOME or Path.home()
+        if _is_path_under_root(hh_res, res) or _is_path_under_root(hh_lex, lex_p):
+            return False
+        if _is_path_under_root(home_res, res) or _is_path_under_root(home_lex, lex_p):
+            return False
+
+        for internal_sub in ("plugin-data", "cache", "sessions", "memories", "blobs", "scratch"):
+            sub_lex = Path(os.path.abspath(str(hh_lex / internal_sub)))
+            sub_res = Path(os.path.realpath(str(hh_res / internal_sub)))
+            for sub_p in (sub_lex, sub_res):
+                s_norm = os.path.normcase(str(sub_p))
+                if (
+                    lex_norm == s_norm
+                    or res_norm == s_norm
+                    or _is_path_under_root(lex_p, sub_p)
+                    or _is_path_under_root(res, sub_p)
+                ):
+                    return False
+        return True
+    except Exception:
+        return False
 
 
 def _prefer_repo_root(dir_path: Path) -> Path:
@@ -658,37 +724,44 @@ def _resolve_ws_dir_token(
         abs_p = Path(os.path.abspath(os.path.expanduser(s)))
     except Exception:
         return ""
-    if len(abs_p.parts) < 2:
+    if len(abs_p.parts) < 2 or _is_symlink_or_reparse_point(abs_p) or _has_reparse_or_symlink_ancestor(abs_p):
         return ""
-    with contextlib.suppress(Exception):
+    try:
         if abs_p.is_dir():
             if not _is_safe_workspace_dir(abs_p):
                 return ""
             out_p = _prefer_repo_root(abs_p) if (prefer_repo_for_file and allow_file_parent) else abs_p
             return str(out_p)
+    except Exception:
+        return ""
     if allow_existing_dir_only:
         return ""
     looks_like_file = False
-    with contextlib.suppress(Exception):
+    try:
         looks_like_file = abs_p.is_file() or (
             not abs_p.exists()
             and bool(abs_p.suffix)
             and 1 <= len(abs_p.suffix) <= 12
             and not any(ch in abs_p.suffix for ch in ("/", "\\", " "))
         )
+    except Exception:
+        return ""
     if looks_like_file:
         if not allow_file_parent:
             return ""
         parent = abs_p.parent
-        with contextlib.suppress(Exception):
+        try:
             if parent.is_dir() and _is_safe_workspace_dir(parent):
                 return str(_prefer_repo_root(parent) if prefer_repo_for_file else parent)
-            gp = parent.parent
-            if gp != parent and gp.is_dir() and len(gp.parts) >= 3 and _is_safe_workspace_dir(gp):
-                return str(_prefer_repo_root(gp) if prefer_repo_for_file else gp)
+            if not parent.exists() and not _is_symlink_or_reparse_point(parent) and _is_safe_workspace_dir(parent):
+                gp = parent.parent
+                if gp != parent and gp.is_dir() and len(gp.parts) >= 3 and _is_safe_workspace_dir(gp):
+                    return str(_prefer_repo_root(gp) if prefer_repo_for_file else gp)
+        except Exception:
+            return ""
         return ""
     parent = abs_p.parent
-    with contextlib.suppress(Exception):
+    try:
         if (
             parent.is_dir()
             and len(parent.parts) >= 2
@@ -696,6 +769,8 @@ def _resolve_ws_dir_token(
             and _is_safe_workspace_dir(abs_p)
         ):
             return str(abs_p)
+    except Exception:
+        return ""
     return ""
 
 
@@ -832,22 +907,29 @@ def _add_confined_root(
     roots: list[tuple[Path, Path]],
     seen: set[str],
     raw_dir: str,
-) -> None:
+    *,
+    require_workspace_safe: bool = True,
+) -> bool:
     """Append (lexical_abs_path, resolved_path) pair for a valid root directory candidate."""
     s = str(raw_dir or "").strip()
     if not s or s in ("/", "\\"):
-        return
+        return False
     try:
         lex = Path(os.path.abspath(os.path.expanduser(s)))
-        if lex.is_symlink():
-            return
-        res = lex.resolve()
+        if _is_symlink_or_reparse_point(lex) or _has_reparse_or_symlink_ancestor(lex):
+            return False
+        res = Path(os.path.realpath(lex))
+        if _is_symlink_or_reparse_point(res) or _has_reparse_or_symlink_ancestor(res):
+            return False
+        if require_workspace_safe and not _is_safe_workspace_dir(res):
+            return False
     except Exception:
-        return
+        return False
     key = os.path.normcase(str(res))
     if key not in seen:
         seen.add(key)
         roots.append((lex, res))
+    return True
 
 
 def _is_path_under_root(target: Path, root: Path) -> bool:
@@ -861,17 +943,17 @@ def _is_path_under_root(target: Path, root: Path) -> bool:
 
 
 def _has_symlink_component(abs_cand: Path, lex_root: Path) -> bool:
-    """Return True if abs_cand or any path component beneath lex_root is a symlink."""
+    """Return True if abs_cand or any path component beneath lex_root is a symlink or NTFS reparse point."""
     try:
         rel = Path(os.path.normcase(str(abs_cand))).relative_to(Path(os.path.normcase(str(lex_root))))
     except ValueError:
         return True
     cur = lex_root
-    if cur.is_symlink():
+    if _is_symlink_or_reparse_point(cur):
         return True
     for part in rel.parts:
         cur = cur / part
-        if cur.is_symlink():
+        if _is_symlink_or_reparse_point(cur):
             return True
     return False
 
@@ -907,8 +989,11 @@ def _allowed_attachment_roots(
         sp = str(sc_obj.get("scope_path") or "").strip()
         sc_sid = str(sc_obj.get("scope_id") or "")
         if sp and sp not in ("/", "\\") and (not sc_sid or not sp.endswith(f"/{sc_sid}")):
-            if _REAL_SCOPE_PATH_RE.match(sp) and Path(sp).expanduser().is_dir():
-                ws_candidates.append(sp)
+            if _REAL_SCOPE_PATH_RE.match(sp):
+                with contextlib.suppress(Exception):
+                    sp_p = Path(os.path.abspath(os.path.expanduser(sp)))
+                    if sp_p.is_dir() and _is_safe_workspace_dir(Path(os.path.realpath(sp_p))):
+                        ws_candidates.append(sp)
 
     _collect_scope_ws(scope)
     if not ws_candidates and conn is not None and isinstance(scope, dict):
@@ -1003,46 +1088,72 @@ def _allowed_attachment_roots(
         with contextlib.suppress(Exception):
             ctx_cwd = str(ctx.session_cwd() or "").strip()
 
-    scoped_ws_roots = [*wt_candidates, *ws_candidates, *step_ws_candidates, *facts_ws_candidates]
+    def _is_valid_ws_str(raw_dir: str) -> bool:
+        s_ws = str(raw_dir or "").strip()
+        if not s_ws or s_ws in ("/", "\\"):
+            return False
+        try:
+            lex_ws = Path(os.path.abspath(os.path.expanduser(s_ws)))
+            if _is_symlink_or_reparse_point(lex_ws) or _has_reparse_or_symlink_ancestor(lex_ws):
+                return False
+            res_ws = Path(os.path.realpath(lex_ws))
+            return _is_safe_workspace_dir(res_ws)
+        except Exception:
+            return False
+
+    scoped_ws_roots = [
+        c for c in (*wt_candidates, *ws_candidates, *step_ws_candidates, *facts_ws_candidates)
+        if _is_valid_ws_str(c)
+    ]
     if not scoped_ws_roots and step_granted_files:
         inferred = _extract_explicit_workspace_root(paths=step_granted_files)
-        if inferred:
+        if inferred and _is_valid_ws_str(inferred):
             scoped_ws_roots.append(inferred)
 
     eff_ws_candidates: list[str] = []
     if not scoped_ws_roots:
-        fb = ctx_cwd or os.getcwd()
-        if fb:
-            eff_ws_candidates.append(fb)
+        for fb in (ctx_cwd, os.getcwd()):
+            if fb and _is_valid_ws_str(fb):
+                eff_ws_candidates.append(fb)
+                break
 
     rel_bases: list[Path] = []
     rel_seen: set[str] = set()
 
-    def _add_rel_base(raw_dir: str) -> None:
+    def _add_rel_base(raw_dir: str, *, require_workspace_safe: bool = True) -> None:
         if not raw_dir or raw_dir in ("/", "\\"):
             return
-        with contextlib.suppress(Exception):
+        try:
             bp = Path(os.path.abspath(os.path.expanduser(raw_dir)))
-            if bp.is_symlink():
+            if _is_symlink_or_reparse_point(bp) or _has_reparse_or_symlink_ancestor(bp):
+                return
+            res_bp = Path(os.path.realpath(bp))
+            if _is_symlink_or_reparse_point(res_bp) or _has_reparse_or_symlink_ancestor(res_bp):
+                return
+            if require_workspace_safe and not _is_safe_workspace_dir(res_bp):
                 return
             bk = os.path.normcase(str(bp))
             if bk not in rel_seen:
                 rel_seen.add(bk)
                 rel_bases.append(bp)
+        except Exception:
+            return
 
     for base_raw in (*scoped_ws_roots, *eff_ws_candidates):
-        _add_confined_root(roots, seen, base_raw)
-        _add_rel_base(base_raw)
+        if _add_confined_root(roots, seen, base_raw, require_workspace_safe=True):
+            _add_rel_base(base_raw, require_workspace_safe=True)
 
     # Include ctx.session_cwd() as a relative resolution base when already confined within scoped roots
     # (never widen confined roots to a test/user home parent directory).
     if ctx_cwd and scoped_ws_roots:
-        with contextlib.suppress(Exception):
+        try:
             ctx_abs = Path(os.path.abspath(os.path.expanduser(ctx_cwd)))
-            if not ctx_abs.is_symlink():
-                ctx_res = ctx_abs.resolve(strict=False)
-                if any(_is_path_under_root(ctx_res, res_r) for _, res_r in roots):
-                    _add_rel_base(ctx_cwd)
+            if not _is_symlink_or_reparse_point(ctx_abs) and not _has_reparse_or_symlink_ancestor(ctx_abs):
+                ctx_res = Path(os.path.realpath(ctx_abs))
+                if _is_safe_workspace_dir(ctx_res) and any(_is_path_under_root(ctx_res, res_r) for _, res_r in roots):
+                    _add_rel_base(ctx_cwd, require_workspace_safe=True)
+        except Exception:
+            pass
 
     part_owner = _partition_owner_for_scope(conn, scope)
     scratch_fn = getattr(_bus, "scratch_root_for_owner", None)
@@ -1052,8 +1163,8 @@ def _allowed_attachment_roots(
             if sd_owner:
                 scratch_candidates.append(sd_owner)
     for sc_dir in scratch_candidates:
-        _add_confined_root(roots, seen, sc_dir)
-        _add_rel_base(sc_dir)
+        if _add_confined_root(roots, seen, sc_dir, require_workspace_safe=False):
+            _add_rel_base(sc_dir, require_workspace_safe=False)
 
     vault_dirs: list[str] = []
     blob_root_fn = getattr(_bus, "blob_root_for_owner", None)
@@ -1071,7 +1182,7 @@ def _allowed_attachment_roots(
                 if vd:
                     vault_dirs.append(vd)
     for vd in vault_dirs:
-        _add_confined_root(roots, seen, vd)
+        _add_confined_root(roots, seen, vd, require_workspace_safe=False)
 
     return roots, rel_bases
 
@@ -1081,9 +1192,9 @@ def _resolve_confined_attachment_path(
     allowed_roots: list[tuple[Path, Path]],
     rel_bases: list[Path],
 ) -> Path:
-    """Resolve raw_path strictly within allowed_roots, rejecting symlinks and escapes."""
+    """Resolve raw_path strictly within allowed_roots, rejecting symlinks, junctions, and escapes."""
     raw_expanded = Path(os.path.expanduser(raw_path))
-    if raw_expanded.is_symlink():
+    if _is_symlink_or_reparse_point(raw_expanded):
         raise ValueError(_OUTSIDE_PATH_ERR)
     has_dotdot = ".." in raw_expanded.parts
     if raw_expanded.is_absolute():
@@ -1096,18 +1207,20 @@ def _resolve_confined_attachment_path(
     chosen_abs: Path | None = None
     chosen_res: Path | None = None
     for base_p, abs_cand in abs_pairs:
-        if abs_cand.is_symlink():
+        if _is_symlink_or_reparse_point(abs_cand):
             raise ValueError(_OUTSIDE_PATH_ERR)
         lex_hits = [lex_r for lex_r, _ in allowed_roots if _is_path_under_root(abs_cand, lex_r)]
         if lex_hits and any(_has_symlink_component(abs_cand, lr) for lr in lex_hits):
             raise ValueError(_OUTSIDE_PATH_ERR)
+        if _has_reparse_or_symlink_ancestor(abs_cand):
+            raise ValueError(_OUTSIDE_PATH_ERR)
         try:
-            res_cand = abs_cand.resolve(strict=False)
+            res_cand = Path(os.path.realpath(abs_cand))
         except Exception as exc:
             raise ValueError(_OUTSIDE_PATH_ERR) from exc
         if has_dotdot and base_p is not None:
             try:
-                base_res = base_p.resolve(strict=False)
+                base_res = Path(os.path.realpath(base_p))
             except Exception as exc:
                 raise ValueError(_OUTSIDE_PATH_ERR) from exc
             if not _is_path_under_root(res_cand, base_res):
@@ -1123,7 +1236,7 @@ def _resolve_confined_attachment_path(
 
     if chosen_abs is None or chosen_res is None:
         raise ValueError(_OUTSIDE_PATH_ERR)
-    if chosen_res.is_symlink():
+    if _is_symlink_or_reparse_point(chosen_res):
         raise ValueError(_OUTSIDE_PATH_ERR)
     if not chosen_res.is_file():
         raise ValueError(f"attachment file not found: {raw_path!r}")

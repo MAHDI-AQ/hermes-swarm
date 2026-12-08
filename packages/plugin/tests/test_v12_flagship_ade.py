@@ -185,7 +185,9 @@ def v12_env(tmp_path, monkeypatch):
     monkeypatch.setattr(plugin_api, "_state_db", lambda: state_db)
     _reset_runtime_locks()
     loop_driver.reset_runtime_for_start()
-    ctx = _V12FakeCtx(cwd=tmp_path)
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ctx = _V12FakeCtx(cwd=ws_dir)
     init.register(ctx)
     tools.set_ctx(ctx)
     watchdog.set_plugin_ctx(ctx)
@@ -316,14 +318,15 @@ def test_v12_hive_memory_fact_lifecycle_and_cross_project_recall(v12_env):
 
 
 def test_v12_hive_artifact_publish_slice_annotate_and_sha_stem_dedup(v12_env):
-    tmp_path, _, conn, _, _ = v12_env
+    _, _, conn, ctx, _ = v12_env
+    ws_dir = Path(ctx.session_cwd())
     sid = "sw-art-dedup"
     bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_a", vision_anchor="Artifacts", scope_id=sid)
     bus.roster_upsert(conn, sid, "shooter_a", role_name="shooter", role_profile="designer", parent_session="prim_a")
 
     png_bytes = b"\x89PNG\r\n\x1a\n" + b"starhop-frame-v12" * 8
-    shot_no_ext = tmp_path / "1280x800"
-    shot_png = tmp_path / "1280x800.png"
+    shot_no_ext = ws_dir / "1280x800"
+    shot_png = ws_dir / "1280x800.png"
     shot_no_ext.write_bytes(png_bytes)
     shot_png.write_bytes(png_bytes)
 
@@ -615,7 +618,8 @@ def test_v12_starhop_root_fixes_toolsets_effort_teardown_drain_and_envelope_repa
 
 
 def test_v12_zero_slop_envelopes_board_state_api_and_hygiene(v12_env):
-    tmp_path, db, conn, _, state_db = v12_env
+    _, db, conn, ctx, state_db = v12_env
+    ws_dir = Path(ctx.session_cwd())
     prim = "prim_calm"
     init.mark_swarm_opt_in(prim)
 
@@ -631,15 +635,15 @@ def test_v12_zero_slop_envelopes_board_state_api_and_hygiene(v12_env):
         assert leaked not in sp_c
 
     coord_sess = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='coordinator'", (sid,)).fetchone()[0]
-    sp_w = json.loads(tools.hive_spawn({"scope_id": sid, "name": "api", "role": "coder", "brief": "Code", "paths": [str(tmp_path / "app.py")]}, session_id=coord_sess))
+    sp_w = json.loads(tools.hive_spawn({"scope_id": sid, "name": "api", "role": "coder", "brief": "Code", "paths": [str(ws_dir / "app.py")]}, session_id=coord_sess))
     assert sp_w["ok"] is True
     for leaked in ("child_session", "subagent_id", "mode", "bound_claims"):
         assert leaked not in sp_w
     api_sess = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='api'", (sid,)).fetchone()[0]
     _seed_state_db(state_db, {prim: [("user", "/swarm Calm v12 UI")], api_sess: [("assistant", "Implemented app.py")]})
 
-    shot = tmp_path / "shot.png"
-    shot_plain = tmp_path / "shot"
+    shot = ws_dir / "shot.png"
+    shot_plain = ws_dir / "shot"
     raw_png = b"\x89PNG\r\n\x1a\n" + b"calm-img" * 4
     shot.write_bytes(raw_png)
     shot_plain.write_bytes(raw_png)
@@ -672,7 +676,7 @@ def test_v12_zero_slop_envelopes_board_state_api_and_hygiene(v12_env):
     tools.hive_review({"action": "open", "scope_id": sid, "artifact_ref": "shot.png", "reviewers": ["@coordinator"]}, session_id=api_sess)
 
     bus.evidence_record(conn, sid, sp_w["step_id"], 1, api_sess, "pytest -q", 0)
-    sub = json.loads(tools.hive_submit({"scope_id": sid, "outcome": "done", "summary": "Ready", "files": [str(tmp_path / "app.py")], "evidence": ["pytest -q: 1 passed"]}, session_id=api_sess))
+    sub = json.loads(tools.hive_submit({"scope_id": sid, "outcome": "done", "summary": "Ready", "files": [str(ws_dir / "app.py")], "evidence": ["pytest -q: 1 passed"]}, session_id=api_sess))
     assert sub["ok"] is True
     for leaked in ("git_tree_sha", "submit", "verdict_result"):
         assert leaked not in sub

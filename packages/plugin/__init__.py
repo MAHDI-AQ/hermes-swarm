@@ -235,11 +235,11 @@ _MUTATING_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 _STALE_WRITE_LOCKOUT_RE = re.compile(
-    r"(?:stale_write_blocked|offset/limit\s+pagination|partial\s+view|has\s+not\s+seen\s+its\s+full\s+current\s+content|modified\s+since\s+(?:it\s+was\s+)?last\s+read)",
+    r"(?:stale_write_blocked|offset/limit\s+pagination|partial\s+view|has\s+not\s+seen\s+its\s+full\s+current\s+content|without\s+a\s+full\s+view|modified\s+since\s+(?:it\s+was\s+)?last\s+read)",
     re.IGNORECASE,
 )
 _LOCKOUT_PATH_RE = re.compile(
-    r"(?:overwrite|edit|writing|write)\s+['\"]?((?:[A-Za-z]:)?[^\r\n'\"]+?)['\"]?(?::\s|\s+(?:exists|was|has|is)\b|$)",
+    r"(?:overwrite|edit|writing|write)\s+(?:['\"]([^'\"\r\n]+?)['\"]|((?:[A-Za-z]:)?[^\r\n'\"]+?)(?=:?\s*$|\s*:\s|\s+[-—–]+\s+|\s*[—–]+\s*|\s*\(|\s+(?:exists|was|has|is)\b))",
     re.IGNORECASE,
 )
 _PS_ENCODED_CMD_RE = re.compile(
@@ -4767,19 +4767,47 @@ def _extract_error_text(result: Any) -> str:
     return _coerce_text(result, 1200)
 
 
-def _normalize_error_signature(result: Any, tool_name: str = "") -> tuple[str, str]:
+def _extract_lockout_path(text: str) -> str:
+    m = _LOCKOUT_PATH_RE.search(str(text or ""))
+    if not m:
+        return ""
+    for grp in m.groups():
+        if isinstance(grp, str) and grp.strip():
+            return grp.strip()
+    return ""
+
+
+def _is_stale_write_lockout_result(result: Any, err_txt: str = "") -> bool:
+    """True when a write/patch tool returned a stale_write_blocked flag or partial-read/full-view lockout message."""
+    if isinstance(result, Mapping):
+        if result.get("stale_write_blocked") is True:
+            return True
+    elif isinstance(result, str) and result.strip().startswith("{"):
+        try:
+            parsed = json.loads(result)
+            if isinstance(parsed, Mapping) and parsed.get("stale_write_blocked") is True:
+                return True
+        except Exception:
+            pass
+    probe = err_txt if err_txt else _extract_error_text(result)
+    return bool(probe and _STALE_WRITE_LOCKOUT_RE.search(probe))
+
+
+def _normalize_error_signature(result: Any, tool_name: str = "", *, args: Any = None) -> tuple[str, str]:
     """Return `(sig_hash, concise_snippet)` stripping line numbers, temp paths, ports, timestamps, and UUIDs."""
     raw_txt = _extract_error_text(result)
     cleaned = _CTRL_RE.sub("", _ANSI_RE.sub("", str(raw_txt or ""))).strip()
-    if not cleaned:
-        return "", ""
-    if _STALE_WRITE_LOCKOUT_RE.search(cleaned):
-        path_m = _LOCKOUT_PATH_RE.search(cleaned)
-        path_tok = (path_m.group(1) if path_m else "").strip().replace("\\", "/").lower()
+    if _is_stale_write_lockout_result(result, cleaned):
+        path_tok = _extract_lockout_path(cleaned).replace("\\", "/").lower()
+        if not path_tok and args is not None:
+            a = _args_dict(args)
+            path_tok = str(a.get("path") or a.get("file_path") or a.get("target_file") or "").strip().replace("\\", "/").lower()
         base_tok = path_tok.rsplit("/", 1)[-1] if path_tok else ""
         norm_key = f"stale_write_lockout:{base_tok or tool_name}"
         sig = hashlib.sha256(f"{tool_name}:{norm_key}".encode("utf-8", errors="ignore")).hexdigest()[:16]
-        return sig, _flat(cleaned, 140)
+        return sig, _flat(cleaned or norm_key, 140)
+    if not cleaned:
+        return "", ""
     norm = _ERR_TMP_PATH_RE.sub("<TMP>", cleaned)
     norm = _ERR_UUID_RE.sub("<UUID>", norm)
     norm = _ERR_TS_RE.sub("<TS>", norm)
@@ -4805,7 +4833,7 @@ def _consec_err_get(session_id: str, tool_name: str) -> tuple[int, str]:
         return int(entry[1]), str(entry[2])
 
 
-def _consec_err_update(session_id: str, tool_name: str, result: Any, failed: bool) -> int:
+def _consec_err_update(session_id: str, tool_name: str, result: Any, failed: bool, *, args: Any = None) -> int:
     if not session_id or not tool_name:
         return 0
     key = (session_id, tool_name)
@@ -4813,7 +4841,7 @@ def _consec_err_update(session_id: str, tool_name: str, result: Any, failed: boo
         with _STREAK_LOCK:
             _CONSEC_ERR.pop(key, None)
         return 0
-    sig, snippet = _normalize_error_signature(result, tool_name=tool_name)
+    sig, snippet = _normalize_error_signature(result, tool_name=tool_name, args=args)
     if not sig:
         return 0
     with _STREAK_LOCK:
@@ -7101,13 +7129,25 @@ def _result_is_error(tool_name: str, result: Any, status: str, term_rc: int | No
     if tool_name == "terminal" and term_rc is not None and term_rc != 0:
         return True
     if isinstance(result, Mapping):
-        if result.get("error") or result.get("ok") is False or result.get("blocked") is True or result.get("status") == "error":
+        if (
+            result.get("error")
+            or result.get("ok") is False
+            or result.get("blocked") is True
+            or result.get("stale_write_blocked") is True
+            or result.get("status") == "error"
+        ):
             return True
     if isinstance(result, str) and result.strip().startswith("{"):
         try:
             parsed = json.loads(result)
             if isinstance(parsed, dict):
-                if parsed.get("error") or parsed.get("ok") is False or parsed.get("blocked") is True or parsed.get("status") == "error":
+                if (
+                    parsed.get("error")
+                    or parsed.get("ok") is False
+                    or parsed.get("blocked") is True
+                    or parsed.get("stale_write_blocked") is True
+                    or parsed.get("status") == "error"
+                ):
                     return True
         except Exception:
             pass
@@ -7185,7 +7225,7 @@ def _on_post_tool_call(
             if resolved_tool in ("hive_post", "hive_escalate") or (is_write and not failed):
                 _consec_err_clear_session(canon_hint, session_id)
             else:
-                _consec_err_update(canon_hint, resolved_tool, result, failed)
+                _consec_err_update(canon_hint, resolved_tool, result, failed, args=eff_args)
 
         # Same-turn dynamic activation & opt-out sync BEFORE early return!
         if session_id:
@@ -7237,11 +7277,10 @@ def _on_post_tool_call(
 
         if session_id and is_write and _result_is_error(resolved_tool, result, status, term_rc):
             err_txt = _extract_error_text(result)
-            if _STALE_WRITE_LOCKOUT_RE.search(err_txt):
+            if _is_stale_write_lockout_result(result, err_txt):
                 target_p = str(_args_dict(eff_args).get("path") or _args_dict(eff_args).get("file_path") or "").strip()
                 if not target_p:
-                    pm = _LOCKOUT_PATH_RE.search(err_txt)
-                    target_p = (pm.group(1) if pm else "").strip() or "that file"
+                    target_p = _extract_lockout_path(err_txt) or "that file"
                 _role_hint_put(
                     session_id,
                     (
