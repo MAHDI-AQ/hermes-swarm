@@ -9,6 +9,8 @@ on a screen can never advance a cursor or mutate state.
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import OrderedDict
 import hashlib
 import importlib.util
 import inspect
@@ -17,6 +19,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -361,6 +364,592 @@ def _session_telemetry_map(
             b["tokens"] = max(b["tokens"], live_tok)
             b["cost_usd"] = round(max(b["cost_usd"], live_cost), 4)
     return out
+
+
+_CANONICAL_ACTIVITY_KINDS = frozenset({
+    "thinking",
+    "writing",
+    "reading",
+    "searching",
+    "running",
+    "waiting_tool",
+    "coordinating",
+    "reviewing",
+    "standby",
+    "done",
+    "blocked",
+})
+
+_RAW_ACTIVITY_KIND_MAP: dict[str, str] = {
+    "thinking": "thinking",
+    "think": "thinking",
+    "reasoning": "thinking",
+    "analyzing": "thinking",
+    "planning": "thinking",
+    "writing": "writing",
+    "write": "writing",
+    "edit": "writing",
+    "editing": "writing",
+    "patch": "writing",
+    "patching": "writing",
+    "streaming": "writing",
+    "reading": "reading",
+    "read": "reading",
+    "view": "reading",
+    "viewing": "reading",
+    "inspect": "reading",
+    "searching": "searching",
+    "search": "searching",
+    "grep": "searching",
+    "glob": "searching",
+    "find": "searching",
+    "web_search": "searching",
+    "running": "running",
+    "run": "running",
+    "shell": "running",
+    "exec": "running",
+    "execute": "running",
+    "terminal": "running",
+    "bash": "running",
+    "command": "running",
+    "browser": "running",
+    "waiting_tool": "waiting_tool",
+    "awaiting_tool": "waiting_tool",
+    "waiting": "waiting_tool",
+    "coordinating": "coordinating",
+    "coordinate": "coordinating",
+    "coord": "coordinating",
+    "swarm": "coordinating",
+    "delegate": "coordinating",
+    "delegating": "coordinating",
+    "reviewing": "reviewing",
+    "review": "reviewing",
+    "audit": "reviewing",
+    "auditing": "reviewing",
+    "verify": "reviewing",
+    "verifying": "reviewing",
+    "verdict": "reviewing",
+    "standby": "standby",
+    "idle": "standby",
+    "sleeping": "standby",
+    "parked": "standby",
+    "done": "done",
+    "completed": "done",
+    "finished": "done",
+    "retired": "done",
+    "cancelled": "done",
+    "canceled": "done",
+    "blocked": "blocked",
+    "block": "blocked",
+    "error": "blocked",
+    "failed": "blocked",
+    "stalled": "blocked",
+    "escalation": "blocked",
+}
+
+_TOOL_PREFIX_KIND_TABLE: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("swarm_wait",), "waiting_tool"),
+    (("swarm_review", "review_", "verdict"), "reviewing"),
+    (("swarm_", "delegate", "send_message", "hive_"), "coordinating"),
+    (("write", "edit", "patch", "apply_patch", "replace_file", "create_file"), "writing"),
+    (("read", "view_file", "list_dir"), "reading"),
+    (("search", "grep", "find_", "glob", "web_extract", "web_search", "ripgrep"), "searching"),
+    (("terminal", "run_command", "execute", "bash", "shell", "browser_"), "running"),
+)
+
+
+def _canonicalize_activity_kind(raw_kind: str = "", tool_name: str = "") -> str:
+    """Normalize hook/stream/legacy activity strings and tool names to the 11-state mascot contract."""
+    rk = str(raw_kind or "").strip().lower().replace("-", "_")
+    if rk in _RAW_ACTIVITY_KIND_MAP:
+        return _RAW_ACTIVITY_KIND_MAP[rk]
+    tn = str(tool_name or "").strip().lower()
+    if tn:
+        for tokens, target_kind in _TOOL_PREFIX_KIND_TABLE:
+            if any(tok in tn for tok in tokens):
+                return target_kind
+        if rk in ("working", "tool", "tool_running"):
+            return "running"
+    return rk if rk in _CANONICAL_ACTIVITY_KINDS else ""
+
+
+def _live_tool_stats_map(
+    sessions: set[str],
+    tip_to_canonical: dict[str, str] | None,
+    root_swarm_id: str,
+    raw_live_activity: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Collect optional ``tool_errors`` and ``tools_by_kind`` counters per canonical session."""
+    tip_map = tip_to_canonical or {}
+    out: dict[str, dict[str, Any]] = {}
+
+    def _entry(canon: str) -> dict[str, Any]:
+        return out.setdefault(canon, {"tool_errors": 0, "tools_by_kind": {}})
+
+    for live in _live_telemetry_payloads(root_swarm_id):
+        sess_live = live.get("sessions") or live.get("by_session")
+        if not isinstance(sess_live, dict):
+            continue
+        for sid, entry in sess_live.items():
+            if not isinstance(entry, dict):
+                continue
+            canon = tip_map.get(str(sid), str(sid))
+            if canon not in sessions and str(sid) not in sessions:
+                continue
+            dst = _entry(canon)
+            dst["tool_errors"] = max(dst["tool_errors"], int(entry.get("tool_errors") or 0))
+            tbk = entry.get("tools_by_kind")
+            if isinstance(tbk, dict):
+                for k, v in tbk.items():
+                    ck = _canonicalize_activity_kind(str(k or "")) or str(k or "").strip().lower()
+                    if ck:
+                        dst["tools_by_kind"][ck] = max(int(dst["tools_by_kind"].get(ck) or 0), int(v or 0))
+
+    for sid, act in raw_live_activity.items():
+        if not isinstance(act, dict):
+            continue
+        canon = tip_map.get(str(sid), str(sid))
+        if canon not in sessions and str(sid) not in sessions:
+            continue
+        dst = _entry(canon)
+        dst["tool_errors"] = max(dst["tool_errors"], int(act.get("tool_errors") or 0))
+        tbk = act.get("tools_by_kind")
+        if isinstance(tbk, dict):
+            for k, v in tbk.items():
+                ck = _canonicalize_activity_kind(str(k or "")) or str(k or "").strip().lower()
+                if ck:
+                    dst["tools_by_kind"][ck] = max(int(dst["tools_by_kind"].get(ck) or 0), int(v or 0))
+    return out
+
+
+def _resolve_active_member_activity(
+    mem: dict[str, Any],
+    now: float,
+) -> tuple[str, str, str, float | None]:
+    """Resolve ``(activity_kind, activity_detail, tool_name, thinking_since_ts)`` for an active member."""
+    ls = mem.get("live_stream") if isinstance(mem.get("live_stream"), dict) else None
+    la = mem.get("live_activity") if isinstance(mem.get("live_activity"), dict) else None
+    ls_phase = str((ls or {}).get("phase") or "")
+    ls_active = bool(ls is not None and ls_phase != "settled")
+
+    if ls is not None and (ls_phase == "tool_running" or int(ls.get("active_tool_count") or 0) > 0):
+        t_name = str(ls.get("active_tool_name") or (la or {}).get("tool") or "")
+        a_kind = _canonicalize_activity_kind(
+            str(ls.get("active_tool_kind") or ls.get("activity_kind") or (la or {}).get("activity_kind") or (la or {}).get("kind") or ""),
+            t_name,
+        ) or "running"
+        a_detail = str(ls.get("activity_detail") or ls.get("active_tool_label") or (la or {}).get("activity_detail") or (la or {}).get("detail") or (la or {}).get("label") or t_name or "Running tool")
+        return a_kind, a_detail, t_name, None
+
+    if ls_active and ls_phase == "streaming" and (ls.get("active_tool_name") or ls.get("active_tool_kind")):
+        la_ts = float((la or {}).get("updated_ts") or (la or {}).get("since_ts") or 0.0)
+        ls_ts = float(ls.get("updated_ts") or 0.0)
+        if not la or ls_ts >= la_ts - 1.0:
+            t_name = str(ls.get("active_tool_name") or "")
+            a_kind = _canonicalize_activity_kind(str(ls.get("active_tool_kind") or ls.get("activity_kind") or ""), t_name) or "writing"
+            a_detail = str(ls.get("activity_detail") or t_name or "Generating tool call")
+            return a_kind, a_detail, t_name, None
+
+    if la is not None:
+        la_ts = float(la.get("updated_ts") or la.get("since_ts") or 0.0)
+        ls_ts = float(ls.get("updated_ts") or 0.0) if ls_active else 0.0
+        if not ls_active or la_ts >= ls_ts - 0.5:
+            t_name = str(la.get("tool") or (ls.get("active_tool_name") if ls_active else "") or "")
+            a_kind = _canonicalize_activity_kind(str(la.get("activity_kind") or la.get("kind") or ""), t_name)
+            if not a_kind and ls_active:
+                a_kind = _canonicalize_activity_kind(ls_phase, t_name) or ("thinking" if ls_phase in ("thinking", "awaiting_tool") else "writing")
+            if a_kind:
+                a_detail = str(la.get("activity_detail") or la.get("detail") or la.get("label") or t_name or "")
+                t_since = (
+                    float((ls or {}).get("thinking_started_ts") or la.get("since_ts") or mem.get("since_ts") or now)
+                    if a_kind == "thinking"
+                    else None
+                )
+                return a_kind, a_detail, t_name, t_since
+
+    if ls_active and ls is not None:
+        if ls_phase == "thinking":
+            t_since = float(ls.get("thinking_started_ts") or ls.get("turn_started_ts") or mem.get("since_ts") or now)
+            return "thinking", "Reasoning through next step", "", t_since
+        if ls_phase == "streaming":
+            t_name = str(ls.get("active_tool_name") or "")
+            a_kind = _canonicalize_activity_kind(str(ls.get("activity_kind") or ""), t_name) or "writing"
+            a_detail = str(ls.get("activity_detail") or "Writing response")
+            return a_kind, a_detail, t_name, None
+        if ls_phase == "awaiting_tool":
+            t_since = float(ls.get("updated_ts") or mem.get("since_ts") or now)
+            return "thinking", "Processing tool output", "", t_since
+
+    role_av = str(mem.get("avatar_role") or "")
+    role_prof = str(mem.get("role_profile") or "")
+    obj = str(mem.get("objective") or "")
+    if role_av in ("coordinator", "lead") or _is_coordinator_role(role_prof):
+        return "coordinating", obj or "Coordinating swarm", "", None
+    if role_av in ("verifier", "auditor", "critic", "breaker"):
+        return "reviewing", obj or "Reviewing deliverables", "", None
+    t_since = float(mem.get("since_ts") or mem.get("started_ts") or now)
+    return "thinking", obj or "Working on assigned task", "", t_since
+
+
+def _compute_mission_phase(
+    *,
+    now: float,
+    run_status: str,
+    scope_cancelled: bool,
+    steps: list[dict[str, Any]],
+    steps_done: int,
+    steps_total: int,
+    bb_checks: dict[str, Any],
+    bb_reviews: list[dict[str, Any]],
+    members: list[dict[str, Any]],
+    summary_progress: dict[str, Any],
+    active_row: dict[str, Any],
+    goal: str,
+) -> dict[str, Any]:
+    """Compute SQLite-derived mission phase HUD telemetry with zero invented metrics."""
+    chk_sum = bb_checks.get("summary") or {}
+    checks_passed = int(chk_sum.get("passed") or 0)
+    checks_failed = int(chk_sum.get("failed") or 0)
+    reviews_passed = sum(
+        1 for r in bb_reviews if str(r.get("state") or "").lower() in ("passed", "approved", "converged", "accepted", "done")
+    )
+    open_reviews = sum(1 for r in bb_reviews if str(r.get("state") or "").lower() == "open")
+    awaiting_qa = max(int(summary_progress.get("review") or 0), open_reviews)
+    active_workers = sum(
+        1 for m in members
+        if m.get("state") == "active"
+        and m.get("group") != "retired"
+        and str(m.get("avatar_role") or "") not in ("coordinator", "lead", "primary")
+        and not _is_coordinator_role(str(m.get("role_profile") or ""))
+    )
+
+    non_sup_steps = [s for s in steps if not s.get("superseded")]
+    has_non_verifier_active = any(
+        str(s.get("status") or "").lower() == "active"
+        and not bool(s.get("requires_verdict"))
+        and _normalize_avatar_role(str(s.get("role_profile") or ""), str(s.get("name") or ""))
+        not in ("verifier", "auditor", "critic", "breaker", "coordinator", "lead")
+        for s in non_sup_steps
+    )
+    has_reopened_signal = any(
+        int(s.get("attempt") or 1) > 1
+        and str(s.get("status") or "").lower() in ("active", "pending", "waiting", "failed", "blocked")
+        for s in non_sup_steps
+    ) or any(
+        int(r.get("round") or 1) > 1 and str(r.get("state") or "").lower() == "open"
+        for r in bb_reviews
+    ) or (
+        run_status == "running" and checks_failed > 0 and has_non_verifier_active and steps_done > 0
+    )
+
+    is_cancelled = bool(scope_cancelled or run_status == "cancelled")
+    has_active_step = any(str(s.get("status") or "").lower() == "active" for s in non_sup_steps)
+    if is_cancelled:
+        current = "cancelled"
+        completed: list[str] = []
+        if members or steps:
+            completed.append("launch")
+        if steps:
+            completed.append("plan")
+        if steps_done > 0:
+            completed.append("build")
+    elif run_status in ("closed", "done"):
+        current = "shipped"
+        completed = ["launch", "plan", "build", "verify", "shipped"]
+    elif has_reopened_signal:
+        current = "reopened"
+        completed = ["launch", "plan", "build"]
+    elif (
+        awaiting_qa > 0
+        or (
+            (checks_passed + checks_failed > 0 or bb_reviews)
+            and steps_total > 0
+            and steps_done >= max(1, steps_total - 1)
+        )
+    ):
+        current = "verify"
+        completed = ["launch", "plan", "build"]
+    elif steps_done > 0 or has_active_step or active_workers > 0:
+        current = "build"
+        completed = ["launch", "plan"]
+    elif len(steps) > 0 or bool(goal) or len(members) > 0:
+        current = "plan"
+        completed = ["launch"]
+    else:
+        current = "launch"
+        completed = []
+
+    step_end_times = [
+        float(s["ended_ts"])
+        for s in non_sup_steps
+        if str(s.get("status") or "").lower() == "done" and s.get("ended_ts")
+    ]
+    if step_end_times:
+        last_progress_ts: float | None = max(step_end_times)
+    else:
+        seen_vals = [float(m["last_seen_ts"]) for m in members if m.get("last_seen_ts")]
+        last_progress_ts = max(seen_vals) if seen_vals else None
+
+    start_candidates = [float(s["started_ts"]) for s in non_sup_steps if s.get("started_ts")]
+    start_ref = min(start_candidates) if start_candidates else float(active_row.get("created_ts") or 0.0)
+    if steps_done > 0 and start_ref > 0.0:
+        end_ref = (
+            float(active_row.get("closed_ts") or last_progress_ts or now)
+            if run_status in ("closed", "done", "cancelled")
+            else now
+        )
+        elapsed_mins = max(0.25, (end_ref - start_ref) / 60.0)
+        velocity_ppm = round(steps_done / elapsed_mins, 2)
+    else:
+        velocity_ppm = 0.0
+
+    labels = {
+        "launch": "Launch",
+        "plan": "Plan",
+        "build": "Build",
+        "verify": "Verify",
+        "reopened": "Reopened",
+        "shipped": "Shipped",
+        "cancelled": "Cancelled",
+    }
+    return {
+        "current": current,
+        "phase": current,
+        "label": labels.get(current, current.title()),
+        "completed": completed,
+        "steps_done": int(steps_done),
+        "steps_total": int(steps_total),
+        "checks_passed": checks_passed,
+        "checks_failed": checks_failed,
+        "checks_total": checks_passed + checks_failed,
+        "reviews_passed": reviews_passed,
+        "active_workers": active_workers,
+        "awaiting_qa": awaiting_qa,
+        "velocity_ppm": velocity_ppm,
+        "last_progress_ts": last_progress_ts,
+        "cancelled": is_cancelled,
+    }
+
+
+def _compute_member_badges(
+    mem: dict[str, Any],
+    *,
+    non_sup_steps: list[dict[str, Any]],
+    tool_stats: dict[str, Any],
+    checks_stats: dict[str, int],
+    deliverables_cnt: int,
+    verdict_passed_cnt: int,
+    verdict_failed_cnt: int,
+    review_crs_cnt: int,
+    contract_cnt: int,
+    team_steps_total: int,
+    run_done_or_shipped: bool,
+) -> list[dict[str, str]]:
+    """Compute strictly SQLite/telemetry-proven member badges (zero invented numbers)."""
+    badges: list[dict[str, str]] = []
+    tasks_done = int(mem.get("tasks_done") or 0)
+    tasks_total = int(mem.get("tasks_total") or 0)
+    tele = mem.get("telemetry") or {}
+    tool_calls = int(tele.get("tool_calls") or 0)
+    tool_errors = int(tool_stats.get("tool_errors") or 0)
+    tbk = tool_stats.get("tools_by_kind") or {}
+    read_search_cnt = int(tbk.get("reading") or 0) + int(tbk.get("searching") or 0)
+    chk_passed = int(checks_stats.get("passed") or 0)
+    chk_failed = int(checks_stats.get("failed") or 0)
+    av_role = str(mem.get("avatar_role") or "")
+    prof = str(mem.get("role_profile") or "")
+
+    has_retry_or_fail = any(
+        int(st.get("attempt") or 1) > 1 or str(st.get("status") or "").lower() in ("failed", "blocked")
+        for st in non_sup_steps
+    )
+    if tasks_total >= 1 and tasks_done >= tasks_total and not has_retry_or_fail:
+        badges.append({
+            "id": "clean_sweep",
+            "label": "Clean Sweep",
+            "tone": "emerald",
+            "proof": f"{tasks_done}/{tasks_total} steps 1st pass",
+        })
+
+    if tool_calls >= 1 and tool_errors == 0 and mem.get("state") != "error" and not has_retry_or_fail and chk_failed == 0:
+        badges.append({
+            "id": "zero_error",
+            "label": "Zero Error",
+            "tone": "cyan",
+            "proof": f"{tool_calls} tools, 0 errors",
+        })
+
+    is_qa = av_role in ("verifier", "auditor", "critic", "breaker")
+    caught_cnt = (chk_failed if is_qa else 0) + verdict_failed_cnt + review_crs_cnt
+    if caught_cnt >= 1:
+        badges.append({
+            "id": "bug_hunter",
+            "label": "Bug Hunter",
+            "tone": "amber",
+            "proof": f"{caught_cnt} issue(s) flagged",
+        })
+
+    durs = [
+        max(0.0, float(st["ended_ts"]) - float(st["started_ts"]))
+        for st in non_sup_steps
+        if str(st.get("status") or "").lower() == "done"
+        and st.get("started_ts")
+        and st.get("ended_ts")
+        and float(st["ended_ts"]) >= float(st["started_ts"])
+    ]
+    if tasks_done >= 1 and durs:
+        avg_s = sum(durs) / len(durs)
+        if avg_s <= 180.0:
+            badges.append({
+                "id": "fast_responder",
+                "label": "Fast Responder",
+                "tone": "cyan",
+                "proof": f"Avg {int(round(avg_s))}s/step",
+            })
+
+    if (av_role in ("coordinator", "lead", "architect", "strategist", "planner") or _is_coordinator_role(prof)) and (
+        team_steps_total >= 2 or contract_cnt >= 1
+    ):
+        badges.append({
+            "id": "architect",
+            "label": "Architect",
+            "tone": "violet",
+            "proof": f"{team_steps_total} steps planned" if team_steps_total >= 2 else f"{contract_cnt} contract(s)",
+        })
+
+    if read_search_cnt >= 3 or (
+        deliverables_cnt >= 1
+        and (av_role in ("researcher", "briefer", "librarian", "analyst", "synthesizer", "documenter", "architect") or read_search_cnt >= 1 or deliverables_cnt >= 2)
+    ):
+        badges.append({
+            "id": "deep_researcher",
+            "label": "Deep Researcher",
+            "tone": "violet",
+            "proof": f"{read_search_cnt} reads/searches" if read_search_cnt >= 3 else f"{deliverables_cnt} deliverable(s)",
+        })
+
+    verified_cnt = chk_passed + verdict_passed_cnt
+    if tasks_done >= 1 and (
+        verified_cnt >= 1
+        or (run_done_or_shipped and any(st.get("requires_verdict") and str(st.get("status") or "").lower() == "done" for st in non_sup_steps))
+    ):
+        badges.append({
+            "id": "verified_ship",
+            "label": "Verified Ship",
+            "tone": "emerald",
+            "proof": f"{verified_cnt} check(s) passed" if verified_cnt >= 1 else "Verified step shipped",
+        })
+    return badges
+
+
+def _compute_swarm_badges(
+    *,
+    run_status: str,
+    scope_cancelled: bool,
+    steps_done: int,
+    steps_total: int,
+    non_sup_steps: list[dict[str, Any]],
+    members: list[dict[str, Any]],
+    live_tool_stats: dict[str, dict[str, Any]],
+    bb_checks: dict[str, Any],
+    bb_reviews: list[dict[str, Any]],
+    bb_contracts: list[dict[str, Any]],
+    bb_facts: list[dict[str, Any]],
+    deliverables: list[dict[str, Any]],
+    workstreams: list[dict[str, Any]],
+    failed_verdicts_total: int,
+    reviews_passed: int,
+) -> list[dict[str, str]]:
+    """Compute strictly SQLite/telemetry-proven swarm-level badges."""
+    badges: list[dict[str, str]] = []
+    chk_sum = bb_checks.get("summary") or {}
+    chk_passed = int(chk_sum.get("passed") or 0)
+    chk_failed = int(chk_sum.get("failed") or 0)
+
+    any_retry_or_fail = any(
+        int(s.get("attempt") or 1) > 1 or str(s.get("status") or "").lower() in ("failed", "blocked")
+        for s in non_sup_steps
+    )
+    if steps_total >= 2 and steps_done >= steps_total and not scope_cancelled and not any_retry_or_fail:
+        badges.append({
+            "id": "clean_sweep",
+            "label": "Clean Sweep",
+            "tone": "emerald",
+            "proof": f"{steps_done}/{steps_total} steps 1st pass",
+        })
+
+    tot_tools = sum(int((m.get("telemetry") or {}).get("tool_calls") or 0) for m in members)
+    tot_errors = sum(int((v or {}).get("tool_errors") or 0) for v in live_tool_stats.values())
+    if tot_tools >= 3 and tot_errors == 0 and chk_failed == 0 and not any(m.get("state") == "error" for m in members):
+        badges.append({
+            "id": "zero_error",
+            "label": "Zero Error",
+            "tone": "cyan",
+            "proof": f"{tot_tools} tools, 0 errors",
+        })
+
+    total_crs = sum(len(r.get("change_requests") or ()) for r in bb_reviews if not r.get("sealed"))
+    defect_signals = chk_failed + failed_verdicts_total + total_crs
+    if defect_signals >= 1:
+        badges.append({
+            "id": "bug_hunter",
+            "label": "Bug Hunter",
+            "tone": "amber",
+            "proof": f"{defect_signals} defect(s) caught in QA",
+        })
+
+    step_durs = [
+        max(0.0, float(s["ended_ts"]) - float(s["started_ts"]))
+        for s in non_sup_steps
+        if str(s.get("status") or "").lower() == "done"
+        and s.get("started_ts")
+        and s.get("ended_ts")
+        and float(s["ended_ts"]) >= float(s["started_ts"])
+    ]
+    if len(step_durs) >= 2:
+        avg_s = sum(step_durs) / len(step_durs)
+        if avg_s <= 180.0:
+            badges.append({
+                "id": "fast_responder",
+                "label": "Fast Responder",
+                "tone": "cyan",
+                "proof": f"Avg {int(round(avg_s))}s/step",
+            })
+
+    if len(workstreams) >= 2 or len(bb_contracts) >= 1:
+        badges.append({
+            "id": "architect",
+            "label": "Architect",
+            "tone": "violet",
+            "proof": f"{len(workstreams)} workstreams" if len(workstreams) >= 2 else f"{len(bb_contracts)} contract(s)",
+        })
+
+    tot_rs = sum(
+        int(((v or {}).get("tools_by_kind") or {}).get("reading") or 0)
+        + int(((v or {}).get("tools_by_kind") or {}).get("searching") or 0)
+        for v in live_tool_stats.values()
+    )
+    if tot_rs >= 5 or len(deliverables) >= 2 or len(bb_facts) >= 2:
+        proof_txt = (
+            f"{tot_rs} reads/searches"
+            if tot_rs >= 5
+            else (f"{len(deliverables)} deliverables" if len(deliverables) >= 2 else f"{len(bb_facts)} facts recorded")
+        )
+        badges.append({
+            "id": "deep_researcher",
+            "label": "Deep Researcher",
+            "tone": "violet",
+            "proof": proof_txt,
+        })
+
+    if run_status in ("done", "closed") and not scope_cancelled and (chk_passed >= 1 or reviews_passed >= 1):
+        badges.append({
+            "id": "verified_ship",
+            "label": "Verified Ship",
+            "tone": "emerald",
+            "proof": f"{chk_passed} checks passed" if chk_passed >= 1 else f"{reviews_passed} review(s) approved",
+        })
+    return badges
 
 
 def _board_seq_map_for_root(conn: Any, all_scope_ids: list[str], msg_cols: set[str]) -> tuple[dict[int, int], int]:
@@ -963,6 +1552,81 @@ def _clean_escalation_summary(body: str, *, is_watchdog: bool = False, limit: in
 
 
 _HASH_SUFFIX_RE = re.compile(r"#[0-9a-fA-F]{6,16}$")
+_INTERNAL_SCRATCH_CLAIM_RE = re.compile(
+    r"(?:^|.*[/\\])(?:swarm-bus|plugin-data)[/\\].*?[/\\]scratch[/\\]sw-[^/\\]+(?:[/\\].*)?$",
+    re.IGNORECASE,
+)
+_BARE_SW_SCRATCH_RE = re.compile(r"^scratch[/\\]sw-[^/\\]+(?:[/\\].*)?$", re.IGNORECASE)
+_SCOPE_PREFIX_RE = re.compile(r"(?:^|(?<=/))sw-[A-Za-z0-9_-]+/", re.IGNORECASE)
+
+
+def _is_internal_scratch_claim(item: str) -> bool:
+    norm = str(item or "").strip().replace("\\", "/")
+    if not norm:
+        return False
+    return bool(_INTERNAL_SCRATCH_CLAIM_RE.match(norm) or _BARE_SW_SCRATCH_RE.match(norm))
+
+
+def _clean_claim_display_path(item: str) -> str:
+    norm = str(item or "").strip().replace("\\", "/").lstrip("./")
+    if not norm:
+        return ""
+    norm = re.sub(r"(?:^|.*?)scratch/sw-[^/]+/", "scratch/", norm, flags=re.IGNORECASE)
+    cleaned = _SCOPE_PREFIX_RE.sub("", norm).lstrip("/")
+    return cleaned or norm
+
+
+def _truncate_word_boundary(text: str, limit: int) -> str:
+    if limit <= 0 or not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    head = text[: max(1, limit - 1)]
+    m_ws = re.search(r"^(.*)\s+\S*$", head, re.DOTALL)
+    if m_ws and len(m_ws.group(1).strip()) >= limit // 2:
+        return m_ws.group(1).rstrip() + "…"
+    return head.rstrip() + "…"
+
+
+def _classify_artifact_presentation(
+    *,
+    raw_type: str,
+    att_kind: str,
+    name: str,
+    path: str,
+    mime: str,
+    body_prefix: str,
+) -> tuple[str, str, str, bool]:
+    """Return ``(effective_kind, category, friendly_kind, is_prose_note)`` for an artifact."""
+    rt = str(raw_type or "").strip().lower()
+    ak = str(att_kind or "file").strip().lower()
+    nm = str(name or "").strip().lower()
+    ext = os.path.splitext(str(path or nm).strip().lower())[1] if (path or nm) else ""
+    looks_diff = (
+        ext in _DIFF_EXTS
+        or rt in ("diff", "patch")
+        or "diff" in str(mime or "").lower()
+        or "patch" in str(mime or "").lower()
+        or str(body_prefix or "").lstrip().startswith(("diff --git ", "--- ", "@@ "))
+    )
+    if rt == "context_pack" or nm.startswith("brief:"):
+        return ak, "note", "Notes", True
+    if rt == "evidence" or ak == "verdict":
+        return ak, "check", _friendly_kind_label(ak, rt), False
+    if ak == "image":
+        return ak, "image", _friendly_kind_label(ak, rt), False
+    if (not looks_diff) and (
+        rt in ("note", "summary", "scope_digest", "report")
+        or (rt == "delta" and (nm in ("submit", "summary", "note", "handoff") or not str(path or "").strip()))
+    ):
+        eff_kind = "note" if rt in ("delta", "note", "summary") else ak
+        friendly = (
+            "Report"
+            if nm == "submit"
+            else ("Summary" if rt == "scope_digest" else ("Note" if rt in ("delta", "note", "summary") else _friendly_kind_label(eff_kind, rt)))
+        )
+        return eff_kind, "note", friendly, True
+    return ak, "diff", _friendly_kind_label(ak, rt), False
 
 
 def _clean_artifact_name(name: str, path: str = "", art_id: int = 0) -> str:
@@ -1238,6 +1902,11 @@ def _extract_dep_edges(raw_deps: Any) -> tuple[list[int], list[tuple[int, str]]]
     return flat, edges
 
 
+_STATE_MODEL_LRU_MAX = 512
+_STATE_MODEL_LRU_LOCK = threading.RLock()
+_STATE_MODEL_LRU: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+
 def _session_models_and_activity_from_state_db(
     model_sessions: set[str],
     activity_sessions: set[str],
@@ -1252,21 +1921,45 @@ def _session_models_and_activity_from_state_db(
     state_path = _state_db_path()
     if not state_path.exists():
         return models_out, ts_out
+    sp_key = str(state_path)
+    missing_model_sessions: list[str] = []
+    if model_sessions:
+        with _STATE_MODEL_LRU_LOCK:
+            for sid in sorted(s for s in model_sessions if s):
+                cached = _STATE_MODEL_LRU.get((sp_key, sid))
+                if cached:
+                    _STATE_MODEL_LRU.move_to_end((sp_key, sid))
+                    models_out[sid] = cached
+                else:
+                    missing_model_sessions.append(sid)
+    need_activity = bool(activity_sessions and bin_end_ts > bin_start_ts)
+    if not missing_model_sessions and not need_activity:
+        return models_out, ts_out
     try:
         sconn = sqlite3.connect(f"file:{state_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
         sconn.execute("PRAGMA busy_timeout=5000")
         try:
-            if model_sessions:
-                m_list = sorted(s for s in model_sessions if s)
-                if m_list:
-                    marks = ",".join("?" * len(m_list))
-                    for sid, model in sconn.execute(
-                        f"SELECT id, model FROM sessions WHERE id IN ({marks})",
-                        m_list,
-                    ):
-                        if model:
-                            models_out[str(sid)] = str(model)
-            if activity_sessions and bin_end_ts > bin_start_ts:
+            if missing_model_sessions:
+                marks = ",".join("?" * len(missing_model_sessions))
+                fetched_models: list[tuple[str, str]] = []
+                for sid, model in sconn.execute(
+                    f"SELECT id, model FROM sessions WHERE id IN ({marks})",
+                    missing_model_sessions,
+                ):
+                    if model:
+                        m_str = str(model)
+                        s_str = str(sid)
+                        models_out[s_str] = m_str
+                        fetched_models.append((s_str, m_str))
+                if fetched_models:
+                    with _STATE_MODEL_LRU_LOCK:
+                        for s_str, m_str in fetched_models:
+                            k = (sp_key, s_str)
+                            _STATE_MODEL_LRU[k] = m_str
+                            _STATE_MODEL_LRU.move_to_end(k)
+                            while len(_STATE_MODEL_LRU) > _STATE_MODEL_LRU_MAX:
+                                _STATE_MODEL_LRU.popitem(last=False)
+            if need_activity:
                 a_list = sorted(s for s in activity_sessions if s)
                 if a_list:
                     marks = ",".join("?" * len(a_list))
@@ -2352,10 +3045,17 @@ def state_payload(
     bseq_by_id, board_head_seq = _board_seq_map_for_root(conn, all_scope_ids, msg_cols)
     live_rev, raw_live_activity = _live_activity_snapshot()
     live_streams = _live_stream_snapshots(model_query_sessions)
+    tele_query_sessions = model_query_sessions | ({root_owner} if root_owner else set())
     session_tele = _session_telemetry_map(
-        model_query_sessions | ({root_owner} if root_owner else set()),
+        tele_query_sessions,
         tip_to_canonical,
         root_swarm_id=root_swarm_id,
+    )
+    live_tool_stats = _live_tool_stats_map(
+        tele_query_sessions,
+        tip_to_canonical,
+        root_swarm_id,
+        raw_live_activity,
     )
 
     # Pre-fetch latest message per sender across target_scope_ids for member previews & last_seq
@@ -2469,6 +3169,40 @@ def state_payload(
         step_state_by_child[cs] = str(top_st.get("status") or "")
         step_ended_by_child[cs] = top_st.get("ended_ts")
 
+    # Collapse per-member unread message counts into ONE query over target_scope_ids
+    unread_by_session: dict[str, int] = {}
+    roster_sids = [str(rr["child_session"]) for rr in roster_rows if rr["child_session"]]
+    if roster_sids and target_scope_ids:
+        roster_sid_set = set(roster_sids)
+        min_last_read = min((cursor_max_by_session.get(s, 0) for s in roster_sids), default=0)
+        broadcast_ids: list[int] = []
+        broadcast_by_sender: dict[str, list[int]] = {}
+        direct_by_target: dict[str, list[int]] = {}
+        for m_id, m_sender, m_to in conn.execute(
+            f"SELECT id, sender_session, COALESCE(to_session, '') FROM messages "
+            f"WHERE scope_id IN ({target_marks}) AND id>? AND sender_session IS NOT NULL "
+            f"ORDER BY id ASC",
+            (*target_scope_ids, min_last_read),
+        ):
+            mid_i = int(m_id)
+            ss = str(m_sender)
+            ts = str(m_to or "")
+            if not ts:
+                broadcast_ids.append(mid_i)
+                if ss in roster_sid_set:
+                    broadcast_by_sender.setdefault(ss, []).append(mid_i)
+            elif ts in roster_sid_set and ss != ts:
+                direct_by_target.setdefault(ts, []).append(mid_i)
+        n_bcast = len(broadcast_ids)
+        for s in roster_sids:
+            lr = cursor_max_by_session.get(s, 0)
+            b_total = n_bcast - bisect_right(broadcast_ids, lr)
+            own_lst = broadcast_by_sender.get(s)
+            b_own = (len(own_lst) - bisect_right(own_lst, lr)) if own_lst else 0
+            dir_lst = direct_by_target.get(s)
+            d_cnt = (len(dir_lst) - bisect_right(dir_lst, lr)) if dir_lst else 0
+            unread_by_session[s] = max(0, b_total - b_own) + d_cnt
+
     members: list[dict[str, Any]] = []
     for r in roster_rows:
         d = dict(r)
@@ -2503,16 +3237,62 @@ def state_payload(
             disp_state = "waiting"
 
         last_seen_ts = d.get("last_seen_ts")
-        quiet_s = max(0, int(now - float(last_seen_ts))) if last_seen_ts else None
+        mem_live_stream: dict[str, Any] | None = None
+        if eff_state != "retired":
+            raw_ls = live_streams.get(sid) or (live_streams.get(tip_sid) if tip_sid else None)
+            if isinstance(raw_ls, dict):
+                active_tools = raw_ls.get("active_tools") if isinstance(raw_ls.get("active_tools"), dict) else {}
+                first_tool = next(iter(active_tools.values()), None)
+                active_tool_label = ""
+                first_tool_name = ""
+                first_tool_kind = ""
+                if isinstance(first_tool, dict):
+                    active_tool_label = str(first_tool.get("label") or first_tool.get("tool_name") or "")
+                    first_tool_name = str(first_tool.get("tool_name") or "")
+                    first_tool_kind = str(first_tool.get("activity_kind") or "")
+                mem_live_stream = {
+                    "session_id": str(raw_ls.get("session_id") or sid),
+                    "phase": str(raw_ls.get("phase") or "idle"),
+                    "active_tool_count": len(active_tools),
+                    "active_tool_label": active_tool_label,
+                    "active_tool_name": str(raw_ls.get("active_tool_name") or first_tool_name or ""),
+                    "active_tool_kind": str(raw_ls.get("active_tool_kind") or first_tool_kind or ""),
+                    "activity_kind": str(raw_ls.get("activity_kind") or ""),
+                    "activity_detail": str(raw_ls.get("activity_detail") or ""),
+                    "stream_gen": int(raw_ls.get("stream_gen") or 0),
+                    "settled_ts": float(raw_ls.get("settled_ts") or 0.0),
+                    "thinking_started_ts": float(raw_ls.get("thinking_started_ts") or 0.0),
+                    "turn_started_ts": float(raw_ls.get("turn_started_ts") or 0.0),
+                    "updated_ts": float(raw_ls.get("updated_ts") or 0.0),
+                }
+        mem_live_act: dict[str, Any] | None = None
+        if eff_state in ("active", "spawning"):
+            act_raw = raw_live_activity.get(sid) or (raw_live_activity.get(tip_sid) if tip_sid else None)
+            if isinstance(act_raw, dict):
+                act_updated_ts = float(act_raw.get("updated_ts") or act_raw.get("since_ts") or now)
+                stream_unsettled = bool(mem_live_stream is not None and mem_live_stream.get("phase") != "settled")
+                if (now - act_updated_ts) <= 300.0 or stream_unsettled:
+                    mem_live_act = {
+                        "kind": str(act_raw.get("kind") or "working"),
+                        "activity_kind": str(act_raw.get("activity_kind") or ""),
+                        "label": str(act_raw.get("label") or "Working"),
+                        "detail": str(act_raw.get("detail") or ""),
+                        "activity_detail": str(act_raw.get("activity_detail") or act_raw.get("detail") or ""),
+                        "tool": str(act_raw.get("tool") or ""),
+                        "since_ts": float(act_raw.get("since_ts") or act_updated_ts),
+                        "updated_ts": act_updated_ts,
+                    }
+
+        live_ts_candidates = [
+            float(last_seen_ts) if last_seen_ts else 0.0,
+            float(mem_live_act["updated_ts"]) if mem_live_act else 0.0,
+            float(mem_live_stream["updated_ts"]) if (mem_live_stream and mem_live_stream.get("phase") != "settled") else 0.0,
+        ]
+        eff_last_seen_ts = max(live_ts_candidates)
+        quiet_s = max(0, int(now - eff_last_seen_ts)) if eff_last_seen_ts > 0.0 else None
         stalled = bool(eff_state == "active" and quiet_s is not None and quiet_s >= STALL_AFTER_SECONDS)
         last_read = cursor_max_by_session.get(sid, 0)
-        unread_cnt = int(
-            conn.execute(
-                f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({target_marks}) AND id>? "
-                "AND sender_session!=? AND (to_session IS NULL OR to_session='' OR to_session=?)",
-                (*target_scope_ids, last_read, sid, sid),
-            ).fetchone()[0]
-        )
+        unread_cnt = int(unread_by_session.get(sid, 0))
         m_steps = member_steps_map.get(sid, [])
         tasks_done, _, tasks_total = _step_counts_honest(m_steps)
         wake_count = int(d.get("wake_count") or 0)
@@ -2547,37 +3327,6 @@ def state_payload(
 
         raw_goal = step_goal_by_child.get(sid, "")
         lm_seq, lm_preview = last_msg_by_sender.get(sid, (None, ""))
-        mem_live_act: dict[str, Any] | None = None
-        if eff_state in ("active", "spawning"):
-            act_raw = raw_live_activity.get(sid) or (raw_live_activity.get(tip_sid) if tip_sid else None)
-            if isinstance(act_raw, dict) and (now - float(act_raw.get("since_ts") or now)) <= 45.0:
-                mem_live_act = {
-                    "kind": str(act_raw.get("kind") or "working"),
-                    "label": str(act_raw.get("label") or "Working"),
-                    "detail": str(act_raw.get("detail") or ""),
-                    "tool": str(act_raw.get("tool") or ""),
-                    "since_ts": float(act_raw.get("since_ts") or now),
-                }
-        mem_live_stream: dict[str, Any] | None = None
-        if eff_state != "retired":
-            raw_ls = live_streams.get(sid) or (live_streams.get(tip_sid) if tip_sid else None)
-            if isinstance(raw_ls, dict):
-                active_tools = raw_ls.get("active_tools") if isinstance(raw_ls.get("active_tools"), dict) else {}
-                first_tool = next(iter(active_tools.values()), None)
-                active_tool_label = ""
-                if isinstance(first_tool, dict):
-                    active_tool_label = str(first_tool.get("label") or first_tool.get("tool_name") or "")
-                mem_live_stream = {
-                    "session_id": str(raw_ls.get("session_id") or sid),
-                    "phase": str(raw_ls.get("phase") or "idle"),
-                    "active_tool_count": len(active_tools),
-                    "active_tool_label": active_tool_label,
-                    "stream_gen": int(raw_ls.get("stream_gen") or 0),
-                    "settled_ts": float(raw_ls.get("settled_ts") or 0.0),
-                    "thinking_started_ts": float(raw_ls.get("thinking_started_ts") or 0.0),
-                    "turn_started_ts": float(raw_ls.get("turn_started_ts") or 0.0),
-                    "updated_ts": float(raw_ls.get("updated_ts") or 0.0),
-                }
         mem_since_ts: float | None = None
         if eff_state in ("active", "spawning"):
             mem_since_ts = (
@@ -2623,10 +3372,16 @@ def state_payload(
                 "display_state": disp_state,
                 "final_step_state": member_final_step_state,
                 "waiting_on": "",
+                "waiting_on_workers": [],
+                "activity_kind": "",
+                "activity_detail": "",
+                "tool_name": "",
+                "thinking_since_ts": None,
                 "live_activity": mem_live_act,
                 "live_stream": mem_live_stream,
                 "since_ts": mem_since_ts,
                 "telemetry": dict(mem_tele),
+                "badges": [],
                 "parent_session": d.get("parent_session") or "",
                 "model": str(d.get("model") or (session_models.get(tip_sid) if tip_sid else "") or session_models.get(sid) or ""),
                 "provider": d.get("provider") or "",
@@ -2674,7 +3429,7 @@ def state_payload(
     art_ver_col = "version" if "version" in art_cols else "1 AS version"
     artifact_rows = conn.execute(
         f"SELECT id, scope_id, step_id, attempt, name, type, "
-        f"SUBSTR(COALESCE(body,''), 1, 401) AS body_prefix, "
+        f"SUBSTR(COALESCE(body,''), 1, 8193) AS body_prefix, "
         f"LENGTH(COALESCE(body,'')) AS body_len, meta_json, "
         f"git_tree_sha, producer_session, created_ts, "
         f"{art_mime_col}, {art_byte_col}, {art_sha_col}, {art_uri_col}, {art_mid_col}, {art_ver_col} "
@@ -2686,6 +3441,11 @@ def state_payload(
     evidence_steps: set[int] = set()
     verdict_steps: set[int] = set()
     check_items_raw: list[dict[str, Any]] = []
+    checks_by_producer: dict[str, dict[str, int]] = {}
+    deliverables_by_producer: dict[str, int] = {}
+    verdict_outcomes_by_producer: dict[str, dict[str, int]] = {}
+    files_prose_map: dict[int, tuple[str, bool]] = {}
+    failed_verdicts_total = 0
     seen_check_keys: set[tuple[str, str, str]] = set()
     dedup_art_idx: dict[tuple[Any, ...], tuple[int, tuple[int, int, int, int, int]]] = {}
     ev_included = 0
@@ -2713,12 +3473,22 @@ def state_payload(
         art_name = _clean_artifact_name(raw_art_name, path_val, art_id)
         norm_stem = _normalized_artifact_stem(art_name, path_val)
         att_kind = _infer_attachment_kind(mime=mime_val, raw_kind=stype, name=art_name, uri=uri_val, path=path_val)
+        body_prefix = str(ad.get("body_prefix") or "")
+        body_len = int(ad.get("body_len") or len(body_prefix))
+        eff_att_kind, art_category, art_friendly_kind, is_prose_note = _classify_artifact_presentation(
+            raw_type=stype,
+            att_kind=att_kind,
+            name=art_name,
+            path=path_val,
+            mime=mime_val,
+            body_prefix=body_prefix,
+        )
         prod_sess = str(ad.get("producer_session") or "")
         prod_label = role_label_by_session.get(prod_sess, _short(prod_sess))
         desc = _slim_attachment_descriptor(
             {
                 "artifact_id": art_id,
-                "kind": att_kind,
+                "kind": eff_att_kind,
                 "name": art_name,
                 "mime": mime_val,
                 "sha256": sha_val,
@@ -2737,8 +3507,10 @@ def state_payload(
             ev_included += 1
         body_limit = 0 if is_compact_ev else (200 if stype == "evidence" else 400)
         meta_str_limit = 120 if stype == "evidence" else 240
-        body_prefix = str(ad.get("body_prefix") or "")
-        body_len = int(ad.get("body_len") or len(body_prefix))
+        body_display = _truncate_word_boundary(body_prefix, body_limit) if body_limit > 0 else ""
+        if is_prose_note and not is_compact_ev:
+            files_prose_body = _truncate_word_boundary(body_prefix, 8192)
+            files_prose_map[art_id] = (files_prose_body, body_len > 8192)
         if isinstance(parsed_meta, dict):
             meta_val: Any = {}
             for k, v in parsed_meta.items():
@@ -2767,8 +3539,9 @@ def state_payload(
             "version": ver_val,
             "name": art_name,
             "type": stype,
-            "kind": att_kind,
-            "friendly_kind": _friendly_kind_label(att_kind, stype),
+            "kind": eff_att_kind,
+            "category": art_category,
+            "friendly_kind": art_friendly_kind,
             "mime": mime_val,
             "bytes": byte_sz,
             "byte_size": byte_sz,
@@ -2778,9 +3551,9 @@ def state_payload(
             "caption": caption_val,
             "message_id": msg_id_val,
             "attachment": desc,
-            "body": body_prefix[:body_limit] if body_limit > 0 else "",
+            "body": body_display,
             "body_len": body_len,
-            "truncated": body_len > body_limit,
+            "truncated": (body_len > body_limit) if body_limit > 0 else (body_len > 0),
             "meta": meta_val,
             "git_tree_sha": str(ad.get("git_tree_sha") or ""),
             "producer_session": prod_sess,
@@ -2846,6 +3619,21 @@ def state_payload(
             )
             if chk_dedup_key not in seen_check_keys:
                 seen_check_keys.add(chk_dedup_key)
+                canon_prod_c = tip_to_canonical.get(prod_sess, prod_sess)
+                if canon_prod_c:
+                    cbp = checks_by_producer.setdefault(canon_prod_c, {"passed": 0, "failed": 0})
+                    if chk_status == "passed":
+                        cbp["passed"] += 1
+                    elif chk_status == "failed":
+                        cbp["failed"] += 1
+                    if stype == "verdict":
+                        vop = verdict_outcomes_by_producer.setdefault(canon_prod_c, {"passed": 0, "failed": 0})
+                        if chk_status == "passed":
+                            vop["passed"] += 1
+                        elif chk_status == "failed":
+                            vop["failed"] += 1
+                if stype == "verdict" and chk_status == "failed":
+                    failed_verdicts_total += 1
                 check_items_raw.append(
                     {
                         "id": art_id,
@@ -2863,6 +3651,10 @@ def state_payload(
 
         if msg_id_val > 0 and dedup_desc is not None and stype != "evidence":
             artifacts_by_message_id.setdefault(msg_id_val, []).append(dedup_desc)
+        if stype in _DELIVERABLE_ARTIFACT_TYPES and stype != "evidence":
+            canon_prod_d = tip_to_canonical.get(prod_sess, prod_sess)
+            if canon_prod_d:
+                deliverables_by_producer[canon_prod_d] = deliverables_by_producer.get(canon_prod_d, 0) + 1
         artifacts.append(entry)
 
     # Steps for target_scope_ids (with child_scope_id & sub_progress)
@@ -3143,6 +3935,7 @@ def state_payload(
                 "scope_id": c_scope_id,
                 "scope_label": c_scope["label"],
                 "item": str(cd["item"]),
+                "display_item": _clean_claim_display_path(str(cd["item"])),
                 "holder": hs,
                 "holder_session": hs,
                 "holder_label": _resolve_label(hs),
@@ -3573,6 +4366,75 @@ def state_payload(
         "queued": sum(1 for t in overview_tasks if t["state"] == "queued"),
     }
 
+    # Resolve canonical 11-state mascot activity & anti-'Silent Coordinator' supervision
+    active_step_sessions = {
+        tip_to_canonical.get(str(st.get("assignee") or ""), str(st.get("assignee") or ""))
+        for st in steps
+        if not st.get("superseded") and str(st.get("status") or "").lower() == "active" and st.get("assignee")
+    }
+    monitored_worker_refs: list[dict[str, str]] = []
+    for wm in members:
+        wm_prof = str(wm.get("role_profile") or "")
+        wm_av = str(wm.get("avatar_role") or "")
+        if wm.get("group") == "retired" or wm_av in ("coordinator", "lead", "primary") or _is_coordinator_role(wm_prof):
+            continue
+        if wm.get("state") == "active" or wm["session"] in active_step_sessions:
+            monitored_worker_refs.append({
+                "session": wm["session"],
+                "name": wm["name"],
+                "role_profile": wm_prof,
+                "avatar_role": wm_av,
+            })
+
+    for mem in members:
+        m_state = mem["state"]
+        m_prof = str(mem.get("role_profile") or "")
+        m_av = str(mem.get("avatar_role") or "")
+        m_is_coord = m_av in ("coordinator", "lead") or _is_coordinator_role(m_prof)
+        if mem["group"] == "retired" or m_state == "retired":
+            if mem.get("final_step_state") in ("failed", "blocked") or mem.get("status_raw") == "error":
+                mem["activity_kind"] = "blocked"
+                mem["activity_detail"] = "Stopped with error"
+            else:
+                mem["activity_kind"] = "done"
+                mem["activity_detail"] = "Cancelled" if mem.get("final_step_state") == "cancelled" else "Completed"
+            mem["tool_name"] = ""
+            mem["thinking_since_ts"] = None
+            mem["waiting_on_workers"] = []
+        elif m_state == "error" or mem.get("stalled"):
+            mem["activity_kind"] = "blocked"
+            mem["activity_detail"] = "Stalled (no live progress)" if mem.get("stalled") else "Error state — needs attention"
+            mem["tool_name"] = ""
+            mem["thinking_since_ts"] = None
+            mem["waiting_on_workers"] = []
+        elif mem.get("waiting_on"):
+            mem["activity_kind"] = "blocked"
+            mem["activity_detail"] = f"Waiting on {str(mem['waiting_on']).lstrip('@')}"
+            mem["tool_name"] = ""
+            mem["thinking_since_ts"] = None
+            mem["waiting_on_workers"] = []
+        elif m_state == "waiting":
+            if m_is_coord and not closed and monitored_worker_refs:
+                names_str = ", ".join(f"@{w['name']}" for w in monitored_worker_refs[:4])
+                if len(monitored_worker_refs) > 4:
+                    names_str += f" +{len(monitored_worker_refs) - 4}"
+                mem["waiting_on_workers"] = list(monitored_worker_refs)
+                mem["activity_kind"] = "waiting_tool"
+                mem["activity_detail"] = f"Monitoring {len(monitored_worker_refs)} active ({names_str})"
+            else:
+                mem["waiting_on_workers"] = []
+                mem["activity_kind"] = "standby"
+                mem["activity_detail"] = "Standing by for next turn"
+            mem["tool_name"] = ""
+            mem["thinking_since_ts"] = None
+        else:
+            a_kind, a_detail, t_name, t_since = _resolve_active_member_activity(mem, now)
+            mem["activity_kind"] = a_kind if a_kind in _CANONICAL_ACTIVITY_KINDS else "thinking"
+            mem["activity_detail"] = a_detail
+            mem["tool_name"] = t_name
+            mem["thinking_since_ts"] = t_since
+            mem["waiting_on_workers"] = []
+
     # Build grouped workstreams (2-6 clusters)
     # Count artifacts per step_id across target_scope_ids (unbounded count for raw evidence)
     deliverable_cnt_by_step: dict[int, int] = {}
@@ -3627,6 +4489,12 @@ def state_payload(
                     "state": mm["state"],
                     "display_state": mm["display_state"],
                     "waiting_on_label": w_lbl,
+                    "waiting_on_workers": list(mm.get("waiting_on_workers") or ()),
+                    "activity_kind": mm.get("activity_kind") or "standby",
+                    "activity_detail": mm.get("activity_detail") or "",
+                    "tool_name": mm.get("tool_name") or "",
+                    "thinking_since_ts": mm.get("thinking_since_ts"),
+                    "badges": list(mm.get("badges") or ()),
                     "live_activity": m_act,
                 }
             )
@@ -4008,6 +4876,12 @@ def state_payload(
                 "avatar_role": m["avatar_role"],
                 "state": m["state"],
                 "display_state": m["display_state"],
+                "activity_kind": m.get("activity_kind") or "standby",
+                "activity_detail": m.get("activity_detail") or "",
+                "tool_name": m.get("tool_name") or "",
+                "thinking_since_ts": m.get("thinking_since_ts"),
+                "waiting_on_workers": list(m.get("waiting_on_workers") or ()),
+                "badges": list(m.get("badges") or ()),
                 "live_activity": m["live_activity"],
                 "telemetry": m["telemetry"],
                 "last_message_preview": m["last_message_preview"] or m["objective"],
@@ -4024,22 +4898,27 @@ def state_payload(
         "raw_evidence_count": total_raw_evidence,
     }
 
-    # Unified deduplicated ADE Files & Locks slice (per v12.0.0 contract)
-    file_locks = [
-        {
-            "item": cl["item"],
-            "path": cl["item"],
-            "scope_id": cl["scope_id"],
-            "scope_label": cl["scope_label"],
-            "holder": cl["holder"],
-            "holder_session": cl["holder_session"],
-            "holder_label": cl["holder_label"],
-            "expires_in": cl["expires_in"],
-            "heartbeat_ts": cl.get("heartbeat_ts"),
-            "ts": cl.get("ts"),
-        }
-        for cl in claims
-    ]
+    # Unified deduplicated ADE Files & Locks slice (per v12.0.0 contract; omit internal scratch claims & scope prefixes)
+    file_locks = []
+    for cl in claims:
+        if _is_internal_scratch_claim(cl["item"]):
+            continue
+        disp_lock = cl.get("display_item") or _clean_claim_display_path(cl["item"])
+        file_locks.append(
+            {
+                "item": disp_lock,
+                "path": disp_lock,
+                "display_path": disp_lock,
+                "scope_id": cl["scope_id"],
+                "scope_label": cl["scope_label"],
+                "holder": cl["holder"],
+                "holder_session": cl["holder_session"],
+                "holder_label": cl["holder_label"],
+                "expires_in": cl["expires_in"],
+                "heartbeat_ts": cl.get("heartbeat_ts"),
+                "ts": cl.get("ts"),
+            }
+        )
     file_items: list[dict[str, Any]] = []
     seen_file_sha_stem: set[tuple[str, str]] = set()
     seen_file_ref: set[tuple[str, str, str]] = set()
@@ -4056,12 +4935,17 @@ def state_payload(
         if sha_k and stem_k:
             seen_file_sha_stem.add((sha_k, stem_k))
         seen_file_ref.add((path_k.lower(), uri_k.lower(), name_k.lower()))
+        fi_body = str(a.get("body") or "")
+        fi_trunc = bool(a.get("truncated"))
+        if int(a["id"]) in files_prose_map:
+            fi_body, fi_trunc = files_prose_map[int(a["id"])]
         file_items.append(
             {
                 "id": a["id"],
                 "name": name_k,
                 "friendly_kind": a.get("friendly_kind") or _friendly_kind_label(str(a.get("kind") or ""), str(a.get("type") or "")),
                 "kind": str(a.get("kind") or "file"),
+                "category": str(a.get("category") or "diff"),
                 "type": str(a.get("type") or "file"),
                 "mime": str(a.get("mime") or ""),
                 "sha256": str(a.get("sha256") or ""),
@@ -4076,9 +4960,9 @@ def state_payload(
                 "scope_id": str(a.get("scope_id") or ""),
                 "scope_label": str(a.get("scope_label") or ""),
                 "version": int(a.get("version") or 1),
-                "body": str(a.get("body") or ""),
+                "body": fi_body,
                 "body_len": int(a.get("body_len") or 0),
-                "truncated": bool(a.get("truncated")),
+                "truncated": fi_trunc,
                 "meta": a.get("meta"),
             }
         )
@@ -4109,12 +4993,14 @@ def state_payload(
                 seen_file_sha_stem.add((sha_k, stem_k))
             seen_file_ref.add(ref_k)
             art_ref_id = int(att.get("artifact_id") or 0)
+            att_cat = "image" if a_kind == "image" else ("check" if a_kind == "verdict" else ("note" if a_kind in ("note", "report", "scope_digest") else "diff"))
             file_items.append(
                 {
                     "id": art_ref_id if art_ref_id > 0 else f"msg-{m_att['db_id']}-{att_idx}",
                     "name": name_k,
                     "friendly_kind": _friendly_kind_label(a_kind, ""),
                     "kind": a_kind,
+                    "category": att_cat,
                     "type": a_kind,
                     "mime": str(att.get("mime") or ""),
                     "sha256": str(att.get("sha256") or ""),
@@ -4138,9 +5024,12 @@ def state_payload(
     files_counts = {
         "all": len(file_items),
         "images": sum(1 for fi in file_items if fi["kind"] == "image"),
+        "notes": sum(1 for fi in file_items if fi.get("category") == "note"),
         "diffs": sum(
             1 for fi in file_items
-            if fi["type"] != "evidence" and fi["kind"] in ("diff", "delta", "file", "note", "report", "log", "scope_digest", "context_pack")
+            if fi["type"] != "evidence"
+            and fi.get("category") != "note"
+            and fi["kind"] in ("diff", "delta", "file", "log", "scope_digest", "context_pack")
         ),
         "checks": sum(1 for fi in file_items if fi["type"] == "evidence" or fi["kind"] in ("verdict", "evidence")),
     }
@@ -4433,6 +5322,85 @@ def state_payload(
     else:
         run_status = "idle"
 
+    # Compute verified badges & mission phase HUD strictly from SQLite/telemetry
+    review_crs_by_author: dict[str, int] = {}
+    for rv in bb_reviews:
+        if rv.get("sealed"):
+            continue
+        for cr_item in (rv.get("change_requests") or ()):
+            if isinstance(cr_item, dict):
+                r_sess = str(cr_item.get("reviewer_session") or cr_item.get("author_session") or "")
+                canon_r = tip_to_canonical.get(r_sess, r_sess)
+                if canon_r:
+                    review_crs_by_author[canon_r] = review_crs_by_author.get(canon_r, 0) + 1
+    contracts_by_author: dict[str, int] = {}
+    for c_item in bb_contracts:
+        a_lbl_c = str(c_item.get("author_label") or "").strip().lower()
+        for mem in members:
+            if mem["name"].lower() == a_lbl_c:
+                contracts_by_author[mem["session"]] = contracts_by_author.get(mem["session"], 0) + 1
+    non_sup_steps_all = [s for s in steps if not s.get("superseded")]
+    run_done_or_shipped = bool(run_status in ("done", "closed") and not scope_cancelled)
+    for mem in members:
+        m_sid = mem["session"]
+        mem_non_sup = [s for s in member_steps_map.get(m_sid, []) if not _step_is_superseded(s)]
+        vo = verdict_outcomes_by_producer.get(m_sid, {})
+        mem["badges"] = _compute_member_badges(
+            mem,
+            non_sup_steps=mem_non_sup,
+            tool_stats=live_tool_stats.get(m_sid) or {},
+            checks_stats=checks_by_producer.get(m_sid) or {},
+            deliverables_cnt=deliverables_by_producer.get(m_sid, 0),
+            verdict_passed_cnt=int(vo.get("passed") or 0),
+            verdict_failed_cnt=int(vo.get("failed") or 0),
+            review_crs_cnt=review_crs_by_author.get(m_sid, 0),
+            contract_cnt=contracts_by_author.get(m_sid, 0),
+            team_steps_total=steps_live_total,
+            run_done_or_shipped=run_done_or_shipped,
+        )
+    for tp in team_preview:
+        mm_tp = member_by_session.get(str(tp.get("session") or ""))
+        if mm_tp is not None:
+            tp["badges"] = list(mm_tp.get("badges") or ())
+    for ws in workstreams:
+        for wm in (ws.get("members") or ()):
+            mm_ws = member_by_session.get(str(wm.get("session") or ""))
+            if mm_ws is not None:
+                wm["badges"] = list(mm_ws.get("badges") or ())
+
+    mission_phase = _compute_mission_phase(
+        now=now,
+        run_status=run_status,
+        scope_cancelled=scope_cancelled,
+        steps=steps,
+        steps_done=steps_done_cnt,
+        steps_total=steps_live_total,
+        bb_checks=bb_checks,
+        bb_reviews=bb_reviews,
+        members=members,
+        summary_progress=summary_progress,
+        active_row=active_row,
+        goal=goal,
+    )
+    overview["mission_phase"] = mission_phase
+    overview["swarm_badges"] = _compute_swarm_badges(
+        run_status=run_status,
+        scope_cancelled=scope_cancelled,
+        steps_done=steps_done_cnt,
+        steps_total=steps_live_total,
+        non_sup_steps=non_sup_steps_all,
+        members=members,
+        live_tool_stats=live_tool_stats,
+        bb_checks=bb_checks,
+        bb_reviews=bb_reviews,
+        bb_contracts=bb_contracts,
+        bb_facts=bb_facts,
+        deliverables=deliverables,
+        workstreams=workstreams,
+        failed_verdicts_total=failed_verdicts_total,
+        reviews_passed=int(mission_phase.get("reviews_passed") or 0),
+    )
+
     waiting_steps = sum(1 for s in steps if s["status"] == "waiting")
     need_decisions = len(human_escalations) + len(internal_escalations)
     verdict_req_done = [s for s in steps if s["status"] == "done" and s["requires_verdict"]]
@@ -4506,6 +5474,14 @@ def state_payload(
                 "state": "retired" if root_closed else "active",
                 "display_state": "retired" if root_closed else "working",
                 "final_step_state": ("cancelled" if (root_closed and root_cancelled) else ("done" if root_closed else "active")),
+                "activity_kind": ("done" if root_closed else ("blocked" if needs_you else "coordinating")),
+                "activity_detail": ("Cancelled" if (root_closed and root_cancelled) else ("Completed" if root_closed else ("Needs human decision" if needs_you else "Directing swarm"))),
+                "tool_name": "",
+                "thinking_since_ts": None,
+                "waiting_on_workers": [],
+                "live_activity": None,
+                "live_stream": None,
+                "badges": [],
                 "retired": root_closed,
                 "retired_ts": root_scope.get("closed_ts"),
                 "wake_count": 0,
@@ -4542,6 +5518,14 @@ def state_payload(
                 "state": m["state"],
                 "display_state": m["display_state"],
                 "final_step_state": m.get("final_step_state") or m["state"],
+                "activity_kind": m.get("activity_kind") or "standby",
+                "activity_detail": m.get("activity_detail") or "",
+                "tool_name": m.get("tool_name") or "",
+                "thinking_since_ts": m.get("thinking_since_ts"),
+                "waiting_on_workers": list(m.get("waiting_on_workers") or ()),
+                "live_activity": m.get("live_activity"),
+                "live_stream": m.get("live_stream"),
+                "badges": list(m.get("badges") or ()),
                 "retired": is_ret,
                 "retired_ts": ret_ts,
                 "wake_count": m["wake_count"],
@@ -4928,6 +5912,11 @@ def state_payload(
             n.get("cluster_id"),
             n.get("state"),
             n.get("display_state"),
+            n.get("activity_kind"),
+            n.get("activity_detail"),
+            n.get("tool_name"),
+            tuple((w.get("session") if isinstance(w, dict) else w) for w in (n.get("waiting_on_workers") or ())),
+            tuple(b.get("id") for b in (n.get("badges") or ())),
             bool(n.get("retired")),
             n.get("waiting_on") or "",
             int(n.get("wake_count") or 0),
@@ -4978,6 +5967,12 @@ def state_payload(
                 m["state"],
                 m["display_state"],
                 m.get("final_step_state"),
+                m.get("activity_kind"),
+                m.get("activity_detail"),
+                m.get("tool_name"),
+                m.get("thinking_since_ts"),
+                m.get("waiting_on_workers"),
+                m.get("badges"),
                 m["triage_tier"],
                 m.get("workstream_id"),
                 m["wake_count"],
@@ -4986,6 +5981,8 @@ def state_payload(
                 m["live_activity"],
                 bool(m.get("live_stream")),
                 (m.get("live_stream") or {}).get("phase"),
+                (m.get("live_stream") or {}).get("active_tool_name"),
+                (m.get("live_stream") or {}).get("active_tool_kind"),
                 int((m.get("live_stream") or {}).get("active_tool_count") or 0),
                 m["telemetry"],
             )

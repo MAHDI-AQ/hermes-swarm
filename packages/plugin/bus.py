@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "14.0.0"
+version = VERSION = "15.0.0"
 ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
     _schema.ensure_v12_schema, _schema.ensure_lineage_schema,
@@ -2107,6 +2107,33 @@ def resolve_step_id_by_name(conn: sqlite3.Connection, scope_id: str, name: Any) 
             return int(m_row["step_id"])
     return None
 
+
+def find_existing_open_step_for_lane(conn: sqlite3.Connection, scope_id: str, member_name: str) -> dict[str, Any] | None:
+    """Return any non-terminal ('pending', 'active', 'waiting') step owned by member_name in scope_id."""
+    clean = str(member_name or "").strip().lstrip("@").strip().lower()
+    if not scope_id or not clean:
+        return None
+    prio = "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END, step_id DESC LIMIT 1"
+    row = conn.execute(
+        f"SELECT * FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting')"
+        f" AND (lower(trim(COALESCE(lane_key, '')))=? OR lower(trim(COALESCE(name, '')))=?) {prio}",
+        (scope_id, clean, clean),
+    ).fetchone()
+    if row is not None:
+        return dict(row)
+    member = resolve_member(conn, scope_id, clean)
+    if member is not None and str(member.get("state") or "") != STATE_RETIRED:
+        cs = str(member.get("child_session") or "").strip()
+        if cs:
+            m_row = conn.execute(
+                f"SELECT * FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting') AND child_session=? {prio}",
+                (scope_id, cs),
+            ).fetchone()
+            if m_row is not None:
+                return dict(m_row)
+    return None
+
+
 def _eval_dep_expr(expr: Any, smap: dict[int, str]) -> bool:
     if isinstance(expr, bool):
         return bool(expr)
@@ -2436,13 +2463,14 @@ def step_clear_assignee(conn: sqlite3.Connection, scope_id: str, step_id: int) -
 
 def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_session: str, status: str = "done",
                 summary: str = "", files_changed: list[str] | None = None, evidence_refs: list[str] | None = None,
-                git_tree_sha: str = "", *, attempt_override: int | None = None) -> dict[str, Any]:
+                git_tree_sha: str = "", *, attempt_override: int | None = None, escalation_reason: str = "") -> dict[str, Any]:
     def _op() -> dict[str, Any]:
         step = step_get(conn, scope_id, step_id)
         if step is None:
             raise ValueError(f"no step {step_id} in scope {scope_id!r}")
         raw = (status or "done").strip().lower()
-        norm = "done" if raw in DONE_STATUSES else ("failed" if raw in FAILED_STATUSES else (raw if raw in ("waiting", "blocked", "skipped") else ""))
+        is_needs_info = raw in ("needs_info", "need_info", "needs-info")
+        norm = "waiting" if is_needs_info else ("done" if raw in DONE_STATUSES else ("failed" if raw in FAILED_STATUSES else (raw if raw in ("waiting", "blocked", "skipped") else "")))
         if not norm:
             raise ValueError(f"invalid submit status {status!r}")
         m = member_row(conn, scope_id, producer_session) if producer_session else None
@@ -2471,7 +2499,21 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
             sess_ids = tuple(dict.fromkeys(x for x in (canon, producer_session, str(m.get("tip_session_id") or "") if m else "") if x))
             _resolve_non_human_escalations_tx(conn, scope_id, step_id=int(step_id), target_sessions=sess_ids, by_session="submitted", now=now, unwait=False)
         msg_id, bseq = 0, 0
-        if summary.strip():
+        esc_reason = (escalation_reason or "").strip()
+        esc_res: dict[str, Any] | None = None
+        if is_needs_info or (norm in ("waiting", "blocked") and esc_reason):
+            q_txt = esc_reason or (summary or "").strip() or f"Step #{step_id} needs clarification"
+            esc_res = escalation_open(
+                conn,
+                scope_id,
+                step_id=int(step_id),
+                asked_by=canon or producer_session,
+                question=q_txt,
+                tried=(summary or "").strip()[:1000],
+            )
+            msg_id = int(esc_res.get("message_id") or 0)
+            bseq = int(esc_res.get("board_seq") or 0)
+        elif summary.strip():
             try:
                 mref = post_msg(conn, scope_id, canon, step.get("name") or _resolve_sender_name(conn, scope_id, canon, member=m), "info",
                                 f"step #{step_id} ({final_status}): {summary.strip()}"[:MAX_BODY], to_session=None, parse_mentions=False)
@@ -2482,6 +2524,9 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
         out: dict[str, Any] = {"ok": True, "scope_id": scope_id, "root_swarm_id": str(scope.get("root_swarm_id") or scope_id) if scope else scope_id,
                                "step_id": int(step_id), "attempt": attempt,
                                "status": final_status, "artifact_id": int(art["id"]), "gate": gate_eval(conn, scope_id, int(step_id))}
+        if esc_res is not None:
+            out["escalation"] = esc_res
+            out["escalation_open"] = True
         if msg_id:
             out.update({"message_id": msg_id, "board_seq": bseq})
         return out
@@ -3532,8 +3577,109 @@ def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: 
                                   "holder_label": labels.get(holder_sess, ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))})
     return conflicts
 
-def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL) -> dict[str, Any]:
-    norm_item = normalize_claim_item(item)
+def claim_normalize_path(path: str, project_root: str = "") -> str:
+    """Normalize Windows/POSIX claim paths and relativize absolute paths inside project_root."""
+    import posixpath
+
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    root_raw = str(project_root or "").strip()
+    if root_raw:
+        is_abs_raw = os.path.isabs(raw) or bool(re.match(r"^[A-Za-z]:[\\/]", raw))
+        if is_abs_raw:
+            try:
+                root_norm = os.path.realpath(root_raw) if os.path.exists(root_raw) else os.path.abspath(root_raw)
+                path_norm = os.path.realpath(raw) if os.path.exists(raw) else os.path.abspath(raw)
+                cmp_root = os.path.normcase(root_norm)
+                cmp_path = os.path.normcase(path_norm)
+                sep_root = cmp_root if cmp_root.endswith(os.sep) else (cmp_root + os.sep)
+                if cmp_path == cmp_root:
+                    return "."
+                if cmp_path.startswith(sep_root):
+                    rel = os.path.relpath(path_norm, root_norm).replace("\\", "/")
+                    return rel or "."
+            except (OSError, ValueError):
+                pass
+    fwd = raw.replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", fwd):
+        drive, rest = fwd[:2], fwd[2:]
+        if os.name == "nt":
+            drive = drive.lower()
+        norm_rest = posixpath.normpath(rest)
+        if not norm_rest.startswith("/"):
+            norm_rest = "/" + norm_rest
+        return drive + ("/" if norm_rest == "/" else norm_rest.rstrip("/"))
+    if fwd.startswith("//"):
+        norm_u = posixpath.normpath(fwd)
+        return "/" if norm_u == "/" else norm_u.rstrip("/")
+    norm = posixpath.normpath(fwd)
+    return "/" if norm == "/" else norm.rstrip("/")
+
+
+def _claim_match_key(item: str, project_root: str = "") -> str:
+    norm = claim_normalize_path(item, project_root)
+    if not norm:
+        return ""
+    return norm.lower() if os.name == "nt" else norm
+
+
+def _claim_holder_ids(conn: sqlite3.Connection, scope_id: str, holder_session: str) -> tuple[str, ...]:
+    clean = str(holder_session or "").strip()
+    if not clean:
+        return ()
+    m = member_row(conn, scope_id, clean) if scope_id else None
+    return tuple(dict.fromkeys(x for x in (clean, str(m["child_session"]) if m else "", str(m.get("tip_session_id") or "") if m else "") if x))
+
+
+def _claim_held_items_for_holder(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    holder_session: str,
+    *,
+    project_root: str = "",
+    now: float | None = None,
+) -> list[str]:
+    h_ids = _claim_holder_ids(conn, scope_id, holder_session)
+    if not (scope_id and h_ids):
+        return []
+    ts = _now() if now is None else float(now)
+    ph = ",".join("?" * len(h_ids))
+    rows = conn.execute(
+        f"SELECT item FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session IN ({ph}) ORDER BY ts ASC",
+        (scope_id, ts, *h_ids),
+    ).fetchall()
+    return [claim_normalize_path(str(r["item"]), project_root) or str(r["item"]) for r in rows]
+
+
+def claim_list(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    holder_session: str = "",
+    project_root: str = "",
+    sweep: bool = False,
+) -> list[dict[str, Any]]:
+    """Return active claims in scope_id (optionally filtered to holder_session) with claim_normalize_path normalization."""
+    if not scope_id:
+        return []
+    items = open_claims(conn, scope_id, sweep=sweep)
+    h_ids = set(_claim_holder_ids(conn, scope_id, holder_session)) if holder_session else set()
+    out: list[dict[str, Any]] = []
+    for entry in items:
+        if h_ids and str(entry.get("holder_session") or "") not in h_ids:
+            continue
+        rec = dict(entry)
+        raw_item = str(rec.get("item") or "")
+        rec["raw_item"] = raw_item
+        rec["item"] = claim_normalize_path(raw_item, project_root) or raw_item
+        out.append(rec)
+    return out
+
+
+def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL, *, project_root: str = "") -> dict[str, Any]:
+    norm_item = claim_normalize_path(item, project_root) if project_root else normalize_claim_item(item)
+    cmp_key = _claim_match_key(item, project_root)
     if not norm_item or not holder_session:
         raise ValueError("item and holder_session are required")
     ttl_clamped = max(1, min(int(ttl), MAX_CLAIM_TTL))
@@ -3541,24 +3687,118 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
         now = _now()
         expires = now + ttl_clamped
         _sweep_expired_claims(conn, scope_id, now)
-        for r in conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?", (scope_id, now, holder_session)).fetchall():
-            if _paths_overlap(norm_item, normalize_claim_item(str(r["item"]))):
+        h_ids = set(_claim_holder_ids(conn, scope_id, holder_session))
+        for r in conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!=''", (scope_id, now)).fetchall():
+            if str(r["holder_session"]) in h_ids:
+                continue
+            held_cmp = _claim_match_key(str(r["item"]), project_root)
+            if _paths_overlap(norm_item, str(r["item"])) or (cmp_key and held_cmp and _paths_overlap(cmp_key, held_cmp)):
                 return {"ok": False, "item": norm_item, "held_by": r["holder_session"], "conflict_item": r["item"],
                         "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))}
-        existing = conn.execute("SELECT holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
+        existing = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
+        if existing is None and cmp_key:
+            for cand in conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=?", (scope_id,)).fetchall():
+                if _claim_match_key(str(cand["item"]), project_root) == cmp_key:
+                    existing = cand
+                    break
         if existing is None:
             conn.execute("INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts) VALUES(?, ?, ?, 1, ?, ?, ?)", (scope_id, norm_item, holder_session, expires, now, now))
             return {"ok": True, "item": norm_item, "holder": holder_session, "lease_gen": 1, "expires_in": ttl_clamped}
+        old_item = str(existing["item"])
         cur_gen = int(existing["lease_gen"] or 1)
-        new_gen = (cur_gen + 1 if float(existing["expires_ts"]) <= now else cur_gen) if existing["holder_session"] == holder_session else (cur_gen if existing["holder_session"] == "" else cur_gen + 1)
-        conn.execute("UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?", (holder_session, new_gen, expires, now, now, scope_id, norm_item))
+        new_gen = (cur_gen + 1 if float(existing["expires_ts"]) <= now else cur_gen) if str(existing["holder_session"]) in h_ids else (cur_gen if existing["holder_session"] == "" else cur_gen + 1)
+        conn.execute("UPDATE claims SET item=?, holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?", (norm_item, holder_session, new_gen, expires, now, now, scope_id, old_item))
         return {"ok": True, "item": norm_item, "holder": holder_session, "lease_gen": new_gen, "expires_in": ttl_clamped}
     return _run_immediate(conn, _op)
 
-def claim_release(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str) -> dict[str, Any]:
-    norm_item = normalize_claim_item(item)
-    cnt = int(_run_immediate(conn, lambda: int(conn.execute("DELETE FROM claims WHERE scope_id=? AND item=? AND holder_session=?", (scope_id, norm_item, holder_session)).rowcount or 0)))
-    return {"ok": True, "item": norm_item} if cnt else {"ok": False, "error": f"{item!r} is not held by you"}
+
+def claim_acquire(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL, *, project_root: str = "") -> dict[str, Any]:
+    """Acquire or refresh a path lease with optional project_root-relative normalization."""
+    return claim_upsert(conn, scope_id, item, holder_session, ttl=ttl, project_root=project_root)
+
+
+def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL, *, project_root: str = "") -> dict[str, Any]:
+    """Renew an active lease already held by holder_session; fails with held_claims when not held."""
+    disp_item = claim_normalize_path(item, project_root) if (project_root or item) else ""
+    cmp_key = _claim_match_key(item, project_root)
+    if not cmp_key or not holder_session:
+        raise ValueError("item and holder_session are required")
+    ttl_clamped = max(1, min(int(ttl), MAX_CLAIM_TTL))
+    def _op() -> dict[str, Any]:
+        now = _now()
+        expires = now + ttl_clamped
+        _sweep_expired_claims(conn, scope_id, now)
+        h_ids = _claim_holder_ids(conn, scope_id, holder_session)
+        matched = None
+        if h_ids:
+            ph = ",".join("?" * len(h_ids))
+            rows = conn.execute(
+                f"SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session IN ({ph})",
+                (scope_id, now, *h_ids),
+            ).fetchall()
+            for r in rows:
+                if str(r["item"]) == disp_item or _claim_match_key(str(r["item"]), project_root) == cmp_key:
+                    matched = r
+                    break
+        if matched is None:
+            held = _claim_held_items_for_holder(conn, scope_id, holder_session, project_root=project_root, now=now)
+            return {
+                "ok": False,
+                "error": f"{(disp_item or item)!r} is not held by you",
+                "error_code": "not_held",
+                "item": disp_item or item,
+                "held_claims": held,
+            }
+        old_item = str(matched["item"])
+        cur_gen = int(matched["lease_gen"] or 1)
+        conn.execute(
+            "UPDATE claims SET expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
+            (expires, now, now, scope_id, old_item),
+        )
+        return {
+            "ok": True,
+            "item": claim_normalize_path(old_item, project_root) if project_root else old_item,
+            "holder": str(matched["holder_session"]),
+            "lease_gen": cur_gen,
+            "expires_in": ttl_clamped,
+        }
+    return _run_immediate(conn, _op)
+
+
+def claim_release(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, *, project_root: str = "") -> dict[str, Any]:
+    disp_item = claim_normalize_path(item, project_root)
+    cmp_key = _claim_match_key(item, project_root)
+    raw_norm = normalize_claim_item(item)
+    def _op() -> dict[str, Any]:
+        h_ids = _claim_holder_ids(conn, scope_id, holder_session)
+        if not (scope_id and h_ids and (cmp_key or raw_norm)):
+            return {"ok": False, "error": f"{(disp_item or item)!r} is not held by you", "error_code": "not_held", "held_claims": []}
+        ph = ",".join("?" * len(h_ids))
+        rows = conn.execute(
+            f"SELECT item FROM claims WHERE scope_id=? AND holder_session IN ({ph})",
+            (scope_id, *h_ids),
+        ).fetchall()
+        matched_items = [
+            str(r["item"])
+            for r in rows
+            if str(r["item"]) == raw_norm or (cmp_key and _claim_match_key(str(r["item"]), project_root) == cmp_key)
+        ]
+        if matched_items:
+            m_ph = ",".join("?" * len(matched_items))
+            conn.execute(
+                f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph}) AND item IN ({m_ph})",
+                (scope_id, *h_ids, *matched_items),
+            )
+            ret_item = claim_normalize_path(matched_items[0], project_root) if project_root else matched_items[0]
+            return {"ok": True, "item": ret_item}
+        held = _claim_held_items_for_holder(conn, scope_id, holder_session, project_root=project_root)
+        return {
+            "ok": False,
+            "error": f"{(disp_item or item)!r} is not held by you",
+            "error_code": "not_held",
+            "held_claims": held,
+        }
+    return _run_immediate(conn, _op)
 
 def claim_release_all(conn: sqlite3.Connection, scope_id: str, holder_session: str) -> int:
     """Atomically release (delete) all claims held by holder_session in scope_id."""

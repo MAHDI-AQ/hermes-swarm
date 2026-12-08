@@ -269,6 +269,15 @@ _SHUTTING_DOWN = False
 _RUNNERS_LOCK = threading.Lock()
 _ACTIVE_RUNNERS: dict[tuple[str, str], dict[str, Any]] = {}
 _IN_FLIGHT_STEERS: dict[tuple[str, str], set[int]] = {}
+# Steer text per ticket so a steer accepted right before turn end can be redelivered after park.
+_IN_FLIGHT_STEER_TEXTS: dict[tuple[str, str], dict[int, str]] = {}
+# (root_swarm_id, ctx) remembered per live runner key for missed-steer redelivery wakes.
+_STEER_REDELIVERY_CTX: dict[tuple[str, str], tuple[str, Any]] = {}
+_REDELIVERY_TIMERS: dict[tuple[str, str], threading.Timer] = {}
+# Synthetic wake tickets are negative so they never advance message-id based wake cursors.
+_SYN_TICKET_SEQ = itertools.count(1)
+MISSED_STEER_REDELIVERY_DELAY_S = 1.2
+EXIT_RACE_RETRY_DELAY_S = 1.5
 _QUEUED_WAKES: dict[tuple[str, str], int] = {}
 _QUEUED_WAKE_TEXTS: dict[tuple[str, str], list[str]] = {}
 _INTENTIONAL_CANCELS: dict[tuple[str, str], str] = {}
@@ -467,6 +476,82 @@ def _tool_emoji(tool_name: str) -> str:
     return "🔧"
 
 
+_LIVE_TOUCH_MIN_INTERVAL_S = 1.5
+_GEN_WRITE_TOOLS = frozenset(
+    {"write_file", "edit_file", "multi_edit", "apply_patch", "patch", "str_replace", "create_file", "notebook_edit"}
+)
+_GEN_RUN_TOOLS = frozenset({"terminal", "bash", "execute_code", "process", "process_manage", "run_command"})
+
+
+def _plugin_pkg_attr(name: str) -> Any:
+    """Resolve an attribute from the loaded plugin package (__init__) without importing it."""
+    for mod_name in (__package__ or "", "hermes_swarm", "packages.plugin", "plugin"):
+        if not mod_name:
+            continue
+        pkg = sys.modules.get(mod_name)
+        fn = getattr(pkg, name, None) if pkg is not None else None
+        if fn is not None:
+            return fn
+    return None
+
+
+def _classify_generating_tool(tool_name: str) -> tuple[str, str, str]:
+    """Map a tool whose arguments are still streaming to (activity_kind, label, detail)."""
+    t_name = str(tool_name or "").strip()
+    classify = _plugin_pkg_attr("classify_tool_activity")
+    if callable(classify) and t_name != "tool_call":
+        with contextlib.suppress(Exception):
+            res = classify(t_name, None)
+            if isinstance(res, (tuple, list)) and len(res) >= 3 and res[0]:
+                kind = str(res[0])
+                if kind in ("reading", "searching", "running", "waiting_tool"):
+                    # Arguments are still being drafted; the tool itself has not started yet.
+                    return kind, f"Preparing {t_name}", str(res[2] or "")
+                return kind, str(res[1] or f"Drafting {t_name}"), str(res[2] or "")
+    low = t_name.lower()
+    if low == "tool_call":
+        return "thinking", "Preparing tool call", ""
+    if low.startswith("hive_"):
+        return "coordinating", f"Drafting {t_name}", ""
+    if low in _GEN_WRITE_TOOLS:
+        return "writing", f"Drafting {t_name}", ""
+    if low in _GEN_RUN_TOOLS or low.startswith("browser"):
+        return "running", f"Preparing {t_name}", ""
+    return "thinking", f"Preparing {t_name}" if t_name else "Preparing tool call", ""
+
+
+def _touch_member_live_activity(
+    canon_sid: str,
+    *,
+    scope_id: str = "",
+    activity_kind: str,
+    label: str = "",
+    detail: str = "",
+    tool: str = "",
+    throttle: dict[str, float] | None = None,
+) -> None:
+    """Best-effort live activity heartbeat via the plugin hook layer (throttled for chunk streams)."""
+    if not canon_sid:
+        return
+    if throttle is not None:
+        now_m = time.monotonic()
+        if now_m - float(throttle.get("ts") or 0.0) < _LIVE_TOUCH_MIN_INTERVAL_S:
+            return
+        throttle["ts"] = now_m
+    touch = _plugin_pkg_attr("touch_live_activity")
+    if not callable(touch):
+        return
+    with contextlib.suppress(Exception):
+        touch(
+            canon_sid,
+            activity_kind=activity_kind,
+            label=label,
+            detail=detail,
+            tool=tool,
+            scope_id=scope_id,
+        )
+
+
 def _attach_child_stream_callbacks(
     child: Any,
     root_swarm_id: str,
@@ -487,6 +572,7 @@ def _attach_child_stream_callbacks(
     comp_tids: dict[str, list[str]] = {}
     tid_seq = itertools.count(1)
     streamed_reasoning = {"seen": False}
+    live_touch = {"ts": 0.0}
 
     orig_stream = getattr(child, "stream_delta_callback", None)
     orig_reason = getattr(child, "reasoning_callback", None)
@@ -525,18 +611,42 @@ def _attach_child_stream_callbacks(
                 _event_hub.stream_set_thinking(
                     canon_sid, chunk, root_swarm_id=root_swarm_id, scope_id=scope_id, append=True
                 )
+            _touch_member_live_activity(
+                canon_sid,
+                scope_id=scope_id,
+                activity_kind="thinking",
+                label="Reasoning…",
+                throttle=live_touch,
+            )
         if callable(orig_reason):
             return orig_reason(text)
         return None
 
     def _wrapped_tgen(tool_name: Any) -> Any:
+        t_name = str(tool_name or "")
         with contextlib.suppress(Exception):
             _event_hub.EVENT_HUB.publish(
                 "tool.generating",
                 root_swarm_id=root_swarm_id,
                 scope_id=scope_id,
                 session_id=canon_sid,
-                payload={"tool_name": str(tool_name or "")},
+                payload={"tool_name": t_name},
+            )
+        if t_name:
+            g_kind, g_label, g_detail = _classify_generating_tool(t_name)
+            store = getattr(_event_hub, "LIVE_MEMBER_STREAM", None)
+            set_gen = getattr(store, "set_generating", None) if store is not None else None
+            if callable(set_gen):
+                with contextlib.suppress(Exception):
+                    set_gen(canon_sid, t_name, g_kind, g_detail, root_swarm_id=root_swarm_id, scope_id=scope_id)
+            _touch_member_live_activity(
+                canon_sid,
+                scope_id=scope_id,
+                activity_kind=g_kind,
+                label=g_label,
+                detail=g_detail,
+                tool=t_name,
+                throttle=None,
             )
         if callable(orig_tgen):
             return orig_tgen(tool_name)
@@ -825,6 +935,15 @@ def unregister_active_child(
         _ACTIVE_RUNNERS.pop(key, None)
 
 
+def allocate_wake_ticket() -> int:
+    """Return a fresh synthetic (negative) steer ticket for wakes not backed by a board message id.
+
+    Negative tickets let ``child.steer``/``withdraw_steer`` settle a wake exactly while never
+    advancing message-id based ``last_wake_seq`` cursors.
+    """
+    return -int(next(_SYN_TICKET_SEQ))
+
+
 def steer_or_wake_active_runner(
     scope_id: str,
     child_session: str,
@@ -833,7 +952,11 @@ def steer_or_wake_active_runner(
     ticket: int = 0,
     subagent_id: str = "",
 ) -> bool:
-    """Deliver an in-turn steer to a live runner using ticketed child.steer when available."""
+    """Deliver an in-turn steer to a live runner using ticketed child.steer when available.
+
+    Every steer is ticketed (a synthetic negative ticket when the caller has no message id) so a
+    steer accepted right as the turn ends is withdrawn on drain and redelivered instead of lost.
+    """
     key = (str(scope_id), str(child_session))
     with _RUNNERS_LOCK:
         rec = _ACTIVE_RUNNERS.get(key)
@@ -854,17 +977,25 @@ def steer_or_wake_active_runner(
                 child = reg_rec.get("agent") if isinstance(reg_rec, dict) else None
     tkt = int(ticket or 0)
     if child is not None and hasattr(child, "steer"):
+        if tkt == 0:
+            tkt = allocate_wake_ticket()
         ok = False
+        ticketed = False
         try:
-            ok = bool(child.steer(text, ticket=tkt)) if tkt > 0 else bool(child.steer(text))
+            ok = bool(child.steer(text, ticket=tkt))
+            ticketed = True
         except TypeError:
             with contextlib.suppress(Exception):
                 ok = bool(child.steer(text))
         except Exception:
             ok = False
-        if ok and tkt > 0:
+        if ok and ticketed:
             with _RUNNERS_LOCK:
                 _IN_FLIGHT_STEERS.setdefault(key, set()).add(tkt)
+                txt_map = _IN_FLIGHT_STEER_TEXTS.setdefault(key, {})
+                txt_map[tkt] = str(text or "")
+                while len(txt_map) > 64:
+                    txt_map.pop(next(iter(txt_map)), None)
         return ok
     if sid_ref:
         steer_fn = _lazy_hermes_attr("agent.subagents.registry", "steer_subagent")
@@ -916,11 +1047,17 @@ def drain_steer_tickets_for_session(
     scope_id: str,
     child_session: str,
 ) -> tuple[list[int], list[int]]:
-    """Withdraw pending steer tickets on turn end and mark runner exiting -> (consumed_ids, missed_ids)."""
+    """Withdraw pending steer tickets on turn end and mark runner exiting -> (consumed_ids, missed_ids).
+
+    Only positive (board message id) tickets are returned so callers can advance message cursors
+    safely. Missed synthetic tickets are redelivered here via a short-delay wake after park.
+    """
     key = (str(scope_id), str(child_session))
     _cancel_retire_timer(scope_id, child_session)
     with _RUNNERS_LOCK:
         tickets = sorted(_IN_FLIGHT_STEERS.pop(key, set()))
+        steer_texts = _IN_FLIGHT_STEER_TEXTS.pop(key, {})
+        redeliver_ctx = _STEER_REDELIVERY_CTX.get(key)
         rec = _ACTIVE_RUNNERS.get(key)
         if rec is not None:
             rec["exiting"] = True
@@ -938,7 +1075,74 @@ def drain_steer_tickets_for_session(
             (missed if was_missed else consumed).append(t)
         else:
             missed.append(t)
-    return consumed, missed
+    missed_syn_texts = [steer_texts[t] for t in missed if t < 0 and str(steer_texts.get(t) or "").strip()]
+    if missed_syn_texts:
+        _schedule_missed_steer_redelivery(scope_id, child_session, missed_syn_texts, redeliver_ctx)
+    return [t for t in consumed if t > 0], [t for t in missed if t > 0]
+
+
+def _schedule_missed_steer_redelivery(
+    scope_id: str,
+    child_session: str,
+    texts: list[str],
+    redeliver_ctx: tuple[str, Any] | None,
+) -> None:
+    """Redeliver synthetic-ticket steers that the runner never consumed before its turn ended."""
+    key = (str(scope_id), str(child_session))
+    root_hint, ctx_ref = redeliver_ctx if redeliver_ctx else ("", None)
+    merged: list[str] = []
+    for t_txt in texts:
+        clean_t = str(t_txt or "").strip()
+        if clean_t and clean_t not in merged:
+            merged.append(clean_t)
+    if not merged:
+        return
+    body = "\n\n".join(merged[-8:])
+
+    def _redeliver() -> None:
+        with _RUNNERS_LOCK:
+            _REDELIVERY_TIMERS.pop(key, None)
+        if _SHUTTING_DOWN:
+            return
+        r_conn = None
+        r_close = False
+        try:
+            db_r = _db_for_scope_or_conn(None, scope_id=scope_id, root_swarm_id=root_hint, session_id=child_session)
+            r_conn, r_close = _connect_for_scope(db_r)
+            sc_r = _bus.scope_get(r_conn, scope_id) or {}
+            if sc_r.get("state") != "open" or sc_r.get("closed_ts"):
+                return
+            root_r = str(root_hint or sc_r.get("root_swarm_id") or scope_id)
+            wake_teammate(
+                root_r,
+                scope_id,
+                child_session,
+                body,
+                ctx=ctx_ref,
+                conn=r_conn,
+                reason="missed_steer_redelivery",
+                bypass_breaker=True,
+                reassign_step=False,
+                _exit_race_retry=True,
+            )
+        except Exception as exc:
+            logger.debug("missed steer redelivery failed (%s / %s): %s", scope_id, child_session, exc)
+        finally:
+            if r_close and r_conn is not None:
+                with contextlib.suppress(Exception):
+                    r_conn.close()
+
+    tm = threading.Timer(MISSED_STEER_REDELIVERY_DELAY_S, _redeliver)
+    tm.daemon = True
+    with _RUNNERS_LOCK:
+        if _SHUTTING_DOWN:
+            return
+        prev = _REDELIVERY_TIMERS.pop(key, None)
+        _REDELIVERY_TIMERS[key] = tm
+    if prev is not None:
+        with contextlib.suppress(Exception):
+            prev.cancel()
+    tm.start()
 
 
 def _interrupt_live_runner(rec: dict[str, Any], reason: str) -> None:
@@ -1111,6 +1315,14 @@ def _silence_scope_runtime(
                 _QUEUED_WAKE_TEXTS.pop(k, None)
             for k in [k for k in _IN_FLIGHT_STEERS if k[0] == sc_i and k[1] not in excluded]:
                 _IN_FLIGHT_STEERS.pop(k, None)
+            for k in [k for k in _IN_FLIGHT_STEER_TEXTS if k[0] == sc_i and k[1] not in excluded]:
+                _IN_FLIGHT_STEER_TEXTS.pop(k, None)
+                _STEER_REDELIVERY_CTX.pop(k, None)
+            for k in [k for k in _REDELIVERY_TIMERS if k[0] == sc_i and k[1] not in excluded]:
+                tm_r = _REDELIVERY_TIMERS.pop(k, None)
+                if tm_r is not None:
+                    with contextlib.suppress(Exception):
+                        tm_r.cancel()
     with _OWNER_NOTICE_LOCK:
         for sc_i in target_scopes:
             for k in [k for k in _RECENT_OWNER_NOTICES if k[0] == sc_i]:
@@ -1224,7 +1436,14 @@ def shutdown_runtime() -> None:
     with _RUNNERS_LOCK:
         _QUEUED_WAKES.clear()
         _QUEUED_WAKE_TEXTS.clear()
+        _IN_FLIGHT_STEER_TEXTS.clear()
+        _STEER_REDELIVERY_CTX.clear()
+        redelivery_timers = list(_REDELIVERY_TIMERS.values())
+        _REDELIVERY_TIMERS.clear()
         active_items = list(_ACTIVE_RUNNERS.items())
+    for tm_rd in redelivery_timers:
+        with contextlib.suppress(Exception):
+            tm_rd.cancel()
     for (_sc, _cs), rec in active_items:
         _interrupt_live_runner(rec, "shutdown")
     if executor is not None:
@@ -1691,6 +1910,8 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "How your sub-swarm works:\n"
             "- Split domain work across focused specialists via hive_spawn(name, role, brief, paths, workstream) "
             "with disjoint paths (or hive_task for structured sub-tasks) so two writers never edit the same file.\n"
+            "- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call "
+            "(one hive_spawn per tool call; avoid batching multiple entries inside a single tool_call).\n"
             f"- Keep your focus on domain integration, contracts, and unblocking specialists — leave {impl_noun} to specialists.\n"
             "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
@@ -1710,6 +1931,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "How your team works:\n"
             "- Split independent work across focused single-role specialists via hive_spawn(name, role, brief, paths, workstream) "
             "with disjoint paths (or hive_task for dependencies) so two writers never edit the same file. Pass complete, self-contained briefs.\n"
+            "- Launch fast: keep any initial contract or spec concise (about 4 KB at most; delegate deep architecture to an "
+            "`architect` or `planner`) and start the whole first wave in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call "
+            "(one hive_spawn per tool call; avoid batching multiple entries inside a single tool_call).\n"
             "- On large or multi-domain builds, delegate with Coordinator Helpers to keep context crisp: launch `planner` for specs/DAGs, "
             "`secretary` for board/artifact digests, or nested domain `lead` sub-swarms via hive_scope(action='open', parent_scope_id=..., parent_step_id=...) -> hive_spawn(scope_id=child_id, role='lead', ...).\n"
             f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to specialists.\n"
@@ -1751,7 +1975,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         guidance = (
             "How to finish:\n"
             + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else ro_shell_line)
-            + f"- Check hive_memory first, record verified facts, and submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
+            + f"- Check hive_memory(action='query') first, record verified facts with hive_memory(action='put', key=..., value=...), and submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
             + worker_comm_tip
             + "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
             "- Ending your turn pauses your session until needed."
@@ -1770,7 +1994,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             )
             + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=..., files=[...]{ev_part}).\n"
             + worker_comm_tip
-            + "- Query hive_memory for shared commands/contracts, coordinate via hive_post(@name), or set decision=True if blocked.\n"
+            + "- Read shared commands/contracts with hive_memory(action='query'), message teammates with hive_post(to='@name', message=...), or set decision=True if blocked.\n"
             "- Ending your turn pauses your session until someone addresses you."
         )
 
@@ -2561,6 +2785,7 @@ def wake_teammate(
     bypass_breaker: bool = False,
     reassign_step: bool = True,
     _cooldown_retry: bool = False,
+    _exit_race_retry: bool = False,
 ) -> dict[str, Any]:
     """Wake a parked/errored teammate via atomic CAS + PersistentRunner, or steer if active."""
     wake_db = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=root_swarm_id, session_id=target_session)
@@ -2603,6 +2828,8 @@ def wake_teammate(
     runner_exiting = _is_runner_exiting(m_scope_id, canon_sid)
     is_live, _live_ag = (False, None) if runner_exiting else _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
     if not runner_exiting and (state in ("active", "spawning") or is_live):
+        with _RUNNERS_LOCK:
+            _STEER_REDELIVERY_CTX[(m_scope_id, canon_sid)] = (root_id, ctx)
         steered = steer_or_wake_active_runner(
             m_scope_id,
             canon_sid,
@@ -2633,6 +2860,71 @@ def wake_teammate(
                     steered = bool(ctx.subagent_lifecycle.steer(pkt["_handle"], wakeup_text))
                 except Exception as exc:
                     logger.debug("subagent_lifecycle.steer fallback failed (%s): %s", canon_sid, exc)
+        durable_pending = False
+        retry_scheduled = False
+        if not steered and not queued_stashed and (wakeup_text or "").strip():
+            # Steer raced the runner's turn end (or no steer channel): never report a phantom queue.
+            # Persist pending_wake so the watchdog replays it, and retry once after the runner parks.
+            try:
+                _db_write(
+                    c,
+                    lambda: c.execute(
+                        "UPDATE roster SET pending_wake = 1 WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                        (m_scope_id, canon_sid),
+                    ),
+                )
+                durable_pending = True
+            except Exception as exc:
+                logger.debug("pending_wake persist on steer miss failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+            if not _exit_race_retry and not _SHUTTING_DOWN:
+                retry_db = wake_db
+                retry_key = (m_scope_id, canon_sid)
+
+                def _exit_race_rewake() -> None:
+                    with _RUNNERS_LOCK:
+                        _REDELIVERY_TIMERS.pop(retry_key, None)
+                    if _SHUTTING_DOWN:
+                        return
+                    rc = None
+                    rc_close = False
+                    try:
+                        rc, rc_close = _connect_for_scope(retry_db)
+                        sc_rc = _bus.scope_get(rc, m_scope_id) or {}
+                        if sc_rc.get("state") != "open" or sc_rc.get("closed_ts"):
+                            return
+                        wake_teammate(
+                            root_id,
+                            m_scope_id,
+                            canon_sid,
+                            wakeup_text,
+                            ctx=ctx,
+                            conn=rc,
+                            by_session=by_session,
+                            reason=reason or "exit_race_retry",
+                            step_id=step_id,
+                            ticket=ticket,
+                            allow_stand_in=allow_stand_in,
+                            bypass_breaker=True,
+                            reassign_step=reassign_step,
+                            _exit_race_retry=True,
+                        )
+                    except Exception as exc:
+                        logger.debug("exit-race rewake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+                    finally:
+                        if rc_close and rc is not None:
+                            with contextlib.suppress(Exception):
+                                rc.close()
+
+                rt = threading.Timer(EXIT_RACE_RETRY_DELAY_S, _exit_race_rewake)
+                rt.daemon = True
+                with _RUNNERS_LOCK:
+                    prev_rt = _REDELIVERY_TIMERS.pop(retry_key, None)
+                    _REDELIVERY_TIMERS[retry_key] = rt
+                if prev_rt is not None:
+                    with contextlib.suppress(Exception):
+                        prev_rt.cancel()
+                rt.start()
+                retry_scheduled = True
         if (steered or queued_stashed) and is_live and not _is_runner_exiting(m_scope_id, canon_sid) and state not in ("active", "spawning", "retired"):
             try:
                 _db_write(
@@ -2650,8 +2942,10 @@ def wake_teammate(
             "ok": True,
             "woke": False,
             "steered": steered,
-            "queued": not steered,
+            "queued": (not steered) and (queued_stashed or durable_pending or retry_scheduled),
             "queued_stashed": queued_stashed,
+            "queued_durable": durable_pending,
+            "retry_scheduled": retry_scheduled,
             "live_registry_guard": bool(is_live and state not in ("active", "spawning")),
             "state": "active" if (is_live and (steered or queued_stashed)) else state,
             "scope_id": m_scope_id,

@@ -22,7 +22,6 @@ _ATTACHMENT_ITEMS = {
                 "caption": {"type": "string", "description": "One-line context or finding note."},
             },
             "required": ["path"],
-            "additionalProperties": False,
         },
     ]
 }
@@ -77,8 +76,7 @@ HIVE_SUBMIT = {
             },
             "attachments": _ATTACHMENTS_PROP,
         },
-        "required": ["outcome", "summary"],
-        "additionalProperties": False,
+        "required": ["summary"],
     },
 }
 
@@ -138,8 +136,7 @@ HIVE_POST = {
                 "description": "Coordinator/owner only: grant extra writable workspace paths to a single addressee.",
             },
         },
-        "required": ["message"],
-        "additionalProperties": False,
+        "required": [],
     },
 }
 
@@ -177,7 +174,6 @@ HIVE_INBOX = {
             },
         },
         "required": [],
-        "additionalProperties": False,
     },
 }
 
@@ -192,16 +188,21 @@ HIVE_MEMORY = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["put", "query", "verify", "retract"],
-                "description": "put -> key+value; query -> read facts; verify -> confirm/dispute fact_id; retract -> retire fact_id.",
+                "enum": [
+                    "query", "put", "verify", "retract",
+                    "list", "get", "read", "search", "set", "add", "store", "write", "delete", "remove",
+                ],
+                "description": (
+                    "query (default; aliases list/get/read/search) -> read facts; put (set/add/store/write) -> key+value; "
+                    "verify -> confirm/dispute fact_id; retract (delete/remove) -> retire fact_id."
+                ),
             },
             "key": {
                 "type": "string",
                 "description": "Short fact key for 'put' (e.g. 'test_cmd', 'api_port', 'schema_v12').",
             },
             "value": {
-                "type": "string",
-                "description": "Verified fact value (plain text or JSON string) for 'put'.",
+                "description": "Verified fact value for 'put' (text or any JSON value).",
             },
             "kind": {
                 "type": "string",
@@ -258,8 +259,7 @@ HIVE_MEMORY = {
                 "description": "Maximum facts to return on 'query' (default 50).",
             },
         },
-        "required": ["action"],
-        "additionalProperties": False,
+        "required": [],
     },
 }
 
@@ -330,7 +330,6 @@ HIVE_ARTIFACT = {
             },
         },
         "required": ["action"],
-        "additionalProperties": False,
     },
 }
 
@@ -378,7 +377,6 @@ HIVE_TASK = {
                         "depends_on": {"type": "array", "items": {"type": "string"}},
                     },
                     "required": ["name", "objective"],
-                    "additionalProperties": False,
                 },
                 "description": "Subtasks to append under the parent task for action='split'.",
             },
@@ -414,7 +412,6 @@ HIVE_TASK = {
             },
         },
         "required": ["action"],
-        "additionalProperties": False,
     },
 }
 
@@ -492,7 +489,6 @@ HIVE_REVIEW = {
             },
         },
         "required": ["action"],
-        "additionalProperties": False,
     },
 }
 
@@ -549,9 +545,12 @@ HIVE_SCOPE = {
                 "minimum": 1,
                 "description": "Optional parent task id when delegating a nested sub-swarm.",
             },
+            "scope_id": {
+                "type": "string",
+                "description": "Optional swarm id to act on (e.g. a nested sub-swarm); defaults to your current swarm.",
+            },
         },
         "required": ["action"],
-        "additionalProperties": False,
     },
 }
 
@@ -560,7 +559,8 @@ HIVE_SPAWN = {
     "description": (
         "Add a persistent @name teammate (or assign follow-up work to an existing one) with owned paths. "
         "Primary launches role='coordinator' first at swarm start; @coordinator spawns and steers specialists "
-        "and Coordinator Helpers (lead sub-swarms, planner, secretary). Use hive_post instead for quick questions."
+        "and Coordinator Helpers (lead sub-swarms, planner, secretary), launching a whole wave in one call via workers=[...]. "
+        "Use hive_post instead for quick questions."
     ),
     "parameters": {
         "type": "object",
@@ -600,10 +600,7 @@ HIVE_SPAWN = {
                 ],
                 "description": (
                     "Capability profile — root lead: coordinator; coordinator helpers: lead (sub-swarm), planner, secretary; "
-                    "engineering: coder, architect, debugger, security, perf, devops, refinery (integrator); "
-                    "QA/review: verifier, auditor, breaker, critic; "
-                    "research/strategy: researcher, librarian, briefer, analyst, strategist, synthesizer; "
-                    "design/writing: designer, documenter, editor; support: chore."
+                    "refinery integrates patches; QA/review: verifier, auditor, breaker, critic; the rest are specialists."
                 ),
             },
             "step_id": {
@@ -637,9 +634,25 @@ HIVE_SPAWN = {
                 "type": "string",
                 "description": "Optional parallel race group for read-only explorers/debuggers; first verified result cancels siblings.",
             },
+            "workers": {
+                "type": "array",
+                "description": "Batch mode: launch several teammates in one call; each item takes name, role, brief, and optional paths/workstream/read_only/depends_on.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "role": {"type": "string"},
+                        "brief": {"type": "string"},
+                    },
+                    "required": ["name", "role", "brief"],
+                },
+            },
+            "scope_id": {
+                "type": "string",
+                "description": "Optional swarm id (e.g. a nested sub-swarm you lead); defaults to your current swarm.",
+            },
         },
-        "required": ["name", "role", "brief"],
-        "additionalProperties": False,
+        "required": [],
     },
 }
 
