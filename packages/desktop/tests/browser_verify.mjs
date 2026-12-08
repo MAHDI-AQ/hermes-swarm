@@ -309,6 +309,7 @@ const storageMap = new Map()
 
 const testState = {
   stateData: null,
+  allBoardMessages: null,
   telemetryData: { ok: true, totals: { tool_calls: 0, proc: 0, cost_usd: 0, cacheHitRate: 0 }, members: [] },
   transcriptByMember: {},
   attachmentsByKey: {},
@@ -381,15 +382,79 @@ const ctx = {
       return hit ? { ...hit } : { ok: false, error: 'artifact_not_found' }
     }
     if (url.startsWith('/state')) {
+      const qStr = url.includes('?') ? url.slice(url.indexOf('?') + 1) : ''
+      const qp = new URLSearchParams(qStr)
+      const boardBefore = Number(qp.get('board_before')) || 0
+      const boardLimit = Math.max(1, Number(qp.get('board_limit')) || 100)
+      if (Array.isArray(testState.allBoardMessages)) {
+        const sortedAll = testState.allBoardMessages
+          .slice()
+          .sort((a, b) => (Number(a.board_seq ?? a.seq ?? a.db_id) || 0) - (Number(b.board_seq ?? b.seq ?? b.db_id) || 0))
+        const pool = boardBefore > 0
+          ? sortedAll.filter(m => (Number(m.db_id || m.board_seq || m.seq) || 0) < boardBefore)
+          : sortedAll
+        const slice = pool.slice(-boardLimit)
+        const hasOlder = pool.length > slice.length
+        const oldestId = slice.length ? Number(slice[0].db_id || slice[0].board_seq || slice[0].seq) || 0 : 0
+        if (boardBefore > 0) {
+          return {
+            ok: true,
+            messages: slice,
+            board_has_older: hasOlder,
+            board_oldest_id: oldestId,
+            board_total: sortedAll.length
+          }
+        }
+        return testState.stateData
+          ? {
+              ...testState.stateData,
+              messages: slice,
+              board_has_older: hasOlder,
+              board_oldest_id: oldestId,
+              board_total: sortedAll.length
+            }
+          : { ok: false, error: 'none' }
+      }
       return testState.stateData ? { ...testState.stateData } : { ok: false, error: 'none' }
     }
     if (url.startsWith('/telemetry')) {
       return testState.telemetryData
     }
     if (url.startsWith('/transcript')) {
-      const m = url.match(/[?&]member=([^&]+)/)
-      const sid = m ? decodeURIComponent(m[1]) : ''
+      const qStr = url.includes('?') ? url.slice(url.indexOf('?') + 1) : ''
+      const qp = new URLSearchParams(qStr)
+      const sid = qp.get('member') || ''
+      const before = Number(qp.get('before')) || 0
+      const after = Number(qp.get('after')) || 0
+      const limit = Math.max(1, Number(qp.get('limit')) || 100)
       const row = testState.transcriptByMember[sid] || { ok: true, name: sid, items: [], head: 0 }
+      if (Array.isArray(row.allItems)) {
+        const sortedAll = row.allItems.slice().sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0))
+        let slice = []
+        let hasMoreOlder = false
+        if (before > 0) {
+          const earlier = sortedAll.filter(it => (Number(it.id) || 0) < before)
+          slice = earlier.slice(-limit)
+          hasMoreOlder = earlier.length > slice.length
+        } else if (after > 0) {
+          const newer = sortedAll.filter(it => (Number(it.id) || 0) > after)
+          slice = newer.slice(-limit)
+          hasMoreOlder = Boolean(row.has_more_older)
+        } else {
+          slice = sortedAll.slice(-limit)
+          hasMoreOlder = sortedAll.length > slice.length
+        }
+        const oldestId = slice.length ? Number(slice[0].id) || 0 : Number(row.oldest_id) || 0
+        const maxId = sortedAll.length ? Number(sortedAll[sortedAll.length - 1].id) || 0 : 0
+        return {
+          ...row,
+          items: slice,
+          head: Number(row.head || maxId) || 0,
+          oldest_id: oldestId,
+          has_more_older: hasMoreOlder,
+          total_count: sortedAll.length
+        }
+      }
       return { ...row }
     }
     return { ok: true }
@@ -420,7 +485,10 @@ window.__HSW_TEST = {
     testState.transcriptByMember = initialTranscripts
     root.render(createElement(RootApp))
   },
-  setScenario(nextState, nextTelemetry, nextTranscripts) {
+  setScenario(nextState, nextTelemetry, nextTranscripts, nextBoardHistory) {
+    if (nextBoardHistory !== undefined) {
+      testState.allBoardMessages = nextBoardHistory
+    }
     if (nextState !== undefined) {
       testState.stateData = nextState
       SdkNs.queryClient.setQueryData(['hermes-swarm', 'state', 's-viewer', 'all'], nextState)
@@ -432,6 +500,9 @@ window.__HSW_TEST = {
     if (nextTranscripts !== undefined) {
       testState.transcriptByMember = nextTranscripts
     }
+  },
+  setBoardHistory(msgs) {
+    testState.allBoardMessages = Array.isArray(msgs) ? msgs : null
   },
   setAttachment(sha, data) {
     testState.attachmentsByKey[sha] = data
@@ -1078,7 +1149,7 @@ try {
     }
 
     // Board
-    await page.getByRole('tab', { name: /Board/i }).click()
+    await page.locator('.hsw-tab', { hasText: /Board/i }).click()
     await page.waitForSelector('.hsw-board-card')
     await page.waitForTimeout(60)
     issues = await measureOverflow(OVERFLOW_SELECTORS)
@@ -2173,7 +2244,7 @@ try {
   await page.waitForSelector('.hsw-ws-card')
 
   // Board: PNG blob: image, inert SVG FileChip (no <img>), InlineDiffBlock, FilePreviewDrawer, MediaLightbox + Escape + revokeObjectURL
-  await page.getByRole('tab', { name: /Board/i }).click()
+  await page.locator('.hsw-tab', { hasText: /Board/i }).click()
   await page.waitForSelector('.hsw-board-card .hsw-diff-block')
   await page.waitForSelector('.hsw-attach-thumb img[src^="blob:"]')
   await page.waitForTimeout(80)
@@ -2420,6 +2491,608 @@ try {
     'v10 Graph renders 36+ nodes dual-ring + dep_edges + 8-cluster Hive dep links',
     hive36.clusters === 8 && hive36.depLinks >= 1 && mentions36.nodes >= 36 && mentions36.rings >= 2 && mentions36.depEdges >= 2,
     JSON.stringify({ hive36, mentions36 })
+  )
+
+  // ── SUITE 8: v11.0.0 Pixel Hermes Girls + Multi-Color Tapering Delta Chips + Honest Workstream + Watchdog Controls ──
+  const nowV11 = Math.floor(Date.now() / 1000)
+  const v11Roles = ['coordinator', 'coder', 'designer', 'breaker', 'verifier', 'secretary', 'chore', 'planner', 'analyst']
+  const v11Members = v11Roles.map((role, idx) => {
+    const sid = `s-v11-${role}`
+    const stName = role === 'breaker' ? 'blocked' : role === 'analyst' ? 'retired' : idx % 3 === 0 ? 'waiting' : 'active'
+    const dispState = role === 'breaker' ? 'blocked' : role === 'analyst' ? 'retired' : idx % 3 === 0 ? 'waiting' : 'working'
+    return {
+      session: sid,
+      child: role,
+      scope_id: 'sc-v11-root',
+      scope_label: 'Primary',
+      name: `${role}-girl`,
+      role,
+      kind: role,
+      role_profile: role,
+      avatar_role: role,
+      workstream_id: role === 'designer' || role === 'secretary' ? 'ws-design' : 'ws-security',
+      group: role === 'analyst' ? 'retired' : 'team',
+      state: stName,
+      display_state: dispState,
+      retired: role === 'analyst',
+      triage_tier: role === 'breaker' ? 'attention' : dispState === 'working' ? 'active' : 'standby',
+      activity_bins: [2, 5, 3, 7, 4, (idx % 5) + 2],
+      objective: `Execute ${role} lane checks`,
+      model: 'gemini-4-hydrogen',
+      wake_count: idx + 1,
+      tasks_done: idx % 2,
+      tasks_total: 3,
+      live_activity: dispState === 'working' ? { label: `Running ${role} pass`, kind: role === 'coder' ? 'think' : 'edit', since_ts: nowV11 - 4 } : null,
+      live_stream: role === 'coder'
+        ? {
+            phase: 'thinking',
+            thinking_text: 'Checking sticky-bottom geometry and inline diff rendering invariants cleanly before handoff...',
+            turn_started_ts: nowV11 - 10,
+            thinking_started_ts: nowV11 - 3,
+            recent_tools: [
+              { tool_call_id: 'rt_dup_sig', tool_name: 'read_file', args_preview: 'desktop/plugin.js', started_ts: nowV11 - 18, duration_s: 0.2, ok: true },
+              { tool_call_id: 'rt_unique_probe', tool_name: 'terminal', label: 'Run unit probe', args_preview: 'pytest -q tests/test_v11.py', started_ts: nowV11 - 8, duration_s: 1.1, ok: true }
+            ],
+            active_tools: {},
+            updated_ts: nowV11
+          }
+        : undefined,
+      telemetry: { tool_calls: (idx + 1) * 14, proc: (idx + 1) * 120000 }
+    }
+  })
+  const v11Workstreams = [
+    {
+      id: 'ws-security',
+      title: 'Auth & Security Guard',
+      description: 'Active hardening alongside retry diagnostics',
+      state: 'blocked',
+      done: 2,
+      total: 5,
+      done_only: 2,
+      active_total: 5,
+      issue_count: 2,
+      has_issues: true,
+      members: [
+        { session: 's-v11-coder', name: 'coder-girl', role: 'coder', avatar_role: 'coder', state: 'active', display_state: 'working' },
+        { session: 's-v11-breaker', name: 'breaker-girl', role: 'breaker', avatar_role: 'breaker', state: 'blocked', display_state: 'blocked' },
+        { session: 's-v11-coordinator', name: 'coordinator-girl', role: 'coordinator', avatar_role: 'coordinator', state: 'waiting', display_state: 'waiting' },
+        { session: 's-v11-verifier', name: 'verifier-girl', role: 'verifier', avatar_role: 'verifier', state: 'active', display_state: 'working' }
+      ],
+      member_sessions: ['s-v11-coordinator', 's-v11-coder', 's-v11-breaker', 's-v11-verifier', 's-v11-chore', 's-v11-planner']
+    },
+    {
+      id: 'ws-design',
+      title: 'Pixel Mascot Studio',
+      description: '24x24 Hermes girl rigs & translucent pills',
+      state: 'active',
+      done: 1,
+      total: 3,
+      done_only: 1,
+      active_total: 3,
+      members: [
+        { session: 's-v11-designer', name: 'designer-girl', role: 'designer', avatar_role: 'designer', state: 'active', display_state: 'working' },
+        { session: 's-v11-secretary', name: 'secretary-girl', role: 'secretary', avatar_role: 'secretary', state: 'active', display_state: 'working' }
+      ],
+      member_sessions: ['s-v11-designer', 's-v11-secretary']
+    }
+  ]
+
+  const v11AllBoardMsgs = Array.from({ length: 145 }, (_, idx) => {
+    const seqNum = 301 + idx
+    const isSec = seqNum % 2 === 1
+    const sender = isSec ? 's-v11-coder' : 's-v11-designer'
+    const senderName = isSec ? 'coder-girl' : 'designer-girl'
+    return {
+      db_id: seqNum,
+      seq: seqNum,
+      board_seq: seqNum,
+      kind: seqNum % 15 === 0 ? 'verdict' : seqNum % 7 === 0 ? 'steer' : 'info',
+      sender_session: sender,
+      sender_label: senderName,
+      to_session: isSec ? 's-v11-coordinator' : 's-v11-secretary',
+      to_label: isSec ? 'coordinator-girl' : 'secretary-girl',
+      workstream_id: isSec ? 'ws-security' : 'ws-design',
+      body: seqNum === 301
+        ? 'BOARD_OLDER_SEQ_301 Initial bootstrap dispatch to team.'
+        : seqNum === 345
+          ? 'BOARD_OLDER_SEQ_345 Completed first batch verification pass.'
+          : seqNum === 445
+            ? 'BOARD_LATEST_SEQ_445 Ready for final ADE v11 screenshot & verification!'
+            : `Board post #${seqNum} (${isSec ? 'ws-security' : 'ws-design'}) reporting incremental progress.`,
+      ts: nowV11 - (500 - seqNum)
+    }
+  })
+
+  const v11CoderAllItems = []
+  for (let i = 1; i <= 141; i++) {
+    v11CoderAllItems.push({
+      id: i,
+      role: i % 2 === 0 ? 'assistant' : 'user',
+      ts: nowV11 - (220 - i),
+      content: i === 1
+        ? 'OLDER_BATCH_START_ITEM_1 Bootstrap task assigned to coder-girl.'
+        : i === 45
+          ? 'OLDER_BATCH_ITEM_45 First pass verification log saved.'
+          : `Turn message #${i}: inspected invariant check ${i}.`
+    })
+  }
+  v11CoderAllItems.push(
+    {
+      id: 142,
+      role: 'user',
+      ts: nowV11 - 20,
+      content: 'Continue final sticky-bottom invariant check and prepare handoff.'
+    },
+    {
+      id: 143,
+      role: 'assistant',
+      ts: nowV11 - 18,
+      tool_calls: [
+        { id: 'call_v11_dup', function: { name: 'read_file', arguments: JSON.stringify({ path: 'packages/desktop/plugin.js' }) } },
+        { id: 'call_v11_write', function: { name: 'write_file', arguments: JSON.stringify({ path: 'src/guard.py', content: 'def check():\n    return True\n# verified' }) } },
+        { id: 'call_v11_patch', function: { name: 'patch', arguments: JSON.stringify({ path: 'src/auth.py', old_string: 'token_ttl = 300\nstrict = False', new_string: 'token_ttl = 900\nstrict = True' }) } }
+      ]
+    },
+    {
+      id: 144,
+      role: 'tool',
+      tool_call_id: 'call_v11_write',
+      tool_name: 'write_file',
+      ts: nowV11 - 17,
+      content: JSON.stringify({ ok: true, stdout: 'wrote src/guard.py' })
+    },
+    {
+      id: 145,
+      role: 'tool',
+      tool_call_id: 'call_v11_patch',
+      tool_name: 'patch',
+      ts: nowV11 - 16,
+      content: JSON.stringify({ ok: true, diff: '--- a/src/auth.py\n+++ b/src/auth.py\n@@ -1,2 +1,2 @@\n-token_ttl = 300\n-strict = False\n+token_ttl = 900\n+strict = True' })
+    }
+  )
+
+  const v11Tele = {
+    ok: true,
+    totals: { tool_calls: 420, proc: 8400000, cost_usd: 1.42, cacheHitRate: 0.78 },
+    members: v11Members.map(m => ({ session: m.session, telemetry: m.telemetry }))
+  }
+  const v11Base = structuredClone(makeStressState())
+  const v11State = {
+    ...v11Base,
+    board_head_seq: 445,
+    head_seq: 445,
+    live_rev: 500,
+    rev: 'r500',
+    slice_revs: { overview: 500, members: 500, board: 500, graph: 500, activity: 500 },
+    counts: { active: 5, members: v11Members.length, messages: 145 },
+    tree_counts: { active: 5, members: v11Members.length },
+    overview: {
+      ...v11Base.overview,
+      goal: 'Deliver Hermes Swarm ADE v11.0.0 with pixel mascot avatars, chronological chat/session scrolling, diffs & honest workstreams.',
+      workstreams: v11Workstreams,
+      team_preview: v11Members.slice(0, 3)
+    },
+    members: v11Members,
+    messages: v11AllBoardMsgs.slice(-100),
+    board_has_older: true,
+    board_oldest_id: 346,
+    board_total: 145,
+    awaiting: {
+      ...v11Base.awaiting,
+      needs_you: true,
+      human_needed: true,
+      human_escalations: [
+        {
+          seq: 501,
+          kind: 'watchdog_pause',
+          is_watchdog: true,
+          scope_id: 'sc-v11-root',
+          from_label: 'watchdog',
+          sender_label: 'watchdog',
+          summary: '[Watchdog Pause] Scope stalled for 120s — dismiss watchdog or cancel swarm',
+          ts: nowV11 - 5
+        },
+        {
+          seq: 502,
+          kind: 'watchdog_pause',
+          is_watchdog: true,
+          scope_id: 'sc-v11-root',
+          from_label: 'watchdog',
+          sender_label: 'watchdog',
+          summary: '[Watchdog Pause] Secondary escalation gate test — cancel swarm confirmation',
+          ts: nowV11 - 2
+        }
+      ],
+      escalations_resolved: [],
+      internal_escalations: []
+    }
+  }
+  const v11Tx = {
+    's-v11-coder': {
+      ok: true,
+      name: 'coder-girl',
+      allItems: v11CoderAllItems,
+      head: 145
+    }
+  }
+
+  await page.evaluate(
+    ({ st, tel, tx, hist }) => {
+      window.__HSW_TEST.resetSpies()
+      window.__HSW_TEST.setWidth(1200)
+      window.__HSW_TEST.setScenario(st, tel, tx, hist)
+      window.__HSW_TEST.pushWs({ type: 'hello', state: st, telemetry: tel })
+    },
+    { st: v11State, tel: v11Tele, tx: v11Tx, hist: v11AllBoardMsgs }
+  )
+  await page.getByRole('tab', { name: /Overview/i }).click()
+  await page.waitForSelector('.hsw-ws-card')
+  await page.waitForSelector('.hsw-esc-card')
+  await page.waitForTimeout(100)
+
+  const wsAndWatchdogInit = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('.hsw-ws-card')]
+    const secCard = cards.find(c => (c.textContent || '').includes('Auth & Security Guard'))
+    const stateText = secCard?.querySelector('.hsw-ws-state')?.textContent?.trim() || ''
+    const stateCls = secCard?.querySelector('.hsw-ws-state')?.className || ''
+    const issueText = secCard?.querySelector('.hsw-issue-pill')?.textContent?.trim() || ''
+    const dismissBtn = document.querySelector('.hsw-esc-btn.is-dismiss')
+    const cancelBtn = document.querySelector('.hsw-esc-btn.is-cancel')
+    return {
+      stateText,
+      stateCls,
+      issueText,
+      hasBlockedLabel: /\bBlocked\b/i.test(stateText),
+      dismissText: dismissBtn?.textContent?.trim() || '',
+      cancelText: cancelBtn?.textContent?.trim() || ''
+    }
+  })
+  assertCheck(
+    'v11 Overview renders honest Working + issue pill on active workstream (never Blocked) and Watchdog Pause controls',
+    wsAndWatchdogInit.stateCls.includes('is-active') &&
+      wsAndWatchdogInit.stateText === 'Working' &&
+      !wsAndWatchdogInit.hasBlockedLabel &&
+      wsAndWatchdogInit.issueText.includes('2 issues') &&
+      wsAndWatchdogInit.dismissText === 'Dismiss Watchdog' &&
+      wsAndWatchdogInit.cancelText === 'Cancel Swarm',
+    JSON.stringify(wsAndWatchdogInit)
+  )
+  if (screenshotsDir) {
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v11_honest_workstream_watchdog.png') })
+  }
+
+  // Click Dismiss Watchdog on #501 card & Cancel Swarm on #502 card (escalations are displayed newest-first)
+  await page.locator('.hsw-esc-card', { hasText: '#501' }).locator('.hsw-esc-btn.is-dismiss').click()
+  await page.waitForTimeout(50)
+  await page.locator('.hsw-esc-card', { hasText: '#502' }).locator('.hsw-esc-btn.is-cancel').click()
+  await page.waitForTimeout(50)
+  const watchdogPayloads = await page.evaluate(() =>
+    window.__HSW_TEST.sayCalls.filter(c => c && (c.action === 'dismiss_watchdog' || c.action === 'cancel_scope'))
+  )
+  assertCheck(
+    'v11 Watchdog Pause buttons trigger POST /say dismiss_watchdog and cancel_scope with reply_to_seq',
+    watchdogPayloads.some(c => c.action === 'dismiss_watchdog' && c.reply_to_seq === 501) &&
+      watchdogPayloads.some(c => c.action === 'cancel_scope' && c.reply_to_seq === 502),
+    JSON.stringify(watchdogPayloads)
+  )
+
+  // Filter Members quick-jump from Auth & Security Guard workstream -> switches to Members filtered to ws-security
+  await page.locator('.hsw-ws-card', { hasText: 'Auth & Security Guard' }).locator('.hsw-ws-jump', { hasText: /Filter Members/i }).click()
+  await page.waitForSelector('.hsw-ws-filter-bar')
+  await page.waitForTimeout(80)
+  const filteredJumpMembers = await page.evaluate(() => ({
+    onFilter: document.querySelector('[data-ws-filter="ws-security"]')?.classList.contains('is-on') || false,
+    visibleMembers: document.querySelectorAll('.hsw-member-card:not(.is-retired)').length
+  }))
+  await page.locator('[data-ws-filter="all"]').click()
+  await page.waitForTimeout(80)
+  const allMembersAfterReset = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('.hsw-member-card')]
+    const svgs = [...document.querySelectorAll('.hsw-member-card svg.hsw-avatar-svg')]
+    const crisp = svgs.filter(s => s.getAttribute('viewBox') === '0 0 24 24' && s.getAttribute('shape-rendering') === 'crispEdges').length
+    const fgs = new Set(cards.map(c => getComputedStyle(c.querySelector('.hsw-avatar') || c).color).filter(Boolean))
+    const liveAvs = [...document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]')]
+    const animRunning = liveAvs.filter(av => {
+      const els = [av, ...av.querySelectorAll('[data-px-layer]'), av.querySelector('.hsw-av-aura')].filter(Boolean)
+      return els.some(el => typeof el.getAnimations === 'function' && el.getAnimations().some(a => a.playState === 'running'))
+    }).length
+    return {
+      allOn: document.querySelector('[data-ws-filter="all"]')?.classList.contains('is-on') || false,
+      totalCards: cards.length,
+      svgCount: svgs.length,
+      crisp,
+      distinctFg: fgs.size,
+      liveCount: liveAvs.length,
+      animRunning
+    }
+  })
+
+  // Toggle FX Lite -> verify pixel girl animations calm down (data-av-live="0"), then restore Full FX
+  await page.locator('.hsw-fx-btn').click()
+  await page.waitForTimeout(60)
+  const liteAvCheck = await page.evaluate(() => ({
+    fxMode: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
+    liveAfterLite: document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]').length
+  }))
+  await page.locator('.hsw-fx-btn').click()
+  await page.waitForTimeout(80)
+  const restoredAvLive = await page.evaluate(() => document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]').length)
+  assertCheck(
+    'v11 Workstream Filter Members jump + 9-role 24x24 pixel mascot girls animate in Full FX and pause cleanly in FX Lite',
+    filteredJumpMembers.onFilter &&
+      filteredJumpMembers.visibleMembers > 0 &&
+      filteredJumpMembers.visibleMembers < v11Members.length &&
+      allMembersAfterReset.allOn &&
+      allMembersAfterReset.crisp >= 8 &&
+      allMembersAfterReset.distinctFg >= 7 &&
+      allMembersAfterReset.animRunning >= 1 &&
+      liteAvCheck.fxMode === 'lite' &&
+      liteAvCheck.liveAfterLite === 0 &&
+      restoredAvLive >= 3,
+    JSON.stringify({ filteredJumpMembers, allMembersAfterReset, liteAvCheck, restoredAvLive })
+  )
+
+  // Sample multi-color translucent tapering delta pills (AbsorbMetric WAAPI scale -> 0.55 & distinct rgb colors)
+  const v11ChipProbe = await (async () => {
+    const samplingPromise = page.evaluate(() => new Promise(resolve => {
+      const seen = []
+      const seenTones = new Map()
+      const t0 = performance.now()
+      function poll() {
+        const chips = [...document.querySelectorAll('.hsw-fx-layer .hsw-absorb-chip.is-fx-overlay')]
+        for (const c of chips) {
+          const tone = c.getAttribute('data-tone') || ''
+          const cs = getComputedStyle(c)
+          const m = cs.transform && cs.transform !== 'none' ? cs.transform.match(/matrix\(([^,]+),/) : null
+          const scaleX = m ? parseFloat(m[1]) : 1
+          seen.push({ t: Math.round(performance.now() - t0), tone, scaleX, color: cs.color, fontSize: cs.fontSize })
+          if (tone && !seenTones.has(tone)) seenTones.set(tone, cs.color)
+        }
+        if (performance.now() - t0 < 1050) setTimeout(poll, 35)
+        else {
+          const scalesByTime = seen.map(s => s.scaleX)
+          resolve({
+            totalSeen: seen.length,
+            tones: [...seenTones.entries()],
+            fontSizes: [...new Set(seen.map(s => s.fontSize))],
+            maxScale: scalesByTime.length ? Math.max(...scalesByTime) : 0,
+            minLateScale: seen.filter(s => s.t >= 600).length ? Math.min(...seen.filter(s => s.t >= 600).map(s => s.scaleX)) : 0
+          })
+        }
+      }
+      poll()
+    }))
+    await page.evaluate(
+      ({ st, tel }) => {
+        const nextSt = {
+          ...st,
+          live_rev: 501,
+          rev: 'r501',
+          board_head_seq: 452,
+          head_seq: 452,
+          counts: { active: 6, members: st.members.length, messages: 152 },
+          tree_counts: { active: 6, members: st.members.length },
+          slice_revs: { overview: 501, members: 501, board: 501, graph: 501, activity: 501 }
+        }
+        const nextTel = {
+          ...tel,
+          totals: { tool_calls: 448, proc: 8650000, cost_usd: 1.51, cacheHitRate: 0.79 }
+        }
+        window.__HSW_TEST.pushWs({ type: 'patch', rev: 501, live_rev: 501, data: nextSt, telemetry: nextTel })
+      },
+      { st: v11State, tel: v11Tele }
+    )
+    if (screenshotsDir) {
+      await page.waitForTimeout(210)
+      await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v11_pixel_girls_roster.png') })
+    }
+    return samplingPromise
+  })()
+  const chipToneColorSet = new Set(v11ChipProbe.tones.map(t => t[1]))
+  assertCheck(
+    'v11 AbsorbMetric delta chips render compact 9px multi-color translucent pills tapering down cleanly via WAAPI',
+    v11ChipProbe.totalSeen >= 3 &&
+      v11ChipProbe.fontSizes.includes('9px') &&
+      v11ChipProbe.tones.length >= 3 &&
+      chipToneColorSet.size >= 3 &&
+      v11ChipProbe.maxScale >= 0.9 &&
+      v11ChipProbe.minLateScale > 0 &&
+      v11ChipProbe.minLateScale < v11ChipProbe.maxScale,
+    JSON.stringify(v11ChipProbe)
+  )
+  await page.waitForTimeout(350)
+
+  // ── SUITE 9: Chronological Sticky-Bottom Members -> Live Session + Inline Diffs + NormToolSig Dedup + Lazy-100 Scroll-Up ──
+  await page.locator('.hsw-member-card', { hasText: 'coder-girl' }).click()
+  await page.waitForSelector('.hsw-drawer')
+  await page.waitForSelector('.hsw-drawer .hsw-thinking-block')
+  await page.waitForSelector('.hsw-drawer .hsw-tool-card-head', { timeout: 5000 })
+  await page.waitForTimeout(160)
+
+  // Expand patch tool card first so +3 lines badge AND inline red/green diff AND Run unit probe AND Thinking all fit cleanly on screen
+  await page.locator('.hsw-drawer .hsw-tool-card-head', { hasText: /src\/auth\.py/i }).click()
+  await page.waitForSelector('.hsw-drawer .hsw-diff-block')
+  await page.waitForTimeout(90)
+  if (screenshotsDir) {
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v11_live_session_sticky_diff.png') })
+  }
+  await page.locator('.hsw-drawer .hsw-tool-card-head', { hasText: /src\/guard\.py/i }).click()
+  await page.waitForTimeout(80)
+
+  const liveLaneCheck = await page.evaluate(() => {
+    const body = document.querySelector('.hsw-drawer .hsw-lane-body')
+    const drawerText = document.querySelector('.hsw-drawer')?.textContent || ''
+    const dupMatches = drawerText.match(/desktop\/plugin\.js/g) || []
+    const toolCards = [...document.querySelectorAll('.hsw-drawer .hsw-tool-card')]
+    const probeCard = toolCards.find(el => (el.textContent || '').includes('Run unit probe'))
+    const thinkBlock = document.querySelector('.hsw-drawer .hsw-thinking-block')
+    const diffAdd = document.querySelectorAll('.hsw-drawer .hsw-diff-block .hsw-diff-line.is-add').length
+    const diffDel = document.querySelectorAll('.hsw-drawer .hsw-diff-block .hsw-diff-line.is-del').length
+    const writeBadge = document.querySelector('.hsw-drawer .hsw-tool-badge.is-write')?.textContent?.trim() || ''
+    const pinnedBottom = body ? body.scrollHeight - body.scrollTop - body.clientHeight <= 28 : false
+    const hasOlderItemBeforeScroll = drawerText.includes('OLDER_BATCH_START_ITEM_1')
+    const hasLoadOlderBtn = Boolean(document.querySelector('.hsw-drawer .hsw-load-older'))
+    const prematureBeforeCalls = window.__HSW_TEST.restCalls
+      .filter(c => c.url.includes('/transcript?') && c.url.includes('member=s-v11-coder') && c.url.includes('before='))
+      .map(c => c.url)
+    return {
+      pinnedBottom,
+      dupCount: dupMatches.length,
+      probeBottom: probeCard ? Math.round(probeCard.getBoundingClientRect().bottom) : -1,
+      thinkTop: thinkBlock ? Math.round(thinkBlock.getBoundingClientRect().top) : -1,
+      diffAdd,
+      diffDel,
+      writeBadge,
+      hasOlderItemBeforeScroll,
+      hasLoadOlderBtn,
+      prematureBeforeCount: prematureBeforeCalls.length
+    }
+  })
+  assertCheck(
+    'v11 Live Session starts pinned at bottom with latest-100, puts completed recent_tools ABOVE active Thinking, dedups normToolSig & renders InlineDiff +3 lines',
+    liveLaneCheck.pinnedBottom &&
+      liveLaneCheck.dupCount === 1 &&
+      liveLaneCheck.probeBottom > 0 &&
+      liveLaneCheck.thinkTop >= liveLaneCheck.probeBottom - 2 &&
+      liveLaneCheck.diffAdd >= 2 &&
+      liveLaneCheck.diffDel >= 2 &&
+      liveLaneCheck.writeBadge === '+3 lines' &&
+      !liveLaneCheck.hasOlderItemBeforeScroll &&
+      liveLaneCheck.hasLoadOlderBtn &&
+      liveLaneCheck.prematureBeforeCount === 0,
+    JSON.stringify(liveLaneCheck)
+  )
+
+  // Trigger top scroll -> /transcript?before=<id>&limit=100 loads 1..45 preserving scroll anchor (zero jump) & non-overlapping footer
+  await page.evaluate(() => {
+    const body = document.querySelector('.hsw-drawer .hsw-lane-body')
+    if (body) {
+      body.scrollTop = 0
+      body.dispatchEvent(new Event('scroll'))
+    }
+  })
+  await page.waitForFunction(() => (document.querySelector('.hsw-drawer')?.textContent || '').includes('OLDER_BATCH_START_ITEM_1'), null, { timeout: 4000 })
+  await page.waitForTimeout(80)
+  const laneAfterOlder = await page.evaluate(() => {
+    const body = document.querySelector('.hsw-drawer .hsw-lane-body')
+    const wrap = document.querySelector('.hsw-drawer .hsw-lane-scroll-wrap')
+    const foot = document.querySelector('.hsw-drawer .hsw-lane-footer')
+    const jump = document.querySelector('.hsw-drawer .hsw-jump-latest')
+    const wrapBox = wrap ? wrap.getBoundingClientRect() : null
+    const footBox = foot ? foot.getBoundingClientRect() : null
+    const hasTxBeforeCall = window.__HSW_TEST.restCalls.some(c => c.url.includes('/transcript?') && c.url.includes('before=') && c.url.includes('limit=100'))
+    return {
+      hasOlderLoaded: (document.querySelector('.hsw-drawer')?.textContent || '').includes('OLDER_BATCH_START_ITEM_1'),
+      scrollTop: body ? Math.round(body.scrollTop) : -1,
+      scrollMax: body ? Math.round(body.scrollHeight - body.clientHeight) : -1,
+      hasTxBeforeCall,
+      hasJumpBtn: Boolean(jump),
+      footerNonOverlapping: wrapBox && footBox ? footBox.top >= wrapBox.bottom - 1.5 : false
+    }
+  })
+  await page.locator('.hsw-drawer .hsw-jump-latest').click()
+  await page.waitForTimeout(80)
+  const laneSnappedBottom = await page.evaluate(() => {
+    const body = document.querySelector('.hsw-drawer .hsw-lane-body')
+    return body ? body.scrollHeight - body.scrollTop - body.clientHeight <= 28 : false
+  })
+  assertCheck(
+    'v11 Live Session lazy-loads older 100 on scroll-up with anchor preserved & docked Jump-to-latest snaps back to bottom',
+    laneAfterOlder.hasOlderLoaded &&
+      laneAfterOlder.hasTxBeforeCall &&
+      laneAfterOlder.scrollTop > 40 &&
+      laneAfterOlder.scrollTop < laneAfterOlder.scrollMax - 20 &&
+      laneAfterOlder.hasJumpBtn &&
+      laneAfterOlder.footerNonOverlapping &&
+      laneSnappedBottom,
+    JSON.stringify({ ...laneAfterOlder, laneSnappedBottom })
+  )
+  await page.waitForTimeout(40)
+  await page.waitForTimeout(60)
+
+  // ── SUITE 10: WhatsApp Chronological Bottom-Up Board + Lazy Scroll-Up + Workstream Filter Bar + 280px–1200px Zero Overflow ──
+  await page.evaluate(() => window.__HSW_TEST.resetSpies())
+  await page.locator('.hsw-tab', { hasText: /Board/i }).click()
+  await page.waitForSelector('.hsw-board-card')
+  await page.waitForSelector('.hsw-ws-filter-bar')
+  await page.waitForTimeout(140)
+
+  const boardInit = await page.evaluate(() => {
+    const body = document.querySelector('.hsw-feed-body')
+    const cards = [...document.querySelectorAll('.hsw-board-card')]
+    const seqs = cards.map(c => Number(c.getAttribute('data-board-seq')) || 0)
+    const ascending = seqs.every((v, i) => i === 0 || v > seqs[i - 1])
+    const pinnedBottom = body ? body.scrollHeight - body.scrollTop - body.clientHeight <= 28 : false
+    const liveBoardAvatars = document.querySelectorAll('.hsw-board-card .hsw-avatar[data-av-live="1"]').length
+    const hasOlderLoadedYet = (document.querySelector('.hsw-feed-body')?.textContent || '').includes('BOARD_OLDER_SEQ_301')
+    return {
+      cardCount: cards.length,
+      firstSeq: seqs[0] || 0,
+      lastSeq: seqs[seqs.length - 1] || 0,
+      ascending,
+      pinnedBottom,
+      liveBoardAvatars,
+      hasOlderLoadedYet
+    }
+  })
+
+  // Test WorkstreamFilterBar pill click on Board -> filters rows, then reset -> restores 100
+  await page.locator('.hsw-ws-filter-bar [data-ws-filter="ws-security"]').click()
+  await page.waitForTimeout(70)
+  const boardFilteredCnt = await page.locator('.hsw-board-card').count()
+  await page.locator('.hsw-ws-filter-bar [data-ws-filter="all"]').click()
+  await page.waitForTimeout(90)
+  const boardResetCnt = await page.locator('.hsw-board-card').count()
+  const boardIssues1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-ws-filter-bar', '.hsw-ws-filter-pill', '.hsw-board-card'])
+  if (screenshotsDir) {
+    await page.locator('#composer-host').screenshot({ path: join(screenshotsDir, 'v11_board_chat_workstream_filter.png') })
+  }
+  await page.evaluate(() => window.__HSW_TEST.setWidth(280))
+  await page.waitForTimeout(80)
+  const boardIssues280 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-ws-filter-bar', '.hsw-ws-filter-pill', '.hsw-board-card'])
+  await page.evaluate(() => window.__HSW_TEST.setWidth(1200))
+  await page.waitForTimeout(80)
+
+  // Scroll Board up to top -> /state?board_before=<id>&board_limit=100 loads 301..345 with preserved scroll anchor
+  await page.evaluate(() => {
+    const body = document.querySelector('.hsw-feed-body')
+    if (body) {
+      body.scrollTop = 0
+      body.dispatchEvent(new Event('scroll'))
+    }
+  })
+  await page.waitForFunction(() => (document.querySelector('.hsw-feed-body')?.textContent || '').includes('BOARD_OLDER_SEQ_301'), null, { timeout: 4000 })
+  await page.waitForTimeout(80)
+  const boardAfterOlder = await page.evaluate(() => {
+    const body = document.querySelector('.hsw-feed-body')
+    const cards = document.querySelectorAll('.hsw-board-card').length
+    const hasBeforeCall = window.__HSW_TEST.restCalls.some(c => c.url.includes('/state?') && c.url.includes('board_before=') && c.url.includes('board_limit=100'))
+    return {
+      cards,
+      hasBeforeCall,
+      scrollTop: body ? Math.round(body.scrollTop) : -1,
+      scrollMax: body ? Math.round(body.scrollHeight - body.clientHeight) : -1
+    }
+  })
+  assertCheck(
+    'v11 WhatsApp Board starts pinned at bottom in ascending order (346..445), static avatars, WorkstreamFilterBar 0px overflow (280-1200px) & lazy scroll-up loads 145',
+    boardInit.cardCount === 100 &&
+      boardInit.firstSeq === 346 &&
+      boardInit.lastSeq === 445 &&
+      boardInit.ascending &&
+      boardInit.pinnedBottom &&
+      boardInit.liveBoardAvatars === 0 &&
+      !boardInit.hasOlderLoadedYet &&
+      boardFilteredCnt > 0 &&
+      boardFilteredCnt < 100 &&
+      boardResetCnt === 100 &&
+      boardIssues1200.length === 0 &&
+      boardIssues280.length === 0 &&
+      boardAfterOlder.cards === 145 &&
+      boardAfterOlder.hasBeforeCall &&
+      boardAfterOlder.scrollTop > 40 &&
+      boardAfterOlder.scrollTop < boardAfterOlder.scrollMax - 20,
+    JSON.stringify({ boardInit, boardFilteredCnt, boardResetCnt, boardAfterOlder, ov1200: boardIssues1200.length, ov280: boardIssues280.length })
   )
 
   assertCheck('Zero console errors during Chromium verification', consoleErrors.length === 0, consoleErrors.join(' | '))

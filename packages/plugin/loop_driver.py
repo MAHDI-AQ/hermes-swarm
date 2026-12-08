@@ -308,6 +308,8 @@ def _attach_child_stream_callbacks(
 
     tid_lock = threading.Lock()
     active_tids: dict[str, list[str]] = {}
+    pending_syn_tids: dict[str, list[str]] = {}
+    comp_tids: dict[str, list[str]] = {}
     tid_seq = itertools.count(1)
     streamed_reasoning = {"seen": False}
 
@@ -315,6 +317,19 @@ def _attach_child_stream_callbacks(
     orig_reason = getattr(child, "reasoning_callback", None)
     orig_tgen = getattr(child, "tool_gen_callback", None)
     orig_tprog = getattr(child, "tool_progress_callback", None)
+    orig_tstart = getattr(child, "tool_start_callback", None)
+    orig_tcomp = getattr(child, "tool_complete_callback", None)
+
+    def _unwrap_tc_name_args(raw_fn: Any, raw_args: Any) -> tuple[str, Any]:
+        fn_s = str(raw_fn or "")
+        inner_fn = fn_s
+        inner_args = raw_args
+        if fn_s == "tool_call" and isinstance(raw_args, dict):
+            calls = raw_args.get("calls")
+            if isinstance(calls, list) and calls and isinstance(calls[0], dict) and calls[0].get("name"):
+                inner_fn = str(calls[0]["name"])
+                inner_args = calls[0].get("arguments")
+        return inner_fn, inner_args
 
     def _wrapped_stream(text: Any) -> Any:
         chunk = str(text or "")
@@ -356,19 +371,14 @@ def _attach_child_stream_callbacks(
         ev = str(event_type or "").strip().lower()
         fn = str(tool_name or "")
         if ev in ("tool.started", "tool_start", "start"):
-            inner_fn = fn
-            inner_args = args
-            if fn == "tool_call" and isinstance(args, dict):
-                calls = args.get("calls")
-                if isinstance(calls, list) and calls and isinstance(calls[0], dict) and calls[0].get("name"):
-                    inner_fn = str(calls[0]["name"])
-                    inner_args = calls[0].get("arguments")
+            inner_fn, inner_args = _unwrap_tc_name_args(fn, args)
             explicit_tid = str(kw.get("tool_call_id") or "").strip()
             tid = explicit_tid or f"{inner_fn or 'tool'}:{next(tid_seq)}"
             if not explicit_tid:
                 tid_key = fn or inner_fn or "tool"
                 with tid_lock:
                     active_tids.setdefault(tid_key, []).append(tid)
+                    pending_syn_tids.setdefault(tid_key, []).append(tid)
             with contextlib.suppress(Exception):
                 _event_hub.stream_tool_start(
                     canon_sid,
@@ -385,11 +395,27 @@ def _attach_child_stream_callbacks(
             if not tid:
                 tid_key = fn or "tool"
                 with tid_lock:
-                    q = active_tids.get(tid_key)
-                    if q:
-                        tid = q.pop(0)
-                        if not q:
-                            active_tids.pop(tid_key, None)
+                    cq = comp_tids.get(tid_key)
+                    if cq:
+                        tid = cq.pop(0)
+                        if not cq:
+                            comp_tids.pop(tid_key, None)
+                        aq = active_tids.get(tid_key)
+                        if aq and tid in aq:
+                            aq.remove(tid)
+                            if not aq:
+                                active_tids.pop(tid_key, None)
+                    else:
+                        q = active_tids.get(tid_key)
+                        if q:
+                            tid = q.pop(0)
+                            if not q:
+                                active_tids.pop(tid_key, None)
+                    sq = pending_syn_tids.get(tid_key)
+                    if sq and tid in sq:
+                        sq.remove(tid)
+                        if not sq:
+                            pending_syn_tids.pop(tid_key, None)
             is_err = bool(kw.get("is_error")) or ("error" in ev)
             with contextlib.suppress(Exception):
                 _event_hub.stream_tool_end(
@@ -418,6 +444,61 @@ def _attach_child_stream_callbacks(
             return orig_tprog(event_type, tool_name, preview, args, **kw)
         return None
 
+    def _wrapped_tstart(tool_call_id: Any, tool_name: Any = None, display_args: Any = None, **kw: Any) -> Any:
+        real_tid = str(tool_call_id or "").strip()
+        fn = str(tool_name or "")
+        inner_fn, inner_args = _unwrap_tc_name_args(fn, display_args)
+        tid_key = fn or inner_fn or "tool"
+        if real_tid:
+            rekeyed = False
+            with tid_lock:
+                sq = pending_syn_tids.get(tid_key)
+                if sq:
+                    syn_tid = sq.pop(0)
+                    if not sq:
+                        pending_syn_tids.pop(tid_key, None)
+                    aq = active_tids.get(tid_key) or []
+                    if syn_tid in aq:
+                        aq[aq.index(syn_tid)] = real_tid
+                    else:
+                        active_tids.setdefault(tid_key, []).append(real_tid)
+                    rekeyed = True
+                else:
+                    aq = active_tids.setdefault(tid_key, [])
+                    if real_tid not in aq:
+                        aq.append(real_tid)
+            if rekeyed:
+                with contextlib.suppress(Exception):
+                    _event_hub.stream_rekey_tool(canon_sid, syn_tid, real_tid)
+            else:
+                with contextlib.suppress(Exception):
+                    _event_hub.stream_tool_start(
+                        canon_sid,
+                        real_tid,
+                        inner_fn or "tool",
+                        emoji=_tool_emoji(inner_fn),
+                        label=_tool_verb(inner_fn),
+                        args_preview=_tool_preview_str(inner_fn, None, inner_args),
+                        root_swarm_id=root_swarm_id,
+                        scope_id=scope_id,
+                    )
+        if callable(orig_tstart):
+            return orig_tstart(tool_call_id, tool_name, display_args, **kw)
+        return None
+
+    def _wrapped_tcomp(tool_call_id: Any, tool_name: Any = None, display_args: Any = None, result: Any = None, **kw: Any) -> Any:
+        real_tid = str(tool_call_id or "").strip()
+        fn = str(tool_name or "")
+        if real_tid:
+            tid_key = fn or _unwrap_tc_name_args(fn, display_args)[0] or "tool"
+            with tid_lock:
+                cq = comp_tids.setdefault(tid_key, [])
+                if real_tid not in cq:
+                    cq.append(real_tid)
+        if callable(orig_tcomp):
+            return orig_tcomp(tool_call_id, tool_name, display_args, result, **kw)
+        return None
+
     try:
         if callable(orig_tprog):
             orig_flush = getattr(orig_tprog, "_flush", None)
@@ -427,6 +508,8 @@ def _attach_child_stream_callbacks(
         child.reasoning_callback = _wrapped_reason
         child.tool_gen_callback = _wrapped_tgen
         child.tool_progress_callback = _wrapped_tprog
+        child.tool_start_callback = _wrapped_tstart
+        child.tool_complete_callback = _wrapped_tcomp
     except Exception as exc:
         logger.debug("attach child stream callbacks skipped (%s): %s", canon_sid, exc)
 
@@ -725,6 +808,89 @@ def cancel_scope_runners(
                 break
             time.sleep(0.05)
     return count
+
+
+def _silence_scope_runtime(
+    scope_id: str,
+    *,
+    conn: Any = None,
+    session_ids: list[str] | tuple[str, ...] = (),
+    scope_ids: list[str] | tuple[str, ...] = (),
+) -> dict[str, int]:
+    """Silence all runtime runners, timers, deferred wakes, and RAM budgets for a closed/cancelled scope."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"runners_cancelled": 0, "timers_cancelled": 0, "budgets_purged": 0}
+    target_scopes: list[str] = list(dict.fromkeys([sid, *(str(s).strip() for s in scope_ids if str(s or "").strip())]))
+    all_sids: set[str] = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    c = conn
+    if c is None:
+        with contextlib.suppress(Exception):
+            c = _bus.connect(_bus.db_path())
+    if c is not None:
+        with contextlib.suppress(Exception):
+            desc = c.execute(
+                "SELECT scope_id FROM scopes WHERE parent_scope_id = ? OR root_swarm_id = ?",
+                (sid, sid),
+            ).fetchall()
+            for row in desc:
+                dsid = str(row["scope_id"] or "").strip()
+                if dsid and dsid not in target_scopes:
+                    target_scopes.append(dsid)
+        for sc_i in target_scopes:
+            with contextlib.suppress(Exception):
+                for m in _bus.roster_list(c, sc_i):
+                    for k in ("child_session", "tip_session_id"):
+                        v = str(m.get(k) or "").strip()
+                        if v:
+                            all_sids.add(v)
+    runners_cancelled = 0
+    for sc_i in target_scopes:
+        runners_cancelled += cancel_scope_runners(sc_i, reason="scope_silenced", mark_intentional="cancel")
+        _cancel_scope_cooldown_timers(sc_i)
+
+    with _RUNNERS_LOCK:
+        for sc_i in target_scopes:
+            for k in [k for k in _QUEUED_WAKES if k[0] == sc_i]:
+                _QUEUED_WAKES.pop(k, None)
+            for k in [k for k in _IN_FLIGHT_STEERS if k[0] == sc_i]:
+                _IN_FLIGHT_STEERS.pop(k, None)
+    with _OWNER_NOTICE_LOCK:
+        for sc_i in target_scopes:
+            for k in [k for k in _RECENT_OWNER_NOTICES if k[0] == sc_i]:
+                _RECENT_OWNER_NOTICES.pop(k, None)
+
+    timers_cancelled = 0
+    if all_sids:
+        for mod_name in (__package__ or "", "hermes_swarm", "packages.plugin", "plugin"):
+            if not mod_name:
+                continue
+            pkg = sys.modules.get(mod_name)
+            fn = getattr(pkg, "cancel_settled_timers_for_sessions", None) if pkg is not None else None
+            if callable(fn):
+                with contextlib.suppress(Exception):
+                    timers_cancelled = int(fn(all_sids) or 0)
+                break
+        for mem_sid in all_sids:
+            with contextlib.suppress(Exception):
+                _event_hub.stream_settle(mem_sid, reason="scope_silenced")
+
+    budgets_purged = 0
+    for sc_i in target_scopes:
+        for mod_name in (f"{__package__}.watchdog" if __package__ else "", "watchdog", "packages.plugin.watchdog", "plugin.watchdog"):
+            if not mod_name:
+                continue
+            wd_mod = sys.modules.get(mod_name)
+            p_fn = getattr(wd_mod, "purge_scope_budgets", None) if wd_mod is not None else None
+            if callable(p_fn):
+                with contextlib.suppress(Exception):
+                    budgets_purged += int(p_fn(sc_i) or 0)
+                break
+    return {
+        "runners_cancelled": runners_cancelled,
+        "timers_cancelled": timers_cancelled,
+        "budgets_purged": budgets_purged,
+    }
 
 
 def _ensure_watchdog_started(ctx: Any) -> None:
@@ -1220,22 +1386,34 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             ptr = f"{rd.get('name', 'notes')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
             context_ptrs.append(ptr)
 
+    is_non_code = str(
+        scope.get("domain_profile")
+        or packet.get("domain_profile")
+        or _json_loads(scope.get("loop_spec_json"), {}).get("domain_profile")
+        or ""
+    ).strip().lower() in ("research", "planning", "design", "writing", "ops")
+    ro_shell_line = (
+        "- Read-only assignment: do NOT write or modify files, redirect shell output, or launch background '&' commands.\n"
+        if not eff.can_write
+        else ""
+    )
+
     if is_coordinator_role(profile.name):
         header = (
             f"You are @{lane_key} ({profile.name}) coordinating this team. "
             "Primary handles the conversation with the user; specialists collaborate with you on the shared board."
         )
+        impl_noun = "work files" if is_non_code else "application implementation files"
         guidance = (
             "How your team works:\n"
             "- Split independent work across named teammates via hive_spawn(name, role, brief, paths, workstream) "
             "with disjoint paths so two writers never edit the same file. Pass complete, self-contained briefs.\n"
-            "- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave application "
-            "implementation files to your builders.\n"
+            f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to your specialists.\n"
             "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
             "or submits finished work.\n"
             "- Have a separate verifier or breaker inspect completed work (outcome='pass'|'fail'|'needs_info') before wrapping up. "
-            "Shut down any temporary dev servers started for QA, retire finished teammates via hive_scope(action='retire', target='@name'), "
+            "Shut down any temporary background servers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
             "and close the swarm yourself via hive_scope(action='close', summary=..., attachments=[...]) so the user gets a verified final report directly.\n"
             "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
         )
@@ -1244,24 +1422,30 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         target_part = f", target='@{target_hint}'" if target_hint else ""
         header = f"You are @{lane_key} ({profile.name})."
         blind_note = (
-            "- Blinded review: rely strictly on the specification, code/diff, and live execution checks (run adversarial edge cases or mutants yourself without trusting peer summaries).\n"
+            "- Blinded review: rely strictly on the specification, deliverables/diff, and live checks (run adversarial edge cases yourself without trusting peer summaries).\n"
             if is_blinded
-            else "- Inspect the implementation independently without editing source files and run relevant verification checks.\n"
+            else "- Inspect the deliverables independently without editing owned work files and run relevant verification checks.\n"
+        )
+        scratch_line = (
+            ro_shell_line
+            if not eff.can_write
+            else f"- Use {scratch_dir} for any temporary scripts or screenshots, "
         )
         guidance = (
             "How to finish:\n"
             + blind_note
-            + f"- Use {scratch_dir} for any temporary test scripts or screenshots, and submit your findings via "
-            f"hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...], attachments=[...]).\n"
+            + scratch_line
+            + ("submit your findings via " if not eff.can_write else "and submit your findings via ")
+            + f"hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...], attachments=[...]).\n"
             "- If you hit a blocker or need missing context, ask via hive_post(to='coordinator', decision=True, message=...).\n"
             "- Ending your turn waits for updates until someone addresses you."
         )
-    elif profile.name in ("briefer", "researcher", "librarian"):
+    elif profile.name in ("briefer", "researcher", "librarian", "analyst"):
         header = f"You are @{lane_key} ({profile.name})."
         files_part = ", files=[...]" if eff.can_write else ""
         guidance = (
             "How to finish:\n"
-            + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else "- Explore read-only without editing files.\n")
+            + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else ro_shell_line)
             + f"- Submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
             "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
             "- Ending your turn pauses your session until needed."
@@ -1270,12 +1454,13 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         header = f"You are @{lane_key} ({profile.name})."
         ev_part = ", evidence=[...]" if (acceptance_cmd or profile.requires_evidence_by_default) else ""
         check_step = "run verification checks after your edits, " if (acceptance_cmd or profile.requires_evidence_by_default) else ""
+        temp_noun = "notes or assets" if is_non_code else "logs or test scripts"
         guidance = (
             "How to finish:\n"
             + (
-                f"- Stay inside your owned paths (use {scratch_dir} for any temporary logs or test scripts), "
+                f"- Stay inside your owned paths (use {scratch_dir} for any temporary {temp_noun}), "
                 if eff.can_write
-                else "- Inspect your assigned paths read-only without editing files, "
+                else ro_shell_line
             )
             + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=..., files=[...]{ev_part}).\n"
             "- Coordinate with teammates using @name in hive_post, or set decision=True if blocked.\n"
@@ -2153,24 +2338,35 @@ def wake_teammate(
             def _delayed_wake() -> None:
                 with _COOLDOWN_LOCK:
                     _COOLDOWN_TIMERS.pop(timer_key, None)
-                if not _SHUTTING_DOWN:
-                    try:
-                        wake_teammate(
-                            root_id,
-                            m_scope_id,
-                            canon_sid,
-                            wakeup_text,
-                            ctx=ctx,
-                            by_session=by_session,
-                            reason=reason or "cooldown_retry",
-                            step_id=step_id,
-                            ticket=ticket,
-                            allow_stand_in=allow_stand_in,
-                            bypass_breaker=bypass_breaker,
-                            _cooldown_retry=True,
-                        )
-                    except Exception as exc:
-                        logger.warning("delayed cooldown wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+                if _SHUTTING_DOWN:
+                    return
+                try:
+                    chk_conn = _bus.connect(_bus.db_path())
+                    sc_chk = _bus.scope_get(chk_conn, m_scope_id) or {}
+                    root_chk = _bus.scope_get(chk_conn, root_id) if root_id and root_id != m_scope_id else sc_chk
+                    if (
+                        sc_chk.get("state") != "open"
+                        or sc_chk.get("closed_ts")
+                        or (root_chk and (root_chk.get("state") != "open" or root_chk.get("closed_ts")))
+                    ):
+                        return
+                    wake_teammate(
+                        root_id,
+                        m_scope_id,
+                        canon_sid,
+                        wakeup_text,
+                        ctx=ctx,
+                        conn=chk_conn,
+                        by_session=by_session,
+                        reason=reason or "cooldown_retry",
+                        step_id=step_id,
+                        ticket=ticket,
+                        allow_stand_in=allow_stand_in,
+                        bypass_breaker=bypass_breaker,
+                        _cooldown_retry=True,
+                    )
+                except Exception as exc:
+                    logger.warning("delayed cooldown wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
 
             _cancel_cooldown_timer(m_scope_id, canon_sid)
             try:
@@ -2214,9 +2410,9 @@ def wake_teammate(
             c,
             lambda: c.execute(
                 "UPDATE steps SET child_session = ?, subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
-                "status = CASE WHEN status IN ('pending', 'waiting', 'failed') THEN 'active' ELSE status END, "
+                "status = CASE WHEN status IN ('pending', 'waiting', 'failed', 'blocked') THEN 'active' ELSE status END, "
                 "started_ts = COALESCE(started_ts, ?), "
-                "attempt = CASE WHEN status IN ('waiting', 'failed') THEN attempt + 1 ELSE attempt END "
+                "attempt = CASE WHEN status IN ('waiting', 'failed', 'blocked') THEN attempt + 1 ELSE attempt END "
                 "WHERE scope_id = ? AND step_id = ?",
                 (canon_sid, str(claimed.get("subagent_id") or ""), time.time(), m_scope_id, int(step_id)),
             ),
@@ -2619,7 +2815,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
     # Clear stale prior assignee before Find-or-Spawn/claim binding (fixes retired/pending/failed step respawn)
     if prev_cs:
-        if prev_m is None or str(prev_m.get("state") or "") == "retired" or st_status in ("pending", "failed"):
+        if prev_m is None or str(prev_m.get("state") or "") == "retired" or st_status in ("pending", "failed", "blocked"):
             clear_fn = getattr(_bus, "step_clear_assignee", None)
             if callable(clear_fn):
                 clear_fn(conn, scope_id, int(step_id))
@@ -3941,11 +4137,25 @@ def wake_member(
         target_step_id = int(info.get("step_id") or 0)
         if target_step_id:
             st_row = _step_fetch(conn, scope_id, target_step_id)
-            if st_row and str(st_row.get("status") or "") in ("pending", "active", "waiting"):
+            if st_row and str(st_row.get("status") or "") in ("pending", "active", "waiting", "failed", "blocked"):
                 _mark_step_terminal(conn, scope_id, target_step_id, "skipped")
                 _release_holder_claims(conn, scope_id, f"step:{target_step_id}")
                 if not cancelled:
                     cancelled = True
+                    method = "step_skipped"
+        clean_lbl = (target or "").lstrip("@").strip()
+        if clean_lbl:
+            stale_lane_rows = conn.execute(
+                "SELECT step_id FROM steps WHERE scope_id = ? AND (LOWER(lane_key) = LOWER(?) OR LOWER(name) = LOWER(?)) "
+                "AND status IN ('pending', 'active', 'waiting', 'failed', 'blocked')",
+                (scope_id, clean_lbl, clean_lbl),
+            ).fetchall()
+            for slr in stale_lane_rows:
+                sl_id = int(slr["step_id"])
+                _mark_step_terminal(conn, scope_id, sl_id, "skipped")
+                _release_holder_claims(conn, scope_id, f"step:{sl_id}")
+                cancelled = True
+                if method == "none":
                     method = "step_skipped"
         signal_board_event()
         return {
@@ -3973,7 +4183,7 @@ def wake_member(
     if canon_child:
         _release_holder_claims(conn, scope_id, canon_child)
         open_bound = conn.execute(
-            "SELECT step_id FROM steps WHERE scope_id = ? AND child_session = ? AND status IN ('pending', 'active', 'waiting')",
+            "SELECT step_id FROM steps WHERE scope_id = ? AND child_session = ? AND status IN ('pending', 'active', 'waiting', 'failed', 'blocked')",
             (scope_id, canon_child),
         ).fetchall()
         for obr in open_bound:
@@ -4451,6 +4661,17 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     if step_prof.can_judge:
         target_step_id = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
         target_attempt = int(packet.get("verify_of_attempt") or 1)
+        if not target_step_id and status != "failed":
+            cs_judge = str(step.get("child_session") or "").strip()
+            if cs_judge:
+                v_row = conn.execute(
+                    "SELECT step_id, attempt FROM artifacts WHERE scope_id = ? AND type = 'verdict' "
+                    "AND producer_session = ? AND step_id > 0 AND step_id != ? ORDER BY id DESC LIMIT 1",
+                    (scope_id, cs_judge, int(step_id)),
+                ).fetchone()
+                if v_row is not None:
+                    target_step_id = int(v_row["step_id"] or 0)
+                    target_attempt = max(1, int(v_row["attempt"] or 1))
         if status == "failed":
             if target_step_id:
                 _mark_step_terminal(conn, scope_id, int(step_id), "skipped")
@@ -4628,6 +4849,21 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
             all(str(s.get("status") or "").lower() in ("done", "skipped", "failed", "blocked") for s in worker_steps)
             or (all_pending_blocked and any(str(s.get("status") or "").lower() in ("failed", "blocked") for s in worker_steps))
         ):
+            blockers: list[str] = []
+            gate_fn = getattr(_bus, "gate_eval", None)
+            for ws_item in worker_steps:
+                ws_pkt = _json_loads(ws_item.get("work_packet_json"), {})
+                if ws_pkt.get("superseded_by"):
+                    continue
+                ws_st = str(ws_item.get("status") or "").lower()
+                ws_lbl = str(ws_item.get("lane_key") or ws_item.get("name") or ws_item.get("step_id"))
+                if ws_st in ("failed", "blocked"):
+                    blockers.append(f"{ws_lbl} ({ws_st})")
+                elif ws_st == "done" and callable(gate_fn):
+                    with contextlib.suppress(Exception):
+                        gev = gate_fn(conn, scope_id, int(ws_item["step_id"])) or {}
+                        if not gev.get("ok"):
+                            blockers.append(f"{ws_lbl} (unverified)")
             coord_row = conn.execute(
                 "SELECT role_name, child_session, state FROM roster "
                 "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
@@ -4638,12 +4874,18 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 coord_cs = str(coord_row["child_session"] or "")
                 if coord_cs and coord_cs != str(step.get("child_session") or ""):
                     cname = str(coord_row["role_name"] or "coordinator")
+                    msg_c = (
+                        f"@{cname} Teammates paused cleanly, but these tasks block closing: {', '.join(blockers[:8])}. "
+                        "Retry/verify them, supersede them, or force shutdown via hive_scope(action='close', force=True) / hive_scope(action='cancel')."
+                        if blockers
+                        else f"@{cname} All teammate tasks have finished. Review or verify the results, retire finished teammates, and submit your final summary to @primary."
+                    )
                     notify_owner_or_wake(
                         conn,
                         str(scope.get("root_swarm_id") or scope_id),
                         scope_id,
                         coord_cs,
-                        f"@{cname} All teammate tasks have finished. Review or verify the results, retire finished teammates, and submit your final summary to @primary.",
+                        msg_c,
                         ctx=ctx,
                         audience="coordinator",
                         by_session=str(step.get("child_session") or ""),
@@ -4653,12 +4895,18 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 if owner_cs and owner_cs != str(step.get("child_session") or ""):
                     is_root = not scope.get("parent_scope_id")
                     olabel = "primary" if is_root else "coordinator"
+                    msg_o = (
+                        f"@{olabel} Teammates are idle, but these tasks still block clean close: {', '.join(blockers[:8])}. "
+                        "Retry them with hive_spawn, close anyway with hive_scope(action='close', force=True, summary=...), or stop via hive_scope(action='cancel')."
+                        if blockers
+                        else f"@{olabel} All teammate tasks have finished. Review the deliverables and close the swarm when ready."
+                    )
                     notify_owner_or_wake(
                         conn,
                         str(scope.get("root_swarm_id") or scope_id),
                         scope_id,
                         owner_cs,
-                        f"@{olabel} All teammate tasks have finished. Review the deliverables and close the swarm when ready.",
+                        msg_o,
                         ctx=ctx,
                         audience=olabel,
                         by_session=str(step.get("child_session") or ""),

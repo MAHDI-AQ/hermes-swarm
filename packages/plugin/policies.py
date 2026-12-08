@@ -308,6 +308,74 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         max_attempts=3,
         ephemeral=False,
     ),
+    "secretary": RoleProfile(
+        name="secretary",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("docs/**", "*.md", "**/*.md"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="fast",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "chore": RoleProfile(
+        name="chore",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=True,
+        requires_evidence_by_default=True,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="fast",
+        max_attempts=3,
+        ephemeral=False,
+    ),
+    "planner": RoleProfile(
+        name="planner",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="reasoning",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "analyst": RoleProfile(
+        name="analyst",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="reasoning",
+        max_attempts=2,
+        ephemeral=False,
+    ),
 }
 
 CANONICAL_ROLES: tuple[str, ...] = tuple(ROLE_PROFILES.keys())
@@ -319,9 +387,22 @@ ROLE_ALIASES: dict[str, str] = {
     "parent": "coordinator",
     "sub-coordinator": "lead",
     "supervisor": "lead",
-    # Research / Strategy / Briefing / Knowledge
-    "analyst": "strategist",
-    "planner": "strategist",
+    # Research / Strategy / Briefing / Knowledge / Support
+    "analyst": "analyst",
+    "analytics": "analyst",
+    "data": "analyst",
+    "metrics": "analyst",
+    "planner": "planner",
+    "roadmap": "planner",
+    "pm": "planner",
+    "secretary": "secretary",
+    "scribe": "secretary",
+    "minutes": "secretary",
+    "chore": "chore",
+    "janitor": "chore",
+    "hygiene": "chore",
+    "cleanup": "chore",
+    "steward": "chore",
     "scout": "researcher",
     "explorer": "researcher",
     "reader": "researcher",
@@ -352,7 +433,6 @@ ROLE_ALIASES: dict[str, str] = {
     # Documentation
     "docs": "documenter",
     "writer": "documenter",
-    "scribe": "documenter",
     "technical-writer": "documenter",
     # Verification & Audit
     "judge": "verifier",
@@ -660,8 +740,16 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
         return "lead"
     if "arch" in rn:
         return "architect"
-    if "strat" in rn or "plan" in rn or "analy" in rn:
+    if "strat" in rn:
         return "strategist"
+    if "plan" in rn or "roadmap" in rn or re.search(r"\bpm\b", rn):
+        return "planner"
+    if "analy" in rn or "metric" in rn or re.search(r"\bdata\b", rn):
+        return "analyst"
+    if "secretar" in rn or "scribe" in rn or "minute" in rn:
+        return "secretary"
+    if "chore" in rn or "janit" in rn or "hygien" in rn or "clean" in rn or "steward" in rn:
+        return "chore"
     if "librar" in rn or "obsidian" in rn or "vault" in rn or "knowledge" in rn:
         return "librarian"
     if "research" in rn or "scout" in rn or "explor" in rn:
@@ -676,7 +764,7 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
         return "auditor"
     if "verif" in rn or "review" in rn or "test" in rn or "qa" in rn:
         return "verifier"
-    if "doc" in rn or "readme" in rn or "writ" in rn or "scribe" in rn:
+    if "doc" in rn or "readme" in rn or "writ" in rn:
         return "documenter"
     if "refin" in rn or "merg" in rn or "integrat" in rn:
         return "refinery"

@@ -140,7 +140,7 @@ class EventHub:
         self._stream_store: Any = None
 
     def stream_begin_iteration(self, session_id: str) -> None:
-        """Reset prior-round draft/thinking at an LLM iteration boundary while keeping tools & turn start."""
+        """Reset prior-round draft/thinking and completed tools at an LLM iteration boundary."""
         store = self._stream_store
         if store is None:
             return
@@ -149,6 +149,7 @@ class EventHub:
             return
         r_id = snap["root_swarm_id"]
         s_id = snap["scope_id"]
+        iter_seq = int(snap.get("iter_seq") or 0)
         gen1, seq1 = self.advance_stream_cursor(session_id, start_new=False)
         self.publish(
             "thinking.delta",
@@ -159,6 +160,7 @@ class EventHub:
                 "delta": "",
                 "append": False,
                 "phase": snap["phase"],
+                "iter_seq": iter_seq,
                 "turn_started_ts": snap["turn_started_ts"],
                 "stream_gen": gen1,
                 "seq": seq1,
@@ -174,6 +176,7 @@ class EventHub:
                 "delta": "",
                 "append": False,
                 "phase": snap["phase"],
+                "iter_seq": iter_seq,
                 "turn_started_ts": snap["turn_started_ts"],
                 "stream_gen": gen2,
                 "seq": seq2,
@@ -666,6 +669,7 @@ class LiveMemberStreamStore:
                 "updated_ts": now,
                 "stream_gen": gen,
                 "seq": seq,
+                "iter_seq": 0,
             }
             self._entries[session_id] = entry
             self._entries.move_to_end(session_id)
@@ -700,6 +704,7 @@ class LiveMemberStreamStore:
             "updated_ts": float(entry.get("updated_ts") or 0.0),
             "stream_gen": int(entry.get("stream_gen") or 0),
             "seq": int(entry.get("seq") or 0),
+            "iter_seq": int(entry.get("iter_seq") or 0),
         }
 
     def set_thinking(
@@ -825,8 +830,40 @@ class LiveMemberStreamStore:
             e["phase"] = "tool_running" if e["active_tools"] else "awaiting_tool"
             return self._copy_entry(e)
 
+    def rekey_active_tool(self, session_id: str, old_tid: str, new_tid: str) -> dict[str, Any] | None:
+        """Replace a temporary synthetic tool_call_id with the canonical tool_call_id."""
+        sid = str(session_id or "").strip()
+        old_k = str(old_tid or "").strip()
+        new_k = str(new_tid or "").strip()
+        if not sid or not old_k or not new_k or old_k == new_k:
+            return None
+        now = time.time()
+        with self._lock:
+            e = self._entries.get(sid)
+            if e is None or e.get("phase") == "settled":
+                return None
+            changed = False
+            active = e.get("active_tools") or {}
+            if old_k in active:
+                item = active.pop(old_k)
+                item["tool_call_id"] = new_k
+                active[new_k] = item
+                changed = True
+            for rec in reversed(e.get("recent_tools") or []):
+                if rec.get("tool_call_id") == old_k:
+                    rec["tool_call_id"] = new_k
+                    changed = True
+                    break
+            if not changed:
+                return None
+            gen, seq = self._alloc_cursor(sid, start_new=False)
+            e["stream_gen"] = gen
+            e["seq"] = seq
+            e["updated_ts"] = now
+            return self._copy_entry(e)
+
     def begin_iteration(self, session_id: str) -> dict[str, Any] | None:
-        """Clear prior-iteration draft/thinking when transitioning into a new LLM round."""
+        """Clear prior-iteration draft/thinking and completed tools when starting a new LLM round."""
         sid = str(session_id or "").strip()
         if not sid:
             return None
@@ -835,13 +872,28 @@ class LiveMemberStreamStore:
             e = self._entries.get(sid)
             if e is None or e.get("phase") == "settled":
                 return None
-            if not e.get("assistant_draft") and not e.get("thinking_text") and e.get("phase") == "thinking":
+            active = e.get("active_tools") or {}
+            recent = e.get("recent_tools") or []
+            if (
+                not e.get("assistant_draft")
+                and not e.get("thinking_text")
+                and not recent
+                and e.get("phase") == "thinking"
+            ):
                 return None
             self._entries.move_to_end(sid)
+            e["recent_tools"] = [
+                t for t in recent
+                if t.get("status") == "running" or t.get("tool_call_id") in active
+            ]
             e["assistant_draft"] = ""
             e["thinking_text"] = ""
             e["thinking_started_ts"] = 0.0
-            e["phase"] = "thinking"
+            e["iter_seq"] = int(e.get("iter_seq") or 0) + 1
+            e["phase"] = "tool_running" if active else "thinking"
+            gen, seq = self._alloc_cursor(sid, start_new=False)
+            e["stream_gen"] = gen
+            e["seq"] = seq
             e["updated_ts"] = now
             return self._copy_entry(e)
 
@@ -1158,6 +1210,10 @@ def stream_clear(
 
 def stream_snapshot(session_id: str) -> dict[str, Any] | None:
     return LIVE_MEMBER_STREAM.snapshot(session_id)
+
+
+def stream_rekey_tool(session_id: str, old_tid: str, new_tid: str) -> dict[str, Any] | None:
+    return LIVE_MEMBER_STREAM.rekey_active_tool(session_id, old_tid, new_tid)
 
 
 def stream_begin_iteration(session_id: str) -> None:
