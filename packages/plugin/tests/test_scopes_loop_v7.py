@@ -1003,18 +1003,18 @@ def test_briefer_auto_context_pack_and_child_scope_inheritance(env):
     assert bus.gate_eval(conn, root, br_step)["ok"] is True
     assert bus.scope_claim_refinery(conn, root) is None
 
-    # Same-scope coder packet inherits the briefer's context_pack
+    # Same-scope coder packet inherits the briefer's shared context notes
     c_root_step = bus.step_create(conn, root, name="storage-engineer", role_profile="coder", work_packet={"objective": "Implement db"})
     pkt_same = loop_driver.compile_work_packet(conn, root, c_root_step)
-    assert "context_pack:" in pkt_same and "SQLite WAL" in pkt_same
+    assert "Shared notes:" in pkt_same and "SQLite WAL" in pkt_same
 
-    # Child-scope worker ALSO inherits parent_scope_id's context_pack when < 3 local context_packs exist!
+    # Child-scope worker ALSO inherits parent_scope_id's notes when < 3 local context_packs exist!
     child = bus.scope_open(
         conn, root_swarm_id=root, parent_scope_id=root, owner_session="lead_1", tier="B", vision_anchor="Child", scope_id=f"{root}:team1"
     )
     c_child_step = bus.step_create(conn, child["scope_id"], name="cli-developer", role_profile="coder", work_packet={"objective": "Build CLI"})
     pkt_child = loop_driver.compile_work_packet(conn, child["scope_id"], c_child_step)
-    assert "context_pack:" in pkt_child and "SQLite WAL" in pkt_child
+    assert "Shared notes:" in pkt_child and "SQLite WAL" in pkt_child
 
 
 def test_domain_role_aliases_and_custom_task_fitted_names(env):
@@ -1059,8 +1059,8 @@ def test_domain_role_aliases_and_custom_task_fitted_names(env):
             )
         )
         assert out["ok"] is True
-        assert out["role_profile"] == expected_prof
-        assert out["lane_key"] == custom_name
+        assert out["role"] == expected_prof
+        assert out["name"] == custom_name
         row = conn.execute("SELECT name, role_profile FROM steps WHERE step_id=?", (out["step_id"],)).fetchone()
         assert row["name"] == custom_name and row["role_profile"] == expected_prof
 

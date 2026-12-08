@@ -17,17 +17,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
 
 def test_toolset_layout_and_token_budgets():
-    assert len(schemas.ALL_SCHEMAS) == 8
+    assert len(schemas.ALL_SCHEMAS) == 5
     names = [s["name"] for s in schemas.ALL_SCHEMAS]
     assert set(names) == {
         "hive_submit",
-        "hive_escalate",
         "hive_inbox",
         "hive_post",
-        "hive_claim",
         "hive_scope",
         "hive_spawn",
-        "hive_wake",
     }
 
     assert schemas.TOOLSET_LEAF == "swarm-leaf"
@@ -38,16 +35,17 @@ def test_toolset_layout_and_token_budgets():
     collab_names = {s["name"] for s in schemas.TOOLSET_SCHEMAS[schemas.TOOLSET_COLLAB]}
     manage_names = {s["name"] for s in schemas.TOOLSET_SCHEMAS[schemas.TOOLSET_MANAGE]}
 
-    assert leaf_names == {"hive_submit", "hive_escalate", "hive_inbox"}
-    assert collab_names == {"hive_post", "hive_claim"}
-    assert manage_names == {"hive_scope", "hive_spawn", "hive_wake"}
+    assert leaf_names == {"hive_submit"}
+    assert collab_names == {"hive_post", "hive_inbox"}
+    assert manage_names == {"hive_scope", "hive_spawn"}
     assert leaf_names | collab_names | manage_names == set(names)
+    assert set(tools.LEGACY_TOOL_HANDLERS) == {"hive_wake", "hive_claim", "hive_escalate"}
 
-    # Approximate token budgets (len(json) / 4): leaf <= 650 tok, all 8 <= 1,700 tok
+    # Approximate token budgets (len(json) / 4): leaf <= 350 tok, all 5 <= 1,250 tok
     leaf_tokens = len(json.dumps(schemas.LEAF_SCHEMAS)) / 4.0
     all_tokens = len(json.dumps(schemas.ALL_SCHEMAS)) / 4.0
-    assert leaf_tokens <= 650, f"swarm-leaf too big: {leaf_tokens:.1f} tok"
-    assert all_tokens <= 1700, f"all 8 schemas too big: {all_tokens:.1f} tok"
+    assert leaf_tokens <= 350, f"swarm-leaf too big: {leaf_tokens:.1f} tok"
+    assert all_tokens <= 1250, f"all 5 schemas too big: {all_tokens:.1f} tok"
 
 
 def test_every_schema_has_matching_handler_and_valid_parameters():
@@ -64,9 +62,13 @@ def test_every_schema_has_matching_handler_and_valid_parameters():
             assert req in params["properties"], f"{schema['name']} missing required property {req}"
 
 
-def test_hive_scope_schema_exposes_parent_step_id():
-    props = schemas.HIVE_SCOPE["parameters"]["properties"]
-    assert "parent_step_id" in props, "HIVE_SCOPE schema must expose parent_step_id used by tools.hive_scope"
+def test_public_schemas_hide_internal_db_plumbing():
+    scope_props = schemas.HIVE_SCOPE["parameters"]["properties"]
+    for hidden in ("parent_step_id", "owner", "tier", "max_members", "force", "include_messages", "steps"):
+        assert hidden not in scope_props, f"HIVE_SCOPE must not expose {hidden}"
+    spawn_props = schemas.HIVE_SPAWN["parameters"]["properties"]
+    for hidden in ("step_id", "requires_verdict", "ephemeral", "durable", "model_tier", "acceptance_cmd"):
+        assert hidden not in spawn_props, f"HIVE_SPAWN must not expose {hidden}"
 
 
 def test_tool_namespaces_disjoint():

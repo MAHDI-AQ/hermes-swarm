@@ -311,7 +311,9 @@ def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
     )
     assert sp_vw["ok"] is True
     vw_wp = json.loads(conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_vw["step_id"],)).fetchone()["work_packet_json"])
-    assert vw_wp.get("allowed_paths") == ["docs/AUDIT.md"]
+    allowed_vw = vw_wp.get("allowed_paths") or []
+    assert allowed_vw and allowed_vw[0] == "docs/AUDIT.md"
+    assert len(allowed_vw) == 2 and "cache/scratch/sw_cap/ver-rw" in allowed_vw[1]
 
     # 3. Coordinator blocked from delegate_task and sleep 60
     b_del = ctx.hooks["pre_tool_call"](tool_name="delegate_task", args={"goal": "rogue"}, session_id="coord_cap")

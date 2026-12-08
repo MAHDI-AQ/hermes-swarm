@@ -182,10 +182,10 @@ def test_v82_step_hijack_lane_alignment_and_coord_root_claim(v82_env):
     assert sp_eng["step_id"] != coord_step and sp_shn["step_id"] not in (coord_step, sp_eng["step_id"])
     pkt_eng = loop_driver.compile_work_packet(conn, sid, sp_eng["step_id"])
     pkt_shn = loop_driver.compile_work_packet(conn, sid, sp_shn["step_id"])
-    assert "lane=engine" in pkt_eng and "lane=shine" in pkt_shn
-    assert "lane=engine" in str(ctx.dispatched[-2][1]["tasks"][0]["context"])
-    assert "lane=shine" in str(ctx.dispatched[-1][1]["tasks"][0]["context"])
-    assert sp_eng["role_profile"] == "coder" and sp_shn["role_profile"] == "designer"
+    assert "You are @engine (coder)." in pkt_eng and "You are @shine (designer)." in pkt_shn
+    assert "You are @engine (coder)." in str(ctx.dispatched[-2][1]["tasks"][0]["context"])
+    assert "You are @shine (designer)." in str(ctx.dispatched[-1][1]["tasks"][0]["context"])
+    assert sp_eng["role"] == "coder" and sp_shn["role"] == "designer"
 
 
 def test_v82_verifier_gate_retired_coord_fallback_m3_and_m9(v82_env, monkeypatch):
@@ -457,7 +457,7 @@ def test_v82_watchdog_rules_escalation_ladder_and_immunity(v82_env, monkeypatch)
     conn.commit()
     acts_s2a = watchdog.run_once(conn, ctx=ctx, now=t_now + 60, runtime_snapshot={}, live_activity={})
     assert any(a["rule"] == "all_parked_scope_ready" and a["target_session"] == "prim_2a" for a in acts_s2a)
-    assert any("[Watchdog: Scope Ready]" in txt for _, txt in ctx.injected)
+    assert any("the team finished all tasks" in txt.lower() for _, txt in ctx.injected)
     bus.scope_close(conn, sid_s2a, closed_by="prim_2a", force=True)
 
     # --- S2b: stranded pending step skips spawning/error coords and wakes healthy coordinator (never @all)
@@ -841,10 +841,10 @@ def test_v822_headless_chrome_tab_cleanup_and_skill_hygiene(v82_env):
         srv.shutdown()
         srv.server_close()
 
-    # Skill hygiene assertions (Rule 8 Disjoint Artifact Folders + Rule 9 Browser & Server Cleanup, 0 Obsidian/CEO/CTO)
+    # Skill hygiene assertions (disjoint paths + scratch directory, tab/server cleanup, 0 Obsidian/CEO/CTO)
     coop_path = Path(__file__).resolve().parent.parent / "skills" / "swarm-cooperation" / "SKILL.md"
     coop_txt = coop_path.read_text(encoding="utf-8")
-    assert "Disjoint Artifact Folders" in coop_txt
-    assert "Browser & Server Cleanup" in coop_txt
+    assert "disjoint" in coop_txt.lower() and "scratch directory" in coop_txt.lower()
+    assert "close temporary browser tabs or test servers" in coop_txt.lower()
     assert "obsidian" not in coop_txt.lower()
     assert "CEO" not in coop_txt and "CTO" not in coop_txt
