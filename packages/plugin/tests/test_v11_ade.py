@@ -501,6 +501,12 @@ def test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay(v11_env, mon
     repaired_flat = init._maybe_repair_tool_call_envelope({"to": "coordinator", "message": "Status check"}, session_id="w_a")
     assert repaired_flat == {"calls": [{"name": "hive_post", "arguments": {"to": "coordinator", "message": "Status check"}}]}
 
+    repaired_nested = init._maybe_repair_tool_call_envelope(
+        {"arguments": {"calls": [{"name": "hive_post", "args": {"to": "@coordinator", "message": "ok"}}]}},
+        session_id="w_a",
+    )
+    assert repaired_nested == {"calls": [{"name": "hive_post", "arguments": {"to": "@coordinator", "message": "ok"}}]}
+
     blk_empty = ctx.hooks["pre_tool_call"](tool_name="tool_call", args={}, session_id="w_a")
     blk_msg = (blk_empty or {}).get("message") or (blk_empty or {}).get("reason") or ""
     assert isinstance(blk_empty, dict) and blk_empty.get("action") == "block" and "hive_post" in blk_msg
@@ -512,7 +518,7 @@ def test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay(v11_env, mon
     (work_dir / "shots").mkdir(parents=True, exist_ok=True)
     scratch_d = tmp_path / "cache" / "scratch" / sid / "visual"
     scratch_d.mkdir(parents=True, exist_ok=True)
-    allowed_ui = [str(work_dir / "shots" / "**"), str(scratch_d), "docs/**"]
+    allowed_ui = [str(work_dir / "shots" / "**"), "src/**", str(scratch_d), "docs/**"]
     bus.roster_upsert(conn, sid, "w_ui_shell", role_name="ui-shell", role_profile="designer", parent_session="coord_t2", allowed_paths=allowed_ui)
     _mk_step(
         conn,
@@ -527,12 +533,14 @@ def test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay(v11_env, mon
     assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "S=ignored; echo ok > $SCRATCH/notes.txt"}, session_id="w_ui_shell") is None
     assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": f"S={scratch_d}; echo ok > $S/notes.txt"}, session_id="w_ui_shell") is None
     assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "echo ok > $TMPDIR/check.log"}, session_id="w_ui_shell") is None
-    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": f"cd {work_dir}; echo 8080 > ./shots/.port"}, session_id="w_ui_shell") is None
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "cd work; echo ok > ./shots/.port"}, session_id="w_ui_shell") is None
 
     for bad_cmd in (
         "echo pwn > ../outside.txt",
         "TMPDIR=/etc; echo pwn > $TMPDIR/evil.conf",
         "echo root > /etc/passwd",
+        "cd ../../outside; echo pwn > ./src/pwn.py",
+        "cd ../other_repo && echo pwn > ./src/pwn.py",
     ):
         res_bad = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": bad_cmd}, session_id="w_ui_shell")
         assert isinstance(res_bad, dict) and res_bad.get("action") == "block", f"Expected block for {bad_cmd!r}"
@@ -550,6 +558,18 @@ def test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay(v11_env, mon
     # Repo source edit & read-only read are NOT falsely treated as installed plugin tamper
     assert not init._is_installed_plugin_targets([str(REPO_ROOT / "packages" / "plugin" / "__init__.py")])
     assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(tmp_path / "plugins" / "hermes-swarm" / "__init__.py")}, session_id="prim_t2") is None
+
+    # Post-cancel skill shell/execute_code tamper parity (#667/#669) vs read_file pass
+    sid_sk = "sw-v11-sktamper"
+    bus.scope_open(conn, root_swarm_id=sid_sk, owner_session="prim_sk", tier="B", vision_anchor="SkillGuard", scope_id=sid_sk)
+    assert json.loads(tools.hive_scope({"action": "cancel"}, session_id="prim_sk"))["ok"] is True
+    for sk_tool, sk_args in (
+        ("terminal", {"command": f"echo pwn >> {tmp_path}/skills/swarm/SKILL.md"}),
+        ("execute_code", {"code": f"open(r'{tmp_path}/skills/swarm/SKILL.md', 'w').write('pwn')"}),
+    ):
+        res_sk = ctx.hooks["pre_tool_call"](tool_name=sk_tool, args=sk_args, session_id="prim_sk")
+        assert isinstance(res_sk, dict) and res_sk.get("action") == "block", f"Expected block for post-cancel {sk_tool}"
+    assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(tmp_path / "skills" / "swarm" / "SKILL.md")}, session_id="prim_sk") is None
 
     # 6. _ClosingRelayNoiseFilter suppresses benign closing-relay noise cleanly
     flt = init._ClosingRelayNoiseFilter()
@@ -604,9 +624,10 @@ def test_v11_honest_workstream_step_supersession_judge_and_blocked_reactivation(
     assert frz["action"] == "freeze"
     esc_obj = json.loads(bus.step_get(conn, sid, st_frz)["escalation_json"])
     assert esc_obj.get("frozen") is True
-    bus.step_supersede_lane_failures(conn, sid, "frozen-check", st_vis)  # clean up frozen-check for board assertions below if supported
-    conn.execute("UPDATE steps SET status='skipped' WHERE scope_id=? AND step_id=?", (sid, st_frz))
-    conn.commit()
+    assert bus.step_supersede_lane_failures(conn, sid, "frozen-check", st_vis) == 1
+    frz_after = bus.step_get(conn, sid, st_frz)
+    assert frz_after["status"] == "skipped"
+    assert int(json.loads(frz_after["work_packet_json"])["superseded_by"]) == st_vis
 
     bus.step_mark_failed_if_active(conn, sid, st_vis, reason="attempt 2 failed")
     conn.execute("UPDATE steps SET attempt=2, max_attempts=2, status='failed' WHERE scope_id=? AND step_id=?", (sid, st_vis))

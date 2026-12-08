@@ -2768,18 +2768,47 @@ def _is_installed_plugin_targets(targets: list[str]) -> bool:
     return False
 
 
-def _is_installed_plugin_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
-    """Detect mutating shell/execute_code edits targeting installed Hermes plugin files."""
+def _is_shell_path_group_tamper(
+    cmd: str,
+    args: Any,
+    target_pred: Any,
+    substrs: tuple[str, ...],
+    *,
+    is_exec_code: bool = False,
+) -> bool:
+    """Detect mutating shell/execute_code edits targeting any guarded path group."""
     if not cmd:
         return False
     is_mut = _is_mutating_execute_code(args) if is_exec_code else _is_mutating_terminal(args)
     if not is_mut:
         return False
     targets = _execute_code_target_paths(args) if is_exec_code else _terminal_target_paths(args)
-    if _is_installed_plugin_targets(targets):
+    if target_pred(targets):
         return True
     norm_cmd = str(cmd or "").replace("\\", "/").lower()
-    return "plugins/hermes-swarm" in norm_cmd or "desktop-plugins/hermes-swarm" in norm_cmd
+    return any(sub in norm_cmd for sub in substrs)
+
+
+def _is_installed_plugin_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
+    """Detect mutating shell/execute_code edits targeting installed Hermes plugin files."""
+    return _is_shell_path_group_tamper(
+        cmd,
+        args,
+        _is_installed_plugin_targets,
+        ("plugins/hermes-swarm", "desktop-plugins/hermes-swarm"),
+        is_exec_code=is_exec_code,
+    )
+
+
+def _is_swarm_skill_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
+    """Detect mutating shell/execute_code edits targeting bundled `swarm` or `swarm-cooperation` skills."""
+    return _is_shell_path_group_tamper(
+        cmd,
+        args,
+        _is_swarm_skill_write_targets,
+        ("skills/swarm/skill.md", "skills/swarm/", "skills/swarm-cooperation/skill.md", "skills/swarm-cooperation/"),
+        is_exec_code=is_exec_code,
+    )
 
 
 def _is_skill_manage_protected(tool_name: str, args: Any) -> bool:
@@ -3056,11 +3085,14 @@ def _project_root_for_step(scope: Mapping[str, Any] | None, step: Mapping[str, A
     return ""
 
 
-def _matches_allowed_target(target: str, pattern: str, base_cwd: str = "", project_root: str = "") -> bool:
-    if project_root and _matches_pattern(target, pattern, project_root):
-        return True
-    if _matches_pattern(target, pattern, base_cwd):
-        return True
+def _matches_allowed_target(
+    target: str,
+    pattern: str,
+    base_cwd: str = "",
+    project_root: str = "",
+    *,
+    target_cwd: str = "",
+) -> bool:
     raw_t = str(target or "").strip()
     raw_p = str(pattern or "").strip()
     if not raw_t or not raw_p:
@@ -3071,21 +3103,33 @@ def _matches_allowed_target(target: str, pattern: str, base_cwd: str = "", proje
     except Exception:
         is_abs_target = False
         is_abs_pat = False
-    if not is_abs_target:
-        for anchor in (base_cwd, project_root):
-            a_clean = str(anchor or "").strip()
-            if not a_clean:
-                continue
+
+    t_cwd = str(target_cwd or "").strip()
+    if not is_abs_target and (t_cwd or project_root or base_cwd):
+        t_anchors = (t_cwd,) if t_cwd else tuple(dict.fromkeys(a for a in (project_root, base_cwd) if str(a or "").strip()))
+        p_anchors = tuple(dict.fromkeys(a for a in (project_root, base_cwd) if str(a or "").strip()))
+        for ta in t_anchors:
             try:
-                abs_t = str((Path(a_clean) / raw_t).resolve(strict=False))
+                abs_t = str((Path(ta) / raw_t).resolve(strict=False))
             except Exception:
                 continue
-            if (
-                _matches_pattern(abs_t, raw_p, "")
-                or _matches_pattern(abs_t, raw_p, project_root)
-                or _matches_pattern(abs_t, raw_p, base_cwd)
-            ):
-                return True
+            if is_abs_pat:
+                if _matches_pattern(abs_t, raw_p, ""):
+                    return True
+            else:
+                for pa in p_anchors:
+                    try:
+                        abs_p = str((Path(pa) / raw_p).resolve(strict=False))
+                    except Exception:
+                        continue
+                    if _matches_pattern(abs_t, abs_p, ""):
+                        return True
+        return False
+
+    if project_root and _matches_pattern(raw_t, raw_p, project_root):
+        return True
+    if not t_cwd and _matches_pattern(raw_t, raw_p, base_cwd):
+        return True
     if is_abs_target and not is_abs_pat:
         for anchor in (project_root, base_cwd):
             a_clean = str(anchor or "").strip()
@@ -3097,7 +3141,7 @@ def _matches_allowed_target(target: str, pattern: str, base_cwd: str = "", proje
                 continue
             if _matches_pattern(raw_t, abs_p, ""):
                 return True
-    if not project_root and is_abs_target and not is_abs_pat:
+    if not project_root and not t_cwd and is_abs_target and not is_abs_pat:
         p_norm = _norm_posix(raw_p, "").lower().rstrip("/")
         if p_norm and p_norm not in (".", "..") and ".." not in p_norm.split("/"):
             t_norm = _norm_posix(raw_t, "").lower()
@@ -4779,21 +4823,38 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
         )
         has_flat_envelope = any(k in payload for k in ("name", "tool", "tool_name", "function", "arguments", "args", "params"))
         if has_flat_envelope:
-            entry: dict[str, Any] = {}
-            if flat_name:
-                entry["name"] = flat_name
-            if flat_args_raw is not None:
-                entry["arguments"] = flat_args_raw
-            else:
-                extra = {
-                    k: v
-                    for k, v in payload.items()
-                    if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls")
-                }
-                if extra:
-                    entry["arguments"] = extra
-            calls_list = [entry]
-            changed = True
+            nested_map = _parse_json_mapping(flat_args_raw)
+            if not flat_name and isinstance(nested_map, Mapping) and "calls" in nested_map:
+                nested_calls = nested_map.get("calls")
+                if isinstance(nested_calls, str):
+                    try:
+                        parsed_nc = json.loads(nested_calls)
+                    except Exception:
+                        parsed_nc = None
+                else:
+                    parsed_nc = nested_calls
+                if isinstance(parsed_nc, Mapping):
+                    calls_list = [dict(parsed_nc)]
+                    changed = True
+                elif isinstance(parsed_nc, (list, tuple)):
+                    calls_list = list(parsed_nc)
+                    changed = True
+            if not calls_list:
+                entry: dict[str, Any] = {}
+                if flat_name:
+                    entry["name"] = flat_name
+                if flat_args_raw is not None:
+                    entry["arguments"] = flat_args_raw
+                else:
+                    extra = {
+                        k: v
+                        for k, v in payload.items()
+                        if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls")
+                    }
+                    if extra:
+                        entry["arguments"] = extra
+                calls_list = [entry]
+                changed = True
         else:
             if not in_swarm:
                 return None
@@ -5096,8 +5157,10 @@ def _on_pre_tool_call(
         is_installed_plugin_prot = (is_write_tool and _is_installed_plugin_targets(write_targets)) or (
             is_shell and _is_installed_plugin_shell_tamper(cmd_str, shell_args, is_exec_code=is_exec_code)
         )
-        is_skill_prot = _is_skill_manage_protected(eff_tool, eff_u_args) or (
-            is_write_tool and _is_swarm_skill_write_targets(write_targets)
+        is_skill_prot = (
+            _is_skill_manage_protected(eff_tool, eff_u_args)
+            or (is_write_tool and _is_swarm_skill_write_targets(write_targets))
+            or (is_shell and _is_swarm_skill_shell_tamper(cmd_str, shell_args, is_exec_code=is_exec_code))
         )
 
         # 2b. Protect swarm_bus.db, installed plugin code & bundled swarm skills across Primary + workers.
@@ -5294,8 +5357,12 @@ def _on_pre_tool_call(
                     )
 
                 if targets and restricted_paths:
+                    cd_target = eff_cwd if eff_cwd != base_cwd else ""
                     for target in targets:
-                        if not any(_matches_allowed_target(target, pat, eff_cwd, project_root) for pat in eff.write_paths):
+                        if not any(
+                            _matches_allowed_target(target, pat, base_cwd, project_root, target_cwd=cd_target)
+                            for pat in eff.write_paths
+                        ):
                             return _block_pre_tool_call(
                                 session_id,
                                 coords,

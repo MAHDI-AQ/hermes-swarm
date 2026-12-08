@@ -1447,9 +1447,9 @@ check('v10 GraphTab renders 36-node dual concentric rings, is-dense pills, dep_e
   `rings=${ringCount} nodes=${nodeCount} depEdges=${depEdgeCount} clusters=${hexClusterCount}`
 )
 
-// 12. v11.0.0 Desktop ADE contract checks (pixel girl avatars, multi-color tapering chips,
+// 12. v11.0.0 Desktop ADE contract checks (pixel mascot avatars, multi-color tapering chips,
 //     chronological sticky-bottom Live Session & Board + lazy older, inline diffs, ws filters, honest workstream)
-const v11AvatarRoles = ['coordinator', 'coder', 'designer', 'breaker', 'verifier', 'secretary', 'chore', 'planner', 'analyst']
+const v11AvatarRoles = ['coordinator', 'coder', 'designer', 'breaker', 'verifier', 'researcher', 'secretary', 'chore', 'planner', 'analyst']
 const v11AvatarHtmls = v11AvatarRoles.map(role => ({
   role,
   html: renderToStaticMarkup(h(RoleAvatar, { role, size: 32, state: 'working', animated: true }))
@@ -1458,9 +1458,9 @@ const v11FgColors = new Set(v11AvatarHtmls.map(x => (x.html.match(/color:(rgb\([
 const v11ThinkAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'coder', size: 28, state: 'working', phase: 'thinking', animated: true }))
 const v11BlockedAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'breaker', size: 28, state: 'blocked', animated: true }))
 const v11DoneAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'verifier', size: 28, state: 'done', animated: false }))
-check('v11 RoleAvatar renders 24x24 crispEdges pixel mascot SVGs across 9+ roles with layered animations and static fallback',
+check('v11 RoleAvatar renders 32x32 crispEdges pixel mascot SVGs across 10+ roles with layered animations and static fallback',
   v11AvatarHtmls.every(x =>
-    x.html.includes('viewBox="0 0 24 24"') &&
+    x.html.includes('viewBox="0 0 32 32"') &&
     x.html.includes('shape-rendering="crispEdges"') &&
     x.html.includes('hsw-avatar-svg') &&
     x.html.includes('data-px-layer="desk-bg"') &&
