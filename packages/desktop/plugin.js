@@ -962,6 +962,20 @@ const isWorkingState = state => ['active', 'working'].includes(String(state || '
 
 const isCancelledState = state => ['cancelled', 'canceled', 'stopped', 'skipped'].includes(String(state || '').toLowerCase())
 
+const memberFinalStepState = m => {
+  if (!m || typeof m !== 'object') return ''
+  const explicit = String(m.final_step_state || '').trim().toLowerCase()
+  if (explicit) return explicit
+  const hist = Array.isArray(m.task_history) ? m.task_history : []
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const h = hist[i]
+    if (!h || typeof h !== 'object') continue
+    const st = String(h.status || h.state || '').trim().toLowerCase()
+    if (st) return st
+  }
+  return ''
+}
+
 const isSwarmCancelled = data => {
   if (!data || typeof data !== 'object') return false
   const st = data.status || {}
@@ -983,7 +997,9 @@ const isSwarmCancelled = data => {
 }
 
 const toneOf = m => {
-  if (isRetiredMember(m)) return 'muted'
+  if (isRetiredMember(m)) {
+    return isCancelledState(memberFinalStepState(m)) ? 'warn' : 'muted'
+  }
   const ds = String((m && m.display_state) || '').toLowerCase()
   if (ds && TONE[ds]) return TONE[ds]
   const s = String((m && (m.state || m.status)) || '').toLowerCase()
@@ -992,7 +1008,10 @@ const toneOf = m => {
 
 function StateDot({ m, state, className = '', title = '' }) {
   const effective = state || (m && (m.display_state || m.state || m.status)) || ''
-  const tone = TONE[String(effective).toLowerCase()] || 'muted'
+  const tone =
+    !state && isRetiredMember(m) && isCancelledState(memberFinalStepState(m))
+      ? 'warn'
+      : TONE[String(effective).toLowerCase()] || 'muted'
   if (tone === 'parked') {
     return jsx('span', {
       className: cn('hsw-dot-parked', className),
@@ -1118,7 +1137,7 @@ const stateWord = (t, m) => {
   const ds = String((m && m.display_state) || '').toLowerCase()
   const state = String((m && m.state) || '').toLowerCase()
   const status = String((m && m.status) || '').toLowerCase()
-  const finalStep = String((m && m.final_step_state) || '').toLowerCase()
+  const finalStep = memberFinalStepState(m)
   if (ds === 'cancelled' || ds === 'canceled' || state === 'cancelled' || state === 'canceled' || status === 'cancelled' || status === 'canceled') return t('state.cancelled')
   if (ds === 'stopped' || state === 'stopped' || status === 'stopped') return t('state.stopped')
   if (ds === 'skipped' || state === 'skipped' || status === 'skipped') return t('state.stopped')
@@ -5423,7 +5442,7 @@ function WorkstreamDetail({
 }
 
 function wsChipTone(mm) {
-  if (isRetiredMember(mm)) return 'retired'
+  if (isRetiredMember(mm)) return isCancelledState(memberFinalStepState(mm)) ? 'warn' : 'retired'
   const s = String((mm && (mm.display_state || mm.state)) || '').toLowerCase()
   if (s === 'working' || s === 'active') return 'working'
   if (s === 'review') return 'review'
