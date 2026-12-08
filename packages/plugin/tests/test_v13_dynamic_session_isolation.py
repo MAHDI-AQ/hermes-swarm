@@ -1357,7 +1357,7 @@ def test_v13_1_wave35_workspace_confinement_blind_patch_retired_coord_and_member
 
 
 def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env):
-    _, ws_dir, _ = v13_env
+    _, ws_dir, ctx = v13_env
 
     # 1. Zero duct-tape / project-specific strings across plugin skills, manifest, guidance, tools, loop_driver, bus, and desktop UI
     project_workaround_tokens = (
@@ -1450,17 +1450,114 @@ def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env)
     db_file = bus.db_path_for_owner(owner)
     conn = bus.connect(db_file)
     try:
-        msgs = conn.execute("SELECT id, kind, body, to_session FROM messages WHERE scope_id=? ORDER BY id ASC", (scope_id,)).fetchall()
+        msgs = conn.execute("SELECT id, kind, body, to_session, wake_exempt FROM messages WHERE scope_id=? ORDER BY id ASC", (scope_id,)).fetchall()
         assert len(msgs) == 1
         m = msgs[0]
-        assert m["kind"] == "info"
+        assert m["kind"] == "info" and int(m["wake_exempt"]) == 1
         assert str(m["body"]).startswith("Assigned @architect (architect) — Architecture Plan")
         assert "###" not in m["body"] and "Details on line 2" not in m["body"]
         assert len(m["body"]) <= 220
 
         # Launched child has zero spurious pending_wake=1 triggered by the dispatch post
-        arch_row = conn.execute("SELECT child_session, pending_wake FROM roster WHERE scope_id=? AND role_name='architect'", (scope_id,)).fetchone()
+        arch_row = conn.execute("SELECT child_session, subagent_id, pending_wake FROM roster WHERE scope_id=? AND role_name='architect'", (scope_id,)).fetchone()
         assert arch_row is not None and m["to_session"] == arch_row["child_session"]
         assert int(arch_row["pending_wake"] or 0) == 0
+        arch_sub_id = str(arch_row["subagent_id"] or "")
     finally:
         bus.close_pooled(db_file)
+
+    # Promote architect via subagent_start (real Hermes runtime flow), then verify Board & hive_inbox visibility + 0 unread_mentions_for / roster_park
+    arch_sess = "20261208_214000_arch"
+    ctx.hooks["subagent_start"](
+        parent_session_id=owner,
+        child_session_id=arch_sess,
+        child_subagent_id=arch_sub_id,
+        child_role="architect",
+        child_goal="Architecture Plan",
+    )
+    conn = bus.connect(db_file)
+    try:
+        pay, refused = board_state.payload_for(conn, swarm_ref=scope_id, viewer=owner)
+        assert refused is False and len(pay["messages"]) == 1 and "Assigned @architect" in pay["messages"][0]["body"]
+        ib = json.loads(tools.hive_inbox({"scope_id": scope_id}, session_id=arch_sess))
+        assert ib["ok"] is True and any("Assigned @architect" in x["body"] for x in ib["messages"])
+        assert bus.unread_mentions_for(conn, scope_id, arch_sess, after_seq=0, include_broadcast=False) == []
+        parked = bus.roster_park(conn, scope_id, arch_sess)
+        assert parked["parked"] is True and parked["unread_mentions"] == []
+    finally:
+        bus.close_pooled(db_file)
+
+    # 3. Full subagent_stop duplicate-wake check for @coordinator and submitted @coder + real hive_post wake_exempt=0 wake + migration
+    owner_w = "sess_v132_wake_check"
+    sc_w = "sw-v132-wake"
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": sc_w, "goal": f"Build inside {ws_dir}"}, session_id=owner_w))["ok"] is True
+    sp_coord = json.loads(tools.hive_spawn({"scope_id": sc_w, "name": "coordinator", "role": "coordinator", "brief": "Run Wave 1"}, session_id=owner_w))
+    assert sp_coord["ok"] is True and sp_coord["launched"] is True
+
+    db_w = bus.db_path_for_owner(owner_w)
+    conn_w = bus.connect(db_w)
+    try:
+        coord_sub = str(conn_w.execute("SELECT subagent_id FROM roster WHERE scope_id=? AND role_name='coordinator'", (sc_w,)).fetchone()[0])
+    finally:
+        bus.close_pooled(db_w)
+
+    coord_sess = "20261208_214000_dcoord"
+    ctx.hooks["subagent_start"](parent_session_id=owner_w, child_session_id=coord_sess, child_subagent_id=coord_sub, child_role="coordinator", child_goal="Run Wave 1")
+
+    sp_coder = json.loads(tools.hive_spawn({"scope_id": sc_w, "name": "coder", "role": "coder", "brief": "Implement disp.py cleanly", "paths": [str(ws_dir / "disp.py")]}, session_id=coord_sess))
+    assert sp_coder["ok"] is True and sp_coder["launched"] is True
+    conn_w = bus.connect(db_w)
+    try:
+        coder_sub = str(conn_w.execute("SELECT subagent_id FROM roster WHERE scope_id=? AND role_name='coder'", (sc_w,)).fetchone()[0])
+    finally:
+        bus.close_pooled(db_w)
+
+    coder_sess = "20261208_214000_dcoder"
+    ctx.hooks["subagent_start"](parent_session_id=coord_sess, child_session_id=coder_sess, child_subagent_id=coder_sub, child_role="coder", child_goal="Implement disp.py cleanly")
+
+    # Coder submits done without calling hive_inbox; both coordinator and coder end turn (subagent_stop) -> 0 spurious unread_tail_drain wakes
+    assert json.loads(tools.hive_submit({"scope_id": sc_w, "outcome": "done", "summary": "Implemented"}, session_id=coder_sess))["ok"] is True
+    disp_before = len(ctx.dispatched)
+    inj_before = len(ctx.injected)
+    ctx.hooks["subagent_stop"](parent_session_id=owner_w, child_session_id=coord_sess, child_subagent_id=coord_sub, status="completed")
+    ctx.hooks["subagent_stop"](parent_session_id=coord_sess, child_session_id=coder_sess, child_subagent_id=coder_sub, status="completed")
+    new_dispatches = ctx.dispatched[disp_before:]
+    new_injects = ctx.injected[inj_before:]
+    assert not any("Assigned @coordinator" in json.dumps(d) or "Assigned @coder" in json.dumps(d) for d in new_dispatches)
+    assert not any("Assigned @coordinator" in str(m) or "Assigned @coder" in str(m) for _, m in new_injects)
+
+    # Subsequent real hive_post(to="@coder") stores wake_exempt=0 and DOES wake @coder cleanly (advancing last_wake_seq / dispatching)
+    conn_w = bus.connect(db_w)
+    try:
+        post_real = json.loads(tools.hive_post({"scope_id": sc_w, "to": "@coder", "message": "Check edge case"}, session_id=coord_sess))
+        assert post_real["ok"] is True and post_real["woke"] == ["@coder"]
+        real_row = conn_w.execute("SELECT id, wake_exempt FROM messages WHERE scope_id=? AND body='Check edge case'", (sc_w,)).fetchone()
+        assert real_row is not None and int(real_row["wake_exempt"]) == 0
+        m_coder = bus.member_row(conn_w, sc_w, coder_sess)
+        assert m_coder is not None and int(m_coder.get("last_wake_seq") or 0) >= int(real_row["id"])
+
+        # Direct bus.post_msg(wake_target=True) on a parked session also surfaces in unread_mentions_for & roster_park
+        mid_direct = bus.post_msg(conn_w, sc_w, coord_sess, "coordinator", "steer", "Direct wake probe", to_session=coder_sess, wake_target=True)
+        unr = bus.unread_mentions_for(conn_w, sc_w, coder_sess, after_seq=0, include_broadcast=False)
+        assert [int(x["id"]) for x in unr] == [int(mid_direct)]
+        assert [int(x["id"]) for x in bus.roster_park(conn_w, sc_w, coder_sess)["unread_mentions"]] == [int(mid_direct)]
+    finally:
+        bus.close_pooled(db_w)
+
+    # Idempotent upgrade on an older DB missing messages.wake_exempt via bus.connect()
+    legacy_db = bus.swarm_bus_root() / "legacy_upgrade_test.db"
+    lconn = sqlite3.connect(str(legacy_db))
+    lconn.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT, sender_session TEXT, sender_name TEXT, "
+        "kind TEXT, to_session TEXT, body TEXT, meta_json TEXT, ts REAL)"
+    )
+    lconn.commit()
+    lconn.close()
+    upgraded = bus.connect(legacy_db)
+    try:
+        cols = {str(r[1]) for r in upgraded.execute("PRAGMA table_info(messages)").fetchall()}
+        assert "wake_exempt" in cols
+        upgraded2 = bus.connect(legacy_db)
+        assert upgraded2 is not None
+    finally:
+        bus.close_and_checkpoint(legacy_db)

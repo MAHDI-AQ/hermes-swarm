@@ -90,7 +90,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         board_seq INTEGER NOT NULL DEFAULT 0,
         attachments_json TEXT NOT NULL DEFAULT '[]', reply_to INTEGER NOT NULL DEFAULT 0,
         thread_id TEXT NOT NULL DEFAULT '', urgency TEXT NOT NULL DEFAULT 'normal',
-        pinned INTEGER NOT NULL DEFAULT 0
+        pinned INTEGER NOT NULL DEFAULT 0, wake_exempt INTEGER NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(scope_id, id)",
     "CREATE TABLE IF NOT EXISTS cursors (scope_id TEXT NOT NULL, child_session TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '*', last_read INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope_id, child_session, channel))",
@@ -194,6 +194,11 @@ _V11_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("watchdog_state_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("watchdog_muted", "INTEGER NOT NULL DEFAULT 0"),
         ("domain_profile", "TEXT NOT NULL DEFAULT 'auto'"),
+    ),
+}
+_V12_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "messages": (
+        ("wake_exempt", "INTEGER NOT NULL DEFAULT 0"),
     ),
 }
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
@@ -552,6 +557,13 @@ def ensure_v12_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
     ):
         conn.execute(stmt)
+    for table, specs in _V12_COLUMNS.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
 
 
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
