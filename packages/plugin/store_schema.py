@@ -13,7 +13,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         vision_anchor_json TEXT NOT NULL DEFAULT '{}', plan_json TEXT NOT NULL DEFAULT '{}',
         loop_spec_json TEXT NOT NULL DEFAULT '{}', max_members INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL DEFAULT 'open', created_ts REAL NOT NULL,
-        closed_ts REAL, closed_by TEXT, summary TEXT NOT NULL DEFAULT ''
+        closed_ts REAL, closed_by TEXT, summary TEXT NOT NULL DEFAULT '',
+        watchdog_state_json TEXT NOT NULL DEFAULT '{}', watchdog_muted INTEGER NOT NULL DEFAULT 0,
+        domain_profile TEXT NOT NULL DEFAULT 'auto'
     )""",
     "CREATE INDEX IF NOT EXISTS idx_scopes_root ON scopes(root_swarm_id, parent_scope_id)",
     "CREATE INDEX IF NOT EXISTS idx_scopes_owner ON scopes(owner_session, created_ts)",
@@ -122,6 +124,13 @@ _V10_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("uri", "TEXT NOT NULL DEFAULT ''"),
         ("message_id", "INTEGER NOT NULL DEFAULT 0"),
         ("version", "INTEGER NOT NULL DEFAULT 1"),
+    ),
+}
+_V11_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "scopes": (
+        ("watchdog_state_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("watchdog_muted", "INTEGER NOT NULL DEFAULT 0"),
+        ("domain_profile", "TEXT NOT NULL DEFAULT 'auto'"),
     ),
 }
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
@@ -412,6 +421,18 @@ def ensure_v10_columns(conn: sqlite3.Connection) -> None:
             conn.execute(stmt)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_steps_race ON steps(scope_id, race_group, status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(scope_id, thread_id, pinned, id)")
+    ensure_v11_columns(conn)
+
+
+def ensure_v11_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add v11.0 persistent watchdog state and domain_profile columns on scopes."""
+    for table, specs in _V11_COLUMNS.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
 
 
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:

@@ -30,6 +30,7 @@ EVENT_HUB_MODULE_KEY = "hermes_swarm_event_hub_for_api"
 
 API_VERSION = 3
 FEED_LIMIT = 600
+BOARD_PAGE_LIMIT = 100
 STALL_AFTER_SECONDS = 900
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
@@ -595,10 +596,12 @@ def resolve_room(conn: Any, swarm_ref: str = "", viewer: str = "") -> str | None
 
 def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     """Composite mutation watermark across scopes, steps, messages, artifacts, claims, roster."""
+    scope_cols_h = _table_columns(conn, "scopes")
+    wd_col = "COALESCE(watchdog_muted,0)" if "watchdog_muted" in scope_cols_h else "0"
     scope_rows = conn.execute(
-        "SELECT scope_id, state, COALESCE(closed_ts,0), COALESCE(plan_json,''), "
-        "COALESCE(summary,''), COALESCE(vision_anchor_json,'') "
-        "FROM scopes WHERE root_swarm_id=? ORDER BY scope_id ASC",
+        f"SELECT scope_id, state, COALESCE(closed_ts,0), COALESCE(plan_json,''), "
+        f"COALESCE(summary,''), COALESCE(vision_anchor_json,''), {wd_col} "
+        f"FROM scopes WHERE root_swarm_id=? ORDER BY scope_id ASC",
         (root_swarm_id,),
     ).fetchall()
     if not scope_rows:
@@ -609,7 +612,7 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     h = hashlib.sha256()
 
     for r in scope_rows:
-        h.update(f"sc:{r[0]}:{r[1]}:{r[2]}:{len(str(r[3]))}:{len(str(r[4]))}:{len(str(r[5]))}|".encode("utf-8"))
+        h.update(f"sc:{r[0]}:{r[1]}:{r[2]}:{len(str(r[3]))}:{len(str(r[4]))}:{len(str(r[5]))}:{r[6]}|".encode("utf-8"))
 
     msg_cols = _table_columns(conn, "messages")
     if "resolved_ts" in msg_cols:
@@ -678,7 +681,26 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
 
 _RAW_ID_RE = re.compile(r"^(?:[0-9a-f]{6,16}|\d+_[0-9a-f]{6})$", re.IGNORECASE)
 _MENTION_RE = re.compile(r"@([a-zA-Z0-9][a-zA-Z0-9_.-]{1,48})")
-_AVATAR_ROLES = frozenset({"coordinator", "lead", "briefer", "coder", "documenter", "verifier", "refinery"})
+_AVATAR_ROLES = frozenset({
+    "coordinator",
+    "lead",
+    "architect",
+    "strategist",
+    "planner",
+    "analyst",
+    "secretary",
+    "chore",
+    "librarian",
+    "researcher",
+    "briefer",
+    "designer",
+    "breaker",
+    "auditor",
+    "verifier",
+    "documenter",
+    "refinery",
+    "coder",
+})
 
 
 _COORDINATOR_ROLE_ALIASES = frozenset({"coordinator", "lead", "cto", "manager", "supervisor", "orchestrator", "parent", "sub-coordinator"})
@@ -699,6 +721,9 @@ def _is_coordinator_role(profile: str) -> bool:
 
 
 def _normalize_avatar_role(profile: str, role_name: str = "") -> str:
+    p_raw = str(profile or "").strip().lower()
+    if p_raw in ("primary", "owner", "authority"):
+        return "coordinator"
     pmod = _policies_module()
     fn = getattr(pmod, "normalize_avatar_role", None) if pmod is not None else None
     if callable(fn):
@@ -706,28 +731,69 @@ def _normalize_avatar_role(profile: str, role_name: str = "") -> str:
             return str(fn(role_name=role_name, role_profile=profile))
         except Exception:
             pass
-    p = str(profile or "").strip().lower()
-    if p in _AVATAR_ROLES:
-        return p
-    if p in ("cto", "orchestrator", "primary"):
+    if p_raw in _AVATAR_ROLES:
+        return p_raw
+    if p_raw in ("orchestrator", "manager", "parent"):
         return "coordinator"
-    if p == "breaker":
-        return "verifier"
-    if p in ("manager", "supervisor"):
+    if p_raw in ("supervisor", "sub-coordinator"):
         return "lead"
-    if p in ("librarian", "researcher", "architect", "strategist", "analyst", "planner", "scout", "explorer"):
-        return "briefer"
-    rn = str(role_name or "").strip().lower()
-    if "brief" in rn or "architect" in rn:
-        return "briefer"
-    if "verif" in rn or "review" in rn or "audit" in rn or "break" in rn:
-        return "verifier"
-    if "doc" in rn or "readme" in rn:
+    if p_raw in ("fuzzer", "red-team", "redteam", "adversarial"):
+        return "breaker"
+    if p_raw in ("scout", "explorer", "reader", "inspector", "forensics"):
+        return "researcher"
+    if p_raw in ("curator",):
+        return "librarian"
+    if p_raw in ("analytics", "data", "metrics"):
+        return "analyst"
+    if p_raw in ("roadmap", "pm"):
+        return "planner"
+    if p_raw in ("scribe", "minutes"):
+        return "secretary"
+    if p_raw in ("janitor", "hygiene", "cleanup", "steward"):
+        return "chore"
+    if p_raw in ("ui", "ux", "visual", "visual-designer"):
+        return "designer"
+    if p_raw in ("docs", "writer", "technical-writer"):
         return "documenter"
-    if "refin" in rn or "merg" in rn:
+    if p_raw in ("judge", "reviewer", "tester", "qa"):
+        return "verifier"
+    if p_raw in ("integrator", "merger"):
         return "refinery"
-    if "coord" in rn:
+    rn = str(role_name or "").strip().lower()
+    if "coord" in rn or "orchestr" in rn or "manager" in rn:
         return "coordinator"
+    if "lead" in rn or "supervis" in rn:
+        return "lead"
+    if "arch" in rn:
+        return "architect"
+    if "strat" in rn:
+        return "strategist"
+    if "plan" in rn or "roadmap" in rn or re.search(r"\bpm\b", rn):
+        return "planner"
+    if "analy" in rn or "metric" in rn or "data" in rn:
+        return "analyst"
+    if "secretar" in rn or "scribe" in rn or "minute" in rn:
+        return "secretary"
+    if "chore" in rn or "janit" in rn or "hygien" in rn or "clean" in rn or "steward" in rn:
+        return "chore"
+    if "librar" in rn or "obsidian" in rn or "vault" in rn or "knowledge" in rn:
+        return "librarian"
+    if "research" in rn or "scout" in rn or "explor" in rn:
+        return "researcher"
+    if "brief" in rn:
+        return "briefer"
+    if "design" in rn or "visual" in rn or "ui" in rn or "ux" in rn or "css" in rn:
+        return "designer"
+    if "break" in rn or "fuzz" in rn or "red-team" in rn or "redteam" in rn or "adversar" in rn:
+        return "breaker"
+    if "audit" in rn:
+        return "auditor"
+    if "verif" in rn or "review" in rn or "test" in rn or "qa" in rn:
+        return "verifier"
+    if "doc" in rn or "readme" in rn or "writ" in rn:
+        return "documenter"
+    if "refin" in rn or "merg" in rn or "integrat" in rn:
+        return "refinery"
     return "coder"
 
 
@@ -971,16 +1037,30 @@ def _session_models_from_state_db(sessions: set[str]) -> dict[str, str]:
     return models_out
 
 
-_WS_VERIF_RE = re.compile(r"\b(verify|verifier|verif|audit|auditor|review|reviewer|test|tests|testing|smoke|qa|e2e|conformance)\b", re.IGNORECASE)
-_WS_DOCS_RE = re.compile(r"\b(readme|doc|docs|documenter|changelog|guide|documentation|obsidian|vault|knowledge|notes|scribe|librarian)\b", re.IGNORECASE)
-_WS_RESEARCH_RE = re.compile(r"\b(brief|briefer|architect|architecture|strateg|plan|planning|planner|scout|research|researcher|explor|analy|roadmap)\b", re.IGNORECASE)
-_WS_UI_RE = re.compile(r"\b(render|renderer|canvas|visual|visuals|ui|ux|hud|css|html|frontend|desktop|view|component|designer|design|layout|theme)\b", re.IGNORECASE)
-_WS_INTEGRATION_RE = re.compile(r"\b(wiring|glue|api|hook|hooks|integration|integrat|network|bridge|cli|command|commands|terminal|shell|ops|deploy|ci|cd|mcp|plugin|route|router|ws|websocket|refinery|release|audio)\b", re.IGNORECASE)
+_WS_VERIF_RE = re.compile(r"\b(verify|verifier|verif|audit|auditor|review|reviewer|test|tests|testing|smoke|qa|e2e|conformance|breaker|fuzzer|red-?team)\b", re.IGNORECASE)
+_WS_DOCS_RE = re.compile(r"\b(readme|doc|docs|documenter|changelog|guide|documentation|obsidian|vault|knowledge|notes|scribe|librarian|writing|writer|secretary|minutes)\b", re.IGNORECASE)
+_WS_RESEARCH_RE = re.compile(r"\b(brief|briefer|architect|architecture|strateg|plan|planning|planner|scout|research|researcher|explor|analy|analysis|analyst|roadmap|spec|specs)\b", re.IGNORECASE)
+_WS_UI_RE = re.compile(r"\b(render|renderer|canvas|visual|visuals|ui|ux|hud|css|html|frontend|desktop|view|component|designer|design|layout|theme|graphic|media)\b", re.IGNORECASE)
+_WS_INTEGRATION_RE = re.compile(r"\b(wiring|glue|api|hook|hooks|integration|integrat|network|bridge|cli|command|commands|terminal|shell|ops|operations|deploy|ci|cd|mcp|plugin|route|router|ws|websocket|refinery|release|audio|chore|hygiene|cleanup|steward|janitor)\b", re.IGNORECASE)
 _WS_CORE_RE = re.compile(r"\b(sim|physics|engine|core|logic|storage|store|db|sqlite|schema|model|state|backend|domain|service|worker|bus|policy|policies)\b", re.IGNORECASE)
 
 _CANONICAL_WORKSTREAMS: dict[str, tuple[str, str]] = {
     "research": ("research", "Research & Planning"),
+    "spec": ("research", "Research & Planning"),
+    "specs": ("research", "Research & Planning"),
+    "discovery": ("research", "Research & Planning"),
+    "exploration": ("research", "Research & Planning"),
+    "scout": ("research", "Research & Planning"),
     "planning": ("research", "Research & Planning"),
+    "planner": ("research", "Research & Planning"),
+    "strategy": ("research", "Research & Planning"),
+    "strategist": ("research", "Research & Planning"),
+    "roadmap": ("research", "Research & Planning"),
+    "analysis": ("research", "Research & Planning"),
+    "analyst": ("research", "Research & Planning"),
+    "analytics": ("research", "Research & Planning"),
+    "data": ("research", "Research & Planning"),
+    "metrics": ("research", "Research & Planning"),
     "architecture": ("research", "Research & Planning"),
     "briefing": ("research", "Research & Planning"),
     "research & planning": ("research", "Research & Planning"),
@@ -995,22 +1075,60 @@ _CANONICAL_WORKSTREAMS: dict[str, tuple[str, str]] = {
     "ux": ("ui", "UI & Design"),
     "frontend": ("ui", "UI & Design"),
     "rendering": ("ui", "UI & Design"),
+    "visual": ("ui", "UI & Design"),
+    "visuals": ("ui", "UI & Design"),
+    "media": ("ui", "UI & Design"),
+    "graphics": ("ui", "UI & Design"),
+    "layout": ("ui", "UI & Design"),
+    "theme": ("ui", "UI & Design"),
+    "creative": ("ui", "UI & Design"),
     "ui & design": ("ui", "UI & Design"),
     "docs": ("docs", "Docs & Knowledge"),
     "documentation": ("docs", "Docs & Knowledge"),
     "knowledge": ("docs", "Docs & Knowledge"),
     "obsidian": ("docs", "Docs & Knowledge"),
+    "writing": ("docs", "Docs & Knowledge"),
+    "writer": ("docs", "Docs & Knowledge"),
+    "content": ("docs", "Docs & Knowledge"),
+    "copy": ("docs", "Docs & Knowledge"),
+    "secretary": ("docs", "Docs & Knowledge"),
+    "scribe": ("docs", "Docs & Knowledge"),
+    "minutes": ("docs", "Docs & Knowledge"),
+    "notes": ("docs", "Docs & Knowledge"),
+    "report": ("docs", "Docs & Knowledge"),
     "docs & knowledge": ("docs", "Docs & Knowledge"),
     "verification": ("verification", "Verification & QA"),
     "qa": ("verification", "Verification & QA"),
+    "test": ("verification", "Verification & QA"),
+    "tests": ("verification", "Verification & QA"),
     "testing": ("verification", "Verification & QA"),
     "audit": ("verification", "Verification & QA"),
     "review": ("verification", "Verification & QA"),
+    "verifier": ("verification", "Verification & QA"),
+    "breaker": ("verification", "Verification & QA"),
+    "fuzzer": ("verification", "Verification & QA"),
+    "red-team": ("verification", "Verification & QA"),
+    "redteam": ("verification", "Verification & QA"),
+    "adversarial": ("verification", "Verification & QA"),
+    "e2e": ("verification", "Verification & QA"),
+    "smoke": ("verification", "Verification & QA"),
+    "conformance": ("verification", "Verification & QA"),
     "verification & qa": ("verification", "Verification & QA"),
     "integration": ("integration", "Integration & Ops"),
     "ops": ("integration", "Integration & Ops"),
+    "operations": ("integration", "Integration & Ops"),
+    "chore": ("integration", "Integration & Ops"),
+    "chores": ("integration", "Integration & Ops"),
+    "cleanup": ("integration", "Integration & Ops"),
+    "hygiene": ("integration", "Integration & Ops"),
+    "maintenance": ("integration", "Integration & Ops"),
+    "steward": ("integration", "Integration & Ops"),
+    "janitor": ("integration", "Integration & Ops"),
     "cli": ("integration", "Integration & Ops"),
     "api": ("integration", "Integration & Ops"),
+    "delivery": ("integration", "Integration & Ops"),
+    "deploy": ("integration", "Integration & Ops"),
+    "release": ("integration", "Integration & Ops"),
     "integration & ops": ("integration", "Integration & Ops"),
 }
 
@@ -1023,6 +1141,19 @@ def _normalize_explicit_workstream(tag: str) -> tuple[str, str]:
     if hit:
         return hit
     slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "custom"
+    hit_slug = _CANONICAL_WORKSTREAMS.get(slug)
+    if hit_slug:
+        return hit_slug
+    if slug.startswith(("qa-", "test-", "tests-", "verify-", "verif-", "audit-", "break-", "fuzz-")):
+        return "verification", "Verification & QA"
+    if slug.startswith(("visual-", "ui-", "ux-", "design-")):
+        return "ui", "UI & Design"
+    if slug.startswith(("spec-", "plan-", "research-", "analy-")):
+        return "research", "Research & Planning"
+    if slug.startswith(("doc-", "docs-", "writ-", "secr-")):
+        return "docs", "Docs & Knowledge"
+    if slug.startswith(("ops-", "operation-", "chore-", "integrat-")):
+        return "integration", "Integration & Ops"
     return slug, raw
 
 
@@ -1065,15 +1196,15 @@ def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
     goal = _strip_project_boilerplate(str(step.get("goal") or ""))
 
     # 2. Explicit specialized role_profile and step name BEFORE scanning goal prose
-    if prof in ("verifier", "auditor"):
+    if prof in ("verifier", "auditor", "breaker"):
         return "verification", "Verification & QA"
-    if prof in ("documenter", "librarian"):
+    if prof in ("documenter", "librarian", "secretary"):
         return "docs", "Docs & Knowledge"
     if prof == "designer":
         return "ui", "UI & Design"
-    if prof in ("briefer", "architect", "strategist", "researcher"):
+    if prof in ("briefer", "architect", "strategist", "researcher", "planner", "analyst"):
         return "research", "Research & Planning"
-    if prof == "refinery":
+    if prof in ("refinery", "chore"):
         return "integration", "Integration & Ops"
 
     hit = _match_workstream_text(name)
@@ -1089,7 +1220,19 @@ def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
     return "other", "Other"
 
 
+def _step_is_superseded(step: dict[str, Any]) -> bool:
+    if step.get("superseded"):
+        return True
+    wp = step.get("work_packet")
+    if not isinstance(wp, dict):
+        raw_wp = step.get("work_packet_json")
+        wp = _json_load(raw_wp, {}) if raw_wp else {}
+    return bool(isinstance(wp, dict) and wp.get("superseded_by"))
+
+
 def _step_is_frozen(step: dict[str, Any]) -> bool:
+    if _step_is_superseded(step):
+        return False
     esc = step.get("escalation")
     if esc is None and step.get("escalation_json"):
         esc = _json_load(step.get("escalation_json"), None)
@@ -1101,21 +1244,69 @@ def _step_is_frozen(step: dict[str, Any]) -> bool:
     return False
 
 
-def _aggregate_ws_state(ws_steps: list[dict[str, Any]]) -> str:
-    if not ws_steps:
-        return "queued"
-    mapped = [_step_to_overview_state(s) for s in ws_steps]
-    if "blocked" in mapped:
-        return "blocked"
+def _summarize_ws_state(
+    ws_steps: list[dict[str, Any]],
+    ws_members: list[dict[str, Any]] | None = None,
+) -> tuple[str, bool, int]:
+    """Compute honest live-first ``(state, has_issues, issue_count)`` for one workstream."""
+    live_mems = [
+        m for m in (ws_members or ())
+        if isinstance(m, dict) and str(m.get("group") or "") != "retired"
+    ]
+    has_active_member = any(str(m.get("state") or "").lower() in ("active", "spawning") for m in live_mems)
+    has_waiting_member = any(str(m.get("state") or "").lower() in ("waiting", "idle", "sleeping") for m in live_mems)
+
+    live_steps = [s for s in (ws_steps or ()) if not _step_is_superseded(s)]
+    issue_step_assignees: set[str] = set()
+    issue_step_cnt = 0
+    truly_blocked = False
+    for s in live_steps:
+        raw_st = str(s.get("status") or "pending").lower()
+        is_froz = _step_is_frozen(s)
+        if raw_st in ("failed", "blocked") or is_froz:
+            issue_step_cnt += 1
+            asg = str(s.get("assignee") or s.get("child_session") or "")
+            if asg:
+                issue_step_assignees.add(asg)
+            att = int(s.get("attempt") or 1)
+            max_att = int(s.get("max_attempts") or 2)
+            if raw_st == "blocked" or is_froz or att >= max_att:
+                truly_blocked = True
+
+    extra_err_mems = sum(
+        1
+        for m in live_mems
+        if (str(m.get("state") or "").lower() == "error" or str(m.get("display_state") or "") == "waiting_escalation")
+        and str(m.get("session") or "") not in issue_step_assignees
+    )
+    issue_count = issue_step_cnt + extra_err_mems
+    has_issues = issue_count > 0
+
+    if not ws_steps and not live_mems:
+        return "queued", False, 0
+
+    mapped = [_step_to_overview_state(s) for s in live_steps]
+    any_step_raw_active = any(str(s.get("status") or "").lower() == "active" for s in live_steps)
+
+    # Honest live-first precedence: active > review > blocked > waiting > done > queued
+    if has_active_member or "active" in mapped or (ws_members is not None and any_step_raw_active):
+        return "active", has_issues, issue_count
     if "review" in mapped:
-        return "review"
-    if "active" in mapped:
-        return "active"
-    if "waiting" in mapped:
-        return "waiting"
-    if all(st == "done" for st in mapped):
-        return "done"
-    return "queued"
+        return "review", has_issues, issue_count
+    if truly_blocked or "blocked" in mapped or extra_err_mems > 0:
+        return "blocked", has_issues, issue_count
+    if "waiting" in mapped or has_waiting_member:
+        return "waiting", has_issues, issue_count
+    if not live_steps or all(st == "done" for st in mapped):
+        return "done", has_issues, issue_count
+    return "queued", has_issues, issue_count
+
+
+def _aggregate_ws_state(
+    ws_steps: list[dict[str, Any]],
+    ws_members: list[dict[str, Any]] | None = None,
+) -> str:
+    return _summarize_ws_state(ws_steps, ws_members)[0]
 
 
 def _scope_cost_map(conn: Any, scope_rows: list[dict[str, Any]]) -> dict[str, float]:
@@ -1186,11 +1377,24 @@ def _scope_cost_map(conn: Any, scope_rows: list[dict[str, Any]]) -> dict[str, fl
 
 
 def _step_to_overview_state(step: dict[str, Any], has_evidence: bool = False) -> str:
+    if _step_is_superseded(step):
+        return "done"
     raw = str(step.get("status") or "pending").lower()
     if raw in ("done", "skipped"):
         return "done"
-    if raw in ("failed", "blocked") or _step_is_frozen(step):
+    if raw == "blocked" or _step_is_frozen(step):
         return "blocked"
+    if raw == "failed":
+        att = int(step.get("attempt") or 1)
+        max_att = int(step.get("max_attempts") or 2)
+        if att >= max_att:
+            return "blocked"
+        esc = step.get("escalation")
+        if esc is None and step.get("escalation_json"):
+            esc = _json_load(step.get("escalation_json"), None)
+        if isinstance(esc, dict) and str(esc.get("state") or "").lower() == "open" and str(esc.get("audience") or "").lower() == "human":
+            return "blocked"
+        return "waiting"
     if raw == "waiting":
         esc = step.get("escalation")
         if esc is None and step.get("escalation_json"):
@@ -1239,15 +1443,20 @@ def state_payload(
     root_swarm_id: str,
     viewer: str = "",
     scope_id: str = "",
-    feed_limit: int = FEED_LIMIT,
+    feed_limit: int = BOARD_PAGE_LIMIT,
+    board_before: int = 0,
+    board_limit: int = 0,
 ) -> dict:
     """Everything the v7.0 board renders for ``root_swarm_id`` and ``active_scope``."""
     now = time.time()
+    scope_cols = _table_columns(conn, "scopes")
+    wd_muted_col = "watchdog_muted" if "watchdog_muted" in scope_cols else "0 AS watchdog_muted"
+    dom_prof_col = "domain_profile" if "domain_profile" in scope_cols else "'auto' AS domain_profile"
     scope_sql_rows = conn.execute(
-        "SELECT scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, "
-        "depth, owner_session, tier, vision_anchor_json, plan_json, loop_spec_json, "
-        "max_members, state, created_ts, closed_ts, closed_by, summary "
-        "FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC, scope_id ASC",
+        f"SELECT scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, "
+        f"depth, owner_session, tier, vision_anchor_json, plan_json, loop_spec_json, "
+        f"max_members, state, created_ts, closed_ts, closed_by, summary, {wd_muted_col}, {dom_prof_col} "
+        f"FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC, scope_id ASC",
         (root_swarm_id,),
     ).fetchall()
     if not scope_sql_rows:
@@ -1256,7 +1465,7 @@ def state_payload(
     all_scope_ids = [str(r["scope_id"]) for r in scope_sql_rows]
     marks = ",".join("?" * len(all_scope_ids))
 
-    # Fetch all steps across the root tree once for sub-progress + tree labels
+    # Fetch all steps across the root tree once for sub-progress + tree labels + supersession resolution
     step_cols = _table_columns(conn, "steps")
     rg_col = "race_group" if "race_group" in step_cols else "'' AS race_group"
     all_steps_rows = conn.execute(
@@ -1270,12 +1479,44 @@ def state_payload(
     steps_by_scope: dict[str, list[dict[str, Any]]] = {sid: [] for sid in all_scope_ids}
     step_by_id: dict[int, dict[str, Any]] = {}
     step_names_by_id: dict[int, str] = {}
+    all_steps_dicts: list[dict[str, Any]] = []
     for sr in all_steps_rows:
         d = dict(sr)
+        wp = _json_load(d.get("work_packet_json"), {})
+        d["work_packet"] = wp if isinstance(wp, dict) else {}
+        all_steps_dicts.append(d)
         steps_by_scope.setdefault(str(d["scope_id"]), []).append(d)
         sid_int = int(d["step_id"])
         step_by_id[sid_int] = d
         step_names_by_id[sid_int] = str(d.get("name") or f"step-{sid_int}")
+
+    # Resolve explicit + pre-v11 historical lane supersession so older failed/blocked steps never lock active/completed workstreams
+    non_failed_by_scope: dict[str, list[dict[str, Any]]] = {}
+    for d in all_steps_dicts:
+        if str(d.get("status") or "").lower() in ("pending", "active", "waiting", "done"):
+            non_failed_by_scope.setdefault(str(d["scope_id"]), []).append(d)
+    for d in all_steps_dicts:
+        sup_id = int(d["work_packet"].get("superseded_by") or 0)
+        if not sup_id and str(d.get("status") or "").lower() in ("failed", "blocked"):
+            sid_int = int(d["step_id"])
+            sc_id = str(d["scope_id"])
+            d_lk = str(d.get("lane_key") or "").strip().lower()
+            d_cs = str(d.get("child_session") or "").strip()
+            d_nm = str(d.get("name") or "").strip().lower()
+            d_rp = str(d.get("role_profile") or "").strip().lower()
+            for cand in non_failed_by_scope.get(sc_id, ()):
+                c_id = int(cand["step_id"])
+                if c_id <= sid_int:
+                    continue
+                c_lk = str(cand.get("lane_key") or "").strip().lower()
+                c_cs = str(cand.get("child_session") or "").strip()
+                c_nm = str(cand.get("name") or "").strip().lower()
+                c_rp = str(cand.get("role_profile") or "").strip().lower()
+                if (d_lk and c_lk == d_lk) or (d_cs and c_cs == d_cs and d_nm == c_nm) or (d_nm and c_nm == d_nm and d_rp == c_rp):
+                    sup_id = c_id
+                    break
+        d["superseded"] = sup_id > 0
+        d["superseded_by"] = sup_id if sup_id > 0 else None
 
     raw_scopes: list[dict[str, Any]] = []
     scope_map: dict[str, dict[str, Any]] = {}
@@ -1366,6 +1607,8 @@ def state_payload(
                 "closed_ts": sc.get("closed_ts"),
                 "closed_by": sc.get("closed_by"),
                 "summary": sc.get("summary") or "",
+                "watchdog_muted": bool(sc.get("watchdog_muted")),
+                "domain_profile": str(sc.get("domain_profile") or "auto"),
                 "attempt": int(parent_step["attempt"]) if parent_step else 1,
                 "max_attempts": int(parent_step["max_attempts"]) if parent_step else int((sc["loop_spec"] or {}).get("max_attempts") or 1),
                 "cost_usd": _subtree_cost(sid),
@@ -1378,10 +1621,10 @@ def state_payload(
                 "artifact_count": artifact_counts_by_scope.get(sid, 0),
                 "step_counts": {
                     "total": len(sc_steps),
-                    "done": sum(1 for x in sc_steps if x["status"] in ("done", "skipped")),
+                    "done": sum(1 for x in sc_steps if x["status"] in ("done", "skipped") or x.get("superseded")),
                     "active": sum(1 for x in sc_steps if x["status"] == "active"),
                     "waiting": sum(1 for x in sc_steps if x["status"] == "waiting"),
-                    "failed": sum(1 for x in sc_steps if x["status"] in ("failed", "blocked")),
+                    "failed": sum(1 for x in sc_steps if x["status"] in ("failed", "blocked") and not x.get("superseded")),
                 },
             }
         )
@@ -1446,6 +1689,8 @@ def state_payload(
         "closed_ts": active_row.get("closed_ts"),
         "closed_by": active_row.get("closed_by"),
         "summary": active_row.get("summary") or "",
+        "watchdog_muted": bool(active_row.get("watchdog_muted")),
+        "domain_profile": str(active_row.get("domain_profile") or "auto"),
         "cost_usd": _subtree_cost(str(root_scope["scope_id"]) if is_all_scopes else active_scope_id),
         "breadcrumbs": breadcrumbs,
     }
@@ -1650,7 +1895,7 @@ def state_payload(
         cursor_max_by_session[str(crow[0])] = int(crow[1] or 0)
 
     active_steps_raw = (
-        [dict(sr) for sr in all_steps_rows]
+        list(all_steps_dicts)
         if is_all_scopes
         else steps_by_scope.get(active_scope_id, [])
     )
@@ -1664,19 +1909,24 @@ def state_payload(
         if cs:
             member_steps_map.setdefault(cs, []).append(st)
 
+    def _member_step_rank(s: dict[str, Any]) -> tuple[int, int]:
+        st_raw = str(s.get("status") or "").lower()
+        if st_raw == "active":
+            tier = 0
+        elif st_raw == "waiting":
+            tier = 1
+        elif _step_is_superseded(s) or st_raw == "skipped":
+            tier = 4
+        elif st_raw == "pending":
+            tier = 3
+        else:
+            # Compare done vs non-superseded failed/blocked strictly by newest step_id
+            tier = 2
+        return (tier, -int(s.get("step_id") or 0))
+
     for cs, m_steps in member_steps_map.items():
-        # Prioritize active > waiting > failed > newest step for multi-wave objective/state
-        ranked = sorted(
-            m_steps,
-            key=lambda s: (
-                0 if str(s.get("status") or "") == "active" else (
-                    1 if str(s.get("status") or "") == "waiting" else (
-                        2 if str(s.get("status") or "") in ("failed", "blocked") else 3
-                    )
-                ),
-                -int(s.get("step_id") or 0),
-            ),
-        )
+        # Prioritize active > waiting > newest non-superseded done/failed > pending > skipped/superseded
+        ranked = sorted(m_steps, key=_member_step_rank)
         top_st = ranked[0]
         wp = _json_load(top_st.get("work_packet_json"), {})
         if isinstance(wp, dict):
@@ -1730,7 +1980,7 @@ def state_payload(
         )
         m_steps = member_steps_map.get(sid, [])
         tasks_total = len(m_steps)
-        tasks_done = sum(1 for x in m_steps if str(x.get("status") or "") in ("done", "skipped"))
+        tasks_done = sum(1 for x in m_steps if str(x.get("status") or "") in ("done", "skipped") or x.get("superseded"))
         wake_count = int(d.get("wake_count") or 0)
         turns_count = max(wake_count + (1 if d.get("started_ts") else 0), tasks_done)
         task_history = [
@@ -1743,14 +1993,13 @@ def state_payload(
             for x in sorted(m_steps, key=lambda s: int(s.get("step_id") or 0), reverse=True)[:8]
         ]
         active_task: dict[str, Any] | None = None
-        for x in sorted(
-            m_steps,
-            key=lambda s: (
-                0 if str(s.get("status") or "") == "active" else (1 if str(s.get("status") or "") == "waiting" else 2),
-                -int(s.get("step_id") or 0),
-            ),
-        ):
-            if str(x.get("status") or "") in ("active", "waiting", "failed", "blocked"):
+        for x in sorted(m_steps, key=_member_step_rank):
+            if _step_is_superseded(x):
+                continue
+            st_x = str(x.get("status") or "").lower()
+            if st_x == "done":
+                break
+            if st_x in ("active", "waiting", "failed", "blocked"):
                 x_wp = _json_load(x.get("work_packet_json"), {})
                 x_obj = str(x_wp.get("objective") or x_wp.get("brief") or "") if isinstance(x_wp, dict) else ""
                 active_task = {
@@ -2015,17 +2264,17 @@ def state_payload(
         if child_sc is not None:
             cs_id = str(child_sc["scope_id"])
             cs_steps = steps_by_scope.get(cs_id, [])
-            cs_done = sum(1 for x in cs_steps if x["status"] in ("done", "skipped"))
+            cs_done = sum(1 for x in cs_steps if x["status"] in ("done", "skipped") or x.get("superseded"))
             cs_total = len(cs_steps)
             cs_attempt = int(st.get("attempt") or 1)
             cs_max = int(st.get("max_attempts") or 2)
             parent_closed = bool(st_scope.get("state") == "closed" or st_scope.get("closed_ts") is not None)
             child_closed = bool(child_sc.get("state") == "closed" or child_sc.get("closed_ts") is not None)
-            step_terminal = str(st.get("status") or "") in ("done", "skipped")
+            step_terminal = str(st.get("status") or "") in ("done", "skipped") or bool(st.get("superseded"))
             cs_frozen = False if (parent_closed or child_closed or step_terminal) else bool(
                 (st["status"] in ("waiting", "failed", "blocked") and cs_attempt >= cs_max)
                 or any(
-                    x["status"] in ("waiting", "failed", "blocked") and int(x.get("attempt") or 1) >= int(x.get("max_attempts") or 2)
+                    x["status"] in ("waiting", "failed", "blocked") and not x.get("superseded") and int(x.get("attempt") or 1) >= int(x.get("max_attempts") or 2)
                     for x in cs_steps
                 )
                 or (isinstance(esc, dict) and esc.get("frozen"))
@@ -2039,13 +2288,15 @@ def state_payload(
                 "cost_usd": _subtree_cost(cs_id),
             }
             for x in cs_steps:
-                x_wp = _json_load(x.get("work_packet_json"), {})
+                x_wp = x.get("work_packet") if isinstance(x.get("work_packet"), dict) else _json_load(x.get("work_packet_json"), {})
                 sub_steps.append(
                     {
                         "id": int(x["step_id"]),
                         "name": str(x.get("name") or ""),
                         "role_profile": str(x.get("role_profile") or ""),
                         "status": str(x.get("status") or "pending"),
+                        "superseded": bool(x.get("superseded")),
+                        "superseded_by": x.get("superseded_by"),
                         "attempt": int(x.get("attempt") or 1),
                         "max_attempts": int(x.get("max_attempts") or 2),
                         "goal": str(x_wp.get("objective") or x_wp.get("brief") or "") if isinstance(x_wp, dict) else "",
@@ -2065,6 +2316,8 @@ def state_payload(
                 "kind": str(st.get("kind") or "lane"),
                 "status": str(st.get("status") or "pending"),
                 "state": str(st.get("status") or "pending"),
+                "superseded": bool(st.get("superseded")),
+                "superseded_by": st.get("superseded_by"),
                 "attempt": int(st.get("attempt") or 1),
                 "max_attempts": int(st.get("max_attempts") or 2),
                 "depends_on": deps,
@@ -2093,13 +2346,17 @@ def state_payload(
     if is_all_scopes:
         steps.sort(
             key=lambda s: (
-                0 if s["status"] == "active" else (1 if s["status"] in ("waiting", "failed", "blocked") else (2 if s["status"] == "pending" else 3)),
+                0 if s["status"] == "active" else (
+                    1 if (s["status"] == "waiting" or (s["status"] in ("failed", "blocked") and not s.get("superseded"))) else (
+                        2 if s["status"] == "pending" else 3
+                    )
+                ),
                 int(s.get("scope_depth") or 0),
                 int(s["step_id"]),
             )
         )
 
-    # Messages for target_scope_ids
+    # Messages for target_scope_ids (lazy latest-100 window + full SQLite history pagination)
     total_messages = int(
         conn.execute(f"SELECT COUNT(*) FROM messages WHERE scope_id IN ({target_marks})", target_scope_ids).fetchone()[0]
     )
@@ -2115,94 +2372,137 @@ def state_payload(
     thread_col = "thread_id" if "thread_id" in msg_cols else "'' AS thread_id"
     urg_col = "urgency" if "urgency" in msg_cols else "'normal' AS urgency"
     pin_col = "pinned" if "pinned" in msg_cols else "0 AS pinned"
-    msg_rows = conn.execute(
-        f"SELECT id, scope_id, sender_session, sender_name, kind, body, to_session, channel, "
+    msg_select_cols = (
+        f"id, scope_id, sender_session, sender_name, kind, body, to_session, channel, "
         f"verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts, "
-        f"{aud_col}, {res_ts_col}, {res_by_col}, {att_col}, {reply_col}, {thread_col}, {urg_col}, {pin_col} "
-        f"FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT ?",
-        (*target_scope_ids, int(feed_limit or FEED_LIMIT)),
-    ).fetchall()
-    scope_bseq_max = 0
-    messages: list[dict[str, Any]] = []
-    for mr in reversed(msg_rows):
-        md = dict(mr)
-        raw_mid = int(md["id"])
-        bseq = bseq_by_id.get(raw_mid, raw_mid)
-        if bseq > scope_bseq_max:
-            scope_bseq_max = bseq
-        m_scope_id = str(md["scope_id"])
-        m_scope = scope_map.get(m_scope_id) or root_scope
-        ss = str(md.get("sender_session") or "")
-        sn = str(md.get("sender_name") or "")
-        canon_sender_id, sender_label = _resolve_identity(ss, sn)
-        to_s = md.get("to_session")
-        canon_to_id, to_label = _resolve_identity(str(to_s)) if to_s else ("", None)
-        parsed_atts_raw = _json_load(md.get("attachments_json"), [])
-        msg_atts: list[dict[str, Any]] = []
-        att_idx_by_key: dict[tuple[Any, ...], int] = {}
+        f"{aud_col}, {res_ts_col}, {res_by_col}, {att_col}, {reply_col}, {thread_col}, {urg_col}, {pin_col}"
+    )
+    eff_board_before = max(0, int(board_before or 0))
+    eff_board_limit = max(1, min(int(board_limit or feed_limit or BOARD_PAGE_LIMIT), 500))
+    if eff_board_before > 0:
+        raw_msg_page = conn.execute(
+            f"SELECT {msg_select_cols} FROM messages WHERE scope_id IN ({target_marks}) AND id<? ORDER BY id DESC LIMIT ?",
+            (*target_scope_ids, eff_board_before, eff_board_limit + 1),
+        ).fetchall()
+    else:
+        raw_msg_page = conn.execute(
+            f"SELECT {msg_select_cols} FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT ?",
+            (*target_scope_ids, eff_board_limit + 1),
+        ).fetchall()
+    board_has_older = len(raw_msg_page) > eff_board_limit
+    msg_rows = list(raw_msg_page[:eff_board_limit])
 
-        def _append_or_merge_att(desc: dict[str, Any]) -> None:
-            keys: list[tuple[Any, ...]] = []
-            if int(desc.get("artifact_id") or 0) > 0:
-                keys.append(("id", int(desc["artifact_id"])))
-            if desc.get("sha256"):
-                keys.append(("sha", str(desc["sha256"]).lower()))
-            keys.append(("ref", str(desc.get("uri") or ""), str(desc.get("path") or ""), str(desc.get("name") or "")))
-            for k in keys:
-                if k in att_idx_by_key:
-                    existing = msg_atts[att_idx_by_key[k]]
-                    for fld in ("artifact_id", "mime", "sha256", "bytes", "path", "uri", "caption", "name"):
-                        if not existing.get(fld) and desc.get(fld):
-                            existing[fld] = desc[fld]
-                    for mk in keys:
-                        att_idx_by_key.setdefault(mk, att_idx_by_key[k])
-                    return
-            idx = len(msg_atts)
-            msg_atts.append(desc)
-            for k in keys:
-                att_idx_by_key[k] = idx
+    def _hydrate_msg_rows(rows_desc: list[Any]) -> tuple[list[dict[str, Any]], int]:
+        out_msgs: list[dict[str, Any]] = []
+        max_bseq = 0
+        for mr in reversed(rows_desc):
+            md = dict(mr)
+            raw_mid = int(md["id"])
+            bseq = bseq_by_id.get(raw_mid, raw_mid)
+            if bseq > max_bseq:
+                max_bseq = bseq
+            m_scope_id = str(md["scope_id"])
+            m_scope = scope_map.get(m_scope_id) or root_scope
+            ss = str(md.get("sender_session") or "")
+            sn = str(md.get("sender_name") or "")
+            canon_sender_id, sender_label = _resolve_identity(ss, sn)
+            to_s = md.get("to_session")
+            canon_to_id, to_label = _resolve_identity(str(to_s)) if to_s else ("", None)
+            parsed_atts_raw = _json_load(md.get("attachments_json"), [])
+            msg_atts: list[dict[str, Any]] = []
+            att_idx_by_key: dict[tuple[Any, ...], int] = {}
 
-        if isinstance(parsed_atts_raw, list):
-            for ra in parsed_atts_raw:
-                desc = _slim_attachment_descriptor(ra)
-                if desc is not None:
-                    _append_or_merge_att(desc)
-        for adesc in artifacts_by_message_id.get(raw_mid, ()):
-            _append_or_merge_att(dict(adesc))
-        messages.append(
-            {
-                "seq": bseq,
-                "db_id": raw_mid,
-                "scope_id": m_scope_id,
-                "scope_label": m_scope["label"],
-                "scope_depth": int(m_scope.get("depth") or 0),
-                "sender": sender_label,
-                "sender_session": ss,
-                "sender_canonical": canon_sender_id,
-                "sender_name": sender_label,
-                "sender_role": sender_label,
-                "sender_label": sender_label,
-                "kind": str(md.get("kind") or "info"),
-                "body": str(md.get("body") or ""),
-                "to": to_s,
-                "to_session": to_s,
-                "to_canonical": canon_to_id or None,
-                "to_label": to_label,
-                "channel": str(md.get("channel") or "main"),
-                "verdict_of_step": int(md.get("verdict_of_step") or 0),
-                "verdict_of_attempt": int(md.get("verdict_of_attempt") or 0),
-                "steer_delivered_ts": md.get("steer_delivered_ts"),
-                "ts": md.get("ts"),
-                "audience": str(md.get("audience") or "").strip().lower(),
-                "resolved_ts": md.get("resolved_ts"),
-                "resolved_by": str(md.get("resolved_by") or ""),
-                "attachments": msg_atts,
-                "reply_to": int(md.get("reply_to") or 0),
-                "thread_id": str(md.get("thread_id") or ""),
-                "urgency": str(md.get("urgency") or "normal").strip().lower() or "normal",
-                "pinned": bool(md.get("pinned")),
-            }
-        )
+            def _append_or_merge_att(desc: dict[str, Any]) -> None:
+                keys: list[tuple[Any, ...]] = []
+                if int(desc.get("artifact_id") or 0) > 0:
+                    keys.append(("id", int(desc["artifact_id"])))
+                if desc.get("sha256"):
+                    keys.append(("sha", str(desc["sha256"]).lower()))
+                keys.append(("ref", str(desc.get("uri") or ""), str(desc.get("path") or ""), str(desc.get("name") or "")))
+                for k in keys:
+                    if k in att_idx_by_key:
+                        existing = msg_atts[att_idx_by_key[k]]
+                        for fld in ("artifact_id", "mime", "sha256", "bytes", "path", "uri", "caption", "name"):
+                            if not existing.get(fld) and desc.get(fld):
+                                existing[fld] = desc[fld]
+                        for mk in keys:
+                            att_idx_by_key.setdefault(mk, att_idx_by_key[k])
+                        return
+                idx = len(msg_atts)
+                msg_atts.append(desc)
+                for k in keys:
+                    att_idx_by_key[k] = idx
+
+            if isinstance(parsed_atts_raw, list):
+                for ra in parsed_atts_raw:
+                    desc = _slim_attachment_descriptor(ra)
+                    if desc is not None:
+                        _append_or_merge_att(desc)
+            for adesc in artifacts_by_message_id.get(raw_mid, ()):
+                _append_or_merge_att(dict(adesc))
+            out_msgs.append(
+                {
+                    "seq": bseq,
+                    "db_id": raw_mid,
+                    "scope_id": m_scope_id,
+                    "scope_label": m_scope["label"],
+                    "scope_depth": int(m_scope.get("depth") or 0),
+                    "sender": sender_label,
+                    "sender_session": ss,
+                    "sender_canonical": canon_sender_id,
+                    "sender_name": sender_label,
+                    "sender_role": sender_label,
+                    "sender_label": sender_label,
+                    "kind": str(md.get("kind") or "info"),
+                    "body": str(md.get("body") or ""),
+                    "to": to_s,
+                    "to_session": to_s,
+                    "to_canonical": canon_to_id or None,
+                    "to_label": to_label,
+                    "channel": str(md.get("channel") or "main"),
+                    "verdict_of_step": int(md.get("verdict_of_step") or 0),
+                    "verdict_of_attempt": int(md.get("verdict_of_attempt") or 0),
+                    "steer_delivered_ts": md.get("steer_delivered_ts"),
+                    "ts": md.get("ts"),
+                    "audience": str(md.get("audience") or "").strip().lower(),
+                    "resolved_ts": md.get("resolved_ts"),
+                    "resolved_by": str(md.get("resolved_by") or ""),
+                    "attachments": msg_atts,
+                    "reply_to": int(md.get("reply_to") or 0),
+                    "thread_id": str(md.get("thread_id") or ""),
+                    "urgency": str(md.get("urgency") or "normal").strip().lower() or "normal",
+                    "pinned": bool(md.get("pinned")),
+                }
+            )
+        return out_msgs, max_bseq
+
+    messages, page_bseq_max = _hydrate_msg_rows(msg_rows)
+    board_oldest_id = int(messages[0]["db_id"]) if messages else 0
+    scope_bseq_max = max(
+        int(bseq_by_id.get(scope_msg_max, scope_msg_max) if scope_msg_max > 0 else 0),
+        page_bseq_max,
+    )
+    if eff_board_before == 0 and not board_has_older:
+        ctx_msg_rows = msg_rows
+        timeline_messages = messages
+    else:
+        ctx_msg_rows = conn.execute(
+            f"SELECT {msg_select_cols} FROM messages WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT ?",
+            (*target_scope_ids, FEED_LIMIT),
+        ).fetchall()
+        timeline_messages, ctx_bseq_max = _hydrate_msg_rows(ctx_msg_rows)
+        scope_bseq_max = max(scope_bseq_max, ctx_bseq_max)
+    esc_messages = timeline_messages
+    if total_messages > FEED_LIMIT:
+        seen_ctx_ids = {int(m["db_id"]) for m in timeline_messages}
+        extra_esc_rows = conn.execute(
+            f"SELECT {msg_select_cols} FROM messages WHERE scope_id IN ({target_marks}) AND kind='need_decision' ORDER BY id DESC LIMIT 100",
+            target_scope_ids,
+        ).fetchall()
+        missing_esc_rows = [r for r in extra_esc_rows if int(r["id"]) not in seen_ctx_ids]
+        if missing_esc_rows:
+            extra_esc_msgs, _ = _hydrate_msg_rows(missing_esc_rows)
+            esc_messages = sorted([*extra_esc_msgs, *timeline_messages], key=lambda m: int(m["db_id"]))
 
     # Claims for target_scope_ids
     claims: list[dict[str, Any]] = []
@@ -2257,6 +2557,7 @@ def state_payload(
                 "goal": st["goal"],
                 "state": ov_state,
                 "raw_status": str(st.get("status") or "pending").lower(),
+                "superseded": bool(st.get("superseded")),
                 "role_profile": st["role_profile"],
                 "workstream": str(st.get("workstream") or ""),
                 "attempt": st["attempt"],
@@ -2315,7 +2616,8 @@ def state_payload(
             if not cs:
                 continue
             cs_steps = steps_by_scope.get(cs_id, [])
-            t_state = "done" if cs["state"] == "closed" else _aggregate_ws_state(cs_steps)
+            cs_mems = [m for m in members if m.get("scope_id") == cs_id]
+            t_state = "done" if cs["state"] == "closed" else _aggregate_ws_state(cs_steps, cs_mems)
             overview_threads.append(
                 {
                     "id": cs_id,
@@ -2323,7 +2625,7 @@ def state_payload(
                     "state": t_state,
                     "owner": str(cs.get("owner_session") or ""),
                     "scope_id": cs_id,
-                    "done": sum(1 for x in cs_steps if x["status"] in ("done", "skipped")),
+                    "done": sum(1 for x in cs_steps if x["status"] in ("done", "skipped") or x.get("superseded")),
                     "total": len(cs_steps),
                 }
             )
@@ -2379,7 +2681,7 @@ def state_payload(
         m_to_raw = str(msg.get("to_session") or "")
         sender_lbl = str(msg.get("sender_label") or "").strip().lower()
         sender_raw = str(msg.get("sender_session") or "").strip()
-        for r in messages:
+        for r in esc_messages:
             if int(r.get("seq") or 0) <= m_seq:
                 continue
             r_kind = str(r.get("kind") or "info").lower()
@@ -2410,7 +2712,7 @@ def state_payload(
                 return True
         return False
 
-    for m in messages:
+    for m in esc_messages:
         if m["kind"] != "need_decision":
             continue
         aud = _classify_escalation_audience(m)
@@ -2485,7 +2787,7 @@ def state_payload(
         and str(st["escalation"].get("state") or "").lower() == "open"
         and int(st["escalation"].get("msg_id") or 0) > 0
     ]
-    resolved_esc_msg_ids = {int(m["db_id"]) for m in messages if m.get("resolved_ts") is not None}
+    resolved_esc_msg_ids = {int(m["db_id"]) for m in esc_messages if m.get("resolved_ts") is not None}
     unresolved_lookup_ids = [mid for mid in open_step_esc_msg_ids if mid not in resolved_esc_msg_ids]
     if unresolved_lookup_ids and "resolved_ts" in msg_cols:
         id_marks = ",".join("?" * len(unresolved_lookup_ids))
@@ -2518,7 +2820,7 @@ def state_payload(
         canon_sid = tip_to_canonical.get(raw_sid, raw_sid)
         member_ev_ts.setdefault(canon_sid, []).extend(ts_list)
     if target_scope_ids and bin_end_ts > bin_start_ts:
-        need_sql_ts = bool(len(msg_rows) >= int(feed_limit or FEED_LIMIT) and messages and float(messages[0].get("ts") or 0.0) > bin_start_ts)
+        need_sql_ts = bool(len(ctx_msg_rows) >= FEED_LIMIT and timeline_messages and float(timeline_messages[0].get("ts") or 0.0) > bin_start_ts)
         if need_sql_ts:
             for b_r in conn.execute(
                 f"SELECT sender_session, sender_name, ts FROM messages WHERE scope_id IN ({target_marks}) AND ts>=? AND ts<=?",
@@ -2528,7 +2830,7 @@ def state_payload(
                 if cs_b and b_r[2] is not None:
                     member_ev_ts.setdefault(cs_b, []).append(float(b_r[2]))
         else:
-            for m in messages:
+            for m in timeline_messages:
                 mts = m.get("ts")
                 if mts is not None and bin_start_ts <= float(mts) <= bin_end_ts:
                     cs_b = str(m.get("sender_canonical") or m.get("sender_session") or "")
@@ -2547,8 +2849,11 @@ def state_payload(
             or mem["state"] == "error"
             or mem.get("display_state") == "waiting_escalation"
             or bool(mem.get("waiting_on"))
-            or int(mem.get("unread") or 0) > 0
-            or str((mem.get("active_task") or {}).get("status") or "").lower() in ("failed", "blocked")
+            or (mem["state"] != "active" and int(mem.get("unread") or 0) > 0)
+            or (
+                mem["state"] != "active"
+                and str((mem.get("active_task") or {}).get("status") or "").lower() in ("failed", "blocked")
+            )
         ):
             triage_tier = "attention"
         elif mem["state"] == "active":
@@ -2571,7 +2876,7 @@ def state_payload(
         needs_you = True
     else:
         last_primary_human_msg: str | None = None
-        for m in reversed(messages):
+        for m in reversed(timeline_messages):
             if m.get("resolved_ts") is not None:
                 continue
             m_sc = scope_map.get(m["scope_id"]) or root_scope
@@ -2597,8 +2902,8 @@ def state_payload(
         1 for t in overview_tasks
         if (t.get("raw_status") == "done" or (not t.get("raw_status") and t["state"] == "done"))
     )
-    skipped_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "skipped")
-    failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") in ("failed", "blocked"))
+    skipped_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "skipped" or t.get("superseded"))
+    failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") in ("failed", "blocked") and not t.get("superseded"))
     active_total_cnt = max(0, len(overview_tasks) - skipped_cnt)
     summary_progress = {
         "done": done_only_cnt,
@@ -2687,6 +2992,11 @@ def state_payload(
         }
         return dedup_sids, ws_members, ws_tele, best_act
 
+    scope_worker_sids: dict[str, list[str]] = {}
+    for m in members:
+        if not _is_coordinator_role(str(m.get("role_profile") or "")) and m["session"] not in (center_assignee, root_owner):
+            scope_worker_sids.setdefault(str(m["scope_id"]), []).append(m["session"])
+
     child_scopes = [sc for sc in raw_scopes if int(sc.get("depth") or 0) >= 1]
     workstreams: list[dict[str, Any]] = []
     if len(child_scopes) >= 2 and (is_all_scopes or active_scope_id == str(root_scope["scope_id"])):
@@ -2698,25 +3008,44 @@ def state_payload(
                     "name": str(x.get("name") or ""),
                     "role_profile": str(x.get("role_profile") or ""),
                     "status": str(x.get("status") or "pending"),
+                    "superseded": bool(x.get("superseded")),
+                    "work_packet": x.get("work_packet"),
+                    "work_packet_json": x.get("work_packet_json"),
+                    "escalation_json": x.get("escalation_json"),
+                    "attempt": int(x.get("attempt") or 1),
+                    "max_attempts": int(x.get("max_attempts") or 2),
                     "assignee": str(x.get("child_session") or ""),
                     "goal": "",
                 }
                 for x in steps_by_scope.get(cs_id, [])
             ]
-            done_n = sum(1 for x in cs_steps if x["status"] in ("done", "skipped"))
+            done_n = sum(1 for x in cs_steps if x["status"] in ("done", "skipped") or x.get("superseded"))
             tot_n = len(cs_steps)
             s_ids = [int(x["id"]) for x in cs_steps]
             m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
                 cs_steps,
-                list(dict.fromkeys(str(x.get("assignee") or "") for x in cs_steps if x.get("assignee"))),
+                list(
+                    dict.fromkeys(
+                        [
+                            *[str(x.get("assignee") or "") for x in cs_steps if x.get("assignee")],
+                            *scope_worker_sids.get(cs_id, ()),
+                        ]
+                    )
+                ),
             )
-            ws_state = "done" if cs.get("state") == "closed" else _aggregate_ws_state(cs_steps)
+            ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
+            if cs.get("state") == "closed":
+                ws_state, ws_has_issues, ws_issue_cnt = "done", False, 0
+            else:
+                ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(cs_steps, ws_raw_members)
             workstreams.append(
                 {
                     "id": cs_id,
                     "title": cs["label"],
                     "description": _clean_preview(cs.get("summary") or ", ".join(x["name"] for x in cs_steps[:4]), 120),
                     "state": ws_state,
+                    "has_issues": ws_has_issues,
+                    "issue_count": ws_issue_cnt,
                     "done": done_n,
                     "total": tot_n,
                     "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
@@ -2742,14 +3071,28 @@ def state_payload(
         s_ids = [int(x["step_id"]) for x in cs_steps]
         m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
             cs_steps,
-            list(dict.fromkeys(str(x.get("child_session") or "") for x in cs_steps if x.get("child_session"))),
+            list(
+                dict.fromkeys(
+                    [
+                        *[str(x.get("child_session") or "") for x in cs_steps if x.get("child_session")],
+                        *scope_worker_sids.get(cs_id, ()),
+                    ]
+                )
+            ),
         )
+        ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
+        if st0["status"] in ("done", "skipped") or st0.get("superseded"):
+            ws_state, ws_has_issues, ws_issue_cnt = "done", False, 0
+        else:
+            ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(cs_steps or steps, ws_raw_members)
         workstreams.append(
             {
                 "id": cs_id,
                 "title": cs["label"],
                 "description": _clean_preview(st0.get("goal") or cs.get("summary") or "", 120),
-                "state": "done" if st0["status"] in ("done", "skipped") else _aggregate_ws_state(steps),
+                "state": ws_state,
+                "has_issues": ws_has_issues,
+                "issue_count": ws_issue_cnt,
                 "done": done_n,
                 "total": tot_n,
                 "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
@@ -2797,13 +3140,15 @@ def state_payload(
         for bid in ordered_ids:
             b = buckets[bid]
             b_steps = b["steps"]
-            done_n = sum(1 for x in b_steps if x["status"] in ("done", "skipped"))
+            done_n = sum(1 for x in b_steps if x["status"] in ("done", "skipped") or x.get("superseded"))
             tot_n = len(b_steps)
             s_ids = [int(x["id"]) for x in b_steps]
             m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
                 b_steps,
                 list(dict.fromkeys(str(x.get("assignee") or "") for x in b_steps if x.get("assignee"))),
             )
+            ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
+            ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(b_steps, ws_raw_members)
             names_preview = ", ".join(x["name"] for x in b_steps[:4] if x.get("name"))
             ws_scope_id = b_steps[0]["scope_id"] if b_steps else active_scope_id
             workstreams.append(
@@ -2811,7 +3156,9 @@ def state_payload(
                     "id": bid,
                     "title": b["title"],
                     "description": _clean_preview(names_preview, 120),
-                    "state": _aggregate_ws_state(b_steps),
+                    "state": ws_state,
+                    "has_issues": ws_has_issues,
+                    "issue_count": ws_issue_cnt,
                     "done": done_n,
                     "total": tot_n,
                     "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
@@ -2863,6 +3210,12 @@ def state_payload(
                 existing_w["telemetry"] = ws_tele
                 if ws_act is not None:
                     existing_w["active_activity"] = ws_act
+                ex_raw_mems = [member_by_session[s] for s in m_sids if s in member_by_session]
+                ex_steps = [step_by_id[int(sid_i)] for sid_i in (existing_w.get("step_ids") or ()) if int(sid_i) in step_by_id]
+                ex_st, ex_hi, ex_ic = _summarize_ws_state(ex_steps, ex_raw_mems)
+                existing_w["state"] = ex_st
+                existing_w["has_issues"] = ex_hi
+                existing_w["issue_count"] = ex_ic
                 continue
             b = fb_buckets.setdefault(bid, {"id": bid, "title": btitle, "members": []})
             b["members"].append(m)
@@ -2877,10 +3230,14 @@ def state_payload(
                 [],
                 [m["session"] for m in bmems],
             )
-            if any(m["state"] == "error" or m.get("display_state") == "waiting_escalation" for m in bmems):
-                fb_state = "blocked"
-            elif any(m["state"] == "active" for m in bmems):
+            fb_issues = sum(
+                1 for m in bmems
+                if m["group"] != "retired" and (m["state"] == "error" or m.get("display_state") == "waiting_escalation")
+            )
+            if any(m["state"] == "active" for m in bmems):
                 fb_state = "active"
+            elif fb_issues > 0:
+                fb_state = "blocked"
             elif any(m["state"] == "waiting" for m in bmems):
                 fb_state = "waiting"
             elif bmems and all(m["group"] == "retired" for m in bmems):
@@ -2895,6 +3252,8 @@ def state_payload(
                     "title": b["title"],
                     "description": _clean_preview(", ".join(m["name"] for m in bmems[:4] if m.get("name")), 120),
                     "state": fb_state,
+                    "has_issues": fb_issues > 0,
+                    "issue_count": fb_issues,
                     "done": done_m,
                     "total": tot_m,
                     "progress": round(done_m / tot_m, 3) if tot_m else 0.0,
@@ -2909,6 +3268,53 @@ def state_payload(
                     "raw_evidence_count": 0,
                 }
             )
+
+    ws_ids_by_member: dict[str, list[str]] = {}
+    ws_id_by_step: dict[int, str] = {}
+    child_scope_ws_ids: dict[str, list[str]] = {}
+    for w in workstreams:
+        wid = str(w["id"])
+        for ms in (w.get("member_sessions") or ()):
+            if ms:
+                ws_ids_by_member.setdefault(str(ms), []).append(wid)
+        for sid_w in (w.get("step_ids") or ()):
+            ws_id_by_step.setdefault(int(sid_w), wid)
+        if w.get("is_child_scope") and w.get("scope_id"):
+            child_scope_ws_ids.setdefault(str(w["scope_id"]), []).append(wid)
+
+    for m in members:
+        m_ws = list(dict.fromkeys(ws_ids_by_member.get(m["session"], ())))
+        if (
+            not m_ws
+            and m["scope_id"] in child_scope_ws_ids
+            and not _is_coordinator_role(str(m.get("role_profile") or ""))
+            and m["session"] not in (center_assignee, root_owner)
+        ):
+            m_ws = list(child_scope_ws_ids[m["scope_id"]])
+        m["workstream_ids"] = m_ws
+        m["workstream_id"] = m_ws[0] if m_ws else ""
+
+    for msg in messages:
+        msg_ws: list[str] = []
+        m_sc = str(msg.get("scope_id") or "")
+        if m_sc in child_scope_ws_ids:
+            msg_ws.extend(child_scope_ws_ids[m_sc])
+        sender_c = str(msg.get("sender_canonical") or msg.get("sender_session") or "")
+        if sender_c in ws_ids_by_member:
+            msg_ws.extend(ws_ids_by_member[sender_c])
+        to_c = str(msg.get("to_canonical") or msg.get("to_session") or "")
+        if to_c in ws_ids_by_member:
+            msg_ws.extend(ws_ids_by_member[to_c])
+        v_step = int(msg.get("verdict_of_step") or 0)
+        if v_step in ws_id_by_step:
+            msg_ws.append(ws_id_by_step[v_step])
+        for mention in _MENTION_RE.findall(str(msg.get("body") or "")):
+            msess = member_by_lower_name_ws.get(mention.lower())
+            if msess and msess in ws_ids_by_member:
+                msg_ws.extend(ws_ids_by_member[msess])
+        dedup_ws = list(dict.fromkeys(w_id for w_id in msg_ws if w_id))
+        msg["workstream_ids"] = dedup_ws
+        msg["workstream_id"] = dedup_ws[0] if dedup_ws else ""
 
     # Team preview (coordinator + leads + up to 3 active/recent members)
     team_preview: list[dict[str, Any]] = []
@@ -3007,10 +3413,10 @@ def state_payload(
     metrics = {
         "steps": {
             "total": len(steps),
-            "done": sum(1 for s in steps if s["status"] in ("done", "skipped")),
+            "done": sum(1 for s in steps if s["status"] in ("done", "skipped") or s.get("superseded")),
             "active": sum(1 for s in steps if s["status"] == "active"),
             "waiting": waiting_steps,
-            "failed": sum(1 for s in steps if s["status"] in ("failed", "blocked")),
+            "failed": sum(1 for s in steps if s["status"] in ("failed", "blocked") and not s.get("superseded")),
         },
         "unverified_completion_rate": (
             round(unverified_cnt / len(verdict_req_done), 3) if verdict_req_done else None
@@ -3155,7 +3561,7 @@ def state_payload(
             )
     timeline_events: list[dict[str, Any]] = []
     edge_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for m in messages:
+    for m in timeline_messages:
         from_id = m.get("sender_canonical") or m.get("sender_session") or center_id
         if from_id == "primary" and root_owner:
             from_id = root_owner
@@ -3325,13 +3731,14 @@ def state_payload(
     }
     slice_revs = {
         "overview": _slice_hash((overview_for_hash, needs_you, human_escalations, internal_escalations)),
-        "board": f"{board_head_seq}:{len(messages)}:{total_messages}",
+        "board": f"{board_head_seq}:{len(messages)}:{total_messages}:{eff_board_before}",
         "members": _slice_hash([
             (
                 m["session"],
                 m["state"],
                 m["display_state"],
                 m["triage_tier"],
+                m.get("workstream_id"),
                 m["wake_count"],
                 m["last_seq"],
                 m["tasks_done"],
@@ -3408,6 +3815,9 @@ def state_payload(
         "members": members,
         "steps": steps,
         "messages": messages,
+        "board_has_older": board_has_older,
+        "board_oldest_id": board_oldest_id,
+        "board_total": total_messages,
         "claims": claims,
         "artifacts": artifacts,
         "awaiting": {
@@ -3417,6 +3827,7 @@ def state_payload(
             "internal_escalations": internal_escalations,
             "escalations_resolved": escalations_resolved,
             "needs_you": needs_you,
+            "watchdog_muted": bool(active_row.get("watchdog_muted")),
             "total": 0 if (closed or root_closed) else (len(human_escalations) + (1 if needs_you and not human_escalations else 0)),
         },
         "graph": graph_payload,
@@ -3540,6 +3951,8 @@ def payload_for(
     viewer: str = "",
     scope_id: str = "",
     owner: bool = False,
+    board_before: int = 0,
+    board_limit: int = BOARD_PAGE_LIMIT,
 ) -> tuple[dict, bool]:
     """``(payload, refused)`` for one read — strictly scoped to ``viewer``."""
     del owner  # ownership/membership is enforced directly by resolve_room
@@ -3549,4 +3962,11 @@ def payload_for(
     room = resolve_room(conn, swarm_ref=swarm_ref, viewer=who)
     if not room:
         return no_room(who), False
-    return state_payload(conn, room, viewer=who, scope_id=(scope_id or "").strip()), False
+    return state_payload(
+        conn,
+        room,
+        viewer=who,
+        scope_id=(scope_id or "").strip(),
+        board_before=int(board_before or 0),
+        board_limit=int(board_limit or BOARD_PAGE_LIMIT),
+    ), False

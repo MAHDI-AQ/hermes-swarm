@@ -240,7 +240,8 @@ def test_v10_bug1_live_stream_iteration_reset_block_activity_and_transcript_comm
     assert snap_after["assistant_draft"] == ""
     assert snap_after["thinking_text"] == ""
     assert snap_after["phase"] == "thinking"
-    assert len(snap_after["recent_tools"]) == 1
+    assert snap_after["recent_tools"] == []
+    assert snap_after["iter_seq"] >= 1
     assert snap_after["turn_started_ts"] == pytest.approx(prev_turn_ts)
 
     # 2. Blocked pre_tool_call resets LIVE_ACTIVITY back to kind='thinking' (never stuck 'running')

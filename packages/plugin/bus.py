@@ -37,8 +37,8 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "10.0.0"
-ensure_v7_columns, ensure_v10_columns = _schema.ensure_v7_columns, _schema.ensure_v10_columns
+version = VERSION = "11.0.0"
+ensure_v7_columns, ensure_v10_columns, ensure_v11_columns = _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
 ROLES = (ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER)
@@ -68,9 +68,10 @@ ARTIFACT_TYPES = frozenset({
     "context_pack", "hypothesis", "delta", "verdict", "evidence", "scope_digest",
     "image", "screenshot", "visual_diff", "file", "diff", "log", "report", "url", "data", "note",
 })
-URGENCIES = frozenset({"low", "normal", "high", "urgent"})
-_URGENCY_ORDER = ("low", "normal", "high", "urgent")
+URGENCIES = frozenset({"low", "normal", "high", "urgent", "blocking"})
+_URGENCY_ORDER = ("low", "normal", "high", "urgent", "blocking")
 _URGENCY_RANK = {u: idx for idx, u in enumerate(_URGENCY_ORDER)}
+_DOMAIN_PROFILES = frozenset({"auto", "software", "research", "planning", "design", "writing", "ops"})
 DEFAULT_CHANNEL, CURSOR_ALL, OWNER, CHANNEL_RE = "main", "*", "owner", re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 JOURNAL_SIZE_LIMIT, MAX_BODY, MAX_CLAIM_TTL, DEFAULT_CLAIM_TTL, RETAIN_MESSAGES = 32 * 1024 * 1024, 64_000, 14_400, 1_800, 5_000
 MAX_ARTIFACT_BODY, SCOPE_DIGEST_MAX_CHARS, PREVIEW_BODY_CHARS = 512_000, 8_000, 1_200
@@ -341,6 +342,9 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                     or "attachments_json" not in _schema._cols(conn, "messages")
                     or "version" not in _schema._cols(conn, "artifacts")
                     or "race_group" not in _schema._cols(conn, "steps")
+                    or "watchdog_state_json" not in _schema._cols(conn, "scopes")
+                    or "watchdog_muted" not in _schema._cols(conn, "scopes")
+                    or "domain_profile" not in _schema._cols(conn, "scopes")
                     or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarms'").fetchone() is not None):
                     raise sqlite3.OperationalError("re-migrate needed")
             except sqlite3.OperationalError:
@@ -472,14 +476,20 @@ def scope_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
 def scope_tree(conn: sqlite3.Connection, root_swarm_id: str) -> list[dict[str, Any]]:
     return [dict(r) for r in conn.execute("SELECT * FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC", (root_swarm_id,)).fetchall()]
 
+def _norm_domain_profile(raw: Any) -> str:
+    txt = str(raw or "auto").strip().lower()
+    return txt if txt in _DOMAIN_PROFILES else "auto"
+
 def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id: str | None = None,
                parent_step_id: int | None = None, owner_session: str = "", tier: str = "B",
                vision_anchor: Any = None, plan_json: Any = None, loop_spec: Any = None,
-               max_members: int = 0, scope_id: str = "", scope_path: str = "") -> dict[str, Any]:
+               max_members: int = 0, scope_id: str = "", scope_path: str = "",
+               domain_profile: str = "auto") -> dict[str, Any]:
     root_id = (root_swarm_id or scope_id or "").strip()
     if not root_id:
         raise ValueError("root_swarm_id is required")
     parent_id = (parent_scope_id or "").strip() or None
+    dom = _norm_domain_profile(domain_profile)
     def _op() -> dict[str, Any]:
         if parent_id:
             parent = scope_get(conn, parent_id)
@@ -494,10 +504,10 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
             sid, depth, spath = (scope_id or "").strip() or root_id, 0, scope_path or "/"
         conn.execute(
             "INSERT OR IGNORE INTO scopes(scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, depth, owner_session,"
-            " tier, vision_anchor_json, plan_json, loop_spec_json, max_members, state, created_ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+            " tier, vision_anchor_json, plan_json, loop_spec_json, max_members, state, created_ts, domain_profile) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
             (sid, root_id, parent_id, int(parent_step_id) if parent_step_id is not None else None, spath, depth,
              (owner_session or "").strip(), (tier or "B").strip().upper()[:4], _to_json(vision_anchor, "{}"),
-             _to_json(plan_json, "{}"), _to_json(loop_spec, "{}"), max(0, int(max_members or 0)), _now()),
+             _to_json(plan_json, "{}"), _to_json(loop_spec, "{}"), max(0, int(max_members or 0)), _now(), dom),
         )
         if owner_session:
             conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', 0)", (sid, owner_session))
@@ -526,11 +536,13 @@ def scope_get_or_open_root(
     plan_json: Any = None,
     loop_spec: Any = None,
     max_members: int = 0,
+    domain_profile: str = "auto",
 ) -> tuple[dict[str, Any], bool]:
     """Atomically reuse an open explicit depth=0 root scope for owner_session or open one under BEGIN IMMEDIATE."""
     own = (owner_session or "").strip()
     if not own:
         raise ValueError("owner_session is required")
+    dom = _norm_domain_profile(domain_profile)
 
     def _op() -> tuple[dict[str, Any], bool]:
         rows = conn.execute(
@@ -544,9 +556,9 @@ def scope_get_or_open_root(
         rid = (root_swarm_id or "").strip() or f"sw-{uuid.uuid4().hex[:10]}"
         conn.execute(
             "INSERT OR IGNORE INTO scopes(scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, depth, owner_session,"
-            " tier, vision_anchor_json, plan_json, loop_spec_json, max_members, state, created_ts) VALUES(?, ?, NULL, NULL, '/', 0, ?, ?, ?, ?, ?, ?, 'open', ?)",
+            " tier, vision_anchor_json, plan_json, loop_spec_json, max_members, state, created_ts, domain_profile) VALUES(?, ?, NULL, NULL, '/', 0, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
             (rid, rid, own, (tier or "B").strip().upper()[:4], _to_json(vision_anchor, "{}"),
-             _to_json(plan_json, "{}"), _to_json(loop_spec, "{}"), max(0, int(max_members or 0)), _now()),
+             _to_json(plan_json, "{}"), _to_json(loop_spec, "{}"), max(0, int(max_members or 0)), _now(), dom),
         )
         conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, '*', 0)", (rid, own))
         out = scope_get(conn, rid)
@@ -565,6 +577,40 @@ def scope_get_or_open_root(
         except Exception:
             pass
     return res, created
+
+def scope_watchdog_state_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """Return persistent watchdog state JSON dict for scope_id (plus muted flag when set)."""
+    if not scope_id:
+        return {}
+    row = conn.execute("SELECT watchdog_state_json, watchdog_muted FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
+    if row is None:
+        return {}
+    state = _parse_meta(row["watchdog_state_json"])
+    if int(row["watchdog_muted"] or 0):
+        state.setdefault("muted", True)
+    return state
+
+def scope_watchdog_state_set(conn: sqlite3.Connection, scope_id: str, state: dict[str, Any]) -> None:
+    """Persist watchdog state JSON dict atomically under BEGIN IMMEDIATE."""
+    if not scope_id:
+        return
+    payload = json.dumps(state if isinstance(state, dict) else {}, ensure_ascii=False)
+    _run_immediate(conn, lambda: conn.execute("UPDATE scopes SET watchdog_state_json=? WHERE scope_id=?", (payload, scope_id)))
+
+def scope_set_watchdog_muted(conn: sqlite3.Connection, scope_id: str, muted: bool = True) -> None:
+    """Persistently mute/unmute watchdog nudges for scope_id and resolve pending [Watchdog Pause] rows when muted."""
+    if not scope_id:
+        return
+    flag = 1 if muted else 0
+    def _op() -> None:
+        conn.execute("UPDATE scopes SET watchdog_muted=? WHERE scope_id=?", (flag, scope_id))
+        if muted:
+            conn.execute(
+                "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'watchdog_muted' ELSE resolved_by END"
+                " WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL AND body LIKE '[Watchdog Pause]%'",
+                (_now(), scope_id),
+            )
+    _run_immediate(conn, _op)
 
 def scope_of_session(conn: sqlite3.Connection, session_id: str, include_idle: bool = True, *, prefer_owned: bool = False) -> str | None:
     if not session_id:
@@ -755,6 +801,21 @@ def scope_reopen_from_closing(conn: sqlite3.Connection, scope_id: str, *, descen
     return ok
 
 
+def _scope_member_sessions(conn: sqlite3.Connection, scope_ids: list[str]) -> list[str]:
+    if not scope_ids:
+        return []
+    ph = ",".join("?" * len(scope_ids))
+    out: list[str] = []
+    seen: set[str] = set()
+    for r in conn.execute(f"SELECT child_session, tip_session_id FROM roster WHERE scope_id IN ({ph})", tuple(scope_ids)).fetchall():
+        for val in (r["child_session"], r["tip_session_id"]):
+            s = str(val or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out
+
+
 def scope_close(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -765,14 +826,19 @@ def scope_close(
     digest_summary: str = "",
     pre_force_verified: bool | None = None,
 ) -> dict[str, Any]:
-    """Finalize scope close (open/closing -> closed): check gates, skip forced pending/waiting/active steps, retire roster, clear claims, resolve escalations."""
+    """Finalize scope close (open/closing -> closed): check gates, skip forced non-done steps, retire roster, clear claims, mute watchdog, resolve escalations."""
     def _op() -> dict[str, Any]:
         scope = scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
         if scope["closed_ts"] or scope.get("state") == "closed":
+            local_sess = _scope_member_sessions(conn, [scope_id])
+            conn.execute("UPDATE scopes SET watchdog_muted=1 WHERE scope_id=? AND COALESCE(watchdog_muted, 0)=0", (scope_id,))
             return {"ok": True, "closed": True, "already": True, "scope_id": scope_id,
+                    "scope_ids": [scope_id], "session_ids": local_sess,
                     "closed_ts": float(scope["closed_ts"] or 0.0), "closed_by": scope["closed_by"] or "", "summary": scope["summary"] or ""}
+        child_scope_ids: list[str] = []
+        child_session_ids: list[str] = []
         open_children = [str(r["scope_id"]) for r in conn.execute(
             "SELECT scope_id FROM scopes WHERE parent_scope_id=? AND state!='closed' AND closed_ts IS NULL ORDER BY created_ts ASC", (scope_id,),
         ).fetchall()]
@@ -780,7 +846,9 @@ def scope_close(
             if not force:
                 return {"ok": False, "closed": False, "scope_id": scope_id, "open_children": open_children, "error": "scope has open child scopes"}
             for cid in open_children:
-                scope_close(conn, cid, closed_by, force=True)
+                cres = scope_close(conn, cid, closed_by, force=True)
+                child_scope_ids.extend(cres.get("scope_ids") or [cid])
+                child_session_ids.extend(cres.get("session_ids") or [])
         steps = step_list(conn, scope_id)
         open_steps, unverified = [], []
         for st in steps:
@@ -797,7 +865,7 @@ def scope_close(
         verified = bool(pre_force_verified) if pre_force_verified is not None else (not open_steps and not unverified)
         now, resolver = _now(), (closed_by or "scope_closed")
         if force:
-            conn.execute("UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND status IN ('pending', 'waiting', 'active')", (now, scope_id))
+            conn.execute("UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND status IN ('pending', 'waiting', 'active', 'failed', 'blocked')", (now, scope_id))
             steps = step_list(conn, scope_id)
         sum_arg = (summary or digest_summary or "").strip()
         digest = _compile_scope_digest(scope, steps, sum_arg or scope.get("summary") or "", verified)
@@ -805,26 +873,35 @@ def scope_close(
         for st in steps:
             if st.get("escalation_json"):
                 esc = _parse_meta(st["escalation_json"])
-                if esc.get("state") == "open" and str(esc.get("audience") or "").lower() != "human":
+                if esc.get("state") == "open" and (force or str(esc.get("audience") or "").lower() != "human"):
                     esc.update({"state": "resolved", "resolved_by": resolver, "resolved_ts": now, "updated_ts": now})
                     conn.execute("UPDATE steps SET escalation_json=? WHERE scope_id=? AND step_id=?", (json.dumps(esc, ensure_ascii=False), scope_id, int(st["step_id"])))
-        conn.execute("UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'scope_closed' ELSE resolved_by END"
-                     " WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL AND COALESCE(lower(audience), '')!='human'", (now, scope_id))
+        if force:
+            conn.execute("UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'scope_closed' ELSE resolved_by END"
+                         " WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL", (now, scope_id))
+        else:
+            conn.execute("UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'scope_closed' ELSE resolved_by END"
+                         " WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL AND (COALESCE(lower(audience), '')!='human' OR body LIKE '[Watchdog Pause]%')", (now, scope_id))
+        local_sess = _scope_member_sessions(conn, [scope_id])
         conn.execute("UPDATE roster SET state='retired', pending_wake=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? WHERE scope_id=? AND state!='retired'", (now, now, scope_id))
         conn.execute("DELETE FROM claims WHERE scope_id=?", (scope_id,))
-        conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=? WHERE scope_id=?", (now, closed_by or "", final_summary, scope_id))
+        conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=?, watchdog_muted=1 WHERE scope_id=?", (now, closed_by or "", final_summary, scope_id))
         parent_scope_id, digest_id = scope.get("parent_scope_id"), 0
         if parent_scope_id:
             art = artifact_add(conn, parent_scope_id, closed_by or scope.get("owner_session") or "scope", f"scope_digest:{scope_id}",
                                type_value="scope_digest", body=digest, meta={"child_scope_id": scope_id, "verified": verified, "forced": bool(force)},
                                step_id=int(scope.get("parent_step_id") or 0), attempt=1)
             digest_id = int(art["id"])
+        all_scopes = list(dict.fromkeys([*child_scope_ids, scope_id]))
+        all_sessions = list(dict.fromkeys([*child_session_ids, *local_sess]))
         return {"ok": True, "closed": True, "already": False, "scope_id": scope_id, "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+                "scope_ids": all_scopes, "session_ids": all_sessions,
                 "closed_ts": now, "closed_by": closed_by or "", "summary": final_summary, "digest": digest,
                 "digest_id": digest_id, "parent_scope_id": parent_scope_id, "verified": verified}
     res = _run_immediate(conn, _op)
     if res.get("closed"):
-        _set_closing_mark(conn, scope_id, False)
+        for sid in (res.get("scope_ids") or [scope_id]):
+            _set_closing_mark(conn, sid, False)
     if res.get("closed") and not res.get("already"):
         try:
             EVENT_HUB.publish(
@@ -835,6 +912,76 @@ def scope_close(
             )
         except Exception:
             pass
+    return res
+
+def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "cancelled") -> dict[str, Any]:
+    """Atomically cancel and close scope + descendants, skip non-done steps, resolve all escalations, retire roster, clear claims, mute watchdog."""
+    clean_reason = (reason or "cancelled").strip()[:1000]
+    def _op() -> dict[str, Any]:
+        scope = scope_get(conn, scope_id)
+        if scope is None:
+            raise ValueError(f"no such scope {scope_id!r}")
+        desc = _scope_descendants_bottom_up(conn, scope_id)
+        target_scopes = list(dict.fromkeys([*[str(d["scope_id"]) for d in desc], scope_id]))
+        session_ids = _scope_member_sessions(conn, target_scopes)
+        now = _now()
+        ph = ",".join("?" * len(target_scopes))
+        skipped_steps = 0
+        for st in conn.execute(
+            f"SELECT scope_id, step_id, status, work_packet_json, escalation_json FROM steps"
+            f" WHERE scope_id IN ({ph}) AND status IN ('pending', 'active', 'waiting', 'failed', 'blocked')",
+            tuple(target_scopes),
+        ).fetchall():
+            pkt = _parse_meta(st["work_packet_json"])
+            pkt["cancelled"] = True
+            pkt["cancel_reason"] = clean_reason
+            esc_raw = st["escalation_json"]
+            if esc_raw:
+                esc = _parse_meta(esc_raw)
+                if esc.get("state") == "open":
+                    esc.update({"state": "resolved", "resolved_by": "scope_cancelled", "resolved_ts": now, "updated_ts": now})
+                    esc_raw = json.dumps(esc, ensure_ascii=False)
+            skipped_steps += int(conn.execute(
+                "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?), work_packet_json=?, escalation_json=?"
+                " WHERE scope_id=? AND step_id=?",
+                (now, json.dumps(pkt, ensure_ascii=False), esc_raw, str(st["scope_id"]), int(st["step_id"])),
+            ).rowcount or 0)
+        resolved_esc = int(conn.execute(
+            f"UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'scope_cancelled' ELSE resolved_by END"
+            f" WHERE scope_id IN ({ph}) AND kind='need_decision' AND resolved_ts IS NULL",
+            (now, *target_scopes),
+        ).rowcount or 0)
+        retired_members = int(conn.execute(
+            f"UPDATE roster SET state='retired', pending_wake=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=?"
+            f" WHERE scope_id IN ({ph}) AND state!='retired'",
+            (now, now, *target_scopes),
+        ).rowcount or 0)
+        conn.execute(f"DELETE FROM claims WHERE scope_id IN ({ph})", tuple(target_scopes))
+        conn.execute(
+            f"UPDATE scopes SET state='closed', closed_ts=COALESCE(closed_ts, ?),"
+            f" closed_by=CASE WHEN COALESCE(closed_by, '')='' THEN 'cancelled' ELSE closed_by END,"
+            f" watchdog_muted=1, summary=CASE WHEN summary='' THEN ? ELSE summary END"
+            f" WHERE scope_id IN ({ph})",
+            (now, clean_reason, *target_scopes),
+        )
+        return {
+            "ok": True, "cancelled": True, "closed": True, "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "reason": clean_reason, "scope_ids": target_scopes, "session_ids": session_ids,
+            "skipped_steps": skipped_steps, "resolved_escalations": resolved_esc, "retired_members": retired_members,
+        }
+    res = _run_immediate(conn, _op)
+    for sid in (res.get("scope_ids") or [scope_id]):
+        _set_closing_mark(conn, sid, False)
+    try:
+        EVENT_HUB.publish(
+            "scope.closed",
+            root_swarm_id=str(res.get("root_swarm_id") or scope_id),
+            scope_id=scope_id,
+            payload={"scope_id": scope_id, "closed_by": "cancelled", "cancelled": True, "reason": clean_reason},
+        )
+    except Exception:
+        pass
     return res
 
 def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
@@ -1262,6 +1409,102 @@ def step_mark_failed_if_active(conn: sqlite3.Connection, scope_id: str, step_id:
                             (_now(), json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id))).rowcount == 1
     return bool(_run_immediate(conn, _op))
 
+def step_supersede_lane_failures(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    lane_key: str,
+    new_step_id: int,
+    *,
+    child_session: str = "",
+) -> int:
+    """Mark prior failed/blocked steps on the same lane_key or child_session as superseded skipped."""
+    lk = (lane_key or "").strip().lower()
+    cs = (child_session or "").strip()
+    nid = int(new_step_id or 0)
+    if not scope_id or (not lk and not cs):
+        return 0
+    def _op() -> int:
+        sess_ids: set[str] = set()
+        if cs:
+            m = member_row(conn, scope_id, cs)
+            sess_ids.add(cs)
+            if m is not None:
+                sess_ids.add(str(m["child_session"]))
+                if m.get("tip_session_id"):
+                    sess_ids.add(str(m["tip_session_id"]))
+        rows = conn.execute(
+            "SELECT step_id, status, name, lane_key, child_session, work_packet_json, escalation_json"
+            " FROM steps WHERE scope_id=? AND step_id!=? AND status IN ('failed', 'blocked', 'waiting')",
+            (scope_id, nid),
+        ).fetchall()
+        now, count = _now(), 0
+        for r in rows:
+            row_lk = str(r["lane_key"] or "").strip().lower()
+            row_name = str(r["name"] or "").strip().lower()
+            row_cs = str(r["child_session"] or "").strip()
+            match_lane = bool(lk and (row_lk == lk or row_name == lk))
+            match_sess = bool(sess_ids and row_cs in sess_ids)
+            if not (match_lane or match_sess):
+                continue
+            esc_raw = r["escalation_json"]
+            esc = _parse_meta(esc_raw) if esc_raw else {}
+            if str(r["status"] or "") == "waiting":
+                is_frozen = bool(esc.get("frozen") or (esc.get("state") == "open" and "frozen after " in str(esc.get("question") or "").lower()))
+                if not is_frozen:
+                    continue
+            pkt = _parse_meta(r["work_packet_json"])
+            pkt["superseded_by"] = nid
+            pkt["superseded_ts"] = now
+            if esc and esc.get("state") == "open":
+                esc.update({"state": "resolved", "resolved_by": "superseded", "resolved_ts": now, "updated_ts": now})
+                esc_raw = json.dumps(esc, ensure_ascii=False)
+                smid = int(esc.get("msg_id") or 0)
+                if smid > 0:
+                    conn.execute(
+                        "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'superseded' ELSE resolved_by END"
+                        " WHERE scope_id=? AND id=? AND kind='need_decision' AND resolved_ts IS NULL AND COALESCE(lower(audience), '')!='human'",
+                        (now, scope_id, smid),
+                    )
+            conn.execute(
+                "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?), work_packet_json=?, escalation_json=?"
+                " WHERE scope_id=? AND step_id=?",
+                (now, json.dumps(pkt, ensure_ascii=False), esc_raw, scope_id, int(r["step_id"])),
+            )
+            count += 1
+        return count
+    return int(_run_immediate(conn, _op))
+
+def step_reactivate_blocked_for_member(conn: sqlite3.Connection, scope_id: str, session_id: str) -> int:
+    """Reactivate blocked/waiting steps owned by session_id when an authority wakes or unblocks them."""
+    if not (scope_id and session_id):
+        return 0
+    def _op() -> int:
+        m = member_row(conn, scope_id, session_id)
+        ids = tuple(dict.fromkeys(x for x in (session_id, str(m["child_session"]) if m else "", str(m.get("tip_session_id") or "") if m else "") if x))
+        if not ids:
+            return 0
+        ph = ",".join("?" * len(ids))
+        rows = conn.execute(
+            f"SELECT step_id, escalation_json FROM steps WHERE scope_id=? AND status IN ('blocked', 'waiting') AND child_session IN ({ph})",
+            (scope_id, *ids),
+        ).fetchall()
+        now, count = _now(), 0
+        for r in rows:
+            esc_raw = r["escalation_json"]
+            if esc_raw:
+                esc = _parse_meta(esc_raw)
+                if esc.get("state") == "open" and str(esc.get("audience") or "").lower() != "human":
+                    esc.update({"state": "resolved", "resolved_by": "reactivated", "resolved_ts": now, "updated_ts": now})
+                    esc_raw = json.dumps(esc, ensure_ascii=False)
+            cur = conn.execute(
+                "UPDATE steps SET status='active', ended_ts=NULL, escalation_json=? WHERE scope_id=? AND step_id=? AND status IN ('blocked', 'waiting')",
+                (esc_raw, scope_id, int(r["step_id"])),
+            )
+            count += int(cur.rowcount or 0)
+        _resolve_non_human_escalations_tx(conn, scope_id, target_sessions=ids, by_session="reactivated", now=now, unwait=True)
+        return count
+    return int(_run_immediate(conn, _op))
+
 def step_clear_assignee(conn: sqlite3.Connection, scope_id: str, step_id: int) -> bool:
     """Atomically clear assigned child_session and subagent_id before clean respawn/retry."""
     if not (scope_id and int(step_id or 0) > 0):
@@ -1403,7 +1646,7 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
         except Exception as exc:
             _log.debug("step_retry_or_freeze post_msg skipped: %s", exc)
         esc: dict[str, Any] = {
-            "state": "open", "holder": holder, "audience": aud,
+            "state": "open", "frozen": True, "holder": holder, "audience": aud,
             "asked_by": step.get("child_session") or scope.get("owner_session") or "",
             "question": f"Step {step.get('name') or step_id} frozen after {attempt}/{max_att} attempts: {reason}"[:4000],
             "tried": reason[:4000], "created_ts": now, "updated_ts": now,
@@ -1612,7 +1855,9 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
         (scope_id, int(step_id), attempt),
     ).fetchall()
     need_raw, evidence_ok, ev_reason = (step.get("evidence_cmd") or "").strip(), True, ""
-    if need_raw or ev_rows:
+    step_prof = _policies.resolve_role_profile(str(step.get("role_profile") or ""))
+    is_ro_no_cmd = (not step_prof.allow_write_by_default) and (not need_raw)
+    if need_raw or (ev_rows and not is_ro_no_cmd):
         evidence_ok = False
         latest_by_cmd: dict[tuple[str, str], sqlite3.Row] = {}
         for r in ev_rows:
@@ -2481,8 +2726,8 @@ def _resolve_non_human_escalations_tx(
             continue
         esc.update({"state": "resolved", "resolved_by": res_by, "resolved_ts": ts, "updated_ts": ts})
         new_esc = json.dumps(esc, ensure_ascii=False)
-        if unwait and st["status"] == "waiting":
-            conn.execute("UPDATE steps SET escalation_json=?, status='active' WHERE scope_id=? AND step_id=?", (new_esc, scope_id, int(st["step_id"])))
+        if unwait and st["status"] in ("waiting", "blocked"):
+            conn.execute("UPDATE steps SET escalation_json=?, status='active', ended_ts=NULL WHERE scope_id=? AND step_id=?", (new_esc, scope_id, int(st["step_id"])))
         else:
             conn.execute("UPDATE steps SET escalation_json=? WHERE scope_id=? AND step_id=?", (new_esc, scope_id, int(st["step_id"])))
         step_mid = int(esc.get("msg_id") or 0)
@@ -2624,7 +2869,7 @@ def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by
             raise PermissionError(f"escalation on step {step_id} is held by {holder!r}")
         now = _now()
         esc.update({"state": "resolved", "answer": ans[:8000], "resolved_by": by_session, "resolved_ts": now, "updated_ts": now})
-        conn.execute("UPDATE steps SET escalation_json=?, status=CASE WHEN status='waiting' THEN 'active' ELSE status END WHERE scope_id=? AND step_id=?",
+        conn.execute("UPDATE steps SET escalation_json=?, status=CASE WHEN status IN ('waiting', 'blocked') THEN 'active' ELSE status END, ended_ts=CASE WHEN status IN ('waiting', 'blocked') THEN NULL ELSE ended_ts END WHERE scope_id=? AND step_id=?",
                      (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)))
         mid = int(esc.get("msg_id") or 0)
         if mid > 0:

@@ -141,6 +141,54 @@ def _resolve_watchdog_pause_if_owner(
     if callable(fn):
         with contextlib.suppress(Exception):
             fn(conn, scope_id, canon or session_id)
+    mute_fn = getattr(_bus, "scope_set_watchdog_muted", None)
+    if callable(mute_fn):
+        with contextlib.suppress(Exception):
+            mute_fn(conn, scope_id, False)
+    wd_get = getattr(_bus, "scope_watchdog_state_get", None)
+    wd_set = getattr(_bus, "scope_watchdog_state_set", None)
+    if callable(wd_get) and callable(wd_set):
+        with contextlib.suppress(Exception):
+            st_wd = dict(wd_get(conn, scope_id) or {})
+            if st_wd.get("muted"):
+                st_wd["muted"] = False
+                wd_set(conn, scope_id, st_wd)
+
+
+_VALID_DOMAINS = frozenset({"software", "research", "planning", "design", "writing", "ops"})
+
+
+def _infer_domain_profile(
+    goal: str,
+    constraints: str,
+    acceptance: str,
+    explicit_domain: str = "auto",
+    ctx: Any = None,
+) -> str:
+    """Resolve or infer domain preset ('software', 'research', 'planning', 'design', 'writing', 'ops')."""
+    dom = (explicit_domain or "").strip().lower()
+    if dom in _VALID_DOMAINS:
+        return dom
+    if ctx is not None and hasattr(ctx, "session_cwd"):
+        with contextlib.suppress(Exception):
+            cwd = str(ctx.session_cwd() or "").strip()
+            if cwd and Path(cwd).is_dir():
+                for marker in (".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "Makefile"):
+                    if (Path(cwd) / marker).exists():
+                        return "software"
+    blob = f"{goal} {constraints} {acceptance}".lower()
+    if any(k in blob for k in ("pytest", "npm ", "server", "api", "endpoint", "repo", "typescript", "python", "react", "bug", "refactor")):
+        return "software"
+    for cand, kws in (
+        ("research", ("research", "literature", "survey", "citations", "compare sources", "fact-check")),
+        ("planning", ("roadmap", "milestone", "strategy", "project plan", "timeline", "risk matrix")),
+        ("design", ("wireframe", "brand", "typography", "illustration", "figma", "visual layout")),
+        ("writing", ("article", "essay", "blog post", "press release", "whitepaper", "copywriting")),
+        ("ops", ("runbook", "incident", "compliance", "audit", "procurement", "checklist")),
+    ):
+        if any(k in blob for k in kws):
+            return cand
+    return "software"
 
 
 def _wake_coordinator_on_leaf_submit(
@@ -817,9 +865,30 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
         raw_status = _text(args.get("status"), "status").strip().lower() or raw_outcome
         raw_verdict = _text(args.get("verdict"), "verdict").strip().upper()
         raw_target = args.get("target") if args.get("target") is not None else args.get("target_step_id")
-        explicit_target = _resolve_step_id_ref(conn, scope_id, raw_target)
-        if raw_target is not None and str(raw_target).strip() and explicit_target <= 0:
-            return _fail(f"target {raw_target!r} not found in scope {scope_id!r}")
+        target_refs: list[str] = []
+        if raw_target is not None:
+            if isinstance(raw_target, (list, tuple)):
+                target_refs.extend(str(x).strip() for x in raw_target if str(x or "").strip())
+            else:
+                s_rt = str(raw_target).strip()
+                if s_rt:
+                    target_refs.extend(part.strip() for part in s_rt.split(",") if part.strip())
+        for extra_t in _str_list(args.get("targets")):
+            for part in extra_t.split(","):
+                p_clean = part.strip()
+                if p_clean and p_clean not in target_refs:
+                    target_refs.append(p_clean)
+        explicit_targets: list[int] = []
+        for t_ref in target_refs:
+            resolved_t = _resolve_step_id_ref(conn, scope_id, t_ref)
+            if resolved_t <= 0:
+                return _fail(
+                    f"target {t_ref!r} not found in scope {scope_id!r}",
+                    next="Pass a live or completed @name target from this swarm.",
+                )
+            if resolved_t not in explicit_targets:
+                explicit_targets.append(resolved_t)
+        explicit_target = explicit_targets[0] if explicit_targets else 0
 
         step_id = _resolve_step_id_ref(conn, scope_id, args.get("step_id"))
         step = _driver._step_fetch(conn, scope_id, step_id) if step_id else _active_step_for_session(conn, scope_id, session_id)
@@ -974,19 +1043,49 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     vr_kwargs["standalone"] = standalone
             except Exception:
                 pass
-            vres = _bus.verdict_record(
-                conn,
-                scope_id,
-                target_step_id,
-                target_attempt,
-                judge,
-                verdict_val,
-                summary,
-                evidence_refs,
-                **vr_kwargs,
-            )
-            if isinstance(vres, dict) and vres.get("ok") is False:
-                return json.dumps({**vres, "scope_id": scope_id, "step_id": step_id})
+            all_targets = explicit_targets if explicit_targets else [target_step_id]
+            vres: dict[str, Any] | Any = None
+            sup_fn = getattr(_bus, "step_supersede_lane_failures", None)
+            for tid_i in all_targets:
+                t_row = _driver._step_fetch(conn, scope_id, tid_i) or target_step
+                t_att = int(packet.get("verify_of_attempt") or (t_row or {}).get("attempt") or 1)
+                if step_id != tid_i and len(all_targets) == 1 and int(packet.get("verify_of_step") or 0) != tid_i:
+                    with contextlib.suppress(Exception):
+                        _driver._update_step_packet(
+                            conn,
+                            scope_id,
+                            step_id,
+                            {"verify_of_step": int(tid_i), "target_step_id": int(tid_i), "verify_of_attempt": int(t_att)},
+                        )
+                try:
+                    cur_v = _bus.verdict_record(
+                        conn,
+                        scope_id,
+                        tid_i,
+                        t_att,
+                        judge,
+                        verdict_val,
+                        summary,
+                        evidence_refs,
+                        **vr_kwargs,
+                    )
+                except ValueError as exc:
+                    msg_e = str(exc)
+                    if "cannot judge" in msg_e.lower():
+                        return _fail(
+                            f"Your role '{caller_role or step_role}' cannot issue verdicts; "
+                            "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
+                        )
+                    raise
+                if isinstance(cur_v, dict) and cur_v.get("ok") is False:
+                    return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
+                vres = cur_v
+                if verdict_val == "PASS" and callable(sup_fn) and tid_i > 0:
+                    t_lane = str((t_row or {}).get("lane_key") or (t_row or {}).get("name") or "")
+                    t_cs = str((t_row or {}).get("child_session") or "")
+                    if t_lane or t_cs:
+                        with contextlib.suppress(Exception):
+                            sup_fn(conn, scope_id, t_lane, int(tid_i), child_session=t_cs)
 
             # Mark judge step itself done directly without writing a delta artifact
             # (including standalone FAIL verdicts so the verifier step does not stay active/waiting)
@@ -1662,17 +1761,17 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
         if not body:
             return _fail("message is required", next="Pass message text to post on the board.")
         explicit_to = _text(args.get("to"), "to").strip()
-        is_decision = bool(_parse_bool(args.get("decision"), False)) or explicit_to.lower() == "human"
         resolves_ref = _int(args.get("resolves"), 0, low=0)
+        is_decision = (bool(_parse_bool(args.get("decision"), False)) or explicit_to.lower() == "human") and not bool(resolves_ref)
         grant_paths = _str_list(args.get("grant_paths"))
         thread_id = _text(args.get("thread_id"), "thread_id", limit=128).strip()
         reply_to = _int(args.get("reply_to"), 0, low=0)
         urgency = _text(args.get("urgency"), "urgency", limit=32).strip().lower() or "normal"
-        if urgency not in ("normal", "high", "blocking"):
+        if urgency not in ("low", "normal", "high", "urgent", "blocking"):
             return _fail("urgency must be 'normal', 'high', or 'blocking'")
+        if urgency == "blocking" and "blocking" not in set(getattr(_bus, "URGENCIES", ("low", "normal", "high", "urgent"))):
+            urgency = "urgent"
         pin = bool(_parse_bool(args.get("pin"), False))
-        if is_decision and resolves_ref:
-            return _fail("pass either decision=True or resolves=<seq>, not both")
         if grant_paths and (is_decision or resolves_ref):
             return _fail("grant_paths cannot be combined with decision or resolves")
 
@@ -1888,6 +1987,13 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     _bus.escalation_resolve_for_session(conn, scope_id, target_sess, canon_sender)
                 except Exception as exc:
                     logger.debug("escalation_resolve_for_session failed (%s / %s): %s", scope_id, target_sess, exc)
+            if is_authority_sender:
+                react_fn = getattr(_bus, "step_reactivate_blocked_for_member", None)
+                if callable(react_fn):
+                    with contextlib.suppress(Exception):
+                        react_cnt = int(react_fn(conn, scope_id, target_sess) or 0)
+                        if react_cnt > 0:
+                            _resolve_watchdog_pause_if_owner(conn, scope_id, scope, session_id)
             wres = _driver.notify_owner_or_wake(
                 conn,
                 root_id,
@@ -2035,7 +2141,11 @@ def _open_scope_impl(
         elif owner_ref.lower() not in ("primary", "owner", "user", "coordinator", "lead"):
             owner_session = owner_ref
 
-    loop_spec: dict[str, Any] = {"tier": tier}
+    explicit_domain = _text(args.get("domain"), "domain", limit=32).strip().lower() or "auto"
+    eff_domain = _infer_domain_profile(
+        vision_anchor["goal"], vision_anchor["constraints"], vision_anchor["acceptance"], explicit_domain, ctx
+    )
+    loop_spec: dict[str, Any] = {"tier": tier, "domain_profile": eff_domain}
     if workstream:
         loop_spec["workstream"] = workstream
     if not parent_scope_id:
@@ -2059,6 +2169,8 @@ def _open_scope_impl(
     sig = inspect.signature(_bus.scope_open)
     if explicit_scope_id and "scope_id" in sig.parameters:
         open_kwargs["scope_id"] = explicit_scope_id
+    if "domain_profile" in sig.parameters:
+        open_kwargs["domain_profile"] = eff_domain
 
     if auto_reuse_existing and not parent_scope_id and not explicit_scope_id and owner_session:
         with _session_open_lock(owner_session):
@@ -2171,12 +2283,14 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             return _fail("no active scope for this session (call hive_scope(action='open') first)")
 
         if action in ("retire", "cancel"):
-            target = _text(args.get("target") or args.get("member"), "target").strip()
-            if not target:
-                return _fail(f"target (@name) is required for action={action!r}")
+            raw_target = _text(args.get("target") or args.get("member"), "target").strip()
+            target_clean = raw_target.lstrip("@").strip().lower()
+            is_scope_cancel = action == "cancel" and (not target_clean or target_clean in ("*", "scope", "all"))
+            if action == "retire" and not raw_target:
+                return _fail("target (@name) is required for action='retire'")
             scope_row = _bus.scope_get(conn, scope_id) or {}
+            canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
             if session_id:
-                canon_caller = _canonical_session(conn, scope_id, session_id)
                 caller_member = _bus.member_row(conn, scope_id, canon_caller)
                 caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
                 is_owner_coord = bool(
@@ -2186,19 +2300,53 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 )
                 if not is_owner_coord:
                     return _fail(f"only the scope owner or coordinator may {action} teammates")
-            reason = _text(args.get("summary") or args.get("message") or args.get("reason"), "summary", limit=8000).strip()
+            reason = _text(args.get("summary") or args.get("message") or args.get("reason"), "summary", limit=8000).strip() or "cancelled"
             ctx = kwargs.get("ctx") or get_ctx()
+            if is_scope_cancel:
+                cancel_fn = getattr(_bus, "scope_cancel", None)
+                c_res: dict[str, Any] = {}
+                if callable(cancel_fn):
+                    c_res = dict(cancel_fn(conn, scope_id, reason=reason) or {})
+                else:
+                    c_res = dict(_bus.scope_close(conn, scope_id, canon_caller or session_id or "owner", summary=reason, force=True) or {})
+                    mute_fn = getattr(_bus, "scope_set_watchdog_muted", None)
+                    if callable(mute_fn):
+                        with contextlib.suppress(Exception):
+                            mute_fn(conn, scope_id, True)
+                affected_scopes = list(c_res.get("scope_ids") or [scope_id])
+                affected_sids = list(c_res.get("session_ids") or [])
+                silence_res = _driver._silence_scope_runtime(
+                    scope_id, conn=conn, session_ids=affected_sids, scope_ids=affected_scopes
+                )
+                for csid in affected_scopes:
+                    _cleanup_scope_headless_tabs(csid)
+                root_id = str(scope_row.get("root_swarm_id") or scope_id)
+                with contextlib.suppress(Exception):
+                    _driver._publish_lifecycle_event(
+                        "lifecycle.scope_cancel",
+                        root_id,
+                        scope_id,
+                        canon_caller or session_id or "owner",
+                        {"reason": reason, **silence_res},
+                    )
+                _driver.signal_board_event()
+                return _ok(
+                    scope_id=scope_id,
+                    action="cancel",
+                    cancelled=True,
+                    silenced=True,
+                    **silence_res,
+                )
             res = _driver.wake_member(
                 ctx,
                 conn,
                 scope_id,
-                target,
+                raw_target,
                 action,
                 message=reason,
                 by_session=session_id,
             )
             if isinstance(res, dict) and res.get("ok"):
-                _resolve_watchdog_pause_if_owner(conn, scope_id, scope_row, session_id)
                 _driver.signal_board_event()
             return json.dumps(res)
 
@@ -2550,6 +2698,11 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     return json.dumps({**res, "scope_id": scope_id})
             for closed_sid in [*descendants, scope_id]:
                 _cleanup_scope_headless_tabs(closed_sid)
+            _driver._silence_scope_runtime(
+                scope_id,
+                conn=conn,
+                scope_ids=[*descendants, scope_id],
+            )
 
             # Ensure all roster rows in closed scope are marked retired
             with contextlib.suppress(Exception):
@@ -2696,6 +2849,8 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 open_args["workstream"] = args["workstream"]
             if args.get("tier"):
                 open_args["tier"] = args["tier"]
+            if args.get("domain"):
+                open_args["domain"] = args["domain"]
             opened = _open_scope_impl(
                 conn,
                 open_args,
@@ -2941,9 +3096,21 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             spawn_overrides["workstream"] = workstream
         if race_group:
             spawn_overrides["race_group"] = race_group
+        if not created_here and objective:
+            retry_pkt: dict[str, Any] = {"objective": objective}
+            if spawn_allowed_paths:
+                retry_pkt["allowed_paths"] = spawn_allowed_paths
+            if workstream:
+                retry_pkt["workstream"] = workstream
+            with contextlib.suppress(Exception):
+                _driver._update_step_packet(conn, scope_id, int(step_id), retry_pkt)
         res = _driver.spawn_step(ctx, conn, scope_id, step_id, **spawn_overrides)
         if isinstance(res, dict) and res.get("ok"):
             _resolve_watchdog_pause_if_owner(conn, scope_id, scope_row, session_id)
+            sup_fn = getattr(_bus, "step_supersede_lane_failures", None)
+            if callable(sup_fn) and step_id > 0:
+                with contextlib.suppress(Exception):
+                    sup_fn(conn, scope_id, lane_name, int(step_id), child_session=str(res.get("child_session") or ""))
             is_queued = bool(res.get("queued"))
             slim: dict[str, Any] = {
                 "ok": True,

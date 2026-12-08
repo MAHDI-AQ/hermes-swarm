@@ -185,7 +185,7 @@ writeFileSync(join(HERE, '.plugin-under-test.mjs'), source)
 
 const mod = await import(pathToFileURL(join(HERE, '.plugin-under-test.mjs')).href + '?t=' + Date.now())
 const plugin = mod.default
-const { LaneDetail, GraphTab } = mod
+const { RoleAvatar, LaneDetail, GraphTab } = mod
 
 // ── assertions ──────────────────────────────────────────────────────────────
 let failures = 0
@@ -1445,6 +1445,242 @@ check('v10 GraphTab renders 36-node dual concentric rings, is-dense pills, dep_e
   hexClusterCount === 8 &&
   v10Hive8.includes('hsw-hex-dep-link'),
   `rings=${ringCount} nodes=${nodeCount} depEdges=${depEdgeCount} clusters=${hexClusterCount}`
+)
+
+// 12. v11.0.0 Desktop ADE contract checks (pixel girl avatars, multi-color tapering chips,
+//     chronological sticky-bottom Live Session & Board + lazy older, inline diffs, ws filters, honest workstream)
+const v11AvatarRoles = ['coordinator', 'coder', 'designer', 'breaker', 'verifier', 'secretary', 'chore', 'planner', 'analyst']
+const v11AvatarHtmls = v11AvatarRoles.map(role => ({
+  role,
+  html: renderToStaticMarkup(h(RoleAvatar, { role, size: 32, state: 'working', animated: true }))
+}))
+const v11FgColors = new Set(v11AvatarHtmls.map(x => (x.html.match(/color:(rgb\([^;"]+\))/) || [])[1]).filter(Boolean))
+const v11ThinkAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'coder', size: 28, state: 'working', phase: 'thinking', animated: true }))
+const v11BlockedAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'breaker', size: 28, state: 'blocked', animated: true }))
+const v11DoneAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'verifier', size: 28, state: 'done', animated: false }))
+check('v11 RoleAvatar renders 24x24 crispEdges pixel mascot SVGs across 9+ roles with layered animations and static fallback',
+  v11AvatarHtmls.every(x =>
+    x.html.includes('viewBox="0 0 24 24"') &&
+    x.html.includes('shape-rendering="crispEdges"') &&
+    x.html.includes('hsw-avatar-svg') &&
+    x.html.includes('data-px-layer="desk-bg"') &&
+    x.html.includes('data-px-layer="body-rig"') &&
+    x.html.includes('data-px-layer="pose-a"') &&
+    x.html.includes('data-px-layer="pose-b"') &&
+    x.html.includes('data-px-layer="screen-glow"') &&
+    x.html.includes('data-px-layer="face-light"') &&
+    x.html.includes('data-av-live="1"')
+  ) &&
+  v11FgColors.size >= 7 &&
+  v11ThinkAvHtml.includes('data-px-layer="fx-sparkle"') &&
+  v11ThinkAvHtml.includes('data-av-live="1"') &&
+  v11BlockedAvHtml.includes('data-px-layer="fx-alert"') &&
+  v11DoneAvHtml.includes('data-px-layer="fx-check"') &&
+  v11DoneAvHtml.includes('data-av-live="0"'),
+  `roles=${v11AvatarHtmls.length} distinctFg=${v11FgColors.size}`
+)
+
+const v11Tones = ['tokens', 'tools', 'posts', 'activated', 'standby', 'retiring', 'attention']
+const v11ToneColors = new Set(
+  v11Tones.map(tn => {
+    const m = css.match(new RegExp(`\\.hsw-absorb-chip\\.is-tone-${tn}\\{color:(rgb\\([^)]+\\))`))
+    return m ? m[1] : ''
+  }).filter(Boolean)
+)
+check('v11 AbsorbMetric delta chips render compact 9px translucent multi-color tones with tapering WAAPI scale (zero #hex)',
+  css.includes('.hsw-absorb-chip.is-fx-overlay{') &&
+  css.includes('font-size:9px') &&
+  css.includes('backdrop-filter:blur(6px)') &&
+  v11ToneColors.size === v11Tones.length &&
+  source.includes('scale(0.55)'),
+  `tones=${v11ToneColors.size}/${v11Tones.length}`
+)
+
+const v11LaneTranscript = {
+  ok: true,
+  name: 'v11-coder',
+  head: 145,
+  oldest_id: 46,
+  has_more_older: true,
+  total_count: 145,
+  items: [
+    {
+      id: 46,
+      role: 'assistant',
+      ts: 1796600100,
+      tool_calls: [
+        { id: 'call_p_dup', function: { name: 'read_file', arguments: JSON.stringify({ path: 'src/shared.py' }) } },
+        { id: 'call_p_edit', function: { name: 'patch', arguments: JSON.stringify({ path: 'src/app.py', old_string: 'def old_v():\n  return 1', new_string: 'def new_v():\n  return 2' }) } },
+        { id: 'call_p_write', function: { name: 'write_file', arguments: JSON.stringify({ path: 'src/new_mod.py', content: 'line1 = 1\nline2 = 2\nline3 = 3' }) } }
+      ]
+    },
+    {
+      id: 47,
+      role: 'tool',
+      tool_call_id: 'call_p_edit',
+      tool_name: 'patch',
+      ts: 1796600101,
+      content: JSON.stringify({ ok: true, diff: '--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-def old_v():\n+def new_v():' })
+    },
+    {
+      id: 48,
+      role: 'tool',
+      tool_call_id: 'call_p_write',
+      tool_name: 'write_file',
+      ts: 1796600102,
+      content: JSON.stringify({ ok: true, stdout: 'wrote 3 lines' })
+    }
+  ]
+}
+const v11LaneMember = {
+  ...activeMember,
+  session: 'rt-v11-coder',
+  name: 'v11-coder',
+  avatar_role: 'coder',
+  live_stream: {
+    phase: 'thinking',
+    thinking_text: 'LIVE_ACTIVE_THINKING_AT_BOTTOM',
+    turn_started_ts: 1796600120,
+    thinking_started_ts: 1796600121,
+    recent_tools: [
+      { tool_call_id: 'call_stream_dup_sig', tool_name: 'read_file', args_preview: 'src/shared.py', started_ts: 1796600100.5, duration_s: 0.2, ok: true },
+      { tool_call_id: 'call_stream_unique', tool_name: 'terminal', label: 'RECENT_COMPLETED_TOOL_ABOVE', args_preview: 'pytest -q', started_ts: 1796600112, duration_s: 0.9, ok: true }
+    ],
+    active_tools: {},
+    updated_ts: 1796600125
+  }
+}
+const v11BaseState = makeState('all', {})
+const v11Workstreams = [
+  {
+    id: 'ws-auth',
+    title: 'Auth & Security Guard',
+    state: 'blocked',
+    done: 1,
+    total: 3,
+    done_only: 1,
+    active_total: 3,
+    issue_count: 2,
+    has_issues: true,
+    members: [
+      { session: 'rt-v11-coder', name: 'v11-coder', role: 'coder', avatar_role: 'coder', state: 'active', display_state: 'working' },
+      { session: 'rt-v11-breaker', name: 'v11-breaker', role: 'breaker', avatar_role: 'breaker', state: 'blocked', display_state: 'blocked' }
+    ],
+    member_sessions: ['rt-v11-coder', 'rt-v11-breaker']
+  },
+  {
+    id: 'ws-docs',
+    title: 'Docs Stream',
+    state: 'active',
+    done: 1,
+    total: 2,
+    done_only: 1,
+    active_total: 2,
+    members: [
+      { session: 'rt-v11-doc', name: 'v11-doc', role: 'documenter', avatar_role: 'documenter', state: 'active', display_state: 'working' }
+    ],
+    member_sessions: ['rt-v11-doc']
+  }
+]
+const v11State = {
+  ...v11BaseState,
+  overview: {
+    ...v11BaseState.overview,
+    workstreams: v11Workstreams
+  },
+  members: [
+    v11LaneMember,
+    { session: 'rt-v11-breaker', name: 'v11-breaker', role: 'breaker', avatar_role: 'breaker', state: 'blocked', display_state: 'blocked', workstream_id: 'ws-auth' },
+    { session: 'rt-v11-doc', name: 'v11-doc', role: 'documenter', avatar_role: 'documenter', state: 'active', display_state: 'working', workstream_id: 'ws-docs' }
+  ],
+  board_has_older: true,
+  board_oldest_id: 201,
+  board_total: 145,
+  messages: [
+    { db_id: 201, seq: 201, board_seq: 201, kind: 'info', sender_session: 'rt-v11-coder', sender_label: 'v11-coder', workstream_id: 'ws-auth', body: 'CHAT_MSG_OLDEST_201', ts: 1796600001 },
+    { db_id: 202, seq: 202, board_seq: 202, kind: 'steer', sender_session: 'rt-v11-doc', sender_label: 'v11-doc', workstream_id: 'ws-docs', body: 'CHAT_MSG_MIDDLE_202', ts: 1796600002 },
+    { db_id: 203, seq: 203, board_seq: 203, kind: 'verdict', sender_session: 'rt-v11-coder', sender_label: 'v11-coder', workstream_id: 'ws-auth', body: 'CHAT_MSG_NEWEST_203', ts: 1796600003 }
+  ],
+  awaiting: {
+    ...v11BaseState.awaiting,
+    human_escalations: [
+      {
+        seq: 501,
+        kind: 'watchdog_pause',
+        is_watchdog: true,
+        from_label: 'watchdog',
+        summary: '[Watchdog Pause] Scope stalled — dismiss watchdog or cancel swarm',
+        ts: 1796600050
+      }
+    ],
+    escalations_resolved: []
+  }
+}
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+  if (queryKey[1] === 'lane') return { data: v11LaneTranscript, isError: false }
+  return { data: v11State, isError: false }
+}
+
+const v11LaneHtml = renderToStaticMarkup(h(LaneDetail, {
+  t: tFn, ctx, viewer: 'rt-this-chat', scopeId: 'all', member: v11LaneMember, telemetry: { calls: 6, tool_calls: 6, proc: 2400 }, closed: false, isRootOwner: false, onBack: () => {}, onAsk: () => {}, onOpenSession: () => {}, onMutate: () => {}
+}))
+const v11RecentIdx = v11LaneHtml.indexOf('RECENT_COMPLETED_TOOL_ABOVE')
+const v11ThinkIdx = v11LaneHtml.indexOf('LIVE_ACTIVE_THINKING_AT_BOTTOM')
+const v11SharedCount = (v11LaneHtml.match(/src\/shared\.py/g) || []).length
+check('v11 LaneDetail puts completed recent_tools ABOVE active Thinking, dedups normToolSig, renders +3 lines & Load older',
+  v11RecentIdx > 0 &&
+  v11ThinkIdx > v11RecentIdx &&
+  v11SharedCount === 1 &&
+  v11LaneHtml.includes('hsw-load-older') &&
+  v11LaneHtml.includes('hsw-tool-badge is-write hsw-mono') &&
+  v11LaneHtml.includes('+3 lines') &&
+  v11LaneHtml.includes('hsw-lane-sentinel') &&
+  css.includes('.hsw-lane-footer'),
+  `recentIdx=${v11RecentIdx} thinkIdx=${v11ThinkIdx} sharedCount=${v11SharedCount}`
+)
+
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+const v11OverviewHtml = renderToStaticMarkup(h(surface, { ctx }))
+const v11WsSliceStart = v11OverviewHtml.indexOf('Auth &amp; Security Guard')
+const v11WsSlice = v11WsSliceStart >= 0 ? v11OverviewHtml.slice(v11WsSliceStart, v11WsSliceStart + 700) : ''
+check('v11 Overview shows honest Working + issue pill on active workstream (never Blocked) and Watchdog Pause controls',
+  v11WsSlice.includes('hsw-ws-state is-active') &&
+  v11WsSlice.includes('>Working<') &&
+  !v11WsSlice.includes('>Blocked<') &&
+  v11WsSlice.includes('hsw-issue-pill') &&
+  v11WsSlice.includes('2 issues') &&
+  v11OverviewHtml.includes('hsw-esc-btn is-dismiss') &&
+  v11OverviewHtml.includes('Dismiss Watchdog') &&
+  v11OverviewHtml.includes('hsw-esc-btn is-cancel') &&
+  v11OverviewHtml.includes('Cancel Swarm'),
+  `ws=${v11WsSliceStart >= 0} stAct=${v11WsSlice.includes('hsw-ws-state is-active')} wrk=${v11WsSlice.includes('>Working<')} noBlk=${!v11WsSlice.includes('>Blocked<')} iss=${v11WsSlice.includes('hsw-issue-pill')} iss2=${v11WsSlice.includes('2 issues')} dis=${v11OverviewHtml.includes('Dismiss Watchdog')}`
+)
+
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'board' }, scopeId: {}, openSteps: {} }
+const v11BoardHtml = renderToStaticMarkup(h(surface, { ctx }))
+const v11Idx201 = v11BoardHtml.indexOf('CHAT_MSG_OLDEST_201')
+const v11Idx202 = v11BoardHtml.indexOf('CHAT_MSG_MIDDLE_202')
+const v11Idx203 = v11BoardHtml.indexOf('CHAT_MSG_NEWEST_203')
+const v11BoardLiveAvCount = (v11BoardHtml.match(/class="hsw-board-card[^"]*"[^>]*>[\s\S]{0,160}data-av-live="1"/g) || []).length
+check('v11 Board renders WhatsApp ascending order (oldest top -> newest bottom), Load older, WorkstreamFilterBar & calm avatars',
+  v11Idx201 > 0 &&
+  v11Idx202 > v11Idx201 &&
+  v11Idx203 > v11Idx202 &&
+  v11BoardHtml.includes('hsw-load-older') &&
+  v11BoardHtml.includes('hsw-ws-filter-bar') &&
+  v11BoardHtml.includes('data-ws-filter="all"') &&
+  v11BoardHtml.includes('data-ws-filter="ws-auth"') &&
+  v11BoardLiveAvCount === 0,
+  `idx=${v11Idx201}<${v11Idx202}<${v11Idx203} liveBoardAv=${v11BoardLiveAvCount}`
+)
+
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, scopeId: {}, openSteps: {} }
+const v11MembersHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('v11 Members renders WorkstreamFilterBar with workstream pills',
+  v11MembersHtml.includes('hsw-ws-filter-bar') &&
+  v11MembersHtml.includes('data-ws-filter="ws-auth"') &&
+  v11MembersHtml.includes('data-ws-filter="ws-docs"')
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

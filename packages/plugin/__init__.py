@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "10.0.0"
+VERSION = "11.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -338,6 +338,56 @@ _SPOOF_FRAGMENT_RE = re.compile(
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_closing_relay_error(exc: BaseException | None) -> bool:
+    """True when Hermes Relay raised benign teardown `RuntimeError: ... session is closing`."""
+    return isinstance(exc, RuntimeError) and "session is closing" in str(exc).lower()
+
+
+def _log_hook_warning(msg: str, exc: BaseException) -> None:
+    """Log hook errors cleanly, downgrading benign closing-session relay errors to debug."""
+    if _is_closing_relay_error(exc):
+        logger.debug(msg, exc)
+    else:
+        logger.warning(msg, exc)
+
+
+class _ClosingRelayNoiseFilter(logging.Filter):
+    """Suppress repeated benign `Hermes Relay session is closing` warning noise from relay_shared_metrics."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            exc_info = getattr(record, "exc_info", None)
+            if exc_info and len(exc_info) >= 2 and _is_closing_relay_error(exc_info[1]):
+                return False
+            msg = record.getMessage()
+            if "hermes relay session is closing" in msg.lower():
+                return False
+        except Exception:
+            pass
+        return True
+
+
+_RELAY_NOISE_FILTER = _ClosingRelayNoiseFilter()
+
+
+def _install_relay_noise_filter() -> None:
+    try:
+        rlogger = logging.getLogger("hermes_cli.observability.relay_shared_metrics")
+        if _RELAY_NOISE_FILTER not in rlogger.filters:
+            rlogger.addFilter(_RELAY_NOISE_FILTER)
+    except Exception:
+        pass
+
+
+def _remove_relay_noise_filter() -> None:
+    try:
+        rlogger = logging.getLogger("hermes_cli.observability.relay_shared_metrics")
+        while _RELAY_NOISE_FILTER in rlogger.filters:
+            rlogger.removeFilter(_RELAY_NOISE_FILTER)
+    except Exception:
+        pass
 
 _BOOT_TS = time.time()
 _BOOT_LOCK = threading.Lock()
@@ -1019,6 +1069,43 @@ def _cancel_settle_timer(session_id: str) -> None:
             prev[1].cancel()
         except Exception:
             pass
+
+
+def cancel_settled_timers_for_sessions(session_ids: Any) -> int:
+    """Cancel and remove pending settled-stream expiry timers for *session_ids* (alias-aware)."""
+    if isinstance(session_ids, str):
+        raw_iter: tuple[Any, ...] = (session_ids,)
+    else:
+        try:
+            raw_iter = tuple(session_ids or ())
+        except TypeError:
+            raw_iter = ()
+    targets: list[str] = []
+    for raw in raw_iter:
+        sid = str(raw or "").strip()
+        if not sid:
+            continue
+        if sid not in targets:
+            targets.append(sid)
+        alias = _tip_alias_get(sid)
+        if alias and alias not in targets:
+            targets.append(alias)
+    if not targets:
+        return 0
+    popped: list[threading.Timer] = []
+    with _SETTLE_LOCK:
+        for sid in targets:
+            prev = _SETTLED_TIMERS.pop(sid, None)
+            if prev is not None:
+                popped.append(prev[1])
+    cancelled = 0
+    for tm in popped:
+        try:
+            tm.cancel()
+            cancelled += 1
+        except Exception:
+            pass
+    return cancelled
 
 
 def _cancel_all_settle_timers() -> None:
@@ -1745,6 +1832,7 @@ def cleanup_scope_headless_tabs(scope_id: str) -> int:
 
 def _shutdown_runtime() -> None:
     _cancel_all_settle_timers()
+    _remove_relay_noise_filter()
     try:
         with _BROWSER_URLS_LOCK:
             pending_sids = list(_SCOPE_BROWSER_URLS.keys())
@@ -2139,17 +2227,92 @@ def _is_mutating_terminal(args: Any) -> bool:
     return False
 
 
-def _terminal_target_paths(args: Any) -> list[str]:
+_SHELL_ASSIGN_RE = re.compile(
+    r"(?:^|[;\n|&({]\s*)(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s;|&)>\r\n]+)"
+)
+_SHELL_VAR_REF_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_SHELL_CD_RE = re.compile(r"(?:^|[;\n|&({]\s*)cd\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s;|&)\r\n]+))(?=\s*(?:&&|;|\n|$))")
+_SCRATCH_VAR_NAMES = frozenset({"S", "SCR", "SCRATCH", "SCRATCH_DIR", "TMPDIR", "TMP", "TEMP"})
+
+
+def _extract_shell_vars(cmd: str) -> dict[str, str]:
+    """Extract inline POSIX shell assignments (e.g. `S=...;`, `export SCR=...`) in declaration order."""
+    vars_map: dict[str, str] = {}
+    for m in _SHELL_ASSIGN_RE.finditer(str(cmd or "")):
+        k = m.group(1)
+        raw_v = m.group(2)
+        if len(raw_v) >= 2 and raw_v[0] == raw_v[-1] and raw_v[0] in ("'", '"'):
+            val = raw_v[1:-1]
+            is_single = raw_v[0] == "'"
+        else:
+            val = raw_v
+            is_single = False
+        if not is_single and "$" in val:
+            val = _SHELL_VAR_REF_RE.sub(
+                lambda vm: vars_map.get(vm.group(1) or vm.group(2), vm.group(0)),
+                val,
+            )
+        vars_map[k] = val
+    return vars_map
+
+
+def _expand_shell_target(tok: str, var_map: Mapping[str, str], *, scratch_dir: str = "") -> str:
+    """Resolve inline variable assignments and scratch aliases (`$S`, `$SCR`, `$TMPDIR`) in target tokens."""
+    val = str(tok or "").strip()
+    if not val or "$" not in val:
+        return val
+    sc = str(scratch_dir or "").strip().rstrip("/\\")
+
+    def _sub(m: re.Match[str]) -> str:
+        vname = m.group(1) or m.group(2) or ""
+        if vname in var_map:
+            return var_map[vname]
+        if sc and vname in _SCRATCH_VAR_NAMES:
+            return sc
+        return m.group(0)
+
+    return _SHELL_VAR_REF_RE.sub(_sub, val)
+
+
+def _extract_shell_cd(cmd: str, *, base_cwd: str = "", project_root: str = "", scratch_dir: str = "") -> str:
+    """Resolve sequential `cd` commands against *base_cwd* (fallback *project_root*)."""
+    raw_cmd = str(cmd or "")
+    matches = list(_SHELL_CD_RE.finditer(raw_cmd))
+    if not matches:
+        return ""
+    var_map = _extract_shell_vars(raw_cmd)
+    anchor = str(base_cwd or project_root or "").strip()
+    cur: Path | None = Path(anchor).resolve(strict=False) if anchor else None
+    saw_cd = False
+    for m in matches:
+        cand = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not cand or cand == "-":
+            continue
+        cand = _expand_shell_target(cand, var_map, scratch_dir=scratch_dir)
+        saw_cd = True
+        p = Path(cand).expanduser() if cand.startswith("~") else Path(cand)
+        if p.is_absolute():
+            cur = p.resolve(strict=False)
+        elif cur is not None:
+            cur = (cur / p).resolve(strict=False)
+        else:
+            cur = p
+    return str(cur) if (saw_cd and cur is not None) else ""
+
+
+def _terminal_target_paths(args: Any, *, scratch_dir: str = "") -> list[str]:
     cmd = _terminal_command(args)
     if not cmd:
         return []
     analyzed = _analyze_shell(cmd)
-    targets = list(analyzed["targets"])
+    var_map = _extract_shell_vars(cmd)
+    raw_targets = list(analyzed["targets"])
+    targets = [_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in raw_targets]
     if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
         for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
             sub_mut, sub_targets = _inspect_execute_code(chunk)
             if sub_mut and sub_targets:
-                targets.extend(sub_targets)
+                targets.extend(_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in sub_targets)
     return list(dict.fromkeys(targets))
 
 
@@ -2553,12 +2716,19 @@ def _execute_code_target_paths(args: Any) -> list[str]:
     return targets
 
 
-def _mut_target_paths(tool_name: str, args: Any, *, is_write_tool: bool, is_exec_code: bool) -> list[str]:
+def _mut_target_paths(
+    tool_name: str,
+    args: Any,
+    *,
+    is_write_tool: bool,
+    is_exec_code: bool,
+    scratch_dir: str = "",
+) -> list[str]:
     if is_write_tool:
         return _write_targets(tool_name, args)
     if is_exec_code:
         return _execute_code_target_paths(args)
-    return _terminal_target_paths(args)
+    return _terminal_target_paths(args, scratch_dir=scratch_dir)
 
 
 def _is_bus_db_write_targets(targets: list[str]) -> bool:
@@ -2578,6 +2748,38 @@ def _is_swarm_skill_write_targets(targets: list[str]) -> bool:
         if "/skills/swarm/" in norm or "/skills/swarm-cooperation/" in norm or norm.endswith(("skills/swarm/skill.md", "skills/swarm-cooperation/skill.md")):
             return True
     return False
+
+
+def _is_installed_plugin_targets(targets: list[str]) -> bool:
+    """Detect mutating targets pointing at installed `plugins/hermes-swarm` or `desktop-plugins/hermes-swarm`."""
+    for raw in targets:
+        norm = str(raw or "").strip().replace("\\", "/").lower().rstrip("/")
+        if (
+            "/plugins/hermes-swarm/" in norm
+            or norm.endswith("/plugins/hermes-swarm")
+            or norm.startswith("plugins/hermes-swarm/")
+            or norm == "plugins/hermes-swarm"
+            or "/desktop-plugins/hermes-swarm/" in norm
+            or norm.endswith("/desktop-plugins/hermes-swarm")
+            or norm.startswith("desktop-plugins/hermes-swarm/")
+            or norm == "desktop-plugins/hermes-swarm"
+        ):
+            return True
+    return False
+
+
+def _is_installed_plugin_shell_tamper(cmd: str, args: Any, *, is_exec_code: bool = False) -> bool:
+    """Detect mutating shell/execute_code edits targeting installed Hermes plugin files."""
+    if not cmd:
+        return False
+    is_mut = _is_mutating_execute_code(args) if is_exec_code else _is_mutating_terminal(args)
+    if not is_mut:
+        return False
+    targets = _execute_code_target_paths(args) if is_exec_code else _terminal_target_paths(args)
+    if _is_installed_plugin_targets(targets):
+        return True
+    norm_cmd = str(cmd or "").replace("\\", "/").lower()
+    return "plugins/hermes-swarm" in norm_cmd or "desktop-plugins/hermes-swarm" in norm_cmd
 
 
 def _is_skill_manage_protected(tool_name: str, args: Any) -> bool:
@@ -2869,6 +3071,32 @@ def _matches_allowed_target(target: str, pattern: str, base_cwd: str = "", proje
     except Exception:
         is_abs_target = False
         is_abs_pat = False
+    if not is_abs_target:
+        for anchor in (base_cwd, project_root):
+            a_clean = str(anchor or "").strip()
+            if not a_clean:
+                continue
+            try:
+                abs_t = str((Path(a_clean) / raw_t).resolve(strict=False))
+            except Exception:
+                continue
+            if (
+                _matches_pattern(abs_t, raw_p, "")
+                or _matches_pattern(abs_t, raw_p, project_root)
+                or _matches_pattern(abs_t, raw_p, base_cwd)
+            ):
+                return True
+    if is_abs_target and not is_abs_pat:
+        for anchor in (project_root, base_cwd):
+            a_clean = str(anchor or "").strip()
+            if not a_clean:
+                continue
+            try:
+                abs_p = str((Path(a_clean) / raw_p).resolve(strict=False))
+            except Exception:
+                continue
+            if _matches_pattern(raw_t, abs_p, ""):
+                return True
     if not project_root and is_abs_target and not is_abs_pat:
         p_norm = _norm_posix(raw_p, "").lower().rstrip("/")
         if p_norm and p_norm not in (".", "..") and ".." not in p_norm.split("/"):
@@ -3877,7 +4105,7 @@ def _on_subagent_start(
             except Exception:
                 pass
     except Exception as exc:
-        logger.warning("hermes-swarm subagent_start failed: %s", exc)
+        _log_hook_warning("hermes-swarm subagent_start failed: %s", exc)
     finally:
         _close_conn(conn, force_close=must_close)
 
@@ -4348,7 +4576,7 @@ def _on_subagent_stop(
                 except Exception as exc:
                     logger.warning("auto-retire ephemeral leaf failed: %s", exc)
     except Exception as exc:
-        logger.warning("hermes-swarm subagent_stop failed: %s", exc)
+        _log_hook_warning("hermes-swarm subagent_stop failed: %s", exc)
     finally:
         _close_conn(conn, force_close=must_close)
 
@@ -4438,7 +4666,7 @@ def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: boo
     if any(k in arg_map for k in ("role", "role_profile", "brief", "objective")):
         return "hive_spawn"
     if "outcome" in arg_map or (
-        "summary" in arg_map and any(k in arg_map for k in ("files", "evidence", "target", "status", "verdict", "files_changed", "evidence_refs"))
+        "summary" in arg_map and any(k in arg_map for k in ("files", "evidence", "target", "status", "verdict", "files_changed", "evidence_refs", "attachments"))
     ):
         return "hive_submit"
     if "step_id" in arg_map and any(k in arg_map for k in ("verdict", "evidence_refs", "files_changed", "status")):
@@ -4446,21 +4674,63 @@ def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: boo
     if "question" in arg_map and "tried" in arg_map:
         return "hive_escalate"
     act = str(arg_map.get("action") or "").strip().lower()
-    if act in _SCOPE_ACTIONS and (allow_generic or "scope_id" in arg_map or "target" in arg_map or "goal" in arg_map or "summary" in arg_map):
+    if act in _SCOPE_ACTIONS and (
+        allow_generic
+        or any(k in arg_map for k in ("scope_id", "target", "goal", "summary", "force", "domain", "parent_scope_id", "parent_step_id"))
+    ):
         return "hive_scope"
     if act in _WAKE_ACTIONS:
         return "hive_wake"
-    if "since_seq" in arg_map or "channel" in arg_map:
+    if any(k in arg_map for k in ("since_seq", "pinned_only")):
+        return "hive_inbox"
+    if "channel" in arg_map and "message" not in arg_map and "body" not in arg_map:
         return "hive_inbox"
     if "items" in arg_map and (allow_generic or "scope_id" in arg_map or "ttl_seconds" in arg_map or "action" in arg_map):
         return "hive_claim"
     if any(k in arg_map for k in ("tier", "goal", "steps")):
         return "hive_scope"
     if ("message" in arg_map or "body" in arg_map) and (
-        allow_generic or any(k in arg_map for k in ("to", "decision", "resolves", "grant_paths", "scope_id", "kind"))
+        allow_generic or any(k in arg_map for k in ("to", "decision", "resolves", "grant_paths", "scope_id", "kind", "urgency", "attachments", "reply_to", "thread_id", "pin"))
     ):
         return "hive_post"
+    if "race_group" in arg_map and ("name" in arg_map or "brief" in arg_map):
+        return "hive_spawn"
     return ""
+
+
+_HIVE_NAME_HINT_RE = re.compile(r"\b(hive_(?:scope|spawn|post|inbox|submit|wake|escalate|claim))\b")
+
+
+def _is_empty_tool_call_payload(args: Any) -> bool:
+    """True when `tool_call` arrived empty (`{}`), had `calls: []`, or lacked both name and args."""
+    if args is None:
+        return True
+    if isinstance(args, str):
+        s = args.strip()
+        if s in ("", "{}"):
+            return True
+    payload = _args_dict(args)
+    if not payload:
+        return True
+    if "calls" in payload:
+        calls = payload.get("calls")
+        if calls is None or calls == [] or calls == "":
+            return True
+        if isinstance(calls, (list, tuple)):
+            meaningful = False
+            for item in calls:
+                if isinstance(item, Mapping):
+                    has_name = bool(str(item.get("name") or item.get("tool") or item.get("tool_name") or "").strip())
+                    raw_a = item.get("arguments") if "arguments" in item else (item.get("args") or item.get("params"))
+                    has_args = bool(_parse_json_mapping(raw_a)) or any(
+                        k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params")
+                        for k in item.keys()
+                    )
+                    if has_name or has_args:
+                        meaningful = True
+                        break
+            return not meaningful
+    return False
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any] | None:
@@ -4558,17 +4828,29 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
 
     normalized: list[dict[str, Any]] = []
     targets_hive = False
+    has_dict_entry = any(isinstance(x, Mapping) or (isinstance(x, str) and _parse_json_mapping(x) is not None) for x in calls_list[:64])
+    if not has_dict_entry:
+        return None
+    str_name_hints: list[str] = []
+
     for raw_item in calls_list:
         if isinstance(raw_item, str):
             parsed_item = _parse_json_mapping(raw_item)
             if parsed_item is None:
-                return None
+                changed = True
+                m_hint = _HIVE_NAME_HINT_RE.search(raw_item[:200])
+                if m_hint:
+                    str_name_hints.append(m_hint.group(1))
+                if normalized and len(str_name_hints) >= 1:
+                    break
+                continue
             item = parsed_item
             changed = True
         elif isinstance(raw_item, Mapping):
             item = dict(raw_item)
         else:
-            return None
+            changed = True
+            continue
 
         fn_obj = item.get("function")
         if isinstance(fn_obj, Mapping):
@@ -4628,9 +4910,41 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
             out_entry["arguments"] = {}
         normalized.append(out_entry)
 
-    if not changed or not (in_swarm or targets_hive):
+    if str_name_hints:
+        for out_entry in normalized:
+            if not out_entry.get("name"):
+                out_entry["name"] = str_name_hints[0]
+                targets_hive = True
+                changed = True
+                break
+
+    if not normalized or not changed or not (in_swarm or targets_hive):
         return None
     return {"calls": normalized}
+
+
+def _step_scratch_dir(step: Mapping[str, Any] | None, write_paths: tuple[str, ...] | list[str] = ()) -> str:
+    """Resolve the active step's assigned scratch directory from work_packet or allowed write_paths."""
+    if step:
+        raw_pkt = step.get("work_packet_json")
+        try:
+            pkt = (
+                json.loads(raw_pkt)
+                if isinstance(raw_pkt, str) and raw_pkt.strip()
+                else (raw_pkt if isinstance(raw_pkt, Mapping) else {})
+            )
+        except Exception:
+            pkt = {}
+        if isinstance(pkt, Mapping):
+            sc = str(pkt.get("scratch_dir") or "").strip()
+            if sc:
+                return sc
+    for pat in write_paths or ():
+        norm = str(pat or "").strip().replace("\\", "/").rstrip("/")
+        low = norm.lower()
+        if "/scratch/" in low or low.endswith("/scratch"):
+            return str(pat).strip()
+    return ""
 
 
 def _block_pre_tool_call(
@@ -4754,6 +5068,18 @@ def _on_pre_tool_call(
         if repaired is not None:
             return {"action": "modify", "args": repaired}
 
+        if tool_name == "tool_call" and (is_swarm or _is_opted_in_ram(session_id)) and _is_empty_tool_call_payload(eff_args):
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                eff_tool,
+                (
+                    "[swarm] Empty or incomplete `tool_call` arguments (likely truncated). "
+                    "Invoke the target tool directly by name or provide valid JSON like "
+                    "`{'calls': [{'name': 'hive_post', 'arguments': {'to': 'coordinator', 'message': '...'}}]}`."
+                ),
+            )
+
         if tool_name.startswith("hive_") or tool_name == "tool_call":
             return None
 
@@ -4767,12 +5093,15 @@ def _on_pre_tool_call(
         is_tamper_call = (is_shell and _is_bus_tamper(cmd_str, is_exec_code=is_exec_code)) or (
             is_write_tool and _is_bus_db_write_targets(write_targets)
         )
+        is_installed_plugin_prot = (is_write_tool and _is_installed_plugin_targets(write_targets)) or (
+            is_shell and _is_installed_plugin_shell_tamper(cmd_str, shell_args, is_exec_code=is_exec_code)
+        )
         is_skill_prot = _is_skill_manage_protected(eff_tool, eff_u_args) or (
             is_write_tool and _is_swarm_skill_write_targets(write_targets)
         )
 
-        # 2b. Protect swarm_bus.db & bundled swarm skills across Primary + all workers (open OR recently closed).
-        if is_tamper_call or is_skill_prot:
+        # 2b. Protect swarm_bus.db, installed plugin code & bundled swarm skills across Primary + workers.
+        if is_tamper_call or is_skill_prot or is_installed_plugin_prot:
             if _has_open_or_recent_swarm_ro(session_id):
                 if is_tamper_call:
                     return _block_pre_tool_call(
@@ -4783,6 +5112,16 @@ def _on_pre_tool_call(
                             "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
                             "blocked for all sessions (including Primary). Use `hive_scope`, `hive_spawn`, "
                             "`hive_post`, or `hive_submit` instead."
+                        ),
+                    )
+                if is_installed_plugin_prot:
+                    return _block_pre_tool_call(
+                        session_id,
+                        coords,
+                        eff_tool,
+                        (
+                            "[swarm] Live-editing installed `plugins/hermes-swarm` or "
+                            "`desktop-plugins/hermes-swarm` files is blocked during active or recently closed swarms."
                         ),
                     )
                 return _block_pre_tool_call(
@@ -4927,7 +5266,15 @@ def _on_pre_tool_call(
 
                 base_cwd = _session_or_process_cwd(eff_args)
                 project_root = _project_root_for_step(scope, step)
-                targets = _mut_target_paths(eff_tool, shell_args if is_shell else eff_u_args, is_write_tool=is_write_tool, is_exec_code=is_exec_code)
+                scratch_dir = _step_scratch_dir(step, eff.write_paths)
+                eff_cwd = _extract_shell_cd(cmd_str, base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
+                targets = _mut_target_paths(
+                    eff_tool,
+                    shell_args if is_shell else eff_u_args,
+                    is_write_tool=is_write_tool,
+                    is_exec_code=is_exec_code,
+                    scratch_dir=scratch_dir,
+                )
                 restricted_paths = tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",))
                 is_clamped = bool(
                     getattr(eff, "clamped", False)
@@ -4948,7 +5295,7 @@ def _on_pre_tool_call(
 
                 if targets and restricted_paths:
                     for target in targets:
-                        if not any(_matches_allowed_target(target, pat, base_cwd, project_root) for pat in eff.write_paths):
+                        if not any(_matches_allowed_target(target, pat, eff_cwd, project_root) for pat in eff.write_paths):
                             return _block_pre_tool_call(
                                 session_id,
                                 coords,
@@ -4964,7 +5311,14 @@ def _on_pre_tool_call(
             mode = _claims_mode_for_scope(scope)
             if mode == "off":
                 return None
-            items = _mut_target_paths(eff_tool, shell_args if is_shell else eff_u_args, is_write_tool=is_write_tool, is_exec_code=is_exec_code)
+            items_scratch = _step_scratch_dir(step, _step_allowed_paths(step) or _roster_allowed_paths(member))
+            items = _mut_target_paths(
+                eff_tool,
+                shell_args if is_shell else eff_u_args,
+                is_write_tool=is_write_tool,
+                is_exec_code=is_exec_code,
+                scratch_dir=items_scratch,
+            )
             if not items:
                 return None
             conflict_fn = getattr(_bus, "claim_conflicts_prefix", None) or getattr(_bus, "claim_conflicts", None)
@@ -4989,7 +5343,7 @@ def _on_pre_tool_call(
         finally:
             _close_conn(conn, force_close=must_close)
     except Exception as exc:
-        logger.warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
+        _log_hook_warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
         return None
 
 
@@ -5185,7 +5539,7 @@ def _on_post_tool_call(
         finally:
             _close_conn(conn, force_close=must_close)
     except Exception as exc:
-        logger.warning("hermes-swarm post_tool_call error (fail-open): %s", exc)
+        _log_hook_warning("hermes-swarm post_tool_call error (fail-open): %s", exc)
 
 
 # ── Pre-verify gate ──────────────────────────────────────────────────────────
@@ -5388,7 +5742,7 @@ def _on_pre_verify(
             ),
         }
     except Exception as exc:
-        logger.warning("hermes-swarm pre_verify error (fail-open): %s", exc)
+        _log_hook_warning("hermes-swarm pre_verify error (fail-open): %s", exc)
         return None
     finally:
         _close_conn(conn, force_close=must_close)
@@ -5770,7 +6124,7 @@ def _on_pre_llm_call(
         finally:
             _close_conn(conn, force_close=must_close)
     except Exception as exc:
-        logger.warning("hermes-swarm pre_llm_call error (fail-open): %s", exc)
+        _log_hook_warning("hermes-swarm pre_llm_call error (fail-open): %s", exc)
         return None
 
 
@@ -5861,7 +6215,7 @@ def _on_post_compaction(
         finally:
             _close_conn(conn, force_close=must_close)
     except Exception as exc:
-        logger.warning("hermes-swarm post_compaction failed: %s", exc)
+        _log_hook_warning("hermes-swarm post_compaction failed: %s", exc)
     return None
 
 
@@ -6374,7 +6728,7 @@ def _on_post_api_request(
         rev = _bump_live_rev()
         _publish_telemetry_delta(root_id, scope_id, step_id, eff_sid, rev)
     except Exception as exc:
-        logger.warning("hermes-swarm post_api_request telemetry failed: %s", exc)
+        _log_hook_warning("hermes-swarm post_api_request telemetry failed: %s", exc)
 
 
 def _on_api_request_error(
@@ -6417,7 +6771,7 @@ def _on_api_request_error(
         rev = _bump_live_rev()
         _publish_telemetry_delta(root_id, scope_id, step_id, eff_sid, rev)
     except Exception as exc:
-        logger.warning("hermes-swarm api_request_error telemetry failed: %s", exc)
+        _log_hook_warning("hermes-swarm api_request_error telemetry failed: %s", exc)
 
 
 _TELEMETRY_INT_KEYS = (
@@ -6863,6 +7217,7 @@ def register(ctx: Any) -> None:
     """Register the 5 hive_* tools, 18 safe lifecycle/gate hooks, prompt section, provider, /swarm-status, skill, and teardown."""
     global _PLUGIN_CTX, _ATEXIT_REGISTERED
     _PLUGIN_CTX = ctx
+    _install_relay_noise_filter()
     ld = _loop_driver()
     reset_fn = getattr(ld, "reset_runtime_for_start", None) if ld is not None else None
     if callable(reset_fn):

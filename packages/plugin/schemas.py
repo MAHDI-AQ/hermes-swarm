@@ -1,4 +1,4 @@
-"""Tool schemas for hermes-swarm v10.0 — 5 calm hive_* tools across 3 toolsets."""
+"""Tool schemas for hermes-swarm v11.0 — 5 calm hive_* tools across 3 toolsets."""
 
 from __future__ import annotations
 
@@ -55,7 +55,12 @@ HIVE_SUBMIT = {
             },
             "target": {
                 "type": "string",
-                "description": "Reviewers only: @name of the teammate being verified (e.g. '@api').",
+                "description": "Reviewers only: @name (or comma-separated '@a,@b') of teammate task(s) being verified.",
+            },
+            "targets": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional list of teammate @names when submitting one verdict across multiple tasks.",
             },
             "files": {
                 "type": "array",
@@ -101,6 +106,10 @@ HIVE_POST = {
             "thread_id": {
                 "type": "string",
                 "description": "Optional topic thread slug (e.g. 'auth-contract', 'ui-qa').",
+            },
+            "channel": {
+                "type": "string",
+                "description": "Optional channel slug (default 'main').",
             },
             "urgency": {
                 "type": "string",
@@ -181,11 +190,20 @@ HIVE_SCOPE = {
             "action": {
                 "type": "string",
                 "enum": ["status", "retire", "cancel", "open", "close"],
-                "description": "Required inputs by action: retire/cancel -> target; open -> goal; close -> summary (+ attachments).",
+                "description": "retire -> target; cancel -> target or omit/'*' to stop entire swarm; open -> goal; close -> summary.",
             },
             "target": {
+                "type": ["string", "null"],
+                "description": "Teammate @name for 'retire'/'cancel'; omit or '*' on 'cancel' to cancel the whole swarm.",
+            },
+            "force": {
+                "type": "boolean",
+                "description": "Optional on 'close'/'cancel': force shutdown skipping open or failed tasks.",
+            },
+            "domain": {
                 "type": "string",
-                "description": "Teammate @name when action is 'retire' or 'cancel'.",
+                "enum": ["auto", "software", "research", "planning", "design", "writing", "ops"],
+                "description": "Optional domain preset on 'open' (auto-detected if omitted).",
             },
             "goal": {
                 "type": "string",
@@ -235,6 +253,7 @@ HIVE_SPAWN = {
                     "lead",
                     "architect",
                     "strategist",
+                    "planner",
                     "librarian",
                     "coder",
                     "designer",
@@ -245,12 +264,20 @@ HIVE_SPAWN = {
                     "refinery",
                     "researcher",
                     "briefer",
+                    "secretary",
+                    "chore",
+                    "analyst",
                 ],
                 "description": (
                     "Capability profile — builders (edit owned paths): coder, designer, documenter, refinery; "
-                    "QA (read-only/blinded): verifier, auditor, breaker; explorers: researcher, librarian, briefer; "
-                    "coordination: coordinator, lead, architect, strategist."
+                    "QA (read-only/blinded): verifier, auditor, breaker; research/analysis: researcher, librarian, briefer, analyst; "
+                    "coordination/support: coordinator, lead, architect, strategist, planner, secretary, chore."
                 ),
+            },
+            "step_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional existing step_id to retry, resume, or reassign cleanly.",
             },
             "brief": {
                 "type": "string",

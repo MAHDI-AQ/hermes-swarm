@@ -41,11 +41,11 @@ def test_toolset_layout_and_token_budgets():
     assert leaf_names | collab_names | manage_names == set(names)
     assert set(tools.LEGACY_TOOL_HANDLERS) == {"hive_wake", "hive_claim", "hive_escalate"}
 
-    # Approximate token budgets (len(json) / 4): leaf <= 500 tok, all 5 <= 2,300 tok (v10 attachments/threading/DAG)
+    # Approximate token budgets (len(json) / 4): leaf <= 500 tok, all 5 <= 2,500 tok (v11 force/step_id/domain/channel/targets)
     leaf_tokens = len(json.dumps(schemas.LEAF_SCHEMAS)) / 4.0
     all_tokens = len(json.dumps(schemas.ALL_SCHEMAS)) / 4.0
     assert leaf_tokens <= 500, f"swarm-leaf too big: {leaf_tokens:.1f} tok"
-    assert all_tokens <= 2300, f"all 5 schemas too big: {all_tokens:.1f} tok"
+    assert all_tokens <= 2500, f"all 5 schemas too big: {all_tokens:.1f} tok"
 
 
 def test_every_schema_has_matching_handler_and_valid_parameters():
@@ -64,10 +64,12 @@ def test_every_schema_has_matching_handler_and_valid_parameters():
 
 def test_public_schemas_hide_internal_db_plumbing():
     scope_props = schemas.HIVE_SCOPE["parameters"]["properties"]
-    for hidden in ("owner", "tier", "max_members", "force", "include_messages", "steps"):
+    assert "force" in scope_props
+    for hidden in ("owner", "tier", "max_members", "include_messages", "steps"):
         assert hidden not in scope_props, f"HIVE_SCOPE must not expose {hidden}"
     spawn_props = schemas.HIVE_SPAWN["parameters"]["properties"]
-    for hidden in ("step_id", "requires_verdict", "ephemeral", "durable", "model_tier", "acceptance_cmd"):
+    assert "step_id" in spawn_props
+    for hidden in ("requires_verdict", "ephemeral", "durable", "model_tier", "acceptance_cmd"):
         assert hidden not in spawn_props, f"HIVE_SPAWN must not expose {hidden}"
 
 

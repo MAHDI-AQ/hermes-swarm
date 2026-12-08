@@ -687,6 +687,8 @@ def state(
     swarm: str = "",
     scope_id: str = "",
     owner: str = "",
+    board_before: int = 0,
+    board_limit: int = 100,
     request: Request = None,
 ) -> dict[str, Any]:
     """Read-only v7.0 board payload for the authenticated viewer's swarm and scope."""
@@ -714,6 +716,8 @@ def state(
             viewer=eff_viewer,
             scope_id=(scope_id or "").strip(),
             owner=(owner or "").strip().lower() in ("1", "true", "yes"),
+            board_before=max(0, int(board_before or 0)),
+            board_limit=max(1, min(int(board_limit or 100), 500)),
         )
         return payload
     except Exception as exc:
@@ -2057,6 +2061,7 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
         if req_scope.lower() == "all":
             req_scope = ""
         target_scope = root_id
+        sc_row = None
         if req_scope:
             sc_row = conn.execute(
                 "SELECT scope_id, state, closed_ts FROM scopes WHERE scope_id=? AND root_swarm_id=?",
@@ -2065,19 +2070,143 @@ def _write_say(payload: dict[str, Any], request: Any = None) -> dict[str, Any]:
             if sc_row is None:
                 return {"ok": False, "error": f"scope {req_scope!r} does not belong to this swarm"}
             target_scope = str(sc_row["scope_id"])
-            if sc_row["state"] == "closed" or sc_row["closed_ts"] is not None:
-                return {"ok": False, "error": "this scope is closed — a closed scope takes no new mail"}
-        elif root_row and (root_row["state"] == "closed" or root_row["closed_ts"] is not None):
-            return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
 
         action = str(payload.get("action") or "say").strip().lower()
-        if action not in ("say", "wake", "retire", "reply", "pause", "resume", "nudge"):
-            return {"ok": False, "error": "action must be one of: say, wake, retire, reply, pause, resume, nudge"}
+        if action not in ("say", "wake", "retire", "reply", "pause", "resume", "nudge", "dismiss_watchdog", "cancel_scope"):
+            return {"ok": False, "error": "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog, cancel_scope"}
+
+        body = str(payload.get("body") or "").strip()
+
+        if action == "dismiss_watchdog":
+            if not _rate_ok(eff_viewer):
+                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} messages a minute"}
+            if req_scope:
+                scopes_to_mute = [target_scope]
+            else:
+                scopes_to_mute = [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT scope_id FROM scopes WHERE root_swarm_id=?",
+                        (root_id,),
+                    ).fetchall()
+                ] or [root_id]
+            mute_fn = getattr(bus_mod, "scope_set_watchdog_muted", None)
+            resolve_wd_fn = getattr(bus_mod, "resolve_watchdog_pause", None)
+            if callable(mute_fn):
+                for sid_m in scopes_to_mute:
+                    mute_fn(conn, sid_m, True)
+            else:
+                scope_cols_w = {str(r[1]) for r in conn.execute("PRAGMA table_info(scopes)").fetchall()}
+                if "watchdog_muted" in scope_cols_w:
+                    ph_m = ",".join("?" * len(scopes_to_mute))
+                    conn.execute(f"UPDATE scopes SET watchdog_muted=1 WHERE scope_id IN ({ph_m})", tuple(scopes_to_mute))
+                    conn.commit()
+                if callable(resolve_wd_fn):
+                    for sid_m in scopes_to_mute:
+                        resolve_wd_fn(conn, sid_m, eff_viewer)
+            ld = _loop_driver()
+            sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+            if callable(sig_ev):
+                try:
+                    sig_ev()
+                except Exception:
+                    pass
+            _audit(
+                {
+                    "action": "dismiss_watchdog",
+                    "room": root_id,
+                    "scope_id": target_scope,
+                    "scopes_muted": scopes_to_mute,
+                    "viewer": eff_viewer,
+                }
+            )
+            return {
+                "ok": True,
+                "action": "dismiss_watchdog",
+                "swarm": root_id,
+                "room": root_id,
+                "scope_id": target_scope,
+                "scopes_muted": scopes_to_mute,
+                "watchdog_muted": True,
+            }
+
+        if action == "cancel_scope":
+            if not _rate_ok(eff_viewer):
+                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} messages a minute"}
+            cancel_fn = getattr(bus_mod, "scope_cancel", None)
+            if not callable(cancel_fn):
+                return {"ok": False, "error": "scope_cancel is unavailable in bus module"}
+            clean_reason = body[:1000] if body else "cancelled by user from cockpit"
+            res = cancel_fn(conn, target_scope, reason=clean_reason)
+            cancelled_scopes = list(res.get("scope_ids") or [target_scope])
+            cancelled_sessions = list(res.get("session_ids") or [])
+            ld = _loop_driver()
+            silence_fn = getattr(ld, "_silence_scope_runtime", None) if ld is not None else None
+            if callable(silence_fn):
+                try:
+                    sig_params = inspect.signature(silence_fn).parameters
+                    kw: dict[str, Any] = {}
+                    if "conn" in sig_params:
+                        kw["conn"] = conn
+                    if "session_ids" in sig_params:
+                        kw["session_ids"] = cancelled_sessions
+                    if "scope_ids" in sig_params:
+                        kw["scope_ids"] = cancelled_scopes
+                    silence_fn(target_scope, **kw)
+                except Exception as exc:
+                    logger.debug("_silence_scope_runtime failed for %s: %s", target_scope, exc)
+            else:
+                cancel_runner = getattr(ld, "cancel_active_runner", None) if ld is not None else None
+                if callable(cancel_runner):
+                    for sid_c in cancelled_scopes:
+                        for sess_c in cancelled_sessions:
+                            try:
+                                sig_params = inspect.signature(cancel_runner).parameters
+                                if "mark_intentional" in sig_params:
+                                    cancel_runner(sid_c, sess_c, reason="scope_cancelled", mark_intentional="cancel")
+                                else:
+                                    cancel_runner(sid_c, sess_c, reason="scope_cancelled")
+                            except Exception:
+                                pass
+            sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+            if callable(sig_ev):
+                try:
+                    sig_ev()
+                except Exception:
+                    pass
+            _audit(
+                {
+                    "action": "cancel_scope",
+                    "room": root_id,
+                    "scope_id": target_scope,
+                    "scope_ids": cancelled_scopes,
+                    "viewer": eff_viewer,
+                    "reason": clean_reason,
+                }
+            )
+            return {
+                "ok": True,
+                "action": "cancel_scope",
+                "cancelled": True,
+                "closed": True,
+                "swarm": root_id,
+                "room": root_id,
+                "scope_id": target_scope,
+                "scope_ids": cancelled_scopes,
+                "session_ids": cancelled_sessions,
+                "skipped_steps": int(res.get("skipped_steps") or 0),
+                "resolved_escalations": int(res.get("resolved_escalations") or 0),
+                "retired_members": int(res.get("retired_members") or 0),
+            }
+
+        if sc_row is not None and (sc_row["state"] == "closed" or sc_row["closed_ts"] is not None):
+            return {"ok": False, "error": "this scope is closed — a closed scope takes no new mail"}
+        if sc_row is None and root_row and (root_row["state"] == "closed" or root_row["closed_ts"] is not None):
+            return {"ok": False, "error": "this wave is closed — a closed room takes no new mail"}
 
         to = str(payload.get("to") or payload.get("target") or payload.get("member") or "").strip()
         raw_kind = str(payload.get("kind") or "steer").strip().lower()
         canonical_kind = _SAY_LEGACY_KIND_MAP.get(raw_kind, raw_kind)
-        body = str(payload.get("body") or "").strip()
         wake_flag = True if action in ("wake", "resume", "nudge") else (False if action == "pause" else bool(payload.get("wake", True)))
         reply_to_seq = payload.get("reply_to_seq")
 
@@ -2429,8 +2558,9 @@ def _transcript_for_conn(
     eff_viewer: str,
     member_id: str,
     scope_id: str = "",
-    limit: int = 120,
+    limit: int = 100,
     after: int = 0,
+    before: int = 0,
     include_tools: bool = False,
     max_bytes: int = 512_000,
 ) -> dict[str, Any]:
@@ -2490,20 +2620,51 @@ def _transcript_for_conn(
     model = str(model_row[0] or "") if model_row else ""
 
     after_id = max(0, int(after or 0))
-    lim = max(1, min(int(limit or 120), 500))
+    before_id = max(0, int(before or 0))
+    lim = max(1, min(int(limit or 100), 500))
     budget = max(2000, min(int(max_bytes or 512_000), 2_000_000))
 
     msg_cols = _state_table_columns(state, "messages")
     select_exprs = [col if col in msg_cols else f"NULL AS {col}" for col in _TRANSCRIPT_FIELDS]
-    order_dir = "ASC" if after_id > 0 else "DESC"
-    raw_rows = list(
+    role_filter = "" if include_tools else " AND (role IS NULL OR role!='tool')"
+    total_count = int(
         state.execute(
-            f"SELECT {', '.join(select_exprs)} FROM messages "
-            f"WHERE session_id=? AND id>? ORDER BY id {order_dir} LIMIT ?",
-            (state_session_id, after_id, lim),
-        )
+            f"SELECT COUNT(*) FROM messages WHERE session_id=?{role_filter}",
+            (state_session_id,),
+        ).fetchone()[0]
     )
-    ordered_rows = raw_rows if after_id > 0 else list(reversed(raw_rows))
+    if after_id > 0 and before_id <= 0:
+        ordered_rows = list(
+            state.execute(
+                f"SELECT {', '.join(select_exprs)} FROM messages "
+                f"WHERE session_id=? AND id>?{role_filter} ORDER BY id ASC LIMIT ?",
+                (state_session_id, after_id, lim),
+            )
+        )
+    elif before_id > 0:
+        where_extra = " AND id>? AND id<?" if after_id > 0 else " AND id<?"
+        q_params: tuple[Any, ...] = (
+            (state_session_id, after_id, before_id, lim + 1)
+            if after_id > 0
+            else (state_session_id, before_id, lim + 1)
+        )
+        raw_rows = list(
+            state.execute(
+                f"SELECT {', '.join(select_exprs)} FROM messages "
+                f"WHERE session_id=?{where_extra}{role_filter} ORDER BY id DESC LIMIT ?",
+                q_params,
+            )
+        )
+        ordered_rows = list(reversed(raw_rows[:lim]))
+    else:
+        raw_rows = list(
+            state.execute(
+                f"SELECT {', '.join(select_exprs)} FROM messages "
+                f"WHERE session_id=?{role_filter} ORDER BY id DESC LIMIT ?",
+                (state_session_id, lim + 1),
+            )
+        )
+        ordered_rows = list(reversed(raw_rows[:lim]))
 
     items: list[dict[str, Any]] = []
     spent = 0
@@ -2530,7 +2691,7 @@ def _transcript_for_conn(
                 if isinstance(c, dict)
             ]
             text = " -> ".join(n for n in names if n)
-        cap = 4000 if role == "tool" else 16_000
+        cap = 8000 if role == "tool" else 16_000
         clipped_content = raw_content[:cap] if raw_content else ""
         text = text[:cap]
         reasoning_val = str(md.get("reasoning") or "")
@@ -2592,6 +2753,14 @@ def _transcript_for_conn(
         tuple(dict.fromkeys(s for s in (state_session_id, member_id, canon_session_id) if s)),
         life=life,
     )
+    oldest_id = int(items[0]["id"]) if items else 0
+    has_more_older = bool(
+        items
+        and state.execute(
+            f"SELECT 1 FROM messages WHERE session_id=? AND id<?{role_filter} LIMIT 1",
+            (state_session_id, oldest_id),
+        ).fetchone()
+    )
     return {
         "ok": True,
         "swarm_id": root_id,
@@ -2604,6 +2773,9 @@ def _transcript_for_conn(
         "model": model,
         "head": head,
         "count": len(items),
+        "total_count": total_count,
+        "oldest_id": oldest_id,
+        "has_more_older": has_more_older,
         "bytes": spent,
         "max_bytes": budget,
         "include_tools": bool(include_tools),
@@ -2615,7 +2787,7 @@ def _transcript_for_conn(
         "note": (
             "Read-only view of the session Hermes wrote: this reads Hermes' own "
             "state.db, not a copy the plugin keeps. Tool results are off unless "
-            "include_tools=true, cut at 4000 chars, and the whole answer is capped "
+            "include_tools=true, cut at 8000 chars, and the whole answer is capped "
             "at max_bytes."
         ),
     }
@@ -2626,8 +2798,9 @@ def transcript(
     viewer: str = "",
     member: str = "",
     scope_id: str = "",
-    limit: int = 120,
+    limit: int = 100,
     after: int = 0,
+    before: int = 0,
     include_tools: bool = False,
     max_bytes: int = 512_000,
     request: Request = None,
@@ -2666,6 +2839,7 @@ def transcript(
             scope_id=scope_id,
             limit=limit,
             after=after,
+            before=before,
             include_tools=include_tools,
             max_bytes=max_bytes,
         )

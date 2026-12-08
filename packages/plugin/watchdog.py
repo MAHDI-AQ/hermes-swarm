@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import importlib
 import importlib.util
 import inspect
@@ -282,14 +283,49 @@ def _has_queued_or_cooldown(scope_id: str, member: dict[str, Any] | None, sessio
     return any((scope_id, sid) in queued or sid in queued or (scope_id, sid) in cooldown or sid in cooldown for sid in sids if sid)
 
 
+def _is_superseded_step(step: dict[str, Any], all_steps: list[dict[str, Any]]) -> bool:
+    """Return True when a failed, blocked, or frozen waiting step was replaced by a newer step on the same lane/session."""
+    pkt = _parse_json_obj(step.get("work_packet_json"))
+    if pkt.get("superseded_by"):
+        return True
+    st = str(step.get("status") or "").lower()
+    esc = _parse_json_obj(step.get("escalation_json"))
+    is_frozen_wait = st == "waiting" and (
+        bool(esc.get("frozen"))
+        or (str(esc.get("state") or "") == "open" and "frozen after" in str(esc.get("question") or "").lower())
+    )
+    if st not in ("failed", "blocked") and not is_frozen_wait:
+        return False
+    cur_id = int(step.get("step_id") or 0)
+    lane = str(step.get("lane_key") or pkt.get("lane_key") or step.get("name") or "").strip().lower()
+    cs = str(step.get("child_session") or "").strip()
+    for other in all_steps:
+        o_id = int(other.get("step_id") or 0)
+        if o_id <= cur_id:
+            continue
+        o_st = str(other.get("status") or "").lower()
+        o_esc = _parse_json_obj(other.get("escalation_json"))
+        o_frozen_wait = o_st == "waiting" and bool(o_esc.get("frozen"))
+        if o_st not in ("pending", "active", "waiting", "done") or o_frozen_wait:
+            continue
+        o_pkt = _parse_json_obj(other.get("work_packet_json"))
+        o_lane = str(other.get("lane_key") or o_pkt.get("lane_key") or other.get("name") or "").strip().lower()
+        o_cs = str(other.get("child_session") or "").strip()
+        if (lane and o_lane and lane == o_lane) or (cs and o_cs and cs == o_cs):
+            return True
+    return False
+
+
 def _scope_progress_epoch(conn: sqlite3.Connection, scope_id: str, steps: list[dict[str, Any]]) -> tuple[int, tuple[tuple[int, str, int], ...]]:
-    row = conn.execute(
-        "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE scope_id=? AND lower(COALESCE(sender_name, ''))!='watchdog' AND sender_session!='watchdog'",
+    """Compute execution-only progress epoch (never reset by raw chat messages or wake state flips)."""
+    row_art = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS n FROM artifacts "
+        "WHERE scope_id=? AND type IN ('delta', 'verdict', 'evidence', 'context_pack', 'scope_digest')",
         (scope_id,),
     ).fetchone()
-    max_msg = int(row["n"]) if row else 0
+    max_art = int(row_art["n"]) if row_art else 0
     step_sig = tuple((int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1)) for s in steps)
-    return (max_msg, step_sig)
+    return (max_art, step_sig)
 
 
 def _last_scope_activity_ts(conn: sqlite3.Connection, scope: dict[str, Any]) -> float:
@@ -406,6 +442,69 @@ def _budget_put(key: tuple[Any, ...], data: dict[str, Any]) -> None:
         _BUDGETS.move_to_end(key)
         while len(_BUDGETS) > _BUDGETS_MAX:
             _BUDGETS.popitem(last=False)
+
+
+def purge_scope_budgets(scope_id: str) -> int:
+    """Drop in-memory watchdog nudge budgets for scope_id on cancel/close."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return 0
+    removed = 0
+    with _STATE_LOCK:
+        for k in [k for k in _BUDGETS if k and k[0] == sid]:
+            _BUDGETS.pop(k, None)
+            removed += 1
+    return removed
+
+
+def _epoch_token(epoch: Any) -> str:
+    try:
+        return json.dumps(epoch, separators=(",", ":"), sort_keys=True)
+    except Exception:
+        return repr(epoch)
+
+
+def _budget_load(conn: sqlite3.Connection, scope_id: str, epoch: Any, target: str) -> dict[str, Any] | None:
+    key = (scope_id, epoch, target)
+    ram = _budget_get(key)
+    if ram is not None:
+        return ram
+    b = _bus()
+    wd_get = getattr(b, "scope_watchdog_state_get", None) if b is not None else None
+    if not callable(wd_get):
+        return None
+    try:
+        st = wd_get(conn, scope_id) or {}
+    except Exception:
+        return None
+    if not isinstance(st, dict) or st.get("epoch") != _epoch_token(epoch):
+        return None
+    targets = st.get("targets")
+    if isinstance(targets, dict) and isinstance(targets.get(target), dict):
+        entry = dict(targets[target])
+        _budget_put(key, entry)
+        return entry
+    return None
+
+
+def _budget_save(conn: sqlite3.Connection, scope_id: str, epoch: Any, target: str, data: dict[str, Any]) -> None:
+    _budget_put((scope_id, epoch, target), data)
+    b = _bus()
+    wd_get = getattr(b, "scope_watchdog_state_get", None) if b is not None else None
+    wd_set = getattr(b, "scope_watchdog_state_set", None) if b is not None else None
+    if not (callable(wd_get) and callable(wd_set)):
+        return
+    try:
+        tok = _epoch_token(epoch)
+        st = dict(wd_get(conn, scope_id) or {})
+        if st.get("epoch") != tok:
+            st = {"epoch": tok, "targets": {}, "muted": bool(st.get("muted"))}
+        targets = dict(st.get("targets") or {})
+        targets[str(target)] = dict(data)
+        st["targets"] = targets
+        wd_set(conn, scope_id, st)
+    except Exception as exc:
+        _log.debug("watchdog state persist skipped (%s): %s", scope_id, exc)
 
 
 def _next_escalated_target(
@@ -532,7 +631,7 @@ def _dispatch_with_ladder(
     conn: sqlite3.Connection,
     scope: dict[str, Any],
     root_scope: dict[str, Any],
-    progress_epoch: tuple[int, tuple[tuple[int, str, int], ...]],
+    progress_epoch: tuple[Any, ...],
     *,
     initial_target: str,
     initial_scope_id: str,
@@ -558,25 +657,20 @@ def _dispatch_with_ladder(
 
     while True:
         if not cur_target or cur_tier == "human":
-            # Root primary already exhausted budget 2 without progress -> emit ONE human escalation and park hands-off.
+            # Root primary exhausted nudge budget -> emit ONE human escalation, persist muted state (preserving open escalation card), NEVER wake Primary LLM!
             b = _bus()
             if not b.scope_has_open_human_escalation(conn, scope_id):
                 q = "[Watchdog Pause] The team stopped making progress after automated nudges across all levels. User guidance is needed to continue."
                 esc = b.escalation_open(conn, scope_id, asked_by=root_owner, question=q, audience="human")
                 esc_mid = int(esc.get("message_id") or 0)
-                if root_owner:
-                    _send_nudge_action(
-                        conn,
-                        scope,
-                        root_scope,
-                        target_session=root_owner,
-                        target_scope_id=root_id,
-                        tier="primary",
-                        rule=f"{rule}_human_pause",
-                        message=f"[Watchdog Pause] (id={esc_mid}) Automated nudges stalled without progress. Check with the user or resume the team via hive_spawn / hive_post.",
-                        ctx=ctx,
-                        ticket=0,
-                    )
+                wd_get = getattr(b, "scope_watchdog_state_get", None)
+                wd_set = getattr(b, "scope_watchdog_state_set", None)
+                if callable(wd_get) and callable(wd_set):
+                    with contextlib.suppress(Exception):
+                        st_wd = dict(wd_get(conn, scope_id) or {})
+                        st_wd["muted"] = True
+                        st_wd["paused_msg_id"] = esc_mid
+                        wd_set(conn, scope_id, st_wd)
                 act = {
                     "rule": f"{rule}_human_pause",
                     "scope_id": scope_id,
@@ -589,8 +683,7 @@ def _dispatch_with_ladder(
             return None, True
 
         visited.add(cur_target)
-        bkey = (scope_id, progress_epoch, cur_target)
-        entry = _budget_get(bkey)
+        entry = _budget_load(conn, scope_id, progress_epoch, cur_target)
         count = int(entry.get("count") or 0) if entry else 0
         last_ts = float(entry.get("last_nudge_ts") or 0.0) if entry else 0.0
         already_esc = bool(entry.get("escalated")) if entry else False
@@ -604,7 +697,7 @@ def _dispatch_with_ladder(
                     rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
                     use_replay=use_replay and not was_escalated,
                 )
-                _budget_put(bkey, {"count": 1, "last_nudge_ts": now_ts, "escalated": False})
+                _budget_save(conn, scope_id, progress_epoch, cur_target, {"count": 1, "last_nudge_ts": now_ts, "escalated": False})
                 act = {
                     "rule": rule if not was_escalated else f"{rule}_escalated",
                     "scope_id": scope_id,
@@ -627,7 +720,7 @@ def _dispatch_with_ladder(
                     rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
                     use_replay=use_replay and not was_escalated,
                 )
-                _budget_put(bkey, {"count": count + 1, "last_nudge_ts": now_ts, "escalated": False})
+                _budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count + 1, "last_nudge_ts": now_ts, "escalated": False})
                 act = {
                     "rule": rule if not was_escalated else f"{rule}_escalated",
                     "scope_id": scope_id,
@@ -644,7 +737,7 @@ def _dispatch_with_ladder(
                 return None, True
 
             # Budget exhausted without epoch progress -> mark exhausted and advance ONE tier up.
-            _budget_put(bkey, {"count": count, "last_nudge_ts": last_ts, "escalated": True})
+            _budget_save(conn, scope_id, progress_epoch, cur_target, {"count": count, "last_nudge_ts": last_ts, "escalated": True})
 
         nxt_target, nxt_scope, nxt_tier = _next_escalated_target(conn, scope, root_scope, cur_target, cur_tier, visited=visited)
         cur_target, cur_scope, cur_tier = nxt_target, nxt_scope, nxt_tier
@@ -672,6 +765,15 @@ def _run_scope(
     # Hard hands-off & opt-in guards.
     if scope.get("state") != "open" or scope.get("closed_ts"):
         return []
+    if int(scope.get("watchdog_muted") or 0) == 1 or int(root_scope.get("watchdog_muted") or 0) == 1:
+        return []
+    wd_get = getattr(b, "scope_watchdog_state_get", None)
+    if callable(wd_get):
+        with contextlib.suppress(Exception):
+            if (wd_get(conn, scope_id) or {}).get("muted"):
+                return []
+            if root_id != scope_id and (wd_get(conn, root_id) or {}).get("muted"):
+                return []
     if not b.is_explicit_swarm_scope_row(scope_id, scope.get("loop_spec_json"), root_id):
         return []
     if float(scope.get("created_ts") or 0.0) > now_ts - SCOPE_GRACE_S:
@@ -919,6 +1021,8 @@ def _run_scope(
     # S5: Stale non-human escalation (>60s open on steps.escalation_json or messages.need_decision).
     handled_esc_mids: set[int] = set()
     for st in steps:
+        if _is_superseded_step(st, steps):
+            continue
         esc = _parse_json_obj(st.get("escalation_json"))
         if esc.get("state") != "open" or str(esc.get("audience") or "").lower() == "human":
             continue
@@ -1056,13 +1160,14 @@ def _run_scope(
         )
         last_act = _last_scope_activity_ts(conn, scope)
         if not any_worker_busy and not owner_busy and last_act < now_ts - ALL_PARKED_STALE_S:
-            non_skipped = [s for s in steps if s.get("status") != "skipped"]
-            all_done = bool(steps) and all(s.get("status") == "done" for s in non_skipped)
-            stranded = [s for s in steps if s.get("status") in ("pending", "active", "waiting", "failed", "blocked")]
+            active_view = [s for s in steps if not _is_superseded_step(s, steps)]
+            non_skipped = [s for s in active_view if s.get("status") != "skipped"]
+            all_done = bool(active_view) and all(s.get("status") == "done" for s in non_skipped)
+            stranded = [s for s in active_view if s.get("status") in ("pending", "active", "waiting", "failed", "blocked")]
             u_target, u_scope, u_tier = _resolve_unsticker_target(conn, scope, root_scope)
             if u_target:
                 if all_done:
-                    summary = _step_summary_text(scope, steps)
+                    summary = _step_summary_text(scope, active_view)
                     msg = f"The team finished all tasks ({summary}). Review the work, update the user, and close the swarm when ready."
                     act, _ = _dispatch_with_ladder(
                         conn, scope, root_scope, epoch,
