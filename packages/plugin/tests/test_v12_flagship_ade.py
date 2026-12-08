@@ -977,3 +977,94 @@ def test_v12_wave35_blinding_outsiders_split_and_validation(v12_env):
 
     gen_after = conn.execute("SELECT lease_gen, holder_session, COUNT(*) AS cnt FROM claims WHERE scope_id=?", (sid,)).fetchone()
     assert int(gen_after["lease_gen"]) == 1 and gen_after["holder_session"] == "auth_h" and int(gen_after["cnt"]) == 1
+
+
+def test_v12_wave36_parent_scope_auth_cr_scrub_and_lease_release(v12_env):
+    tmp_path, _, conn, _, _ = v12_env
+    ws = tmp_path / "ws_w36"
+    ws.mkdir(parents=True, exist_ok=True)
+    sa = "sw-w36-a"
+    sb = "sw-w36-b"
+    bus.scope_open(conn, root_swarm_id=sa, owner_session="prim_36a", loop_spec={"cwd": str(ws)}, vision_anchor="A36", scope_id=sa)
+    bus.roster_upsert(conn, sa, "coord_36a", role_name="coordinator", role_profile="coordinator", parent_session="prim_36a")
+    bus.roster_upsert(conn, sa, "wa_36", role_name="coder", role_profile="coder", parent_session="coord_36a")
+    bus.roster_upsert(conn, sa, "r1_36", role_name="rev1", role_profile="verifier", parent_session="coord_36a")
+    bus.roster_upsert(conn, sa, "r2_36", role_name="rev2", role_profile="auditor", parent_session="coord_36a")
+    bus.roster_upsert(conn, sa, "r3_36", role_name="rev3", role_profile="breaker", parent_session="coord_36a")
+
+    bus.scope_open(conn, root_swarm_id=sb, owner_session="prim_36b", loop_spec={"cwd": str(ws)}, vision_anchor="B36", scope_id=sb)
+    bus.roster_upsert(conn, sb, "wb_36", role_name="wb", role_profile="coder", parent_session="prim_36b")
+
+    # P1-NEW-1: parent_scope_id child injection blocked for foreign worker, cold unopted outsider, and nonexistent parent
+    for rogue_sess, par_id in (
+        ("wb_36", sa),
+        ("cold_unopted_outsider", sa),
+        ("wb_36", "sw-missing-parent"),
+    ):
+        rogue = json.loads(tools.hive_scope({"action": "open", "parent_scope_id": par_id, "goal": "Rogue child"}, session_id=rogue_sess))
+        assert rogue["ok"] is False and "not authorized" in rogue["error"].lower(), (rogue_sess, par_id, rogue)
+    assert conn.execute("SELECT COUNT(*) FROM scopes WHERE parent_scope_id=?", (sa,)).fetchone()[0] == 0
+
+    legit = json.loads(tools.hive_scope({"action": "open", "parent_scope_id": sa, "goal": "Legit sub"}, session_id="coord_36a"))
+    assert legit["ok"] is True and legit["parent_scope_id"] == sa
+
+    # P2-NEW-1: hive_review(status) scrubs @handle and session in CR summary & findings while sealed
+    rev = json.loads(
+        tools.hive_review(
+            {
+                "action": "open",
+                "scope_id": sa,
+                "artifact_ref": "core.py",
+                "reviewers": ["@rev1", "@rev2", "@rev3"],
+                "quorum_mode": "majority",
+                "min_votes": 2,
+                "blind": True,
+            },
+            session_id="wa_36",
+        )
+    )
+    rid = rev["review_id"]
+    cr = json.loads(
+        tools.hive_review(
+            {
+                "action": "critique",
+                "scope_id": sa,
+                "review_id": rid,
+                "severity": "blocker",
+                "target": "L2",
+                "body": "Issue from @rev1 (r1_36) on line 2",
+            },
+            session_id="r1_36",
+        )
+    )
+    assert cr["ok"] is True
+
+    for masked_s in ("r2_36", "wa_36"):
+        st_m = json.loads(tools.hive_review({"action": "status", "scope_id": sa, "review_id": rid}, session_id=masked_s))
+        assert st_m["sealed"] is True
+        c_m = st_m["change_requests"][0]
+        assert c_m["reviewer_name"] == "blinded" and c_m["reviewer_session"] == ""
+        assert "@rev1" not in c_m["summary"] and "r1_36" not in c_m["summary"] and "[blinded]" in c_m["summary"]
+        findings_dump = json.dumps(c_m.get("findings") or [])
+        assert "@rev1" not in findings_dump and "r1_36" not in findings_dump
+
+    st_self = json.loads(tools.hive_review({"action": "status", "scope_id": sa, "review_id": rid}, session_id="r1_36"))
+    assert st_self["change_requests"][0]["reviewer_session"] == "r1_36" and "@rev1" in st_self["change_requests"][0]["summary"]
+
+    assert json.loads(tools.hive_review({"action": "vote", "scope_id": sa, "review_id": rid, "decision": "approve"}, session_id="r1_36"))["state"] == "open"
+    assert json.loads(tools.hive_review({"action": "vote", "scope_id": sa, "review_id": rid, "decision": "approve"}, session_id="r2_36"))["state"] == "converged"
+    st_unsealed = json.loads(tools.hive_review({"action": "status", "scope_id": sa, "review_id": rid}, session_id="wa_36"))
+    assert st_unsealed["sealed"] is False and "@rev1" in st_unsealed["change_requests"][0]["summary"]
+
+    # P3-NEW-1: non-holder & unclaimed lease release return ok=False without dropping real holder's lock
+    owned_f = str(ws / "owned.py")
+    bus.claim_upsert(conn, sa, owned_f, "wa_36", ttl=600)
+    rel_bad = json.loads(tools.hive_task({"action": "lease", "scope_id": sa, "op": "release", "paths": [owned_f]}, session_id="r1_36"))
+    assert rel_bad["ok"] is False and rel_bad.get("released", []) == []
+    assert conn.execute("SELECT holder_session FROM claims WHERE scope_id=?", (sa,)).fetchone()["holder_session"] == "wa_36"
+
+    rel_unclaimed = json.loads(tools.hive_task({"action": "lease", "scope_id": sa, "op": "release", "paths": [str(ws / "ghost.py")]}, session_id="wa_36"))
+    assert rel_unclaimed["ok"] is False and rel_unclaimed.get("released", []) == []
+
+    rel_ok = json.loads(tools.hive_task({"action": "lease", "scope_id": sa, "op": "release", "paths": [owned_f]}, session_id="wa_36"))
+    assert rel_ok["ok"] is True and conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=?", (sa,)).fetchone()[0] == 0

@@ -2434,9 +2434,12 @@ def _open_scope_impl(
         raise ValueError("tier must be A, B, or C")
     parent_scope_id = _text(args.get("parent_scope_id"), "parent_scope_id").strip() or None
     if parent_scope_id:
+        sess = str(session_id or "").strip()
+        if not sess or not _is_session_authorized_for_scope(conn, parent_scope_id, sess):
+            raise ValueError("Not authorized to access the requested scope.")
         parent_scope = _bus.scope_get(conn, parent_scope_id)
         if not parent_scope:
-            raise ValueError(f"parent_scope_id {parent_scope_id!r} not found")
+            raise ValueError("Not authorized to access the requested scope.")
         root_swarm_id = str(parent_scope.get("root_swarm_id") or parent_scope_id)
     else:
         pkg = _plugin_module()
@@ -4169,10 +4172,40 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     return _fail(f"lease conflict on {paths[0]!r}", conflicts=conflicts)
                 return _ok(scope_id=scope_id, op="renew", renewed=renewed, **({"conflicts": conflicts} if conflicts else {}))
             if op == "release":
+                rel_holders = [h for h in dict.fromkeys((canon_caller, session_id)) if h]
+                if not rel_holders:
+                    return _fail("caller session_id is required for op='release'")
+                released: list[str] = []
+                not_held: list[Any] = []
                 for p in paths:
-                    _bus.claim_release(conn, scope_id, p, holder)
+                    rel_ok = False
+                    last_err = f"{p!r} is not held by you"
+                    for rh in rel_holders:
+                        r = _bus.claim_release(conn, scope_id, p, rh)
+                        if isinstance(r, dict) and r.get("ok", True):
+                            rel_ok = True
+                            break
+                        if isinstance(r, dict) and r.get("error"):
+                            last_err = str(r["error"])
+                    if rel_ok:
+                        released.append(p)
+                    else:
+                        not_held.append({"item": p, "error": last_err})
+                if not released:
+                    return _fail(
+                        str(not_held[0]["error"]) if not_held else f"lease release failed for {paths[0]!r}",
+                        scope_id=scope_id,
+                        op="release",
+                        released=[],
+                        not_held=not_held,
+                    )
                 _driver.signal_board_event()
-                return _ok(scope_id=scope_id, op="release", released=paths)
+                return _ok(
+                    scope_id=scope_id,
+                    op="release",
+                    released=released,
+                    **({"not_held": not_held} if not_held else {}),
+                )
             caller_holder = canon_caller or session_id
             if not caller_holder:
                 return _fail("caller session_id is required for op='transfer'")

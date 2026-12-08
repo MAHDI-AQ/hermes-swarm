@@ -4319,6 +4319,93 @@ def _review_viewer_aliases(conn: sqlite3.Connection, scope_id: str, session_id: 
                 aliases.add(str(m[k]))
     return aliases
 
+def _scrub_sealed_reviewer_text(text: str, handles: set[str], session_ids: set[str]) -> str:
+    """Scrub blinded reviewer @handles, raw names, and session/tip IDs from sealed CR text."""
+    s = str(text or "")
+    if not s:
+        return s
+    for raw_h in sorted((h.strip().lstrip("@") for h in handles if h and h.strip().lstrip("@")), key=len, reverse=True):
+        s = re.sub(rf"@{re.escape(raw_h)}(?![A-Za-z0-9_.-])", "[blinded]", s, flags=re.IGNORECASE)
+        if len(raw_h) >= 3:
+            s = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(raw_h)}(?![A-Za-z0-9_.-])", "[blinded]", s, flags=re.IGNORECASE)
+    for raw_sid in sorted((sid.strip() for sid in session_ids if sid and len(sid.strip()) >= 3), key=len, reverse=True):
+        s = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(raw_sid)}(?![A-Za-z0-9_.-])", "[blinded]", s)
+    return s
+
+def _redact_sealed_cr_entry(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    entry: dict[str, Any],
+    *,
+    viewer_ids: set[str],
+    review_author_ids: set[str],
+) -> dict[str, Any]:
+    cc = dict(entry)
+    cr_sess = str(cc.get("reviewer_session") or "").strip()
+    cr_aliases = _review_viewer_aliases(conn, scope_id, cr_sess) if cr_sess else set()
+    if cr_sess and (cr_sess in viewer_ids or bool(cr_aliases & viewer_ids)):
+        return cc
+    raw_name = str(cc.get("reviewer_name") or "").strip()
+    handles: set[str] = {raw_name} if raw_name else set()
+    sessions: set[str] = set(cr_aliases)
+    if cr_sess:
+        sessions.add(cr_sess)
+        rm = member_row(conn, scope_id, cr_sess)
+        if rm is not None:
+            for k in ("child_session", "tip_session_id", "subagent_id"):
+                if rm.get(k):
+                    sessions.add(str(rm[k]))
+            if rm.get("role_name"):
+                handles.add(str(rm["role_name"]))
+    for nk in ("reviewer_label", "reviewer", "author_name", "author_label", "by"):
+        if cc.get(nk):
+            handles.add(str(cc[nk]))
+    for sk in ("author_session",):
+        if cc.get(sk):
+            sessions.add(str(cc[sk]))
+    cc["reviewer_session"] = ""
+    cc["reviewer_name"] = "blinded"
+    if "author_session" in cc:
+        cc["author_session"] = ""
+    for nk in ("reviewer_label", "reviewer", "author_name", "author_label", "by"):
+        if nk in cc:
+            cc[nk] = "blinded"
+    if "resolved_by" in cc:
+        rb = str(cc.get("resolved_by") or "").strip()
+        cc["resolved_by"] = rb if (rb and rb in review_author_ids and rb not in sessions) else ""
+    for tf in ("summary", "resolution"):
+        if tf in cc and isinstance(cc[tf], str):
+            cc[tf] = _scrub_sealed_reviewer_text(cc[tf], handles, sessions)
+    if isinstance(cc.get("anchor"), dict):
+        cc["anchor"] = {
+            ak: (_scrub_sealed_reviewer_text(av, handles, sessions) if isinstance(av, str) else av)
+            for ak, av in cc["anchor"].items()
+        }
+    raw_findings = cc.get("findings")
+    if isinstance(raw_findings, list):
+        clean_findings: list[Any] = []
+        for f in raw_findings:
+            if isinstance(f, str):
+                clean_findings.append(_scrub_sealed_reviewer_text(f, handles, sessions))
+            elif isinstance(f, dict):
+                fd = dict(f)
+                fd_sess = str(fd.get("reviewer_session") or "").strip()
+                if "reviewer_session" in fd and (not fd_sess or fd_sess not in viewer_ids):
+                    fd["reviewer_session"] = ""
+                    if "reviewer_name" in fd:
+                        fd["reviewer_name"] = "blinded"
+                for nk in ("author", "author_name", "reviewer_label", "reviewer"):
+                    if nk in fd:
+                        fd[nk] = "blinded"
+                for tf in ("summary", "text", "note", "body", "message", "target", "resolution"):
+                    if tf in fd and isinstance(fd[tf], str):
+                        fd[tf] = _scrub_sealed_reviewer_text(fd[tf], handles, sessions)
+                clean_findings.append(fd)
+            else:
+                clean_findings.append(f)
+        cc["findings"] = clean_findings
+    return cc
+
 def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *, viewer_session: str = "") -> dict[str, Any]:
     d = dict(r)
     scope_id = str(d["scope_id"])
@@ -4341,18 +4428,15 @@ def _format_review(conn: sqlite3.Connection, r: sqlite3.Row | dict[str, Any], *,
         all_crs = []
     sealed = blind and state == "open"
     viewer_ids = _review_viewer_aliases(conn, scope_id, viewer_session)
+    author_ids = _review_viewer_aliases(conn, scope_id, str(d.get("author_session") or ""))
     cur_round_votes = [v for v in all_votes if isinstance(v, dict) and int(v.get("round") or 1) == cur_round]
     if sealed:
         visible_votes = [v for v in all_votes if isinstance(v, dict) and str(v.get("reviewer_session") or "") in viewer_ids]
-        visible_crs = []
-        for c in all_crs:
-            if not isinstance(c, dict):
-                continue
-            cc = dict(c)
-            if str(cc.get("reviewer_session") or "") not in viewer_ids:
-                cc["reviewer_session"] = ""
-                cc["reviewer_name"] = "blinded"
-            visible_crs.append(cc)
+        visible_crs = [
+            _redact_sealed_cr_entry(conn, scope_id, c, viewer_ids=viewer_ids, review_author_ids=author_ids)
+            for c in all_crs
+            if isinstance(c, dict)
+        ]
     else:
         visible_votes = all_votes
         visible_crs = all_crs
