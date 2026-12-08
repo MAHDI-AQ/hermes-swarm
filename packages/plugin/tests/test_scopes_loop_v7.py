@@ -296,7 +296,7 @@ def test_tier_a_and_durable_kanban_fallback(env):
         )
     )
     assert out_spawn["ok"] is True
-    assert out_spawn.get("mode") == "spec_only"
+    assert "mode" not in out_spawn and out_spawn.get("status") == "planned" and out_spawn.get("launched") is False
     assert len(bus.step_ready(conn, sid)) >= 1
 
 
@@ -323,17 +323,20 @@ def test_ephemeral_leaf_recycled_on_subagent_stop_and_dual_homed_manager_resolut
     )
     assert sp["scope_id"] == "sc_c"
 
-    # hive_scope(plan) merges steps into existing plan_json without wiping existing goal/threads
+    # Removed legacy hive_scope(plan) rejects cleanly without touching existing plan_json metadata; step_create adds step-x cleanly
     conn.execute("UPDATE scopes SET plan_json=? WHERE scope_id=?", (json.dumps({"goal": "Keep me", "threads": ["t1"]}), "sc_c"))
     conn.commit()
-    tools.hive_scope(
-        {"action": "plan", "scope_id": "sc_c", "steps": [{"name": "step-x", "role_profile": "coder"}]},
-        session_id="mgr_1",
+    plan_rej = json.loads(
+        tools.hive_scope(
+            {"action": "plan", "scope_id": "sc_c", "steps": [{"name": "step-x", "role_profile": "coder"}]},
+            session_id="mgr_1",
+        )
     )
+    assert plan_rej["ok"] is False
     plan_after = json.loads(bus.scope_get(conn, "sc_c")["plan_json"])
     assert plan_after["goal"] == "Keep me"
     assert plan_after["threads"] == ["t1"]
-    assert len(plan_after["steps"]) == 1
+    bus.step_create(conn, "sc_c", name="step-x", role_profile="coder")
 
     # Ephemeral leaf retirement on subagent_stop
     bus.roster_upsert(
@@ -648,18 +651,10 @@ def test_p1_1_p1_2_tier_b_requires_verdict_default_and_glob_prefix_claims(env, t
     sc = bus.scope_open(conn, root_swarm_id="sw_p1_12", owner_session="coord", tier="B", vision_anchor="Defaults", scope_id="sc_def")
     sid = sc["scope_id"]
 
-    # P1-1 (v7.1): hive_scope(plan) defaults requires_verdict=0 unless explicitly opted in
-    tools.hive_scope(
-        {
-            "action": "plan",
-            "scope_id": sid,
-            "steps": [
-                {"name": "default-coder", "role_profile": "coder"},
-                {"name": "explicit-verdict", "role_profile": "coder", "requires_verdict": True},
-            ],
-        },
-        session_id="coord",
-    )
+    # P1-1 (v12): hive_spawn / step_create default requires_verdict=0 unless explicitly opted in
+    sp_def = json.loads(tools.hive_spawn({"scope_id": sid, "name": "default-coder", "role": "coder", "brief": "Default coder"}, session_id="coord"))
+    sp_ver = json.loads(tools.hive_spawn({"scope_id": sid, "name": "explicit-verdict", "role": "coder", "brief": "Explicit verdict", "requires_verdict": True}, session_id="coord"))
+    assert sp_def["ok"] is True and sp_ver["ok"] is True
     rows = {r["name"]: r["requires_verdict"] for r in conn.execute("SELECT name, requires_verdict FROM steps WHERE scope_id=?", (sid,)).fetchall()}
     assert rows["default-coder"] == 0
     assert rows["explicit-verdict"] == 1
@@ -1131,11 +1126,10 @@ def test_failed_hive_spawn_cleans_up_pending_step_and_cancel_marks_skipped(env, 
     assert sp_fail.get("cleaned_up_step") is True
     assert conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=?", (sid,)).fetchone()[0] == before_cnt
 
-    # 2. Existing pending step (e.g. planned via hive_scope(plan)) can be cancelled cleanly -> 'skipped' + claims freed
-    tools.hive_scope({"action": "plan", "scope_id": sid, "steps": [{"name": "obsolete", "role_profile": "coder"}]}, session_id="coord")
+    # 2. Existing pending step can be cancelled cleanly -> 'skipped' + claims freed
+    pend_id = bus.step_create(conn, sid, name="obsolete", role_profile="coder")
     pend_row = conn.execute("SELECT step_id FROM steps WHERE scope_id=? AND name='obsolete'", (sid,)).fetchone()
-    assert pend_row is not None
-    pend_id = int(pend_row["step_id"])
+    assert pend_row is not None and int(pend_row["step_id"]) == pend_id
     bus.claim_upsert(conn, sid, str(tmp_path / "obsolete.py"), f"step:{pend_id}", ttl=600)
 
     cancel_out = json.loads(tools.hive_wake({"scope_id": sid, "target": str(pend_id), "action": "cancel", "message": "superseded"}, session_id="coord"))

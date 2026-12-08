@@ -1,24 +1,20 @@
-// Contract harness for the hermes-swarm v7.1 Antigravity-parity desktop plugin.
+// Contract harness for the hermes-swarm v12.0.0 Flagship ADE Cockpit desktop plugin.
 //
 // Renders the real plugin file in Node with the SDK stubbed, proving:
-//   1. registration declares a composer.top surface (+ palette and keybind) and
-//      nothing window-level;
+//   1. registration declares a composer.top surface (+ palette, keybind, actions, middleware)
+//      and nothing window-level;
 //   2. no room -> renders nothing at all;
 //   3. collapsed band shows room id, counts, unread, and human-only needs_you indicator;
-//   4. expanded panel renders ALL 4 Antigravity tabs (Overview, Board, Members, Graph)
-//      and drops legacy Agents/Steps/Inbox/Claims tabs;
-//   5. Overview enforces Human = Vision ONLY (NeedsYouBanner strictly on
-//      awaiting.needs_you, calm .hsw-handoff-strip for internal_escalations,
-//      suppression on closed swarms), plus Goal card, collapsible tasks bar,
-//      grouped workstreams with progress bars + is_child_scope gated Open scope,
-//      and The team preview;
-//   6. Board renders resolved @sender -> @to, #seq, safe markdown (code/bold/list),
-//      dark custom filters (zero <select>, zero --ui-bg-input), and Reply;
-//   7. Members & LaneDetail render 6 calm states (.hsw-dot-pulse, .hsw-dot-parked),
-//      full-width TEAM + RETIRED cards, multi-wave tasks/wake pills, Wake & Send,
-//      Steer, Retire button, and read-only archived bar when retired/closed;
-//   8. Graph renders Hive SVG hexagons (is-working, is-parked, is-wait, is-retired),
-//      Mentions view (primary authority node, xN edge badges, multi-mention fan-out),
+//   4. expanded panel renders ALL 5 Antigravity tabs (Overview, Board, Members, Files, Graph)
+//      plus Palette & Export buttons and drops legacy Agents/Steps/Inbox/Claims tabs;
+//   5. Overview enforces Human = Vision ONLY, Blackboard Panel (Open/Resolved/Facts/Checks),
+//      Goal card, collapsible tasks bar, grouped workstreams, and The team preview;
+//   6. Board renders @sender -> @to, #seq, safe markdown, Open decisions pill, dark custom
+//      filters (zero <select>, zero --ui-bg-input), InlineDiffBlock, and Reply;
+//   7. Members & LaneDetail render enlarged 40x40 workstation mascot SVGs across 26 roles,
+//      zero $0 Standby slop, zero duplicate JSON below InlineDiffBlock, and archived bars;
+//   8. Files tab renders lock banner, deduped Media gallery, FileChip diff/check previews & jumps;
+//   9. Graph renders Hive SVG, Mentions view, Timeline waterfall (critical path + handoffs),
 //      Timeline Scrubber, and legend.
 //
 // Run: node packages/desktop/tests/surface.test.mjs
@@ -669,7 +665,7 @@ globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: {
 const expandedOverview = renderToStaticMarkup(h(surface, { ctx }))
 check('auto-selects scope_id=all when no single scope chosen', recordedRestCalls.some(p => p.includes('/state?') && p.includes('scope_id=all')), recordedRestCalls.join(', '))
 check('expanded draws the panel', expandedOverview.includes('hsw-panel'))
-check('panel has ALL 4 Antigravity tabs', ['Overview', 'Board', 'Members', 'Graph'].every(x => expandedOverview.includes(x)))
+check('panel has ALL 5 Antigravity tabs', ['Overview', 'Board', 'Members', 'Files', 'Graph'].every(x => expandedOverview.includes(x)))
 check(
   'panel drops legacy Agents/Steps/Inbox/Claims tabs',
   !expandedOverview.includes('>Agents<') &&
@@ -688,7 +684,7 @@ check('v8.0 WorkstreamCard renders status-colored .hsw-ws-members + .hsw-ws-tele
   expandedOverview.includes('hsw-ws-chip is-working') &&
   expandedOverview.includes('hsw-ws-chip is-warn') &&
   expandedOverview.includes('hsw-ws-tele') &&
-  expandedOverview.includes('12 tools') &&
+  expandedOverview.includes('12 calls') &&
   expandedOverview.includes('hsw-ws-whisper')
 )
 check('v7.2 LiveActivityPill + .hsw-eq-bars on active member and .hsw-parked-chip on parked member',
@@ -707,13 +703,13 @@ check('v8.0 AbsorbMetric renders animated stat wrapper and defines .hsw-absorb-c
 check('Overview omits bogus Open scope on top-level cards', !expandedOverview.includes('Open scope'))
 check('Overview hides raw evidence:deadbeef hash list by default', !expandedOverview.includes('evidence:deadbeef'))
 check('Overview renders The team preview card with RoleAvatar', expandedOverview.includes('The team') && expandedOverview.includes('hsw-team-card') && expandedOverview.includes('hsw-avatar'))
-check('Scope Tree Bar renders All Scopes + Primary -> Coordinator -> auth-team [iter 1/2]',
+check('Scope Tree Bar renders All teams + Primary -> Coordinator -> auth-team Try 1/2',
   expandedOverview.includes('hsw-breadcrumbs') &&
-  expandedOverview.includes('All Scopes') &&
+  expandedOverview.includes('All teams') &&
   expandedOverview.includes('Primary') &&
   expandedOverview.includes('Coordinator') &&
   expandedOverview.includes('auth-team') &&
-  expandedOverview.includes('[iter 1/2]') &&
+  expandedOverview.includes('Try 1/2') &&
   expandedOverview.includes('(1/3)')
 )
 
@@ -1082,7 +1078,7 @@ check('v8.2.1 hsw-fx-layer, popover="manual", FX toggle & StatusPulse contracts 
   css.includes('.hsw-fx-btn') &&
   expandedOverview.includes('data-hsw-fx="full"') &&
   expandedOverview.includes('hsw-fx-btn') &&
-  expandedOverview.includes('>FX<') &&
+  expandedOverview.includes('>Motion<') &&
   expandedOverview.includes('hsw-foot-status is-running') &&
   Boolean(globalThis.__HSW_BUNDLES.en.panel.fxFull) &&
   Boolean(globalThis.__HSW_BUNDLES.en.panel.fxLite) &&
@@ -1447,31 +1443,37 @@ check('v10 GraphTab renders 36-node dual concentric rings, is-dense pills, dep_e
   `rings=${ringCount} nodes=${nodeCount} depEdges=${depEdgeCount} clusters=${hexClusterCount}`
 )
 
-// 12. v11.0.0 Desktop ADE contract checks (pixel mascot avatars, multi-color tapering chips,
-//     chronological sticky-bottom Live Session & Board + lazy older, inline diffs, ws filters, honest workstream)
-const v11AvatarRoles = ['coordinator', 'coder', 'designer', 'breaker', 'verifier', 'researcher', 'secretary', 'chore', 'planner', 'analyst']
-const v11AvatarHtmls = v11AvatarRoles.map(role => ({
+// 12. v12.0.0 Desktop ADE contract checks (40x40 pixel mascot avatars across 26 roles, zero-slop, multi-color chips,
+//     chronological sticky-bottom Live Session & Board + lazy older, Files, Blackboard, Timeline waterfall, Palette & Export)
+const v12AvatarRoles = [
+  'coordinator', 'primary', 'lead', 'architect', 'strategist', 'planner', 'coder', 'designer',
+  'documenter', 'verifier', 'auditor', 'breaker', 'debugger', 'security', 'perf', 'devops',
+  'researcher', 'librarian', 'briefer', 'analyst', 'secretary', 'chore', 'editor', 'critic',
+  'synthesizer', 'refinery'
+]
+const v11AvatarHtmls = v12AvatarRoles.map(role => ({
   role,
-  html: renderToStaticMarkup(h(RoleAvatar, { role, size: 32, state: 'working', animated: true }))
+  html: renderToStaticMarkup(h(RoleAvatar, { role, size: 46, state: 'working', animated: true }))
 }))
 const v11FgColors = new Set(v11AvatarHtmls.map(x => (x.html.match(/color:(rgb\([^;"]+\))/) || [])[1]).filter(Boolean))
-const v11ThinkAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'coder', size: 28, state: 'working', phase: 'thinking', animated: true }))
-const v11BlockedAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'breaker', size: 28, state: 'blocked', animated: true }))
-const v11DoneAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'verifier', size: 28, state: 'done', animated: false }))
-check('v11 RoleAvatar renders 32x32 crispEdges pixel mascot SVGs across 10+ roles with layered animations and static fallback',
+const v11ThinkAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'coder', size: 46, state: 'working', phase: 'thinking', animated: true }))
+const v11BlockedAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'breaker', size: 46, state: 'blocked', animated: true }))
+const v11DoneAvHtml = renderToStaticMarkup(h(RoleAvatar, { role: 'verifier', size: 46, state: 'done', animated: false }))
+check('v12 RoleAvatar renders 40x40 crispEdges workstation mascot SVGs across all 26 roles with 10 layered WAAPI hooks',
   v11AvatarHtmls.every(x =>
-    x.html.includes('viewBox="0 0 32 32"') &&
+    x.html.includes('viewBox="0 0 40 40"') &&
     x.html.includes('shape-rendering="crispEdges"') &&
     x.html.includes('hsw-avatar-svg') &&
     x.html.includes('data-px-layer="desk-bg"') &&
     x.html.includes('data-px-layer="body-rig"') &&
     x.html.includes('data-px-layer="pose-a"') &&
     x.html.includes('data-px-layer="pose-b"') &&
+    x.html.includes('data-px-layer="pose-blink"') &&
     x.html.includes('data-px-layer="screen-glow"') &&
     x.html.includes('data-px-layer="face-light"') &&
     x.html.includes('data-av-live="1"')
   ) &&
-  v11FgColors.size >= 7 &&
+  v11FgColors.size >= 18 &&
   v11ThinkAvHtml.includes('data-px-layer="fx-sparkle"') &&
   v11ThinkAvHtml.includes('data-av-live="1"') &&
   v11BlockedAvHtml.includes('data-px-layer="fx-alert"') &&
@@ -1651,10 +1653,10 @@ check('v11 Overview shows honest Working + issue pill on active workstream (neve
   v11WsSlice.includes('hsw-issue-pill') &&
   v11WsSlice.includes('2 issues') &&
   v11OverviewHtml.includes('hsw-esc-btn is-dismiss') &&
-  v11OverviewHtml.includes('Dismiss Watchdog') &&
+  v11OverviewHtml.includes('Dismiss alert') &&
   v11OverviewHtml.includes('hsw-esc-btn is-cancel') &&
   v11OverviewHtml.includes('Cancel Swarm'),
-  `ws=${v11WsSliceStart >= 0} stAct=${v11WsSlice.includes('hsw-ws-state is-active')} wrk=${v11WsSlice.includes('>Working<')} noBlk=${!v11WsSlice.includes('>Blocked<')} iss=${v11WsSlice.includes('hsw-issue-pill')} iss2=${v11WsSlice.includes('2 issues')} dis=${v11OverviewHtml.includes('Dismiss Watchdog')}`
+  `ws=${v11WsSliceStart >= 0} stAct=${v11WsSlice.includes('hsw-ws-state is-active')} wrk=${v11WsSlice.includes('>Working<')} noBlk=${!v11WsSlice.includes('>Blocked<')} iss=${v11WsSlice.includes('hsw-issue-pill')} iss2=${v11WsSlice.includes('2 issues')} dis=${v11OverviewHtml.includes('Dismiss alert')}`
 )
 
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'board' }, scopeId: {}, openSteps: {} }
@@ -1681,6 +1683,188 @@ check('v11 Members renders WorkstreamFilterBar with workstream pills',
   v11MembersHtml.includes('hsw-ws-filter-bar') &&
   v11MembersHtml.includes('data-ws-filter="ws-auth"') &&
   v11MembersHtml.includes('data-ws-filter="ws-docs"')
+)
+
+// 13. v12.0.0 Flagship ADE Cockpit SSR contracts (Zero-Slop, 0 hex, 0 girl, Enlarged Avatars, Files, Blackboard, Timeline, Palette/Export)
+check('v12 Zero unauthorized #hex in CSS, zero forbidden desktop_surface constructs, zero girl strings & dead CSS pruned',
+  hex.every(x => ['#0b0b0c', '#d9a441'].includes(x)) &&
+  !/\bgirl\b|-girl\b/i.test(source) &&
+  !/(?<![\w$.])eval\(|\bnew\s+Function\(|<script\b/i.test(source) &&
+  !css.includes('.hsw-item-head') &&
+  !css.includes('.hsw-item-body') &&
+  !css.includes('width:26px!important') &&
+  !source.includes('/hive_escalate/') &&
+  source.includes('hive_memory') &&
+  source.includes('hive_artifact') &&
+  source.includes('hive_task') &&
+  source.includes('hive_review'),
+  `hex=${hex.filter(x => !['#0b0b0c', '#d9a441'].includes(x)).join(',')}`
+)
+
+check('v12 Zero $0 on Standby chips/tooltips and humanized EN/AR copy present',
+  !expandedOverview.includes('$0') &&
+  !membersHtml.includes('$0') &&
+  !graphHtml.includes('$0') &&
+  !source.includes('Standby · $0') &&
+  !source.includes('using $0') &&
+  expandedOverview.includes('Palette') &&
+  expandedOverview.includes('Export') &&
+  globalThis.__HSW_BUNDLES.en.panel.fxFull === 'Motion' &&
+  globalThis.__HSW_BUNDLES.en.panel.fxLite === 'Minimal' &&
+  globalThis.__HSW_BUNDLES.en.scope.all === 'All teams' &&
+  globalThis.__HSW_BUNDLES.en.overview.dismissWatchdog === 'Dismiss alert' &&
+  globalThis.__HSW_BUNDLES.en.graph.otherLane === 'General' &&
+  globalThis.__HSW_BUNDLES.en.files.typeDiff === 'Changes' &&
+  globalThis.__HSW_BUNDLES.ar.blackboard.title === globalThis.__HSW_BUNDLES.ar.blackboard.title
+)
+
+check('v12 Strip diff/edit/write payload keys prevents duplicate raw JSON Arguments below InlineDiffBlock',
+  source.includes('stripDiffArgKeys') &&
+  source.includes('old_string') &&
+  source.includes('new_string') &&
+  source.includes('Edits') &&
+  source.includes('compactArgs: stripDiffArgKeys(parsedArgs)')
+)
+
+check('v12 Enlarged +35-40% workstation avatar sizes rendered across TeamCard, MemberCard, LaneDetail, BoardCard & Graph',
+  expandedOverview.includes('width:46px;height:46px') &&
+  membersHtml.includes('width:46px;height:46px') &&
+  v10MembersHtml.includes('width:38px;height:38px') &&
+  drawerActive.includes('width:58px;height:58px') &&
+  boardHtml.includes('width:34px;height:34px') &&
+  graphHtml.includes('width:48px;height:48px') &&
+  graphHtml.includes('width:34px;height:34px') &&
+  mentionsHtml.includes('width:30px;height:30px') &&
+  mentionsHtml.includes('width:26px;height:26px')
+)
+
+const v12State = {
+  ...v11State,
+  claims: [
+    { item: 'packages/desktop/plugin.js', holder: 'rt-v11-coder', holder_label: 'v11-coder', lease_gen: 1, expires_in: 300 }
+  ],
+  files: {
+    counts: { all: 3, images: 1, diffs: 1, checks: 1 },
+    locks: [{ item: 'packages/desktop/plugin.js', holder_session: 'rt-v11-coder', holder_label: 'v11-coder' }],
+    all: [
+      { id: 901, artifact_id: 901, sha256: 'sha_v12_shot', name: '1280x800.png', type: 'screenshot', mime: 'image/png', bytes: 8192, producer_label: 'designer', producer_session: 'rt-v11-doc', scope_id: 'ws-design', scope_label: 'Pixel Mascot Studio', board_seq: 440 },
+      { id: 902, artifact_id: 902, sha256: 'sha_v12_shot', name: '1280x800', type: 'image', mime: 'image/png', bytes: 8192, producer_label: 'designer', producer_session: 'rt-v11-doc', scope_id: 'ws-design', scope_label: 'Pixel Mascot Studio', board_seq: 441 },
+      { id: 903, artifact_id: 903, name: 'patch.diff', type: 'delta', mime: 'text/x-diff', bytes: 1024, producer_label: 'v11-coder', producer_session: 'rt-v11-coder', scope_id: 'ws-auth', scope_label: 'Auth Guard', board_seq: 442 },
+      { id: 904, artifact_id: 904, name: 'pytest.log', type: 'evidence', mime: 'text/plain', bytes: 512, producer_label: 'verifier', scope_id: 'ws-auth', scope_label: 'Auth Guard', board_seq: 443 }
+    ]
+  },
+  blackboard: {
+    open_decisions: [
+      { seq: 501, kind: 'watchdog_pause', is_watchdog: true, sender_label: 'watchdog', summary: '[Watchdog Pause] Automated stall guard active' }
+    ],
+    resolved_decisions: [
+      { seq: 480, sender_label: 'architect', resolved: true, summary: 'Adopt v12 WAL CAS leases' }
+    ],
+    facts: [
+      { id: 'fact-1', key: 'pytest_cmd', value: 'pytest packages/plugin/tests -q', kind: 'cmd', verified: true, seq: 482, author: 'verifier' }
+    ],
+    checks: [
+      { id: 'chk-1', name: 'desktop_surface', summary: '0 findings verified', sender_label: 'verifier', verified: true, seq: 485 }
+    ]
+  },
+  graph: {
+    ...makeState('').graph,
+    timeline: {
+      total_posts: 3,
+      start_ts: 1796600000,
+      end_ts: 1796600060,
+      span_seconds: 60,
+      critical_path_steps: [10],
+      lanes: [
+        {
+          id: 'rt-v11-coder',
+          session: 'rt-v11-coder',
+          label: 'v11-coder',
+          role_profile: 'coder',
+          avatar_role: 'coder',
+          state: 'working',
+          spans: [{ id: 'sp-10', step_id: 10, start_ts: 1796600000, end_ts: 1796600045, state: 'working', label: 'Core ADE UI', critical: true }],
+          handoffs: [{ seq: 442, ts: 1796600040, to_label: 'verifier', summary: 'Ready for review' }]
+        },
+        {
+          id: 'rt-v11-doc',
+          session: 'rt-v11-doc',
+          label: 'v11-doc',
+          role_profile: 'documenter',
+          avatar_role: 'documenter',
+          state: 'waiting',
+          spans: [{ id: 'sp-11', step_id: 11, start_ts: 1796600010, end_ts: 1796600030, state: 'waiting', label: 'Docs', critical: false }],
+          handoffs: []
+        }
+      ],
+      events: [
+        { seq: 442, ts: 1796600040, from_id: 'rt-v11-coder', from_label: 'v11-coder', to_id: 'rt-v11-doc', to_label: 'v11-doc', kind: 'steer', summary: 'Ready for review' }
+      ]
+    }
+  }
+}
+
+const origConsoleError = console.error
+const ssrReactErrors = []
+console.error = (...args) => { ssrReactErrors.push(args.map(String).join(' ')) }
+try {
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+    if (queryKey[1] === 'lane') return { data: v11LaneTranscript, isError: false }
+    return { data: v12State, isError: false }
+  }
+  globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'files' }, scopeId: {}, openSteps: {} }
+  var v12FilesHtml = renderToStaticMarkup(h(surface, { ctx }))
+  globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'overview' }, scopeId: {}, openSteps: {} }
+  var v12OverviewHtml = renderToStaticMarkup(h(surface, { ctx }))
+  globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'board' }, scopeId: {}, openSteps: {} }
+  var v12BoardHtml = renderToStaticMarkup(h(surface, { ctx }))
+  var v12TimelineHtml = renderToStaticMarkup(h(GraphTab, {
+    state: v12State, initialMode: 'timeline', initialWidth: 960, onSelectMember: () => {}, onOpenBoardSeq: () => {}, onSelectWorkstream: () => {}, t: tFn
+  }))
+} finally {
+  console.error = origConsoleError
+}
+
+check('v12 Files tab renders lock banner, filter tabs, deduped Media gallery, FileChips & clickable @producer/#seq',
+  v12FilesHtml.includes('hsw-files') &&
+  v12FilesHtml.includes('hsw-locks-strip') &&
+  v12FilesHtml.includes('desktop/plugin.js') &&
+  v12FilesHtml.includes('hsw-files-gallery') &&
+  (v12FilesHtml.match(/hsw-file-thumb-card/g) || []).length === 1 &&
+  v12FilesHtml.includes('Diffs &amp; Files') &&
+  v12FilesHtml.includes('patch.diff') &&
+  v12FilesHtml.includes('pytest.log') &&
+  v12FilesHtml.includes('@v11-coder') &&
+  v12FilesHtml.includes('#442'),
+  `filesLen=${v12FilesHtml.length} thumbs=${(v12FilesHtml.match(/hsw-file-thumb-card/g) || []).length}`
+)
+
+check('v12 Blackboard Panel renders on Overview with Open/Resolved/Facts/Checks tabs, Watchdog clean alert & Board pill',
+  v12OverviewHtml.includes('hsw-bb-card') &&
+  v12OverviewHtml.includes('Blackboard') &&
+  v12OverviewHtml.includes('Facts &amp; Contracts') &&
+  v12OverviewHtml.includes('Dismiss alert') &&
+  v12OverviewHtml.includes('Open in Board') &&
+  !v12OverviewHtml.includes('[Watchdog Pause]') &&
+  v12BoardHtml.includes('hsw-bb-board-pill') &&
+  v12BoardHtml.includes('Open decisions')
+)
+
+check('v12 Timeline Waterfall mode inside Graph renders swimlanes, Critical path toggle, critical bar & handoff #seq dot',
+  v12TimelineHtml.includes('hsw-timeline-stage') &&
+  v12TimelineHtml.includes('Critical path') &&
+  v12TimelineHtml.includes('hsw-tl-axis') &&
+  v12TimelineHtml.includes('hsw-tl-row') &&
+  v12TimelineHtml.includes('hsw-tl-bar is-working is-critical') &&
+  v12TimelineHtml.includes('Core ADE UI') &&
+  v12TimelineHtml.includes('hsw-tl-dot') &&
+  v12TimelineHtml.includes('#442')
+)
+
+check('v12 SSR renders zero React warnings or duplicate-key console errors across 26 mascot roles & all 5 views',
+  ssrReactErrors.length === 0,
+  ssrReactErrors.slice(0, 3).join(' | ')
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

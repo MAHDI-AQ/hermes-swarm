@@ -159,18 +159,32 @@ def v9_env(tmp_path, monkeypatch):
 
 def test_v90_five_tool_24_param_contract_and_calm_schemas(v9_env):
     _, _, _, ctx = v9_env
-    expected_tools = {"hive_scope", "hive_spawn", "hive_post", "hive_inbox", "hive_submit"}
-    assert len(schemas.ALL_SCHEMAS) == 5
+    expected_tools = {
+        "hive_scope",
+        "hive_spawn",
+        "hive_post",
+        "hive_inbox",
+        "hive_submit",
+        "hive_memory",
+        "hive_artifact",
+        "hive_task",
+        "hive_review",
+    }
+    assert len(schemas.ALL_SCHEMAS) == 9
     assert schemas.PUBLIC_SCHEMAS == schemas.ALL_SCHEMAS
     assert {s["name"] for s in schemas.ALL_SCHEMAS} == expected_tools
     assert {t["name"] for t in ctx.tools} == expected_tools
 
     total_params = sum(len(s["parameters"]["properties"]) for s in schemas.ALL_SCHEMAS)
-    assert total_params == 42, f"Expected exact 42 schema properties in v11, got {total_params}"
+    assert total_params == 93, f"Expected exact 93 schema properties in v12, got {total_params}"
     assert {"force", "domain"} <= set(schemas.HIVE_SCOPE["parameters"]["properties"].keys())
     assert "step_id" in schemas.HIVE_SPAWN["parameters"]["properties"]
     assert "channel" in schemas.HIVE_POST["parameters"]["properties"]
     assert "targets" in schemas.HIVE_SUBMIT["parameters"]["properties"]
+    assert {"action", "key", "value", "project_key", "since_id"} <= set(schemas.HIVE_MEMORY["parameters"]["properties"].keys())
+    assert {"action", "artifact_id", "start_line", "end_line", "anchor"} <= set(schemas.HIVE_ARTIFACT["parameters"]["properties"].keys())
+    assert {"action", "filter", "subtasks", "op", "ttl_s"} <= set(schemas.HIVE_TASK["parameters"]["properties"].keys())
+    assert {"action", "review_id", "artifact_ref", "quorum_mode", "blind"} <= set(schemas.HIVE_REVIEW["parameters"]["properties"].keys())
 
     deleted_props = {
         "owner",

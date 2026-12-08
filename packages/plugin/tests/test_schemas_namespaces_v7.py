@@ -17,12 +17,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
 
 def test_toolset_layout_and_token_budgets():
-    assert len(schemas.ALL_SCHEMAS) == 5
+    assert len(schemas.ALL_SCHEMAS) == 9
     names = [s["name"] for s in schemas.ALL_SCHEMAS]
     assert set(names) == {
         "hive_submit",
         "hive_inbox",
         "hive_post",
+        "hive_memory",
+        "hive_artifact",
+        "hive_task",
+        "hive_review",
         "hive_scope",
         "hive_spawn",
     }
@@ -36,16 +40,16 @@ def test_toolset_layout_and_token_budgets():
     manage_names = {s["name"] for s in schemas.TOOLSET_SCHEMAS[schemas.TOOLSET_MANAGE]}
 
     assert leaf_names == {"hive_submit"}
-    assert collab_names == {"hive_post", "hive_inbox"}
+    assert collab_names == {"hive_post", "hive_inbox", "hive_memory", "hive_artifact", "hive_task", "hive_review"}
     assert manage_names == {"hive_scope", "hive_spawn"}
     assert leaf_names | collab_names | manage_names == set(names)
     assert set(tools.LEGACY_TOOL_HANDLERS) == {"hive_wake", "hive_claim", "hive_escalate"}
 
-    # Approximate token budgets (len(json) / 4): leaf <= 500 tok, all 5 <= 2,500 tok (v11 force/step_id/domain/channel/targets)
+    # Approximate token budgets (len(json) / 4): leaf <= 500 tok, all 9 <= 4,600 tok
     leaf_tokens = len(json.dumps(schemas.LEAF_SCHEMAS)) / 4.0
     all_tokens = len(json.dumps(schemas.ALL_SCHEMAS)) / 4.0
     assert leaf_tokens <= 500, f"swarm-leaf too big: {leaf_tokens:.1f} tok"
-    assert all_tokens <= 2500, f"all 5 schemas too big: {all_tokens:.1f} tok"
+    assert all_tokens <= 4600, f"all 9 schemas too big: {all_tokens:.1f} tok"
 
 
 def test_every_schema_has_matching_handler_and_valid_parameters():

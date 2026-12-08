@@ -37,6 +37,7 @@ class RoleProfile:
     default_path_globs: tuple[str, ...] = ()
     allowed_toolsets: tuple[str, ...] = ("swarm-leaf", "swarm-collab", "file", "terminal")
     default_model_tier: str = "fast"
+    default_reasoning_effort: str = "medium"
     max_attempts: int = 2
     ephemeral: bool = False
     blinded_review: bool = False
@@ -83,6 +84,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=_COORDINATOR_COORD_GLOBS,
         allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
         default_model_tier="reasoning",
+        default_reasoning_effort="high",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -100,6 +102,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=_COORDINATOR_COORD_GLOBS,
         allowed_toolsets=("swarm-leaf", "swarm-collab", "swarm-manage", "file", "terminal"),
         default_model_tier="reasoning",
+        default_reasoning_effort="high",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -115,8 +118,9 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=(),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="fast",
+        default_reasoning_effort="low",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -134,6 +138,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="reasoning",
+        default_reasoning_effort="high",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -149,8 +154,9 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=("**",),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="reasoning",
+        default_reasoning_effort="high",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -166,8 +172,9 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=("**",),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web", "notes"),
         default_model_tier="fast",
+        default_reasoning_effort="medium",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -183,8 +190,9 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=(),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="fast",
+        default_reasoning_effort="medium",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -202,6 +210,80 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="coding",
+        default_reasoning_effort="high",
+        max_attempts=3,
+        ephemeral=False,
+    ),
+    "debugger": RoleProfile(
+        name="debugger",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=True,
+        requires_evidence_by_default=True,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="coding",
+        default_reasoning_effort="high",
+        max_attempts=3,
+        ephemeral=False,
+    ),
+    "security": RoleProfile(
+        name="security",
+        hermes_role="reviewer",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=True,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
+        default_model_tier="reasoning",
+        default_reasoning_effort="high",
+        max_attempts=3,
+        ephemeral=False,
+        blinded_review=True,
+    ),
+    "perf": RoleProfile(
+        name="perf",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=True,
+        requires_evidence_by_default=True,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        default_model_tier="coding",
+        default_reasoning_effort="high",
+        max_attempts=3,
+        ephemeral=False,
+    ),
+    "devops": RoleProfile(
+        name="devops",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=True,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=True,
+        requires_evidence_by_default=True,
+        default_path_globs=("**",),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
+        default_model_tier="coding",
+        default_reasoning_effort="medium",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -219,6 +301,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
         default_model_tier="coding",
+        default_reasoning_effort="medium",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -236,6 +319,25 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("docs/**", "*.md", "**/*.md"),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="fast",
+        default_reasoning_effort="medium",
+        max_attempts=3,
+        ephemeral=False,
+    ),
+    "editor": RoleProfile(
+        name="editor",
+        hermes_role="coder",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("docs/**", "*.md", "**/*.md", "**/*.txt"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
+        default_model_tier="reasoning",
+        default_reasoning_effort="medium",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -253,6 +355,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=(),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="reasoning",
+        default_reasoning_effort="high",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -270,6 +373,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=(),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
         default_model_tier="coding",
+        default_reasoning_effort="high",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -287,6 +391,26 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=(),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
         default_model_tier="coding",
+        default_reasoning_effort="high",
+        max_attempts=2,
+        ephemeral=False,
+        blinded_review=True,
+    ),
+    "critic": RoleProfile(
+        name="critic",
+        hermes_role="reviewer",
+        can_manage=False,
+        allow_write_by_default=False,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=True,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=(),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
+        default_model_tier="reasoning",
+        default_reasoning_effort="high",
         max_attempts=2,
         ephemeral=False,
         blinded_review=True,
@@ -305,6 +429,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="coding",
+        default_reasoning_effort="high",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -320,8 +445,9 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=("docs/**", "*.md", "**/*.md"),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "notes"),
         default_model_tier="fast",
+        default_reasoning_effort="low",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -339,6 +465,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         default_path_globs=("**",),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
         default_model_tier="fast",
+        default_reasoning_effort="low",
         max_attempts=3,
         ephemeral=False,
     ),
@@ -354,8 +481,9 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=("**",),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="reasoning",
+        default_reasoning_effort="medium",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -371,8 +499,27 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         needs_refinery=False,
         requires_evidence_by_default=False,
         default_path_globs=(),
-        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
         default_model_tier="reasoning",
+        default_reasoning_effort="medium",
+        max_attempts=2,
+        ephemeral=False,
+    ),
+    "synthesizer": RoleProfile(
+        name="synthesizer",
+        hermes_role="researcher",
+        can_manage=False,
+        allow_write_by_default=True,
+        allow_scoped_write=True,
+        allow_mutating_shell_by_default=False,
+        allow_scoped_shell=True,
+        can_judge=False,
+        needs_refinery=False,
+        requires_evidence_by_default=False,
+        default_path_globs=("docs/**", "*.md", "**/*.md"),
+        allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "web"),
+        default_model_tier="reasoning",
+        default_reasoning_effort="medium",
         max_attempts=2,
         ephemeral=False,
     ),
@@ -430,16 +577,50 @@ ROLE_ALIASES: dict[str, str] = {
     "ux": "designer",
     "visual": "designer",
     "visual-designer": "designer",
-    # Documentation
+    # Engineering / Ops / Specialized Support
+    "debugger": "debugger",
+    "debug": "debugger",
+    "triage": "debugger",
+    "security": "security",
+    "sec": "security",
+    "appsec": "security",
+    "perf": "perf",
+    "performance": "perf",
+    "benchmark": "perf",
+    "profiler": "perf",
+    "devops": "devops",
+    "release_manager": "devops",
+    "release-manager": "devops",
+    "ops": "devops",
+    "sre": "devops",
+    "infra": "devops",
+    "synthesizer": "synthesizer",
+    "synth": "synthesizer",
+    "distiller": "synthesizer",
+    # Documentation & Editorial
     "docs": "documenter",
     "writer": "documenter",
     "technical-writer": "documenter",
-    # Verification & Audit
+    "editor": "editor",
+    "copywriter": "editor",
+    "proofreader": "editor",
+    "line-editor": "editor",
+    # Verification, Critique & Audit
     "judge": "verifier",
     "reviewer": "verifier",
     "tester": "verifier",
     "verifier": "verifier",
     "qa": "verifier",
+    "fact_checker": "auditor",
+    "fact-checker": "auditor",
+    "factcheck": "auditor",
+    "critic": "critic",
+    "ux_critic": "critic",
+    "ux-critic": "critic",
+    "a11y_auditor": "critic",
+    "a11y-auditor": "critic",
+    "a11y": "critic",
+    "accessibility": "critic",
     "breaker": "breaker",
     "fuzzer": "breaker",
     "red-team": "breaker",
@@ -682,7 +863,7 @@ def resolve_child_toolsets(
     *,
     explicit_toolsets: Any = None,
 ) -> tuple[str, ...]:
-    """Inherit parent marketplace toolsets while preserving swarm bounds and forbidding delegate_task."""
+    """Narrow child toolsets to profile.allowed_toolsets (or explicit_toolsets) + required swarm toolsets."""
     prof = profile if isinstance(profile, RoleProfile) else resolve_role_profile(str(profile or ""))
     req_swarm = ("swarm-leaf", "swarm-collab", "swarm-manage") if prof.can_manage else ("swarm-leaf", "swarm-collab")
     banned = {"delegate_task"} if prof.can_manage else {"delegate_task", "swarm-manage"}
@@ -699,12 +880,32 @@ def resolve_child_toolsets(
         return tuple(dict.fromkeys(merged))
 
     if parent is not None:
-        inherited = [t for t in parent if t not in banned]
-        merged = [t for t in (*inherited, *req_swarm) if t not in banned]
+        narrowed = [t for t in intersect_toolsets(prof.allowed_toolsets, parent) if t not in banned]
+        merged = [t for t in (*narrowed, *req_swarm) if t not in banned]
         return tuple(dict.fromkeys(merged))
 
     base = [t for t in (*prof.allowed_toolsets, *req_swarm) if t not in banned]
     return tuple(dict.fromkeys(base))
+
+
+def disallowed_parent_mcp_toolsets(
+    parent_toolsets: Any,
+    profile: RoleProfile | str,
+    *,
+    explicit_toolsets: Any = None,
+) -> tuple[str, ...]:
+    """Return parent mcp-*/mcp__* toolsets not explicitly requested by role profile or step explicit_toolsets."""
+    parent = _coerce_str_tuple(parent_toolsets)
+    if not parent:
+        return ()
+    prof = profile if isinstance(profile, RoleProfile) else resolve_role_profile(str(profile or ""))
+    allowed = {t.lower() for t in (*prof.allowed_toolsets, *_coerce_str_tuple(explicit_toolsets))}
+    out: list[str] = []
+    for raw in parent:
+        low = raw.lower()
+        if (low.startswith("mcp-") or low.startswith("mcp__")) and low not in allowed:
+            out.append(raw)
+    return tuple(dict.fromkeys(out))
 
 
 def is_coordinator_role(role_profile: str) -> bool:
@@ -729,6 +930,8 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
         raw = str(candidate or "").strip().lower()
         if not raw:
             continue
+        if raw == "primary":
+            return "primary"
         if raw in ROLE_PROFILES:
             return raw
         if raw in ROLE_ALIASES:
@@ -750,6 +953,20 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
         return "secretary"
     if "chore" in rn or "janit" in rn or "hygien" in rn or "clean" in rn or "steward" in rn:
         return "chore"
+    if "debug" in rn or "triag" in rn:
+        return "debugger"
+    if "secur" in rn or "appsec" in rn or re.search(r"\bsec\b", rn):
+        return "security"
+    if "perf" in rn or "bench" in rn or "profil" in rn:
+        return "perf"
+    if "devops" in rn or "sre" in rn or "release" in rn or "infra" in rn:
+        return "devops"
+    if "synth" in rn or "distil" in rn:
+        return "synthesizer"
+    if "edit" in rn or "copywrit" in rn or "proofread" in rn:
+        return "editor"
+    if "critic" in rn or "a11y" in rn or "accessib" in rn:
+        return "critic"
     if "librar" in rn or "obsidian" in rn or "vault" in rn or "knowledge" in rn:
         return "librarian"
     if "research" in rn or "scout" in rn or "explor" in rn:
@@ -760,7 +977,7 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
         return "designer"
     if "break" in rn or "fuzz" in rn or "red-team" in rn or "redteam" in rn or "adversar" in rn:
         return "breaker"
-    if "audit" in rn:
+    if "audit" in rn or "fact" in rn:
         return "auditor"
     if "verif" in rn or "review" in rn or "test" in rn or "qa" in rn:
         return "verifier"

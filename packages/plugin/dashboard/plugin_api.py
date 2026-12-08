@@ -1601,7 +1601,7 @@ def _format_attachment_payload(
     rt = (raw_type or "").strip().lower()
     is_svg = ext == ".svg" or "svg" in cm or raw_bytes.lstrip()[:256].lower().startswith(b"<svg")
 
-    if not is_svg and (cm.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".webp", ".gif")):
+    if not is_svg and (cm.startswith("image/") or (ext in (".png", ".jpg", ".jpeg", ".webp", ".gif") and cm != "text/plain")):
         return {"ok": False, "error": "invalid or unsupported image magic bytes"}
 
     if b"\x00" in raw_bytes[:8192]:
@@ -1731,11 +1731,49 @@ def _artifact_by_id_for_conn(
         )
     if not payload.get("ok"):
         return payload
+    art_scope_id = str(row["scope_id"])
+    annotations: list[dict[str, Any]] = []
+    ann_fn = getattr(bus_mod, "artifact_annotations_list", None) if bus_mod is not None else None
+    if callable(ann_fn):
+        try:
+            raw_anns = ann_fn(bus, art_scope_id, int(row["id"]))
+            if isinstance(raw_anns, list):
+                annotations = [dict(a) for a in raw_anns if isinstance(a, dict)]
+        except Exception:
+            annotations = []
+    else:
+        try:
+            has_ann_tbl = bus.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_annotations' LIMIT 1"
+            ).fetchone()
+            if has_ann_tbl:
+                for an_r in bus.execute(
+                    "SELECT id, scope_id, artifact_id, author_session, author_name, severity, anchor_json, body, resolved, created_ts "
+                    "FROM artifact_annotations WHERE scope_id=? AND artifact_id=? ORDER BY id ASC",
+                    (art_scope_id, int(row["id"])),
+                ).fetchall():
+                    ad_r = dict(an_r)
+                    annotations.append(
+                        {
+                            "id": int(ad_r["id"]),
+                            "scope_id": str(ad_r["scope_id"]),
+                            "artifact_id": int(ad_r["artifact_id"]),
+                            "author_session": str(ad_r.get("author_session") or ""),
+                            "author_name": str(ad_r.get("author_name") or ""),
+                            "severity": str(ad_r.get("severity") or "nit"),
+                            "anchor": _parse_json_field(ad_r.get("anchor_json"), {}),
+                            "body": str(ad_r.get("body") or ""),
+                            "resolved": bool(ad_r.get("resolved")),
+                            "created_ts": ad_r.get("created_ts"),
+                        }
+                    )
+        except Exception:
+            annotations = []
     return {
         **payload,
         "id": int(row["id"]),
         "artifact_id": int(row["id"]),
-        "scope_id": str(row["scope_id"]),
+        "scope_id": art_scope_id,
         "step_id": int(row["step_id"] or 0),
         "attempt": int(row["attempt"] or 1),
         "version": int(row["version"] or 1),
@@ -1746,6 +1784,8 @@ def _artifact_by_id_for_conn(
         "producer_session": str(row["producer_session"] or ""),
         "created_ts": row["created_ts"],
         "meta": meta,
+        "annotations": annotations,
+        "annotations_count": len(annotations),
     }
 
 
@@ -2572,7 +2612,6 @@ def _transcript_for_conn(
                 "owner only: a lane's conversation is readable only by the root swarm's "
                 "owner_session."
             ),
-            "source": "hermes state.db",
         }
 
     req_scope = (scope_id or "").strip()
@@ -2783,13 +2822,6 @@ def _transcript_for_conn(
         "truncated_by": truncated_by,
         "items": items,
         "live_stream": live_stream,
-        "source": "hermes state.db",
-        "note": (
-            "Read-only view of the session Hermes wrote: this reads Hermes' own "
-            "state.db, not a copy the plugin keeps. Tool results are off unless "
-            "include_tools=true, cut at 8000 chars, and the whole answer is capped "
-            "at max_bytes."
-        ),
     }
 
 

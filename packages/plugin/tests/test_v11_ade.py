@@ -782,8 +782,8 @@ def test_v11_latest_100_windowing_and_live_stream_correlation(v11_env):
 def test_v11_marketplace_generalization_domain_profile_and_anti_leak(v11_env):
     tmp_path, db, conn, ctx = v11_env
 
-    # 1. All 18 roles, aliases, and word-boundary preservation
-    assert len(policies.ROLE_PROFILES) == 18
+    # 1. All 25 canonical roles, aliases, and word-boundary preservation
+    assert len(policies.ROLE_PROFILES) == 25
     for alias, exp in (("scribe", "secretary"), ("steward", "chore"), ("pm", "planner"), ("metrics", "analyst")):
         assert policies.resolve_role_profile(alias, strict=True).name == exp
         assert policies.normalize_avatar_role(alias) == exp

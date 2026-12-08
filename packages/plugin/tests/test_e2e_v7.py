@@ -73,11 +73,15 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
     ctx = FakePluginContext(config={"claims_enforce": "refuse", "max_members": 4})
     init.register(ctx)
 
-    # Verify registration counts (5 flat v9.0 public tools; legacy tools stay callable on tools.LEGACY_TOOL_HANDLERS)
+    # Verify registration counts (9 static v12 public tools; legacy tools stay callable on tools.LEGACY_TOOL_HANDLERS)
     assert {t["name"] for t in ctx.tools} == {
         "hive_submit",
         "hive_inbox",
         "hive_post",
+        "hive_memory",
+        "hive_artifact",
+        "hive_task",
+        "hive_review",
         "hive_scope",
         "hive_spawn",
     }
@@ -85,6 +89,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
     assert len(ctx.hooks) == 18
     assert "swarm-status" in ctx.commands
     assert "swarm" not in ctx.commands
+    assert "swarm" in ctx.skills
     assert "swarm-cooperation" in ctx.skills
     assert "hermes-swarm" in ctx.prompt_sections
 
