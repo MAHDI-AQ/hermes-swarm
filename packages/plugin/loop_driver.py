@@ -82,6 +82,111 @@ _CONSECUTIVE_WAIT_TIMEOUTS: dict[tuple[str, str], int] = {}
 _CHILD_BUILD_LOCK = threading.Lock()
 _RETIRE_TIMERS_LOCK = threading.Lock()
 _RETIRE_TIMERS: dict[tuple[str, str], tuple[int, threading.Timer]] = {}
+_SCOPE_DB_PATHS_LOCK = threading.Lock()
+_SCOPE_DB_PATHS: dict[str, str] = {}
+
+
+def _remember_scope_db_path(scope_id: str, db_path: str, *, root_swarm_id: str = "") -> None:
+    path_s = str(db_path or "").strip()
+    if not path_s or path_s in (":memory:", "file::memory:") or path_s.startswith("file:"):
+        return
+    with _SCOPE_DB_PATHS_LOCK:
+        for key in (scope_id, root_swarm_id):
+            k = str(key or "").strip()
+            if k:
+                _SCOPE_DB_PATHS[k] = path_s
+        while len(_SCOPE_DB_PATHS) > 512:
+            oldest = next(iter(_SCOPE_DB_PATHS))
+            _SCOPE_DB_PATHS.pop(oldest, None)
+
+
+def _db_for_scope_or_conn(
+    conn: Any = None,
+    *,
+    scope_id: str = "",
+    root_swarm_id: str = "",
+    session_id: str = "",
+) -> str:
+    """Resolve the active DB file path for a conn, scope_id, root_swarm_id, or session_id."""
+    if conn is not None:
+        conn_path_fn = getattr(_bus, "_conn_db_path", None)
+        if callable(conn_path_fn):
+            with contextlib.suppress(Exception):
+                raw_p = str(conn_path_fn(conn) or "").strip()
+                if raw_p and raw_p not in (":memory:", "file::memory:") and not raw_p.startswith("file:"):
+                    _remember_scope_db_path(scope_id, raw_p, root_swarm_id=root_swarm_id)
+                    return raw_p
+    with _SCOPE_DB_PATHS_LOCK:
+        for key in (scope_id, root_swarm_id):
+            k = str(key or "").strip()
+            if k and k in _SCOPE_DB_PATHS:
+                return _SCOPE_DB_PATHS[k]
+    lineage_fn = getattr(_bus, "lineage_resolve", None)
+    if callable(lineage_fn) and (session_id or scope_id or root_swarm_id):
+        with contextlib.suppress(Exception):
+            route = lineage_fn(session_id=str(session_id or ""), scope_id=str(scope_id or root_swarm_id or ""))
+            if isinstance(route, dict) and route.get("db_path"):
+                rp = str(route["db_path"])
+                _remember_scope_db_path(scope_id, rp, root_swarm_id=root_swarm_id)
+                return rp
+    return str(_bus.db_path())
+
+
+def _is_partition_db_path(db_file: str) -> bool:
+    s = str(db_file or "").strip().replace("\\", "/")
+    return bool(s and s.endswith("/swarm.db") and "/sessions/" in s)
+
+
+def _connect_for_scope(db_file: str) -> tuple[Any, bool]:
+    """Open connection to db_file; partitioned DBs use pooled=False and return (conn, True)."""
+    unpooled = _is_partition_db_path(db_file)
+    if unpooled:
+        try:
+            if "pooled" in inspect.signature(_bus.connect).parameters:
+                return _bus.connect(db_file, pooled=False), True
+        except Exception:
+            pass
+    return _bus.connect(db_file), False
+
+
+def _partition_owner_for_conn(conn: Any, scope: dict[str, Any] | None = None, scope_id: str = "") -> str:
+    """Return root_owner_session ONLY when conn lives in a per-owner partition DB, else ''."""
+    if conn is None:
+        return ""
+    part_fn = getattr(_bus, "_partition_context_for_conn", None)
+    if not callable(part_fn) or part_fn(conn) is None:
+        return ""
+    sc = dict(scope or {})
+    root_id = str(sc.get("root_swarm_id") or scope_id or sc.get("scope_id") or "").strip()
+    if root_id:
+        root_sc = _bus.scope_get(conn, root_id)
+        if isinstance(root_sc, dict) and root_sc.get("owner_session"):
+            return str(root_sc["owner_session"]).strip()
+    own = str(sc.get("owner_session") or "").strip()
+    if own and not sc.get("parent_scope_id"):
+        return own
+    lineage_fn = getattr(_bus, "lineage_resolve", None)
+    if callable(lineage_fn) and (root_id or scope_id):
+        with contextlib.suppress(Exception):
+            route = lineage_fn(scope_id=root_id or scope_id)
+            if isinstance(route, dict) and route.get("root_owner_session"):
+                return str(route["root_owner_session"]).strip()
+    return own
+
+
+def _event_owner_for_scope(conn: Any, scope: dict[str, Any] | None = None, scope_id: str = "") -> str:
+    """Best-effort root owner session for EventHub metadata across partitioned and single-DB modes."""
+    part_own = _partition_owner_for_conn(conn, scope, scope_id)
+    if part_own:
+        return part_own
+    sc = dict(scope or {})
+    root_id = str(sc.get("root_swarm_id") or scope_id or sc.get("scope_id") or "").strip()
+    if conn is not None and root_id:
+        with contextlib.suppress(Exception):
+            root_sc = _bus.scope_get(conn, root_id)
+            if isinstance(root_sc, dict) and root_sc.get("owner_session"):
+                return str(root_sc["owner_session"]).strip()
+    return str(sc.get("owner_session") or "").strip()
 
 
 def _unpack_msg_ref(res: Any) -> tuple[int, int]:
@@ -285,15 +390,21 @@ def _publish_lifecycle_event(
     scope_id: str,
     session_id: str = "",
     payload: dict[str, Any] | None = None,
+    *,
+    root_owner_session: str = "",
 ) -> None:
     with contextlib.suppress(Exception):
-        _event_hub.EVENT_HUB.publish(
-            event_type,
-            root_swarm_id=str(root_swarm_id or scope_id or ""),
-            scope_id=str(scope_id or ""),
-            session_id=str(session_id or ""),
-            payload=payload or {},
-        )
+        pub_kw: dict[str, Any] = {
+            "root_swarm_id": str(root_swarm_id or scope_id or ""),
+            "scope_id": str(scope_id or ""),
+            "session_id": str(session_id or ""),
+            "payload": payload or {},
+        }
+        if root_owner_session:
+            with contextlib.suppress(Exception):
+                if "root_owner_session" in inspect.signature(_event_hub.EVENT_HUB.publish).parameters:
+                    pub_kw["root_owner_session"] = str(root_owner_session)
+        _event_hub.EVENT_HUB.publish(event_type, **pub_kw)
 
 
 def _tool_verb(tool_name: str) -> str:
@@ -612,6 +723,8 @@ def reset_runtime_for_start() -> None:
     global _SHUTTING_DOWN
     with _EXECUTOR_LOCK:
         _SHUTTING_DOWN = False
+    with _SCOPE_DB_PATHS_LOCK:
+        _SCOPE_DB_PATHS.clear()
 
 
 def mark_intentional_cancel(
@@ -870,9 +983,11 @@ def cancel_scope_runners(
                         "retire" if str(mark_intentional).strip().lower() == "retire" else "cancel"
                     )
     if mark_intentional:
+        sc_conn = None
+        sc_close = False
         try:
-            conn = _bus.connect(_bus.db_path())
-            for r in _bus.roster_list(conn, scope_id):
+            sc_conn, sc_close = _connect_for_scope(_db_for_scope_or_conn(scope_id=scope_id))
+            for r in _bus.roster_list(sc_conn, scope_id):
                 rcs = str(r.get("child_session") or "")
                 rtip = str(r.get("tip_session_id") or "")
                 if rcs in excluded or (rtip and rtip in excluded):
@@ -886,6 +1001,10 @@ def cancel_scope_runners(
                     )
         except Exception as exc:
             logger.debug("mark_intentional_cancel failed for scope %s: %s", scope_id, exc)
+        finally:
+            if sc_close and sc_conn is not None:
+                with contextlib.suppress(Exception):
+                    sc_conn.close()
     count = 0
     for sc, cs in keys:
         if cancel_active_runner(sc, cs, reason=reason):
@@ -918,26 +1037,32 @@ def _silence_scope_runtime(
     target_scopes: list[str] = list(dict.fromkeys([sid, *(str(s).strip() for s in scope_ids if str(s or "").strip())]))
     all_sids: set[str] = {str(s).strip() for s in session_ids if str(s or "").strip()} - excluded
     c = conn
+    close_local_c = False
     if c is None:
         with contextlib.suppress(Exception):
-            c = _bus.connect(_bus.db_path())
-    if c is not None:
-        with contextlib.suppress(Exception):
-            desc = c.execute(
-                "SELECT scope_id FROM scopes WHERE parent_scope_id = ? OR root_swarm_id = ?",
-                (sid, sid),
-            ).fetchall()
-            for row in desc:
-                dsid = str(row["scope_id"] or "").strip()
-                if dsid and dsid not in target_scopes:
-                    target_scopes.append(dsid)
-        for sc_i in target_scopes:
+            c, close_local_c = _connect_for_scope(_db_for_scope_or_conn(scope_id=sid))
+    try:
+        if c is not None:
             with contextlib.suppress(Exception):
-                for m in _bus.roster_list(c, sc_i):
-                    m_ids = {str(m.get(k) or "").strip() for k in ("child_session", "tip_session_id") if str(m.get(k) or "").strip()}
-                    if m_ids & excluded:
-                        continue
-                    all_sids.update(m_ids)
+                desc = c.execute(
+                    "SELECT scope_id FROM scopes WHERE parent_scope_id = ? OR root_swarm_id = ?",
+                    (sid, sid),
+                ).fetchall()
+                for row in desc:
+                    dsid = str(row["scope_id"] or "").strip()
+                    if dsid and dsid not in target_scopes:
+                        target_scopes.append(dsid)
+            for sc_i in target_scopes:
+                with contextlib.suppress(Exception):
+                    for m in _bus.roster_list(c, sc_i):
+                        m_ids = {str(m.get(k) or "").strip() for k in ("child_session", "tip_session_id") if str(m.get(k) or "").strip()}
+                        if m_ids & excluded:
+                            continue
+                        all_sids.update(m_ids)
+    finally:
+        if close_local_c and c is not None:
+            with contextlib.suppress(Exception):
+                c.close()
     runners_cancelled = 0
     for sc_i in target_scopes:
         runners_cancelled += cancel_scope_runners(
@@ -1402,8 +1527,21 @@ def _hermes_home_root() -> str:
     return os.path.join(os.path.expanduser("~"), ".hermes")
 
 
-def _lane_scratch_dir(scope_id: str, lane_key: str) -> str:
-    """Return an isolated per-lane scratch directory inside HERMES_HOME."""
+def _lane_scratch_dir(
+    scope_id: str,
+    lane_key: str,
+    *,
+    root_owner_session: str = "",
+    db_path: str | None = None,
+) -> str:
+    """Return an isolated per-lane scratch directory (per-owner partitioned when owner is known)."""
+    own = str(root_owner_session or "").strip()
+    if own:
+        scratch_fn = getattr(_bus, "scratch_root_for_owner", None)
+        if callable(scratch_fn):
+            with contextlib.suppress(Exception):
+                return str(scratch_fn(own, scope_id, lane_key, base_db_path=db_path)).replace("\\", "/")
+
     def _slug(val: str, fallback: str) -> str:
         cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (val or "").strip())
         return cleaned.strip("_-") or fallback
@@ -1433,7 +1571,12 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     constraints = str(vision.get("constraints") or "").strip()
     acceptance = str(vision.get("acceptance") or "").strip()
     objective = str(packet.get("objective") or packet.get("brief") or step_dict.get("name") or "").strip()
-    scratch_dir = str(packet.get("scratch_dir") or _lane_scratch_dir(scope_id, lane_key)).strip()
+    part_owner = _partition_owner_for_conn(conn, scope, scope_id)
+    cur_db_file = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or scope_id))
+    scratch_dir = str(
+        packet.get("scratch_dir")
+        or _lane_scratch_dir(scope_id, lane_key, root_owner_session=part_owner, db_path=cur_db_file)
+    ).strip()
 
     eff = resolve_effective_write_policy(
         profile,
@@ -2079,11 +2222,17 @@ def _submit_persistent_child_turn(
     parent_agent: Any = None,
     allow_stand_in: bool = True,
     ctx: Any = None,
+    db_path: str = "",
+    root_owner_session: str = "",
 ) -> dict[str, Any]:
     """Dispatch initial or resumed child execution onto _PLUGIN_EXECUTOR."""
     executor = _get_executor()
     if executor is None:
         return {"ok": False, "error": "swarm runtime is shutting down"}
+    worker_db = str(
+        db_path
+        or _db_for_scope_or_conn(scope_id=scope_id, root_swarm_id=root_swarm_id, session_id=canon_sid)
+    )
     wake_token = next(_WAKE_TOKEN_SEQ)
     key = (str(scope_id), str(canon_sid))
     with _RUNNERS_LOCK:
@@ -2101,6 +2250,8 @@ def _submit_persistent_child_turn(
         lifecycle_started = False
         m_now: dict[str, Any] | None = None
         sc_now: dict[str, Any] | None = None
+        worker_conn: Any = None
+        worker_close = False
         effective_wake_text = wakeup_text
         try:
             if _SHUTTING_DOWN:
@@ -2110,11 +2261,17 @@ def _submit_persistent_child_turn(
                     _QUEUED_WAKE_TEXTS.pop(key, None)
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if callable(rollback_fn):
+                    sc_conn = None
+                    sc_close = False
                     try:
-                        sc_conn = _bus.connect(_bus.db_path())
+                        sc_conn, sc_close = _connect_for_scope(worker_db)
                         rollback_fn(sc_conn, scope_id, canon_sid, next_state="waiting", summary="runtime shutting down")
                     except Exception as exc:
                         logger.debug("roster_rollback_wake failed on pre-sem shutdown (%s): %s", canon_sid, exc)
+                    finally:
+                        if sc_close and sc_conn is not None:
+                            with contextlib.suppress(Exception):
+                                sc_conn.close()
                 return
 
             _GLOBAL_CONCURRENCY_SEM.acquire()
@@ -2132,8 +2289,10 @@ def _submit_persistent_child_turn(
                         _QUEUED_WAKE_TEXTS.pop(key, None)
                         rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                         if callable(rollback_fn):
+                            sc_conn = None
+                            sc_close = False
                             try:
-                                sc_conn = _bus.connect(_bus.db_path())
+                                sc_conn, sc_close = _connect_for_scope(worker_db)
                                 rollback_fn(
                                     sc_conn,
                                     scope_id,
@@ -2143,6 +2302,10 @@ def _submit_persistent_child_turn(
                                 )
                             except Exception as exc:
                                 logger.debug("roster_rollback_wake failed (%s): %s", canon_sid, exc)
+                            finally:
+                                if sc_close and sc_conn is not None:
+                                    with contextlib.suppress(Exception):
+                                        sc_conn.close()
                     return
                 _QUEUED_WAKES.pop(key, None)
                 extra_queued_texts = _QUEUED_WAKE_TEXTS.pop(key, [])
@@ -2152,7 +2315,8 @@ def _submit_persistent_child_turn(
                 parts.extend(t for t in extra_queued_texts if t and t != effective_wake_text)
                 effective_wake_text = "\n\n".join(parts)
 
-            conn = _bus.connect(_bus.db_path())
+            worker_conn, worker_close = _connect_for_scope(worker_db)
+            conn = worker_conn
             sc_now = _bus.scope_get(conn, scope_id)
             m_now = _bus.member_row(conn, scope_id, canon_sid)
             if not sc_now or sc_now.get("state") != "open" or sc_now.get("closed_ts"):
@@ -2274,9 +2438,18 @@ def _submit_persistent_child_turn(
         except Exception as exc:
             tb_tail = traceback.format_exc()
             logger.warning("PersistentRunner worker failed (%s / %s): %s\n%s", scope_id, canon_sid, exc, tb_tail[-1200:])
-            _publish_lifecycle_event("lifecycle.error", root_swarm_id, scope_id, canon_sid, {"error": str(exc)[:300]})
+            _publish_lifecycle_event(
+                "lifecycle.error",
+                root_swarm_id,
+                scope_id,
+                canon_sid,
+                {"error": str(exc)[:300]},
+                root_owner_session=root_owner_session,
+            )
+            err_conn = None
+            err_close = False
             try:
-                err_conn = _bus.connect(_bus.db_path())
+                err_conn, err_close = _connect_for_scope(worker_db)
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if not lifecycle_started and callable(rollback_fn):
                     rollback_fn(err_conn, scope_id, canon_sid, next_state="error", summary=str(exc)[:300])
@@ -2285,7 +2458,14 @@ def _submit_persistent_child_turn(
                 _escalate_runner_failure(err_conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, exc, tb_tail, ctx=ctx)
             except Exception as err_exc:
                 logger.warning("PersistentRunner error handler failed (%s / %s): %s", scope_id, canon_sid, err_exc)
+            finally:
+                if err_close and err_conn is not None:
+                    with contextlib.suppress(Exception):
+                        err_conn.close()
         finally:
+            if worker_close and worker_conn is not None:
+                with contextlib.suppress(Exception):
+                    worker_conn.close()
             unregister_active_child(scope_id, canon_sid, run_token=run_token)
             with contextlib.suppress(Exception):
                 _event_hub.stream_clear(canon_sid, root_swarm_id=root_swarm_id, scope_id=scope_id, reason="worker_exit")
@@ -2323,7 +2503,11 @@ def wake_teammate(
     _cooldown_retry: bool = False,
 ) -> dict[str, Any]:
     """Wake a parked/errored teammate via atomic CAS + PersistentRunner, or steer if active."""
-    c = conn if conn is not None else _bus.connect(_bus.db_path())
+    wake_db = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=root_swarm_id, session_id=target_session)
+    if conn is not None:
+        c = conn
+    else:
+        c, _ = _connect_for_scope(wake_db)
     root_id = str(root_swarm_id or "").strip()
     if not root_id and scope_id:
         sc0 = _bus.scope_get(c, scope_id)
@@ -2480,8 +2664,10 @@ def wake_teammate(
                     _COOLDOWN_TIMERS.pop(timer_key, None)
                 if _SHUTTING_DOWN:
                     return
+                chk_conn = None
+                chk_close = False
                 try:
-                    chk_conn = _bus.connect(_bus.db_path())
+                    chk_conn, chk_close = _connect_for_scope(wake_db)
                     sc_chk = _bus.scope_get(chk_conn, m_scope_id) or {}
                     root_chk = _bus.scope_get(chk_conn, root_id) if root_id and root_id != m_scope_id else sc_chk
                     if (
@@ -2507,6 +2693,10 @@ def wake_teammate(
                     )
                 except Exception as exc:
                     logger.warning("delayed cooldown wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+                finally:
+                    if chk_close and chk_conn is not None:
+                        with contextlib.suppress(Exception):
+                            chk_conn.close()
 
             _cancel_cooldown_timer(m_scope_id, canon_sid)
             try:
@@ -2606,6 +2796,7 @@ def wake_teammate(
 
     p_agent = _resolve_live_parent_agent(ctx, root_id)
     if _can_persistent_resume(p_agent, claimed, allow_stand_in):
+        ev_owner = _event_owner_for_scope(c, scope, m_scope_id)
         dispatch = _submit_persistent_child_turn(
             root_swarm_id=root_id,
             scope_id=m_scope_id,
@@ -2615,6 +2806,8 @@ def wake_teammate(
             parent_agent=p_agent,
             allow_stand_in=allow_stand_in,
             ctx=ctx,
+            db_path=wake_db,
+            root_owner_session=ev_owner,
         )
         if dispatch.get("ok"):
             _publish_lifecycle_event(
@@ -2623,6 +2816,7 @@ def wake_teammate(
                 m_scope_id,
                 canon_sid,
                 {"role_name": role_name, "wake_count": int(claimed.get("wake_count") or 1), "reason": reason or "wake"},
+                root_owner_session=ev_owner,
             )
             if max_injected_seq > 0 or injected_steer_ids:
                 adv_fn = getattr(_bus, "roster_advance_wake_seq", None)
@@ -3002,7 +3196,12 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     q_updates["read_only"] = bool(overrides["read_only"])
                 if overrides.get("workstream") and pkt_q.get("workstream") != overrides["workstream"]:
                     q_updates["workstream"] = overrides["workstream"]
-                scratch_q = str(pkt_q.get("scratch_dir") or _lane_scratch_dir(scope_id, req_lane_key)).strip()
+                part_owner_q = _partition_owner_for_conn(conn, scope, scope_id)
+                cur_db_q = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or scope_id))
+                scratch_q = str(
+                    pkt_q.get("scratch_dir")
+                    or _lane_scratch_dir(scope_id, req_lane_key, root_owner_session=part_owner_q, db_path=cur_db_q)
+                ).strip()
                 if scratch_q and pkt_q.get("scratch_dir") != scratch_q:
                     q_updates["scratch_dir"] = scratch_q
                 if q_updates:
@@ -3047,7 +3246,12 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     # Resolve write/read_only policy dynamically and provision per-lane scratch directory
     raw_allowed_src = overrides["allowed_paths"] if ("allowed_paths" in overrides and overrides["allowed_paths"] is not None) else packet.get("allowed_paths")
     raw_allowed = [str(x) for x in (raw_allowed_src or []) if str(x).strip()]
-    scratch_dir = str(packet.get("scratch_dir") or _lane_scratch_dir(scope_id, lane_key)).strip()
+    part_owner_sp = _partition_owner_for_conn(conn, scope, scope_id)
+    cur_db_sp = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or scope_id))
+    scratch_dir = str(
+        packet.get("scratch_dir")
+        or _lane_scratch_dir(scope_id, lane_key, root_owner_session=part_owner_sp, db_path=cur_db_sp)
+    ).strip()
     eff = resolve_effective_write_policy(profile, allowed_paths=raw_allowed, read_only=read_only)
     pkt_updates: dict[str, Any] = {}
     if scratch_dir and packet.get("scratch_dir") != scratch_dir:
@@ -3457,6 +3661,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     ),
                 )
                 _update_step_packet(conn, scope_id, step_id, {"lane_key": lane_key})
+                ev_owner_sp = _event_owner_for_scope(conn, scope, scope_id)
                 dispatch = _submit_persistent_child_turn(
                     root_swarm_id=root_swarm_id,
                     scope_id=scope_id,
@@ -3466,6 +3671,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     child=child,
                     parent_agent=live_parent,
                     ctx=ctx,
+                    db_path=cur_db_sp,
+                    root_owner_session=ev_owner_sp,
                 )
                 if dispatch.get("ok"):
                     _publish_lifecycle_event(
@@ -3474,6 +3681,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                         scope_id,
                         child_sid or placeholder_session,
                         {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
+                        root_owner_session=ev_owner_sp,
                     )
                     signal_board_event()
                     return {

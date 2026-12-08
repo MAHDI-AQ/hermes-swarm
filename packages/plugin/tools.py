@@ -273,6 +273,130 @@ def _connect() -> Any:
     return _bus.connect(_db_path())
 
 
+_DEFAULT_DB_PATH_FN = _db_path
+
+
+def _is_explicit_db_override() -> tuple[bool, str]:
+    """Return (is_override, base_or_override_path) honoring test _db_path monkeypatches & env overrides."""
+    env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    cur = env_ov or str(_db_path() or "").strip()
+    if env_ov:
+        return True, cur
+    if _db_path is not _DEFAULT_DB_PATH_FN:
+        return True, cur
+    with contextlib.suppress(Exception):
+        bus_fn = getattr(_bus, "db_path", None)
+        bus_cur = str(bus_fn() or "").strip() if callable(bus_fn) else ""
+        if cur and bus_cur and Path(cur).resolve() != Path(bus_cur).resolve():
+            return True, cur
+    return False, cur
+
+
+def _conn_db_file(conn: Any) -> str:
+    """Return actual DB file backing conn, falling back to _db_path()."""
+    if conn is not None:
+        conn_path_fn = getattr(_bus, "_conn_db_path", None)
+        if callable(conn_path_fn):
+            with contextlib.suppress(Exception):
+                raw = str(conn_path_fn(conn) or "").strip()
+                if raw and raw not in (":memory:", "file::memory:") and not raw.startswith("file:"):
+                    return raw
+    return _db_path()
+
+
+def _partition_owner_for_scope(conn: Any, scope: dict[str, Any] | None = None) -> str:
+    """Return root_owner_session iff conn lives in a per-owner partition DB, else ''."""
+    if conn is None:
+        return ""
+    part_fn = getattr(_bus, "_partition_context_for_conn", None)
+    if not callable(part_fn) or part_fn(conn) is None:
+        return ""
+    sc = dict(scope or {})
+    root_id = str(sc.get("root_swarm_id") or sc.get("scope_id") or "").strip()
+    if root_id:
+        root_sc = _bus.scope_get(conn, root_id)
+        if isinstance(root_sc, dict) and root_sc.get("owner_session"):
+            return str(root_sc["owner_session"]).strip()
+    own = str(sc.get("owner_session") or "").strip()
+    if own and not sc.get("parent_scope_id"):
+        return own
+    lineage_fn = getattr(_bus, "lineage_resolve", None)
+    if callable(lineage_fn) and root_id:
+        with contextlib.suppress(Exception):
+            route = lineage_fn(scope_id=root_id)
+            if isinstance(route, dict) and route.get("root_owner_session"):
+                return str(route["root_owner_session"]).strip()
+    return own
+
+
+def _connect_for_session(
+    args: dict[str, Any] | None,
+    session_id: str,
+    *,
+    create_for_owner: bool = False,
+) -> tuple[Any | None, Path | None, bool]:
+    """Open caller's partitioned DB (or explicit override DB), returning (conn, db_file, should_close)."""
+    is_ov, cur = _is_explicit_db_override()
+    if is_ov:
+        ov_path = Path(cur)
+        db_for_fn = getattr(_bus, "db_path_for_session", None)
+        if callable(db_for_fn):
+            target = db_for_fn(session_id, create_for_owner=create_for_owner, base_db_path=cur, explicit_override=cur)
+            if target is not None:
+                ov_path = Path(target)
+        return _bus.connect(str(ov_path)), ov_path, False
+
+    sess = str(session_id or "").strip()
+    if not sess:
+        return None, None, False
+    explicit_sid = _text((args or {}).get("scope_id"), "scope_id").strip() if isinstance(args, dict) else ""
+    target_path: Path | None = None
+    resolve_fn = getattr(_bus, "lineage_resolve", None)
+    if explicit_sid and callable(resolve_fn):
+        route = resolve_fn(sess, scope_id=explicit_sid, base_db_path=cur)
+        if isinstance(route, dict) and route.get("db_path"):
+            target_path = Path(route["db_path"])
+    if target_path is None:
+        db_for_fn = getattr(_bus, "db_path_for_session", None)
+        if callable(db_for_fn):
+            res = db_for_fn(sess, create_for_owner=create_for_owner, base_db_path=cur)
+            if res is not None:
+                target_path = Path(res)
+    if target_path is None:
+        return None, None, False
+    if not create_for_owner and not target_path.is_file():
+        return None, None, False
+    try:
+        if "pooled" in inspect.signature(_bus.connect).parameters:
+            return _bus.connect(target_path, pooled=False), target_path, True
+    except Exception:
+        pass
+    return _bus.connect(target_path), target_path, False
+
+
+def _no_conn_fail(args: dict[str, Any] | None, *, default_msg: str = "no active scope for this session") -> str:
+    explicit = _text((args or {}).get("scope_id"), "scope_id").strip() if isinstance(args, dict) else ""
+    if explicit:
+        return _fail("Not authorized to access the requested scope.")
+    return _fail(default_msg)
+
+
+def _check_opt_in_before_open(session_id: str, args: dict[str, Any]) -> None:
+    """Enforce opt-in gate BEFORE creating any partitioned SQLite files on disk."""
+    sess = str(session_id or "").strip()
+    if not sess:
+        raise ValueError("Not authorized to access the requested scope.")
+    pkg = _plugin_module()
+    gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
+    if callable(gate_fn):
+        allowed, gate_reason = gate_fn(sess, args)
+        if not allowed:
+            raise ValueError(
+                gate_reason
+                or "Swarm launch blocked: user did not invoke /swarm or explicitly request a swarm."
+            )
+
+
 def _scrub(text: str) -> str:
     out = text or ""
     try:
@@ -541,7 +665,16 @@ def _allowed_attachment_roots(
                 rname = str(m_row.get("role_name") or "").strip()
                 if rname and hasattr(_driver, "_lane_scratch_dir"):
                     with contextlib.suppress(Exception):
-                        lsd = str(_driver._lane_scratch_dir(scope_id, rname) or "").strip()
+                        part_own_dir = _partition_owner_for_scope(conn, scope)
+                        lsd = str(
+                            _driver._lane_scratch_dir(
+                                scope_id,
+                                rname,
+                                root_owner_session=part_own_dir,
+                                db_path=db_file,
+                            )
+                            or ""
+                        ).strip()
                         if lsd:
                             scratch_candidates.append(lsd)
         with contextlib.suppress(Exception):
@@ -593,18 +726,29 @@ def _allowed_attachment_roots(
                     rel_seen.add(bk)
                     rel_bases.append(bp)
 
-    hh = _hermes_home_path()
-    for sc_dir in (*scratch_candidates, str(hh / "scratch"), str(hh / "cache" / "scratch")):
+    part_owner = _partition_owner_for_scope(conn, scope)
+    scratch_fn = getattr(_bus, "scratch_root_for_owner", None)
+    if callable(scratch_fn):
+        with contextlib.suppress(Exception):
+            sd_owner = str(scratch_fn(part_owner, scope_id, base_db_path=db_file) or "").strip()
+            if sd_owner:
+                scratch_candidates.append(sd_owner)
+    for sc_dir in scratch_candidates:
         _add_confined_root(roots, seen, sc_dir)
 
-    vault_dirs: list[str] = [str(hh / "blobs" / str(scope_id))]
-    if root_id and root_id != scope_id:
-        vault_dirs.append(str(hh / "blobs" / str(root_id)))
+    vault_dirs: list[str] = []
+    blob_root_fn = getattr(_bus, "blob_root_for_owner", None)
+    if callable(blob_root_fn):
+        for target_id in dict.fromkeys(x for x in (scope_id, root_id) if x):
+            with contextlib.suppress(Exception):
+                br = str(blob_root_fn(part_owner, target_id, db_file) or "").strip()
+                if br:
+                    vault_dirs.append(br)
     vault_fn = getattr(_bus, "blob_vault_dir", None)
     if callable(vault_fn):
         for target_id in dict.fromkeys(x for x in (scope_id, root_id) if x):
             with contextlib.suppress(Exception):
-                vd = str(vault_fn(target_id, db_path=db_file) or "").strip()
+                vd = str(vault_fn(target_id, db_path=db_file, owner_session=part_owner) or "").strip()
                 if vd:
                     vault_dirs.append(vd)
     for vd in vault_dirs:
@@ -688,7 +832,8 @@ def _ingest_attachments(
         return []
 
     root_id = str((scope or {}).get("root_swarm_id") or scope_id)
-    db_file = _db_path()
+    db_file = _conn_db_file(conn)
+    part_owner = _partition_owner_for_scope(conn, scope)
     allowed_roots, rel_bases = _allowed_attachment_roots(
         conn,
         scope or {},
@@ -724,8 +869,38 @@ def _ingest_attachments(
 
         desc: dict[str, Any]
         if raw_path:
-            if raw_path.startswith(("swarm-blob://", "http://", "https://")):
-                inferred_kind = kind or ("url" if raw_path.startswith("http") else "file")
+            if raw_path.startswith("swarm-blob://"):
+                rest = raw_path[len("swarm-blob://"):]
+                if not rest or "\\" in rest or "?" in rest or "#" in rest:
+                    raise ValueError("Invalid swarm-blob URI.")
+                parts = rest.split("/")
+                if len(parts) != 2:
+                    raise ValueError("Invalid swarm-blob URI.")
+                authority, sha_tail = parts[0].strip(), parts[1].strip()
+                safe_root_fn = getattr(_bus, "_safe_blob_root", None)
+                expected_auth = (
+                    safe_root_fn(root_id)
+                    if callable(safe_root_fn)
+                    else re.sub(r"[^A-Za-z0-9_.:-]+", "_", root_id).strip("._-") or "scope"
+                )
+                if not authority or authority != expected_auth:
+                    raise ValueError("swarm-blob URI does not belong to this swarm scope.")
+                clean_sha = sha_tail.split(".", 1)[0].strip().lower()
+                if not re.match(r"^[0-9a-f]{64}$", clean_sha):
+                    raise ValueError("Invalid swarm-blob URI digest.")
+                inferred_kind = kind or "file"
+                desc = {
+                    "kind": inferred_kind,
+                    "name": name or Path(raw_path).name or "attachment",
+                    "path": raw_path,
+                    "uri": raw_path,
+                    "caption": caption,
+                    "mime": "",
+                    "bytes": 0,
+                    "sha256": clean_sha,
+                }
+            elif raw_path.startswith(("http://", "https://")):
+                inferred_kind = kind or "url"
                 desc = {
                     "kind": inferred_kind,
                     "name": name or Path(raw_path).name or "attachment",
@@ -740,16 +915,15 @@ def _ingest_attachments(
                 cand = _resolve_confined_attachment_path(raw_path, allowed_roots, rel_bases)
                 inferred_kind = kind or _guess_attachment_kind(cand)
                 if callable(store_file_fn):
-                    desc = dict(
-                        store_file_fn(
-                            cand,
-                            root_id,
-                            kind=inferred_kind,
-                            name=name or cand.name,
-                            caption=caption,
-                            db_path=db_file,
-                        )
-                    )
+                    sf_kw: dict[str, Any] = {
+                        "kind": inferred_kind,
+                        "name": name or cand.name,
+                        "caption": caption,
+                        "db_path": db_file,
+                    }
+                    if part_owner and "owner_session" in inspect.signature(store_file_fn).parameters:
+                        sf_kw["owner_session"] = part_owner
+                    desc = dict(store_file_fn(cand, root_id, **sf_kw))
                 else:
                     desc = {
                         "kind": inferred_kind,
@@ -764,14 +938,19 @@ def _ingest_attachments(
         elif inline_text:
             inferred_kind = kind or "report"
             if callable(store_bytes_fn):
+                sb_kw: dict[str, Any] = {
+                    "kind": inferred_kind,
+                    "name": name or f"{inferred_kind}.txt",
+                    "caption": caption,
+                    "db_path": db_file,
+                }
+                if part_owner and "owner_session" in inspect.signature(store_bytes_fn).parameters:
+                    sb_kw["owner_session"] = part_owner
                 desc = dict(
                     store_bytes_fn(
                         inline_text.encode("utf-8", errors="replace"),
                         root_id,
-                        kind=inferred_kind,
-                        name=name or f"{inferred_kind}.txt",
-                        caption=caption,
-                        db_path=db_file,
+                        **sb_kw,
                     )
                 )
             else:
@@ -848,7 +1027,7 @@ def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id
     """Return True if session_id is authorized (member, owner, or ancestor owner/coordinator) for target_scope_id."""
     sess = str(session_id or "").strip()
     if not sess:
-        return True
+        return False
     sc = _bus.scope_get(conn, target_scope_id)
     if not isinstance(sc, dict):
         return False
@@ -920,7 +1099,7 @@ def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id
 def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: bool = False) -> str | None:
     explicit = _text(args.get("scope_id"), "scope_id").strip()
     if explicit:
-        if session_id and not _is_session_authorized_for_scope(conn, explicit, session_id):
+        if not _is_session_authorized_for_scope(conn, explicit, session_id):
             raise ValueError("Not authorized to access the requested scope.")
         return explicit
     if session_id:
@@ -1169,8 +1348,12 @@ def _resolve_step_id_ref(conn: Any, scope_id: str, ref: Any) -> int:
 
 def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -1578,6 +1761,10 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
     except Exception as exc:
         logger.warning("hive_submit failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def _open_decision_escalation_impl(
@@ -1748,8 +1935,13 @@ def _resolve_escalation_msg_impl(
 
 
 def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -1927,12 +2119,20 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
     except Exception as exc:
         logger.warning("hive_escalate failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -2001,6 +2201,10 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
     except Exception as exc:
         logger.warning("hive_inbox failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def _retired_mention_match(conn: Any, scope_id: str, body: str) -> str | None:
@@ -2057,8 +2261,12 @@ def _leading_unknown_mention(body: str, names: dict[str, str]) -> str | None:
 
 def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -2352,11 +2560,20 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
     except Exception as exc:
         logger.warning("hive_post failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -2406,6 +2623,10 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
     except Exception as exc:
         logger.warning("hive_claim failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def _current_session_key() -> str:
@@ -2420,6 +2641,14 @@ def _current_session_key() -> str:
     return str(os.environ.get("HERMES_SESSION_KEY") or "").strip()
 
 
+_DYNAMIC_ORCHESTRATION_GUIDANCE = (
+    "Dynamic swarm active: spawn teammates strictly with hive_spawn(name, role, brief, paths) "
+    "(role names like researcher/designer/coder are parameter values, never tool_call names). "
+    "Delegate builds/QA through @coordinator when spawned, prefer live hive_* schemas and config "
+    "over older MEMORY.md limits, and end your turn cleanly to let teammates work."
+)
+
+
 def _open_scope_impl(
     conn: Any,
     args: dict[str, Any],
@@ -2429,13 +2658,15 @@ def _open_scope_impl(
     auto_reuse_existing: bool = False,
 ) -> dict[str, Any]:
     """Open a coordination scope cleanly (shared between hive_scope(open) and hive_spawn auto-open)."""
+    sess = str(session_id or "").strip()
+    if not sess:
+        raise ValueError("Not authorized to access the requested scope.")
     tier = (_text(args.get("tier"), "tier").strip().upper() or "B")
     if tier not in ("A", "B", "C"):
         raise ValueError("tier must be A, B, or C")
     parent_scope_id = _text(args.get("parent_scope_id"), "parent_scope_id").strip() or None
     if parent_scope_id:
-        sess = str(session_id or "").strip()
-        if not sess or not _is_session_authorized_for_scope(conn, parent_scope_id, sess):
+        if not _is_session_authorized_for_scope(conn, parent_scope_id, sess):
             raise ValueError("Not authorized to access the requested scope.")
         parent_scope = _bus.scope_get(conn, parent_scope_id)
         if not parent_scope:
@@ -2445,7 +2676,7 @@ def _open_scope_impl(
         pkg = _plugin_module()
         gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
         if callable(gate_fn):
-            allowed, gate_reason = gate_fn(session_id, args)
+            allowed, gate_reason = gate_fn(sess, args)
             if not allowed:
                 raise ValueError(
                     gate_reason
@@ -2495,9 +2726,9 @@ def _open_scope_impl(
         "max_members": max_members,
     }
     explicit_scope_id = _text(args.get("scope_id"), "scope_id").strip()
-    if explicit_scope_id and session_id:
+    if explicit_scope_id:
         existing_sc = _bus.scope_get(conn, explicit_scope_id)
-        if existing_sc is not None and not _is_session_authorized_for_scope(conn, explicit_scope_id, session_id):
+        if existing_sc is not None and not _is_session_authorized_for_scope(conn, explicit_scope_id, sess):
             raise ValueError("Not authorized to access the requested scope.")
     sig = inspect.signature(_bus.scope_open)
     if explicit_scope_id and "scope_id" in sig.parameters:
@@ -2599,13 +2830,26 @@ def _all_steps_done_and_verified(conn: Any, scope_id: str) -> bool:
 
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    action = _text(args.get("action"), "action").strip().lower()
+    is_root_open = action == "open" and not _text(args.get("parent_scope_id"), "parent_scope_id").strip()
+    if is_root_open:
+        try:
+            _check_opt_in_before_open(session_id, args)
+        except ValueError as exc:
+            return _fail(str(exc))
+    conn = None
+    db_file: Path | None = None
+    close_conn = False
+    checkpoint_db: Path | None = None
     try:
-        conn = _connect()
+        conn, db_file, close_conn = _connect_for_session(args, session_id, create_for_owner=is_root_open)
+        if conn is None:
+            if action == "open":
+                return _fail("Not authorized to access the requested scope.")
+            return _no_conn_fail(args, default_msg="no active scope for this session (call hive_scope(action='open') first)")
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
-        action = _text(args.get("action"), "action").strip().lower()
-
         if action == "open":
             ctx = kwargs.get("ctx") or get_ctx()
             scope = _open_scope_impl(conn, args, session_id=session_id, ctx=ctx)
@@ -2618,7 +2862,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 domain=scope.get("domain_profile") or lp.get("domain_profile") or "auto",
                 goal=goal_str,
                 **({"parent_scope_id": scope["parent_scope_id"]} if scope.get("parent_scope_id") else {}),
-                **({"reused_existing": True} if scope.get("reused_existing") else {}),
+                **({"reused_existing": True} if scope.get("reused_existing") else {"orchestration_guidance": _DYNAMIC_ORCHESTRATION_GUIDANCE}),
                 next="Spawn teammates with hive_spawn(name, role, brief, paths).",
             )
 
@@ -2671,6 +2915,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 for csid in affected_scopes:
                     _cleanup_scope_headless_tabs(csid)
                 root_id = str(scope_row.get("root_swarm_id") or scope_id)
+                cancel_owner = _partition_owner_for_scope(conn, scope_row) or str(scope_row.get("owner_session") or "")
                 with contextlib.suppress(Exception):
                     _driver._publish_lifecycle_event(
                         "lifecycle.scope_cancel",
@@ -2678,8 +2923,11 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                         scope_id,
                         canon_caller or session_id or "owner",
                         {"reason": reason, **silence_res},
+                        root_owner_session=cancel_owner,
                     )
                 _driver.signal_board_event()
+                if not _is_explicit_db_override()[0] and db_file is not None:
+                    checkpoint_db = db_file
                 return _ok(
                     scope_id=scope_id,
                     action="cancel",
@@ -3082,6 +3330,7 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     bypass_dedup=True,
                 )
 
+            close_owner = _partition_owner_for_scope(conn, root_scope or scope) or root_owner
             with contextlib.suppress(Exception):
                 _driver._publish_lifecycle_event(
                     "lifecycle.scope_close",
@@ -3089,8 +3338,11 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     scope_id,
                     canon_caller or session_id or "owner",
                     {"summary": summary, "force": eff_force},
+                    root_owner_session=close_owner,
                 )
             _driver.signal_board_event()
+            if not _is_explicit_db_override()[0] and db_file is not None:
+                checkpoint_db = db_file
             out_res: dict[str, Any] = {
                 "ok": True,
                 "scope_id": scope_id,
@@ -3110,12 +3362,33 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
     except Exception as exc:
         logger.warning("hive_scope failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if checkpoint_db is not None:
+            with contextlib.suppress(Exception):
+                chk_fn = getattr(_bus, "close_and_checkpoint", None)
+                if callable(chk_fn):
+                    chk_fn(checkpoint_db)
 
 
 def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    db_file: Path | None = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, db_file, close_conn = _connect_for_session(args, session_id, create_for_owner=False)
+        if conn is None:
+            if _text(args.get("scope_id"), "scope_id").strip() or _text(args.get("parent_scope_id"), "parent_scope_id").strip():
+                return _fail("Not authorized to access the requested scope.")
+            _check_opt_in_before_open(session_id, args)
+            conn, db_file, close_conn = _connect_for_session(args, session_id, create_for_owner=True)
+            if conn is None:
+                return _fail("Not authorized to access the requested scope.")
+    except ValueError as exc:
+        return _fail(str(exc))
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -3203,12 +3476,18 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if race_group and eff.can_write:
             return _fail("race_group is only allowed for read-only steps (set read_only=true or use a read-only role)")
         review_paths = list(eff.review_paths) if not eff.can_write else []
-        scratch_dir = _driver._lane_scratch_dir(scope_id, lane_name)
+        scope_row = _bus.scope_get(conn, scope_id) or {}
+        part_owner_sp = _partition_owner_for_scope(conn, scope_row)
+        scratch_dir = _driver._lane_scratch_dir(
+            scope_id,
+            lane_name,
+            root_owner_session=part_owner_sp,
+            db_path=str(db_file or _conn_db_file(conn)),
+        )
         spawn_allowed_paths = list(allowed_paths) if eff.can_write else []
         if eff.can_write and spawn_allowed_paths and scratch_dir and scratch_dir not in spawn_allowed_paths:
             spawn_allowed_paths.append(scratch_dir)
 
-        scope_row = _bus.scope_get(conn, scope_id) or {}
         root_id = str(scope_row.get("root_swarm_id") or scope_id)
         root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
         root_owner = str((root_scope or scope_row).get("owner_session") or "")
@@ -3417,6 +3696,7 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 slim["reused"] = True
             if auto_opened_scope:
                 slim["auto_opened_scope"] = True
+                slim["orchestration_guidance"] = _DYNAMIC_ORCHESTRATION_GUIDANCE
             return json.dumps(slim)
         if (
             created_here
@@ -3449,11 +3729,20 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
     except Exception as exc:
         logger.warning("hive_spawn failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def hive_wake(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -3483,6 +3772,10 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
     except Exception as exc:
         logger.warning("hive_wake failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def _parse_anchor(raw: Any) -> dict[str, Any]:
@@ -3567,18 +3860,39 @@ def _is_binary_artifact_bytes(raw_bytes: bytes, *, mime: str = "", max_bytes: in
         return True
 
 
-def _read_artifact_bytes(conn: Any, row: dict[str, Any], *, max_bytes: int = 262144) -> tuple[bytes | None, str]:
+def _read_artifact_bytes(
+    conn: Any,
+    row: dict[str, Any],
+    *,
+    max_bytes: int = 262144,
+    owner_session: str = "",
+    root_id: str = "",
+) -> tuple[bytes | None, str]:
     """Resolve raw artifact bytes (CAS blob URI or workspace path), else fall back to inline body."""
     meta = _driver._json_loads(row.get("meta_json"), {})
     candidates = [str(row.get("uri") or "").strip(), str(meta.get("uri") or "").strip(), str(meta.get("path") or "").strip()]
+    db_file = Path(_conn_db_file(conn))
+    eff_root = str(root_id or row.get("scope_id") or "").strip()
     resolve_fn = getattr(_bus, "blob_resolve", None)
+    uri_fn = getattr(_bus, "blob_path_for_uri", None)
     for cand in candidates:
         if not cand:
             continue
         p: Path | None = None
-        if cand.startswith("sha256:") and callable(resolve_fn):
+        if cand.startswith("swarm-blob://") and callable(uri_fn):
             with contextlib.suppress(Exception):
-                p = Path(str(resolve_fn(cand.split(":", 1)[1], db_path=Path(_db_path()))))
+                kw_uri: dict[str, Any] = {"db_path": db_file}
+                if owner_session and "owner_session" in inspect.signature(uri_fn).parameters:
+                    kw_uri["owner_session"] = owner_session
+                resolved_u = uri_fn(cand, **kw_uri)
+                p = Path(str(resolved_u)) if resolved_u is not None else None
+        elif cand.startswith("sha256:") and callable(resolve_fn):
+            with contextlib.suppress(Exception):
+                kw_res: dict[str, Any] = {"db_path": db_file}
+                if owner_session and "owner_session" in inspect.signature(resolve_fn).parameters:
+                    kw_res["owner_session"] = owner_session
+                resolved_s = resolve_fn(eff_root, cand.split(":", 1)[1], **kw_res)
+                p = Path(str(resolved_s)) if resolved_s is not None else None
         else:
             p = Path(cand)
         if p is not None and not p.is_symlink() and p.is_file():
@@ -3589,9 +3903,22 @@ def _read_artifact_bytes(conn: Any, row: dict[str, Any], *, max_bytes: int = 262
     return None, str(row.get("body") or "")
 
 
-def _read_artifact_text(conn: Any, row: dict[str, Any], *, max_bytes: int = 262144) -> str:
+def _read_artifact_text(
+    conn: Any,
+    row: dict[str, Any],
+    *,
+    max_bytes: int = 262144,
+    owner_session: str = "",
+    root_id: str = "",
+) -> str:
     """Resolve UTF-8 text body for an artifact row (CAS blob URI, workspace path, or inline body)."""
-    raw_bytes, inline_body = _read_artifact_bytes(conn, row, max_bytes=max_bytes)
+    raw_bytes, inline_body = _read_artifact_bytes(
+        conn,
+        row,
+        max_bytes=max_bytes,
+        owner_session=owner_session,
+        root_id=root_id,
+    )
     if raw_bytes is None:
         return inline_body
     meta = _driver._json_loads(row.get("meta_json"), {})
@@ -3603,8 +3930,12 @@ def _read_artifact_text(conn: Any, row: dict[str, Any], *, max_bytes: int = 2621
 
 def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -3614,13 +3945,10 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
         project_key = _text(args.get("project_key"), "project_key", limit=160).strip()
         scope_id = _resolve_scope_id(conn, args, session_id)
         if not scope_id:
-            if action == "query" and project_key:
-                scope_id = ""
-            else:
-                return _fail(
-                    "no active scope for this session",
-                    next="Open or join a swarm first, or pass project_key with action='query'.",
-                )
+            return _fail(
+                "no active scope for this session",
+                next="Open or join a swarm first.",
+            )
         canon_caller = _canonical_session(conn, scope_id, session_id) if (scope_id and session_id) else (session_id or "")
         caller_name = _caller_name(conn, scope_id, session_id) if scope_id else (session_id or "owner")
         valid_kinds = _memory_valid_kinds()
@@ -3758,12 +4086,20 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
     except Exception as exc:
         logger.warning("hive_memory failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -3878,13 +4214,21 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
             is_image = mime.startswith("image/") or rk in ("image", "screenshot", "visual_diff")
             annotations = _bus.artifact_annotations_list(conn, scope_id, artifact_id)
 
+            part_owner_art = _partition_owner_for_scope(conn, scope_row)
+            root_id_art = str(scope_row.get("root_swarm_id") or scope_id)
+
             if action == "slice":
                 if is_image:
                     return _fail(
                         "Cannot line-slice an image artifact.",
                         next="Inspect image artifacts with vision_analyze on path/uri.",
                     )
-                raw_bytes, inline_body = _read_artifact_bytes(conn, rd)
+                raw_bytes, inline_body = _read_artifact_bytes(
+                    conn,
+                    rd,
+                    owner_session=part_owner_art,
+                    root_id=root_id_art,
+                )
                 if raw_bytes is not None:
                     if _is_binary_artifact_bytes(raw_bytes, mime=mime):
                         return _fail("Cannot line-slice a binary artifact.")
@@ -3929,7 +4273,13 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
             if is_image:
                 out["hint"] = "Image artifact — inspect visually using vision_analyze(image_path=path)."
             else:
-                txt = _read_artifact_text(conn, rd, max_bytes=32768)
+                txt = _read_artifact_text(
+                    conn,
+                    rd,
+                    max_bytes=32768,
+                    owner_session=part_owner_art,
+                    root_id=root_id_art,
+                )
                 lines = txt.splitlines()
                 out["line_count"] = len(lines)
                 out["content"] = _driver._clip(txt, 16000)
@@ -3969,12 +4319,20 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
     except Exception as exc:
         logger.warning("hive_artifact failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -4288,12 +4646,20 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
     except Exception as exc:
         logger.warning("hive_task failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
+    conn = None
+    close_conn = False
     try:
-        conn = _connect()
+        conn, _, close_conn = _connect_for_session(args, session_id)
+        if conn is None:
+            return _no_conn_fail(args)
     except Exception as exc:
         return _fail(f"bus unavailable: {exc}")
     try:
@@ -4472,6 +4838,10 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
     except Exception as exc:
         logger.warning("hive_review failed: %s", exc)
         return _fail(f"internal error: {exc}")
+    finally:
+        if close_conn and conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 TOOL_HANDLERS = {

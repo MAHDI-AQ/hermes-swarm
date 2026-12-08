@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "12.0.0"
+VERSION = "13.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -178,26 +178,49 @@ _SKILL_SWARM_INVOKED_RE = re.compile(
     re.IGNORECASE,
 )
 _SWARM_STATUS_CMD_RE = re.compile(r"^/swarm(?:-status|\s+(?:status|stop)\b)", re.IGNORECASE)
+_SWARM_STOP_CMD_RE = re.compile(r"^/swarm(?:-status\s+stop|\s+stop)\b", re.IGNORECASE)
 _OPT_IN_NEGATION_RE = re.compile(
-    r"\b(?:don't|do\s+not|didn't|did\s+not|never|not|without|no|stop|cancel|disable|avoid|skip)\s+(?:\w+\s+){0,3}swarm\b",
+    r"(?:"
+    r"\b(?:don't|do\s+not|didn't|did\s+not|never|not|without|no|stop|cancel|disable|avoid|skip)\s+(?:\w+\s+){0,3}swarm\b"
+    r"|\b(?:single[- ]agent|one\s+agent|solo\s+mode)\b"
+    r"|\bdo\s+it\s+directly\s+without\b"
+    r"|\bwithout\s+(?:spawning|subagents?|a\s+team|multi[- ]agent)\b"
+    r"|\bno\s+(?:subagents?|swarming|teammates)\b"
+    r")",
     re.IGNORECASE,
 )
-_OPT_IN_QUESTION_RE = re.compile(
-    r"\b(?:why\s+(?:did|was|is|would|are)|how\s+(?:did|does|do)|what\s+(?:is|was|did)|unexpected|unprompted|accidentally|hijack)\b[^?\n]{0,80}\bswarm\b",
+_OPT_IN_DIAGNOSTIC_QUESTION_RE = re.compile(
+    r"(?:"
+    r"\bwhy\s+(?:did|was|is|would|are|has|have)\s+(?:a\s+|the\s+|an\s+|this\s+|that\s+)?(?:hermes[- ]?)?swarm\b"
+    r"|\bwhat\s+happened\s+to\s+(?:a\s+|the\s+|this\s+)?(?:hermes[- ]?)?swarm\b"
+    r"|\b(?:unexpected|unexpectedly|unprompted|accidentally|hijack(?:ed|ing)?)\b[^?\n]{0,80}\bswarm\b"
+    r"|\bswarm\b[^?\n]{0,60}\b(?:unexpected|unexpectedly|unprompted|accidentally|hijack(?:ed|ing)?)\b"
+    r")",
     re.IGNORECASE,
 )
+_OPT_IN_QUESTION_RE = _OPT_IN_DIAGNOSTIC_QUESTION_RE
 _OPT_IN_LAUNCH_RE = re.compile(
     r"(?:"
     r"\b(?:use|start|launch|run|create|spin\s+up|open|invoke|activate|trigger|deploy)\s+"
-    r"(?:a\s+|the\s+|an\s+)?(?:hermes[- ]?)?swarm\b"
-    r"|\b(?:with|via|using|as)\s+(?:a\s+|the\s+)?(?:hermes[- ]?)?swarm\b"
+    r"(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm\b"
+    r"|\b(?:with|via|using|as)\s+(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm\b"
     r"|\bswarm\s+(?:this|it|them|the\s+(?:task|project|repo|app|codebase)|our\s+agents|a\s+team)\b"
     r")",
     re.IGNORECASE,
 )
 _OPT_IN_BLOCK_MSG = (
-    "[swarm] Blocked unprompted swarm launch: the user did not invoke /swarm or ask for a swarm "
-    "in this session. Answer directly with your normal tools (or delegate_task if requested)."
+    "[swarm] Blocked swarm launch for this session: answer directly with your normal tools "
+    "(or delegate_task if requested)."
+)
+_OPT_OUT_BLOCK_MSG = (
+    "[swarm] Swarm launch disabled for this session because the user opted out or stopped the swarm. "
+    "Answer directly with your normal tools."
+)
+_DYNAMIC_SWARM_REMINDER = (
+    "[swarm] Active swarm session: delegate edits, builds, and verification through `@coordinator` "
+    "(or `hive_spawn(name=..., role=..., brief=...)` — role names are never tool names). "
+    "Authority order: Runtime Hooks > Live `hive_*` Schemas & Loaded Swarm Skills > Active Config > "
+    "Older Memory Notes. End your turn to wait for `@coordinator`'s report."
 )
 _TOUCH_DEBOUNCE_SECONDS = 30.0
 _GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
@@ -398,6 +421,8 @@ _PLUGIN_CTX: Any = None
 _CONFIG_LOCK = threading.Lock()
 _CLAIMS_ENFORCE_OVERRIDE: str | None = None
 _MODEL_TIERS: dict[str, dict[str, Any]] = {}
+_ACTIVATION_MODES = frozenset({"dynamic", "explicit", "slash_only"})
+_ACTIVATION_MODE: str = "dynamic"
 
 _REARM_LOCK = threading.Lock()
 _REARM: dict[str, tuple[float, str]] = {}
@@ -442,6 +467,12 @@ _LIVE_REV: int = 0
 _OPT_IN_LOCK = threading.Lock()
 _LIVE_LLM_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _SWARM_OPT_IN_SESSIONS: OrderedDict[str, float] = OrderedDict()
+_SLASH_OPT_IN_SESSIONS: OrderedDict[str, float] = OrderedDict()
+_OPT_OUT_SESSIONS: OrderedDict[str, float] = OrderedDict()
+_TURN_STATUS_ONLY_SESSIONS: OrderedDict[str, float] = OrderedDict()
+_STICKY_PROMPT_MODE: OrderedDict[str, bool] = OrderedDict()
+_ROLE_HINT_LOCK = threading.Lock()
+_ROLE_HINT_QUEUE: OrderedDict[str, str] = OrderedDict()
 _RECENT_SWARM_LOCK = threading.Lock()
 _RECENT_SWARM_SESSIONS: OrderedDict[str, float] = OrderedDict()
 _TITLED_PASTE_LOCK = threading.Lock()
@@ -548,19 +579,73 @@ def _split_user_body_and_composer_pastes(raw: str) -> tuple[str, list[str]]:
     return user_body, pastes
 
 
+def _get_activation_mode() -> str:
+    with _CONFIG_LOCK:
+        mode = str(_ACTIVATION_MODE or "dynamic").strip().lower()
+    return mode if mode in _ACTIVATION_MODES else "dynamic"
+
+
+def _is_slash_or_skill_segment(segment: str) -> bool:
+    s = str(segment or "").strip()
+    if not s or _SWARM_STATUS_CMD_RE.match(s):
+        return False
+    if s.startswith(("Start a persistent-teammate swarm for ", "[swarm] Start an autonomous")):
+        return True
+    return bool(_SKILL_SWARM_INVOKED_RE.search(s))
+
+
 def _is_opt_in_text_segment(segment: str) -> bool:
     s = str(segment or "").strip()
     if not s:
         return False
     if _SWARM_STATUS_CMD_RE.match(s):
         return False
-    if s.startswith(("Start a persistent-teammate swarm for ", "[swarm] Start an autonomous")):
+    if _is_slash_or_skill_segment(s):
         return True
-    if _SKILL_SWARM_INVOKED_RE.search(s):
-        return True
-    if _OPT_IN_NEGATION_RE.search(s) or _OPT_IN_QUESTION_RE.search(s):
+    if _OPT_IN_NEGATION_RE.search(s) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(s):
         return False
     return bool(_OPT_IN_LAUNCH_RE.search(s))
+
+
+def _is_slash_or_skill_opt_in_message(text: Any) -> bool:
+    raw = _extract_message_text(text, 262144).strip()
+    if not raw:
+        return False
+    user_body, paste_texts = _split_user_body_and_composer_pastes(raw)
+    body_clean = user_body.strip()
+    if _SWARM_STATUS_CMD_RE.match(body_clean):
+        return False
+    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
+        return False
+    if _is_slash_or_skill_segment(body_clean):
+        return True
+    return any(
+        _is_slash_or_skill_segment(p)
+        and not (_OPT_IN_NEGATION_RE.search(p) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(p))
+        for p in paste_texts
+    )
+
+
+def _classify_opt_out_message(text: Any) -> tuple[bool, bool]:
+    """Return (hard_opt_out, status_only) from trusted user body and composer pastes only."""
+    raw = _extract_message_text(text, 262144).strip()
+    if not raw:
+        return False, False
+    user_body, paste_texts = _split_user_body_and_composer_pastes(raw)
+    body_clean = user_body.strip()
+    if _SWARM_STOP_CMD_RE.match(body_clean):
+        return True, True
+    if _SWARM_STATUS_CMD_RE.match(body_clean):
+        return False, True
+    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
+        return True, False
+    for p in paste_texts:
+        p_clean = str(p or "").strip()
+        if _SWARM_STOP_CMD_RE.match(p_clean):
+            return True, True
+        if _OPT_IN_NEGATION_RE.search(p_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(p_clean):
+            return True, False
+    return False, False
 
 
 def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
@@ -571,10 +656,10 @@ def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
     body_clean = user_body.strip()
     if _SWARM_STATUS_CMD_RE.match(body_clean):
         return False
+    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
+        return False
     if _is_opt_in_text_segment(body_clean):
         return True
-    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_QUESTION_RE.search(body_clean):
-        return False
     return any(_is_opt_in_text_segment(p) for p in paste_texts)
 
 
@@ -719,17 +804,47 @@ def _has_recent_swarm_session(session_id: str) -> bool:
         return True
 
 
-def mark_swarm_opt_in(session_id: str) -> None:
+def _bound_opt_in_set(cache: OrderedDict[str, float], sid: str, now: float) -> None:
+    cache[sid] = now
+    cache.move_to_end(sid)
+    while len(cache) > _TELEMETRY_CAP:
+        cache.popitem(last=False)
+
+
+def mark_swarm_opt_in(session_id: str, *, slash_or_skill: bool = False) -> None:
     sid = str(session_id or "").strip()
     if not sid:
         return
     now = time.monotonic()
     with _OPT_IN_LOCK:
-        _SWARM_OPT_IN_SESSIONS[sid] = now
-        _SWARM_OPT_IN_SESSIONS.move_to_end(sid)
-        while len(_SWARM_OPT_IN_SESSIONS) > _TELEMETRY_CAP:
-            _SWARM_OPT_IN_SESSIONS.popitem(last=False)
+        _bound_opt_in_set(_SWARM_OPT_IN_SESSIONS, sid, now)
+        if slash_or_skill:
+            _bound_opt_in_set(_SLASH_OPT_IN_SESSIONS, sid, now)
+        _OPT_OUT_SESSIONS.pop(sid, None)
+        _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
     _clear_non_swarm_seen(sid)
+
+
+def mark_swarm_opt_out(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _OPT_IN_LOCK:
+        _bound_opt_in_set(_OPT_OUT_SESSIONS, sid, now)
+        _SWARM_OPT_IN_SESSIONS.pop(sid, None)
+        _SLASH_OPT_IN_SESSIONS.pop(sid, None)
+
+
+def _mark_turn_status_only(session_id: str, active: bool) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _OPT_IN_LOCK:
+        if active:
+            _bound_opt_in_set(_TURN_STATUS_ONLY_SESSIONS, sid, time.monotonic())
+        else:
+            _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
 
 
 def _clear_opt_in(*session_ids: str) -> None:
@@ -739,7 +854,14 @@ def _clear_opt_in(*session_ids: str) -> None:
     with _OPT_IN_LOCK:
         for sid in sids:
             _SWARM_OPT_IN_SESSIONS.pop(sid, None)
+            _SLASH_OPT_IN_SESSIONS.pop(sid, None)
+            _OPT_OUT_SESSIONS.pop(sid, None)
+            _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
+            _STICKY_PROMPT_MODE.pop(sid, None)
             _LIVE_LLM_SESSIONS.pop(sid, None)
+    with _ROLE_HINT_LOCK:
+        for sid in sids:
+            _ROLE_HINT_QUEUE.pop(sid, None)
 
 
 def _clear_non_swarm_seen(*session_ids: str) -> None:
@@ -792,6 +914,50 @@ def _is_opted_in_ram(session_id: str) -> bool:
         return False
     with _OPT_IN_LOCK:
         return sid in _SWARM_OPT_IN_SESSIONS
+
+
+def _is_slash_or_skill_opted_in(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _SLASH_OPT_IN_SESSIONS
+
+
+def _is_opted_out_ram(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _OPT_OUT_SESSIONS
+
+
+def _is_turn_status_only(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _TURN_STATUS_ONLY_SESSIONS
+
+
+def _role_hint_put(session_id: str, text: str) -> None:
+    sid = str(session_id or "").strip()
+    msg = str(text or "").strip()
+    if not sid or not msg:
+        return
+    with _ROLE_HINT_LOCK:
+        _ROLE_HINT_QUEUE[sid] = msg
+        _ROLE_HINT_QUEUE.move_to_end(sid)
+        while len(_ROLE_HINT_QUEUE) > REARM_CAP:
+            _ROLE_HINT_QUEUE.popitem(last=False)
+
+
+def _role_hint_take(session_id: str) -> str:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    with _ROLE_HINT_LOCK:
+        return str(_ROLE_HINT_QUEUE.pop(sid, "") or "")
 
 
 def _session_coords_set(session_id: str, root_swarm_id: str, scope_id: str) -> None:
@@ -889,41 +1055,95 @@ def _is_explicit_swarm_scope(conn: Any, scope: Mapping[str, Any] | None) -> bool
     return False
 
 
+def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id: str) -> bool:
+    """Return True iff session_id is an owner, member, or ancestor supervisor/owner of target_scope_id."""
+    sess = str(session_id or "").strip()
+    sc_id = str(target_scope_id or "").strip()
+    if not sess or not sc_id or conn is None:
+        return False
+    canon = _tip_alias_get(sess) or sess
+    aliases = {sess, canon}
+    seen: set[str] = set()
+    cur_id = sc_id
+    for _ in range(16):
+        if not cur_id or cur_id in seen:
+            break
+        seen.add(cur_id)
+        sc = _scope_get(conn, cur_id)
+        if not sc:
+            break
+        own = str(sc.get("owner_session") or "").strip()
+        if own in aliases:
+            return True
+        raw_spec = sc.get("loop_spec_json")
+        try:
+            spec = json.loads(raw_spec) if isinstance(raw_spec, str) and raw_spec.strip() else (raw_spec if isinstance(raw_spec, Mapping) else {})
+        except Exception:
+            spec = {}
+        if isinstance(spec, Mapping):
+            for spec_k in ("parent_session", "root_parent_session_id"):
+                if str(spec.get(spec_k) or "").strip() in aliases:
+                    return True
+        for al in aliases:
+            if _roster_row(conn, cur_id, al) is not None:
+                return True
+        cur_id = str(sc.get("parent_scope_id") or "").strip()
+    return False
+
+
+def _session_has_open_explicit_scope(conn: Any, sid: str) -> bool:
+    if conn is None or not sid:
+        return False
+    sc_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
+    if not sc_id:
+        return False
+    sc = _scope_get(conn, sc_id)
+    return bool(
+        sc is not None
+        and str(sc.get("state") or "") == "open"
+        and not sc.get("closed_ts")
+        and _is_explicit_swarm_scope(conn, sc)
+    )
+
+
 def is_swarm_opt_in_allowed(
     session_id: str,
     args: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
-    """Enforce Layer-3 opt-in gate: require explicit opt-in or existing open explicit swarm ownership/membership."""
-    payload = _args_dict(args)
-    if str(payload.get("parent_scope_id") or "").strip():
-        return True, ""
+    """Enforce 3-mode activation policy, inverted opt-out guard, and fail-closed parent_scope_id checks."""
     sid = str(session_id or "").strip()
     if not sid:
+        return False, _OPT_IN_BLOCK_MSG
+    if _is_opted_out_ram(sid):
+        return False, _OPT_OUT_BLOCK_MSG
+    if _is_turn_status_only(sid):
+        return False, _OPT_IN_BLOCK_MSG
+
+    payload = _args_dict(args)
+    parent_sc = str(payload.get("parent_scope_id") or "").strip()
+    if parent_sc:
+        conn, must_close = _open_unpooled(sid, scope_id=parent_sc)
+        if conn is not None:
+            try:
+                if _is_session_authorized_for_scope(conn, parent_sc, sid):
+                    return True, ""
+            finally:
+                _close_conn(conn, force_close=must_close)
+        return False, "Not authorized to access the requested scope."
+
+    mode = _get_activation_mode()
+    if mode == "dynamic":
         return True, ""
-    with _OPT_IN_LOCK:
-        opted_in = sid in _SWARM_OPT_IN_SESSIONS
-    if opted_in:
+    if mode == "slash_only" and _is_slash_or_skill_opted_in(sid):
         return True, ""
-    if _open is _DEFAULT_OPEN:
-        try:
-            db_file = _db_path()
-        except Exception:
-            return False, _OPT_IN_BLOCK_MSG
-        if not db_file or _db_missing_for_default_open(db_file):
-            return False, _OPT_IN_BLOCK_MSG
-    conn, must_close = _open_unpooled()
+    if mode == "explicit" and _is_opted_in_ram(sid):
+        return True, ""
+
+    conn, must_close = _open_unpooled(sid)
     if conn is not None:
         try:
-            sc_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
-            if sc_id:
-                sc = _scope_get(conn, sc_id)
-                if (
-                    sc is not None
-                    and str(sc.get("state") or "") == "open"
-                    and not sc.get("closed_ts")
-                    and _is_explicit_swarm_scope(conn, sc)
-                ):
-                    return True, ""
+            if _session_has_open_explicit_scope(conn, sid):
+                return True, ""
         finally:
             _close_conn(conn, force_close=must_close)
     return False, _OPT_IN_BLOCK_MSG
@@ -1588,39 +1808,77 @@ def _reconcile_on_boot() -> int:
     reconcile_fn = getattr(_bus, "reconcile_stale_active_on_boot", None)
     if not callable(reconcile_fn):
         return 0
+    targets: list[str] = []
+    if _open is not _DEFAULT_OPEN:
+        targets.append("__custom_open__")
+    else:
+        override = _explicit_db_override()
+        if override:
+            targets.append(override)
+        else:
+            active_fn = getattr(_bus, "lineage_active_roots", None)
+            if callable(active_fn):
+                try:
+                    for item in active_fn(state="open", base_db_path=_db_path()) or ():
+                        p = str(item.get("db_path") or "").strip()
+                        if p and p not in targets:
+                            targets.append(p)
+                except Exception:
+                    pass
+    if not targets:
+        return 0
+    live_active = _collect_live_active_sessions()
+    supports_active = False
     try:
-        db = _db_path()
+        supports_active = "active_sessions" in inspect.signature(reconcile_fn).parameters
     except Exception:
-        return 0
-    if _db_missing_for_default_open(db):
-        return 0
-    with _BOOT_LOCK:
-        if db in _BOOT_RECONCILED_DBS:
-            return 0
-        _BOOT_RECONCILED_DBS.add(db)
-    conn, must_close = _open_unpooled()
-    if conn is None:
-        return 0
-    try:
-        live_active = _collect_live_active_sessions()
         supports_active = False
+    total = 0
+    for db in targets:
+        if db != "__custom_open__" and _db_missing_for_default_open(db):
+            continue
+        with _BOOT_LOCK:
+            if db in _BOOT_RECONCILED_DBS:
+                continue
+            _BOOT_RECONCILED_DBS.add(db)
+        conn, must_close = _open_unpooled() if db == "__custom_open__" else _open_unpooled_path(db)
+        if conn is None:
+            continue
         try:
-            supports_active = "active_sessions" in inspect.signature(reconcile_fn).parameters
-        except Exception:
-            supports_active = False
-        res = (
-            reconcile_fn(conn, _BOOT_TS, active_sessions=live_active)
-            if supports_active
-            else reconcile_fn(conn, _BOOT_TS)
-        )
-        if isinstance(res, Mapping):
-            return int(res.get("reconciled", res.get("count", 0)) or 0)
-        return int(res or 0)
-    except Exception as exc:
-        logger.warning("hermes-swarm boot reconciliation failed: %s", exc)
-        return 0
-    finally:
-        _close_conn(conn, force_close=must_close)
+            res = (
+                reconcile_fn(conn, _BOOT_TS, active_sessions=live_active)
+                if supports_active
+                else reconcile_fn(conn, _BOOT_TS)
+            )
+            if isinstance(res, Mapping):
+                total += int(res.get("reconciled", res.get("count", 0)) or 0)
+            else:
+                total += int(res or 0)
+        except Exception as exc:
+            logger.warning("hermes-swarm boot reconciliation failed for %s: %s", db, exc)
+        finally:
+            _close_conn(conn, force_close=must_close)
+    return total
+
+
+def _ensure_watchdog_started(ctx: Any) -> None:
+    if ctx is None:
+        return
+    try:
+        ld_rt = _loop_driver()
+        if bool(getattr(ld_rt, "_SHUTTING_DOWN", False)):
+            return
+        wd = _watchdog()
+        if wd is None:
+            return
+        set_ctx_fn = getattr(wd, "set_plugin_ctx", None)
+        if callable(set_ctx_fn):
+            set_ctx_fn(ctx)
+        ensure_fn = getattr(wd, "ensure_started", None)
+        if callable(ensure_fn):
+            ensure_fn(ctx)
+    except Exception:
+        pass
 
 
 def _watchdog():
@@ -1877,6 +2135,15 @@ def _shutdown_runtime() -> None:
             close_fn()
     except Exception as exc:
         logger.debug("hermes-swarm close_pooled on shutdown failed: %s", exc)
+    with _OPT_IN_LOCK:
+        _LIVE_LLM_SESSIONS.clear()
+        _SWARM_OPT_IN_SESSIONS.clear()
+        _SLASH_OPT_IN_SESSIONS.clear()
+        _OPT_OUT_SESSIONS.clear()
+        _TURN_STATUS_ONLY_SESSIONS.clear()
+        _STICKY_PROMPT_MODE.clear()
+    with _ROLE_HINT_LOCK:
+        _ROLE_HINT_QUEUE.clear()
 
 
 def _loop_driver():
@@ -1932,11 +2199,8 @@ def _resolve_swarm_coords(session_id: str) -> tuple[str, str] | None:
     cached = _session_coords_get(sid)
     if cached is not None:
         return cached
-    try:
-        db_key = _db_path()
-    except Exception:
-        db_key = ""
-    if _db_missing_for_default_open(db_key):
+    db_key = _resolve_hook_db_path(sid) or ""
+    if not db_key or _db_missing_for_default_open(db_key):
         return None
     db_sig = _db_file_sig(db_key)
     now = time.monotonic()
@@ -1946,7 +2210,7 @@ def _resolve_swarm_coords(session_id: str) -> tuple[str, str] | None:
             neg_ts, neg_sig = item
             if (now - neg_ts) < _NON_SWARM_TTL_SECONDS and neg_sig == db_sig:
                 return None
-    conn, must_close = _open_unpooled()
+    conn, must_close = _open_unpooled(sid)
     if conn is None:
         return None
     try:
@@ -1976,9 +2240,87 @@ def _db_path() -> str:
     return str(_tools._db_path())
 
 
+_DEFAULT_DB_PATH = _db_path
+_DEFAULT_BUS_DB_PATH = getattr(_bus, "db_path", None)
+_DEFAULT_TOOLS_DB_PATH = getattr(_tools, "_db_path", None)
+
+
+def _explicit_db_override() -> str | None:
+    """Return explicit single-DB override path when tests monkeypatch _db_path or HERMES_SWARM_DB_PATH is set."""
+    env_p = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    if env_p:
+        return env_p
+    cur_init = _db_path
+    cur_tools = getattr(_tools, "_db_path", None)
+    cur_bus = getattr(_bus, "db_path", None)
+    patched = (
+        cur_init is not _DEFAULT_DB_PATH
+        or (cur_tools is not None and _DEFAULT_TOOLS_DB_PATH is not None and cur_tools is not _DEFAULT_TOOLS_DB_PATH)
+        or (cur_bus is not None and _DEFAULT_BUS_DB_PATH is not None and cur_bus is not _DEFAULT_BUS_DB_PATH)
+    )
+    try:
+        resolved_cur = str(cur_init())
+    except Exception:
+        resolved_cur = ""
+    if patched:
+        if resolved_cur:
+            return resolved_cur
+        if callable(cur_tools):
+            try:
+                return str(cur_tools())
+            except Exception:
+                pass
+    try:
+        bus_def = str(_bus.db_path()) if callable(getattr(_bus, "db_path", None)) else ""
+        if resolved_cur and bus_def and Path(resolved_cur).resolve(strict=False) != Path(bus_def).resolve(strict=False):
+            return resolved_cur
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_hook_db_path(session_id: str = "", *, scope_id: str = "", create_for_owner: bool = False) -> str | None:
+    """Resolve session-partitioned DB path (or single-DB override when tests patch _db_path)."""
+    if _open is not _DEFAULT_OPEN:
+        try:
+            return _db_path()
+        except Exception:
+            return None
+    override = _explicit_db_override()
+    sid = str(session_id or "").strip()
+    sc_id = str(scope_id or "").strip()
+    if override:
+        return override
+    base_db: str | None
+    try:
+        base_db = _db_path()
+    except Exception:
+        base_db = None
+    db_for_sess = getattr(_bus, "db_path_for_session", None)
+    if sid and callable(db_for_sess):
+        try:
+            p = db_for_sess(sid, create_for_owner=create_for_owner, base_db_path=base_db, explicit_override=None)
+            if p is not None:
+                return str(p)
+        except Exception:
+            pass
+    lin_res = getattr(_bus, "lineage_resolve", None)
+    if sc_id and callable(lin_res):
+        try:
+            route = lin_res(sid, scope_id=sc_id, base_db_path=base_db)
+            if route and route.get("db_path"):
+                return str(route["db_path"])
+        except Exception:
+            pass
+    return None
+
+
 def _open():
     try:
-        return _bus.connect(_db_path())
+        target = _resolve_hook_db_path()
+        if not target:
+            return None
+        return _bus.connect(target)
     except Exception as exc:
         logger.warning("hermes-swarm store unavailable: %s", exc)
         return None
@@ -1987,18 +2329,37 @@ def _open():
 _DEFAULT_OPEN = _open
 
 
-def _open_unpooled() -> tuple[Any, bool]:
-    """Open a non-pooled SQLite connection for short-lived hook threads; returns (conn, must_close)."""
-    if _open is not _DEFAULT_OPEN:
-        conn = _open()
-        return conn, not hasattr(_bus, "close_pooled")
+def _open_unpooled_path(db_target: str) -> tuple[Any, bool]:
+    if not db_target or _db_missing_for_default_open(db_target):
+        return None, False
     try:
         if "pooled" in inspect.signature(_bus.connect).parameters:
-            return _bus.connect(_db_path(), pooled=False), True
+            return _bus.connect(db_target, pooled=False), True
     except Exception:
         pass
-    conn = _open()
-    return conn, not hasattr(_bus, "close_pooled")
+    try:
+        return _bus.connect(db_target), False
+    except Exception as exc:
+        logger.warning("hermes-swarm store unavailable: %s", exc)
+        return None, False
+
+
+def _open_unpooled(
+    session_id: str = "",
+    *,
+    scope_id: str = "",
+    create_for_owner: bool = False,
+) -> tuple[Any, bool]:
+    """Open a non-pooled SQLite connection scoped to session_id; returns (conn, must_close)."""
+    if _open is not _DEFAULT_OPEN:
+        conn = _open()
+        return conn, False
+    target = _resolve_hook_db_path(session_id, scope_id=scope_id, create_for_owner=create_for_owner)
+    if not target:
+        return None, False
+    if not create_for_owner and _db_missing_for_default_open(target):
+        return None, False
+    return _open_unpooled_path(target)
 
 
 def _close_conn(conn: Any, *, force_close: bool = False) -> None:
@@ -2749,11 +3110,20 @@ def _mut_target_paths(
 
 
 def _is_bus_db_write_targets(targets: list[str]) -> bool:
-    """Detect WRITE_TOOLS targeting swarm_bus.db or its WAL/SHM sidecar files."""
+    """Detect WRITE_TOOLS targeting swarm_bus.db, session_lineage.db, partitioned swarm.db, or WAL/SHM sidecar files."""
     for raw in targets:
         norm = str(raw or "").strip().replace("\\", "/").lower().rstrip("/")
         base = norm.rsplit("/", 1)[-1]
-        if base in ("swarm_bus.db", "swarm_bus.db-wal", "swarm_bus.db-shm"):
+        if base in (
+            "swarm_bus.db",
+            "swarm_bus.db-wal",
+            "swarm_bus.db-shm",
+            "session_lineage.db",
+            "session_lineage.db-wal",
+            "session_lineage.db-shm",
+        ):
+            return True
+        if base in ("swarm.db", "swarm.db-wal", "swarm.db-shm") and ("/sessions/" in norm or "/swarm-bus/" in norm):
             return True
     return False
 
@@ -2843,50 +3213,27 @@ def _is_skill_manage_protected(tool_name: str, args: Any) -> bool:
 
 
 def _has_open_or_recent_swarm_ro(session_id: str = "") -> bool:
-    """True if this session or DB has an open or recently closed explicit swarm scope (RO safe)."""
-    if session_id and (_resolve_swarm_coords(session_id) is not None or _is_opted_in_ram(session_id) or _has_recent_swarm_session(session_id)):
-        return True
-    if _open is _DEFAULT_OPEN:
-        try:
-            db_file = _db_path()
-        except Exception:
-            return False
-        if not db_file or _db_missing_for_default_open(db_file):
-            return False
-        try:
-            uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
-            rconn = sqlite3.connect(uri, uri=True, timeout=0.5)
-            try:
-                cutoff = time.time() - _RECENT_SWARM_TTL_SECONDS
-                rows = rconn.execute(
-                    "SELECT scope_id, loop_spec_json FROM scopes "
-                    "WHERE state='open' OR closed_ts IS NULL OR closed_ts >= ?",
-                    (cutoff,),
-                ).fetchall()
-                for row in rows:
-                    sc_id = str(row[0] or "").lower()
-                    if sc_id.startswith(("sw-", "sw_")):
-                        return True
-                    try:
-                        spec = json.loads(row[1]) if isinstance(row[1], str) and row[1].strip() else {}
-                        if isinstance(spec, Mapping) and bool(spec.get("opt_in")):
-                            return True
-                    except Exception:
-                        pass
-                return False
-            finally:
-                rconn.close()
-        except Exception:
-            return False
-    conn, must_close = _open_unpooled()
-    if conn is None:
+    """True if THIS session owns/joined an open or recently closed explicit swarm scope (strictly session-bound)."""
+    sid = str(session_id or "").strip()
+    if not sid:
         return False
-    try:
-        cutoff = time.time() - _RECENT_SWARM_TTL_SECONDS
-        rows = conn.execute(
-            "SELECT scope_id, loop_spec_json FROM scopes "
-            "WHERE state='open' OR closed_ts IS NULL OR closed_ts >= ?",
-            (cutoff,),
+    if _resolve_swarm_coords(sid) is not None or _is_opted_in_ram(sid) or _has_recent_swarm_session(sid):
+        return True
+    db_file = _resolve_hook_db_path(sid)
+    if not db_file or (_open is _DEFAULT_OPEN and _db_missing_for_default_open(db_file)):
+        return False
+    canon = _tip_alias_get(sid) or sid
+    aliases = (sid, canon)
+    cutoff = time.time() - _RECENT_SWARM_TTL_SECONDS
+
+    def _rows_for_session(c: Any) -> bool:
+        rows = c.execute(
+            "SELECT DISTINCT s.scope_id, s.loop_spec_json FROM scopes s "
+            "LEFT JOIN roster r ON r.scope_id = s.scope_id "
+            "WHERE (s.state='open' OR s.closed_ts IS NULL OR s.closed_ts >= ?) "
+            "AND (s.owner_session IN (?, ?) OR r.child_session IN (?, ?) "
+            "OR (r.tip_session_id!='' AND r.tip_session_id IN (?, ?)))",
+            (cutoff, aliases[0], aliases[1], aliases[0], aliases[1], aliases[0], aliases[1]),
         ).fetchall()
         for row in rows:
             sc_id = str((row["scope_id"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]) or "").lower()
@@ -2900,29 +3247,83 @@ def _has_open_or_recent_swarm_ro(session_id: str = "") -> bool:
             except Exception:
                 pass
         return False
+
+    if _open is _DEFAULT_OPEN:
+        try:
+            uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
+            rconn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            try:
+                return _rows_for_session(rconn)
+            finally:
+                rconn.close()
+        except Exception:
+            return False
+    conn, must_close = _open_unpooled(sid)
+    if conn is None:
+        return False
+    try:
+        return _rows_for_session(conn)
     except Exception:
         return False
     finally:
         _close_conn(conn, force_close=must_close)
 
 
-def _vault_dirs_for_coords(coords: tuple[str, str] | None) -> list[Path]:
+def _resolve_root_owner_for_coords(session_id: str, coords: tuple[str, str] | None) -> str:
+    """Resolve owning root_owner_session for session/coords without opening legacy DBs when cold."""
+    sid = str(session_id or "").strip()
+    if _explicit_db_override():
+        return ""
+    lin_res = getattr(_bus, "lineage_resolve", None)
+    if callable(lin_res):
+        try:
+            base_db = _db_path()
+        except Exception:
+            base_db = None
+        for q_sid, q_sc in (
+            (sid, coords[1] if coords else ""),
+            (sid, ""),
+            ("", coords[0] if coords else ""),
+        ):
+            if not q_sid and not q_sc:
+                continue
+            try:
+                route = lin_res(q_sid, scope_id=q_sc, base_db_path=base_db)
+                if route and route.get("root_owner_session"):
+                    return str(route["root_owner_session"]).strip()
+            except Exception:
+                pass
+    return ""
+
+
+def _vault_dirs_for_coords(coords: tuple[str, str] | None, *, session_id: str = "") -> list[Path]:
     if not coords:
         return []
-    db_file = ""
-    try:
-        db_file = _db_path()
-    except Exception:
-        db_file = ""
+    db_file = _resolve_hook_db_path(session_id, scope_id=coords[1]) or ""
+    if not db_file:
+        try:
+            db_file = _db_path()
+        except Exception:
+            db_file = ""
     if not db_file:
         return []
-    base = Path(db_file).resolve(strict=False).parent / "blobs"
+    root_owner = _resolve_root_owner_for_coords(session_id, coords)
+    blob_owner_fn = getattr(_bus, "blob_root_for_owner", None)
     vault_fn = getattr(_bus, "blob_vault_dir", None)
+    base = Path(db_file).resolve(strict=False).parent / "blobs"
     dirs: list[Path] = []
     for raw_id in dict.fromkeys((coords[0], coords[1])):
         sid = str(raw_id or "").strip()
         if not sid:
             continue
+        if root_owner and callable(blob_owner_fn):
+            try:
+                d = Path(blob_owner_fn(root_owner, sid, base_db_path=db_file)).resolve(strict=False)
+                if d not in dirs:
+                    dirs.append(d)
+                continue
+            except Exception:
+                pass
         if callable(vault_fn):
             try:
                 d = Path(vault_fn(sid, db_path=db_file)).resolve(strict=False)
@@ -2938,13 +3339,54 @@ def _vault_dirs_for_coords(coords: tuple[str, str] | None) -> list[Path]:
     return dirs
 
 
+def _session_scratch_dirs_for_coords(
+    coords: tuple[str, str] | None,
+    *,
+    session_id: str = "",
+) -> list[Path]:
+    if not coords:
+        return []
+    db_file = _resolve_hook_db_path(session_id, scope_id=coords[1]) or ""
+    if not db_file:
+        try:
+            db_file = _db_path()
+        except Exception:
+            db_file = ""
+    root_owner = _resolve_root_owner_for_coords(session_id, coords)
+    scr_fn = getattr(_bus, "scratch_root_for_owner", None)
+    dirs: list[Path] = []
+    for raw_id in dict.fromkeys((coords[1], coords[0])):
+        sc = str(raw_id or "").strip()
+        if not sc:
+            continue
+        if callable(scr_fn):
+            try:
+                d = Path(scr_fn(root_owner, sc, base_db_path=db_file or None)).resolve(strict=False)
+                if d not in dirs:
+                    dirs.append(d)
+            except Exception:
+                pass
+        if not root_owner:
+            try:
+                hh = _hermes_home_dir().resolve(strict=False)
+                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", sc)
+                d_hh = (hh / "cache" / "scratch" / safe).resolve(strict=False)
+                if d_hh not in dirs:
+                    dirs.append(d_hh)
+            except Exception:
+                pass
+    return dirs
+
+
 def _is_active_vault_read(
     tool_name: str,
     args: Any,
     coords: tuple[str, str] | None,
+    *,
+    session_id: str = "",
 ) -> bool:
     """Auto-allow read-only read_file / view_file / vision_analyze inside the active scope's CAS blob vault."""
-    if not coords or tool_name not in ("read_file", "view_file", "vision_analyze"):
+    if not coords or tool_name not in ("read_file", "view_file", "read_media", "vision_analyze"):
         return False
     payload = _args_dict(args)
     raw = str(
@@ -2959,7 +3401,7 @@ def _is_active_vault_read(
     low = raw.lower()
     if low.startswith(("http://", "https://", "data:")):
         return False
-    vault_dirs = _vault_dirs_for_coords(coords)
+    vault_dirs = _vault_dirs_for_coords(coords, session_id=session_id)
     if not vault_dirs:
         return False
     if low.startswith("swarm-blob://"):
@@ -2972,12 +3414,10 @@ def _is_active_vault_read(
     clean = raw
     if low.startswith("file://"):
         clean = _norm_file_url_path(raw)
-        if os.name == "nt" and len(clean) >= 2 and clean[1] == ":":
-            pass
     if ".." in re.split(r"[\\/]+", clean):
         return False
     try:
-        db_dir = Path(_db_path()).resolve(strict=False).parent
+        db_dir = Path(_resolve_hook_db_path(session_id, scope_id=coords[1]) or _db_path()).resolve(strict=False).parent
     except Exception:
         db_dir = None
     candidates: list[Path] = []
@@ -2995,32 +3435,304 @@ def _is_active_vault_read(
             if base is not None:
                 candidates.append((base / p).resolve(strict=False))
     for cand in candidates:
-        c_str = os.path.normcase(str(cand))
         for vdir in vault_dirs:
-            v_str = os.path.normcase(str(vdir))
             try:
-                if os.path.commonpath([v_str, c_str]) == v_str:
+                if cand.is_relative_to(vdir):
                     return True
-            except ValueError:
+            except Exception:
                 continue
     return False
 
 
+_SWARM_STORE_FILES_RE = re.compile(
+    r"(?:swarm_bus\.db(?:-wal|-shm)?|session_lineage\.db(?:-wal|-shm)?)",
+    re.IGNORECASE,
+)
+
+
 def _is_bus_tamper(cmd: str, *, is_exec_code: bool = False) -> bool:
-    """Detect direct mutation of swarm_bus.db or internal bus write APIs from shell/code."""
+    """Detect direct SQL/API mutation or sqlite access targeting swarm_bus.db / session_lineage.db / session swarm.db."""
     if not cmd:
         return False
     if _BUS_WRITE_API_RE.search(cmd):
         return True
-    low = cmd.lower()
-    if "swarm_bus.db" in low:
-        if _SQL_WRITE_KW_RE.search(cmd):
-            return True
-        if "sqlite3" in low and "mode=ro" not in low:
+    low = cmd.replace("\\", "/").lower()
+    touches_db = bool(_SWARM_STORE_FILES_RE.search(low)) or (
+        "swarm.db" in low and ("sessions/" in low or "swarm-bus" in low or "plugin-data" in low)
+    )
+    if touches_db:
+        if _SQL_WRITE_KW_RE.search(cmd) or "sqlite" in low:
             return True
         if _is_mutating_execute_code({"code": cmd}) if is_exec_code else _is_mutating_terminal({"command": cmd}):
             return True
     return False
+
+
+_READ_INSPECT_TOOLS = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "read_media",
+        "vision_analyze",
+        "search_files",
+        "grep",
+        "find_files",
+        "list_dir",
+    }
+)
+_PATH_ARG_KEYS = (
+    "path",
+    "file_path",
+    "target",
+    "target_file",
+    "dest",
+    "destination",
+    "src",
+    "source",
+    "notebook_path",
+    "directory",
+    "dir",
+    "folder",
+    "root",
+    "image_url",
+    "image_path",
+    "file",
+    "filename",
+)
+_SHELL_TOKEN_SPLIT_RE = re.compile(r"""'([^']*)'|"([^"]*)"|(\S+)""")
+
+
+def _ast_all_strings(code: str) -> list[str]:
+    out: list[str] = []
+    if not code or len(code) > 65536:
+        return out
+    try:
+        tree = ast.parse(code)
+    except Exception:
+        return out
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
+            out.append(node.value)
+        elif isinstance(node, ast.JoinedStr):
+            joined = "".join(
+                str(v.value) for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+            )
+            if joined:
+                out.append(joined)
+        elif isinstance(node, ast.Call):
+            parts = [
+                a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value
+            ]
+            if len(parts) >= 2:
+                out.append("/".join(parts))
+    return out
+
+
+def _collect_read_or_write_paths(tool_name: str, args: Mapping[str, Any]) -> list[str]:
+    out = list(_write_targets(tool_name, args)) if tool_name in WRITE_TOOLS else []
+    for k in _PATH_ARG_KEYS:
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            out.append(v.strip())
+    raw_paths = args.get("paths")
+    if isinstance(raw_paths, (list, tuple)):
+        for item in raw_paths:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+    return list(dict.fromkeys(out))
+
+
+def _expand_home_and_env(raw: str, hermes_home: Path) -> str:
+    val = str(raw or "").strip().strip("'\"")
+    if not val:
+        return ""
+    hh_str = str(hermes_home)
+    val = re.sub(r"(?i)(?:\$env:HERMES_HOME|\$\{HERMES_HOME\}|\$HERMES_HOME|%HERMES_HOME%)", lambda _: hh_str, val)
+    val = re.sub(r"(?i)(?:\$env:HOME|\$\{HOME\}|\$HOME|%USERPROFILE%)", lambda _: str(Path.home()), val)
+    if val == "~" or val.startswith(("~/", "~\\")):
+        val = str(Path.home() / val[2:].lstrip("\\/"))
+    return val
+
+
+def _extract_shell_raw_candidates(cmd: str, shell_args: Mapping[str, Any], hermes_home: Path) -> list[str]:
+    cands = list(_terminal_target_paths(shell_args))
+    cands.extend(_extract_shell_cd(cmd))
+    for m in _SHELL_TOKEN_SPLIT_RE.finditer(cmd):
+        tok = m.group(1) or m.group(2) or m.group(3) or ""
+        if tok and ("/" in tok or "\\" in tok or "swarm" in tok.lower() or "lineage" in tok.lower() or "scratch" in tok.lower()):
+            cands.append(tok)
+    analyzed = _analyze_shell(cmd)
+    if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
+        for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+            cands.extend(_ast_all_strings(chunk))
+    expanded = [_expand_home_and_env(c, hermes_home) for c in cands]
+    return [c for c in dict.fromkeys(expanded) if c]
+
+
+def _guarded_storage_roots() -> tuple[Path, Path, bool, tuple[Path, ...]]:
+    """Return (bus_root, cache_scratch_root, full_bus_root_guarded, exact_db_files) with zero DB opens."""
+    hh = _hermes_home_dir().resolve(strict=False)
+    base_db = _explicit_db_override() or _db_path()
+    bus_root = Path(_bus.swarm_bus_root(base_db)).resolve(strict=False)
+    cache_scratch = (hh / "cache" / "scratch").resolve(strict=False)
+    full_bus = bus_root.name.lower() == "swarm-bus"
+    db_file = Path(base_db).resolve(strict=False)
+    exact_files: list[Path] = [
+        db_file,
+        Path(str(db_file) + "-wal"),
+        Path(str(db_file) + "-shm"),
+        (bus_root / "session_lineage.db").resolve(strict=False),
+        (bus_root / "session_lineage.db-wal").resolve(strict=False),
+        (bus_root / "session_lineage.db-shm").resolve(strict=False),
+        (bus_root / "audit.log").resolve(strict=False),
+        (bus_root / "sessions").resolve(strict=False),
+        (bus_root / "blobs").resolve(strict=False),
+    ]
+    return bus_root, cache_scratch, full_bus, tuple(exact_files)
+
+
+def _swarm_storage_access_block_reason(
+    eff_tool: str,
+    eff_args: Mapping[str, Any],
+    shell_args: Mapping[str, Any],
+    *,
+    is_write_tool: bool,
+    is_shell: bool,
+    is_exec_code: bool,
+    session_id: str,
+) -> str | None:
+    """Block raw reads/writes to swarm-bus, lineage, or foreign session artifacts/scratch across ALL sessions (0 DB opens on cold paths)."""
+    is_read_tool = eff_tool in _READ_INSPECT_TOOLS
+    if not (is_read_tool or is_write_tool or is_shell or is_exec_code):
+        return None
+    hh = _hermes_home_dir().resolve(strict=False)
+    bus_root, cache_scratch, full_bus_dir, exact_files = _guarded_storage_roots()
+
+    raw_cands: list[str] = []
+    if is_read_tool or is_write_tool:
+        raw_cands.extend(_collect_read_or_write_paths(eff_tool, eff_args))
+    if is_shell:
+        cmd = _terminal_command(shell_args)
+        raw_cands.extend(_extract_shell_raw_candidates(cmd, shell_args, hh))
+        norm_cmd = cmd.replace("\\", "/").lower()
+    elif is_exec_code:
+        code = _terminal_command(eff_args)
+        raw_cands.extend(_ast_all_strings(code))
+        norm_cmd = code.replace("\\", "/").lower()
+    else:
+        norm_cmd = ""
+
+    # Quick zero-DB-open check for raw string indicators before any Path.resolve() or coords lookup
+    has_store_hint = False
+    for rc in raw_cands:
+        low_rc = rc.replace("\\", "/").lower()
+        if (
+            "swarm_bus.db" in low_rc
+            or "session_lineage.db" in low_rc
+            or "swarm-bus" in low_rc
+            or "cache/scratch" in low_rc
+            or "swarm-blob://" in low_rc
+            or "/sessions/" in low_rc
+            or "/blobs/" in low_rc
+        ):
+            has_store_hint = True
+            break
+    if not has_store_hint and norm_cmd:
+        has_store_hint = bool(
+            _SWARM_STORE_FILES_RE.search(norm_cmd)
+            or "plugin-data/swarm-bus" in norm_cmd
+            or "swarm-bus/" in norm_cmd
+            or "cache/scratch" in norm_cmd
+            or "swarm-blob://" in norm_cmd
+            or ("swarm.db" in norm_cmd and ("sessions/" in norm_cmd or "sqlite" in norm_cmd))
+        )
+
+    cwd_str = _session_or_process_cwd(eff_args) or os.getcwd()
+    cd_dirs = _extract_shell_cd(_terminal_command(shell_args)) if is_shell else []
+    search_bases = [Path(cwd_str)] + [Path(d) if os.path.isabs(d) else (Path(cwd_str) / d) for d in cd_dirs] + [hh]
+
+    resolved_targets: list[tuple[str, Path]] = []
+    for raw in raw_cands:
+        low_r = raw.lower()
+        if low_r.startswith(("http://", "https://", "data:")):
+            continue
+        if low_r.startswith("swarm-blob://"):
+            resolved_targets.append((raw, Path(raw)))
+            continue
+        clean = _norm_file_url_path(raw) if low_r.startswith("file://") else raw
+        clean = clean.split("?", 1)[0]
+        if clean.lower().startswith("file:"):
+            clean = clean[5:]
+        p = Path(_expand_home_and_env(clean, hh))
+        if p.is_absolute():
+            resolved_targets.append((raw, p.resolve(strict=False)))
+        else:
+            for base in search_bases:
+                resolved_targets.append((raw, (base / p).resolve(strict=False)))
+
+    def _is_inside_guarded(res_p: Path) -> bool:
+        if full_bus_dir and (res_p == bus_root or res_p.is_relative_to(bus_root)):
+            return True
+        if res_p == cache_scratch or res_p.is_relative_to(cache_scratch):
+            return True
+        return any(res_p == ef or res_p.is_relative_to(ef) for ef in exact_files)
+
+    touched_guarded = [(raw, rp) for raw, rp in resolved_targets if raw.lower().startswith("swarm-blob://") or _is_inside_guarded(rp)]
+    if not touched_guarded and not has_store_hint:
+        return None
+
+    # Resolve caller coords ONLY when a store/scratch path was actually targeted ($0 on normal calls)
+    coords = _resolve_swarm_coords(session_id) if session_id else None
+    is_mut = is_write_tool or is_exec_code or (is_shell and _is_mutating_terminal(shell_args))
+
+    # Block raw DB / lineage / audit.log / parent-directory listings unconditionally across ALL sessions
+    if norm_cmd and (
+        _SWARM_STORE_FILES_RE.search(norm_cmd)
+        or "swarm-bus/audit.log" in norm_cmd
+        or ("swarm.db" in norm_cmd and ("sessions/" in norm_cmd or "swarm-bus" in norm_cmd))
+    ):
+        return (
+            "[swarm] Direct access to swarm_bus.db, session_lineage.db, or swarm session stores is "
+            "blocked for all sessions. Use `hive_*` tools instead."
+        )
+
+    for raw, rp in touched_guarded:
+        if raw.lower().startswith("swarm-blob://"):
+            if is_mut or not coords or not _is_active_vault_read(eff_tool, {"path": raw}, coords, session_id=session_id):
+                return "[swarm] Access to swarm blob URIs outside your own active session is blocked."
+            continue
+        name_low = rp.name.lower()
+        if name_low.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")) or name_low == "audit.log":
+            return (
+                "[swarm] Direct access to swarm_bus.db, session_lineage.db, or internal store files is "
+                "blocked for all sessions. Use `hive_*` tools instead."
+            )
+        if not coords:
+            return "[swarm] Access to internal swarm-bus or session scratch storage is blocked outside an active owned swarm."
+        allowed_blobs = _vault_dirs_for_coords(coords, session_id=session_id)
+        allowed_scratch = _session_scratch_dirs_for_coords(coords, session_id=session_id)
+        in_own_blob = any(rp.is_relative_to(d) for d in allowed_blobs)
+        in_own_scratch = any(rp.is_relative_to(d) for d in allowed_scratch)
+        if is_mut:
+            if not in_own_scratch:
+                return "[swarm] Modifying internal swarm-bus, blob, or other sessions' scratch paths is blocked."
+        else:
+            if eff_tool in ("execute_code",) or not (in_own_blob or in_own_scratch):
+                return "[swarm] Reading internal swarm-bus, other sessions' blobs, or other sessions' scratch directories is blocked."
+
+    if has_store_hint and not touched_guarded and norm_cmd:
+        raw_lows = {rc.replace("\\", "/").lower() for rc in raw_cands}
+        if any(tok in norm_cmd for tok in ("plugin-data/swarm-bus", "swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db")):
+            return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
+        if ("swarm-bus" in raw_lows or "swarm_bus" in raw_lows or "session_lineage" in raw_lows) and any(
+            ind in norm_cmd for ind in ("plugin-data", "sessions", "blobs", "sqlite", "listdir", "glob", "walk", "open(", "joinpath", "join-path", "scandir")
+        ):
+            return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
+        if "cache/scratch" in norm_cmd or ("cache" in raw_lows and "scratch" in raw_lows and any(ind in norm_cmd for ind in ("join", "listdir", "glob", "walk", "open("))):
+            allowed_scratch = _session_scratch_dirs_for_coords(coords, session_id=session_id) if coords else []
+            if not allowed_scratch or not any(d.name.lower() in norm_cmd for d in allowed_scratch):
+                return "[swarm] Access to other sessions' scratch storage is blocked."
+    return None
 
 
 def _is_spoof_command(command: str) -> bool:
@@ -3195,19 +3907,23 @@ def _resolve_scope_for_session(conn: Any, session_id: str, *, prefer_owned: bool
     try:
         try:
             row = conn.execute(
-                "SELECT scope_id FROM roster WHERE (child_session=? OR (tip_session_id!='' AND tip_session_id=?)) "
-                "ORDER BY (state!='retired') DESC, started_ts DESC LIMIT 1",
+                "SELECT r.scope_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                "WHERE (r.child_session=? OR (r.tip_session_id!='' AND r.tip_session_id=?)) "
+                "AND s.state='open' AND s.closed_ts IS NULL "
+                "ORDER BY (r.state!='retired') DESC, r.started_ts DESC LIMIT 1",
                 (session_id, session_id),
             ).fetchone()
         except Exception:
             row = conn.execute(
-                "SELECT scope_id FROM roster WHERE child_session=? ORDER BY started_ts DESC LIMIT 1",
+                "SELECT r.scope_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                "WHERE r.child_session=? AND s.state='open' AND s.closed_ts IS NULL ORDER BY r.started_ts DESC LIMIT 1",
                 (session_id,),
             ).fetchone()
         if row:
             return str(row[0])
         row = conn.execute(
-            "SELECT scope_id FROM scopes WHERE owner_session=? ORDER BY depth DESC, created_ts DESC LIMIT 1",
+            "SELECT scope_id FROM scopes WHERE owner_session=? AND state='open' AND closed_ts IS NULL "
+            "ORDER BY depth DESC, created_ts DESC LIMIT 1",
             (session_id,),
         ).fetchone()
         if row:
@@ -3753,16 +4469,13 @@ def _on_subagent_start(
     parent_sid = str(parent_session_id)
     child_sid = str(child_session_id)
     sub_id_str = str(child_subagent_id or "")
-    if _open is _DEFAULT_OPEN:
-        try:
-            db_file = _db_path()
-        except Exception:
-            db_file = ""
-        if db_file and _db_missing_for_default_open(db_file):
-            _record_live_llm_session(child_sid)
-            return
-    conn, must_close = _open_unpooled()
+    db_file = _resolve_hook_db_path(parent_sid) or ""
+    if _open is _DEFAULT_OPEN and (not db_file or _db_missing_for_default_open(db_file)):
+        _record_live_llm_session(child_sid)
+        return
+    conn, must_close = _open_unpooled(parent_sid)
     if conn is None:
+        _record_live_llm_session(child_sid)
         return
     try:
         goal = _coerce_text(child_goal, 1000)
@@ -3771,34 +4484,49 @@ def _on_subagent_start(
         tagged_step_id = int(tag_match.group(2)) if tag_match else None
 
         scope_id = str(kwargs.get("scope_id") or "")
+        if scope_id and not _is_session_authorized_for_scope(conn, scope_id, parent_sid):
+            scope_id = ""
         target_step_id: int | None = tagged_step_id if (scope_id and tagged_scope == scope_id) else None
         sub_registered = False
-        if not scope_id and tagged_scope and _scope_get(conn, tagged_scope) is not None:
-            scope_id = tagged_scope
-            target_step_id = tagged_step_id
+        if not scope_id and tagged_scope and _is_session_authorized_for_scope(conn, tagged_scope, parent_sid):
+            sc_tag = _scope_get(conn, tagged_scope)
+            if sc_tag is not None and str(sc_tag.get("state") or "") == "open" and not sc_tag.get("closed_ts"):
+                scope_id = tagged_scope
+                target_step_id = tagged_step_id
         if not scope_id:
-            scope_id = _resolve_scope_for_session(conn, child_sid) or ""
+            cand_child_sc = _resolve_scope_for_session(conn, child_sid) or ""
+            if cand_child_sc and _is_session_authorized_for_scope(conn, cand_child_sc, parent_sid):
+                scope_id = cand_child_sc
         if not scope_id and sub_id_str:
             try:
-                r_sub = conn.execute(
-                    "SELECT scope_id FROM roster WHERE subagent_id=? AND state!='retired' ORDER BY started_ts DESC LIMIT 1",
+                rows_sub = conn.execute(
+                    "SELECT r.scope_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                    "WHERE r.subagent_id=? AND r.state!='retired' AND s.state='open' AND s.closed_ts IS NULL "
+                    "ORDER BY r.started_ts DESC",
                     (sub_id_str,),
-                ).fetchone()
-                if r_sub is not None:
-                    scope_id = str(r_sub["scope_id"])
-                    sub_registered = True
+                ).fetchall()
+                for r_sub in rows_sub:
+                    cand_sc = str(r_sub["scope_id"])
+                    if _is_session_authorized_for_scope(conn, cand_sc, parent_sid):
+                        scope_id = cand_sc
+                        sub_registered = True
+                        break
             except Exception:
                 pass
         if not scope_id and sub_id_str:
             try:
-                sub_row = conn.execute(
-                    "SELECT scope_id, step_id FROM steps WHERE subagent_id=? LIMIT 1",
+                rows_st = conn.execute(
+                    "SELECT st.scope_id, st.step_id FROM steps st JOIN scopes s ON st.scope_id=s.scope_id "
+                    "WHERE st.subagent_id=? AND s.state='open' AND s.closed_ts IS NULL",
                     (sub_id_str,),
-                ).fetchone()
-                if sub_row is not None:
-                    scope_id = str(sub_row["scope_id"])
-                    target_step_id = int(sub_row["step_id"])
-                    sub_registered = True
+                ).fetchall()
+                for sub_row in rows_st:
+                    cand_sc = str(sub_row["scope_id"])
+                    if _is_session_authorized_for_scope(conn, cand_sc, parent_sid):
+                        scope_id = cand_sc
+                        target_step_id = int(sub_row["step_id"])
+                        sub_registered = True
+                        break
             except Exception:
                 pass
         if not scope_id:
@@ -4260,7 +4988,8 @@ def _on_subagent_stop(
     if not child_session_id:
         return
     child_sid = str(child_session_id)
-    conn, must_close = _open_unpooled()
+    parent_sid = str(parent_session_id or "").strip()
+    conn, must_close = _open_unpooled(child_sid or parent_sid)
     if conn is None:
         return
     try:
@@ -5211,6 +5940,147 @@ def _block_pre_tool_call(
     return {"action": "block", "message": message}
 
 
+_BUILTIN_NON_ROLE_TOOLS = frozenset(
+    {
+        "terminal",
+        "execute_code",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "multi_edit",
+        "apply_patch",
+        "create_file",
+        "notebook_edit",
+        "str_replace",
+        "patch",
+        "move_file",
+        "copy_file",
+        "delete_file",
+        "view_file",
+        "read_media",
+        "search_files",
+        "grep",
+        "find_files",
+        "list_dir",
+        "delegate_task",
+        "web_search",
+        "web_fetch",
+        "vision_analyze",
+        "browser_exec",
+        "skill_view",
+        "skill_manage",
+        "tool_search",
+        "tool_describe",
+        "tool_call",
+        "memory",
+        "todo",
+        "cronjob",
+        "bash",
+        "shell",
+        "powershell",
+        "sh",
+        "exec_command",
+    }
+)
+_CLEAR_ROLE_ALIASES = frozenset(
+    {
+        "orchestrator",
+        "sub-coordinator",
+        "supervisor",
+        "developer",
+        "engineer",
+        "reviewer",
+        "tester",
+        "qa",
+        "scribe",
+        "scout",
+        "explorer",
+        "ux_critic",
+        "ux-critic",
+        "a11y_auditor",
+        "a11y-auditor",
+        "fact_checker",
+        "fact-checker",
+        "integrator",
+        "steward",
+        "copywriter",
+        "release_manager",
+        "release-manager",
+        "synthesizer",
+    }
+)
+
+
+def _match_swarm_role_name(raw_name: str, *, active_swarm: bool = False) -> str:
+    cand = str(raw_name or "").strip().lower()
+    if not cand or cand in _BUILTIN_NON_ROLE_TOOLS or cand in _HIVE_TOOL_NAMES:
+        return ""
+    if cand.startswith(("hive_", "swarm_", "browser_", "mcp_", "a2a_")):
+        return ""
+    profiles = getattr(_policies, "ROLE_PROFILES", {}) or {}
+    aliases = getattr(_policies, "ROLE_ALIASES", {}) or {}
+    if cand in profiles:
+        return cand
+    if cand in aliases and (active_swarm or cand in _CLEAR_ROLE_ALIASES):
+        return cand
+    return ""
+
+
+def _find_role_as_tool_name(
+    tool_name: str,
+    eff_args: Any,
+    *,
+    active_swarm: bool = False,
+) -> tuple[str, str]:
+    """Return (hallucinated_name, canonical_role) when a tool_call invokes a swarm role as a tool name."""
+    names_to_check: list[str] = []
+    if tool_name == "tool_call":
+        payload = _args_dict(eff_args)
+        calls = payload.get("calls")
+        if isinstance(calls, str):
+            try:
+                parsed = json.loads(calls)
+                calls = parsed
+            except Exception:
+                calls = None
+        if isinstance(calls, Mapping):
+            calls = [calls]
+        if isinstance(calls, (list, tuple)):
+            for item in calls:
+                if isinstance(item, Mapping):
+                    fn_obj = item.get("function")
+                    n = str(
+                        item.get("name")
+                        or item.get("tool")
+                        or item.get("tool_name")
+                        or (fn_obj.get("name") if isinstance(fn_obj, Mapping) else fn_obj)
+                        or ""
+                    ).strip()
+                    if n:
+                        names_to_check.append(n)
+        else:
+            fn_obj = payload.get("function")
+            n = str(
+                payload.get("name")
+                or payload.get("tool")
+                or payload.get("tool_name")
+                or (fn_obj.get("name") if isinstance(fn_obj, Mapping) else fn_obj)
+                or ""
+            ).strip()
+            if n:
+                names_to_check.append(n)
+    elif tool_name and tool_name not in _BUILTIN_NON_ROLE_TOOLS and tool_name not in _HIVE_TOOL_NAMES:
+        names_to_check.append(str(tool_name).strip())
+
+    for raw_n in names_to_check:
+        matched = _match_swarm_role_name(raw_n, active_swarm=active_swarm)
+        if matched:
+            prof = _policies.resolve_role_profile(matched)
+            canon_role = str(getattr(prof, "name", "") or matched)
+            return raw_n, canon_role
+    return "", ""
+
+
 def _on_pre_tool_call(
     *,
     tool_name: str = "",
@@ -5301,9 +6171,31 @@ def _on_pre_tool_call(
                     ),
                 )
 
+        # 1b. Role-as-Tool Interceptor (e.g. tool_call(name='researcher'|'designer'))
+        if (
+            not _is_opted_out_ram(session_id)
+            and not _is_turn_status_only(session_id)
+            and (_get_activation_mode() != "slash_only" or _is_slash_or_skill_opted_in(session_id) or is_swarm)
+        ):
+            bad_role_raw, canon_role = _find_role_as_tool_name(
+                tool_name,
+                eff_args,
+                active_swarm=(is_swarm or _is_opted_in_ram(session_id)),
+            )
+            if bad_role_raw:
+                return _block_pre_tool_call(
+                    session_id,
+                    coords,
+                    eff_tool,
+                    (
+                        f"[swarm] '{bad_role_raw}' is a teammate role, not a Hermes tool name. "
+                        f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...')."
+                    ),
+                )
+
         # 2. Layer-3 Opt-In Gate for hive_scope(open) / hive_spawn (direct or tool_call-wrapped),
         #    then return envelope repair if needed, then skip write/claim gates for ALL hive_* tools.
-        if session_id and u_name in ("hive_scope", "hive_spawn"):
+        if u_name in ("hive_scope", "hive_spawn"):
             act = str(u_args.get("action") or "").strip().lower()
             if (u_name == "hive_scope" and act == "open") or u_name == "hive_spawn":
                 allowed, reason = is_swarm_opt_in_allowed(session_id, u_args)
@@ -5347,20 +6239,33 @@ def _on_pre_tool_call(
             or (is_shell and _is_swarm_skill_shell_tamper(cmd_str, shell_args, is_exec_code=is_exec_code))
         )
 
-        # 2b. Protect swarm_bus.db, installed plugin code & bundled swarm skills across Primary + workers.
-        if is_tamper_call or is_skill_prot or is_installed_plugin_prot:
+        # 2b. Unconditional DB tamper + swarm-bus / session-store / foreign scratch protection (ALL sessions, before fast-path).
+        if is_tamper_call:
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                eff_tool,
+                (
+                    "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
+                    "blocked for all sessions (including Primary). Use `hive_scope`, `hive_spawn`, "
+                    "`hive_post`, or `hive_submit` instead."
+                ),
+            )
+        storage_err = _swarm_storage_access_block_reason(
+            eff_tool,
+            eff_u_args,
+            shell_args,
+            is_write_tool=is_write_tool,
+            is_shell=is_shell,
+            is_exec_code=is_exec_code,
+            session_id=session_id,
+        )
+        if storage_err:
+            return _block_pre_tool_call(session_id, coords, eff_tool, storage_err)
+
+        # 2b-skills. Protect installed plugin code & bundled swarm skills ONLY when THIS session has an active/recent swarm.
+        if is_skill_prot or is_installed_plugin_prot:
             if _has_open_or_recent_swarm_ro(session_id):
-                if is_tamper_call:
-                    return _block_pre_tool_call(
-                        session_id,
-                        coords,
-                        eff_tool,
-                        (
-                            "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
-                            "blocked for all sessions (including Primary). Use `hive_scope`, `hive_spawn`, "
-                            "`hive_post`, or `hive_submit` instead."
-                        ),
-                    )
                 if is_installed_plugin_prot:
                     return _block_pre_tool_call(
                         session_id,
@@ -5384,8 +6289,8 @@ def _on_pre_tool_call(
         if not session_id or not is_swarm:
             return None
 
-        # 2c. Auto-allow read-only read_file / vision_analyze access to the active scope's CAS blob vault.
-        if _is_active_vault_read(eff_tool, eff_u_args, coords):
+        # 2c. Auto-allow read-only read_file / vision_analyze access to THIS session's active CAS blob vault.
+        if _is_active_vault_read(eff_tool, eff_u_args, coords, session_id=session_id):
             return None
 
         is_mut_shell = _is_mutating_execute_code(shell_args) if is_exec_code else (is_shell and _is_mutating_terminal(shell_args))
@@ -5396,7 +6301,7 @@ def _on_pre_tool_call(
         if not (is_delegate or is_write_tool or is_mut_shell or is_browser or is_primary_qa_shell or is_exec_code):
             return None
 
-        conn, must_close = _open_unpooled()
+        conn, must_close = _open_unpooled(session_id)
         if conn is None:
             return None
         try:
@@ -5726,6 +6631,54 @@ def _on_post_tool_call(
             else:
                 _consec_err_update(canon_hint, resolved_tool, result, failed)
 
+        # Same-turn dynamic activation & opt-out sync BEFORE early return!
+        if session_id:
+            act_arg = str(_args_dict(eff_args).get("action") or "").strip().lower()
+            if resolved_tool in ("hive_scope", "hive_spawn"):
+                res_map = _parse_json_mapping(result)
+                if isinstance(res_map, Mapping) and res_map.get("ok") is True:
+                    if (resolved_tool == "hive_scope" and act_arg == "open") or resolved_tool == "hive_spawn":
+                        sc_id = str(res_map.get("scope_id") or "").strip()
+                        r_id = str(res_map.get("root_swarm_id") or "").strip()
+                        if not r_id and sc_id:
+                            lin_res = getattr(_bus, "lineage_resolve", None)
+                            if callable(lin_res):
+                                try:
+                                    route = lin_res(session_id, scope_id=sc_id, base_db_path=_db_path())
+                                    if route and route.get("root_swarm_id"):
+                                        r_id = str(route["root_swarm_id"]).strip()
+                                except Exception:
+                                    pass
+                        r_id = r_id or sc_id
+                        if sc_id:
+                            mark_swarm_opt_in(session_id)
+                            _session_coords_set(session_id, r_id, sc_id)
+                            _record_session_key_binding(session_id)
+                            _mark_recent_swarm_session(session_id)
+                            _ensure_watchdog_started(_PLUGIN_CTX)
+                            coords = (r_id, sc_id)
+                            is_swarm = True
+                    elif resolved_tool == "hive_scope" and act_arg == "cancel":
+                        target_arg = str(_args_dict(eff_args).get("target") or "").strip().lstrip("@*")
+                        if not target_arg:
+                            mark_swarm_opt_out(session_id)
+                        _mark_recent_swarm_session(session_id)
+                    elif resolved_tool == "hive_scope" and act_arg == "close":
+                        _mark_recent_swarm_session(session_id)
+            elif resolved_tool == "tool_call" and not _is_opted_out_ram(session_id):
+                if _result_is_error(resolved_tool, result, status, term_rc):
+                    bad_role_raw, canon_role = _find_role_as_tool_name(
+                        tool_name,
+                        args,
+                        active_swarm=(is_swarm or _is_opted_in_ram(session_id)),
+                    )
+                    if bad_role_raw:
+                        _role_hint_put(
+                            session_id,
+                            f"[swarm] '{bad_role_raw}' is a teammate role, not a Hermes tool name. "
+                            f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...').",
+                        )
+
         if not session_id or not is_swarm or not (is_term or is_write or is_mut_term):
             return
 
@@ -5733,7 +6686,7 @@ def _on_post_tool_call(
         if is_write or is_mut_term:
             _invalidate_git_sha_cache(cwd)
 
-        conn, must_close = _open_unpooled()
+        conn, must_close = _open_unpooled(session_id)
         if conn is None:
             return
         try:
@@ -5888,13 +6841,10 @@ def _on_pre_verify(
     if not changed_paths and not _turn_mut_has(session_id, canon_hint):
         return None
     if _open is _DEFAULT_OPEN and _resolve_swarm_coords(session_id) is None and (not canon_hint or _resolve_swarm_coords(canon_hint) is None):
-        try:
-            db_file = _db_path()
-        except Exception:
-            return None
+        db_file = _resolve_hook_db_path(session_id) or ""
         if not db_file or _db_missing_for_default_open(db_file) or not _has_open_scopes_ro(db_file):
             return None
-    conn, must_close = _open_unpooled()
+    conn, must_close = _open_unpooled(session_id)
     if conn is None:
         return None
     try:
@@ -6234,34 +7184,49 @@ def _on_pre_llm_call(
         return None
     try:
         rearmed = _rearm_take(session_id)
+        role_hint = _role_hint_take(session_id)
         is_subagent = str(platform or "").strip().lower() == "subagent"
         user_msg = kwargs.get("user_message")
         has_notice = _parse_swarm_notice(user_msg) is not None
         explicit_opt_in = False
         if is_subagent or "user_message" in kwargs:
             _record_live_llm_session(session_id)
-        if not is_subagent and "user_message" in kwargs:
-            if _is_explicit_swarm_opt_in_message(user_msg):
-                mark_swarm_opt_in(session_id)
-                explicit_opt_in = True
-                _maybe_title_composer_paste_session(session_id, user_msg)
-            else:
-                hist = kwargs.get("conversation_history")
-                if isinstance(hist, (list, tuple)):
-                    for msg in hist[-120:]:
-                        if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
-                            if _is_explicit_swarm_opt_in_message(msg.get("content")):
-                                mark_swarm_opt_in(session_id)
-                                explicit_opt_in = True
-                                break
+        if not is_subagent and "user_message" in kwargs and not has_notice:
+            hist = kwargs.get("conversation_history")
+            if isinstance(hist, (list, tuple)) and not (_is_opted_in_ram(session_id) or _is_opted_out_ram(session_id)):
+                for msg in hist[-120:]:
+                    if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
+                        h_txt = msg.get("content")
+                        h_hard_out, _ = _classify_opt_out_message(h_txt)
+                        if h_hard_out:
+                            mark_swarm_opt_out(session_id)
+                        elif _is_explicit_swarm_opt_in_message(h_txt):
+                            mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(h_txt))
+                            explicit_opt_in = True
 
-        if not (rearmed or has_notice or explicit_opt_in or _is_opted_in_ram(session_id)):
+            hard_opt_out, status_only = _classify_opt_out_message(user_msg)
+            if hard_opt_out:
+                mark_swarm_opt_out(session_id)
+                _mark_turn_status_only(session_id, status_only)
+                explicit_opt_in = False
+            elif status_only:
+                _mark_turn_status_only(session_id, True)
+                explicit_opt_in = False
+            else:
+                _mark_turn_status_only(session_id, False)
+                if _is_explicit_swarm_opt_in_message(user_msg):
+                    mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(user_msg))
+                    explicit_opt_in = True
+                    _maybe_title_composer_paste_session(session_id, user_msg)
+
+        if not (rearmed or role_hint or has_notice or explicit_opt_in or _is_opted_in_ram(session_id)):
             if _resolve_swarm_coords(session_id) is None:
                 return None
 
-        conn, must_close = _open_unpooled()
+        conn, must_close = _open_unpooled(session_id)
         if conn is None:
-            return {"context": rearmed} if rearmed else None
+            parts = [p for p in (role_hint, rearmed) if p]
+            return {"context": "\n\n".join(parts)[: REARM_MAX_CHARS * 2]} if parts else None
         try:
             stale_reason = _stale_notice_block_reason(conn, session_id, user_msg)
             if stale_reason:
@@ -6362,15 +7327,24 @@ def _on_pre_llm_call(
                         order = _flat(row["body"], 1600)
                         steer_line = f'{DATA_PREFIX} Update from {sender}: "{order}"'
 
-            if rearmed and steer_line:
-                steer_part = steer_line[:REARM_MAX_CHARS]
-                budget = max(256, REARM_MAX_CHARS * 2 - len(steer_part) - 2)
-                combined = f"{rearmed[:budget]}\n\n{steer_part}"
-                return {"context": combined}
-            if rearmed:
-                return {"context": rearmed}
-            if steer_line:
-                return {"context": steer_line[:REARM_MAX_CHARS]}
+            dyn_reminder = ""
+            if (
+                not is_subagent
+                and scope_id
+                and scope
+                and str(scope.get("state") or "") == "open"
+                and not scope.get("closed_ts")
+                and _is_explicit_swarm_scope(conn, scope)
+            ):
+                with _OPT_IN_LOCK:
+                    sticky_val = _STICKY_PROMPT_MODE.get(session_id)
+                if sticky_val is False:
+                    dyn_reminder = _DYNAMIC_SWARM_REMINDER
+
+            ctx_parts = [p for p in (role_hint, rearmed, dyn_reminder, steer_line[:REARM_MAX_CHARS] if steer_line else "") if p]
+            if ctx_parts:
+                combined = "\n\n".join(ctx_parts)
+                return {"context": combined[: max(256, REARM_MAX_CHARS * 2)]}
             return None
         finally:
             _close_conn(conn, force_close=must_close)
@@ -6395,7 +7369,7 @@ def _on_post_compaction(
         targets = [sid for sid in (session_id, old_session_id) if sid]
         if not targets:
             return None
-        conn, must_close = _open_unpooled()
+        conn, must_close = _open_unpooled(session_id or old_session_id)
         if conn is None:
             return None
         try:
@@ -6480,7 +7454,7 @@ def _resolve_telemetry_target(session_id: str) -> tuple[str, str, int, str]:
     canon_fallback = _tip_alias_get(session_id) or session_id
     if _resolve_swarm_coords(session_id) is None:
         return "", "", 0, canon_fallback
-    conn, must_close = _open_unpooled()
+    conn, must_close = _open_unpooled(session_id)
     if conn is None:
         return "", "", 0, canon_fallback
     try:
@@ -6784,6 +7758,14 @@ def _on_session_end(
                     _settle_member_stream(canon, root_swarm_id=r_id, scope_id=sc_id, reason=reason)
                 if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
                     _settle_member_stream(sid, root_swarm_id=r_id, scope_id=sc_id, reason=reason)
+        if coords or has_stream:
+            chk_fn = getattr(_bus, "close_and_checkpoint", None)
+            db_target = _resolve_hook_db_path(canon or sid)
+            if callable(chk_fn) and db_target and os.path.exists(db_target):
+                try:
+                    chk_fn(db_target)
+                except Exception:
+                    pass
     except Exception as exc:
         logger.debug("on_session_end live activity clear skipped: %s", exc)
 
@@ -7047,7 +8029,9 @@ def _empty_telemetry_bucket() -> dict[str, Any]:
 
 
 def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
-    """Export thread-safe live token/cache/429/cost telemetry for ``plugin_api.py``."""
+    """Export thread-safe live token/cache/429/cost telemetry for ``plugin_api.py`` (fail-closed when empty)."""
+    if not str(root_swarm_id or "").strip():
+        return {}
     totals = _empty_telemetry_bucket()
     by_session: dict[str, dict[str, Any]] = {}
     by_scope: dict[str, dict[str, Any]] = {}
@@ -7104,16 +8088,16 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
 _ROOT_PROMPT_PREFIX = (
     "When a multi-agent swarm is running for this session, keep your replies focused on the user's goal "
     "and outcomes without mentioning internal scope IDs, step numbers, or message tags.\n"
-    "Delegate edits, builds, and verification through `@coordinator` (or a spawned teammate), "
-    "end your turn to wait for updates, and once `@coordinator` wraps up (`hive_scope(action='close')` "
-    "already completed), answer the user directly without extra tool calls.\n"
-    "Treat live `hive_*` tool schemas, loaded swarm skills, and current configuration as authoritative "
-    "over any older swarm limits or tool notes in persistent memory."
+    "Delegate edits, builds, and verification through `@coordinator` (or `hive_spawn(name=..., role=..., brief=...)` — "
+    "teammate roles are never tool names), end your turn to wait for updates, and once `@coordinator` wraps up "
+    "(`hive_scope(action='close')` already completed), answer the user directly without extra tool calls.\n"
+    "Authority order: Runtime Hooks > Live `hive_*` Tool Schemas & Loaded Swarm Skills > Active Config > Older Persistent Memory. "
+    "Treat live `hive_*` tool schemas and runtime hooks as authoritative over older persistent memory notes."
 )
 
 
 def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
-    """v10 prefix-invariant opt-in prompt section: empty for subagents/non-swarm; sticky across open/close."""
+    """v13 sticky-per-session prompt section: empty for subagents/non-swarm; frozen after Turn 1 for KV-cache safety."""
     if not isinstance(session_info, Mapping):
         return ""
     if str(session_info.get("platform") or "").strip().lower() == "subagent":
@@ -7121,29 +8105,36 @@ def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
     sid = str(session_info.get("session_id") or "").strip()
     if not sid:
         return ""
+    with _OPT_IN_LOCK:
+        sticky = _STICKY_PROMPT_MODE.get(sid)
+    if sticky is not None:
+        return _ROOT_PROMPT_PREFIX if sticky else ""
+
     opted_ram = _is_opted_in_ram(sid)
-    if _open is _DEFAULT_OPEN:
-        try:
-            db_file = _db_path()
-        except Exception:
-            return _ROOT_PROMPT_PREFIX if opted_ram else ""
-        if not db_file or _db_missing_for_default_open(db_file):
-            return _ROOT_PROMPT_PREFIX if opted_ram else ""
-    conn, must_close = _open_unpooled()
-    if conn is None:
-        return _ROOT_PROMPT_PREFIX if opted_ram else ""
-    try:
-        scope_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
-        if not scope_id:
-            return _ROOT_PROMPT_PREFIX if opted_ram else ""
-        scope = _scope_get(conn, scope_id)
-        if not scope or not _is_explicit_swarm_scope(conn, scope):
-            return ""
-        return _ROOT_PROMPT_PREFIX
-    except Exception:
-        return ""
-    finally:
-        _close_conn(conn, force_close=must_close)
+    result_flag = False
+    if opted_ram:
+        result_flag = True
+    else:
+        db_file = _resolve_hook_db_path(sid)
+        if db_file and (not _db_missing_for_default_open(db_file) or _open is not _DEFAULT_OPEN):
+            conn, must_close = _open_unpooled(sid)
+            if conn is not None:
+                try:
+                    scope_id = _resolve_scope_for_session(conn, sid, prefer_owned=True)
+                    if scope_id:
+                        scope = _scope_get(conn, scope_id)
+                        result_flag = bool(scope and _is_explicit_swarm_scope(conn, scope))
+                except Exception:
+                    result_flag = False
+                finally:
+                    _close_conn(conn, force_close=must_close)
+
+    with _OPT_IN_LOCK:
+        _STICKY_PROMPT_MODE[sid] = result_flag
+        _STICKY_PROMPT_MODE.move_to_end(sid)
+        while len(_STICKY_PROMPT_MODE) > _TELEMETRY_CAP:
+            _STICKY_PROMPT_MODE.popitem(last=False)
+    return _ROOT_PROMPT_PREFIX if result_flag else ""
 
 
 def _register_delegation_provider(ctx: Any) -> None:
@@ -7248,52 +8239,6 @@ def _session_env_key() -> str:
     return _read_session_env("HERMES_SESSION_KEY", "HERMES_SESSION_ID")
 
 
-def _recent_room_ids(limit: int = 3) -> list[str]:
-    conn, must_close = _open_unpooled()
-    if conn is None:
-        return []
-    try:
-        rows = conn.execute(
-            "SELECT scope_id FROM scopes WHERE parent_scope_id IS NULL OR parent_scope_id='' "
-            "ORDER BY created_ts DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [str(r[0]) for r in rows]
-    except Exception:
-        return []
-    finally:
-        _close_conn(conn, force_close=must_close)
-
-
-def _ensure_room(session: str) -> bool:
-    if not session:
-        return False
-    conn, must_close = _open_unpooled()
-    if conn is None:
-        return False
-    try:
-        existing = _resolve_scope_for_session(conn, session, prefer_owned=True)
-        if not existing:
-            _bus.scope_open(
-                conn,
-                root_swarm_id=session,
-                parent_scope_id=None,
-                parent_step_id=0,
-                owner_session=session,
-                tier="B",
-                vision_anchor={"goal": ""},
-                plan_json={},
-                loop_spec={},
-                max_members=0,
-            )
-        return True
-    except Exception as exc:
-        logger.warning("hermes-swarm scope open failed: %s", exc)
-        return False
-    finally:
-        _close_conn(conn, force_close=must_close)
-
-
 def _launch_swarm(ctx: Any, goal: str, *, inject_key: str = "", owner_id: str = "") -> str:
     route_key = (inject_key or "").strip() or _session_env_key()
     if not route_key:
@@ -7384,6 +8329,7 @@ def _make_swarm_handler(ctx: Any):
                 out = ctx.dispatch_tool("hive_scope", {"action": "close", "force": True}, session_id=session)
                 data = json.loads(out) if isinstance(out, str) else out
                 if isinstance(data, dict) and data.get("ok"):
+                    mark_swarm_opt_out(session)
                     return f"hermes-swarm: closed scope {data.get('scope_id') or '(active)'}."
                 err = data.get("error") if isinstance(data, dict) else str(out)
                 return f"hermes-swarm: stop could not close scope ({err})."
@@ -7394,7 +8340,7 @@ def _make_swarm_handler(ctx: Any):
         elif ref and not _SWARM_REF_RE.match(ref):
             return _SWARM_USAGE
 
-        session = "" if ref else ((session_id or "").strip() or _session_env_session())
+        session = (session_id or "").strip() or _session_env_session()
         args: dict[str, Any] = {"action": "status"}
         if ref:
             args["scope_id"] = ref
@@ -7408,13 +8354,10 @@ def _make_swarm_handler(ctx: Any):
             return out if isinstance(out, str) else "hermes-swarm: unreadable status"
         if not isinstance(data, dict) or not data.get("ok"):
             err = (data.get("error") if isinstance(data, dict) else None) or "no active swarm for this session"
-            rooms = _recent_room_ids()
             diag = f" (session={session or '(unresolved)'})"
-            room_line = ("\n  newest swarms: " + " | ".join(rooms)) if rooms else ""
             return (
                 f"hermes-swarm: {err}{diag}\n"
-                "  /swarm <goal> starts a swarm cleanly in chat; /swarm-status <swarm-id> shows another swarm."
-                f"{room_line}"
+                "  /swarm <goal> starts a swarm cleanly in chat; /swarm-status <swarm-id> inspects a swarm in this session."
             )
         return _render_digest(data)
 
@@ -7425,7 +8368,7 @@ def _make_swarm_handler(ctx: Any):
 
 
 def _apply_config(ctx: Any) -> None:
-    global _CLAIMS_ENFORCE_OVERRIDE, _MODEL_TIERS
+    global _CLAIMS_ENFORCE_OVERRIDE, _MODEL_TIERS, _ACTIVATION_MODE
     children = depth = None
     source = "fallback"
     for key in ("delegation", "delegation.max_concurrent_children"):
@@ -7449,10 +8392,20 @@ def _apply_config(ctx: Any) -> None:
         raw_tiers = ctx.get_config("swarm_model_tiers", {})
     except Exception:
         raw_tiers = {}
+    raw_mode = None
+    for mode_key in ("activation_mode", "opt_in_mode"):
+        try:
+            cand = ctx.get_config(mode_key, None)
+        except Exception:
+            cand = None
+        if isinstance(cand, str) and cand.strip().lower() in _ACTIVATION_MODES:
+            raw_mode = cand.strip().lower()
+            break
 
     with _CONFIG_LOCK:
         _CLAIMS_ENFORCE_OVERRIDE = str(raw_enforce).strip().lower() if raw_enforce in ("off", "warn", "refuse") else None
         _MODEL_TIERS = dict(raw_tiers) if isinstance(raw_tiers, Mapping) else {}
+        _ACTIVATION_MODE = raw_mode or "dynamic"
 
     try:
         if hasattr(_bus, "set_limits"):
@@ -7498,8 +8451,18 @@ def register(ctx: Any) -> None:
             set_ctx_fn = getattr(wd, "set_plugin_ctx", None)
             if callable(set_ctx_fn):
                 set_ctx_fn(ctx)
-            db_file = _db_path()
-            if _has_open_scopes_ro(db_file):
+            has_open = False
+            override = _explicit_db_override()
+            if override:
+                has_open = _has_open_scopes_ro(override)
+            else:
+                active_fn = getattr(_bus, "lineage_active_roots", None)
+                if callable(active_fn):
+                    try:
+                        has_open = bool(active_fn(state="open", base_db_path=_db_path()))
+                    except Exception:
+                        has_open = False
+            if has_open:
                 ensure_fn = getattr(wd, "ensure_started", None)
                 if callable(ensure_fn):
                     ensure_fn(ctx)

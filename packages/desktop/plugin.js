@@ -162,6 +162,154 @@ const startedAtByKey = new Map()
 const txCacheByKey = new Map()
 const laneSyncListeners = new Map()
 const boardFallbackListeners = new Set()
+const mountedSessions = new Map()
+let _mountSeq = 0
+
+const storedSessionQueryParam = (viewer, storedSessionId) => {
+  const v = String(viewer || '').trim()
+  const s = String(storedSessionId || '').trim()
+  return s && s !== v ? `&stored_session=${encodeURIComponent(s)}` : ''
+}
+
+const getRootSwarmId = d => {
+  if (!d || typeof d !== 'object') return ''
+  const rs = d.root_swarm || d.swarm || {}
+  return String(rs.id || rs.root_swarm_id || rs.scope_id || rs.short || '').trim()
+}
+
+const resolveStoredSessionForViewer = (viewer, explicit = '') => {
+  const exp = String(explicit || '').trim()
+  if (exp) return exp
+  const v = String(viewer || '').trim()
+  if (!v) return ''
+  for (const b of mountedSessions.values()) {
+    if (b && b.viewer === v && b.storedSessionId) return b.storedSessionId
+  }
+  return ''
+}
+
+const withStoredSessionBody = (viewer, body, explicit = '') => {
+  const stored = resolveStoredSessionForViewer(viewer, explicit)
+  if (stored && stored !== String(viewer || '').trim()) return { ...body, stored_session: stored }
+  return body
+}
+
+const collectBindingScopeAndMembers = data => {
+  const scopeIds = new Set()
+  const memberSessions = new Set()
+  if (!data || typeof data !== 'object' || data.ok !== true) return { scopeIds, memberSessions }
+  const rootId = getRootSwarmId(data)
+  if (rootId) scopeIds.add(rootId)
+  if (data.active_scope && data.active_scope.scope_id && data.active_scope.scope_id !== 'all') {
+    scopeIds.add(String(data.active_scope.scope_id))
+  }
+  for (const sc of Array.isArray(data.scopes_tree) ? data.scopes_tree : []) {
+    if (sc && sc.scope_id) scopeIds.add(String(sc.scope_id))
+  }
+  const addMem = m => {
+    if (!m || typeof m !== 'object') return
+    if (m.session) memberSessions.add(String(m.session))
+    if (m.tip_session_id) memberSessions.add(String(m.tip_session_id))
+  }
+  for (const m of Array.isArray(data.members) ? data.members : []) addMem(m)
+  for (const m of Array.isArray(data.overview && data.overview.team_preview) ? data.overview.team_preview : []) addMem(m)
+  if (data.graph && typeof data.graph === 'object') {
+    if (data.graph.center) addMem(data.graph.center)
+    for (const n of Array.isArray(data.graph.nodes) ? data.graph.nodes : []) addMem(n)
+  }
+  return { scopeIds, memberSessions }
+}
+
+const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } = {}) => {
+  if (!binding) return false
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const evOwner = String(p.root_owner_session || p.owner_session || '').trim()
+  const evRoot = String(p.root_swarm_id || p.root_id || '').trim()
+  const evScope = String(p.scope_id || '').trim()
+  const evSess = String(p.session_id || p.tip_session_id || p.member_session || '').trim()
+  const myOwners = new Set([binding.viewer, binding.storedSessionId].filter(Boolean))
+
+  if (evOwner) {
+    if (!myOwners.has(evOwner)) return false
+    if (evRoot && binding.rootSwarmId && evRoot !== binding.rootSwarmId && evtName !== 'scope.opened') {
+      return false
+    }
+    return true
+  }
+  if (evRoot) {
+    if (binding.rootSwarmId) return evRoot === binding.rootSwarmId
+    return Boolean(evSess && myOwners.has(evSess))
+  }
+  if (evScope && binding.scopeIds && binding.scopeIds.size > 0) {
+    if (binding.scopeIds.has(evScope)) return true
+    if (binding.rootSwarmId) return false
+  }
+  if (evSess) {
+    if (myOwners.has(evSess)) return true
+    if (binding.memberSessions && binding.memberSessions.has(evSess)) return true
+    if (isStream) {
+      return Boolean(binding.rootSwarmId && (!binding.memberSessions || binding.memberSessions.size === 0))
+    }
+    return false
+  }
+  return Boolean(binding.rootSwarmId && !isStream)
+}
+
+const isStreamEventForMountedSurface = (evtName, payload) => {
+  if (mountedSessions.size === 0) return false
+  for (const binding of mountedSessions.values()) {
+    if (payloadMatchesBinding(binding, evtName, payload, { isStream: true })) return true
+  }
+  return false
+}
+
+const pruneLiveStreamsToMounted = () => {
+  const cur = $liveStreams.get()
+  const keys = Object.keys(cur)
+  if (!keys.length) return
+  const allowedSessions = new Set()
+  const allowedRoots = new Set()
+  for (const b of mountedSessions.values()) {
+    if (!b) continue
+    if (b.viewer) allowedSessions.add(b.viewer)
+    if (b.storedSessionId) allowedSessions.add(b.storedSessionId)
+    if (b.rootSwarmId) allowedRoots.add(b.rootSwarmId)
+    if (b.memberSessions) {
+      for (const sid of b.memberSessions) allowedSessions.add(sid)
+    }
+  }
+  let changed = false
+  const next = {}
+  for (const sid of keys) {
+    const entry = cur[sid]
+    const entryRoot = String((entry && entry.root_swarm_id) || '').trim()
+    const keep = allowedSessions.has(sid) || (entryRoot && allowedRoots.has(entryRoot))
+    if (keep) {
+      next[sid] = entry
+    } else {
+      changed = true
+      clearedTsBySid.delete(sid)
+      clearedGenBySid.delete(sid)
+    }
+  }
+  if (changed) $liveStreams.set(next)
+}
+
+function useSafeAtomValue(maybeAtom) {
+  const subscribe = useCallback(
+    cb => {
+      if (maybeAtom && typeof maybeAtom.listen === 'function') return maybeAtom.listen(cb)
+      if (maybeAtom && typeof maybeAtom.subscribe === 'function') return maybeAtom.subscribe(cb)
+      return () => {}
+    },
+    [maybeAtom]
+  )
+  const getSnap = useCallback(
+    () => (maybeAtom && typeof maybeAtom.get === 'function' ? maybeAtom.get() : null),
+    [maybeAtom]
+  )
+  return useSyncExternalStore(subscribe, getSnap, getSnap)
+}
 
 const tailCap = (text, limit = STREAM_MAX_CHARS) => {
   const s = String(text || '')
@@ -230,6 +378,9 @@ const reuseArrayItems = (prevArr, nextArr, keyFn) => {
 const reconcileStateData = (prev, next) => {
   if (!next || typeof next !== 'object') return next
   if (!prev || typeof prev !== 'object' || !prev.ok || !next.ok) return next
+  const prevRoot = getRootSwarmId(prev)
+  const nextRoot = getRootSwarmId(next)
+  if (prevRoot && nextRoot && prevRoot !== nextRoot) return next
   const out = { ...next }
   const prevRevs = prev.slice_revs || {}
   const nextRevs = next.slice_revs || {}
@@ -271,6 +422,9 @@ const reconcileStateData = (prev, next) => {
 
 const mergeStatePatch = (prev, patch) => {
   if (!prev || typeof prev !== 'object' || !prev.ok || !patch || !patch.data) return null
+  const prevRoot = getRootSwarmId(prev)
+  const patchRoot = getRootSwarmId(patch.data)
+  if (prevRoot && patchRoot && prevRoot !== patchRoot) return null
   const merged = {
     ...prev,
     ...(patch.data || {}),
@@ -3552,15 +3706,17 @@ const FootMetric = AbsorbMetric
 
 // ── data hooks ─────────────────────────────────────────────────────────────
 
-function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPatch = null, onLaneDelta = null } = {}) {
+function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSessionId = '', mountId = '', rootSwarmId = '', scopeIds = null, onPushPatch = null, onLaneDelta = null } = {}) {
   const [live, setLive] = useState(false)
   const [transport, setTransport] = useState('poll')
   const onHintRef = useRef(onHint)
   const onPatchRef = useRef(onPushPatch)
   const onLaneRef = useRef(onLaneDelta)
+  const bindingRef = useRef({ viewer: '', storedSessionId: '', rootSwarmId: '', scopeIds: null })
   onHintRef.current = onHint
   onPatchRef.current = onPushPatch
   onLaneRef.current = onLaneDelta
+  bindingRef.current = { viewer: String(viewer || ''), storedSessionId: String(storedSessionId || ''), rootSwarmId: String(rootSwarmId || ''), scopeIds }
 
   useEffect(() => {
     if (!alive || !viewer || !ctx?.rest) {
@@ -3577,6 +3733,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
     let fallbackPollTimer = null
     let stream = null
     let fallbackTimer = null
+    const storedParam = storedSessionQueryParam(viewer, storedSessionId)
 
     const closeFallbackSse = () => {
       if (fallbackProbe) {
@@ -3599,6 +3756,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
 
     const startHttpPollFallback = () => {
       if (closed || fallbackPollTimer || wsFrameSeen) return
+      if (onHintRef.current) onHintRef.current(null)
       fallbackPollTimer = setInterval(() => {
         if (!closed && !wsFrameSeen && onHintRef.current) onHintRef.current(null)
       }, 3500)
@@ -3614,7 +3772,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
         return
       }
       try {
-        stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}`)
+        stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}${storedParam}`)
         const bump = ev => {
           if (closed || wsFrameSeen) return
           let parsed = null
@@ -3654,12 +3812,16 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
     }
 
     const unsubFallbackBoard = () => {
-      const handler = () => {
-        if (closed || roomReady || stream) return
+      const handler = (evtName, payload) => {
+        if (closed) return
+        const liveBinding = (mountId && mountedSessions.get(mountId)) || bindingRef.current
+        if (!payloadMatchesBinding(liveBinding, evtName, payload, { isStream: false })) return
+        if (roomReady && stream && evtName !== 'scope.opened') return
+        if (roomReady && wsFrameSeen && evtName !== 'scope.opened') return
         if (fallbackTimer) return
         fallbackTimer = setTimeout(() => {
           fallbackTimer = null
-          if (!closed && !roomReady && onHintRef.current) onHintRef.current(null)
+          if (!closed && onHintRef.current) onHintRef.current(null)
         }, 120)
       }
       boardFallbackListeners.add(handler)
@@ -3676,14 +3838,12 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
     if (typeof ctx.socket === 'function') {
       let dispose = null
       const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
-      if (isHttpOrigin()) {
-        fallbackProbe = setTimeout(() => {
-          if (!closed && !wsFrameSeen) startFallbackSse()
-        }, WS_FALLBACK_PROBE_MS)
-      }
+      fallbackProbe = setTimeout(() => {
+        if (!closed && !wsFrameSeen) startFallbackSse()
+      }, WS_FALLBACK_PROBE_MS)
 
       try {
-        dispose = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}`, msg => {
+        dispose = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`, msg => {
           if (closed || !msg || typeof msg !== 'object') return
           if (msg.type === 'error' || msg.type === 'close') {
             wsFailCount += 1
@@ -3762,16 +3922,17 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', onPushPat
       disposeFallbackEv()
       closeFallbackSse()
     }
-  }, [ctx, viewer, alive, scopeId])
+  }, [ctx, viewer, alive, scopeId, storedSessionId])
 
   return { live, transport }
 }
 
-function useSwarm(ctx, viewer, scopeId, expanded, streaming = false) {
+function useSwarm(ctx, viewer, scopeId, expanded, streaming = false, storedSessionId = '') {
   const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
+  const storedParam = storedSessionQueryParam(viewer, storedSessionId)
   return useQuery({
     queryKey: [ID, 'state', viewer, scopeId || ''],
-    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}${scopeParam}&board_limit=100`),
+    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}&board_limit=100`),
     enabled: Boolean(viewer),
     refetchInterval: () =>
       typeof document !== 'undefined' && document.hidden
@@ -3788,11 +3949,12 @@ function useSwarm(ctx, viewer, scopeId, expanded, streaming = false) {
   })
 }
 
-function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false) {
+function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false, storedSessionId = '') {
   const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
+  const storedParam = storedSessionQueryParam(viewer, storedSessionId)
   return useQuery({
     queryKey: [ID, 'telemetry', viewer, scopeId || ''],
-    queryFn: () => ctx.rest(`/telemetry?viewer=${encodeURIComponent(viewer)}${scopeParam}`),
+    queryFn: () => ctx.rest(`/telemetry?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`),
     enabled: Boolean(viewer && enabled),
     refetchInterval: streaming ? TELEMETRY_STREAM_MS : 15000,
     refetchOnWindowFocus: !streaming,
@@ -3801,8 +3963,9 @@ function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false) {
   })
 }
 
-function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, streaming = false) {
+function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, streaming = false, storedSessionId = '') {
   const scopeParam = effectiveScopeId ? `&scope_id=${encodeURIComponent(effectiveScopeId)}` : ''
+  const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer, storedSessionId))
   const cacheKey = `${viewer || ''}|${member || ''}|${effectiveScopeId || ''}`
   const qKey = [ID, 'lane', viewer, member, effectiveScopeId || '']
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -3821,7 +3984,7 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
       const afterId = cached && cached.ok && Number(cached.head) > 0 ? Number(cached.head) : 0
       const afterParam = afterId > 0 ? `&after=${afterId}` : ''
       const res = await ctx.rest(
-        `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}${scopeParam}&limit=${FEED_LIMIT}${afterParam}&include_tools=true`
+        `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}${scopeParam}${storedParam}&limit=${FEED_LIMIT}${afterParam}&include_tools=true`
       )
       return mergeTranscriptData(cached, res, cacheKey, { isIncremental: afterId > 0 })
     },
@@ -3868,7 +4031,7 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
     setLoadingOlder(true)
     try {
       const res = await ctx.rest(
-        `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}${scopeParam}&limit=${FEED_LIMIT}&before=${oldestId}&include_tools=true`
+        `/transcript?viewer=${encodeURIComponent(viewer)}&member=${encodeURIComponent(member)}${scopeParam}${storedParam}&limit=${FEED_LIMIT}&before=${oldestId}&include_tools=true`
       )
       if (!res || res.ok === false || activeKeyRef.current !== reqKey) return res
       const latest = txCacheByKey.get(reqKey) || cur
@@ -5727,7 +5890,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '12.0.0',
+    version: '13.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -6186,12 +6349,12 @@ const Overview = memo(function Overview({
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
-        body: {
+        body: withStoredSessionBody(viewer, {
           viewer,
           scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
           action,
           reply_to_seq: esc.seq
-        }
+        })
       })
       if (out && out.ok) {
         setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
@@ -6209,7 +6372,7 @@ const Overview = memo(function Overview({
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
-        body: {
+        body: withStoredSessionBody(viewer, {
           viewer,
           scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
           to: esc.sender_session || esc.sender_label || 'coordinator',
@@ -6218,7 +6381,7 @@ const Overview = memo(function Overview({
           kind: 'steer',
           reply_to_seq: esc.seq,
           body
-        }
+        })
       })
       if (out && out.ok) {
         setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
@@ -8607,7 +8770,7 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscri
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
-        body: {
+        body: withStoredSessionBody(viewer, {
           viewer,
           scope_id: scopeId || '',
           to: member.session || name,
@@ -8615,7 +8778,7 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscri
           wake: true,
           kind: 'steer',
           body
-        }
+        })
       })
       if (out && out.ok) {
         setText('')
@@ -8982,7 +9145,7 @@ export function LaneDetail({
       try {
         const out = await ctx.rest('/say', {
           method: 'POST',
-          body: { viewer, scope_id: effectiveScopeId, to: member.session || name, action }
+          body: withStoredSessionBody(viewer, { viewer, scope_id: effectiveScopeId, to: member.session || name, action })
         })
         if (out && out.ok) {
           setUnitHint(action === 'pause' ? t('lane.pausedAck') : action === 'resume' ? t('lane.resumedAck') : action === 'nudge' ? t('lane.nudgedAck') : '')
@@ -13769,6 +13932,13 @@ const Panel = memo(function Panel({
   }, [scopeId])
 
   useEffect(() => {
+    setActiveWorkstreamId(null)
+    setWorkstreamFilter('all')
+    setHighlightSeq(null)
+    setPaletteOpen(false)
+  }, [viewer])
+
+  useEffect(() => {
     setLastSyncMs(Date.now())
   }, [data, telemetry])
 
@@ -14036,7 +14206,8 @@ function SwarmSurface({ ctx }) {
   const t = usePluginI18n(ID)
   const { sessionId, storedSessionId } = useComposerSession()
   const viewer = sessionId || ''
-  const uiKey = storedSessionId || viewer
+  const effStoredSession = storedSessionId || ''
+  const uiKey = effStoredSession || viewer
   const ui = useValue($ui)
   const fxMode = useFxMode()
   const expanded = Boolean(uiKey && uiAt(ui, uiKey, 'expanded'))
@@ -14049,13 +14220,22 @@ function SwarmSurface({ ctx }) {
   const [selectedMember, setSelectedMember] = useState(null)
   const [pushedState, setPushedState] = useState(null)
   const [pushedTele, setPushedTele] = useState(null)
-  const committedRef = useRef({ key: '', headSeq: -1, liveRev: -1, rev: '', data: null })
+  const committedRef = useRef({ key: '', rootId: '', headSeq: -1, liveRev: -1, rev: '', data: null })
   const refetchRef = useRef(null)
+  const mountIdRef = useRef(null)
+  if (mountIdRef.current === null) mountIdRef.current = `hsw-m-${++_mountSeq}`
 
   useEffect(() => {
     setPushedState(null)
     setPushedTele(null)
   }, [scopeKey])
+
+  useEffect(() => {
+    setSelectedMember(null)
+    committedRef.current = { key: '', rootId: '', headSeq: -1, liveRev: -1, rev: '', data: null }
+    setPushedState(null)
+    setPushedTele(null)
+  }, [viewer])
 
   const onStateHint = useCallback(msg => {
     if (msg && (msg.type === 'heartbeat' || msg.type === 'ping')) return
@@ -14150,12 +14330,20 @@ function SwarmSurface({ ctx }) {
     [viewer, scopeId]
   )
 
+  const curCommitted = committedRef.current.key === scopeKey ? committedRef.current.data : null
+  const activeBindingMeta = useMemo(() => collectBindingScopeAndMembers(curCommitted), [curCommitted])
+  const activeRootId = getRootSwarmId(curCommitted)
+
   const events = useSwarmEvents(ctx, viewer, Boolean(viewer), onStateHint, {
     scopeId,
+    storedSessionId: effStoredSession,
+    mountId: mountIdRef.current,
+    rootSwarmId: activeRootId,
+    scopeIds: activeBindingMeta.scopeIds,
     onPushPatch,
     onLaneDelta
   })
-  const query = useSwarm(ctx, viewer, scopeId, expanded, events.live)
+  const query = useSwarm(ctx, viewer, scopeId, expanded, events.live, effStoredSession)
   const rawQueryData = query.data && query.data.ok === true ? query.data : null
   const rawData = pushedState && pushedState.key === scopeKey && pushedState.data && pushedState.data.ok === true ? pushedState.data : rawQueryData
 
@@ -14183,6 +14371,7 @@ function SwarmSurface({ ctx }) {
     if (!beforeId) return null
     const reqKey = scopeKey
     const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
+    const storedParam = storedSessionQueryParam(viewer, effStoredSession)
     setOlderBoard(prev => ({
       ...(prev.key === reqKey ? prev : { items: [], hasOlder: undefined }),
       key: reqKey,
@@ -14190,7 +14379,7 @@ function SwarmSurface({ ctx }) {
     }))
     try {
       const res = await ctx.rest(
-        `/state?viewer=${encodeURIComponent(viewer)}${scopeParam}&board_before=${beforeId}&board_limit=100`
+        `/state?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}&board_before=${beforeId}&board_limit=100`
       )
       if (olderBoardKeyRef.current !== reqKey) return null
       const fetched = res && Array.isArray(res.messages) ? res.messages : []
@@ -14220,15 +14409,18 @@ function SwarmSurface({ ctx }) {
       }
       return null
     }
-  }, [viewer, scopeId, scopeKey, ctx, olderBoard])
+  }, [viewer, effStoredSession, scopeId, scopeKey, ctx, olderBoard])
 
   const baseData = useMemo(() => {
     if (!rawData) return committedRef.current.key === scopeKey ? committedRef.current.data : null
     const headSeq = Number(rawData.board_head_seq ?? rawData.head_seq ?? 0) || 0
     const liveRev = Number(rawData.live_rev ?? 0) || 0
     const rev = String(rawData.rev || '')
+    const nextRootId = getRootSwarmId(rawData)
     const prev = committedRef.current
-    if (prev.key === scopeKey && prev.data) {
+    const prevRootId = prev.rootId || getRootSwarmId(prev.data)
+    const sameSwarm = Boolean(nextRootId && prevRootId ? nextRootId === prevRootId : !nextRootId && !prevRootId)
+    if (prev.key === scopeKey && prev.data && sameSwarm) {
       if (headSeq < prev.headSeq || (headSeq === prev.headSeq && liveRev < prev.liveRev)) {
         return prev.data
       }
@@ -14236,8 +14428,8 @@ function SwarmSurface({ ctx }) {
         return prev.data
       }
     }
-    const reconciled = reconcileStateData(prev.key === scopeKey ? prev.data : null, rawData)
-    committedRef.current = { key: scopeKey, headSeq, liveRev, rev, data: reconciled }
+    const reconciled = reconcileStateData(prev.key === scopeKey && sameSwarm ? prev.data : null, rawData)
+    committedRef.current = { key: scopeKey, rootId: nextRootId, headSeq, liveRev, rev, data: reconciled }
     return reconciled
   }, [rawData, scopeKey])
 
@@ -14268,17 +14460,53 @@ function SwarmSurface({ ctx }) {
   }, [baseData, olderBoard, scopeKey])
 
   useEffect(() => {
-    if (!viewer) return
+    const mid = mountIdRef.current
+    const meta = collectBindingScopeAndMembers(data)
+    const rootId = getRootSwarmId(data)
+    if (viewer) {
+      mountedSessions.set(mid, {
+        viewer,
+        storedSessionId: effStoredSession,
+        rootSwarmId: rootId,
+        scopeIds: meta.scopeIds,
+        memberSessions: meta.memberSessions
+      })
+    } else {
+      mountedSessions.delete(mid)
+    }
+    pruneLiveStreamsToMounted()
+    return undefined
+  }, [viewer, effStoredSession, data])
+
+  useEffect(() => {
+    const mid = mountIdRef.current
+    return () => {
+      mountedSessions.delete(mid)
+      pruneLiveStreamsToMounted()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!viewer && !effStoredSession) return
     const ok = Boolean(data && data.ok === true)
+    const resolvedKnown = ok || Boolean(query.data && query.data.ok === false)
+    if (!resolvedKnown) return
     const open = Boolean(ok && !(data.status || {}).closed)
     const cur = $swarmStatus.get()
-    const prev = cur[viewer]
-    if (!prev || prev.known !== ok || prev.open !== open) {
-      $swarmStatus.set({ ...cur, [viewer]: { known: ok, open } })
+    const keys = [viewer, effStoredSession].filter(Boolean)
+    let changed = false
+    const next = { ...cur }
+    for (const k of keys) {
+      const prev = cur[k]
+      if (!prev || prev.known !== true || prev.open !== open) {
+        next[k] = { known: true, open }
+        changed = true
+      }
     }
-  }, [viewer, data])
+    if (changed) $swarmStatus.set(next)
+  }, [viewer, effStoredSession, data, query.data])
 
-  const telemetry = useTelemetry(ctx, viewer, scopeId, Boolean(data), events.live)
+  const telemetry = useTelemetry(ctx, viewer, scopeId, Boolean(data), events.live, effStoredSession)
   const tele =
     pushedTele && pushedTele.key === scopeKey && pushedTele.data && pushedTele.data.ok === true
       ? pushedTele.data
@@ -14382,24 +14610,33 @@ function SwarmSurface({ ctx }) {
 
 function SwarmActionButton({ ctx }) {
   const t = usePluginI18n(ID)
-  const { sessionId } = useComposerSession()
-  const viewer = sessionId || ''
+  const composerSess = useComposerSession() || {}
+  const focusedSid = useSafeAtomValue(host?.state?.focusedSessionId)
+  const focusedStored = useSafeAtomValue(host?.state?.focusedStoredSessionId)
+  const activeSid = useSafeAtomValue(host?.state?.activeSessionId)
+  const viewer = composerSess.sessionId || focusedSid || activeSid || composerSess.storedSessionId || focusedStored || ''
+  const storedSid = composerSess.storedSessionId || focusedStored || ''
+  const storedParam = storedSessionQueryParam(viewer, storedSid)
   const swarmStatus = useSyncExternalStore($swarmStatus.subscribe, $swarmStatus.get, $swarmStatus.get)
-  const known = viewer ? swarmStatus[viewer] : null
+  const known = (viewer && swarmStatus[viewer]) || (storedSid && swarmStatus[storedSid]) || null
+  const cachedState =
+    !known && viewer && SdkQueryClient && typeof SdkQueryClient.getQueryData === 'function'
+      ? SdkQueryClient.getQueryData([ID, 'state', viewer, 'all']) || SdkQueryClient.getQueryData([ID, 'state', viewer, ''])
+      : null
   const query = useQuery({
     queryKey: [ID, 'state', viewer, 'all'],
-    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all`),
-    enabled: Boolean(viewer) && !known,
+    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all${storedParam}`),
+    enabled: Boolean(viewer) && !known && !cachedState,
     refetchInterval: false,
     refetchOnWindowFocus: false,
     staleTime: 30000,
     retry: 0
   })
-  const data = query.data && query.data.ok === true ? query.data : null
-  const hasOpenSwarm = known ? known.open : Boolean(data && !(data.status || {}).closed)
+  const effState = cachedState && cachedState.ok === true ? cachedState : query.data && query.data.ok === true ? query.data : null
+  const hasOpenSwarm = known ? known.open : Boolean(effState && !(effState.status || {}).closed)
 
   const onClick = useCallback(async () => {
-    const target = viewer || null
+    const target = composerSess.sessionId || focusedSid || activeSid || viewer || null
     try {
       if (typeof host?.composer?.getDraft === 'function') {
         const cur = await host.composer.getDraft(target)
@@ -14413,7 +14650,7 @@ function SwarmActionButton({ ctx }) {
     } catch {
       /* host composer unavailable in stub/test */
     }
-  }, [viewer])
+  }, [composerSess.sessionId, focusedSid, activeSid, viewer])
 
   if (hasOpenSwarm) return null
 
@@ -16050,6 +16287,7 @@ export default {
           evtName === 'stream.settled' ||
           evtName === 'stream.clear'
         ) {
+          if (!isStreamEventForMountedSurface(evtName, payload)) return
           applyLiveStreamEvent(evtName, payload)
           return
         }

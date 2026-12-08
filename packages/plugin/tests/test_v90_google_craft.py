@@ -119,7 +119,13 @@ class _V9FakeCtx:
 def _reset_runtime_locks():
     with init._OPT_IN_LOCK:
         init._SWARM_OPT_IN_SESSIONS.clear()
+        init._SLASH_OPT_IN_SESSIONS.clear()
+        init._OPT_OUT_SESSIONS.clear()
+        init._TURN_STATUS_ONLY_SESSIONS.clear()
+        init._STICKY_PROMPT_MODE.clear()
         init._LIVE_LLM_SESSIONS.clear()
+    with init._ROLE_HINT_LOCK:
+        init._ROLE_HINT_QUEUE.clear()
     with init._SESSION_COORDS_LOCK:
         init._SESSION_COORDS.clear()
         init._SESSION_KEY_TO_IDS.clear()
@@ -441,16 +447,21 @@ def test_v90_concurrent_hive_spawn_optin_and_cold_pre_verify(tmp_path, monkeypat
         wd_threads = [t for t in threading.enumerate() if "watchdog" in t.name.lower()]
         assert wd_threads == []
 
-        # 2. Non-opt-in delegate_task (platform='subagent') and unopted session are blocked from hive_spawn / hive_scope(open)
-        assert ctx.hooks["pre_llm_call"](session_id="sub_child_unopted", platform="subagent", user_message="/swarm rogue") is None
-        blk_sub = ctx.hooks["pre_tool_call"](
-            tool_name="hive_spawn",
-            args={"name": "rogue", "role": "coder", "brief": "Bypass"},
-            session_id="sub_child_unopted",
-        )
-        assert isinstance(blk_sub, dict) and blk_sub.get("action") == "block"
-        unopted_open = json.loads(tools.hive_scope({"action": "open", "goal": "Unprompted"}, session_id="sub_child_unopted"))
-        assert unopted_open["ok"] is False
+        # 2. Non-opt-in delegate_task (platform='subagent') and unopted session are blocked under explicit & slash_only modes
+        for mode in ("explicit", "slash_only"):
+            ctx.config["activation_mode"] = mode
+            init._apply_config(ctx)
+            assert ctx.hooks["pre_llm_call"](session_id=f"sub_child_unopted_{mode}", platform="subagent", user_message="/swarm rogue") is None
+            blk_sub = ctx.hooks["pre_tool_call"](
+                tool_name="hive_spawn",
+                args={"name": "rogue", "role": "coder", "brief": "Bypass"},
+                session_id=f"sub_child_unopted_{mode}",
+            )
+            assert isinstance(blk_sub, dict) and blk_sub.get("action") == "block"
+            unopted_open = json.loads(tools.hive_scope({"action": "open", "goal": "Unprompted"}, session_id=f"sub_child_unopted_{mode}"))
+            assert unopted_open["ok"] is False
+        ctx.config["activation_mode"] = "dynamic"
+        init._apply_config(ctx)
 
         # 3. Barrier(2) concurrent hive_spawn auto-open on opted-in session opens ONE root scope
         init.mark_swarm_opt_in("prim_barrier")
@@ -663,18 +674,24 @@ def test_v901_composer_paste_opt_in_and_file_attachment_isolation(v9_env):
         is None
     )
 
-    _reset_runtime_locks()
-    assert init.is_swarm_opt_in_allowed(sid, {})[0] is False
-    assert (
-        ctx.hooks["pre_llm_call"](
-            session_id=sid,
-            platform="desktop",
-            user_message="Continue building",
-            conversation_history=[{"role": "user", "content": desktop_paste_msg}],
+    try:
+        ctx.config["activation_mode"] = "explicit"
+        init._apply_config(ctx)
+        _reset_runtime_locks()
+        assert init.is_swarm_opt_in_allowed(sid, {})[0] is False
+        assert (
+            ctx.hooks["pre_llm_call"](
+                session_id=sid,
+                platform="desktop",
+                user_message="Continue building",
+                conversation_history=[{"role": "user", "content": desktop_paste_msg}],
+            )
+            is None
         )
-        is None
-    )
-    assert init.is_swarm_opt_in_allowed(sid, {}) == (True, "")
+        assert init.is_swarm_opt_in_allowed(sid, {}) == (True, "")
+    finally:
+        ctx.config["activation_mode"] = "dynamic"
+        init._apply_config(ctx)
 
     # Nested ```sql fence inside 4-backtick composer paste + prior README attachment, and Windows path paste
     nested_fence_paste = (

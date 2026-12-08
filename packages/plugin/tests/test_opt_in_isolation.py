@@ -38,6 +38,9 @@ class _FakeCtx:
         self.unload_callbacks: list[object] = []
         self.injected: list[tuple[str, str]] = []
 
+    def get_config(self, key: str, default=None):
+        return self.config.get(key, default)
+
     def register_tool(self, *, name, toolset, schema, handler):
         self.tools.append({"name": name, "toolset": toolset, "schema": schema, "handler": handler})
 
@@ -71,6 +74,12 @@ def _clear_opt_in_state():
     with init._OPT_IN_LOCK:
         init._LIVE_LLM_SESSIONS.clear()
         init._SWARM_OPT_IN_SESSIONS.clear()
+        init._SLASH_OPT_IN_SESSIONS.clear()
+        init._OPT_OUT_SESSIONS.clear()
+        init._TURN_STATUS_ONLY_SESSIONS.clear()
+        init._STICKY_PROMPT_MODE.clear()
+    with init._ROLE_HINT_LOCK:
+        init._ROLE_HINT_QUEUE.clear()
 
 
 @pytest.fixture
@@ -189,45 +198,87 @@ def test_non_swarm_session_receives_zero_prompt_and_pre_llm_injection(optin_env)
 
 
 def test_unprompted_hive_scope_open_and_hive_spawn_blocked_at_hook_and_tool(optin_env):
-    _, _, conn, ctx = optin_env
+    tmp_path, _, conn, ctx = optin_env
     prompts = (
         "give it to a couple of sub agents",
         "research duplicate files in my Google Drive",
         "why did the swarm start?",
         "don't use a swarm for this",
     )
-    for idx, prompt in enumerate(prompts):
-        sid = f"sess_unprompted_{idx}"
-        assert ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=prompt) is None
+    try:
+        # Preserve strict unprompted hard-block guarantees under explicit & slash_only activation modes
+        for mode in ("explicit", "slash_only"):
+            ctx.config["activation_mode"] = mode
+            init._apply_config(ctx)
+            _clear_opt_in_state()
+            for idx, prompt in enumerate(prompts):
+                sid = f"sess_unprompted_{mode}_{idx}"
+                assert ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=prompt) is None
 
-        # Hook blocks direct hive_scope(open) & tool_call-wrapped hive_scope(open) & hive_spawn
-        b_direct = ctx.hooks["pre_tool_call"](
-            tool_name="hive_scope",
-            args={"action": "open", "goal": prompt},
-            session_id=sid,
+                # Hook blocks direct hive_scope(open) & tool_call-wrapped hive_scope(open) & hive_spawn
+                b_direct = ctx.hooks["pre_tool_call"](
+                    tool_name="hive_scope",
+                    args={"action": "open", "goal": prompt},
+                    session_id=sid,
+                )
+                assert isinstance(b_direct, dict) and b_direct.get("action") == "block"
+
+                b_wrapped = ctx.hooks["pre_tool_call"](
+                    tool_name="tool_call",
+                    args={"calls": [{"name": "hive_scope", "arguments": {"action": "open", "goal": prompt}}]},
+                    session_id=sid,
+                )
+                assert isinstance(b_wrapped, dict) and b_wrapped.get("action") == "block"
+
+                b_spawn = ctx.hooks["pre_tool_call"](
+                    tool_name="hive_spawn",
+                    args={"name": "coordinator", "role_profile": "coordinator", "goal": prompt},
+                    session_id=sid,
+                )
+                assert isinstance(b_spawn, dict) and b_spawn.get("action") == "block"
+
+                # Tool layer ALSO deterministically refuses unprompted hive_scope(open)
+                tool_out = json.loads(tools.hive_scope({"action": "open", "goal": prompt}, session_id=sid))
+                assert tool_out["ok"] is False
+                err_low = tool_out["error"].lower()
+                assert "blocked" in err_low or "disabled" in err_low
+
+        assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
+
+        # Default v13 dynamic mode: cold non-swarm turns write 0 disk files, while explicit opt-outs still hard-block
+        ctx.config["activation_mode"] = "dynamic"
+        init._apply_config(ctx)
+        _clear_opt_in_state()
+        assert bus.lineage_db_path(tmp_path / "plugin-data" / "swarm-bus" / "swarm_bus.db").exists() is False
+        assert (tmp_path / "plugin-data" / "swarm-bus" / "sessions").exists() is False
+
+        for cold_idx, cold_prompt in enumerate(prompts[:2]):
+            assert ctx.hooks["pre_llm_call"](session_id=f"sess_dyn_cold_{cold_idx}", platform="desktop", user_message=cold_prompt) is None
+        assert bus.lineage_db_path(tmp_path / "plugin-data" / "swarm-bus" / "swarm_bus.db").exists() is False
+        assert (tmp_path / "plugin-data" / "swarm-bus" / "sessions").exists() is False
+
+        opt_out_prompts = (
+            "no swarm — answer directly",
+            "single agent only please",
+            "why did the swarm start?",
+            "don't use a swarm for this",
+            "/swarm stop",
         )
-        assert isinstance(b_direct, dict) and b_direct.get("action") == "block"
-
-        b_wrapped = ctx.hooks["pre_tool_call"](
-            tool_name="tool_call",
-            args={"calls": [{"name": "hive_scope", "arguments": {"action": "open", "goal": prompt}}]},
-            session_id=sid,
-        )
-        assert isinstance(b_wrapped, dict) and b_wrapped.get("action") == "block"
-
-        b_spawn = ctx.hooks["pre_tool_call"](
-            tool_name="hive_spawn",
-            args={"name": "coordinator", "role_profile": "coordinator", "goal": prompt},
-            session_id=sid,
-        )
-        assert isinstance(b_spawn, dict) and b_spawn.get("action") == "block"
-
-        # Tool layer ALSO deterministically refuses unprompted hive_scope(open)
-        tool_out = json.loads(tools.hive_scope({"action": "open", "goal": prompt}, session_id=sid))
-        assert tool_out["ok"] is False
-        assert "blocked" in tool_out["error"].lower()
-
-    assert conn.execute("SELECT COUNT(*) FROM scopes").fetchone()[0] == 0
+        for o_idx, opt_out_prompt in enumerate(opt_out_prompts):
+            osid = f"sess_dyn_optout_{o_idx}"
+            assert ctx.hooks["pre_llm_call"](session_id=osid, platform="desktop", user_message=opt_out_prompt) is None
+            for tname, targs in (
+                ("hive_scope", {"action": "open", "goal": opt_out_prompt}),
+                ("tool_call", {"calls": [{"name": "hive_scope", "arguments": {"action": "open", "goal": opt_out_prompt}}]}),
+                ("hive_spawn", {"name": "coordinator", "role": "coordinator", "brief": opt_out_prompt}),
+            ):
+                blk = ctx.hooks["pre_tool_call"](tool_name=tname, args=targs, session_id=osid)
+                assert isinstance(blk, dict) and blk.get("action") == "block"
+            t_open = json.loads(tools.hive_scope({"action": "open", "goal": opt_out_prompt}, session_id=osid))
+            assert t_open["ok"] is False and "disabled" in t_open["error"].lower()
+    finally:
+        ctx.config["activation_mode"] = "dynamic"
+        init._apply_config(ctx)
 
 
 def test_explicit_opt_in_triggers_and_restart_persistence_allowed(optin_env):
@@ -298,16 +349,22 @@ def test_schemas_and_skills_enforce_strict_opt_in_copy():
         assert "never unprompted" not in desc
 
     manifest_txt = (REPO_ROOT / "packages" / "plugin" / "plugin.yaml").read_text(encoding="utf-8").lower()
-    assert "dormant unless /swarm" in manifest_txt
+    assert 'version: "13.0.0"' in manifest_txt
+    assert "stays dormant on simple single-step work" in manifest_txt
+    assert "session-bound" in manifest_txt
 
     swarm_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     swarm_head = "\n".join(swarm_txt.splitlines()[:12]).lower()
-    assert "only launch a swarm when the user invokes `/swarm`" in swarm_head
-    assert "keep dormant" in swarm_head
+    assert 'version: "13.0.0"' in swarm_head
+    assert "keep simple single-step requests single-agent" in swarm_head
+    assert "unless the user opts out" in swarm_head
+    assert "start dynamically on demand" in swarm_head
     assert "on every multi-file project" not in swarm_txt.lower()
     assert "single-file / trivial edit" not in swarm_txt.lower()
 
     coop_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'version: "13.0.0"' in coop_txt.lower()
+    assert "session-bound" in coop_txt.lower()
     assert "opt-in law" not in coop_txt.lower()
     assert "primary iron wall" not in coop_txt.lower()
     assert "on every multi-file project" not in coop_txt.lower()

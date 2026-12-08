@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -258,9 +259,31 @@ def _live_activity_snapshot() -> tuple[int, dict[str, dict[str, Any]]]:
     return rev, merged
 
 
+def _live_telemetry_payloads(root_swarm_id: str = "") -> list[dict[str, Any]]:
+    """Read live telemetry payloads from loaded plugin modules, forwarding ``root_swarm_id`` when supported."""
+    payloads: list[dict[str, Any]] = []
+    rid = str(root_swarm_id or "").strip()
+    for mod in _plugin_modules():
+        live_fn = getattr(mod, "get_live_telemetry", None)
+        if not callable(live_fn):
+            continue
+        try:
+            params = inspect.signature(live_fn).parameters
+            accepts_rid = "root_swarm_id" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            live = live_fn(root_swarm_id=rid) if (rid and accepts_rid) else live_fn()
+            if isinstance(live, dict):
+                payloads.append(live)
+        except Exception:
+            pass
+    return payloads
+
+
 def _session_telemetry_map(
     sessions: set[str],
     tip_to_canonical: dict[str, str] | None = None,
+    root_swarm_id: str = "",
 ) -> dict[str, dict[str, Any]]:
     """Merge ``state.db`` usage with in-memory ``LIVE_TELEMETRY`` per canonical session."""
     tip_map = tip_to_canonical or {}
@@ -309,41 +332,34 @@ def _session_telemetry_map(
         except Exception:
             pass
 
-    for mod in _plugin_modules():
-        live_fn = getattr(mod, "get_live_telemetry", None)
-        if not callable(live_fn):
+    for live in _live_telemetry_payloads(root_swarm_id):
+        sess_live = live.get("sessions") or live.get("by_session")
+        if not isinstance(sess_live, dict):
             continue
-        try:
-            live = live_fn()
-            if isinstance(live, dict):
-                sess_live = live.get("sessions") or live.get("by_session")
-                if isinstance(sess_live, dict):
-                    for sid, entry in sess_live.items():
-                        if not isinstance(entry, dict):
-                            continue
-                        canon = tip_map.get(str(sid), str(sid))
-                        if canon not in sessions and str(sid) not in sessions:
-                            continue
-                        b = _bucket(canon)
-                        live_calls = int(entry.get("calls") or entry.get("api_call_count") or 0)
-                        live_tools = int(entry.get("tool_calls") or 0)
-                        live_tok = int(
-                            entry.get("tokens")
-                            or entry.get("proc")
-                            or (
-                                int(entry.get("input_tokens") or 0)
-                                + int(entry.get("cache_read_tokens") or 0)
-                                + int(entry.get("cache_write_tokens") or 0)
-                                + int(entry.get("output_tokens") or 0)
-                            )
-                        )
-                        live_cost = float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
-                        b["calls"] = max(b["calls"], live_calls)
-                        b["tool_calls"] = max(b["tool_calls"], live_tools)
-                        b["tokens"] = max(b["tokens"], live_tok)
-                        b["cost_usd"] = round(max(b["cost_usd"], live_cost), 4)
-        except Exception:
-            pass
+        for sid, entry in sess_live.items():
+            if not isinstance(entry, dict):
+                continue
+            canon = tip_map.get(str(sid), str(sid))
+            if canon not in sessions and str(sid) not in sessions:
+                continue
+            b = _bucket(canon)
+            live_calls = int(entry.get("calls") or entry.get("api_call_count") or 0)
+            live_tools = int(entry.get("tool_calls") or 0)
+            live_tok = int(
+                entry.get("tokens")
+                or entry.get("proc")
+                or (
+                    int(entry.get("input_tokens") or 0)
+                    + int(entry.get("cache_read_tokens") or 0)
+                    + int(entry.get("cache_write_tokens") or 0)
+                    + int(entry.get("output_tokens") or 0)
+                )
+            )
+            live_cost = float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
+            b["calls"] = max(b["calls"], live_calls)
+            b["tool_calls"] = max(b["tool_calls"], live_tools)
+            b["tokens"] = max(b["tokens"], live_tok)
+            b["cost_usd"] = round(max(b["cost_usd"], live_cost), 4)
     return out
 
 
@@ -405,6 +421,23 @@ def _table_columns(conn: Any, table: str) -> set[str]:
 
 
 _OWNER_SESSION_ALIASES = frozenset({"primary", "owner", "user", "human"})
+_GENERIC_VIEWER_ALIASES = _OWNER_SESSION_ALIASES | frozenset({"all"})
+
+
+def normalize_viewer_aliases(*candidates: str) -> list[str]:
+    """Sanitize viewer / stored_session candidates, dropping empty, malformed, and generic aliases."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        s = str(cand or "").strip()
+        if not s or len(s) > 256 or any(ord(ch) < 32 for ch in s):
+            continue
+        if s.lower() in _GENERIC_VIEWER_ALIASES:
+            continue
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def _route_key_session(loop_spec_or_json: Any) -> str:
@@ -416,15 +449,15 @@ def _route_key_session(loop_spec_or_json: Any) -> str:
     if ":" not in rk:
         return ""
     tail = rk.rsplit(":", 1)[-1].strip()
-    if not tail or tail.lower() in _OWNER_SESSION_ALIASES:
+    if not tail or tail.lower() in _GENERIC_VIEWER_ALIASES:
         return ""
     return tail
 
 
 def _route_key_matches_viewer(loop_spec_or_json: Any, viewer: str) -> bool:
-    """Return True if ``loop_spec.owner_route_key`` matches ``viewer`` exactly or after ``:``."""
+    """Return True if ``loop_spec.owner_route_key`` matches ``viewer`` by exact key or parsed session tail."""
     who = (viewer or "").strip()
-    if not who:
+    if not who or who.lower() in _GENERIC_VIEWER_ALIASES:
         return False
     ls = loop_spec_or_json if isinstance(loop_spec_or_json, dict) else _json_load(loop_spec_or_json, {})
     if not isinstance(ls, dict):
@@ -432,7 +465,10 @@ def _route_key_matches_viewer(loop_spec_or_json: Any, viewer: str) -> bool:
     rk = str(ls.get("owner_route_key") or "").strip()
     if not rk:
         return False
-    return rk == who or rk.endswith(f":{who}")
+    if rk == who:
+        return True
+    tail = _route_key_session(ls)
+    return bool(tail and tail == who)
 
 
 def _scope_state_rank(state: Any) -> int:
@@ -444,24 +480,31 @@ def _scope_state_rank(state: Any) -> int:
     return 0
 
 
-def _viewer_belongs_to_root(conn: Any, root_swarm_id: str, viewer: str) -> bool:
-    if not root_swarm_id or not viewer:
+def _viewer_belongs_to_root(
+    conn: Any,
+    root_swarm_id: str,
+    viewer: str,
+    viewer_aliases: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> bool:
+    aliases = normalize_viewer_aliases(viewer, *(viewer_aliases or ()))
+    if not root_swarm_id or not aliases:
         return False
+    a_marks = ",".join("?" * len(aliases))
     row = conn.execute(
-        "SELECT 1 FROM scopes WHERE root_swarm_id=? AND owner_session=? LIMIT 1",
-        (root_swarm_id, viewer),
+        f"SELECT 1 FROM scopes WHERE root_swarm_id=? AND owner_session IN ({a_marks}) LIMIT 1",
+        (root_swarm_id, *aliases),
     ).fetchone()
     if row is not None:
         return True
     roster_cols = _table_columns(conn, "roster")
-    conds = ["r.child_session=?"]
-    params: list[Any] = [root_swarm_id, viewer]
+    conds = [f"r.child_session IN ({a_marks})"]
+    params: list[Any] = [root_swarm_id, *aliases]
     if "tip_session_id" in roster_cols:
-        conds.append("(r.tip_session_id!='' AND r.tip_session_id=?)")
-        params.append(viewer)
+        conds.append(f"(r.tip_session_id!='' AND r.tip_session_id IN ({a_marks}))")
+        params.extend(aliases)
     if "root_parent_session_id" in roster_cols:
-        conds.append("(r.root_parent_session_id!='' AND r.root_parent_session_id=?)")
-        params.append(viewer)
+        conds.append(f"(r.root_parent_session_id!='' AND r.root_parent_session_id IN ({a_marks}))")
+        params.extend(aliases)
     row = conn.execute(
         f"SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
         f"WHERE s.root_swarm_id=? AND ({' OR '.join(conds)}) LIMIT 1",
@@ -475,7 +518,7 @@ def _viewer_belongs_to_root(conn: Any, root_swarm_id: str, viewer: str) -> bool:
             "WHERE root_swarm_id=? AND loop_spec_json IS NOT NULL AND loop_spec_json != ''",
             (root_swarm_id,),
         ).fetchall():
-            if _route_key_matches_viewer(sc_row[0], viewer):
+            if any(_route_key_matches_viewer(sc_row[0], a) for a in aliases):
                 return True
     return False
 
@@ -502,89 +545,99 @@ def _resolve_root_ref(conn: Any, swarm_ref: str) -> str | None:
     return None
 
 
-def resolve_room(conn: Any, swarm_ref: str = "", viewer: str = "") -> str | None:
+def resolve_room(
+    conn: Any,
+    swarm_ref: str = "",
+    viewer: str = "",
+    viewer_aliases: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> str | None:
     """Strictly resolve the root swarm for ``viewer`` (and optional ``swarm_ref``).
 
-    NEVER falls back to the newest room when ``viewer`` is empty or unknown.
+    NEVER falls back to the newest room when ``viewer`` is empty, generic, or unknown.
     Returns ``None`` unless ``viewer`` matches a valid scope's ``owner_session``,
-    ``loop_spec.owner_route_key``, or roster ``child_session`` / ``tip_session_id``
-    / ``root_parent_session_id``. When ``swarm_ref`` is provided, ``viewer`` MUST
-    belong to that ``root_swarm_id``.
+    exact ``loop_spec.owner_route_key`` session, or roster ``child_session`` /
+    ``tip_session_id`` / ``root_parent_session_id``. When ``swarm_ref`` is provided,
+    ``viewer`` MUST belong to that ``root_swarm_id``.
     """
     ref = (swarm_ref or "").strip()
-    who = (viewer or "").strip()
-    if not who:
+    aliases = normalize_viewer_aliases(viewer, *(viewer_aliases or ()))
+    if not aliases:
         return None
 
     if ref:
         root_id = _resolve_root_ref(conn, ref)
         if not root_id:
             return None
-        return root_id if _viewer_belongs_to_root(conn, root_id, who) else None
+        return root_id if _viewer_belongs_to_root(conn, root_id, aliases[0], aliases) else None
 
     scope_cols = _table_columns(conn, "scopes")
     roster_cols = _table_columns(conn, "roster")
+    ls_rows = (
+        conn.execute(
+            "SELECT root_swarm_id, state, created_ts, loop_spec_json FROM scopes "
+            "WHERE depth=0 AND loop_spec_json IS NOT NULL AND loop_spec_json != '' "
+            "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC LIMIT 250"
+        ).fetchall()
+        if "loop_spec_json" in scope_cols
+        else []
+    )
 
-    # Root owner candidates: direct owner_session, roster.root_parent_session_id, or loop_spec.owner_route_key
-    owner_candidates: list[tuple[int, float, str]] = []
-    row = conn.execute(
-        "SELECT root_swarm_id, state, created_ts FROM scopes WHERE owner_session=? AND depth=0 "
-        "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC LIMIT 1",
-        (who,),
-    ).fetchone()
-    if row is not None:
-        owner_candidates.append((_scope_state_rank(row[1]), float(row[2] or 0.0), str(row[0])))
-
-    if "root_parent_session_id" in roster_cols:
-        rp_row = conn.execute(
-            "SELECT s.root_swarm_id, COALESCE(rs.state, s.state), COALESCE(rs.created_ts, s.created_ts) "
-            "FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-            "LEFT JOIN scopes rs ON rs.scope_id=s.root_swarm_id "
-            "WHERE r.root_parent_session_id!='' AND r.root_parent_session_id=? "
-            "ORDER BY (COALESCE(rs.state, s.state)='open') DESC, "
-            "(COALESCE(rs.state, s.state)!='closed') DESC, "
-            "COALESCE(rs.created_ts, s.created_ts) DESC, r.started_ts DESC LIMIT 1",
+    for who in aliases:
+        owner_candidates: list[tuple[int, float, str]] = []
+        row = conn.execute(
+            "SELECT root_swarm_id, state, created_ts FROM scopes WHERE owner_session=? AND depth=0 "
+            "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC LIMIT 1",
             (who,),
         ).fetchone()
-        if rp_row is not None:
-            owner_candidates.append((_scope_state_rank(rp_row[1]), float(rp_row[2] or 0.0), str(rp_row[0])))
+        if row is not None:
+            owner_candidates.append((_scope_state_rank(row[1]), float(row[2] or 0.0), str(row[0])))
 
-    if "loop_spec_json" in scope_cols:
-        for ls_row in conn.execute(
-            "SELECT root_swarm_id, state, created_ts, loop_spec_json FROM scopes "
-            "WHERE depth=0 AND loop_spec_json LIKE ? "
-            "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC",
-            (f"%{who}%",),
-        ).fetchall():
+        if "root_parent_session_id" in roster_cols:
+            rp_row = conn.execute(
+                "SELECT s.root_swarm_id, COALESCE(rs.state, s.state), COALESCE(rs.created_ts, s.created_ts) "
+                "FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                "LEFT JOIN scopes rs ON rs.scope_id=s.root_swarm_id "
+                "WHERE r.root_parent_session_id!='' AND r.root_parent_session_id=? "
+                "ORDER BY (COALESCE(rs.state, s.state)='open') DESC, "
+                "(COALESCE(rs.state, s.state)!='closed') DESC, "
+                "COALESCE(rs.created_ts, s.created_ts) DESC, r.started_ts DESC LIMIT 1",
+                (who,),
+            ).fetchone()
+            if rp_row is not None:
+                owner_candidates.append((_scope_state_rank(rp_row[1]), float(rp_row[2] or 0.0), str(rp_row[0])))
+
+        for ls_row in ls_rows:
             if _route_key_matches_viewer(ls_row[3], who):
                 owner_candidates.append((_scope_state_rank(ls_row[1]), float(ls_row[2] or 0.0), str(ls_row[0])))
                 break
 
-    if owner_candidates:
-        return max(owner_candidates, key=lambda item: (item[0], item[1]))[2]
+        if owner_candidates:
+            return max(owner_candidates, key=lambda item: (item[0], item[1]))[2]
 
-    # Roster member (prefer open scope, non-retired, newest)
-    member_conds = ["r.child_session=?"]
-    member_params: list[Any] = [who]
-    if "tip_session_id" in roster_cols:
-        member_conds.append("(r.tip_session_id!='' AND r.tip_session_id=?)")
-        member_params.append(who)
-    row = conn.execute(
-        f"SELECT s.root_swarm_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
-        f"WHERE ({' OR '.join(member_conds)}) "
-        f"ORDER BY (s.state='open') DESC, (s.state!='closed') DESC, (r.state!='retired') DESC, r.started_ts DESC LIMIT 1",
-        tuple(member_params),
-    ).fetchone()
-    if row is not None:
-        return str(row[0])
+        # Roster member (prefer open scope, non-retired, newest)
+        member_conds = ["r.child_session=?"]
+        member_params: list[Any] = [who]
+        if "tip_session_id" in roster_cols:
+            member_conds.append("(r.tip_session_id!='' AND r.tip_session_id=?)")
+            member_params.append(who)
+        row = conn.execute(
+            f"SELECT s.root_swarm_id FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+            f"WHERE ({' OR '.join(member_conds)}) "
+            f"ORDER BY (s.state='open') DESC, (s.state!='closed') DESC, (r.state!='retired') DESC, r.started_ts DESC LIMIT 1",
+            tuple(member_params),
+        ).fetchone()
+        if row is not None:
+            return str(row[0])
 
-    # Sub-scope owner
-    row = conn.execute(
-        "SELECT root_swarm_id FROM scopes WHERE owner_session=? "
-        "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC LIMIT 1",
-        (who,),
-    ).fetchone()
-    return str(row[0]) if row is not None else None
+        # Sub-scope owner
+        row = conn.execute(
+            "SELECT root_swarm_id FROM scopes WHERE owner_session=? "
+            "ORDER BY (state='open') DESC, (state!='closed') DESC, created_ts DESC LIMIT 1",
+            (who,),
+        ).fetchone()
+        if row is not None:
+            return str(row[0])
+    return None
 
 
 def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
@@ -1512,27 +1565,27 @@ def _aggregate_ws_state(
     return _summarize_ws_state(ws_steps, ws_members)[0]
 
 
-def _scope_cost_map(conn: Any, scope_rows: list[dict[str, Any]]) -> dict[str, float]:
+def _scope_cost_map(
+    conn: Any,
+    scope_rows: list[dict[str, Any]],
+    root_swarm_id: str = "",
+) -> dict[str, float]:
     """Best-effort read-only cost lookup per scope_id from live telemetry and state.db."""
     costs: dict[str, float] = {s["scope_id"]: 0.0 for s in scope_rows}
     if not scope_rows:
         return costs
 
-    for mod in _plugin_modules():
-        live_fn = getattr(mod, "get_live_telemetry", None)
-        if not callable(live_fn):
-            continue
-        try:
-            live = live_fn()
-            if isinstance(live, dict):
-                scopes_live = live.get("scopes") if isinstance(live.get("scopes"), dict) else live
-                for sid in list(costs):
-                    entry = scopes_live.get(sid)
-                    if isinstance(entry, dict):
-                        val = float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
-                        costs[sid] = max(costs[sid], val)
-        except Exception:
-            pass
+    rid = str(root_swarm_id or "").strip() or next(
+        (str(s.get("root_swarm_id") or s.get("scope_id") or "") for s in scope_rows if s.get("root_swarm_id") or s.get("scope_id")),
+        "",
+    )
+    for live in _live_telemetry_payloads(rid):
+        scopes_live = live.get("scopes") if isinstance(live.get("scopes"), dict) else live
+        for sid in list(costs):
+            entry = scopes_live.get(sid)
+            if isinstance(entry, dict):
+                val = float(entry.get("cost_usd") or entry.get("estimated_cost_usd") or entry.get("cost") or 0.0)
+                costs[sid] = max(costs[sid], val)
 
     state_path = _state_db_path()
     if not state_path.exists():
@@ -1614,23 +1667,17 @@ def _step_to_overview_state(step: dict[str, Any], has_evidence: bool = False) ->
     return "queued"
 
 
-def _scrub_sealed_reviewer_text(
-    text: str,
-    raw_sess: str,
-    raw_name: str,
-    extra_handles: tuple[str, ...] = (),
-) -> str:
-    """Scrub @handle and session tokens belonging to a blinded reviewer."""
+def _scrub_sealed_reviewer_text(text: str, handles: set[str], session_ids: set[str]) -> str:
+    """Scrub @handle, bare reviewer_name, and session/tip IDs belonging to a blinded reviewer."""
     s = str(text or "")
     if not s:
         return s
-    for handle in (raw_name, *extra_handles):
-        h = str(handle or "").strip().lstrip("@")
-        if h:
-            s = re.sub(rf"@{re.escape(h)}(?![A-Za-z0-9_.-])", "@blinded", s, flags=re.IGNORECASE)
-    sess = str(raw_sess or "").strip()
-    if len(sess) >= 4:
-        s = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(sess)}(?![A-Za-z0-9_.-])", "blinded", s)
+    for raw_h in sorted((h.strip().lstrip("@") for h in handles if h and h.strip().lstrip("@")), key=len, reverse=True):
+        s = re.sub(rf"@{re.escape(raw_h)}(?![A-Za-z0-9_.-])", "[blinded]", s, flags=re.IGNORECASE)
+        if len(raw_h) >= 3:
+            s = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(raw_h)}(?![A-Za-z0-9_.-])", "[blinded]", s, flags=re.IGNORECASE)
+    for raw_sid in sorted((sid.strip() for sid in session_ids if sid and len(sid.strip()) >= 3), key=len, reverse=True):
+        s = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(raw_sid)}(?![A-Za-z0-9_.-])", "[blinded]", s)
     return s
 
 
@@ -1641,6 +1688,8 @@ def _redact_sealed_review_data(
     is_sealed: bool,
     viewer_aliases: set[str],
     review_author_session: str = "",
+    session_aliases_map: dict[str, set[str]] | None = None,
+    session_handles_map: dict[str, set[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Enforce sealed-bid blinding on review votes and change requests while open."""
     if not is_sealed:
@@ -1648,10 +1697,16 @@ def _redact_sealed_review_data(
             [dict(v) for v in raw_votes if isinstance(v, dict)],
             [dict(c) for c in raw_crs if isinstance(c, dict)],
         )
+    s_map = session_aliases_map or {}
+    h_map = session_handles_map or {}
     visible_votes = [
         dict(v)
         for v in raw_votes
-        if isinstance(v, dict) and str(v.get("reviewer_session") or "") in viewer_aliases
+        if isinstance(v, dict)
+        and (
+            str(v.get("reviewer_session") or "") in viewer_aliases
+            or bool(s_map.get(str(v.get("reviewer_session") or "").strip(), set()) & viewer_aliases)
+        )
     ]
     visible_crs: list[dict[str, Any]] = []
     for c in raw_crs:
@@ -1659,47 +1714,58 @@ def _redact_sealed_review_data(
             continue
         cc = dict(c)
         cr_sess = str(cc.get("reviewer_session") or "").strip()
-        if cr_sess and cr_sess in viewer_aliases:
+        cr_aliases = set(s_map.get(cr_sess, set()))
+        if cr_sess:
+            cr_aliases.add(cr_sess)
+        if cr_sess and (cr_sess in viewer_aliases or bool(cr_aliases & viewer_aliases)):
             visible_crs.append(cc)
             continue
         raw_name = str(cc.get("reviewer_name") or "").strip()
-        extra_h = tuple(
-            str(cc.get(k) or "").strip()
-            for k in ("reviewer_label", "reviewer", "author_name", "author_label", "by")
-            if cc.get(k)
-        )
+        handles: set[str] = {raw_name} if raw_name else set()
+        handles.update(h_map.get(cr_sess, set()))
+        sessions: set[str] = set(cr_aliases)
+        for nk in ("reviewer_label", "reviewer", "author_name", "author_label", "by"):
+            if cc.get(nk):
+                handles.add(str(cc[nk]))
+        if cc.get("author_session"):
+            sessions.add(str(cc["author_session"]))
         cc["reviewer_session"] = ""
         cc["reviewer_name"] = "blinded"
-        for sk in ("author_session",):
-            if sk in cc:
-                cc[sk] = ""
+        if "author_session" in cc:
+            cc["author_session"] = ""
         for nk in ("reviewer_label", "reviewer", "author_name", "author_label", "by"):
             if nk in cc:
                 cc[nk] = "blinded"
         if "resolved_by" in cc:
             rb = str(cc.get("resolved_by") or "").strip()
-            cc["resolved_by"] = rb if (rb and rb == review_author_session and rb != cr_sess) else ""
+            cc["resolved_by"] = rb if (rb and rb == review_author_session and rb not in sessions) else ""
         for tf in ("summary", "resolution"):
             if tf in cc and isinstance(cc[tf], str):
-                cc[tf] = _scrub_sealed_reviewer_text(cc[tf], cr_sess, raw_name, extra_h)
+                cc[tf] = _scrub_sealed_reviewer_text(cc[tf], handles, sessions)
+        if isinstance(cc.get("anchor"), dict):
+            cc["anchor"] = {
+                ak: (_scrub_sealed_reviewer_text(av, handles, sessions) if isinstance(av, str) else av)
+                for ak, av in cc["anchor"].items()
+            }
         raw_findings = cc.get("findings")
         if isinstance(raw_findings, list):
             clean_findings: list[Any] = []
             for f in raw_findings:
                 if isinstance(f, str):
-                    clean_findings.append(_scrub_sealed_reviewer_text(f, cr_sess, raw_name, extra_h))
+                    clean_findings.append(_scrub_sealed_reviewer_text(f, handles, sessions))
                 elif isinstance(f, dict):
                     fd = dict(f)
-                    if "reviewer_session" in fd and str(fd.get("reviewer_session") or "").strip() not in viewer_aliases:
+                    fd_sess = str(fd.get("reviewer_session") or "").strip()
+                    if "reviewer_session" in fd and (not fd_sess or fd_sess not in viewer_aliases):
                         fd["reviewer_session"] = ""
                         if "reviewer_name" in fd:
                             fd["reviewer_name"] = "blinded"
-                    for tf in ("summary", "text", "note", "body", "message"):
-                        if tf in fd and isinstance(fd[tf], str):
-                            fd[tf] = _scrub_sealed_reviewer_text(fd[tf], cr_sess, raw_name, extra_h)
                     for nk in ("author", "author_name", "reviewer_label", "reviewer"):
                         if nk in fd:
                             fd[nk] = "blinded"
+                    for tf in ("summary", "text", "note", "body", "message", "target", "resolution"):
+                        if tf in fd and isinstance(fd[tf], str):
+                            fd[tf] = _scrub_sealed_reviewer_text(fd[tf], handles, sessions)
                     clean_findings.append(fd)
                 else:
                     clean_findings.append(f)
@@ -1760,6 +1826,7 @@ def state_payload(
     feed_limit: int = BOARD_PAGE_LIMIT,
     board_before: int = 0,
     board_limit: int = 0,
+    viewer_aliases: tuple[str, ...] | list[str] | set[str] | None = None,
 ) -> dict:
     """Everything the v7.0 board renders for ``root_swarm_id`` and ``active_scope``."""
     now = time.time()
@@ -1848,7 +1915,7 @@ def state_payload(
                 root_scope = d
     assert root_scope is not None
 
-    scope_costs = _scope_cost_map(conn, raw_scopes)
+    scope_costs = _scope_cost_map(conn, raw_scopes, root_swarm_id=root_swarm_id)
 
     # Recursive cost helper per scope subtree
     children_by_parent: dict[str, list[str]] = {}
@@ -2175,7 +2242,11 @@ def state_payload(
     bseq_by_id, board_head_seq = _board_seq_map_for_root(conn, all_scope_ids, msg_cols)
     live_rev, raw_live_activity = _live_activity_snapshot()
     live_streams = _live_stream_snapshots(model_query_sessions)
-    session_tele = _session_telemetry_map(model_query_sessions | ({root_owner} if root_owner else set()), tip_to_canonical)
+    session_tele = _session_telemetry_map(
+        model_query_sessions | ({root_owner} if root_owner else set()),
+        tip_to_canonical,
+        root_swarm_id=root_swarm_id,
+    )
 
     # Pre-fetch latest message per sender across target_scope_ids for member previews & last_seq
     last_msg_by_sender: dict[str, tuple[int, str]] = {}
@@ -3942,20 +4013,27 @@ def state_payload(
     bb_reviews: list[dict[str, Any]] = []
     if "reviews" in existing_tables:
         eff_viewer_rev = (viewer or "").strip() or root_owner
-        viewer_rev_aliases: set[str] = set()
-        if eff_viewer_rev:
-            viewer_rev_aliases.add(eff_viewer_rev)
-            canon_v = tip_to_canonical.get(eff_viewer_rev, "")
+        rev_candidates = normalize_viewer_aliases(eff_viewer_rev, *(viewer_aliases or ()))
+        viewer_rev_aliases: set[str] = set(rev_candidates)
+        roster_aliases_map: dict[str, set[str]] = {}
+        roster_handles_map: dict[str, set[str]] = {}
+        for rr_m in all_roster_rows:
+            cs_r = str(rr_m["child_session"] or "").strip()
+            tip_r = str(rr_m["tip_session_id"] or "").strip()
+            sub_r = str(rr_m["subagent_id"] or "").strip() if "subagent_id" in roster_cols else ""
+            rn_r = str(rr_m["role_name"] or "").strip()
+            alias_grp = {x for x in (cs_r, tip_r, sub_r) if x}
+            for x in alias_grp:
+                roster_aliases_map.setdefault(x, set()).update(alias_grp)
+                if rn_r:
+                    roster_handles_map.setdefault(x, set()).add(rn_r)
+            if any(cand in alias_grp for cand in rev_candidates):
+                viewer_rev_aliases.update(alias_grp)
+        for cand_v in list(viewer_rev_aliases):
+            canon_v = tip_to_canonical.get(cand_v, "")
             if canon_v:
                 viewer_rev_aliases.add(canon_v)
-            for rr_m in all_roster_rows:
-                cs_r = str(rr_m["child_session"] or "").strip()
-                tip_r = str(rr_m["tip_session_id"] or "").strip()
-                if eff_viewer_rev in (cs_r, tip_r) or (canon_v and cs_r == canon_v):
-                    if cs_r:
-                        viewer_rev_aliases.add(cs_r)
-                    if tip_r:
-                        viewer_rev_aliases.add(tip_r)
+                viewer_rev_aliases.update(roster_aliases_map.get(canon_v, set()))
         for rr_v in conn.execute(
             f"SELECT id, scope_id, artifact_ref, author_session, author_name, rubric_json, reviewers_json, "
             f"quorum_json, blind, round, max_rounds, state, votes_json, crs_json, created_ts, updated_ts "
@@ -3982,6 +4060,8 @@ def state_payload(
                 is_sealed=is_sealed,
                 viewer_aliases=viewer_rev_aliases,
                 review_author_session=au_sess,
+                session_aliases_map=roster_aliases_map,
+                session_handles_map=roster_handles_map,
             )
             bb_reviews.append(
                 {
@@ -4139,15 +4219,16 @@ def state_payload(
 
     # Viewer identity & unread
     eff_viewer = (viewer or "").strip() or root_owner
-    is_primary = bool(eff_viewer and eff_viewer in root_owner_aliases)
+    eff_viewer_aliases = set(normalize_viewer_aliases(eff_viewer, *(viewer_aliases or ())))
+    is_primary = bool(eff_viewer_aliases & root_owner_aliases) or (bool(eff_viewer) and eff_viewer in root_owner_aliases)
     viewer_role = "primary" if is_primary else "child"
     for m in members:
-        if m["session"] == eff_viewer:
+        if m["session"] == eff_viewer or m["session"] in eff_viewer_aliases:
             viewer_role = m["role"]
             break
-    if viewer_role == "child" and eff_viewer == active_row.get("owner_session"):
+    if viewer_role == "child" and (eff_viewer == active_row.get("owner_session") or active_row.get("owner_session") in eff_viewer_aliases):
         viewer_role = "coordinator" if int(active_row.get("depth") or 0) > 0 else "primary"
-    viewer_self_ids = sorted(x for x in (({eff_viewer} | root_owner_aliases) if is_primary else {eff_viewer}) if x) or [""]
+    viewer_self_ids = sorted(x for x in ((eff_viewer_aliases | {eff_viewer} | root_owner_aliases) if is_primary else (eff_viewer_aliases | {eff_viewer})) if x) or [""]
     viewer_last_read = max((cursor_max_by_session.get(k, 0) for k in viewer_self_ids), default=0)
     self_marks = ",".join("?" * len(viewer_self_ids))
     viewer_unread = int(
@@ -4921,13 +5002,16 @@ def payload_for(
     owner: bool = False,
     board_before: int = 0,
     board_limit: int = BOARD_PAGE_LIMIT,
+    stored_session: str = "",
+    viewer_aliases: tuple[str, ...] | list[str] | set[str] | None = None,
 ) -> tuple[dict, bool]:
     """``(payload, refused)`` for one read — strictly scoped to ``viewer``."""
     del owner  # ownership/membership is enforced directly by resolve_room
-    who = (viewer or "").strip()
-    if not who:
+    aliases = normalize_viewer_aliases(viewer, stored_session, *(viewer_aliases or ()))
+    if not aliases:
         return no_room(""), False
-    room = resolve_room(conn, swarm_ref=swarm_ref, viewer=who)
+    who = aliases[0]
+    room = resolve_room(conn, swarm_ref=swarm_ref, viewer=who, viewer_aliases=aliases)
     if not room:
         return no_room(who), False
     return state_payload(
@@ -4937,4 +5021,5 @@ def payload_for(
         scope_id=(scope_id or "").strip(),
         board_before=int(board_before or 0),
         board_limit=int(board_limit or BOARD_PAGE_LIMIT),
+        viewer_aliases=aliases,
     ), False

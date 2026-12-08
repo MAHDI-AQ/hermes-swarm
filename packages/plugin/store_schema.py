@@ -1,10 +1,41 @@
-"""Swarm bus SQLite schema (7 tables, 0 views, 0 counters) and lossless v6/v7->v10 migration."""
+"""Swarm bus SQLite schema (10 tables, 0 views, 0 counters) and zero-payload lineage router schema."""
 from __future__ import annotations
 
 import json, os, sqlite3, time
 from typing import Any
 
 SCHEMA_VERSION = 7
+LINEAGE_SCHEMA_VERSION = 1
+LINEAGE_TABLES = ("session_routes", "active_roots", "scope_routes")
+LINEAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS session_routes (
+        session_id TEXT PRIMARY KEY,
+        tip_session_id TEXT NOT NULL DEFAULT '',
+        root_owner_session TEXT NOT NULL,
+        root_swarm_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        db_relpath TEXT NOT NULL,
+        updated_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_sr_tip ON session_routes(tip_session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sr_owner ON session_routes(root_owner_session, updated_ts DESC)",
+    """CREATE TABLE IF NOT EXISTS active_roots (
+        root_owner_session TEXT PRIMARY KEY,
+        root_swarm_id TEXT NOT NULL,
+        db_relpath TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open',
+        updated_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_ar_state ON active_roots(state, updated_ts DESC)",
+    """CREATE TABLE IF NOT EXISTS scope_routes (
+        scope_id TEXT PRIMARY KEY,
+        root_owner_session TEXT NOT NULL,
+        root_swarm_id TEXT NOT NULL,
+        db_relpath TEXT NOT NULL,
+        updated_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_scr_owner ON scope_routes(root_owner_session, updated_ts DESC)",
+)
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS scopes (
         scope_id TEXT PRIMARY KEY, root_swarm_id TEXT NOT NULL, parent_scope_id TEXT,
@@ -466,6 +497,23 @@ def ensure_v11_columns(conn: sqlite3.Connection) -> None:
             if col not in existing:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
     ensure_v12_schema(conn)
+
+
+def ensure_lineage_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently initialize zero-payload session_lineage.db routing tables under BEGIN IMMEDIATE."""
+    need_tx = not conn.in_transaction
+    if need_tx:
+        _begin_immediate(conn)
+    try:
+        for stmt in LINEAGE_SCHEMA_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute(f"PRAGMA user_version = {LINEAGE_SCHEMA_VERSION}")
+        if need_tx:
+            conn.commit()
+    except Exception:
+        if need_tx and conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def ensure_v12_schema(conn: sqlite3.Connection) -> None:
