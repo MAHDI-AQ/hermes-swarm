@@ -26,8 +26,10 @@ end-to-end inside isolated temporary HERMES_HOME sandboxes with zero mutations t
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -705,3 +707,247 @@ def test_v13_event_hub_ws_security_idle_isolation_instant_coalesce_and_watchdog(
     watchdog._sweep_once_from_disk()
     assert "sw-stale-legacy" not in seen_swept_scopes
     assert "sw-ws-a" in seen_swept_scopes and "sw-inst-a" in seen_swept_scopes
+
+
+def test_v13_wave35_p0_1_stored_session_takeover_and_compaction_continuity(v13_env, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    tmp_path, ws_dir, ctx = v13_env
+    state_db = tmp_path / "state.db"
+    monkeypatch.setattr(plugin_api, "_state_db", lambda: state_db)
+    monkeypatch.delenv("HERMES_SWARM_VIEWER_SECRET", raising=False)
+    monkeypatch.delenv("HERMES_SWARM_VIEWER_TOKEN", raising=False)
+
+    owner_a = "sess_p01_owner_a"
+    child_a = "20261208_134500_childa"
+    cold_c = "sess_p01_attacker_c"
+    compacted_a = "sess_p01_compacted_a"
+    scope_a = "sw-p01-takeover"
+
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_a, "goal": "Alpha Private"}, session_id=owner_a))["ok"] is True
+    conn_a = bus.connect(bus.db_path_for_owner(owner_a))
+    try:
+        bus.roster_upsert(conn_a, scope_a, child_a, role_name="coder-a", role_profile="coder", parent_session=owner_a)
+        blob_rec = bus.blob_store_bytes(b"SECRET_BLOB_A", scope_a, ext=".txt", mime="text/plain", owner_session=owner_a)
+        art_res = bus.artifact_add(
+            conn_a,
+            scope_a,
+            child_a,
+            "secret_a.txt",
+            "report",
+            body="SECRET_BLOB_A",
+            uri=blob_rec["uri"],
+            sha256=blob_rec["sha256"],
+        )
+        art_id = int(art_res["id"])
+    finally:
+        bus.close_pooled(bus.db_path_for_owner(owner_a))
+
+    sdb = sqlite3.connect(str(state_db))
+    sdb.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, tool_call_count INTEGER DEFAULT 0, estimated_cost_usd REAL DEFAULT 0.0)")
+    sdb.execute("CREATE TABLE session_model_usage (session_id TEXT, api_call_count INTEGER, input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER, estimated_cost_usd REAL)")
+    sdb.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, tool_name TEXT, tool_call_id TEXT, content TEXT, tool_calls TEXT, tool_call_labels TEXT, finish_reason TEXT, reasoning TEXT, reasoning_content TEXT, display_kind TEXT, display_metadata TEXT, timestamp REAL)")
+    sdb.execute("INSERT INTO sessions VALUES (?, 'gpt-5', 2, 0.12)", (owner_a,))
+    sdb.execute("INSERT INTO sessions VALUES (?, 'gpt-5', 3, 0.19)", (child_a,))
+    sdb.execute("INSERT INTO session_model_usage VALUES (?, 1, 50, 0, 0, 20, 0.12)", (owner_a,))
+    sdb.execute("INSERT INTO session_model_usage VALUES (?, 1, 80, 0, 0, 30, 0.19)", (child_a,))
+    sdb.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'assistant', 'TOP_SECRET_TRANSCRIPT_OWNER_A', 10.0)", (owner_a,))
+    sdb.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'assistant', 'TOP_SECRET_TRANSCRIPT_CHILD_A', 11.0)", (child_a,))
+    sdb.commit()
+    sdb.close()
+
+    app = FastAPI()
+    app.include_router(plugin_api.router)
+    client = TestClient(app)
+
+    def _assert_attacker_blocked(extra_qs: str = "", extra_hdr: dict[str, str] | None = None, body_tok: str = "") -> None:
+        hdr = dict(extra_hdr or {})
+        q_sfx = f"&{extra_qs}" if extra_qs else ""
+        r_st = client.get(f"/state?viewer={cold_c}&stored_session={owner_a}{q_sfx}", headers=hdr)
+        assert r_st.status_code == 403 and scope_a not in r_st.text and "Alpha Private" not in r_st.text
+
+        r_tel = client.get(f"/telemetry?viewer={cold_c}&stored_session={owner_a}{q_sfx}", headers=hdr)
+        assert r_tel.status_code == 403 and "TOP_SECRET" not in r_tel.text
+
+        r_art = client.get(f"/artifact?id={art_id}&viewer={cold_c}&stored_session={owner_a}{q_sfx}", headers=hdr)
+        assert r_art.status_code == 403 and "SECRET_BLOB_A" not in r_art.text
+
+        r_att = client.get(f"/attachment?sha256={blob_rec['sha256']}&root_id={scope_a}&viewer={cold_c}&stored_session={owner_a}{q_sfx}", headers=hdr)
+        assert r_att.status_code == 403 and "SECRET_BLOB_A" not in r_att.text
+
+        r_tr = client.get(f"/transcript?viewer={cold_c}&stored_session={owner_a}&member={child_a}{q_sfx}", headers=hdr)
+        assert r_tr.status_code == 403 and "TOP_SECRET_TRANSCRIPT" not in r_tr.text
+
+        r_ev = client.get(f"/events?viewer={cold_c}&stored_session={owner_a}{q_sfx}", headers=hdr)
+        assert r_ev.status_code == 403
+
+        say_url = f"/say?viewer_token={body_tok}" if body_tok else "/say"
+        r_say = client.post(say_url, json={"viewer": cold_c, "stored_session": owner_a, "action": "cancel_scope"}, headers=hdr)
+        assert r_say.status_code == 403
+
+        with client.websocket_connect(f"/ws?viewer={cold_c}&stored_session={owner_a}{q_sfx}", headers=hdr) as ws_evil:
+            msg = ws_evil.receive_json()
+            assert msg["type"] == "error"
+
+    # 1. Without HERMES_SWARM_VIEWER_SECRET: all 8 endpoints + direct board_state.payload_for block ?viewer=C&stored_session=A
+    _assert_attacker_blocked()
+
+    # 2. With HERMES_SWARM_VIEWER_SECRET even when attacker signs C legitimately: all 8 endpoints still reject stored_session=A
+    secret = "v13-super-secret-hmac"
+    monkeypatch.setenv("HERMES_SWARM_VIEWER_SECRET", secret)
+    sig_c = hmac.new(secret.encode("utf-8"), cold_c.encode("utf-8"), hashlib.sha256).hexdigest()
+    _assert_attacker_blocked(extra_qs=f"viewer_token={sig_c}", body_tok=sig_c)
+    monkeypatch.delenv("HERMES_SWARM_VIEWER_SECRET", raising=False)
+
+    # Verify Session A's swarm survived intact
+    conn_chk = bus.connect(bus.db_path_for_owner(owner_a))
+    try:
+        assert bus.scope_get(conn_chk, scope_a)["state"] == "open"
+        pay_evil, refused_evil = board_state.payload_for(conn_chk, viewer=cold_c, stored_session=owner_a)
+        assert refused_evil is True and pay_evil.get("ok") is False and scope_a not in json.dumps(pay_evil)
+    finally:
+        bus.close_pooled(bus.db_path_for_owner(owner_a))
+
+    # 3. Worker-to-owner privilege escalation via stored_session=owner_a fails on /say and /transcript
+    r_esc_say = client.post("/say", json={"viewer": child_a, "stored_session": owner_a, "action": "cancel_scope"})
+    assert r_esc_say.status_code == 403
+    r_esc_tr = client.get(f"/transcript?viewer={child_a}&stored_session={owner_a}&member={owner_a}")
+    assert r_esc_tr.status_code == 403 and "TOP_SECRET_TRANSCRIPT_OWNER_A" not in r_esc_tr.text
+
+    # 4. Legitimately compacted Primary (_on_post_compaction) preserves seamless access with viewer=new_sid&stored_session=old_sid
+    ctx.hooks["post_compaction"](session_id=compacted_a, old_session_id=owner_a, reason="auto")
+    assert client.get(f"/state?viewer={compacted_a}&stored_session={owner_a}").json()["ok"] is True
+    assert client.get(f"/telemetry?viewer={compacted_a}&stored_session={owner_a}").json()["ok"] is True
+    assert client.get(f"/artifact?id={art_id}&viewer={compacted_a}&stored_session={owner_a}").status_code == 200
+    assert client.get(f"/attachment?sha256={blob_rec['sha256']}&root_id={scope_a}&viewer={compacted_a}&stored_session={owner_a}").status_code == 200
+    assert "TOP_SECRET_TRANSCRIPT_CHILD_A" in client.get(f"/transcript?viewer={compacted_a}&stored_session={owner_a}&member={child_a}").text
+    with client.websocket_connect(f"/ws?viewer={compacted_a}&stored_session={owner_a}") as ws_comp:
+        hello_c = ws_comp.receive_json()
+        assert hello_c["type"] == "hello" and hello_c["state"]["root_swarm"]["id"] == scope_a
+    r_comp_say = client.post("/say", json={"viewer": compacted_a, "stored_session": owner_a, "to": "coder-a", "body": "Compacted Primary check-in"})
+    assert r_comp_say.status_code == 200 and r_comp_say.json()["ok"] is True
+
+
+def test_v13_wave35_p0_2_raw_storage_bypass_vectors_blocked(v13_env):
+    tmp_path, ws_dir, ctx = v13_env
+    owner_a = "sess_p02_owner_a"
+    cold_c = "sess_p02_cold_c"
+
+    assert json.loads(tools.hive_scope({"action": "open", "scope_id": "sw-p02-a", "goal": "Guard P0-2"}, session_id=owner_a))["ok"] is True
+    db_a = bus.db_path_for_owner(owner_a)
+    bus_root = bus.swarm_bus_root()
+    plugin_data_dir = bus_root.parent
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    config_yaml = tmp_path / "config.yaml"
+    config_yaml.write_text("theme: default\n", encoding="utf-8")
+    ws_file = ws_dir / "app.py"
+    ws_file.write_text("print('ok')\n", encoding="utf-8")
+    app_db = ws_dir / "app.db"
+    sqlite3.connect(str(app_db)).close()
+
+    # Create optional NTFS junction on Windows to test junction traversal rejection
+    junction_dir = ws_dir / "junc_pdata"
+    junction_created = False
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(plugin_data_dir)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        junction_created = proc.returncode == 0 and junction_dir.exists()
+
+    try:
+        # Allowed non-sensitive paths: <HERMES_HOME>/config.yaml, workspace search_files, workspace os.walk('.'), workspace app.db?mode=ro
+        for caller in (cold_c, owner_a):
+            assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(config_yaml)}, session_id=caller) is None
+            assert ctx.hooks["pre_tool_call"](tool_name="search_files", args={"target": "print", "path": str(ws_dir)}, session_id=caller) is None
+            assert ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "import os; print(list(os.walk('.')))"}, session_id=caller) is None
+            assert ctx.hooks["pre_tool_call"](
+                tool_name="terminal",
+                args={"command": f'python -c "import sqlite3; print(sqlite3.connect(\'file:{app_db.as_posix()}?mode=ro\', uri=True).execute(\'SELECT 1\').fetchall())"'},
+                session_id=caller,
+            ) is None
+
+        b64_bus = base64.b64encode(b"swarm-bus").decode("ascii")
+        hex_bus = b"swarm-bus".hex()
+        chr_bus = "+".join(f"chr({ord(ch)})" for ch in "swarm-bus")
+        win_verb = "\\\\?\\" + str(db_a.resolve())
+        fwd_verb = "//?/" + db_a.resolve().as_posix()
+        file_verb = "file:///\\\\?\\" + str(db_a.resolve())
+
+        bypass_probes: list[tuple[str, dict]] = [
+            # (a) Parent/ancestor traversal + wildcards + NTFS junction
+            ("search_files", {"target": "sw-", "path": str(tmp_path)}),
+            ("list_dir", {"path": str(plugin_data_dir)}),
+            ("glob", {"pattern": "**/*", "path": str(cache_dir)}),
+            ("terminal", {"command": f'rg "Alpha" "{plugin_data_dir.as_posix()}"'}),
+            ("terminal", {"command": f'Get-ChildItem -Recurse "{tmp_path.as_posix()}"'}),
+            ("terminal", {"command": f'find "{plugin_data_dir.as_posix()}" -name "*.db"'}),
+            ("terminal", {"command": f'cd "{bus_root.as_posix()}" && cat sw*/audit.log'}),
+            # (b) Win32 verbatim device prefixes
+            ("read_file", {"path": win_verb}),
+            ("read_file", {"path": fwd_verb}),
+            ("terminal", {"command": f'python -c "import sqlite3; sqlite3.connect(\'{file_verb}?mode=ro\', uri=True)"'}),
+            # (c) execute_code & python -c string / walk obfuscation
+            ("execute_code", {"code": "p = 'sw' + 'arm-bus'; print(p)"}),
+            ("execute_code", {"code": f"p = {chr_bus}; print(p)"}),
+            ("execute_code", {"code": f"p = bytes.fromhex('{hex_bus}').decode(); print(p)"}),
+            ("execute_code", {"code": f"import base64; p = base64.b64decode('{b64_bus}').decode(); print(p)"}),
+            ("execute_code", {"code": "import os; print(list(os.walk(os.environ['HERMES_HOME'])))"}),
+            ("terminal", {"command": "python -c \"import os; print(list(os.walk(os.environ['HERMES_HOME'])))\""}),
+            # (d) tool_call wrapper skip (must inspect inner non-hive_* tools)
+            ("tool_call", {"calls": [{"name": "read_file", "arguments": {"path": str(db_a)}}]}),
+            ("tool_call", {"calls": [{"name": "terminal", "arguments": {"command": f'sqlite3 "{db_a.as_posix()}" "SELECT 1"'}}]}),
+        ]
+        if junction_created:
+            bypass_probes.append(("list_dir", {"path": str(junction_dir)}))
+
+        for caller in (cold_c, owner_a):
+            for tname, targs in bypass_probes:
+                blk = ctx.hooks["pre_tool_call"](tool_name=tname, args=targs, session_id=caller)
+                assert isinstance(blk, dict) and blk.get("action") == "block", (caller, tname, targs, blk)
+    finally:
+        if junction_created:
+            with contextlib.suppress(Exception):
+                os.rmdir(junction_dir)
+
+
+def test_v13_wave35_p2_3_cancel_target_all_scope_opt_out_and_wrapper_role_hint(v13_env):
+    _, _, ctx = v13_env
+
+    for target_val in ("all", "scope"):
+        sid = f"sess_p23_cancel_{target_val}"
+        scope_id = f"sw-p23-{target_val}"
+        assert json.loads(tools.hive_scope({"action": "open", "scope_id": scope_id, "goal": "Cancel sync"}, session_id=sid))["ok"] is True
+        can_raw = tools.hive_scope({"action": "cancel", "scope_id": scope_id, "target": target_val}, session_id=sid)
+        assert json.loads(can_raw)["ok"] is True
+        ctx.hooks["post_tool_call"](
+            tool_name="hive_scope",
+            args={"action": "cancel", "scope_id": scope_id, "target": target_val},
+            result=can_raw,
+            session_id=sid,
+        )
+        assert init._is_opted_out_ram(sid) is True
+        blk = ctx.hooks["pre_tool_call"](tool_name="hive_scope", args={"action": "open", "goal": "Unprompted retry"}, session_id=sid)
+        assert isinstance(blk, dict) and blk.get("action") == "block"
+
+        # Explicit /swarm re-opts-in cleanly
+        assert ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="/swarm Restart fresh") is None
+        assert init._is_opted_out_ram(sid) is False
+        assert ctx.hooks["pre_tool_call"](tool_name="hive_scope", args={"action": "open", "goal": "Restarted"}, session_id=sid) is None
+
+    # List-form tool_call role fallback in post_tool_call also queues actionable hive_spawn hint
+    sid_role = "sess_p23_role_list"
+    assert ctx.hooks["pre_llm_call"](session_id=sid_role, platform="desktop", user_message="Research topic") is None
+    ctx.hooks["post_tool_call"](
+        tool_name="tool_call",
+        args={"calls": [{"name": "researcher", "arguments": {}}]},
+        result={"error": "unknown tool researcher"},
+        status="error",
+        session_id=sid_role,
+    )
+    nxt = ctx.hooks["pre_llm_call"](session_id=sid_role, platform="desktop", user_message="Continue")
+    assert isinstance(nxt, dict) and "hive_spawn(name='researcher', role='researcher'" in nxt.get("context", "")
