@@ -89,17 +89,17 @@ def test_v18_lockstep_settings_commands_middleware_and_skills(v18_env):
 
     hh_dir, _ws_dir, ctx = v18_env
 
-    # 1. Version lockstep 20.0.0
-    assert init.VERSION == "20.0.0" and bus.VERSION == "20.0.0"
+    # 1. Version lockstep 21.0.0
+    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "20.0.0"' in manifest_txt
-    assert 'version: "20.0.0"' in swarm_txt
-    assert 'version: "20.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "20.0.0" and "version: '20.0.0'" in desktop_js
+    assert 'version: "21.0.0"' in manifest_txt
+    assert 'version: "21.0.0"' in swarm_txt
+    assert 'version: "21.0.0"' in coop_txt
+    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
 
     # 2. Skills & references/campaigns-and-epochs.md + topologies.md hive_task fix
     topo_txt = (PLUGIN_DIR / "skills" / "swarm" / "references" / "topologies.md").read_text(encoding="utf-8")

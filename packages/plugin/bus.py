@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "20.0.0"
+version = VERSION = "21.0.0"
 ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_v18_schema, ensure_v19_schema, ensure_v20_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
     _schema.ensure_v12_schema, _schema.ensure_v18_schema, _schema.ensure_v19_schema, _schema.ensure_v20_schema, _schema.ensure_lineage_schema,
@@ -2242,7 +2242,7 @@ def step_create(conn: sqlite3.Connection, scope_id: str, name: str = "", *, role
                 kind: str = "lane", max_attempts: int | None = None, depends_on: list[int] | dict[str, Any] | None = None,
                 work_packet: Any = None, requires_verdict: bool | int = 0, evidence_cmd: str = "",
                 git_base_sha: str = "", lane_key: str | None = None, race_group: str = "",
-                edges: Any = None, subscribe_facts: Any = None) -> int:
+                edges: Any = None, subscribe_facts: Any = None, backlog_item_id: int | None = None) -> int:
     resolved_max = (
         max(1, int(max_attempts))
         if max_attempts is not None
@@ -2252,6 +2252,12 @@ def step_create(conn: sqlite3.Connection, scope_id: str, name: str = "", *, role
     edges_json = _to_json(list(edges) if isinstance(edges, (list, tuple)) else (edges or []), "[]")
     subs_list = [str(x).strip().lower() for x in (subscribe_facts or []) if str(x or "").strip()] if isinstance(subscribe_facts, (list, tuple, set)) else []
     subs_json = json.dumps(list(dict.fromkeys(subs_list)), ensure_ascii=False)
+    eff_wp = dict(work_packet) if isinstance(work_packet, dict) else (_parse_meta(work_packet) if isinstance(work_packet, str) and work_packet.strip().startswith("{") else {})
+    if backlog_item_id is not None and int(backlog_item_id) > 0:
+        eff_wp["backlog_item_id"] = int(backlog_item_id)
+    elif work_packet is None:
+        eff_wp = None
+    wp_json = _to_json(eff_wp if eff_wp is not None else work_packet, "{}")
     def _op() -> int:
         if scope_get(conn, scope_id) is None:
             raise ValueError(f"no such scope {scope_id!r}")
@@ -2260,7 +2266,7 @@ def step_create(conn: sqlite3.Connection, scope_id: str, name: str = "", *, role
             " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key, race_group, edges_json, subscribe_facts_json)"
             " VALUES(?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (scope_id, (name or "").strip()[:128], (role_profile or "coder").strip().lower(), (kind or "lane").strip().lower(),
-             resolved_max, deps_json, _to_json(work_packet, "{}"), 1 if requires_verdict else 0,
+             resolved_max, deps_json, wp_json, 1 if requires_verdict else 0,
              (evidence_cmd or "").strip(), (git_base_sha or "").strip(), lane_key, (race_group or "").strip()[:128],
              edges_json, subs_json))
         return int(cur.lastrowid or 0)
@@ -6758,6 +6764,29 @@ def campaign_for_scope(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any
     return _format_campaign(row) if row is not None else None
 
 
+def campaign_pending_summary(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """Return {campaign_id, current_epoch, pending_backlog_count, next_action} for scope_id."""
+    camp = campaign_for_scope(conn, scope_id)
+    if camp is None:
+        return {"campaign_id": "", "current_epoch": 0, "pending_backlog_count": 0, "next_action": ""}
+    cid = str(camp["campaign_id"])
+    cur_ep = int(camp.get("current_epoch") or 0)
+    max_ep = int(camp.get("max_epochs") or 0)
+    cnt_row = conn.execute(
+        "SELECT COUNT(*) AS n FROM backlog_items WHERE campaign_id=? AND status='pending'",
+        (cid,),
+    ).fetchone()
+    pending_cnt = int(cnt_row["n"] or 0) if cnt_row is not None else 0
+    can_advance = str(camp.get("state") or "") == "active" and (max_ep <= 0 or cur_ep < max_ep)
+    next_act = "hive_scope(action='campaign_next_epoch')" if (pending_cnt > 0 and can_advance) else ""
+    return {
+        "campaign_id": cid,
+        "current_epoch": cur_ep,
+        "pending_backlog_count": pending_cnt,
+        "next_action": next_act,
+    }
+
+
 def campaign_list(conn: sqlite3.Connection, *, scope_id: str = "", state: str = "", limit: int = 50) -> list[dict[str, Any]]:
     sql = "SELECT * FROM campaigns WHERE 1=1"
     params: list[Any] = []
@@ -6947,17 +6976,19 @@ def backlog_list(conn: sqlite3.Connection, campaign_id: str, *, status: str = ""
 
 def backlog_update(
     conn: sqlite3.Connection,
-    item_id: int,
+    item_id: int = 0,
     *,
+    backlog_item_id: int | None = None,
     status: str = "",
     priority: int | None = None,
     epoch_num: int | None = None,
     meta_patch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    target_id = int(backlog_item_id if backlog_item_id is not None else item_id)
     def _op() -> dict[str, Any]:
-        row = conn.execute("SELECT * FROM backlog_items WHERE id=?", (int(item_id),)).fetchone()
+        row = conn.execute("SELECT * FROM backlog_items WHERE id=?", (target_id,)).fetchone()
         if row is None:
-            return {"ok": False, "error": f"backlog item #{item_id} not found"}
+            return {"ok": False, "error": f"backlog item #{target_id} not found"}
         st = (status or str(row["status"])).strip().lower()
         prio = int(priority) if priority is not None else int(row["priority"])
         ep = int(epoch_num) if epoch_num is not None else int(row["epoch_num"] or 0)
@@ -6966,9 +6997,9 @@ def backlog_update(
             meta.update(meta_patch)
         conn.execute(
             "UPDATE backlog_items SET status=?, priority=?, epoch_num=?, meta_json=?, updated_ts=? WHERE id=?",
-            (st, prio, ep, json.dumps(meta, ensure_ascii=False), _now(), int(item_id)),
+            (st, prio, ep, json.dumps(meta, ensure_ascii=False), _now(), target_id),
         )
-        out = conn.execute("SELECT * FROM backlog_items WHERE id=?", (int(item_id),)).fetchone()
+        out = conn.execute("SELECT * FROM backlog_items WHERE id=?", (target_id,)).fetchone()
         assert out is not None
         return {"ok": True, "item": _format_backlog_item(out)}
 

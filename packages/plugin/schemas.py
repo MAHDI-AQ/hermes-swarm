@@ -544,6 +544,7 @@ HIVE_SCOPE = {
                     "close",
                     "reopen",
                     "fork",
+                    "integrate",
                     "campaign_open",
                     "campaign_status",
                     "campaign_next_epoch",

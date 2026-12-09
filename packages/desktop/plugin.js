@@ -1662,7 +1662,7 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v20.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ * hermes-swarm v21.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
  * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
  * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
@@ -3464,7 +3464,7 @@ const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
     buildCharacterLayers
   }
 /**
- * Hermes Swarm v20.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * Hermes Swarm v21.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
  * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
  *
  * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
@@ -11452,7 +11452,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '20.0.0',
+    version: '21.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -23412,7 +23412,7 @@ const EN = {
     rubricPass: 'PASS',
     rubricFail: 'FAIL',
     settingsTitle: 'Hermes Swarm',
-    settingsDesc: 'Fractal multi-agent swarm cockpit (v20.0.0) — live board, time-travel replay, flamegraph, and artifact studio.'
+    settingsDesc: 'Fractal multi-agent swarm cockpit (v21.0.0) — live board, time-travel replay, flamegraph, and artifact studio.'
   },
   cmd: {
     toggle: 'Swarm: show or hide the panel',
@@ -23867,7 +23867,7 @@ const AR = {
     rubricPass: 'ناجح',
     rubricFail: 'راسب',
     settingsTitle: 'سرب هيرميس',
-    settingsDesc: 'غرفة عمليات السرب متعددة الوكلاء (v20.0.0) — اللوحة الحية، الإعادة الزمنية، خريطة اللهب، واستوديو المخرجات.'
+    settingsDesc: 'غرفة عمليات السرب متعددة الوكلاء (v21.0.0) — اللوحة الحية، الإعادة الزمنية، خريطة اللهب، واستوديو المخرجات.'
   },
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',

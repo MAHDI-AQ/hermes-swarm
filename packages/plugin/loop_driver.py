@@ -2264,6 +2264,16 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                         pb_bullets.append(f"- {g_txt[:150]}")
                 if pb_bullets:
                     lines.append("Opt-in playbook tips:\n" + "\n".join(pb_bullets))
+    # v21.0.0 role-specific speed & ergonomics guidance
+    wt_pkt = str(packet.get("worktree_path") or "").strip()
+    if eff.can_write and wt_pkt:
+        lines.append("- Worktree writer: hive_submit auto-commits & enqueues your worktree branch cleanly (no manual git commit ceremony required).")
+    if profile.name in ("verifier", "critic", "auditor"):
+        lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")
+    if profile.name in ("auditor", "researcher"):
+        lines.append("- Read-only project tree: write reports/CSVs/scripts to your Scratch directory and publish via hive_artifact(action='publish', path=...) or hive_submit(attachments=[...]).")
+    if profile.name in ("synthesizer", "briefer", "documenter"):
+        lines.append("- Editing docs: Use patch (not write_file) on existing files unless read in full.")
     tree_entries = _compact_workspace_tree(
         scope, packet, allowed_paths, review_paths, is_blinded=is_blinded, limit=35
     )
@@ -2282,6 +2292,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
             "Coordinator scaling & lifecycle rules:\n"
+            "- Use 3-Tier QA (Tier 1 targeted author check -> hive_scope(action='integrate') -> Tier 2 single integrated verifier/critic gate), pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.\n"
             "- On Wave 1, record host runtime paths (Python/Node/Playwright) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns creating venvs.\n"
             "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
             "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
@@ -2493,6 +2504,167 @@ def cleanup_scope_worktrees(
     if project_root and os.path.isdir(str(project_root)):
         _run_git(str(project_root), ["worktree", "prune"])
     return {"ok": True, "removed": removed, "count": len(removed)}
+
+
+_HANDBACK_EXTS = frozenset({".png", ".jpg", ".jpeg", ".svg", ".pdf", ".html", ".json", ".log", ".md", ".csv"})
+_HANDBACK_SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"})
+
+
+def collect_worktree_handback_files(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    lane_name: str,
+    wt_path: str,
+    started_ts: float = 0.0,
+    *,
+    project_root: str = "",
+) -> list[dict[str, Any]]:
+    """Scan newly-created/modified worktree deliverable artifacts, publish to CAS, and mirror cleanly."""
+    if not wt_path or not os.path.isdir(wt_path):
+        return []
+    wt_abs = os.path.abspath(wt_path)
+    since_ts = max(0.0, float(started_ts or 0.0) - 2.0)
+    collected: list[dict[str, Any]] = []
+    art_fn = getattr(_bus, "artifact_add", None)
+    for root, dirs, files in os.walk(wt_abs):
+        dirs[:] = [d for d in dirs if d not in _HANDBACK_SKIP_DIRS]
+        for fname in files:
+            ext = os.path.splitext(fname)[1].lower()
+            if ext not in _HANDBACK_EXTS:
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                st = os.stat(fpath)
+                if since_ts > 0 and st.st_mtime < since_ts:
+                    continue
+                if st.st_size > 20 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            rel = os.path.relpath(fpath, wt_abs).replace("\\", "/")
+            art_id = 0
+            if callable(art_fn):
+                with contextlib.suppress(Exception):
+                    kind = "screenshot" if ext in (".png", ".jpg", ".jpeg", ".svg") else "report"
+                    a_res = art_fn(
+                        conn,
+                        scope_id,
+                        lane_name,
+                        rel,
+                        type_value=kind,
+                        meta={"path": fpath, "rel_path": rel, "worktree_handback": True},
+                        step_id=int(step_id),
+                    )
+                    art_id = int((a_res or {}).get("id") or 0)
+            mirrored = ""
+            if project_root and os.path.isdir(project_root):
+                dest = os.path.join(os.path.abspath(project_root), rel)
+                if os.path.abspath(dest) != os.path.abspath(fpath):
+                    with contextlib.suppress(Exception):
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.copy2(fpath, dest)
+                        mirrored = dest.replace("\\", "/")
+            collected.append({"rel_path": rel, "src": fpath.replace("\\", "/"), "artifact_id": art_id, "mirrored": mirrored})
+            if len(collected) >= 32:
+                break
+        if len(collected) >= 32:
+            break
+    if collected:
+        with contextlib.suppress(Exception):
+            _update_step_packet(conn, scope_id, int(step_id), {"handback_files": collected})
+    return collected
+
+
+def integrate_scope_worktrees(
+    store: Any,
+    scope_id: str,
+    *,
+    bus_root: str = "",
+    project_root: str = "",
+) -> dict[str, Any]:
+    """Drain queued merge_queue entries onto swarm/<scope_id>/integrate in Python and mirror handback artifacts."""
+    c = getattr(store, "conn", None) or (store if hasattr(store, "execute") else None)
+    close_c = False
+    if c is None and isinstance(store, (str, os.PathLike)):
+        c = _bus.connect(str(store))
+        close_c = True
+    if c is None:
+        return {"ok": False, "error": "no store connection for integrate_scope_worktrees"}
+    try:
+        mq_list = getattr(_bus, "merge_queue_list", None)
+        mq_upd = getattr(_bus, "merge_queue_update", None)
+        if not callable(mq_list):
+            return {"ok": True, "scope_id": scope_id, "merged": [], "conflicts": [], "note": "merge_queue unavailable"}
+        rows = list(mq_list(c, scope_id, limit=200) or [])
+        queued = [r for r in rows if str(r.get("state") or "").lower() in ("queued", "pending")]
+        existing_conflicts = [r for r in rows if str(r.get("state") or "").lower() == "conflict"]
+        sc_slug = _safe_wt_slug(scope_id, "scope")
+        int_branch = f"swarm/{sc_slug}/integrate"
+        proj = os.path.abspath(project_root) if project_root else ""
+        if not proj:
+            sc_row = _bus.scope_get(c, scope_id) or {}
+            lp = _json_loads(sc_row.get("loop_spec_json"), {})
+            proj = str((lp.get("project_root") or lp.get("cwd") or "") if isinstance(lp, dict) else "").strip()
+        b_root = os.path.abspath(bus_root) if bus_root else ""
+        if not b_root:
+            with contextlib.suppress(Exception):
+                db_p = str(c.execute("PRAGMA database_list").fetchone()[2] or "")
+                if db_p and db_p != ":memory:":
+                    b_root = str(os.path.dirname(os.path.abspath(db_p)))
+        int_wt = os.path.join(b_root, "worktrees", sc_slug, "_integrate") if b_root else ""
+        merged: list[dict[str, Any]] = []
+        conflicts: list[dict[str, Any]] = list(existing_conflicts)
+        if queued and proj and os.path.isdir(proj) and int_wt:
+            os.makedirs(os.path.dirname(int_wt), exist_ok=True)
+            if not os.path.isdir(int_wt):
+                chk = _run_git(proj, ["rev-parse", "--verify", int_branch])
+                if chk.returncode != 0:
+                    _run_git(proj, ["branch", int_branch, "HEAD"])
+                _run_git(proj, ["worktree", "add", int_wt, int_branch])
+            for qr in queued:
+                qid = int(qr.get("id") or 0)
+                br = str(qr.get("branch_name") or "").strip()
+                if not br:
+                    continue
+                mp = _run_git(int_wt, ["merge", "--no-edit", br])
+                if mp.returncode == 0:
+                    if qid and callable(mq_upd):
+                        mq_upd(c, qid, state="merged", resolution_summary=f"Auto-integrated {br} onto {int_branch}")
+                    merged.append({"queue_id": qid, "branch_name": br, "lane_name": qr.get("lane_name")})
+                else:
+                    cf = _run_git(int_wt, ["diff", "--name-only", "--diff-filter=U"])
+                    cfiles = [ln.strip() for ln in (cf.stdout or "").splitlines() if ln.strip()]
+                    _run_git(int_wt, ["merge", "--abort"])
+                    if qid and callable(mq_upd):
+                        mq_upd(c, qid, state="conflict", conflict_files=cfiles, resolution_summary=f"Conflict integrating {br}")
+                    conflicts.append({"queue_id": qid, "branch_name": br, "lane_name": qr.get("lane_name"), "conflict_files": cfiles})
+        # Also mirror any recorded handback_files from steps back to project_root
+        mirrored_count = 0
+        if proj and os.path.isdir(proj):
+            for st in _steps_in_scope(c, scope_id):
+                pkt = _json_loads(st.get("work_packet_json"), {})
+                for hb in (pkt.get("handback_files") or []):
+                    if isinstance(hb, dict) and hb.get("src") and hb.get("rel_path") and os.path.isfile(hb["src"]):
+                        dest = os.path.join(proj, hb["rel_path"])
+                        if os.path.abspath(dest) != os.path.abspath(hb["src"]):
+                            with contextlib.suppress(Exception):
+                                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                                shutil.copy2(hb["src"], dest)
+                                mirrored_count += 1
+        return {
+            "ok": len(conflicts) == 0,
+            "scope_id": scope_id,
+            "integrate_branch": int_branch,
+            "merged": merged,
+            "conflicts": conflicts,
+            "mirrored_handback_count": mirrored_count,
+            "needs_refinery": len(conflicts) > 0,
+        }
+    finally:
+        if close_c and c is not None:
+            with contextlib.suppress(Exception):
+                c.close()
 
 
 def _runtime_cfg_flag(ctx: Any, key: str, default: bool = False) -> bool:

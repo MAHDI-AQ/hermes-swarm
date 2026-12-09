@@ -1,24 +1,18 @@
 # QA & Adversarial Verification
 
-## Verification Roles (`verifier`, `critic`, `auditor`)
+## 3-Tier Verification Protocol
 
-- **Read-only on project source**: QA roles must never edit project source files. They run read-only inspections and scratch-confined verification scripts (temp logs, Playwright screenshots, and probe outputs inside their own `scratch` directory or safe `/tmp/` log paths).
-- **Evidence over claims**: Every `hive_submit` must cite exact commands run after the final edit, observed exit codes, and pass/fail counts.
+1. **Tier 1 — Fast Author Self-Check (per writer):** Run targeted unit/syntax checks on owned files only before `hive_submit(outcome="done")` — do not run full E2E per lane.
+2. **Tier 2 — Single Integrated Gate (once per wave/epoch):** After `hive_scope(action="integrate")`, run **one** `verifier` (plus **one** `critic` when `require_visual_qa=true`) end-to-end on the integrated branch. On `FAIL`, warm-reassign only the broken owner (`attempt += 1`) and re-verify the failed check + quick smoke.
+3. **Tier 3 — Optional Deep Audit:** Spawn `auditor` / `security` only when explicitly requested or high-risk.
 
-## Visual & Interactive QA (`require_visual_qa`)
+## Project Venv Read-Only QA & Fast-Lane Research
 
-- When `require_visual_qa` is `true` and the task touches UI/DOM/CSS/canvas/desktop views:
-  1. Launch the real app/dev server, render the changed views in a real headless browser (e.g. Playwright), and capture screenshots into the lane's `scratch` directory.
-  2. Inspect console errors, network `4xx`/`5xx` responses, layout overflow/clipping, and interactive state transitions.
-  3. Kill any temporary dev server via `process_manage(action="kill")` before submitting.
+- **SWE QA (`verifier`, `critic`, `auditor`):** Project tree is read-only; run `.venv/Scripts/python.exe`, `.venv/bin/python`, `pytest`, `node`, or `npx playwright` with scratch-safe flags (`PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir=<own_scratch>`) and write logs/screenshots to `own_scratch` or safe `/tmp/`.
+- **Fast-Lane Research QA:** Bundle URL liveness, citation/date grounding, and formula/table consistency into a **single** `auditor` / `verifier` pass before final polish.
 
-## QA Gate Modes (`qa_gate_mode`)
+## Visual & Gate Modes (`require_visual_qa`, `qa_gate_mode`)
 
-- **`strict`** (default): Unverified or failing checks block acceptance; `coder` lanes must pass targeted checks before `hive_submit`, and `verifier` must confirm end-to-end behavior.
-- **`advisory`**: Logs warnings and missing-check details without hard-blocking `hive_submit` (useful for exploratory prototypes).
-
-## Common Pitfalls to Avoid
-
-- Do not certify edits with stale test runs (`git_tree_sha` mismatch invalidates prior evidence).
-- Do not use `--collect-only`, `--help`, `|| true`, or `echo` as verification evidence.
-- Do not probe internal `swarm_bus.db` or other lanes' `scratch` directories; use `hive_read` and `hive_status`.
+- **`strict`** (default): Unverified/failing checks block acceptance; visual UI changes require headless browser verification with console/network checks and `process_manage(action="kill")` cleanup.
+- **`advisory`**: Logs missing-check warnings without hard-blocking `hive_submit`.
+- Avoid stale runs (`git_tree_sha` mismatch), `--collect-only`, `--help`, `|| true`, and `swarm_bus.db` probes.
