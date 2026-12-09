@@ -556,7 +556,7 @@ def test_v16_msys_scratch_tools_dir_qa_own_scratch_and_delegate_copy(v16_env, mo
     # 3. Verifier allow_scratch_write: own-scratch write & attachment ALLOWED; workspace write BLOCKED
     assert policies.get_role_profile("verifier").allow_scratch_write is True
     assert policies.get_role_profile("critic").allow_scratch_write is True
-    assert policies.get_role_profile("researcher").allow_scratch_write is False
+    assert policies.get_role_profile("researcher").allow_scratch_write is True
 
     own_probe = ver_scratch / "check_ui.png"
     assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_probe), "content": "probe"}, session_id=ver) is None
@@ -675,7 +675,7 @@ def test_v16_board_state_caps_work_packet_and_skill_lockstep(v16_env):
     assert "hive_inbox(wait=" not in coop_txt
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "16.0.0" and len(s_desc) <= 58
-    assert c_fm.get("version") == "16.0.0" and len(c_desc) <= 58
-    assert init.VERSION == "16.0.0" and bus.VERSION == "16.0.0"
-    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == "16.0.0"
+    assert s_fm.get("version") == "17.0.0" and len(s_desc) <= 58
+    assert c_fm.get("version") == "17.0.0" and len(c_desc) <= 58
+    assert init.VERSION == "17.0.0" and bus.VERSION == "17.0.0"
+    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == "17.0.0"

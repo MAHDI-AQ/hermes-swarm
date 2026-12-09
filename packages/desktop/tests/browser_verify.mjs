@@ -3488,7 +3488,7 @@ try {
       bbOpenCheck.hasCleanDismiss &&
       bbOpenCheck.noRawWatchdogMarker &&
       bbOpenCheck.zeroDollarZero &&
-      Math.round(bbOpenCheck.teamAvW) === 46 &&
+      [48, 64].includes(Math.round(bbOpenCheck.teamAvW)) &&
       bbResolvedTxt.includes('WAL mode') &&
       bbFactsCheck.hasVerified &&
       bbFactsCheck.txt.includes('pytest_suite') &&
@@ -3505,7 +3505,7 @@ try {
     hasPill: (document.querySelector('.hsw-bb-board-pill')?.textContent || '').includes('Open decisions'),
     boardAvW: Math.round(document.querySelector('.hsw-board-card .hsw-avatar')?.getBoundingClientRect().width || 0)
   }))
-  assertCheck('v12 Board renders Open decisions pill & enlarged 34px BoardCard mascot', boardV12Check.hasPill && boardV12Check.boardAvW === 34, JSON.stringify(boardV12Check))
+  assertCheck('v17 Board renders Open decisions pill & native 32px BoardCard mascot', boardV12Check.hasPill && boardV12Check.boardAvW === 32, JSON.stringify(boardV12Check))
 
   // 11b. Members -> 40x40 Enlarged Mascots, Zero $0, Desktop Split j/k Navigation & Multi-Color Delta Chips
   await page.locator('.hsw-tab', { hasText: /^Members/i }).click()
@@ -3524,7 +3524,7 @@ try {
   const mascotRosterCheck = await page.evaluate(() => {
     const cards = [...document.querySelectorAll('.hsw-member-card')]
     const svgs = [...document.querySelectorAll('.hsw-member-card svg.hsw-avatar-svg')]
-    const compactAvW = Math.round(document.querySelector('.hsw-member-card.is-compact .hsw-avatar')?.getBoundingClientRect().width || 0)
+    const compactAvW = Math.round(document.querySelector('.hsw-member-card.is-tile .hsw-avatar, .hsw-member-card.is-compact .hsw-avatar')?.getBoundingClientRect().width || 0)
     const drawerAvW = Math.round(document.querySelector('.hsw-drawer-head .hsw-avatar')?.getBoundingClientRect().width || 0)
     const txt = document.querySelector('.hsw-members-root')?.innerText || ''
     const standbyTips = [...document.querySelectorAll('.hsw-member-state')].map(el => el.getAttribute('title') || '')
@@ -3543,7 +3543,7 @@ try {
   // Switch triage to Attention (<= 8 -> non-compact) briefly to verify 46px standard MemberCard mascot width, then restore All
   await page.locator('.hsw-triage-pill', { hasText: /Attention/i }).click()
   await page.waitForTimeout(40)
-  const memberAvW = await page.evaluate(() => Math.round(document.querySelector('.hsw-member-card:not(.is-compact) .hsw-avatar')?.getBoundingClientRect().width || 0))
+  const memberAvW = await page.evaluate(() => Math.round(document.querySelector('.hsw-member-card:not(.is-compact):not(.is-tile) .hsw-avatar')?.getBoundingClientRect().width || 0))
   await page.locator('.hsw-triage-pill', { hasText: /Attention/i }).click()
   await page.waitForTimeout(40)
   // Trigger live telemetry delta pulse right before capturing v12_mascot_enlarged_roster.png
@@ -3567,15 +3567,15 @@ try {
   await page.waitForTimeout(300)
   const memOv1200 = await measureOverflow(['.hsw-root', '.hsw-panel', '.hsw-member-card', '.hsw-drawer-head'])
   assertCheck(
-    'v15 True 64x64 crispEdges pixel-art mascots (38px compact / 46px card / 58px LaneDetail, 0 curves), new v12 roles, zero $0 & desktop split j/k nav pass',
+    'v17 Native 64px/48px Crisp 64x64 pixel-art mascots (0 curves), new v12 roles, zero $0 & desktop split j/k nav pass',
     mascotRosterCheck.all64 &&
       mascotRosterCheck.zero128 &&
       mascotRosterCheck.zero40 &&
       mascotRosterCheck.zero32 &&
       mascotRosterCheck.zeroCurves &&
-      mascotRosterCheck.compactAvW === 38 &&
-      memberAvW === 46 &&
-      mascotRosterCheck.drawerAvW === 58 &&
+      mascotRosterCheck.compactAvW === 48 &&
+      memberAvW === 64 &&
+      mascotRosterCheck.drawerAvW === 64 &&
       mascotRosterCheck.noDollarZero &&
       mascotRosterCheck.hasNewRoles &&
       nameAfterJ !== nameAfterClick &&

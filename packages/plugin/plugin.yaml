@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "16.0.0"
-description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (batch and warm teammate launch, lead/planner/secretary helpers, independent QA, live mascot telemetry, and automatic post-completion reopen) across 9 static hive_* tools."
+version: "17.0.0"
+description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (32-agent @lead pods, universal domain playbooks, live plugin settings, independent QA, and 64x64 pixel mascot telemetry) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
@@ -41,3 +41,54 @@ provides_skills:
   - swarm-cooperation
 requires_env: []
 tags: [multi-agent, subagents, delegation, swarm, cooperation]
+config_schema:
+  max_concurrent_children:
+    type: integer
+    label: "Max Concurrent Workers"
+    description: "Leaf-only concurrent worker semaphore (1-32); coordinator and @lead wakes never wait for leaf slots."
+    default: 8
+    min: 1
+    max: 32
+  tree_cap:
+    type: integer
+    label: "Max Teammates per Swarm"
+    description: "Maximum live members across the swarm tree (4-64)."
+    default: 32
+    min: 4
+    max: 64
+  default_topology:
+    type: string
+    label: "Default Swarm Topology"
+    description: "Default orchestration pattern selected when planning a new swarm."
+    choices: [auto, hub_spoke, workstream_pods, pipeline, adversarial, research_council]
+    default: auto
+  qa_gate_mode:
+    type: string
+    label: "QA Gate Mode"
+    description: "How strictly independent QA and evidence gates are enforced before closing."
+    choices: [strict, adaptive, advisory]
+    default: strict
+  require_visual_qa:
+    type: boolean
+    label: "Require Visual QA"
+    description: "Require non-blinded visual inspection when UI/screenshot artifacts are present."
+    default: true
+  mascot_motion:
+    type: string
+    label: "Mascot Motion"
+    description: "Animation level for the live Desktop pixel-art mascot studio."
+    choices: [smooth, minimal, off]
+    default: smooth
+  default_members_density:
+    type: string
+    label: "Members Grid Density"
+    description: "Default layout mode for the Desktop Mission Control Members view."
+    choices: [auto, cards, matrix]
+    default: auto
+  collapse_completed_threshold:
+    type: integer
+    label: "Collapse Completed Threshold"
+    description: "Collapse settled/completed teammates when total swarm members exceed this count (4-64)."
+    default: 12
+    min: 4
+    max: 64

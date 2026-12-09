@@ -195,6 +195,103 @@ def _plugin_modules() -> list[Any]:
     return out
 
 
+_DEFAULT_UI_PREFS: dict[str, Any] = {
+    "mascot_motion": "smooth",
+    "default_members_density": "auto",
+    "collapse_completed_threshold": 8,
+}
+_UI_PREFS_CACHE_LOCK = threading.RLock()
+_UI_PREFS_CACHE_KEY: tuple[str, float] = ("", -1.0)
+_UI_PREFS_CACHE_VAL: dict[str, Any] = {}
+
+
+def _sanitize_ui_prefs(raw: Any) -> dict[str, Any]:
+    out = dict(_DEFAULT_UI_PREFS)
+    if not isinstance(raw, dict):
+        return out
+    motion = str(raw.get("mascot_motion") or "").strip().lower()
+    if motion in ("smooth", "minimal", "off"):
+        out["mascot_motion"] = motion
+    density = str(raw.get("default_members_density") or "").strip().lower()
+    if density in ("auto", "cards", "matrix"):
+        out["default_members_density"] = density
+    raw_thresh = raw.get("collapse_completed_threshold")
+    if raw_thresh is not None and raw_thresh != "":
+        try:
+            t_val = int(raw_thresh)
+            out["collapse_completed_threshold"] = max(1, min(128, t_val))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _resolve_ui_prefs() -> dict[str, Any]:
+    """Read ``ui_prefs`` from loaded plugin context/config or ``config.yaml`` with safe defaults."""
+    merged: dict[str, Any] = {}
+    for mod in _plugin_modules():
+        fn = getattr(mod, "get_ui_prefs", None)
+        if callable(fn):
+            try:
+                res = fn()
+                if isinstance(res, dict):
+                    merged.update(res)
+            except Exception:
+                pass
+        ctx = getattr(mod, "_PLUGIN_CTX", None)
+        get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+        if callable(get_cfg):
+            try:
+                sub = get_cfg("ui_prefs", None)
+                if isinstance(sub, dict):
+                    merged.update(sub)
+            except Exception:
+                pass
+            for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold"):
+                try:
+                    v = get_cfg(k, None)
+                    if v is not None:
+                        merged[k] = v
+                except Exception:
+                    pass
+    if not merged:
+        cfg_path = _hermes_home() / "config.yaml"
+        if cfg_path.exists():
+            try:
+                mtime = float(cfg_path.stat().st_mtime)
+                sp = str(cfg_path)
+                with _UI_PREFS_CACHE_LOCK:
+                    if _UI_PREFS_CACHE_KEY == (sp, mtime):
+                        merged.update(_UI_PREFS_CACHE_VAL)
+                    else:
+                        parsed_cfg: dict[str, Any] = {}
+                        try:
+                            import yaml  # type: ignore
+                            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(loaded, dict):
+                                plugins_sec = loaded.get("plugins") if isinstance(loaded.get("plugins"), dict) else {}
+                                sw_sec = (
+                                    plugins_sec.get("hermes-swarm")
+                                    or plugins_sec.get("hermes_swarm")
+                                    or loaded.get("hermes-swarm")
+                                    or loaded.get("hermes_swarm")
+                                    or {}
+                                )
+                                if isinstance(sw_sec, dict):
+                                    if isinstance(sw_sec.get("ui_prefs"), dict):
+                                        parsed_cfg.update(sw_sec["ui_prefs"])
+                                    for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold"):
+                                        if k in sw_sec and sw_sec[k] is not None:
+                                            parsed_cfg[k] = sw_sec[k]
+                        except Exception:
+                            parsed_cfg = {}
+                        globals()["_UI_PREFS_CACHE_KEY"] = (sp, mtime)
+                        globals()["_UI_PREFS_CACHE_VAL"] = parsed_cfg
+                        merged.update(parsed_cfg)
+            except Exception:
+                pass
+    return _sanitize_ui_prefs(merged)
+
+
 def get_live_rev() -> int:
     """Return the monotonic live activity/telemetry/event-hub revision if loaded."""
     best = 0
@@ -3539,11 +3636,22 @@ def state_payload(
             member_final_step_state = "cancelled"
         else:
             member_final_step_state = eff_state
+        av_role = _normalize_avatar_role(profile, role_name)
+        row_depth = int(row_scope.get("depth") or 0)
+        is_lead_member = bool(
+            av_role in ("coordinator", "lead")
+            or _is_coordinator_role(profile)
+            or (row_depth > 0 and sid == str(row_scope.get("owner_session") or ""))
+        )
         members.append(
             {
                 "scope_id": row_scope_id,
+                "parent_scope_id": str(row_scope.get("parent_scope_id") or ""),
                 "scope_label": row_scope["label"],
-                "scope_depth": int(row_scope.get("depth") or 0),
+                "scope_depth": row_depth,
+                "workstream_id": "",
+                "is_lead": is_lead_member,
+                "pod_label": "",
                 "session": sid,
                 "child": _short(sid),
                 "tip_session_id": tip_sid,
@@ -3552,8 +3660,8 @@ def state_payload(
                 "name": role_name,
                 "kind": profile,
                 "role_profile": profile,
-                "avatar_role": _normalize_avatar_role(profile, role_name),
-                "friendly_role": _friendly_role_label(profile, _normalize_avatar_role(profile, role_name)),
+                "avatar_role": av_role,
+                "friendly_role": _friendly_role_label(profile, av_role),
                 "group": m_group,
                 "status": coarse_status,
                 "status_raw": raw_state,
@@ -5022,6 +5130,7 @@ def state_payload(
         if w.get("is_child_scope") and w.get("scope_id"):
             child_scope_ws_ids.setdefault(str(w["scope_id"]), []).append(wid)
 
+    ws_title_by_id = {str(w["id"]): str(w.get("title") or "") for w in workstreams}
     for m in members:
         m_ws = list(dict.fromkeys(ws_ids_by_member.get(m["session"], ())))
         if (
@@ -5033,6 +5142,15 @@ def state_payload(
             m_ws = list(child_scope_ws_ids[m["scope_id"]])
         m["workstream_ids"] = m_ws
         m["workstream_id"] = m_ws[0] if m_ws else ""
+        if m["workstream_id"] and ws_title_by_id.get(m["workstream_id"]):
+            pod_lbl = ws_title_by_id[m["workstream_id"]]
+        elif int(m.get("scope_depth") or 0) > 0 and m.get("scope_label"):
+            pod_lbl = str(m["scope_label"])
+        elif m.get("is_lead") or m.get("avatar_role") in ("primary", "coordinator", "lead"):
+            pod_lbl = "Command"
+        else:
+            pod_lbl = "General"
+        m["pod_label"] = pod_lbl[:64]
 
     for msg in messages:
         msg_ws: list[str] = []
@@ -6226,7 +6344,10 @@ def state_payload(
                 m.get("waiting_on_workers"),
                 m.get("badges"),
                 m["triage_tier"],
+                m.get("parent_scope_id"),
                 m.get("workstream_id"),
+                bool(m.get("is_lead")),
+                m.get("pod_label"),
                 m["wake_count"],
                 m["last_seq"],
                 m["tasks_done"],
@@ -6260,6 +6381,7 @@ def state_payload(
     rev = f"{board_head_seq}:{eff_live_rev}:{watermark}"
 
     trimmed_artifacts = _trim_artifacts_for_payload(artifacts, max_evidence=30)
+    ui_prefs = _resolve_ui_prefs()
 
     return {
         "ok": True,
@@ -6268,6 +6390,7 @@ def state_payload(
         "rev": rev,
         "live_rev": eff_live_rev,
         "slice_revs": slice_revs,
+        "ui_prefs": ui_prefs,
         "root_swarm": root_swarm_info,
         "swarm": root_swarm_info,
         "active_scope": active_scope,

@@ -292,6 +292,54 @@ _GENERIC_RESUME_TEXTS = {
     "resume",
     "resuming pending task after gateway restart.",
 }
+_PLUGIN_EXECUTOR_CAP = 32
+
+
+class _DynamicSemaphore:
+    """Thread-safe semaphore whose concurrency cap can adjust dynamically from config."""
+
+    def __init__(self, default_cap: int = 8) -> None:
+        self._cond = threading.Condition()
+        self._in_use = 0
+        self._default_cap = max(1, int(default_cap))
+
+    def acquire(self, cap: int | None = None) -> None:
+        limit = max(1, int(cap if cap is not None else self._default_cap))
+        with self._cond:
+            while self._in_use >= limit:
+                self._cond.wait(timeout=0.5)
+                if _SHUTTING_DOWN:
+                    break
+            self._in_use += 1
+
+    def release(self) -> None:
+        with self._cond:
+            if self._in_use > 0:
+                self._in_use -= 1
+            self._cond.notify_all()
+
+
+def _max_concurrent_children_cap(ctx: Any = None) -> int:
+    raw: Any = None
+    if ctx is not None and hasattr(ctx, "get_config"):
+        with contextlib.suppress(Exception):
+            raw = ctx.get_config("max_concurrent_children", None)
+    if raw is None:
+        with contextlib.suppress(Exception):
+            pkg = sys.modules.get(__package__) if __package__ else None
+            if pkg is None:
+                pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin")
+            cfg_fn = getattr(pkg, "get_runtime_config", None) if pkg is not None else None
+            if callable(cfg_fn):
+                raw = (cfg_fn() or {}).get("max_concurrent_children")
+    try:
+        val = int(raw) if raw is not None else 8
+    except (TypeError, ValueError):
+        val = 8
+    return max(1, min(val, 32))
+
+
+_LEAF_CONCURRENCY_SEM = _DynamicSemaphore(8)
 _GLOBAL_CONCURRENCY_SEM = threading.Semaphore(MAX_TREE_ACTIVE_WORKERS)
 _SCOPE_SEMAPHORES_LOCK = threading.Lock()
 _SCOPE_SEMAPHORES: dict[str, threading.Semaphore] = {}
@@ -824,17 +872,19 @@ def _scope_semaphore(scope_id: str) -> threading.Semaphore:
         return sem
 
 
-def _get_executor() -> Any:
-    global _PLUGIN_EXECUTOR
+def _get_executor(ctx: Any = None) -> Any:
+    global _PLUGIN_EXECUTOR, _PLUGIN_EXECUTOR_CAP
+    want_workers = max(32, _max_concurrent_children_cap(ctx) + 8)
     with _EXECUTOR_LOCK:
         if _SHUTTING_DOWN:
             return None
         if _PLUGIN_EXECUTOR is None:
             pool_cls = _get_pool_cls()
+            _PLUGIN_EXECUTOR_CAP = want_workers
             try:
-                _PLUGIN_EXECUTOR = pool_cls(max_workers=32, thread_name_prefix="hermes-swarm")
+                _PLUGIN_EXECUTOR = pool_cls(max_workers=want_workers, thread_name_prefix="hermes-swarm")
             except TypeError:
-                _PLUGIN_EXECUTOR = pool_cls(max_workers=32)
+                _PLUGIN_EXECUTOR = pool_cls(max_workers=want_workers)
         return _PLUGIN_EXECUTOR
 
 
@@ -2199,12 +2249,15 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         "- hive_memory(action='query'|'put', key=..., value=..., namespace='workspace'|'contract')\n"
         "- hive_post(to='@name'|'@all', message=..., attachments=[...])\n"
         "- hive_submit(outcome='done'|'pass'|'fail'|'blocked'|'needs_info', summary=..., files=[...], evidence=[...], attachments=[...])\n"
-        "- hive_artifact(action='publish'|'list'|'fetch'|'slice', kind='report'|'screenshot'|'diff'|'file', name=..., path=...|content=..., artifact_id=...)"
+        "- hive_artifact(action='publish'|'list'|'fetch'|'slice', kind='report'|'screenshot'|'diff'|'file', name=..., path=...|content=..., artifact_id=...)\n"
+        "- Always use patch (not write_file) on existing files — including your own scratch files — unless you read the entire file without offset/limit. Stop background processes with process_manage(action='kill') (not 'stop')."
     )
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
             "Coordinator scaling & lifecycle rules:\n"
+            "- On Wave 1, record host runtime paths (Python/Node/Playwright) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns creating venvs.\n"
+            "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
             "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
             "(@planner / @lead via parent_scope_id / @secretary) rather than serializing all rounds alone.\n"
             "- Reuse warm teammates on follow-up rounds with hive_spawn(name='existing', role=..., brief=...) "
@@ -2758,7 +2811,7 @@ def _submit_persistent_child_turn(
     root_owner_session: str = "",
 ) -> dict[str, Any]:
     """Dispatch initial or resumed child execution onto _PLUGIN_EXECUTOR."""
-    executor = _get_executor()
+    executor = _get_executor(ctx)
     if executor is None:
         return {"ok": False, "error": "swarm runtime is shutting down"}
     worker_db = str(
@@ -2778,6 +2831,7 @@ def _submit_persistent_child_turn(
         active_child = child
         run_token = wake_token
         global_acq = False
+        leaf_acq = False
         scope_acq = False
         lifecycle_started = False
         m_now: dict[str, Any] | None = None
@@ -2806,8 +2860,16 @@ def _submit_persistent_child_turn(
                                 sc_conn.close()
                 return
 
-            _GLOBAL_CONCURRENCY_SEM.acquire()
-            global_acq = True
+            worker_conn, worker_close = _connect_for_scope(worker_db)
+            conn = worker_conn
+            sc_now = _bus.scope_get(conn, scope_id)
+            m_now = _bus.member_row(conn, scope_id, canon_sid)
+            is_coord_worker = is_coordinator_role(str((m_now or {}).get("role_profile") or ""))
+            if not is_coord_worker:
+                _GLOBAL_CONCURRENCY_SEM.acquire()
+                global_acq = True
+                _LEAF_CONCURRENCY_SEM.acquire(_max_concurrent_children_cap(ctx))
+                leaf_acq = True
             sem_scope.acquire()
             scope_acq = True
 
@@ -2847,10 +2909,11 @@ def _submit_persistent_child_turn(
                 parts.extend(t for t in extra_queued_texts if t and t != effective_wake_text)
                 effective_wake_text = "\n\n".join(parts)
 
-            worker_conn, worker_close = _connect_for_scope(worker_db)
-            conn = worker_conn
-            sc_now = _bus.scope_get(conn, scope_id)
-            m_now = _bus.member_row(conn, scope_id, canon_sid)
+            worker_conn = worker_conn if worker_conn is not None else _connect_for_scope(worker_db)[0]
+            if conn is None:
+                conn = worker_conn
+            sc_now = sc_now or _bus.scope_get(conn, scope_id)
+            m_now = m_now or _bus.member_row(conn, scope_id, canon_sid)
             if not sc_now or sc_now.get("state") != "open" or sc_now.get("closed_ts"):
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if callable(rollback_fn) and m_now and m_now.get("state") == "active":
@@ -2928,6 +2991,7 @@ def _submit_persistent_child_turn(
                 res_svc_tier = str(res_tier_spec.get("service_tier") or "").strip() or None
                 p_enabled_res = getattr(p_agent, "enabled_toolsets", None)
                 disallowed_res = disallowed_parent_mcp_toolsets(p_enabled_res, orig_prof, explicit_toolsets=orig_toolsets)
+                run_subagent_id = f"sa-0-{uuid.uuid4().hex[:8]}"
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False), _with_parent_disabled_toolsets(p_agent, disallowed_res):
                     active_child = build_fn(
                         **_build_child_kwargs(
@@ -2941,7 +3005,7 @@ def _submit_persistent_child_turn(
                             override_service_tier=res_svc_tier,
                             disabled_toolsets=disallowed_res or None,
                             role=orig_role,
-                            subagent_id=saved_sid or None,
+                            subagent_id=run_subagent_id,
                             session_id=tip_sid,
                             expect_endpoint=orig_endpoint,
                         )
@@ -2950,7 +3014,7 @@ def _submit_persistent_child_turn(
                     active_child._delegate_run_origin = "continue"
                 _attach_child_stream_callbacks(active_child, root_swarm_id, scope_id, canon_sid)
                 run_token = register_active_child(
-                    scope_id, canon_sid, active_child, subagent_id=saved_sid, run_token=wake_token
+                    scope_id, canon_sid, active_child, subagent_id=run_subagent_id, run_token=wake_token
                 )
             else:
                 _attach_child_stream_callbacks(active_child, root_swarm_id, scope_id, canon_sid)
@@ -3014,6 +3078,8 @@ def _submit_persistent_child_turn(
                     stand_in_store.close()
             if scope_acq:
                 sem_scope.release()
+            if leaf_acq:
+                _LEAF_CONCURRENCY_SEM.release()
             if global_acq:
                 _GLOBAL_CONCURRENCY_SEM.release()
             signal_board_event()

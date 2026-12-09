@@ -519,7 +519,7 @@ def test_v12_starhop_root_fixes_toolsets_effort_teardown_drain_and_envelope_repa
     # 1. Parent toolset narrowing + disallowed MCP stripping + _with_parent_disabled_toolsets clean restore
     parent_ts = ["file", "terminal", "web", "browser", "vision", "mcp-playwright", "mcp__cloudflare", "delegate_task", "swarm-manage"]
     narrow = policies.resolve_child_toolsets("researcher", parent_toolsets=parent_ts)
-    assert set(narrow) == {"swarm-leaf", "swarm-collab", "file", "terminal", "web"}
+    assert set(narrow) == {"swarm-leaf", "swarm-collab", "file", "terminal", "web", "browser", "vision"}
     dis_mcp = policies.disallowed_parent_mcp_toolsets(parent_ts, "researcher")
     assert dis_mcp == ("mcp-playwright", "mcp__cloudflare")
     fake_parent = SimpleNamespace(disabled_toolsets=["legacy-off"])

@@ -37,7 +37,7 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "16.0.0"
+version = VERSION = "17.0.0"
 ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
     _schema.ensure_v12_schema, _schema.ensure_lineage_schema,
@@ -80,7 +80,7 @@ JOURNAL_SIZE_LIMIT, MAX_BODY, MAX_CLAIM_TTL, DEFAULT_CLAIM_TTL, RETAIN_MESSAGES 
 MAX_ARTIFACT_BODY, SCOPE_DIGEST_MAX_CHARS, PREVIEW_BODY_CHARS = 512_000, 8_000, 1_200
 _BLOB_MAX_BYTES = 25 * 1024 * 1024
 DEPTH_LIMIT, CHILDREN_MAX, WORKERS_MAX, LIMITS_SOURCE = 6, 24, 24, "fallback"
-SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 16, 2, 32
+SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 16, 2, 64
 CLAIM_ENFORCEMENT, CLAIM_MODES, _RETENTION_DAYS = "warn", ("off", "warn", "refuse"), None
 _POOL, _POOL_MAX_PER_THREAD, _INIT_LOCK, _INITIALIZED, _INIT_ATTEMPTS, _TX_ATTEMPTS = threading.local(), 2, threading.Lock(), set(), 6, 16
 _LINEAGE_LOCK = threading.Lock()
@@ -4273,9 +4273,9 @@ def _budget_snapshot(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str
     pending = int(conn.execute("SELECT COUNT(*) AS n FROM steps WHERE scope_id=? AND status='pending'", (scope_id,)).fetchone()["n"])
     is_tier_c = bool(root and (str(root.get("tier") or "").upper() == "C"
                                or conn.execute("SELECT 1 FROM scopes WHERE root_swarm_id=? AND parent_scope_id IS NOT NULL LIMIT 1", (root_swarm_id,)).fetchone()))
-    default_cap = min(MEMBER_CAP_CEILING, max(SWARM_MAX_MEMBERS, 16)) if (is_tier_c and SWARM_MAX_MEMBERS >= 8) else SWARM_MAX_MEMBERS
+    default_cap = min(MEMBER_CAP_CEILING, max(SWARM_MAX_MEMBERS, 32)) if (is_tier_c and SWARM_MAX_MEMBERS >= 8) else SWARM_MAX_MEMBERS
     if max_members_override is not None and int(max_members_override) > 0:
-        default_cap = min(MEMBER_CAP_CEILING, int(max_members_override))
+        default_cap = max(4, min(MEMBER_CAP_CEILING, int(max_members_override)))
     tree_cap = int(root["max_members"] or 0) if (root and int(root["max_members"] or 0) > 0) else default_cap
     scope_cap = int(scope["max_members"] or 0) if (scope and int(scope["max_members"] or 0) > 0) else tree_cap
     ok = tree_live < tree_cap and scope_live < scope_cap

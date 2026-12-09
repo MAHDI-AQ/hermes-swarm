@@ -8,7 +8,7 @@
  */
 
 import * as SdkNs from '@hermes/plugin-sdk'
-import { Component, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -128,12 +128,47 @@ const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {}
 const $liveStreams = createMiniStore({})
 const $liveActivities = createMiniStore({})
 const $swarmStatus = createMiniStore({})
-const $lightbox = createMiniStore(null)
-const openLightbox = item => $lightbox.set(item || null)
-const closeLightbox = () => $lightbox.set(null)
-const $mascotInspector = createMiniStore(null)
-const openMascotInspector = item => $mascotInspector.set(item || null)
-const closeMascotInspector = () => $mascotInspector.set(null)
+const PaneContext = createContext({ mountId: 'default', mascotMotion: 'smooth', uiPrefs: {} })
+const _mountedPanes = new Set()
+let _lastActivePaneId = ''
+
+const $lightbox = createMiniStore({})
+const getLightboxFor = (mountId = 'default') => {
+  const map = $lightbox.get()
+  return (map && map[mountId || 'default']) || null
+}
+const openLightbox = (item, mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $lightbox.get() || {}
+  $lightbox.set({ ...cur, [k]: item || null })
+}
+const closeLightbox = (mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $lightbox.get() || {}
+  if (!(k in cur)) return
+  const next = { ...cur }
+  delete next[k]
+  $lightbox.set(next)
+}
+
+const $mascotInspector = createMiniStore({})
+const getMascotInspectorFor = (mountId = 'default') => {
+  const map = $mascotInspector.get()
+  return (map && map[mountId || 'default']) || null
+}
+const openMascotInspector = (item, mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $mascotInspector.get() || {}
+  $mascotInspector.set({ ...cur, [k]: item || null })
+}
+const closeMascotInspector = (mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $mascotInspector.get() || {}
+  if (!(k in cur)) return
+  const next = { ...cur }
+  delete next[k]
+  $mascotInspector.set(next)
+}
 const FX_MODE_KEY = 'hsw:fxMode'
 const readStoredFxMode = () => {
   try {
@@ -1626,7 +1661,7 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v16.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ * hermes-swarm v17.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
  * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
  * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
@@ -2115,10 +2150,10 @@ const makeLayer = drawFn => {
 // ── State -> Expression / Gaze / Mouth / Blush Table ────────────────────────
 
 const STATE_EXPR = {
-  thinking: { eyes: 'open', gaze: [1, -1], brow: 'curious', mouth: 'curious', blush: 'soft' },
+  thinking: { eyes: 'open', gaze: [1, 0], brow: 'curious', mouth: 'curious', blush: 'soft' },
   writing: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'focused', blush: 'soft' },
   reading: { eyes: 'open', gaze: [-1, 0], brow: 'curious', mouth: 'focused', blush: 'soft' },
-  searching: { eyes: 'open', gaze: [-1, -1], brow: 'focused', mouth: 'curious', blush: 'soft' },
+  searching: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'curious', blush: 'soft' },
   running: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'cheerful', blush: 'soft' },
   waiting_tool: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'sipping', blush: 'soft' },
   coordinating: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'warm' },
@@ -2298,7 +2333,7 @@ function paintEyesOpenFrame(g, persona) {
         'OSSSSSSO',
         'OWWWWWWO',
         'WWWWWWWO',
-        '.WWWWWW.',
+        '.SWWWWS.',
         '..aaa...'
       ]
     : [
@@ -2306,8 +2341,8 @@ function paintEyesOpenFrame(g, persona) {
         'OSSSSSOO',
         'OWWWWWWO',
         'WWWWWWWW',
-        'WWWWWWW.',
-        '.WWWWW..',
+        'SWWWWWWS',
+        '.SSSSS..',
         '..aaa...'
       ]
   const y0 = isSharp || isGentle ? 23 : 22
@@ -3428,7 +3463,7 @@ const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
     buildCharacterLayers
   }
 /**
- * Hermes Swarm v16.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * Hermes Swarm v17.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
  * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
  *
  * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
@@ -4948,7 +4983,7 @@ function safeAnim(el, frames, opts) {
   }
 }
 
-function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'coffee', seed = '', size = 48 } = {}) {
+function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'coffee', seed = '', size = 48, includeBlink = true } = {}) {
   if (!svg || typeof svg.querySelector !== 'function') return []
   const anims = []
   const push = a => {
@@ -4980,6 +5015,7 @@ function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'cof
   const allowMicro = size >= 24
 
   const addNaturalBlink = (periodMs = 4400) => {
+    if (!includeBlink) return
     const d = -(h % periodMs)
     push(
       safeAnim(
@@ -5130,9 +5166,9 @@ function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'cof
         safeAnim(
           iris,
           [
-            { transform: 'translate3d(0.6px, -0.8px, 0)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'translate3d(1px, -1px, 0)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'translate3d(0.6px, -0.8px, 0)', offset: 1 }
+            { transform: 'translate3d(0.4px, -0.18px, 0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate3d(0.75px, -0.25px, 0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'translate3d(0.4px, -0.18px, 0)', offset: 1 }
           ],
           { duration: 2200, iterations: Infinity, delay: dT }
         )
@@ -5733,18 +5769,125 @@ const disposeAvatarFx = () => {
   }
 }
 
-function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant, size = 46, animated = true, seed = '' }) {
-  const fxMode = useFxMode()
+const MASCOT_DWELL_MS = 900
 
+function useSettledAnimState(rawAnimState, motionPref = 'smooth', immediate = false) {
+  const [settled, setSettled] = useState(rawAnimState)
+  const lastSwitchRef = useRef(0)
+
+  useEffect(() => {
+    if (rawAnimState === settled) return undefined
+    if (immediate || rawAnimState === 'done' || rawAnimState === 'blocked' || motionPref === 'off') {
+      lastSwitchRef.current = Date.now()
+      setSettled(rawAnimState)
+      return undefined
+    }
+    const elapsed = lastSwitchRef.current ? Date.now() - lastSwitchRef.current : MASCOT_DWELL_MS
+    const wait = Math.max(0, MASCOT_DWELL_MS - elapsed)
+    if (wait === 0) {
+      lastSwitchRef.current = Date.now()
+      setSettled(rawAnimState)
+      return undefined
+    }
+    const id = setTimeout(() => {
+      lastSwitchRef.current = Date.now()
+      setSettled(rawAnimState)
+    }, wait)
+    return () => clearTimeout(id)
+  }, [rawAnimState, settled, motionPref, immediate])
+
+  return immediate ? rawAnimState : settled
+}
+
+function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant, size = 64, animated = true, seed = '', mascotMotion = 'smooth' }) {
+  const fxMode = useFxMode()
+  const motionOff = fxMode === 'lite' || mascotMotion === 'off'
+  const motionMinimal = mascotMotion === 'minimal'
+
+  // Decoupled ambient blink + gentle breathing loop — NEVER cancelled/re-randomized on tool-state ticks!
+  useEffect(() => {
+    const wrap = wrapRef.current
+    const svg = svgRef.current
+    if (!wrap || !svg || !animated || motionOff || typeof window === 'undefined') {
+      return undefined
+    }
+    const eyesOpen = svg.querySelector('[data-ms-layer="eyes-open"]')
+    const eyesBlink = svg.querySelector('[data-ms-layer="eyes-blink"]')
+    const body = svg.querySelector('[data-ms-layer="body-rig"]')
+    const h = hashSeed(seed || 'ambient')
+    const periodMs = 4200 + (h % 900)
+    const d = -(h % periodMs)
+    const ambientAnims = []
+    const pushAmb = a => {
+      if (a) ambientAnims.push(a)
+    }
+    pushAmb(
+      safeAnimate(
+        eyesOpen,
+        [
+          { opacity: 1, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.92, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.96, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 1 }
+        ],
+        { duration: periodMs, iterations: Infinity, delay: d }
+      )
+    )
+    pushAmb(
+      safeAnimate(
+        eyesBlink,
+        [
+          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
+          { opacity: 1, offset: 0.92, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 0.96, easing: 'steps(1, end)' },
+          { opacity: 0, offset: 1 }
+        ],
+        { duration: periodMs, iterations: Infinity, delay: d }
+      )
+    )
+    if (motionMinimal && size >= 24) {
+      pushAmb(
+        safeAnimate(
+          body,
+          [
+            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
+            { transform: 'translate3d(0, -0.4px, 0)', offset: 0.5, easing: 'ease-in-out' },
+            { transform: 'translate3d(0, 0, 0)', offset: 1 }
+          ],
+          { duration: 3200, iterations: Infinity, delay: -(h % 3200) }
+        )
+      )
+    }
+    if (!ambientAnims.length) return undefined
+    ensureAvObservers()
+    const ambKey = `${seed || 'amb'}:ambient`
+    const rec = { anims: ambientAnims, visible: true }
+    _avTracked.set(ambKey, rec)
+    syncAvPlayback(rec)
+    return () => {
+      _avTracked.delete(ambKey)
+      for (const a of ambientAnims) {
+        try {
+          a.cancel()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }, [animated, motionOff, motionMinimal, size, seed, wrapRef, svgRef])
+
+  // State-specific action & aura choreography (blink decoupled so state switches stay butter-smooth!)
   useEffect(() => {
     const wrap = wrapRef.current
     const svg = svgRef.current
     const aura = auraRef.current
-    if (!wrap || !svg || !animated || fxMode === 'lite' || typeof window === 'undefined') {
+    if (!wrap || !svg || !animated || motionOff || typeof window === 'undefined') {
       return undefined
     }
 
-    const anims = collectMascotWaapiAnims(svg, { animState, idleVariant, seed, size })
+    const anims = motionMinimal
+      ? []
+      : collectMascotWaapiAnims(svg, { animState, idleVariant, seed, size, includeBlink: false })
     const h = hashSeed(seed || animState)
     if (aura) {
       let auraAnim = null
@@ -5816,13 +5959,13 @@ function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant
         }
       }
     }
-  }, [animState, idleVariant, size, animated, fxMode, seed, wrapRef, svgRef, auraRef])
+  }, [animState, idleVariant, size, animated, motionOff, motionMinimal, seed, wrapRef, svgRef, auraRef])
 }
 
 export const RoleAvatar = memo(function RoleAvatar({
   role = 'coder',
   memberName = '',
-  size = 28,
+  size = 32,
   retired = false,
   state = '',
   phase = '',
@@ -5830,21 +5973,24 @@ export const RoleAvatar = memo(function RoleAvatar({
   idleVariant = '',
   seed = '',
   animated,
+  immediate = false,
   className = '',
   inspectData = null,
   onInspect = null,
   inspectLabel = ''
 }) {
+  const { mountId, mascotMotion } = useContext(PaneContext)
   const norm = normalizeAvatarRole(role)
   const resolvedMemberName = memberName || (inspectData && inspectData.name) || ''
   const persona = getMemberPersona(norm, resolvedMemberName, seed)
   const pal = getAvatarPalette(norm, persona)
-  const animState = resolveAvatarAnimState({ state, phase, activityKind, retired })
+  const rawAnimState = resolveAvatarAnimState({ state, phase, activityKind, retired })
+  const animState = useSettledAnimState(rawAnimState, mascotMotion, immediate)
   const resolvedSeed = seed || resolvedMemberName || `${norm}:${size}`
   const resolvedIdle = resolveIdleVariant(resolvedSeed, norm, idleVariant)
   const fxMode = useFxMode()
   const isAnimated = animated !== undefined ? Boolean(animated) : true
-  const isLive = isAnimated && fxMode !== 'lite' && !retired
+  const isLive = isAnimated && fxMode !== 'lite' && mascotMotion !== 'off' && !retired
   const wrapRef = useRef(null)
   const svgRef = useRef(null)
   const auraRef = useRef(null)
@@ -5855,7 +6001,8 @@ export const RoleAvatar = memo(function RoleAvatar({
     idleVariant: resolvedIdle,
     size,
     animated: isAnimated,
-    seed: resolvedSeed
+    seed: resolvedSeed,
+    mascotMotion
   })
 
   const triggerInspect = e => {
@@ -5864,14 +6011,17 @@ export const RoleAvatar = memo(function RoleAvatar({
     if (typeof onInspect === 'function') {
       onInspect()
     } else if (inspectData) {
-      openMascotInspector({
-        ...inspectData,
-        name: inspectData.name || resolvedMemberName,
-        role: norm,
-        seed: resolvedSeed,
-        idleVariant: resolvedIdle,
-        animState
-      })
+      openMascotInspector(
+        {
+          ...inspectData,
+          name: inspectData.name || resolvedMemberName,
+          role: norm,
+          seed: resolvedSeed,
+          idleVariant: resolvedIdle,
+          animState
+        },
+        mountId
+      )
     }
   }
 
@@ -6239,6 +6389,7 @@ function useAttachmentContent(ctx, scopeId, att, shouldLoad, viewer = '', stored
 }
 
 const AttachmentThumb = memo(function AttachmentThumb({ t, ctx, viewer = '', scopeId, att }) {
+  const { mountId } = useContext(PaneContext)
   const name = String((att && (att.name || att.caption || att.path)) || t('attachments.image'))
   const bytesTxt = formatBytesShort(att && (att.bytes ?? att.byte_size))
   const content = useAttachmentContent(ctx, scopeId, att, true, viewer)
@@ -6248,7 +6399,7 @@ const AttachmentThumb = memo(function AttachmentThumb({ t, ctx, viewer = '', sco
     className: cn('hsw-attach-thumb', content.loading && 'is-loading', content.error && 'is-err'),
     title: att && att.caption ? `${name} — ${att.caption}` : name,
     'aria-label': `${t('attachments.openMedia')}: ${name}`,
-    onClick: () => openLightbox({ att, scopeId, viewer }),
+    onClick: () => openLightbox({ att, scopeId, viewer }, mountId),
     children: [
       jsx(
         'div',
@@ -6461,7 +6612,9 @@ const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, viewer = '', sco
 })
 
 const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode }) {
-  const item = useSyncExternalStore($lightbox.subscribe, $lightbox.get, $lightbox.get)
+  const { mountId } = useContext(PaneContext)
+  const itemMap = useSyncExternalStore($lightbox.subscribe, $lightbox.get, $lightbox.get)
+  const item = (itemMap && itemMap[mountId || 'default']) || null
   const cardRef = useRef(null)
   const att = item ? item.att : null
   const scopeId = item ? item.scopeId || '' : ''
@@ -6474,12 +6627,12 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
       if (ev.key === 'Escape') {
         ev.stopPropagation()
         if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
-        closeLightbox()
+        closeLightbox(mountId)
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [att])
+  }, [att, mountId])
 
   useEffect(() => {
     const el = cardRef.current
@@ -6515,7 +6668,7 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
     'aria-modal': 'true',
     'aria-label': name,
     onClick: e => {
-      if (e.target === e.currentTarget) closeLightbox()
+      if (e.target === e.currentTarget) closeLightbox(mountId)
     },
     children: jsxs('div', {
       ref: cardRef,
@@ -6534,7 +6687,7 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
                 {
                   type: 'button',
                   className: 'hsw-retire-btn',
-                  onClick: closeLightbox,
+                  onClick: () => closeLightbox(mountId),
                   children: t('attachments.close')
                 },
                 'close'
@@ -6965,7 +7118,9 @@ const MissionPhaseHud = memo(function MissionPhaseHud({ t, data, className = '' 
 })
 
 const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, onSelectMember, fxMode }) {
-  const item = useSyncExternalStore($mascotInspector.subscribe, $mascotInspector.get, $mascotInspector.get)
+  const { mountId } = useContext(PaneContext)
+  const itemMap = useSyncExternalStore($mascotInspector.subscribe, $mascotInspector.get, $mascotInspector.get)
+  const item = (itemMap && itemMap[mountId || 'default']) || null
   const cardRef = useRef(null)
   const [previewState, setPreviewState] = useState('live')
   const [previewIdle, setPreviewIdle] = useState('auto')
@@ -6984,12 +7139,12 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
       if (ev.key === 'Escape') {
         ev.stopPropagation()
         if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
-        closeMascotInspector()
+        closeMascotInspector(mountId)
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [item])
+  }, [item, mountId])
 
   useEffect(() => {
     const el = cardRef.current
@@ -7056,7 +7211,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
     'aria-modal': 'true',
     'aria-label': t('mascot.studioTitle', name),
     onClick: e => {
-      if (e.target === e.currentTarget) closeMascotInspector()
+      if (e.target === e.currentTarget) closeMascotInspector(mountId)
     },
     children: jsxs('div', {
       ref: cardRef,
@@ -7082,7 +7237,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
                       className: 'hsw-link-btn',
                       onClick: () => {
                         const sid = memberObj.session
-                        closeMascotInspector()
+                        closeMascotInspector(mountId)
                         onSelectMember(sid)
                       },
                       children: t('mascot.openSession')
@@ -7095,7 +7250,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
                 {
                   type: 'button',
                   className: 'hsw-retire-btn',
-                  onClick: closeMascotInspector,
+                  onClick: () => closeMascotInspector(mountId),
                   children: t('attachments.close')
                 },
                 'close'
@@ -7143,6 +7298,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
                             idleVariant: effectiveIdle,
                             seed,
                             animated: true,
+                            immediate: true,
                             className: 'hsw-studio-avatar'
                           },
                           'av'
@@ -10531,7 +10687,7 @@ const WorkstreamCard = memo(function WorkstreamCard({
   })
 })
 
-const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
+const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectMember }) {
   const name = String(tm.name || tm.role || 'Coordinator').trim()
   const actInfo = useMemberLiveActivity(tm)
   const retired = actInfo.retired
@@ -10567,7 +10723,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, onSelectMember }) {
         {
           role: avatarRole,
           memberName: name,
-          size: 46,
+          size: compact ? 48 : 64,
           retired,
           state: tm.display_state || tm.state || '',
           phase: actInfo.phase,
@@ -10930,7 +11086,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '16.0.0',
+    version: '17.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -11394,6 +11550,8 @@ const Overview = memo(function Overview({
     return (preferred.length ? preferred : members).slice(0, 3)
   }, [overview.team_preview, data.members])
 
+  const { uiPrefs } = useContext(PaneContext)
+  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 8) || 8)
   const totalSwarmMembers = Math.max(teamPreview.length, Array.isArray(data.members) ? data.members.length : 0)
   const teamGrouped = useMemo(() => {
     const active = []
@@ -11402,7 +11560,7 @@ const Overview = memo(function Overview({
       if (isSettledMember(tm)) settled.push(tm)
       else active.push(tm)
     }
-    if (active.length > 8) {
+    if (active.length > collapseThreshold) {
       active.sort((a, b) => {
         const da = TRIAGE_ORDER[resolveMemberTriageTier(a)] ?? 9
         const db = TRIAGE_ORDER[resolveMemberTriageTier(b)] ?? 9
@@ -11411,11 +11569,12 @@ const Overview = memo(function Overview({
       })
     }
     return { active, settled }
-  }, [teamPreview])
+  }, [teamPreview, collapseThreshold])
   const showOvCompleted =
     ovCompletedOpen !== null
       ? ovCompletedOpen
-      : teamGrouped.active.length === 0 || totalSwarmMembers <= 8
+      : teamGrouped.active.length === 0 || totalSwarmMembers <= collapseThreshold
+  const ovTeamDensity = resolveAdaptiveDensity('auto', teamGrouped.active.length || teamPreview.length)
 
   const summaryProg = overview.summary_progress || {}
   const scopeCancelled = isSwarmCancelled(data)
@@ -11991,17 +12150,24 @@ const Overview = memo(function Overview({
               className: 'hsw-section',
               children: [
                 jsx('div', { className: 'hsw-section-label', children: t('overview.team') }, 'lbl'),
-                totalSwarmMembers <= 8 || teamGrouped.settled.length === 0
+                totalSwarmMembers <= collapseThreshold || teamGrouped.settled.length === 0
                   ? jsx(
                       'div',
                       {
-                        className: 'hsw-team-grid',
+                        className: cn('hsw-team-grid', `is-${ovTeamDensity}`),
+                        'data-mc-mode': ovTeamDensity,
                         children: teamPreview.map(tm =>
-                          jsx(
-                            TeamCard,
-                            { t, tm, tel: telFor[tm.session], onSelectMember },
-                            String(tm.session || tm.name || tm.role || 'Coordinator')
-                          )
+                          ovTeamDensity === 'matrix'
+                            ? jsx(
+                                MemberMatrixCell,
+                                { t, m: tm, tel: telFor[tm.session], active: false, onSelect: mem => mem.session && onSelectMember(mem.session) },
+                                String(tm.session || tm.name || tm.role || 'Coordinator')
+                              )
+                            : jsx(
+                                TeamCard,
+                                { t, tm, tel: telFor[tm.session], compact: ovTeamDensity === 'tiles', onSelectMember },
+                                String(tm.session || tm.name || tm.role || 'Coordinator')
+                              )
                         )
                       },
                       'grid'
@@ -12011,13 +12177,20 @@ const Overview = memo(function Overview({
                         ? jsx(
                             'div',
                             {
-                              className: 'hsw-team-grid',
+                              className: cn('hsw-team-grid', `is-${ovTeamDensity}`),
+                              'data-mc-mode': ovTeamDensity,
                               children: teamGrouped.active.map(tm =>
-                                jsx(
-                                  TeamCard,
-                                  { t, tm, tel: telFor[tm.session], onSelectMember },
-                                  String(tm.session || tm.name || tm.role || 'Coordinator')
-                                )
+                                ovTeamDensity === 'matrix'
+                                  ? jsx(
+                                      MemberMatrixCell,
+                                      { t, m: tm, tel: telFor[tm.session], active: false, onSelect: mem => mem.session && onSelectMember(mem.session) },
+                                      String(tm.session || tm.name || tm.role || 'Coordinator')
+                                    )
+                                  : jsx(
+                                      TeamCard,
+                                      { t, tm, tel: telFor[tm.session], compact: ovTeamDensity === 'tiles', onSelectMember },
+                                      String(tm.session || tm.name || tm.role || 'Coordinator')
+                                    )
                               )
                             },
                             'grid-act'
@@ -12045,11 +12218,11 @@ const Overview = memo(function Overview({
                         ? jsx(
                             'div',
                             {
-                              className: 'hsw-team-grid',
+                              className: cn('hsw-team-grid', teamGrouped.settled.length >= 9 ? 'is-tiles' : 'is-cards'),
                               children: teamGrouped.settled.map(tm =>
                                 jsx(
                                   TeamCard,
-                                  { t, tm, tel: telFor[tm.session], onSelectMember },
+                                  { t, tm, tel: telFor[tm.session], compact: teamGrouped.settled.length >= 9, onSelectMember },
                                   String(tm.session || tm.name || tm.role || 'Coordinator')
                                 )
                               )
@@ -12122,7 +12295,7 @@ const BoardCard = memo(function BoardCard({
     className: cn('hsw-board-card', `is-${kind}`, isHighlighted && 'is-highlighted'),
     onClick: isHighlighted && onClearHighlight ? onClearHighlight : undefined,
     children: [
-      jsx(RoleAvatar, { role: avatarRole, memberName: senderLabel, seed: m.from_session || senderLabel, size: 34, retired, animated: false }, 'av'),
+      jsx(RoleAvatar, { role: avatarRole, memberName: senderLabel, seed: m.from_session || senderLabel, size: 32, retired, animated: false }, 'av'),
       jsxs(
         'div',
         {
@@ -14379,7 +14552,7 @@ export function LaneDetail({
               {
                 role: avatarRole,
                 memberName: name,
-                size: 58,
+                size: 64,
                 retired,
                 state: member.display_state || member.state || '',
                 phase: actInfo.phase || (liveStream && liveStream.phase) || '',
@@ -14992,7 +15165,86 @@ const MemberSparkline = memo(function MemberSparkline({ bins, tone = 'info' }) {
   )
 })
 
-const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, compact = false, onSelect, onSelectScope }) {
+const resolveAdaptiveDensity = (pref, count) => {
+  const p = String(pref || 'auto').toLowerCase()
+  if (p === 'cards') return 'cards'
+  if (p === 'matrix') return 'matrix'
+  if (p === 'tiles') return 'tiles'
+  const n = Number(count) || 0
+  if (n >= 25) return 'matrix'
+  if (n >= 9) return 'tiles'
+  return 'cards'
+}
+
+const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onSelect }) {
+  const name = label(m)
+  const actInfo = useMemberLiveActivity(m)
+  const retired = actInfo.retired
+  const dormant = actInfo.dormant
+  const settled = actInfo.settled
+  const working = actInfo.working
+  const isStandby = actInfo.isStandby
+  const stateTone = toneOf(m)
+  const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
+  const mTel = tel || m.telemetry || {}
+  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const tokCount = Number(mTel.tokens || mTel.proc) || 0
+  const statusTxt = stateWord(t, m)
+  const tipParts = [`@${name}`, m.role_profile || avatarRole, statusTxt]
+  if (actInfo.activityDetail) tipParts.push(actInfo.activityDetail)
+  if (callsCount > 0) tipParts.push(t('panel.callsCompact', num(callsCount)))
+  if (tokCount > 0) tipParts.push(t('panel.tokensCompact', num(tokCount)))
+
+  return jsxs('button', {
+    type: 'button',
+    className: cn(
+      'hsw-member-card hsw-matrix-cell is-matrix',
+      retired && 'is-retired',
+      working && 'is-live',
+      isStandby && 'is-standby',
+      active && 'is-selected',
+      `is-ring-${stateTone}`
+    ),
+    'data-standby': isStandby ? '1' : '0',
+    'data-dormant': dormant ? '1' : '0',
+    'data-settled': settled ? '1' : '0',
+    title: tipParts.join(' · '),
+    'aria-label': `@${name} — ${statusTxt}`,
+    onClick: () => onSelect(m),
+    children: [
+      jsxs(
+        'span',
+        {
+          className: cn('hsw-matrix-av-ring', `is-${stateTone}`, working && 'is-live'),
+          children: [
+            jsx(
+              RoleAvatar,
+              {
+                role: avatarRole,
+                memberName: name,
+                size: 32,
+                retired,
+                state: m.display_state || m.state || '',
+                phase: actInfo.phase || (m.live_stream && m.live_stream.phase) || '',
+                activityKind: actInfo.activityKind || (m.live_activity && m.live_activity.kind) || '',
+                seed: m.session || name,
+                animated: true,
+                inspectLabel: t('mascot.inspectHint', name),
+                inspectData: { session: m.session || '', name, member: m, tel: mTel }
+              },
+              'av'
+            ),
+            jsx(StateDot, { m, className: 'hsw-matrix-dot' }, 'dot')
+          ]
+        },
+        'ring'
+      ),
+      jsx('span', { className: 'hsw-member-name hsw-matrix-name', children: `@${name}` }, 'nm')
+    ]
+  })
+})
+
+const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, compact = false, tile = false, onSelect, onSelectScope }) {
   const name = label(m)
   const actInfo = useMemberLiveActivity(m)
   const retired = actInfo.retired
@@ -15129,6 +15381,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
     className: cn(
       'hsw-member-card',
       compact && 'is-compact',
+      tile && 'is-tile',
       retired && 'is-retired',
       working && 'is-live',
       isStandby && 'is-standby',
@@ -15145,7 +15398,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
         {
           role: avatarRole,
           memberName: name,
-          size: compact ? 38 : 46,
+          size: tile || compact ? 48 : 64,
           retired,
           state: m.display_state || m.state || '',
           phase: actInfo.phase || (m.live_stream && m.live_stream.phase) || '',
@@ -15321,8 +15574,13 @@ const Members = memo(function Members({
   workstreamFilter = 'all',
   onWorkstreamFilter = null
 }) {
+  const { uiPrefs } = useContext(PaneContext)
+  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 8) || 8)
+  const defaultDensity = String((uiPrefs && uiPrefs.default_members_density) || 'auto').toLowerCase()
   const [query, setQuery] = useState('')
   const [triageFilter, setTriageFilter] = useState('all')
+  const [densityPref, setDensityPref] = useState(null)
+  const [collapsedPods, setCollapsedPods] = useState({})
   const [cursorSession, setCursorSession] = useState(null)
   const [retiredOpen, setRetiredOpen] = useState(null)
   const [isWide, setIsWide] = useState(false)
@@ -15403,9 +15661,32 @@ const Members = memo(function Members({
     return searchMatched.filter(m => isSettledMember(m))
   }, [searchMatched, triageFilter])
   const denseMode = teamRows.length > 8
+  const activeDensityPref = densityPref || defaultDensity || 'auto'
+  const effectiveDensity = resolveAdaptiveDensity(activeDensityPref, teamRows.length)
+  const podGroups = useMemo(() => {
+    if (effectiveDensity !== 'matrix') return []
+    const byPod = new Map()
+    for (const m of teamRows) {
+      const podKey = String(m.pod_label || m.workstream_id || m.parent_scope_id || '').trim() || '__default__'
+      let entry = byPod.get(podKey)
+      if (!entry) {
+        const wsLabel = m.workstream_id && wsIndex.byId.has(m.workstream_id) ? wsIndex.byId.get(m.workstream_id).title : ''
+        entry = {
+          id: podKey,
+          label: String(m.pod_label || wsLabel || m.scope_label || t('members.podDefault')),
+          lead: '',
+          members: []
+        }
+        byPod.set(podKey, entry)
+      }
+      if (m.is_lead && !entry.lead) entry.lead = label(m)
+      entry.members.push(m)
+    }
+    return [...byPod.values()]
+  }, [effectiveDensity, teamRows, wsIndex, t])
   const filtered = useMemo(() => [...teamRows, ...retiredRows], [teamRows, retiredRows])
   const showRetired =
-    retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q) || searchMatched.length <= 8
+    retiredOpen !== null ? retiredOpen : teamRows.length === 0 || Boolean(q) || searchMatched.length <= collapseThreshold
   const navRows = useMemo(() => (showRetired ? [...teamRows, ...retiredRows] : teamRows), [teamRows, retiredRows, showRetired])
 
   useEffect(() => {
@@ -15457,7 +15738,7 @@ const Members = memo(function Members({
     : null
   const closed = Boolean((data.status || {}).closed)
   const rootOwner = (data.root_swarm || data.swarm || {}).owner || (data.viewer || {}).session || ''
-  const detailMember = isWide ? selectedMember || teamRows[0] || retiredRows[0] || members[0] || null : selectedMember
+  const detailMember = selectedMember
   const highlightedSession = detailMember ? detailMember.session : cursorSession
 
   if (!isWide && selectedMember) {
@@ -15581,6 +15862,34 @@ const Members = memo(function Members({
                 })
               },
               'triage'
+            ),
+            jsx(
+              'div',
+              {
+                className: 'hsw-density-bar',
+                'data-density-toggle': '1',
+                role: 'group',
+                'aria-label': t('members.densityLabel'),
+                children: [
+                  { id: 'auto', label: t('members.densityAuto') },
+                  { id: 'cards', label: t('members.densityCards') },
+                  { id: 'matrix', label: t('members.densityMatrix') }
+                ].map(opt =>
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: cn('hsw-density-btn', activeDensityPref === opt.id && 'is-on'),
+                      'aria-pressed': activeDensityPref === opt.id,
+                      'data-density-opt': opt.id,
+                      onClick: () => setDensityPref(opt.id),
+                      children: opt.label
+                    },
+                    opt.id
+                  )
+                )
+              },
+              'density'
             )
           ]
         },
@@ -15626,22 +15935,85 @@ const Members = memo(function Members({
                             },
                             'head'
                           ),
-                          ...teamRows.map(m =>
-                            jsx(
-                              MemberCard,
-                              {
-                                t,
-                                m,
-                                tel: telFor[m.session],
-                                isAllView,
-                                active: m.session === highlightedSession,
-                                compact: denseMode,
-                                onSelect,
-                                onSelectScope
-                              },
-                              m.session
-                            )
-                          )
+                          effectiveDensity === 'matrix'
+                            ? podGroups.map(pod => {
+                                const isPodOpen = collapsedPods[pod.id] !== true
+                                return jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-pod-sec',
+                                    'data-pod-group': pod.id,
+                                    children: [
+                                      jsxs(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'hsw-group-toggle hsw-pod-head',
+                                          'aria-expanded': isPodOpen,
+                                          onClick: () => setCollapsedPods(prev => ({ ...prev, [pod.id]: isPodOpen })),
+                                          children: [
+                                            jsx('span', { className: 'hsw-section-label-inline', children: pod.label }, 'lbl'),
+                                            pod.lead ? jsx('span', { className: 'hsw-chip hsw-mono', children: `${t('members.podLead')} @${pod.lead}` }, 'ld') : null,
+                                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${pod.members.length})` }, 'cnt'),
+                                            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                            jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: isPodOpen ? '⌄' : '›' }, 'chv')
+                                          ]
+                                        },
+                                        'hd'
+                                      ),
+                                      isPodOpen
+                                        ? jsx(
+                                            'div',
+                                            {
+                                              className: 'hsw-mc-grid is-matrix',
+                                              'data-mc-mode': 'matrix',
+                                              children: pod.members.map(m =>
+                                                jsx(
+                                                  MemberMatrixCell,
+                                                  {
+                                                    t,
+                                                    m,
+                                                    tel: telFor[m.session],
+                                                    active: m.session === highlightedSession,
+                                                    onSelect
+                                                  },
+                                                  m.session
+                                                )
+                                              )
+                                            },
+                                            'grid'
+                                          )
+                                        : null
+                                    ]
+                                  },
+                                  pod.id
+                                )
+                              })
+                            : jsx(
+                                'div',
+                                {
+                                  className: cn('hsw-mc-grid', `is-${effectiveDensity}`),
+                                  'data-mc-mode': effectiveDensity,
+                                  children: teamRows.map(m =>
+                                    jsx(
+                                      MemberCard,
+                                      {
+                                        t,
+                                        m,
+                                        tel: telFor[m.session],
+                                        isAllView,
+                                        active: m.session === highlightedSession,
+                                        compact: denseMode || effectiveDensity === 'tiles',
+                                        tile: effectiveDensity === 'tiles',
+                                        onSelect,
+                                        onSelectScope
+                                      },
+                                      m.session
+                                    )
+                                  )
+                                },
+                                'mc-grid'
+                              )
                         ]
                       },
                       'team-sec'
@@ -15736,7 +16108,7 @@ const Members = memo(function Members({
               allMembers: members,
               artifacts: data.artifacts || [],
               wsLive,
-              showBack: false,
+              showBack: true,
               onSelectScope,
               onBack: () => onSelect(null),
               onAsk,
@@ -16130,7 +16502,7 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
               {
                 role: node.avatar_role || 'coder',
                 memberName: node.label || '',
-                size: 26,
+                size: 32,
                 retired: Boolean(node.replayRetired),
                 state: node.replayState || (liveMeta && (liveMeta.display_state || liveMeta.state)) || node.state || '',
                 phase: (liveMeta && liveMeta.live_stream && liveMeta.live_stream.phase) || '',
@@ -16324,7 +16696,7 @@ const HiveCanvas = memo(function HiveCanvas({
                 {
                   role: graph.center.avatar_role || 'coordinator',
                   memberName: graph.center.label || '',
-                  size: 40,
+                  size: 48,
                   retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                   state: replay.centerState || graph.center.state || '',
                   seed: graph.center.session || graph.center.id || 'coordinator'
@@ -16462,7 +16834,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                           {
                                             role: n.avatar_role,
                                             memberName: n.label || '',
-                                            size: 30,
+                                            size: 32,
                                             retired: n.replayRetired,
                                             state: n.replayState || n.state || '',
                                             seed: n.session || n.id || n.label
@@ -16687,7 +17059,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                                   {
                                                     role: n.avatar_role,
                                                     memberName: n.label || '',
-                                                    size: 34,
+                                                    size: 32,
                                                     retired: n.replayRetired,
                                                     state: n.replayState || n.state || '',
                                                     seed: n.session || n.id || n.label
@@ -17207,7 +17579,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                   {
                     role: n.avatar_role || 'coder',
                     memberName: n.label || '',
-                    size: isCenter ? 28 : 26,
+                    size: 32,
                     retired: Boolean(n.replayRetired),
                     state: n.replayState || n.state || '',
                     seed: n.session || n.id || n.label
@@ -17431,7 +17803,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                       {
                         role: graph.center.avatar_role || 'coordinator',
                         memberName: graph.center.label || '',
-                        size: 30,
+                        size: 32,
                         retired: replay.centerState === 'retired' || graph.center.state === 'retired',
                         state: replay.centerState || graph.center.state || '',
                         seed: graph.center.session || graph.center.id || 'coordinator'
@@ -17493,7 +17865,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                               {
                                 role: n.avatar_role,
                                 memberName: n.label || '',
-                                size: 26,
+                                size: 32,
                                 retired: n.replayRetired,
                                 state: n.replayState || n.state || '',
                                 seed: n.session || n.id || n.label
@@ -17860,7 +18232,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
                           {
                             role: ln.avatar_role || 'coder',
                             memberName: ln.label || '',
-                            size: 28,
+                            size: 32,
                             retired: st === 'retired',
                             state: ln.state || '',
                             seed: ln.session || ln.id || ln.label
@@ -19324,10 +19696,21 @@ const Panel = memo(function Panel({
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
+  const { mountId } = useContext(PaneContext)
   const fxMode = useFxMode()
   const ref = useRef(null)
   const dragRef = useRef(null)
   useCelebrationWatcher(ref, data, fxMode)
+
+  useEffect(() => {
+    _mountedPanes.add(mountId)
+    return () => {
+      _mountedPanes.delete(mountId)
+      if (_lastActivePaneId === mountId) _lastActivePaneId = ''
+      closeMascotInspector(mountId)
+      closeLightbox(mountId)
+    }
+  }, [mountId])
 
   useEffect(() => {
     setWorkstreamFilter('all')
@@ -19338,7 +19721,9 @@ const Panel = memo(function Panel({
     setWorkstreamFilter('all')
     setHighlightSeq(null)
     setPaletteOpen(false)
-  }, [viewer])
+    closeMascotInspector(mountId)
+    closeLightbox(mountId)
+  }, [viewer, mountId])
 
   useEffect(() => {
     setLastSyncMs(Date.now())
@@ -19352,6 +19737,12 @@ const Panel = memo(function Panel({
   useEffect(() => {
     const onGlobalKey = event => {
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k') {
+        const rootEl = ref.current
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+        const isFocusedHere = Boolean(rootEl && activeEl && rootEl.contains(activeEl))
+        const isSinglePane = _mountedPanes.size <= 1
+        const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
+        if (!isFocusedHere && !isSinglePane && !isLastActive) return
         event.preventDefault()
         event.stopPropagation()
         setPaletteOpen(v => !v)
@@ -19368,7 +19759,7 @@ const Panel = memo(function Panel({
       return () => window.removeEventListener('keydown', onGlobalKey)
     }
     return undefined
-  }, [paletteOpen])
+  }, [paletteOpen, mountId])
 
   useEffect(() => {
     const onKey = event => {
@@ -19378,14 +19769,14 @@ const Panel = memo(function Panel({
         setPaletteOpen(false)
         return
       }
-      if ($mascotInspector.get()) {
+      if (getMascotInspectorFor(mountId)) {
         event.stopPropagation()
-        closeMascotInspector()
+        closeMascotInspector(mountId)
         return
       }
-      if ($lightbox.get()) {
+      if (getLightboxFor(mountId)) {
         event.stopPropagation()
-        closeLightbox()
+        closeLightbox(mountId)
         return
       }
       if (selectedMember) {
@@ -19404,7 +19795,7 @@ const Panel = memo(function Panel({
     if (!node) return undefined
     node.addEventListener('keydown', onKey)
     return () => node.removeEventListener('keydown', onKey)
-  }, [paletteOpen, selectedMember, activeWorkstreamId, onClose, onSelectMember])
+  }, [paletteOpen, selectedMember, activeWorkstreamId, onClose, onSelectMember, mountId])
 
   const onPointerDown = useCallback(
     event => {
@@ -19559,6 +19950,13 @@ const Panel = memo(function Panel({
     className: 'hsw-panel',
     role: 'region',
     'aria-label': t('panel.label'),
+    'data-mount-id': mountId,
+    onPointerDownCapture: () => {
+      _lastActivePaneId = mountId
+    },
+    onFocusCapture: () => {
+      _lastActivePaneId = mountId
+    },
     style: { height: panelHeight },
     children: [
       jsx(
@@ -20013,43 +20411,54 @@ function SwarmSurface({ ctx }) {
 
   useEffect(() => retainFxLayer(), [])
 
+  const paneCtxValue = useMemo(() => {
+    const prefs = (data && data.ui_prefs && typeof data.ui_prefs === 'object') ? data.ui_prefs : {}
+    const rawMotion = String(prefs.mascot_motion || 'smooth').toLowerCase()
+    const mascotMotion = rawMotion === 'off' || rawMotion === 'minimal' ? rawMotion : 'smooth'
+    return { mountId: mountIdRef.current, mascotMotion, uiPrefs: prefs }
+  }, [data])
+
   if (!viewer || !data) return null
 
-  return jsxs('div', {
-    className: 'hsw-root',
-    'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
-    'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
-    children: [
-      expanded
-        ? jsx(
-            Panel,
-            {
-              t,
-              ctx,
-              viewer,
-              scopeId,
-              data,
-              ui,
-              uiKey,
-              tab,
-              height,
-              wsLive: events.live,
-              selectedMember,
-              onSelectMember: setSelectedMember,
-              onTab: onTabChange,
-              onSelectScope,
-              onClose,
-              onAsk,
-              onOpenSession,
-              onMutate,
-              onLoadOlderBoard: loadOlderBoard,
-              telemetry: tele
-            },
-            'panel'
-          )
-        : null,
-      jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
-    ]
+  return jsx(PaneContext.Provider, {
+    value: paneCtxValue,
+    children: jsxs('div', {
+      className: 'hsw-root',
+      'data-swarm-surface': (data.root_swarm || data.swarm || {}).short || '',
+      'data-mount-id': mountIdRef.current,
+      'data-hsw-fx': fxMode === 'lite' ? 'lite' : 'full',
+      children: [
+        expanded
+          ? jsx(
+              Panel,
+              {
+                t,
+                ctx,
+                viewer,
+                scopeId,
+                data,
+                ui,
+                uiKey,
+                tab,
+                height,
+                wsLive: events.live,
+                selectedMember,
+                onSelectMember: setSelectedMember,
+                onTab: onTabChange,
+                onSelectScope,
+                onClose,
+                onAsk,
+                onOpenSession,
+                onMutate,
+                onLoadOlderBoard: loadOlderBoard,
+                telemetry: tele
+              },
+              'panel'
+            )
+          : null,
+        jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
+      ]
+    })
   })
 }
 
@@ -20336,6 +20745,7 @@ const CSS = `
 .hsw-avatar.is-inspectable:hover{transform:scale(1.04);box-shadow:0 0 0 1.5px var(--ui-accent),0 4px 12px rgba(0,0,0,.35)}
 .hsw-avatar.is-inspectable:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-avatar-svg{position:relative;z-index:2;width:100%;height:100%;display:block;overflow:visible;image-rendering:crisp-edges;image-rendering:pixelated}
+.hsw-avatar-svg [data-ms-layer="eyes-open"],.hsw-avatar-svg [data-ms-layer="eyes-happy"],.hsw-avatar-svg [data-ms-layer="eyes-squint"],.hsw-avatar-svg [data-ms-layer="eyes-wide"],.hsw-avatar-svg [data-ms-layer="pose-action"],.hsw-avatar-svg [data-ms-layer="fx-layer"]{transition:opacity .22s ease}
 .hsw-av-aura{position:absolute;inset:-2px;z-index:1;pointer-events:none;border-radius:inherit;opacity:0;background:radial-gradient(circle at 58% 62%,color-mix(in srgb,currentColor 38%,transparent) 0%,transparent 72%)}
 .hsw-avatar[data-av-live="1"] .hsw-av-aura,.hsw-avatar[data-av-live="1"] [data-ms-layer="body-rig"],.hsw-avatar[data-av-live="1"] [data-ms-layer="head-rig"],.hsw-avatar[data-av-live="1"] [data-ms-layer="screen-glow"]{will-change:transform,opacity}
 .hsw-avatar [data-ms-layer="body-rig"]{transform-box:view-box;transform-origin:64px 98px}
@@ -20352,6 +20762,25 @@ const CSS = `
 .hsw-avatar.is-retired{opacity:.62;filter:saturate(.5)}
 
 .hsw-feed,.hsw-members-root,.hsw-members-wrap{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column;overflow:hidden}
+.hsw-members-wrap{container:hsw-members / inline-size}
+.hsw-density-bar{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);flex-shrink:0}
+.hsw-density-btn{height:22px;padding:0 7px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:10.5px;font-weight:600;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.hsw-density-btn:hover{color:var(--ui-text-primary);background:var(--ui-row-hover-background)}
+.hsw-density-btn.is-on{background:color-mix(in srgb,var(--ui-accent) 18%,transparent);color:var(--ui-text-primary)}
+.hsw-mc-grid{display:grid;grid-template-columns:1fr;gap:6px;min-width:0}
+.hsw-mc-grid.is-tiles,.hsw-team-grid.is-tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(185px,1fr));gap:6px}
+.hsw-mc-grid.is-matrix,.hsw-team-grid.is-matrix{display:grid;grid-template-columns:repeat(auto-fill,minmax(56px,1fr));gap:6px}
+.hsw-member-card.is-tile{padding:7px 8px;gap:8px;border-color:var(--ui-stroke-tertiary);background:color-mix(in srgb,var(--ui-bg-secondary) 55%,transparent)}
+.hsw-matrix-cell{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:6px 4px;border-radius:9px;border:1px solid var(--ui-stroke-tertiary);background:color-mix(in srgb,var(--ui-bg-secondary) 48%,transparent);text-align:center}
+.hsw-matrix-av-ring{position:relative;display:inline-flex;align-items:center;justify-content:center;padding:2px;border-radius:10px;border:1.5px solid var(--ui-stroke-tertiary)}
+.hsw-matrix-av-ring.is-live,.hsw-matrix-av-ring.is-good{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 62%,transparent)}
+.hsw-matrix-av-ring.is-warn{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 68%,transparent)}
+.hsw-matrix-av-ring.is-bad{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 72%,transparent)}
+.hsw-matrix-dot{position:absolute;right:-2px;bottom:-2px}
+.hsw-matrix-name{font-size:10px;line-height:1.15;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-pod-sec{display:flex;flex-direction:column;gap:5px;min-width:0}
+.hsw-pod-head{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--ui-bg-tertiary) 60%,transparent)}
+@container hsw-members (min-width: 560px){ .hsw-mc-grid.is-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px} }
 .hsw-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:10px 14px 6px}
 .hsw-search-wrap{flex:1 1 160px;min-width:0}
 .hsw-search{width:100%;background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);border-radius:8px;padding:4px 10px}
@@ -21037,7 +21466,8 @@ const CSS = `
 
 @container hsw-panel (min-width: 820px){
   .hsw-ws-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;overflow:visible}
-  .hsw-team-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:8px;overflow:visible}
+  .hsw-team-grid.is-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;overflow:visible}
+.hsw-team-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;overflow:visible}
   .hsw-members-split{flex-direction:row;overflow:hidden}
   .hsw-members-split>.hsw-members-master{flex:0 0 clamp(290px,36%,380px);border-right:1px solid var(--ui-stroke-tertiary);min-width:0;min-height:0;overflow:hidden}
   .hsw-members-split>.hsw-members-detail{display:flex;flex:1;min-width:0;min-height:0;overflow:hidden}
@@ -21249,7 +21679,13 @@ const EN = {
     triageLabel: 'Filter by status',
     triageAttention: 'Attention',
     triageActive: 'Active',
-    triageStandby: 'Standby'
+    triageStandby: 'Standby',
+    densityLabel: 'Layout density',
+    densityAuto: 'Auto',
+    densityCards: 'Cards',
+    densityMatrix: 'Matrix',
+    podDefault: 'Core Pod',
+    podLead: 'Lead'
   },
   attachments: {
     image: 'Image',
@@ -21638,7 +22074,13 @@ const AR = {
     triageLabel: 'تصفية حسب الحالة',
     triageAttention: 'انتباه',
     triageActive: 'نشط',
-    triageStandby: 'استعداد'
+    triageStandby: 'استعداد',
+    densityLabel: 'كثافة العرض',
+    densityAuto: 'تلقائي',
+    densityCards: 'بطاقات',
+    densityMatrix: 'مصفوفة',
+    podDefault: 'المجموعة الأساسية',
+    podLead: 'قائد'
   },
   attachments: {
     image: 'صورة',

@@ -493,7 +493,7 @@ def test_v10_relaxed_limits_scale_depths_and_wal_convoy_removal(v10_env, monkeyp
     assert bus.MAX_ARTIFACT_BODY == 512_000
     assert bus.RETAIN_MESSAGES == 5_000
     assert bus.SWARM_MAX_MEMBERS == 16
-    assert bus.MEMBER_CAP_CEILING == 32
+    assert bus.MEMBER_CAP_CEILING == 64
     assert bus.DEPTH_LIMIT == 6
     assert loop_driver.MAX_ACTIVE_WORKERS == 16
     assert loop_driver.MAX_TREE_ACTIVE_WORKERS == 24
