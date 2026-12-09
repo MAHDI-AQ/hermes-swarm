@@ -182,7 +182,7 @@ def test_v90_five_tool_24_param_contract_and_calm_schemas(v9_env):
     assert {t["name"] for t in ctx.tools} == expected_tools
 
     total_params = sum(len(s["parameters"]["properties"]) for s in schemas.ALL_SCHEMAS)
-    assert total_params == 112, f"Expected exact 112 schema properties in v19, got {total_params}"
+    assert total_params == 114, f"Expected exact 114 schema properties in v20, got {total_params}"
     assert {"force", "domain"} <= set(schemas.HIVE_SCOPE["parameters"]["properties"].keys())
     assert "step_id" in schemas.HIVE_SPAWN["parameters"]["properties"]
     assert "channel" in schemas.HIVE_POST["parameters"]["properties"]

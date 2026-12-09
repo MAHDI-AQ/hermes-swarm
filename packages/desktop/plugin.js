@@ -1662,7 +1662,7 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v19.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ * hermes-swarm v20.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
  * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
  * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
@@ -3464,7 +3464,7 @@ const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
     buildCharacterLayers
   }
 /**
- * Hermes Swarm v19.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * Hermes Swarm v20.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
  * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
  *
  * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
@@ -6168,26 +6168,140 @@ function parseMdBlocks(raw) {
   return blocks
 }
 
-const InlineDiffBlock = memo(function InlineDiffBlock({ text }) {
+function buildSplitDiffRows(lines) {
+  const rows = []
+  let i = 0
+  while (i < lines.length) {
+    const ln = lines[i]
+    if (ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ') || ln.startsWith('@@')) {
+      const cls = ln.startsWith('@@') ? 'is-hunk' : 'is-meta'
+      rows.push({ kind: 'meta', cls, left: ln, right: '' })
+      i += 1
+      continue
+    }
+    if (ln.startsWith('-')) {
+      const dels = []
+      while (i < lines.length && lines[i].startsWith('-') && !lines[i].startsWith('---')) {
+        dels.push(lines[i])
+        i += 1
+      }
+      const adds = []
+      while (i < lines.length && lines[i].startsWith('+') && !lines[i].startsWith('+++')) {
+        adds.push(lines[i])
+        i += 1
+      }
+      const n = Math.max(dels.length, adds.length)
+      for (let k = 0; k < n; k += 1) {
+        rows.push({
+          kind: 'pair',
+          left: dels[k] != null ? dels[k] : '',
+          leftCls: dels[k] != null ? 'is-del' : 'is-empty',
+          right: adds[k] != null ? adds[k] : '',
+          rightCls: adds[k] != null ? 'is-add' : 'is-empty'
+        })
+      }
+      continue
+    }
+    if (ln.startsWith('+')) {
+      rows.push({ kind: 'pair', left: '', leftCls: 'is-empty', right: ln, rightCls: 'is-add' })
+      i += 1
+      continue
+    }
+    rows.push({ kind: 'pair', left: ln, leftCls: 'is-ctx', right: ln, rightCls: 'is-ctx' })
+    i += 1
+  }
+  return rows
+}
+
+const InlineDiffBlock = memo(function InlineDiffBlock({ text, t }) {
+  const [viewMode, setViewMode] = useState('unified')
   const lines = useMemo(() => String(text || '').replace(/\r\n/g, '\n').split('\n'), [text])
-  return jsx('pre', {
-    className: 'hsw-diff-block',
-    children: jsx('code', {
-      className: 'hsw-diff-code',
-      children: lines.map((ln, idx) => {
-        const cls =
-          ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ')
-            ? 'is-meta'
-            : ln.startsWith('@@')
-              ? 'is-hunk'
-              : ln.startsWith('+')
-                ? 'is-add'
-                : ln.startsWith('-')
-                  ? 'is-del'
-                  : 'is-ctx'
-        return jsx('span', { className: cn('hsw-diff-line', cls), children: ln || ' ' }, `dl-${idx}`)
-      })
-    })
+  const splitRows = useMemo(() => (viewMode === 'split' ? buildSplitDiffRows(lines) : []), [lines, viewMode])
+  const lblUnified = typeof t === 'function' ? t('v20.diffUnified') : 'Unified'
+  const lblSplit = typeof t === 'function' ? t('v20.diffSplit') : 'Split'
+  return jsxs('div', {
+    className: 'hsw-diff-wrap',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-diff-bar',
+          role: 'group',
+          'aria-label': 'Diff view mode',
+          children: [
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-diff-mode-btn', viewMode === 'unified' && 'is-on'),
+                'aria-pressed': viewMode === 'unified',
+                onClick: () => setViewMode('unified'),
+                children: lblUnified
+              },
+              'u'
+            ),
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-diff-mode-btn', viewMode === 'split' && 'is-on'),
+                'aria-pressed': viewMode === 'split',
+                onClick: () => setViewMode('split'),
+                children: lblSplit
+              },
+              's'
+            )
+          ]
+        },
+        'bar'
+      ),
+      viewMode === 'split'
+        ? jsx(
+            'div',
+            {
+              className: 'hsw-diff-split',
+              children: splitRows.map((row, idx) =>
+                row.kind === 'meta'
+                  ? jsx('div', { className: cn('hsw-diff-line hsw-diff-split-meta', row.cls), children: row.left || ' ' }, `sr-${idx}`)
+                  : jsxs(
+                      'div',
+                      {
+                        className: 'hsw-diff-split-row',
+                        children: [
+                          jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.leftCls), children: row.left || ' ' }, 'l'),
+                          jsx('span', { className: cn('hsw-diff-line hsw-diff-split-cell', row.rightCls), children: row.right || ' ' }, 'r')
+                        ]
+                      },
+                      `sr-${idx}`
+                    )
+              )
+            },
+            'split'
+          )
+        : jsx(
+            'pre',
+            {
+              className: 'hsw-diff-block',
+              children: jsx('code', {
+                className: 'hsw-diff-code',
+                children: lines.map((ln, idx) => {
+                  const cls =
+                    ln.startsWith('diff ') || ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('index ')
+                      ? 'is-meta'
+                      : ln.startsWith('@@')
+                        ? 'is-hunk'
+                        : ln.startsWith('+')
+                          ? 'is-add'
+                          : ln.startsWith('-')
+                            ? 'is-del'
+                            : 'is-ctx'
+                  return jsx('span', { className: cn('hsw-diff-line', cls), children: ln || ' ' }, `dl-${idx}`)
+                })
+              })
+            },
+            'uni'
+          )
+    ]
   })
 })
 
@@ -6612,6 +6726,87 @@ const AttachmentStrip = memo(function AttachmentStrip({ t, ctx, viewer = '', sco
   })
 })
 
+const LightboxVisualCompare = memo(function LightboxVisualCompare({ t, afterUrl, beforeUrl, alt }) {
+  const [cmpMode, setCmpMode] = useState('swipe')
+  const [pct, setPct] = useState(50)
+  return jsxs('div', {
+    className: 'hsw-cmp-wrap',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-cmp-bar',
+          children: [
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-diff-mode-btn', cmpMode === 'swipe' && 'is-on'),
+                'aria-pressed': cmpMode === 'swipe',
+                onClick: () => setCmpMode('swipe'),
+                children: t('v20.compareSwipe')
+              },
+              'sw'
+            ),
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-diff-mode-btn', cmpMode === 'onion' && 'is-on'),
+                'aria-pressed': cmpMode === 'onion',
+                onClick: () => setCmpMode('onion'),
+                children: t('v20.compareOnion')
+              },
+              'on'
+            ),
+            jsx(
+              'input',
+              {
+                type: 'range',
+                min: 0,
+                max: 100,
+                value: pct,
+                className: 'hsw-cmp-slider',
+                'aria-label': t('v20.compareSlider'),
+                onChange: e => setPct(Number(e.target.value) || 0)
+              },
+              'rng'
+            ),
+            jsx('span', { className: 'hsw-mono hsw-dim hsw-tabular', children: `${pct}%` }, 'pct')
+          ]
+        },
+        'bar'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-cmp-stage',
+          children: [
+            jsx('img', { className: 'hsw-lightbox-img hsw-cmp-base', src: beforeUrl, alt: `${alt} (before)` }, 'bef'),
+            jsx(
+              'img',
+              {
+                className: 'hsw-lightbox-img hsw-cmp-over',
+                src: afterUrl,
+                alt: `${alt} (after)`,
+                style:
+                  cmpMode === 'swipe'
+                    ? { clipPath: `inset(0 ${Math.max(0, 100 - pct)}% 0 0)` }
+                    : { opacity: pct / 100 }
+              },
+              'aft'
+            ),
+            cmpMode === 'swipe'
+              ? jsx('span', { className: 'hsw-cmp-divider', style: { left: `${pct}%` }, 'aria-hidden': 'true' }, 'div')
+              : null
+          ]
+        },
+        'st'
+      )
+    ]
+  })
+})
+
 const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode }) {
   const { mountId } = useContext(PaneContext)
   const itemMap = useSyncExternalStore($lightbox.subscribe, $lightbox.get, $lightbox.get)
@@ -6704,10 +6899,21 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
             children: content.loading
               ? jsx('div', { className: 'hsw-dim', children: t('attachments.loading') }, 'ld')
               : content.blobUrl
-                ? jsx('img', { className: 'hsw-lightbox-img', src: content.blobUrl, alt: name }, 'img')
+                ? (att.base_url || att.prev_url || att.compare_url)
+                  ? jsx(
+                      LightboxVisualCompare,
+                      {
+                        t,
+                        afterUrl: content.blobUrl,
+                        beforeUrl: String(att.base_url || att.prev_url || att.compare_url),
+                        alt: name
+                      },
+                      'cmp'
+                    )
+                  : jsx('img', { className: 'hsw-lightbox-img', src: content.blobUrl, alt: name }, 'img')
                 : content.text
                   ? isDiffAttachment(att, content.text)
-                    ? jsx(InlineDiffBlock, { text: content.text }, 'diff')
+                    ? jsx(InlineDiffBlock, { text: content.text, t }, 'diff')
                     : jsx('pre', { className: 'hsw-attach-pre', children: content.text }, 'pre')
                   : jsx('div', { className: 'hsw-dim', children: t('attachments.unavailable') }, 'err')
           },
@@ -10435,8 +10641,73 @@ const WorkstreamCard = memo(function WorkstreamCard({
   onSelectWorkstream,
   onSelectMember,
   onFilterBoard = null,
-  onFilterMembers = null
+  onFilterMembers = null,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  podPaused = false,
+  onMutate = null
 }) {
+  const [localPaused, setLocalPaused] = useState(null)
+  const [podBusy, setPodBusy] = useState(false)
+  const [whisperOpen, setWhisperOpen] = useState(false)
+  const [whisperDraft, setWhisperDraft] = useState('')
+  const [whisperNote, setWhisperNote] = useState('')
+  const isPodPaused = localPaused !== null ? localPaused : Boolean(podPaused)
+  const podLabel = String(ws.title || ws.id || '').trim()
+  const canSteerPod = Boolean(ctx && typeof ctx.rest === 'function' && podLabel)
+
+  const togglePodPause = async e => {
+    e.stopPropagation()
+    if (!canSteerPod || podBusy) return
+    const nextPaused = !isPodPaused
+    setPodBusy(true)
+    setLocalPaused(nextPaused)
+    try {
+      await ctx.rest('/say', {
+        method: 'POST',
+        body: {
+          viewer,
+          scope_id: scopeId,
+          action: nextPaused ? 'pause_pod' : 'resume_pod',
+          pod_label: podLabel
+        }
+      })
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      setLocalPaused(!nextPaused)
+    } finally {
+      setPodBusy(false)
+    }
+  }
+
+  const sendPodWhisper = async e => {
+    e.preventDefault()
+    e.stopPropagation()
+    const msg = whisperDraft.trim()
+    if (!canSteerPod || !msg || podBusy) return
+    setPodBusy(true)
+    try {
+      await ctx.rest('/say', {
+        method: 'POST',
+        body: {
+          viewer,
+          scope_id: scopeId,
+          action: 'steer_pod',
+          pod_label: podLabel,
+          message: msg
+        }
+      })
+      setWhisperDraft('')
+      setWhisperOpen(false)
+      setWhisperNote(t('v20.podWhisperSent'))
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      setWhisperNote(t('v20.actionFailed'))
+    } finally {
+      setPodBusy(false)
+    }
+  }
   const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
   const done = Number(ws.done_only ?? ws.done) || 0
   const rawTotal = Number(ws.total) || 0
@@ -10573,7 +10844,53 @@ const WorkstreamCard = memo(function WorkstreamCard({
                 ]
               },
               'prog'
-            )
+            ),
+            canSteerPod
+              ? jsx(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: cn('hsw-ws-steer-btn', isPodPaused && 'is-paused'),
+                    'aria-disabled': podBusy,
+                    onClick: togglePodPause,
+                    onKeyDown: e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        togglePodPause(e)
+                      }
+                    },
+                    children: isPodPaused ? t('v20.resumePod') : t('v20.pausePod')
+                  },
+                  'pod-pause'
+                )
+              : null,
+            canSteerPod
+              ? jsx(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: cn('hsw-ws-steer-btn', whisperOpen && 'is-on'),
+                    'aria-disabled': podBusy,
+                    onClick: e => {
+                      e.stopPropagation()
+                      setWhisperOpen(v => !v)
+                      setWhisperNote('')
+                    },
+                    onKeyDown: e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.stopPropagation()
+                        e.preventDefault()
+                        setWhisperOpen(v => !v)
+                        setWhisperNote('')
+                      }
+                    },
+                    children: t('v20.whisperPod')
+                  },
+                  'pod-whisp'
+                )
+              : null
           ]
         },
         'top'
@@ -10670,6 +10987,52 @@ const WorkstreamCard = memo(function WorkstreamCard({
             'members'
           )
         : null,
+      whisperOpen
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-pod-whisper-row',
+              onClick: e => e.stopPropagation(),
+              children: [
+                jsx(
+                  'input',
+                  {
+                    type: 'text',
+                    className: 'hsw-pod-whisper-in',
+                    value: whisperDraft,
+                    placeholder: t('v20.whisperPlaceholder'),
+                    onChange: e => setWhisperDraft(e.target.value),
+                    onKeyDown: e => {
+                      if (e.key === 'Enter') sendPodWhisper(e)
+                    }
+                  },
+                  'in'
+                ),
+                jsx(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: 'hsw-ws-steer-btn is-on',
+                    'aria-disabled': podBusy || !whisperDraft.trim(),
+                    onClick: sendPodWhisper,
+                    onKeyDown: e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        sendPodWhisper(e)
+                      }
+                    },
+                    children: t('v20.sendWhisper')
+                  },
+                  'go'
+                )
+              ]
+            },
+            'pod-whisper-form'
+          )
+        : whisperNote
+          ? jsx('div', { className: 'hsw-dim hsw-pod-note', children: whisperNote }, 'pod-note')
+          : null,
       activeAct
         ? jsxs(
             'div',
@@ -11089,7 +11452,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '19.0.0',
+    version: '20.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -12642,7 +13005,22 @@ const Overview = memo(function Overview({
                     children: workstreams.map(ws =>
                       jsx(
                         WorkstreamCard,
-                        { t, ws, telFor, onSelectWorkstream, onSelectMember, onFilterBoard, onFilterMembers },
+                        {
+                          t,
+                          ws,
+                          telFor,
+                          onSelectWorkstream,
+                          onSelectMember,
+                          onFilterBoard,
+                          onFilterMembers,
+                          ctx,
+                          viewer,
+                          scopeId,
+                          podPaused:
+                            Array.isArray(data.paused_pods) &&
+                            data.paused_pods.includes(String(ws.title || ws.id || '').trim()),
+                          onMutate
+                        },
                         String(ws.id)
                       )
                     )
@@ -18875,6 +19253,101 @@ const TimelineCanvas = memo(function TimelineCanvas({
   })
 })
 
+const FlamegraphCanvas = memo(function FlamegraphCanvas({
+  flameData,
+  state,
+  criticalOnly = false,
+  onSelectMember,
+  t
+}) {
+  const rows = useMemo(() => {
+    const rawSpans = flameData && Array.isArray(flameData.spans) ? flameData.spans : null
+    if (rawSpans && rawSpans.length) {
+      return rawSpans.map((sp, idx) => ({
+        key: String(sp.span_id || sp.id || sp.session || idx),
+        session: String(sp.session || sp.member_session || ''),
+        label: String(sp.label || sp.member || sp.name || sp.role || `span-${idx + 1}`),
+        tokens: Number(sp.tokens || sp.total_tokens || 0) || 0,
+        latencyMs: Number(sp.dur_ms || sp.latency_ms || sp.duration_ms || 0) || 0,
+        critical: Boolean(sp.is_critical_path || sp.critical || sp.on_critical_path)
+      }))
+    }
+    const members = (state && Array.isArray(state.members) ? state.members : []).filter(Boolean)
+    const maxTok = Math.max(1, ...members.map(m => Number((m.telemetry && (m.telemetry.tokens || m.telemetry.proc)) || 0) || 0))
+    return members.map((m, idx) => {
+      const tok = Number((m.telemetry && (m.telemetry.tokens || m.telemetry.proc)) || 0) || 0
+      const calls = Number((m.telemetry && (m.telemetry.tool_calls || m.telemetry.calls)) || 0) || 0
+      return {
+        key: String(m.session || idx),
+        session: String(m.session || ''),
+        label: String(m.name || m.role || `agent-${idx + 1}`),
+        tokens: tok,
+        latencyMs: Number((m.telemetry && m.telemetry.duration_ms) || calls * 420) || 0,
+        critical: tok >= maxTok * 0.55 || Boolean(m.is_coordinator)
+      }
+    })
+  }, [flameData, state])
+
+  const shown = useMemo(
+    () => (criticalOnly ? rows.filter(r => r.critical) : rows).slice().sort((a, b) => (b.tokens + b.latencyMs) - (a.tokens + a.latencyMs)),
+    [rows, criticalOnly]
+  )
+  const maxWeight = Math.max(1, ...shown.map(r => Math.max(r.tokens, r.latencyMs, 1)))
+
+  if (!shown.length) {
+    return jsx('div', { className: 'hsw-flame-empty hsw-dim', children: t('v20.flameEmpty') })
+  }
+
+  return jsx('div', {
+    className: 'hsw-flame-wrap',
+    role: 'list',
+    'aria-label': t('v20.flamegraph'),
+    children: shown.map(row => {
+      const pct = Math.max(6, Math.min(100, Math.round((Math.max(row.tokens, row.latencyMs) / maxWeight) * 100)))
+      const latSec = row.latencyMs >= 1000 ? `${(row.latencyMs / 1000).toFixed(1)}s` : `${Math.round(row.latencyMs)}ms`
+      return jsxs(
+        'button',
+        {
+          type: 'button',
+          role: 'listitem',
+          className: cn('hsw-flame-row', row.critical && 'is-critical'),
+          onClick: () => row.session && typeof onSelectMember === 'function' && onSelectMember(row.session),
+          children: [
+            jsxs(
+              'div',
+              {
+                className: 'hsw-flame-meta',
+                children: [
+                  jsx('span', { className: 'hsw-flame-name hsw-ellipsis', children: row.label }, 'nm'),
+                  row.critical ? jsx('span', { className: 'hsw-flame-crit-tag', children: t('v20.criticalTag') }, 'cr') : null,
+                  jsx(
+                    'span',
+                    {
+                      className: 'hsw-flame-nums hsw-mono hsw-tabular',
+                      children: `${t('panel.tokensCompact', num(row.tokens))} · ${latSec}`
+                    },
+                    'nu'
+                  )
+                ]
+              },
+              'meta'
+            ),
+            jsx(
+              'div',
+              {
+                className: 'hsw-flame-track',
+                children: jsx('div', { className: 'hsw-flame-fill', style: { width: `${pct}%` } }, 'fill')
+              },
+              'trk'
+            )
+          ]
+        },
+        row.key
+      )
+    })
+  })
+})
+
 export const GraphTab = memo(function GraphTab({
   state,
   onSelectMember,
@@ -18883,7 +19356,11 @@ export const GraphTab = memo(function GraphTab({
   t,
   initialMode = 'hive',
   modeNonce = 0,
-  initialWidth = 0
+  initialWidth = 0,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  onMutate = null
 }) {
   const hasGraphSliceRev = Boolean(state && state.slice_revs && state.slice_revs.graph)
   const graphRev = hasGraphSliceRev ? state.slice_revs.graph : ''
@@ -18920,6 +19397,12 @@ export const GraphTab = memo(function GraphTab({
   const [selectedClusterId, setSelectedClusterId] = useState(null)
   const [hoverId, setHoverId] = useState(null)
   const [zoom, setZoom] = useState(1)
+  const [replaySnap, setReplaySnap] = useState(null)
+  const [forkOpen, setForkOpen] = useState(false)
+  const [forkNote, setForkNote] = useState('')
+  const [forkBusy, setForkBusy] = useState(false)
+  const [forkStatus, setForkStatus] = useState('')
+  const [flameData, setFlameData] = useState(null)
   const prevGraphClosedRef = useRef(graphClosed)
 
   useEffect(() => {
@@ -18948,6 +19431,78 @@ export const GraphTab = memo(function GraphTab({
     }
     return Math.max(0, events.length - 1)
   }, [isLive, events, cursorSeq])
+
+  const activeReplaySeq = !isLive && events[effCursor] ? Number(events[effCursor].seq) || 0 : 0
+
+  useEffect(() => {
+    if (isLive || !activeReplaySeq || !ctx || typeof ctx.rest !== 'function') {
+      setReplaySnap(null)
+      return undefined
+    }
+    let alive = true
+    const qs = new URLSearchParams()
+    if (viewer) qs.set('viewer', viewer)
+    if (scopeId) qs.set('scope_id', scopeId)
+    qs.set('seq', String(activeReplaySeq))
+    ctx
+      .rest(`/replay?${qs.toString()}`)
+      .then(res => {
+        if (alive && res && typeof res === 'object') setReplaySnap(res)
+      })
+      .catch(() => {
+        if (alive) setReplaySnap(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [isLive, activeReplaySeq, ctx, viewer, scopeId])
+
+  useEffect(() => {
+    if (mode !== 'flamegraph' || !ctx || typeof ctx.rest !== 'function') return undefined
+    let alive = true
+    const qs = new URLSearchParams()
+    if (viewer) qs.set('viewer', viewer)
+    if (scopeId) qs.set('scope_id', scopeId)
+    ctx
+      .rest(`/flamegraph?${qs.toString()}`)
+      .then(res => {
+        if (alive && res && typeof res === 'object') setFlameData(res)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [mode, ctx, viewer, scopeId])
+
+  const handleForkFromSeq = async e => {
+    if (e) e.preventDefault()
+    if (!activeReplaySeq || !ctx || typeof ctx.rest !== 'function' || forkBusy) return
+    setForkBusy(true)
+    setForkStatus('')
+    try {
+      const res = await ctx.rest('/fork', {
+        method: 'POST',
+        body: {
+          viewer,
+          scope_id: scopeId,
+          at_seq: activeReplaySeq,
+          steer_note: forkNote.trim()
+        }
+      })
+      setForkOpen(false)
+      setForkNote('')
+      setForkStatus(
+        res && res.fork_scope_id
+          ? t('v20.forkCreated', String(res.fork_scope_id))
+          : t('v20.forkSuccess', activeReplaySeq)
+      )
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      setForkStatus(t('v20.actionFailed'))
+    } finally {
+      setForkBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (!playing || events.length <= 1) return undefined
@@ -19280,18 +19835,94 @@ export const GraphTab = memo(function GraphTab({
                     {
                       children: isLive
                         ? t('graph.live')
-                        : t('graph.postOf', effCursor + 1, Math.max(1, events.length))
+                        : activeReplaySeq > 0
+                          ? t('v20.replaySeq', activeReplaySeq)
+                          : t('graph.postOf', effCursor + 1, Math.max(1, events.length))
                     },
                     'lbl'
                   )
                 ]
               },
               'live'
-            )
+            ),
+            !isLive && activeReplaySeq > 0 && ctx && typeof ctx.rest === 'function'
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: cn('hsw-graph-pill hsw-fork-btn', forkOpen && 'is-on'),
+                    onClick: () => {
+                      setForkOpen(v => !v)
+                      setForkStatus('')
+                    },
+                    children: t('v20.forkFromSeq', activeReplaySeq)
+                  },
+                  'fork'
+                )
+              : null
           ]
         },
         'scrubber'
       ),
+      !isLive && (forkOpen || forkStatus || replaySnap)
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-replay-strip',
+              children: [
+                replaySnap
+                  ? jsx(
+                      'span',
+                      {
+                        className: 'hsw-dim hsw-mono hsw-tabular',
+                        children: t(
+                          'v20.replaySnapMeta',
+                          activeReplaySeq,
+                          Array.isArray(replaySnap.members) ? replaySnap.members.length : 0
+                        )
+                      },
+                      'rs'
+                    )
+                  : null,
+                forkOpen
+                  ? jsxs(
+                      'form',
+                      {
+                        className: 'hsw-fork-form',
+                        onSubmit: handleForkFromSeq,
+                        children: [
+                          jsx(
+                            'input',
+                            {
+                              type: 'text',
+                              className: 'hsw-pod-whisper-in',
+                              value: forkNote,
+                              placeholder: t('v20.forkPlaceholder'),
+                              onChange: e => setForkNote(e.target.value)
+                            },
+                            'fn'
+                          ),
+                          jsx(
+                            'button',
+                            {
+                              type: 'submit',
+                              className: 'hsw-ws-steer-btn is-on',
+                              disabled: forkBusy,
+                              children: t('v20.forkConfirm')
+                            },
+                            'fg'
+                          )
+                        ]
+                      },
+                      'ff'
+                    )
+                  : null,
+                forkStatus ? jsx('span', { className: 'hsw-dim', children: forkStatus }, 'fs') : null
+              ]
+            },
+            'replay-strip'
+          )
+        : null,
 
       jsxs(
         'div',
@@ -19357,12 +19988,23 @@ export const GraphTab = memo(function GraphTab({
                             children: t('graph.timeline')
                           },
                           'timeline'
+                        ),
+                        jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: cn('hsw-seg-btn', mode === 'flamegraph' && 'is-on'),
+                            'aria-pressed': mode === 'flamegraph',
+                            onClick: () => setMode('flamegraph'),
+                            children: t('v20.flamegraph')
+                          },
+                          'flamegraph'
                         )
                       ]
                     },
                     'seg'
                   ),
-                  mode === 'timeline'
+                  mode === 'timeline' || mode === 'flamegraph'
                     ? jsx(
                         'button',
                         {
@@ -19547,7 +20189,19 @@ export const GraphTab = memo(function GraphTab({
         {
           className: 'hsw-graph-stage-wrap',
           children: [
-            mode === 'hive'
+            mode === 'flamegraph'
+              ? jsx(
+                  FlamegraphCanvas,
+                  {
+                    flameData,
+                    state,
+                    criticalOnly: criticalPath,
+                    onSelectMember,
+                    t
+                  },
+                  'flame-canvas'
+                )
+              : mode === 'hive'
               ? jsx(
                   HiveCanvas,
                   {
@@ -19972,6 +20626,49 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                               },
                               'top'
                             ),
+                            Array.isArray(item.rubric || (item.meta && item.meta.rubric)) &&
+                            (item.rubric || item.meta.rubric).length
+                              ? jsx(
+                                  'div',
+                                  {
+                                    className: 'hsw-rubric-card',
+                                    children: (item.rubric || item.meta.rubric).map((ax, rIdx) => {
+                                      const sc = Number(ax.score ?? 0) || 0
+                                      const mx = Math.max(1, Number(ax.max ?? ax.max_score ?? 100) || 100)
+                                      const pct = Math.max(0, Math.min(100, Math.round((sc / mx) * 100)))
+                                      const passed = ax.pass != null ? Boolean(ax.pass) : pct >= 70
+                                      return jsxs(
+                                        'div',
+                                        {
+                                          className: 'hsw-rubric-row',
+                                          children: [
+                                            jsx('span', { className: 'hsw-rubric-axis hsw-ellipsis', children: String(ax.axis || ax.name || `Axis ${rIdx + 1}`) }, 'ax'),
+                                            jsx(
+                                              'span',
+                                              {
+                                                className: cn('hsw-rubric-pill', passed ? 'is-pass' : 'is-fail'),
+                                                children: passed ? t('v20.rubricPass') : t('v20.rubricFail')
+                                              },
+                                              'pf'
+                                            ),
+                                            jsx(
+                                              'div',
+                                              {
+                                                className: 'hsw-rubric-bar',
+                                                children: jsx('div', { className: cn('hsw-rubric-fill', passed ? 'is-pass' : 'is-fail'), style: { width: `${pct}%` } }, 'fl')
+                                              },
+                                              'br'
+                                            ),
+                                            jsx('span', { className: 'hsw-mono hsw-dim hsw-tabular', children: `${sc}/${mx}` }, 'sc')
+                                          ]
+                                        },
+                                        `rb-${rIdx}`
+                                      )
+                                    })
+                                  },
+                                  'rubric'
+                                )
+                              : null,
                             isOpen && canOpen
                               ? jsx(
                                   FilePreviewDrawer,
@@ -20483,6 +21180,10 @@ const Panel = memo(function Panel({
                 onSelectWorkstream: openWorkstream,
                 initialMode: graphLaunch.mode,
                 modeNonce: graphLaunch.nonce,
+                ctx,
+                viewer,
+                scopeId,
+                onMutate,
                 t
               })
 
@@ -21484,6 +22185,55 @@ const CSS = `
 .hsw-approval-info{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;flex:1}
 .hsw-approval-tool{font-size:11.5px;font-weight:600;color:var(--ui-text-primary)}
 .hsw-wt-pill{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 36%,transparent);color:var(--ui-text-secondary)}
+.hsw-tabular{font-variant-numeric:tabular-nums}
+.hsw-diff-wrap{display:flex;flex-direction:column;gap:4px;min-width:0}
+.hsw-diff-bar{display:flex;align-items:center;gap:4px;justify-content:flex-end}
+.hsw-diff-mode-btn{padding:2px 8px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:11px;cursor:pointer}
+.hsw-diff-mode-btn.is-on{border-color:var(--ui-accent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 16%,var(--ui-bg-tertiary))}
+.hsw-diff-split{display:flex;flex-direction:column;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;overflow:auto;background:var(--ui-bg-secondary);font-family:var(--ui-font-mono,monospace);font-size:11.5px;line-height:1.45}
+.hsw-diff-split-row{display:grid;grid-template-columns:1fr;min-width:0}
+@media (min-width:720px){.hsw-diff-split-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.hsw-diff-split-cell{padding:1px 8px;white-space:pre-wrap;word-break:break-word;border-right:1px solid var(--ui-stroke-tertiary)}
+.hsw-diff-split-cell.is-empty{opacity:.45}
+.hsw-diff-split-meta{padding:2px 8px;background:var(--ui-bg-tertiary)}
+.hsw-cmp-wrap{display:flex;flex-direction:column;gap:8px;width:100%;min-width:0}
+.hsw-cmp-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hsw-cmp-slider{flex:1 1 120px;min-width:0;accent-color:var(--ui-accent)}
+.hsw-cmp-stage{position:relative;display:inline-block;max-width:100%;overflow:hidden;border-radius:8px;border:1px solid var(--ui-stroke-tertiary)}
+.hsw-cmp-base{display:block;max-width:100%;height:auto}
+.hsw-cmp-over{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
+.hsw-cmp-divider{position:absolute;top:0;bottom:0;width:2px;background:var(--ui-accent);pointer-events:none}
+.hsw-ws-pod-bar{display:flex;align-items:center;justify-content:flex-end;gap:5px;margin-top:4px;pointer-events:none}
+.hsw-ws-pod-bar>*{pointer-events:auto}
+.hsw-ws-steer-btn{padding:2px 7px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:10.5px;cursor:pointer;white-space:nowrap}
+.hsw-ws-steer-btn:hover,.hsw-ws-steer-btn.is-on{border-color:var(--ui-accent);color:var(--ui-text-primary)}
+.hsw-ws-steer-btn.is-paused{border-color:var(--ui-yellow,#d9a441);color:var(--ui-yellow,#d9a441)}
+.hsw-pod-whisper-row{display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0}
+.hsw-pod-whisper-in{flex:1 1 120px;min-width:0;padding:4px 8px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);color:var(--ui-text-primary);font-size:11.5px;outline:none}
+.hsw-pod-note{font-size:11px;margin-top:2px}
+.hsw-replay-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 10px;border-bottom:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);font-size:11.5px}
+.hsw-fork-form{display:flex;align-items:center;gap:6px;flex:1 1 180px;min-width:0}
+.hsw-flame-wrap{display:flex;flex-direction:column;gap:6px;padding:10px;min-width:0;overflow:auto;height:100%}
+.hsw-flame-empty{padding:20px;text-align:center;font-size:12px}
+.hsw-flame-row{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);text-align:left;cursor:pointer;min-width:0}
+.hsw-flame-row.is-critical{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,var(--ui-stroke-tertiary))}
+.hsw-flame-meta{display:flex;align-items:center;gap:6px;min-width:0}
+.hsw-flame-name{font-size:12px;font-weight:600;color:var(--ui-text-primary);flex:1 1 auto;min-width:0}
+.hsw-flame-crit-tag{padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;border:1px solid var(--ui-yellow,#d9a441);color:var(--ui-yellow,#d9a441)}
+.hsw-flame-nums{font-size:11px;color:var(--ui-text-secondary);flex:none}
+.hsw-flame-track{height:6px;border-radius:999px;background:var(--ui-bg-secondary);overflow:hidden}
+.hsw-flame-fill{height:100%;border-radius:999px;background:var(--ui-accent)}
+.hsw-flame-row.is-critical .hsw-flame-fill{background:var(--ui-yellow,#d9a441)}
+.hsw-rubric-card{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding:6px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-secondary);min-width:0}
+.hsw-rubric-row{display:grid;grid-template-columns:minmax(0,1.2fr) auto minmax(48px,1fr) auto;align-items:center;gap:6px;font-size:11px}
+.hsw-rubric-axis{color:var(--ui-text-primary);min-width:0}
+.hsw-rubric-pill{padding:1px 5px;border-radius:4px;font-size:10px;font-weight:700}
+.hsw-rubric-pill.is-pass{color:var(--ui-green,rgb(31,138,101));background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 14%,transparent)}
+.hsw-rubric-pill.is-fail{color:var(--ui-red,rgb(217,74,74));background:color-mix(in srgb,var(--ui-red,rgb(217,74,74)) 14%,transparent)}
+.hsw-rubric-bar{height:5px;border-radius:999px;background:var(--ui-bg-tertiary);overflow:hidden}
+.hsw-rubric-fill{height:100%;border-radius:999px}
+.hsw-rubric-fill.is-pass{background:var(--ui-green,rgb(31,138,101))}
+.hsw-rubric-fill.is-fail{background:var(--ui-red,rgb(217,74,74))}
 @container hsw-members (min-width: 560px){ .hsw-mc-grid.is-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px} }
 .hsw-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:10px 14px 6px}
 .hsw-search-wrap{flex:1 1 160px;min-width:0}
@@ -22636,6 +23386,34 @@ const EN = {
     reject: 'Reject',
     rejected: '✕ Rejected'
   },
+  v20: {
+    diffUnified: 'Unified',
+    diffSplit: 'Split',
+    compareSwipe: 'Swipe',
+    compareOnion: 'Onion',
+    compareSlider: 'Before / after comparison slider',
+    pausePod: 'Pause Pod',
+    resumePod: 'Resume Pod',
+    whisperPod: 'Whisper',
+    whisperPlaceholder: 'Steer this pod…',
+    sendWhisper: 'Send',
+    podWhisperSent: 'Pod whisper delivered',
+    actionFailed: 'Action failed',
+    replaySeq: n => `Replay #${n}`,
+    replaySnapMeta: (seq, n) => `Snapshot #${seq} · ${n} members`,
+    forkFromSeq: n => `Fork from #${n}`,
+    forkPlaceholder: 'Optional steering note for counterfactual fork…',
+    forkConfirm: 'Create Fork',
+    forkCreated: id => `Forked → ${id}`,
+    forkSuccess: n => `Forked from #${n}`,
+    flamegraph: 'Flamegraph',
+    flameEmpty: 'No spans recorded yet',
+    criticalTag: 'Critical',
+    rubricPass: 'PASS',
+    rubricFail: 'FAIL',
+    settingsTitle: 'Hermes Swarm',
+    settingsDesc: 'Fractal multi-agent swarm cockpit (v20.0.0) — live board, time-travel replay, flamegraph, and artifact studio.'
+  },
   cmd: {
     toggle: 'Swarm: show or hide the panel',
     toggleKeywords: 'swarm overview board members graph panel'
@@ -23063,6 +23841,34 @@ const AR = {
     reject: 'رفض',
     rejected: '✕ مرفوض'
   },
+  v20: {
+    diffUnified: 'موحد',
+    diffSplit: 'مقسم',
+    compareSwipe: 'سحب',
+    compareOnion: 'شفافية',
+    compareSlider: 'شريط مقارنة قبل وبعد',
+    pausePod: 'إيقاف الخلية',
+    resumePod: 'استئناف الخلية',
+    whisperPod: 'توجيه',
+    whisperPlaceholder: 'وجّه هذه الخلية…',
+    sendWhisper: 'إرسال',
+    podWhisperSent: 'تم إرسال التوجيه للخلية',
+    actionFailed: 'فشل الإجراء',
+    replaySeq: n => `إعادة #${n}`,
+    replaySnapMeta: (seq, n) => `لقطة #${seq} · ${n} أعضاء`,
+    forkFromSeq: n => `تفريع من #${n}`,
+    forkPlaceholder: 'ملاحظة توجيه اختيارية للتفريع…',
+    forkConfirm: 'إنشاء فرع',
+    forkCreated: id => `تم التفريع → ${id}`,
+    forkSuccess: n => `تم التفريع من #${n}`,
+    flamegraph: 'خريطة اللهب',
+    flameEmpty: 'لا توجد مقاطع مسجلة بعد',
+    criticalTag: 'حرج',
+    rubricPass: 'ناجح',
+    rubricFail: 'راسب',
+    settingsTitle: 'سرب هيرميس',
+    settingsDesc: 'غرفة عمليات السرب متعددة الوكلاء (v20.0.0) — اللوحة الحية، الإعادة الزمنية، خريطة اللهب، واستوديو المخرجات.'
+  },
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',
     toggleKeywords: 'سرب نظرة عامة لوحة أعضاء رسم'
@@ -23263,6 +24069,34 @@ export default {
         render: () => jsx(SwarmStatusBarPill, { ctx })
       })
       if (typeof stopSb === 'function') ctx.onDispose(stopSb)
+    }
+
+    if (typeof ctx.registerKanbanCardBadges === 'function') {
+      const stopKb = ctx.registerKanbanCardBadges({
+        id: 'swarm-kanban-badges',
+        resolve: card => {
+          const id = String((card && (card.swarm_id || card.scope_id)) || '').trim()
+          if (!id) return []
+          return [{ id: 'swarm-badge', label: `Swarm ${id.slice(0, 8)}`, tone: 'accent' }]
+        }
+      })
+      if (typeof stopKb === 'function') ctx.onDispose(stopKb)
+    }
+
+    if (typeof ctx.registerSettingsPage === 'function') {
+      const stopSet = ctx.registerSettingsPage({
+        id: 'swarm-settings',
+        title: ctx.i18n.t('v20.settingsTitle'),
+        render: () =>
+          jsxs('div', {
+            className: 'hsw-section',
+            children: [
+              jsx('div', { className: 'hsw-section-label', children: ctx.i18n.t('v20.settingsTitle') }, 't'),
+              jsx('div', { className: 'hsw-dim', children: ctx.i18n.t('v20.settingsDesc') }, 'd')
+            ]
+          })
+      })
+      if (typeof stopSet === 'function') ctx.onDispose(stopSet)
     }
 
     let dispose = labels()

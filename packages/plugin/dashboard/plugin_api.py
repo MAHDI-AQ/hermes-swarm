@@ -1287,6 +1287,8 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
             "pending_approvals",
             "merge_queue",
             "race_groups",
+            "paused_pods",
+            "playbook_stats",
             "ui_prefs",
             "awaiting",
             "steps",
@@ -2730,10 +2732,92 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             target_scope = str(sc_row["scope_id"])
 
         action = str(payload.get("action") or "say").strip().lower()
-        if action not in ("say", "wake", "retire", "reply", "pause", "resume", "nudge", "dismiss_watchdog", "cancel_scope"):
-            return {"ok": False, "error": "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog, cancel_scope"}
+        if action not in (
+            "say",
+            "wake",
+            "retire",
+            "reply",
+            "pause",
+            "resume",
+            "nudge",
+            "dismiss_watchdog",
+            "cancel_scope",
+            "pause_pod",
+            "resume_pod",
+            "steer_pod",
+        ):
+            return {
+                "ok": False,
+                "error": "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog, cancel_scope, pause_pod, resume_pod, steer_pod",
+            }
 
         body = str(payload.get("body") or "").strip()
+
+        if action in ("pause_pod", "resume_pod"):
+            pod_label = str(payload.get("pod_label") or payload.get("pod") or "").strip()[:120]
+            if not pod_label:
+                return {"ok": False, "error": "pod_label is required for pause_pod/resume_pod"}
+            if not _rate_ok(eff_viewer):
+                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} messages a minute"}
+            paused_flag = action == "pause_pod"
+            set_pod_fn = getattr(bus_mod, "pod_set_paused", None)
+            if callable(set_pod_fn):
+                set_pod_fn(conn, target_scope, pod_label, paused=paused_flag)
+            else:
+                scope_cols_w = {str(r[1]) for r in conn.execute("PRAGMA table_info(scopes)").fetchall()}
+                if "paused_pods_json" in scope_cols_w:
+                    prow = conn.execute("SELECT paused_pods_json FROM scopes WHERE scope_id=?", (target_scope,)).fetchone()
+                    cur_pods = []
+                    if prow and prow[0]:
+                        try:
+                            cur_pods = [str(p) for p in json.loads(prow[0]) if str(p).strip()]
+                        except Exception:
+                            cur_pods = []
+                    if paused_flag and pod_label not in cur_pods:
+                        cur_pods.append(pod_label)
+                    elif not paused_flag:
+                        cur_pods = [p for p in cur_pods if p != pod_label]
+                    conn.execute(
+                        "UPDATE scopes SET paused_pods_json=? WHERE scope_id=?",
+                        (json.dumps(cur_pods), target_scope),
+                    )
+                    conn.commit()
+            ld = _loop_driver()
+            sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+            if callable(sig_ev):
+                try:
+                    sig_ev()
+                except Exception:
+                    pass
+            _audit({"action": action, "room": root_id, "scope_id": target_scope, "pod_label": pod_label, "viewer": eff_viewer})
+            return {"ok": True, "action": action, "scope_id": target_scope, "pod_label": pod_label, "paused": paused_flag}
+
+        if action == "steer_pod":
+            pod_label = str(payload.get("pod_label") or payload.get("pod") or "").strip()[:120]
+            if not pod_label:
+                return {"ok": False, "error": "pod_label is required for steer_pod"}
+            if not body:
+                return {"ok": False, "error": "body is required for steer_pod"}
+            if not _rate_ok(eff_viewer):
+                return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} messages a minute"}
+            msg_id = bus_mod.post_msg(
+                conn,
+                target_scope,
+                say_actor,
+                "primary",
+                "steer",
+                f"[pod:{pod_label}] {body}",
+                to_session="",
+            )
+            ld = _loop_driver()
+            sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+            if callable(sig_ev):
+                try:
+                    sig_ev()
+                except Exception:
+                    pass
+            _audit({"action": "steer_pod", "room": root_id, "scope_id": target_scope, "pod_label": pod_label, "msg_id": msg_id, "viewer": eff_viewer})
+            return {"ok": True, "action": "steer_pod", "scope_id": target_scope, "pod_label": pod_label, "msg_id": msg_id}
 
         if action == "dismiss_watchdog":
             if not _rate_ok(eff_viewer):
@@ -3639,6 +3723,411 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
         return {"ok": True, "id": item_id, "action": action, "status": new_status}
     except Exception as exc:
         return {"ok": False, "error": f"approval resolve failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@router.get("/replay")
+def replay_endpoint(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    seq: int = 0,
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Time-travel replay snapshot for a scope up to ``seq`` (read-only, authenticated, IDOR-checked)."""
+    board = _board_state()
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    if err:
+        if mismatch and response is not None:
+            response.status_code = 403
+        return board.refused(err) if mismatch else board.no_room("")
+    if not _rate_ok(eff_viewer):
+        if response is not None:
+            response.status_code = 429
+        return {"ok": False, "error": "rate limit exceeded; slow down"}
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        conn = _open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            if response is not None:
+                response.status_code = 403
+            return board.refused("viewer is not a member of any room")
+        root_id = str(root_id)
+        target_scope = (scope_id or root_id).strip()
+        sc_row = conn.execute(
+            "SELECT scope_id FROM scopes WHERE scope_id=? AND root_swarm_id=?",
+            (target_scope, root_id),
+        ).fetchone()
+        if sc_row is None:
+            if response is not None:
+                response.status_code = 404
+            return {"ok": False, "error": f"scope {target_scope!r} does not belong to this swarm"}
+
+        at_seq = max(0, int(seq or 0))
+        bus_mod = _bus_module()
+        replay_fn = getattr(bus_mod, "replay_state_at_seq", None) if bus_mod is not None else None
+        if callable(replay_fn):
+            snap = replay_fn(conn, target_scope, at_seq)
+            if isinstance(snap, dict):
+                return {"ok": True, "root_swarm_id": root_id, "scope_id": target_scope, "at_seq": at_seq, **snap}
+
+        msgs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, scope_id, from_session, from_role, kind, body, to_session, ts FROM messages "
+                "WHERE scope_id=? AND id<=? ORDER BY id ASC LIMIT 200",
+                (target_scope, at_seq),
+            ).fetchall()
+        ]
+        steps = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT step_id, scope_id, name, kind, status, child_session, started_ts, ended_ts FROM steps "
+                "WHERE scope_id=? ORDER BY step_id ASC LIMIT 200",
+                (target_scope,),
+            ).fetchall()
+        ]
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        facts = (
+            [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, namespace, key, value, kind, status FROM facts WHERE scope_id=? ORDER BY id ASC LIMIT 200",
+                    (target_scope,),
+                ).fetchall()
+            ]
+            if "facts" in tables
+            else []
+        )
+        events = (
+            [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, scope_id, event_type, actor_session, payload_json, ts FROM events "
+                    "WHERE scope_id=? AND id<=? ORDER BY id ASC LIMIT 200",
+                    (target_scope, at_seq),
+                ).fetchall()
+            ]
+            if "events" in tables
+            else []
+        )
+        return {
+            "ok": True,
+            "root_swarm_id": root_id,
+            "scope_id": target_scope,
+            "at_seq": at_seq,
+            "messages": msgs,
+            "steps": steps,
+            "facts": facts,
+            "events": events,
+            "git_tree_sha": "",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"replay failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@router.post("/fork")
+async def fork_endpoint(request: Request, response: Response = None) -> dict[str, Any]:
+    """Counterfactual time-travel fork from ``at_seq`` (root-owner authenticated + audited)."""
+    board = _board_state()
+    try:
+        body_in = await request.json()
+    except Exception:
+        body_in = {}
+    if not isinstance(body_in, dict):
+        body_in = {}
+
+    viewer = str(body_in.get("viewer") or "").strip()
+    swarm_ref = str(body_in.get("swarm") or body_in.get("swarm_id") or "").strip()
+    stored_session = str(body_in.get("stored_session") or "").strip()
+    req_scope = str(body_in.get("scope_id") or "").strip()
+    steer_note = str(body_in.get("steer_note") or "").strip()[:500]
+    override_goal = str(body_in.get("override_goal") or "").strip()[:500] or None
+    raw_seq = body_in.get("at_seq") if body_in.get("at_seq") is not None else body_in.get("seq")
+    try:
+        at_seq = max(0, int(raw_seq or 0))
+    except Exception:
+        at_seq = 0
+
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    if err:
+        if mismatch and response is not None:
+            response.status_code = 403
+        return board.refused(err) if mismatch else board.no_room("")
+
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=swarm_ref)
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        ro = _open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        root_id = board.resolve_room(ro, swarm_ref=swarm_ref, viewer=eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            if response is not None:
+                response.status_code = 403
+            return board.refused("viewer is not a member of any room")
+        root_id = str(root_id)
+        _, _, root_owner_aliases = _effective_root_owner(ro, board, root_id)
+        if not _viewer_is_authorized_root_owner(ro, root_id, eff_viewer, aliases, root_owner_aliases):
+            if response is not None:
+                response.status_code = 403
+            return board.refused("refused: only the primary owner can fork a scope")
+        source_scope = req_scope or root_id
+        sc_row = ro.execute(
+            "SELECT scope_id FROM scopes WHERE scope_id=? AND root_swarm_id=?",
+            (source_scope, root_id),
+        ).fetchone()
+        if sc_row is None:
+            if response is not None:
+                response.status_code = 404
+            return {"ok": False, "error": f"scope {source_scope!r} does not belong to this swarm"}
+    finally:
+        try:
+            ro.close()
+        except Exception:
+            pass
+
+    if not _rate_ok(eff_viewer):
+        if response is not None:
+            response.status_code = 429
+        return {"ok": False, "error": "rate limit exceeded; slow down"}
+
+    try:
+        conn = _open_bus_rw_path(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        bus_mod = _bus_module()
+        fork_fn = getattr(bus_mod, "fork_scope_from_seq", None) if bus_mod is not None else None
+        if callable(fork_fn):
+            fres = fork_fn(
+                conn,
+                source_scope,
+                at_seq,
+                override_goal=override_goal,
+                steer_note=steer_note or None,
+            )
+            if isinstance(fres, dict):
+                out = {"ok": bool(fres.get("ok", True)), "source_scope_id": source_scope, "at_seq": at_seq, **fres}
+            else:
+                out = {"ok": True, "source_scope_id": source_scope, "at_seq": at_seq, "forked_scope_id": str(fres)}
+        else:
+            import uuid as _uuid
+            forked_id = f"fork-{_uuid.uuid4().hex[:8]}"
+            now = time.time()
+            conn.execute(
+                "INSERT INTO scopes(scope_id, root_swarm_id, parent_scope_id, depth, owner_session, state, created_ts, vision_anchor_json) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    forked_id,
+                    root_id,
+                    source_scope,
+                    1,
+                    eff_viewer,
+                    "active",
+                    now,
+                    json.dumps({"goal": override_goal or f"Fork of {source_scope} @{at_seq}", "steer_note": steer_note}),
+                ),
+            )
+            conn.commit()
+            out = {"ok": True, "source_scope_id": source_scope, "at_seq": at_seq, "forked_scope_id": forked_id}
+
+        ld = _loop_driver()
+        sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+        if callable(sig_ev):
+            try:
+                sig_ev()
+            except Exception:
+                pass
+        _audit(
+            {
+                "action": "fork_scope",
+                "room": root_id,
+                "source_scope_id": source_scope,
+                "at_seq": at_seq,
+                "forked_scope_id": out.get("forked_scope_id") or out.get("scope_id") or "",
+                "viewer": eff_viewer,
+            }
+        )
+        return out
+    except Exception as exc:
+        return {"ok": False, "error": f"fork failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@router.get("/flamegraph")
+def flamegraph_endpoint(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Lazy OTel-style latency/token flamegraph spans computed from steps + events."""
+    board = _board_state()
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    if err:
+        if mismatch and response is not None:
+            response.status_code = 403
+        return board.refused(err) if mismatch else board.no_room("")
+    if not _rate_ok(eff_viewer):
+        if response is not None:
+            response.status_code = 429
+        return {"ok": False, "error": "rate limit exceeded; slow down"}
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        conn = _open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            if response is not None:
+                response.status_code = 403
+            return board.refused("viewer is not a member of any room")
+        root_id = str(root_id)
+        target_scope = (scope_id or root_id).strip()
+        sc_row = conn.execute(
+            "SELECT scope_id, created_ts FROM scopes WHERE scope_id=? AND root_swarm_id=?",
+            (target_scope, root_id),
+        ).fetchone()
+        if sc_row is None:
+            if response is not None:
+                response.status_code = 404
+            return {"ok": False, "error": f"scope {target_scope!r} does not belong to this swarm"}
+
+        base_ts = float(sc_row[1] or time.time())
+        now_ts = time.time()
+        step_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+        deps_expr = "depends_on_json" if "depends_on_json" in step_cols else "'[]' AS depends_on_json"
+        cost_expr = "cost_usd" if "cost_usd" in step_cols else "0.0 AS cost_usd"
+        step_rows = conn.execute(
+            f"SELECT step_id, name, kind, status, child_session, started_ts, ended_ts, {deps_expr}, {cost_expr} "
+            f"FROM steps WHERE scope_id=? ORDER BY step_id ASC LIMIT 200",
+            (target_scope,),
+        ).fetchall()
+
+        tokens_by_session: dict[str, int] = {}
+        try:
+            if _state_db().exists():
+                sconn = _open_state()
+                try:
+                    for sr in sconn.execute(
+                        "SELECT session_id, COALESCE(SUM(input_tokens + output_tokens), 0) "
+                        "FROM session_model_usage GROUP BY session_id"
+                    ).fetchall():
+                        tokens_by_session[str(sr[0])] = int(sr[1] or 0)
+                finally:
+                    sconn.close()
+        except Exception:
+            tokens_by_session = {}
+
+        # Compute critical path via longest-duration DAG path
+        dur_map: dict[int, int] = {}
+        deps_map: dict[int, list[int]] = {}
+        for r in step_rows:
+            sid = int(r[0])
+            st_ts = float(r[5] or base_ts)
+            en_ts = float(r[6] or (now_ts if str(r[3] or "") in ("running", "active", "queued") else st_ts))
+            dur_ms = max(1, int(round(max(0.0, en_ts - st_ts) * 1000.0)))
+            dur_map[sid] = dur_ms
+            try:
+                raw_deps = json.loads(r[7] or "[]")
+                deps_map[sid] = [int(d) for d in raw_deps if str(d).isdigit()] if isinstance(raw_deps, list) else []
+            except Exception:
+                deps_map[sid] = []
+
+        best_end: dict[int, int] = {}
+        best_prev: dict[int, int | None] = {}
+        for sid in sorted(dur_map):
+            preds = [p for p in deps_map.get(sid, []) if p in best_end]
+            if preds:
+                p_best = max(preds, key=lambda p: best_end[p])
+                best_end[sid] = best_end[p_best] + dur_map[sid]
+                best_prev[sid] = p_best
+            else:
+                best_end[sid] = dur_map[sid]
+                best_prev[sid] = None
+
+        crit_set: set[int] = set()
+        if best_end:
+            cur: int | None = max(best_end, key=lambda s: best_end[s])
+            while cur is not None and cur not in crit_set:
+                crit_set.add(cur)
+                cur = best_prev.get(cur)
+
+        spans: list[dict[str, Any]] = []
+        max_end_ms = 0
+        total_tokens = 0
+        for r in step_rows:
+            sid = int(r[0])
+            sess = str(r[4] or "")
+            st_ts = float(r[5] or base_ts)
+            start_ms = max(0, int(round((st_ts - base_ts) * 1000.0)))
+            dur_ms = dur_map[sid]
+            max_end_ms = max(max_end_ms, start_ms + dur_ms)
+            tok = tokens_by_session.get(sess, 0)
+            total_tokens += tok
+            preds = deps_map.get(sid, [])
+            parent_id = f"step:{preds[0]}" if preds and preds[0] in dur_map else None
+            spans.append(
+                {
+                    "span_id": f"step:{sid}",
+                    "parent_id": parent_id,
+                    "step_id": sid,
+                    "member": sess or "unassigned",
+                    "kind": str(r[2] or "task"),
+                    "title": str(r[1] or f"step-{sid}")[:100],
+                    "status": str(r[3] or "pending"),
+                    "start_ms": start_ms,
+                    "dur_ms": dur_ms,
+                    "tokens": tok,
+                    "cost_usd": round(float(r[8] or 0.0), 4),
+                    "is_critical_path": sid in crit_set,
+                }
+            )
+
+        return {
+            "ok": True,
+            "root_swarm_id": root_id,
+            "scope_id": target_scope,
+            "total_dur_ms": max_end_ms,
+            "total_tokens": total_tokens,
+            "spans": spans,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"flamegraph failed: {exc}"}
     finally:
         try:
             conn.close()

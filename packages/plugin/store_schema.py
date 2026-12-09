@@ -221,6 +221,11 @@ _V19_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("author_model_family", "TEXT NOT NULL DEFAULT ''"),
     ),
 }
+_V20_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "scopes": (
+        ("paused_pods_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ),
+}
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
 _KEEP_KINDS = frozenset({"need_decision", "verdict", "steer"})
 _ART_MAP = {"context_pack": "context_pack", "plan": "context_pack", "hypothesis": "hypothesis",
@@ -742,6 +747,17 @@ def ensure_v19_schema(conn: sqlite3.Connection) -> None:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
 
 
+def ensure_v20_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure v20.0 additive columns (scopes.paused_pods_json)."""
+    for table, specs in _V20_COLUMNS.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     for table, specs in _V71_COLUMNS.items():
@@ -772,6 +788,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
             ensure_v7_columns(conn)
             ensure_v18_schema(conn)
             ensure_v19_schema(conn)
+            ensure_v20_schema(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
             return False
@@ -797,6 +814,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
             conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
         ensure_v18_schema(conn)
         ensure_v19_schema(conn)
+        ensure_v20_schema(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
         return True
