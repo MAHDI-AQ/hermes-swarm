@@ -1,7 +1,7 @@
 ---
 name: swarm
 description: Vision-Only Primary + @coordinator multi-agent build teams
-version: "18.0.0"
+version: "19.0.0"
 ---
 # Multi-Agent Swarm Orchestration
 
@@ -12,7 +12,7 @@ You are the **Vision-Only Primary** (`owner`): you own the user's goal, product 
 2. Spawn `@coordinator` via `hive_spawn(name="coordinator", role="coordinator", brief=...)` (teammates can include `lead` for sub-swarms, `planner`, or `secretary` helpers alongside `coder`/`verifier` workers), then **end your turn** to wait for updates.
 - **Open-ended idea in an empty workspace**: spawn `@coordinator` to outline structure, confirm ambiguity concisely via `hive_post(to="human", ...)`, and build cleanly.
 - **Open-ended request on an existing codebase**: `@coordinator` starts a `read_only=True` exploration wave before editing.
-- **Clear, concrete goal**: `@coordinator` fans out disjoint workers and independent verification straight away (load `skill_view('swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md' | 'references/campaigns-and-epochs.md')` on demand for 10+ agent pods, non-SWE domains, or multi-epoch campaigns).
+- **Clear, concrete goal**: `@coordinator` fans out disjoint workers and independent verification straight away (load `skill_view('swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md' | 'references/campaigns-and-epochs.md' | 'references/worktrees-and-oracles.md')` on demand).
 
 ## 2. Completion, Pushback & Clean Hygiene
 - Never call role names (`coder`, `verifier`) as tool names; always pass them via `hive_spawn(role=...)`.

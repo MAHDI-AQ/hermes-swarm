@@ -1662,7 +1662,7 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v18.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ * hermes-swarm v19.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
  * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
  * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
@@ -3464,7 +3464,7 @@ const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
     buildCharacterLayers
   }
 /**
- * Hermes Swarm v18.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * Hermes Swarm v19.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
  * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
  *
  * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
@@ -9472,6 +9472,8 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
           children: TABS.map(name => {
             const cnt = tabCount(name)
             const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
+            const dpVocab = (data && data.domain_pack && data.domain_pack.ui_vocabulary && typeof data.domain_pack.ui_vocabulary === 'object') ? data.domain_pack.ui_vocabulary : null
+            const tabLabel = (dpVocab && typeof dpVocab[name] === 'string' && dpVocab[name].trim()) ? dpVocab[name].trim() : t(`tab.${name}`)
             return jsx(
               'button',
               {
@@ -9481,7 +9483,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                 className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
                 onClick: () => onTab(name),
                 children: [
-                  jsx('span', { children: t(`tab.${name}`) }, 'lbl'),
+                  jsx('span', { children: tabLabel }, 'lbl'),
                   name === 'overview' && needsYou
                     ? jsx('span', { className: 'hsw-tab-alert', children: '!' }, 'alert')
                     : cnt > 0
@@ -11087,7 +11089,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '18.0.0',
+    version: '19.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -11766,6 +11768,237 @@ const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   })
 })
 
+const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
+  t,
+  ctx,
+  viewer,
+  scopeId,
+  data,
+  onMutate = null
+}) {
+  const [auditLive, setAuditLive] = useState(null)
+  const [auditBusy, setAuditBusy] = useState(false)
+  const [resolvedMap, setResolvedMap] = useState({})
+  const [resolvingId, setResolvingId] = useState(null)
+
+  const pack = data && data.domain_pack && typeof data.domain_pack === 'object' && data.domain_pack.label ? data.domain_pack : null
+  const auditBase = data && data.audit_chain_status && typeof data.audit_chain_status === 'object' ? data.audit_chain_status : null
+  const audit = auditLive || auditBase
+  const mergeQ = Array.isArray(data && data.merge_queue) ? data.merge_queue : []
+  const raceGroups = Array.isArray(data && data.race_groups) ? data.race_groups : []
+  const approvals = Array.isArray(data && data.pending_approvals) ? data.pending_approvals : []
+
+  if (!pack && !audit && !mergeQ.length && !raceGroups.length && !approvals.length) return null
+
+  const verifyAuditNow = async () => {
+    if (!ctx || typeof ctx.rest !== 'function' || auditBusy) return
+    setAuditBusy(true)
+    try {
+      const qs = new URLSearchParams()
+      if (viewer) qs.set('viewer', viewer)
+      if (scopeId) qs.set('scope_id', scopeId)
+      const res = await ctx.rest(`/audit/verify?${qs.toString()}`)
+      if (res && typeof res === 'object' && res.ok !== false) {
+        setAuditLive({
+          verified: Boolean(res.verified ?? res.valid ?? true),
+          entries: Number(res.entries ?? res.count ?? 0) || 0,
+          anomalies: Number(Array.isArray(res.anomalies) ? res.anomalies.length : res.anomalies || 0) || 0
+        })
+      }
+    } catch {
+      /* isolate transient error */
+    } finally {
+      setAuditBusy(false)
+    }
+  }
+
+  const resolveApproval = async (id, action) => {
+    if (!ctx || typeof ctx.rest !== 'function' || resolvingId === id) return
+    setResolvingId(id)
+    try {
+      await ctx.rest('/approvals/resolve', {
+        method: 'POST',
+        body: { viewer, scope_id: scopeId || '', id, action }
+      })
+      setResolvedMap(prev => ({ ...prev, [id]: action }))
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      /* isolate transient error */
+    } finally {
+      setResolvingId(null)
+    }
+  }
+
+  const auditVerified = audit ? Boolean(audit.verified !== false && !(Number(audit.anomalies) > 0)) : true
+  const auditEntries = audit ? Number(audit.entries || 0) : 0
+  const mergeConflicts = mergeQ.filter(item => String((item && item.state) || '').toLowerCase() === 'conflict').length
+
+  return jsxs('div', {
+    className: 'hsw-v19-wrap',
+    children: [
+      pack || audit || mergeQ.length || raceGroups.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-v19-strip',
+              children: [
+                pack
+                  ? jsx(
+                      'span',
+                      {
+                        className: 'hsw-chip hsw-v19-pack',
+                        'data-domain-pack': String(pack.id || 'default'),
+                        children: String(pack.label)
+                      },
+                      'pack'
+                    )
+                  : null,
+                audit
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: cn('hsw-chip hsw-mono hsw-audit-pill', auditVerified ? 'is-verified' : 'is-anomaly'),
+                        'data-audit-badge': '1',
+                        'data-audit-verified': auditVerified ? '1' : '0',
+                        disabled: auditBusy,
+                        title: t('v19.auditVerifyHint'),
+                        onClick: verifyAuditNow,
+                        children: auditVerified
+                          ? t('v19.chainVerified', auditEntries)
+                          : t('v19.chainAnomaly', Number(audit.anomalies) || 1)
+                      },
+                      'audit'
+                    )
+                  : null,
+                mergeQ.length > 0
+                  ? jsx(
+                      'span',
+                      {
+                        className: cn('hsw-chip hsw-mono', mergeConflicts > 0 ? 'is-warn' : 'is-live'),
+                        'data-merge-queue': '1',
+                        children:
+                          mergeConflicts > 0
+                            ? t('v19.mergeQueueConflicts', mergeQ.length, mergeConflicts)
+                            : t('v19.mergeQueue', mergeQ.length)
+                      },
+                      'mq'
+                    )
+                  : null,
+                raceGroups.length > 0
+                  ? jsx(
+                      'span',
+                      {
+                        className: 'hsw-chip hsw-mono is-live',
+                        'data-race-groups': '1',
+                        children: t('v19.tournament', raceGroups.length)
+                      },
+                      'rg'
+                    )
+                  : null
+              ]
+            },
+            'strip'
+          )
+        : null,
+      approvals.length > 0
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-card hsw-approval-card',
+              'data-approval-queue': '1',
+              children: [
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-approval-head',
+                    children: [
+                      jsx('span', { className: 'hsw-section-label-inline', children: t('v19.approvalQueue') }, 'lbl'),
+                      jsx('span', { className: 'hsw-chip hsw-mono is-warn', children: String(approvals.length) }, 'cnt')
+                    ]
+                  },
+                  'hd'
+                ),
+                jsx(
+                  'div',
+                  {
+                    className: 'hsw-approval-list',
+                    children: approvals.map(item => {
+                      const id = item.id
+                      const handled = resolvedMap[id]
+                      const busy = resolvingId === id
+                      const shaShort = String(item.args_sha256 || '').slice(0, 10)
+                      return jsxs(
+                        'div',
+                        {
+                          className: 'hsw-approval-row',
+                          'data-approval-id': String(id),
+                          children: [
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-approval-info',
+                                children: [
+                                  jsx('span', { className: 'hsw-mono hsw-approval-tool', children: String(item.tool_name || 'action') }, 'tl'),
+                                  Number(item.epoch_num) > 0
+                                    ? jsx('span', { className: 'hsw-chip hsw-mono', children: `E${item.epoch_num}` }, 'ep')
+                                    : null,
+                                  shaShort ? jsx('span', { className: 'hsw-mono hsw-dim', children: shaShort }, 'sh') : null,
+                                  item.reason ? jsx('span', { className: 'hsw-muted hsw-ellipsis', children: cleanUiText(item.reason) }, 'rs') : null
+                                ]
+                              },
+                              'inf'
+                            ),
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-esc-actions',
+                                children: [
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn is-approve', handled === 'approve' && 'is-done'),
+                                      'data-approval-action': 'approve',
+                                      disabled: Boolean(handled || busy),
+                                      onClick: () => resolveApproval(id, 'approve'),
+                                      children: handled === 'approve' ? t('overview.approved') : t('overview.approve')
+                                    },
+                                    'ap'
+                                  ),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn is-cancel', handled === 'reject' && 'is-done'),
+                                      'data-approval-action': 'reject',
+                                      disabled: Boolean(handled || busy),
+                                      onClick: () => resolveApproval(id, 'reject'),
+                                      children: handled === 'reject' ? t('v19.rejected') : t('v19.reject')
+                                    },
+                                    'rj'
+                                  )
+                                ]
+                              },
+                              'act'
+                            )
+                          ]
+                        },
+                        String(id)
+                      )
+                    })
+                  },
+                  'list'
+                )
+              ]
+            },
+            'approvals'
+          )
+        : null
+    ]
+  })
+})
+
 const Overview = memo(function Overview({
   t,
   ctx,
@@ -11974,6 +12207,7 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
+      jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'gov-v19'),
       needsYou
         ? jsxs(
             'div',
@@ -15781,6 +16015,18 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                           children: m.scope_label
                         },
                         'scope'
+                      )
+                    : null,
+                  m.branch_name || m.worktree_branch
+                    ? jsx(
+                        'span',
+                        {
+                          className: 'hsw-chip hsw-mono hsw-wt-pill',
+                          'data-worktree-branch': String(m.branch_name || m.worktree_branch),
+                          title: String(m.branch_name || m.worktree_branch),
+                          children: `🌿 ${String(m.branch_name || m.worktree_branch).split('/').slice(-1)[0]}`
+                        },
+                        'wt'
                       )
                     : null,
                   jsx('span', { className: 'hsw-spacer' }, 'sp'),
@@ -21225,6 +21471,19 @@ const CSS = `
 .hsw-brief-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px}
 .hsw-sb-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:11px;cursor:pointer}
 .hsw-sb-pill:hover{color:var(--ui-text-primary);background:var(--ui-row-hover-background)}
+.hsw-v19-wrap{display:flex;flex-direction:column;gap:8px;min-width:0}
+.hsw-v19-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.hsw-v19-pack{border-color:color-mix(in srgb,var(--ui-accent) 42%,transparent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 14%,transparent)}
+.hsw-audit-pill{cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
+.hsw-audit-pill.is-verified{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 46%,transparent);color:var(--ui-green,rgb(31,138,101));background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 12%,transparent)}
+.hsw-audit-pill.is-anomaly{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 52%,transparent);color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 12%,transparent)}
+.hsw-approval-card{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 46%,var(--ui-stroke-tertiary))}
+.hsw-approval-head{display:flex;align-items:center;gap:6px}
+.hsw-approval-list{display:flex;flex-direction:column;gap:6px;min-width:0}
+.hsw-approval-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:6px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);min-width:0}
+.hsw-approval-info{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;flex:1}
+.hsw-approval-tool{font-size:11.5px;font-weight:600;color:var(--ui-text-primary)}
+.hsw-wt-pill{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 36%,transparent);color:var(--ui-text-secondary)}
 @container hsw-members (min-width: 560px){ .hsw-mc-grid.is-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px} }
 .hsw-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:10px 14px 6px}
 .hsw-search-wrap{flex:1 1 160px;min-width:0}
@@ -22366,6 +22625,17 @@ const EN = {
     notifyPaused: 'Campaign paused (budget or user stop).',
     petEpoch: (prev, next) => `Epoch E${prev} verified — advancing to E${next}!`
   },
+  v19: {
+    chainVerified: n => `✓ Chain Verified (${n})`,
+    chainAnomaly: n => `⚠ Chain Anomaly (${n})`,
+    auditVerifyHint: 'Click to verify SHA-256 audit chain integrity',
+    mergeQueue: n => `Merge Queue (${n})`,
+    mergeQueueConflicts: (n, c) => `Merge Queue (${n} · ${c} conflict)`,
+    tournament: n => `Tournament (${n})`,
+    approvalQueue: 'Morning Approval Queue',
+    reject: 'Reject',
+    rejected: '✕ Rejected'
+  },
   cmd: {
     toggle: 'Swarm: show or hide the panel',
     toggleKeywords: 'swarm overview board members graph panel'
@@ -22781,6 +23051,17 @@ const AR = {
     notifyNeedsYou: 'السرب بانتظار قرارك.',
     notifyPaused: 'توقفت الحملة مؤقتاً (الميزانية أو إيقاف المستخدم).',
     petEpoch: (prev, next) => `تم توثيق الحقبة E${prev} — الانتقال إلى E${next}!`
+  },
+  v19: {
+    chainVerified: n => `✓ السلسلة موثقة (${n})`,
+    chainAnomaly: n => `⚠ خلل بالسلسلة (${n})`,
+    auditVerifyHint: 'انقر للتحقق من سلامة سلسلة التدقيق SHA-256',
+    mergeQueue: n => `قائمة الدمج (${n})`,
+    mergeQueueConflicts: (n, c) => `قائمة الدمج (${n} · ${c} تعارض)`,
+    tournament: n => `بطولة الحلول (${n})`,
+    approvalQueue: 'قائمة الموافقات الصباحية',
+    reject: 'رفض',
+    rejected: '✕ مرفوض'
   },
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',

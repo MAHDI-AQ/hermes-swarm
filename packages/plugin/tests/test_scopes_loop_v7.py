@@ -253,6 +253,7 @@ def test_attempt_2_pass_allows_clean_scope_close_and_digest(env):
                 "scope_id": sid,
                 "step_id": v2_step,
                 "status": "done",
+                "evidence": "pytest passed",
                 "summary": "PASS on a2",
                 "verdict": "PASS",
             },
@@ -428,7 +429,7 @@ def test_defect_2_crashed_verifier_skipped_spawns_replacement_and_allows_scope_c
 
     bus.step_claim_cas(conn, sid, "v_ok", role_name="v-ok", subagent_id="sub_v_rep")
     sub_v2 = json.loads(
-        tools.hive_submit({"scope_id": sid, "step_id": v2, "status": "done", "summary": "PASS", "verdict": "PASS"}, session_id="v_ok")
+        tools.hive_submit({"scope_id": sid, "step_id": v2, "status": "done", "evidence": "pytest passed", "summary": "PASS", "verdict": "PASS"}, session_id="v_ok")
     )
     assert sub_v2["ok"] is True
 

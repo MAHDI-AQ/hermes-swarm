@@ -204,13 +204,13 @@ def v13_env(tmp_path, monkeypatch):
 
 
 def test_v13_version_lockstep_and_tool_namespaces():
-    assert init.VERSION == "18.0.0"
-    assert bus.VERSION == "18.0.0"
-    assert 'version: "18.0.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert 'version: "18.0.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'version: "18.0.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    assert init.VERSION == "19.0.0"
+    assert bus.VERSION == "19.0.0"
+    assert 'version: "19.0.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    assert 'version: "19.0.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'version: "19.0.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     pkg_meta = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert pkg_meta["version"] == "18.0.0"
+    assert pkg_meta["version"] == "19.0.0"
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "check_tool_namespaces.py")],

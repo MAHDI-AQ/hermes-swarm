@@ -479,7 +479,7 @@ def test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay(v11_env, mon
     assert bad_role_v["ok"] is False and "cannot issue verdicts" in bad_role_v["error"] and "outcome='done'" in bad_role_v["error"]
 
     multi_v = json.loads(
-        tools.hive_submit({"outcome": "pass", "target": "@api, @ui", "targets": ["@ui"], "summary": "Both verified"}, session_id="v_t2")
+        tools.hive_submit({"outcome": "pass", "target": "@api, @ui", "targets": ["@ui"], "evidence": "pytest passed", "summary": "Both verified"}, session_id="v_t2")
     )
     assert multi_v["ok"] is True and multi_v["verdict"] == "PASS"
     v_steps = [int(r["step_id"]) for r in conn.execute("SELECT DISTINCT step_id FROM artifacts WHERE scope_id=? AND type='verdict'", (sid,)).fetchall()]

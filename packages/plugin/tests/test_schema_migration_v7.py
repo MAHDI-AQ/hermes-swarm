@@ -152,7 +152,8 @@ def test_v7_schema_has_exactly_seven_tables_and_no_triggers_or_views(tmp_path, m
         views = conn.execute("SELECT name FROM sqlite_master WHERE type='view'").fetchall()
         assert tables == set(store_schema.ALL_TABLES)
         assert set(store_schema.V18_TABLES) <= tables
-        assert len(tables) == len(store_schema.ALL_TABLES) == 14
+        assert set(store_schema.V19_TABLES) <= tables
+        assert len(tables) == len(store_schema.ALL_TABLES) == 17
         assert triggers == []
         assert views == []
         assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION == 7

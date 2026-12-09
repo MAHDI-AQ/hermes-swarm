@@ -467,7 +467,7 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
     assert sp_ver2["ok"] is True
     ver2_sess = "sess_v14_e2e_ver2"
     _promote_child(ctx, coord_sess, db_file, scope_id, "verifier-pass", ver2_sess)
-    assert json.loads(tools.hive_submit({"scope_id": scope_id, "outcome": "done", "verdict": "PASS", "summary": "All UI checks PASS"}, session_id=ver2_sess))["ok"] is True
+    assert json.loads(tools.hive_submit({"scope_id": scope_id, "outcome": "done", "verdict": "PASS", "evidence": "pytest passed", "summary": "All UI checks PASS"}, session_id=ver2_sess))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "retire", "scope_id": scope_id, "target": "@verifier"}, session_id=coord_sess))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "retire", "scope_id": scope_id, "target": "@verifier-pass"}, session_id=coord_sess))["ok"] is True
 
@@ -854,8 +854,8 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
     # 1. Verify Turn-1 register_skill populates real Hermes PluginManager.list_plugin_skill_metadata() descriptions
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_desc and s_fm.get("version") == "18.0.0"
-    assert c_desc and c_fm.get("version") == "18.0.0"
+    assert s_desc and s_fm.get("version") == "19.0.0"
+    assert c_desc and c_fm.get("version") == "19.0.0"
 
     if HERMES_AGENT_DIR is not None and HERMES_AGENT_DIR.is_dir():
         ha_str = str(HERMES_AGENT_DIR)
@@ -896,16 +896,16 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
                 sys.path.remove(ha_str)
 
     # 2. Version lockstep ("14.0.0") & zero duct-tape / leak / forbidden-string hygiene checks
-    assert init.VERSION == "18.0.0" and bus.VERSION == "18.0.0"
+    assert init.VERSION == "19.0.0" and bus.VERSION == "19.0.0"
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "18.0.0"' in manifest_txt
-    assert 'version: "18.0.0"' in swarm_txt and len(swarm_txt.splitlines()) <= 28
-    assert 'version: "18.0.0"' in coop_txt and len(coop_txt.splitlines()) <= 22
-    assert desktop_pkg["version"] == "18.0.0" and "version: '18.0.0'" in desktop_js
+    assert 'version: "19.0.0"' in manifest_txt
+    assert 'version: "19.0.0"' in swarm_txt and len(swarm_txt.splitlines()) <= 28
+    assert 'version: "19.0.0"' in coop_txt and len(coop_txt.splitlines()) <= 22
+    assert desktop_pkg["version"] == "19.0.0" and "version: '19.0.0'" in desktop_js
 
     leak_re = re.compile(r"beatforge|relaylab|pulselab|starhop|swarm-demos|\bhive_wake\b", re.IGNORECASE)
     for label, txt in (
@@ -1033,7 +1033,7 @@ def test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions(v14_env):
     assert sp_nv["ok"] is True
     nv_s = "sess_v14_nest_ver"
     _promote_child(ctx, c_nest_s, db_nest, "sw-v14-nest", "verifier-tree", nv_s)
-    assert json.loads(tools.hive_submit({"scope_id": "sw-v14-nest", "outcome": "done", "verdict": "PASS", "summary": "Tree verified PASS"}, session_id=nv_s))["ok"] is True
+    assert json.loads(tools.hive_submit({"scope_id": "sw-v14-nest", "outcome": "done", "verdict": "PASS", "evidence": "pytest passed", "summary": "Tree verified PASS"}, session_id=nv_s))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "retire", "scope_id": "sw-v14-nest", "target": "@verifier-tree"}, session_id=c_nest_s))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "close", "scope_id": "sw-v14-nest", "summary": "Tree verified"}, session_id=c_nest_s))["ok"] is True
 

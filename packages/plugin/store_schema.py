@@ -142,7 +142,8 @@ SCHEMA_V7 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "artifacts")
 V12_TABLES = ("facts", "artifact_annotations", "reviews")
 V18_TABLES = ("campaigns", "epochs", "backlog_items", "events")
-ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES
+V19_TABLES = ("merge_queue", "pending_external_actions", "audit_chain")
+ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "events", "threads", "notes", "escalations", "slots", "swarms", "members")
 _STEP_STATUSES = frozenset({"pending", "active", "waiting", "done", "failed", "blocked", "skipped"})
@@ -209,6 +210,15 @@ _V18_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "scopes": (
         ("budget_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ),
+}
+_V19_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "scopes": (
+        ("domain_pack", "TEXT NOT NULL DEFAULT ''"),
+        ("oracle_manifest_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ),
+    "steps": (
+        ("author_model_family", "TEXT NOT NULL DEFAULT ''"),
     ),
 }
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
@@ -672,6 +682,66 @@ def ensure_v18_schema(conn: sqlite3.Connection) -> None:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
 
 
+def ensure_v19_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure v19.0 merge_queue, pending_external_actions, audit_chain, and additive columns."""
+    for stmt in (
+        """CREATE TABLE IF NOT EXISTS merge_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_id TEXT NOT NULL DEFAULT '',
+            step_id INTEGER NOT NULL DEFAULT 0,
+            lane_name TEXT NOT NULL DEFAULT '',
+            branch_name TEXT NOT NULL DEFAULT '',
+            base_sha TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'queued',
+            conflict_files_json TEXT NOT NULL DEFAULT '[]',
+            resolution_summary TEXT NOT NULL DEFAULT '',
+            created_ts REAL NOT NULL,
+            updated_ts REAL NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_mq_scope ON merge_queue(scope_id, state, id ASC)",
+        """CREATE TABLE IF NOT EXISTS pending_external_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_id TEXT NOT NULL DEFAULT '',
+            epoch_num INTEGER NOT NULL DEFAULT 0,
+            actor_session TEXT NOT NULL DEFAULT '',
+            tool_name TEXT NOT NULL DEFAULT '',
+            args_json TEXT NOT NULL DEFAULT '{}',
+            args_sha256 TEXT NOT NULL DEFAULT '',
+            tier INTEGER NOT NULL DEFAULT 3,
+            reason TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_ts REAL NOT NULL,
+            resolved_ts REAL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_pea_scope ON pending_external_actions(scope_id, status, id ASC)",
+        """CREATE TABLE IF NOT EXISTS audit_chain (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            scope_id TEXT NOT NULL DEFAULT '',
+            epoch_num INTEGER NOT NULL DEFAULT 0,
+            actor_session TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT '',
+            event_type TEXT NOT NULL DEFAULT '',
+            tool_name TEXT NOT NULL DEFAULT '',
+            args_sha256 TEXT NOT NULL DEFAULT '',
+            decision TEXT NOT NULL DEFAULT 'allow',
+            reason TEXT NOT NULL DEFAULT '',
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            prev_hash TEXT NOT NULL DEFAULT '',
+            entry_hash TEXT NOT NULL DEFAULT ''
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_audit_scope ON audit_chain(scope_id, seq ASC)",
+    ):
+        conn.execute(stmt)
+    for table, specs in _V19_COLUMNS.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     for table, specs in _V71_COLUMNS.items():
@@ -701,6 +771,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
                 conn.execute(stmt)
             ensure_v7_columns(conn)
             ensure_v18_schema(conn)
+            ensure_v19_schema(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
             return False
@@ -725,6 +796,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
         for tbl in _LEGACY_TABLES:
             conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
         ensure_v18_schema(conn)
+        ensure_v19_schema(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
         return True

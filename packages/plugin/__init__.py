@@ -59,7 +59,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "18.0.0"
+VERSION = "19.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -549,7 +549,12 @@ _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "default_epoch_cap": 10,
     "auto_model_routing": False,
     "notify_on_complete": True,
+    "isolation_mode": "auto",
+    "tier3_overnight_policy": "queue",
+    "oracle_anti_tamper": True,
 }
+_ISOLATION_MODES = frozenset({"auto", "worktree", "shared_claims"})
+_TIER3_OVERNIGHT_POLICIES = frozenset({"queue", "block"})
 _RUNTIME_CONFIG: dict[str, Any] = dict(_RUNTIME_CONFIG_DEFAULTS)
 _CONFIG_LAST_REFRESH_TS: float = 0.0
 _CONFIG_YAML_MTIME: float | None = None
@@ -5313,6 +5318,7 @@ def _swarm_storage_access_block_reason(
     coords = _resolve_swarm_coords(session_id) if session_id else None
     is_mut = is_write_tool or is_exec_code or (is_shell and _is_mutating_terminal(shell_args))
     own_scratch_dirs = _session_scratch_dirs_for_coords(coords, session_id=session_id) if coords else []
+    own_wt_dirs = _session_own_worktree_dirs(coords, session_id=session_id) if coords else []
 
     # Compute resolved mutation targets so read-only blob access inside mutating heredocs/scripts is allowed
     mut_rps: list[Path] = []
@@ -5415,21 +5421,22 @@ def _swarm_storage_access_block_reason(
         allowed_blobs = _vault_dirs_for_coords(coords, session_id=session_id)
         in_own_blob = any(rp == d or rp.is_relative_to(d) for d in allowed_blobs)
         in_own_scratch = any(rp == d or rp.is_relative_to(d) for d in own_scratch_dirs)
+        in_own_worktree = any(rp == d or rp.is_relative_to(d) for d in own_wt_dirs)
         is_rp_mut = is_mut and (
             mut_unresolved
             or not mut_rps
             or any(rp == mrp or rp.is_relative_to(mrp) or mrp.is_relative_to(rp) for mrp in mut_rps)
         )
         if is_rp_mut:
-            if not in_own_scratch:
+            if not (in_own_scratch or in_own_worktree):
                 return "[swarm] Modifying internal swarm-bus, blob, or other sessions' scratch paths is blocked."
         else:
-            if (eff_tool in ("execute_code",) and mut_unresolved) or not (in_own_blob or in_own_scratch):
+            if (eff_tool in ("execute_code",) and mut_unresolved) or not (in_own_blob or in_own_scratch or in_own_worktree):
                 return "[swarm] Reading internal swarm-bus, other sessions' blobs, or other sessions' scratch directories is blocked."
 
     if has_store_hint and not touched_guarded and combined_check:
         raw_lows = {rc.replace("\\", "/").lower() for rc in raw_cands}
-        owns_scratch_ref = bool(own_scratch_dirs and _cmd_mentions_own_scratch(combined_check, own_scratch_dirs))
+        owns_scratch_ref = bool((own_scratch_dirs or own_wt_dirs) and _cmd_mentions_own_scratch(combined_check, [*own_scratch_dirs, *own_wt_dirs]))
         has_explicit_bus_store = any(
             tok in combined_check
             for tok in ("swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db")
@@ -5444,6 +5451,33 @@ def _swarm_storage_access_block_reason(
             if not owns_scratch_ref:
                 return "[swarm] Access to other sessions' scratch storage is blocked."
     return None
+
+
+def _session_own_worktree_dirs(coords: tuple[str, str] | None, session_id: str = "") -> list[Path]:
+    if not coords or not session_id:
+        return []
+    scope_id = str(coords[1] or "")
+    if not scope_id:
+        return []
+    try:
+        conn, mc = _open_unpooled(session_id, scope_id=scope_id)
+        if conn is None and coords[0]:
+            conn, mc = _open_unpooled(str(coords[0]), scope_id=scope_id)
+        if conn is None:
+            return []
+        try:
+            row = conn.execute(
+                "SELECT worktree_path FROM roster WHERE scope_id=? AND (child_session=? OR (tip_session_id!='' AND tip_session_id=?)) LIMIT 1",
+                (scope_id, session_id, session_id),
+            ).fetchone()
+            wt_raw = str((row["worktree_path"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]) if row else "" or "").strip()
+            if not wt_raw:
+                return []
+            return _realpath_variants(Path(_from_msys_drive_path(wt_raw)))
+        finally:
+            _close_conn(conn, force_close=mc)
+    except Exception:
+        return []
 
 
 def _caller_own_scratch_dirs(
@@ -7873,6 +7907,309 @@ def _step_scratch_dir(step: Mapping[str, Any] | None, write_paths: tuple[str, ..
     return ""
 
 
+_BLOCK_SPIKE_LOCK = threading.Lock()
+_BLOCK_SPIKE_TS: dict[str, deque[float]] = {}
+_ACTIVE_HOOK_TLS = threading.local()
+_TIER3_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("git push", re.compile(r"\bgit\s+push\b", re.IGNORECASE)),
+    ("gh release create", re.compile(r"\bgh\s+release\s+create\b", re.IGNORECASE)),
+    ("terraform apply", re.compile(r"\bterraform\s+apply\b", re.IGNORECASE)),
+    ("wrangler deploy", re.compile(r"\bwrangler\s+deploy\b", re.IGNORECASE)),
+    ("kubectl delete", re.compile(r"\bkubectl\s+delete\b", re.IGNORECASE)),
+)
+_TIER3_RESET_HARD_RE = re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE)
+_TIER3_CURL_MUT_RE = re.compile(r"\bcurl\b[^\r\n;|&]*(?:-X|--request)\s*(?:POST|DELETE|PUT|PATCH)\b", re.IGNORECASE)
+_TIER3_LOCALHOST_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/|$|\s|['\"])", re.IGNORECASE)
+_ORACLE_BUILDER_ROLES = frozenset({"coder", "refactor", "frontend", "backend", "fullstack", "mobile", "systems"})
+_ORACLE_ASSERT_RE = re.compile(r"(?:\bassert\b|\bexpect\s*\()")
+_ORACLE_SKIP_RE = re.compile(r"(?:pytest\.mark\.skip|pytest\.mark\.xfail|unittest\.skip|\.skip\s*\()")
+
+
+def _args_sha256(args_obj: Any) -> str:
+    try:
+        blob = json.dumps(args_obj if args_obj is not None else {}, sort_keys=True, default=str)
+    except Exception:
+        blob = str(args_obj or "")
+    return hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _record_audit_event(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    *,
+    event_type: str,
+    tool_name: str,
+    args_obj: Any = None,
+    decision: str = "block",
+    reason: str = "",
+    role: str = "",
+) -> None:
+    if not session_id or coords is None or not hasattr(_bus, "audit_append"):
+        return
+    scope_id = str(coords[1] or "")
+    if not scope_id:
+        return
+    try:
+        spike = False
+        if decision == "block":
+            now = time.monotonic()
+            skey = f"{scope_id}:{session_id}"
+            with _BLOCK_SPIKE_LOCK:
+                dq = _BLOCK_SPIKE_TS.setdefault(skey, deque(maxlen=16))
+                dq.append(now)
+                while dq and (now - dq[0]) > 60.0:
+                    dq.popleft()
+                if len(dq) >= 5:
+                    spike = True
+        tls_conn = getattr(_ACTIVE_HOOK_TLS, "conn", None)
+        if tls_conn is not None:
+            conn, mc = tls_conn, False
+        else:
+            conn, mc = _open_unpooled(session_id, scope_id=scope_id)
+            if conn is None and coords[0]:
+                conn, mc = _open_unpooled(str(coords[0]), scope_id=scope_id)
+            if conn is None:
+                conn = _bus.connect(_db_path())
+                mc = True
+        if conn is None:
+            return
+        try:
+            a_hash = _args_sha256(args_obj)
+            _bus.audit_append(
+                conn,
+                scope_id=scope_id,
+                actor_session=session_id,
+                role=role,
+                event_type=event_type,
+                tool_name=tool_name,
+                args_sha256=a_hash,
+                decision=decision,
+                reason=str(reason or "")[:240],
+            )
+            if spike:
+                _bus.audit_append(
+                    conn,
+                    scope_id=scope_id,
+                    actor_session=session_id,
+                    role=role,
+                    event_type="possible_prompt_injection",
+                    tool_name=tool_name,
+                    args_sha256=a_hash,
+                    decision="flag",
+                    reason=">=5 blocked tool calls in 60s",
+                )
+            conn.commit()
+        finally:
+            if tls_conn is None:
+                _close_conn(conn, force_close=mc)
+    except Exception as exc:
+        logger.debug("hermes-swarm audit_append fail-open: %s", exc)
+
+
+def _match_tier3_label(cmd: str, *, base_cwd: str = "") -> str:
+    if not cmd:
+        return ""
+    for label, pat in _TIER3_PATTERNS:
+        if pat.search(cmd):
+            return label
+    if _TIER3_RESET_HARD_RE.search(cmd):
+        # Allow git reset --hard only when explicitly inside a swarm/ branch
+        if "swarm/" not in cmd.lower():
+            return "git reset --hard"
+    if _TIER3_CURL_MUT_RE.search(cmd) and not _TIER3_LOCALHOST_RE.search(cmd):
+        return "external curl mutation"
+    return ""
+
+
+def _check_tier3_gate(
+    conn: Any,
+    session_id: str,
+    coords: tuple[str, str],
+    scope_id: str,
+    entry_checks: list[dict[str, Any]],
+    *,
+    role_profile: str = "",
+) -> dict[str, str] | None:
+    for e in entry_checks:
+        if not e["is_shell"]:
+            continue
+        cmd = e["cmd"]
+        label = _match_tier3_label(cmd)
+        if not label:
+            continue
+        wn = e["name"]
+        a_hash = _args_sha256(e["args_dict"])
+        # Check if already approved in pending_external_actions
+        if hasattr(_bus, "pending_action_list"):
+            try:
+                approved = _bus.pending_action_list(conn, scope_id, status="approved")
+                if any(str(row.get("args_sha256") or "") == a_hash for row in (approved or [])):
+                    continue
+            except Exception:
+                pass
+        is_overnight = False
+        if hasattr(_bus, "campaign_for_scope"):
+            try:
+                camp = _bus.campaign_for_scope(conn, scope_id)
+                if isinstance(camp, Mapping) and str(camp.get("mode") or "").lower() == "overnight" and str(camp.get("state") or "").lower() in ("active", "running"):
+                    is_overnight = True
+            except Exception:
+                is_overnight = False
+        if is_overnight:
+            policy = str(get_runtime_config().get("tier3_overnight_policy", "queue") or "queue").lower()
+            if policy == "queue" and hasattr(_bus, "pending_action_enqueue"):
+                try:
+                    _bus.pending_action_enqueue(
+                        conn,
+                        scope_id,
+                        actor_session=session_id,
+                        tool_name=wn,
+                        args_json=json.dumps(e["args_dict"], sort_keys=True, default=str)[:4000],
+                        args_sha256=a_hash,
+                        tier=3,
+                        reason=f"Tier-3 {label}",
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
+                return _block_pre_tool_call(
+                    session_id,
+                    coords,
+                    wn,
+                    f"[swarm] Tier-3 action '{label}' queued in Morning Approval Queue (sha256={a_hash[:12]}).",
+                )
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                wn,
+                f"[swarm] Tier-3 action '{label}' blocked under overnight policy (sha256={a_hash[:12]}).",
+            )
+        _record_audit_event(
+            session_id,
+            coords,
+            event_type="tier3_approve",
+            tool_name=wn,
+            args_obj=e["args_dict"],
+            decision="approve",
+            reason=f"Tier-3 {label}",
+            role=role_profile,
+        )
+        return {
+            "action": "approve",
+            "message": f"[swarm] Tier-3 irreversible/external action '{label}' requires parameter-bound approval.",
+            "rule_key": f"swarm:tier3:{a_hash[:16]}",
+        }
+    return None
+
+
+def _oracle_protected_paths(scope: Mapping[str, Any] | None) -> list[str]:
+    paths: list[str] = ["oracles/"]
+    if not isinstance(scope, Mapping):
+        return paths
+    raw = scope.get("oracle_manifest_json")
+    manifest: Any = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            manifest = json.loads(raw)
+        except Exception:
+            manifest = {}
+    elif isinstance(raw, Mapping):
+        manifest = raw
+    if isinstance(manifest, Mapping):
+        for key in ("protected_paths", "oracle_paths", "paths"):
+            vals = manifest.get(key)
+            if isinstance(vals, (list, tuple)):
+                for v in vals:
+                    sv = str(v or "").strip()
+                    if sv and sv not in paths:
+                        paths.append(sv)
+    return paths
+
+
+def _has_approved_oracle_amendment(conn: Any, scope_id: str) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM reviews WHERE scope_id=? AND status='approved' AND LOWER(COALESCE(kind,''))='oracle_amendment' LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _oracle_tamper_reason(
+    conn: Any,
+    scope: Mapping[str, Any] | None,
+    scope_id: str,
+    wn: str,
+    args_dict: Mapping[str, Any],
+    targets: list[str],
+    *,
+    is_mut_shell: bool,
+    base_cwd: str = "",
+    project_root: str = "",
+    target_cwd: str = "",
+) -> str | None:
+    if not get_runtime_config().get("oracle_anti_tamper", True):
+        return None
+    prot = _oracle_protected_paths(scope)
+    matched_targets = [
+        t for t in targets
+        if any(_matches_allowed_target(t, pat, base_cwd, project_root, target_cwd=target_cwd) for pat in prot)
+        or "oracles/" in t.replace("\\", "/").lower()
+    ]
+    if not matched_targets:
+        return None
+    if _has_approved_oracle_amendment(conn, scope_id):
+        return None
+    if wn == "delete_file" or is_mut_shell:
+        return (
+            f"[swarm] Oracle custody guard: mutating/deleting oracle-protected path {matched_targets[0]!r} "
+            "is blocked without an approved `oracle_amendment` review."
+        )
+    if wn in ("edit_file", "patch", "str_replace", "multi_edit", "apply_patch"):
+        old_s = str(args_dict.get("target") or args_dict.get("old_string") or args_dict.get("old_str") or "")
+        new_s = str(args_dict.get("replacement") or args_dict.get("new_string") or args_dict.get("new_str") or args_dict.get("patch") or args_dict.get("diff") or "")
+        if wn in ("patch", "apply_patch") and not old_s and new_s:
+            removed_asserts = sum(1 for ln in new_s.splitlines() if ln.startswith("-") and not ln.startswith("---") and _ORACLE_ASSERT_RE.search(ln))
+            added_asserts = sum(1 for ln in new_s.splitlines() if ln.startswith("+") and not ln.startswith("+++") and _ORACLE_ASSERT_RE.search(ln))
+            added_skips = sum(1 for ln in new_s.splitlines() if ln.startswith("+") and not ln.startswith("+++") and _ORACLE_SKIP_RE.search(ln))
+            if added_asserts < removed_asserts or added_skips > 0:
+                return (
+                    f"[swarm] Oracle custody guard: weakening assertions or adding skip markers in {matched_targets[0]!r} "
+                    "is blocked without an approved `oracle_amendment` review."
+                )
+        else:
+            old_c = len(_ORACLE_ASSERT_RE.findall(old_s))
+            new_c = len(_ORACLE_ASSERT_RE.findall(new_s))
+            if new_c < old_c or (_ORACLE_SKIP_RE.search(new_s) and not _ORACLE_SKIP_RE.search(old_s)):
+                return (
+                    f"[swarm] Oracle custody guard: weakening assertions or adding skip markers in {matched_targets[0]!r} "
+                    "is blocked without an approved `oracle_amendment` review."
+                )
+    if wn in ("write_file", "create_file"):
+        new_c_txt = str(args_dict.get("content") or "")
+        if _ORACLE_SKIP_RE.search(new_c_txt):
+            return (
+                f"[swarm] Oracle custody guard: adding skip markers in {matched_targets[0]!r} "
+                "is blocked without an approved `oracle_amendment` review."
+            )
+        t0 = Path(_from_msys_drive_path(matched_targets[0]))
+        if not t0.is_absolute() and (target_cwd or base_cwd or project_root):
+            t0 = Path(_from_msys_drive_path(target_cwd or base_cwd or project_root)) / t0
+        try:
+            if t0.is_file():
+                prev_txt = t0.read_text(encoding="utf-8", errors="replace")
+                if len(_ORACLE_ASSERT_RE.findall(new_c_txt)) < len(_ORACLE_ASSERT_RE.findall(prev_txt)):
+                    return (
+                        f"[swarm] Oracle custody guard: deleting assertions in {matched_targets[0]!r} "
+                        "is blocked without an approved `oracle_amendment` review."
+                    )
+        except Exception:
+            pass
+    return None
+
+
 def _block_pre_tool_call(
     session_id: str,
     coords: tuple[str, str] | None,
@@ -7880,15 +8217,37 @@ def _block_pre_tool_call(
     message: str,
 ) -> dict[str, str]:
     """Reset any 'running' activity to 'thinking' before returning a pre_tool_call block."""
-    if session_id and coords is not None:
-        _set_live_activity(
-            session_id,
-            kind="thinking",
-            label="Thinking…",
-            tool=tool_name,
-            root_swarm_id=coords[0],
-            scope_id=coords[1],
-        )
+    if session_id:
+        eff_coords = coords or _resolve_swarm_coords(session_id)
+        if eff_coords is None:
+            try:
+                _c, _mc = _open_unpooled(session_id)
+                if _c is not None:
+                    try:
+                        _sc = _resolve_scope_for_session(_c, session_id, prefer_owned=False)
+                        if _sc:
+                            eff_coords = (_sc, _sc)
+                    finally:
+                        _close_conn(_c, force_close=_mc)
+            except Exception:
+                pass
+        if eff_coords is not None:
+            _set_live_activity(
+                session_id,
+                kind="thinking",
+                label="Thinking…",
+                tool=tool_name,
+                root_swarm_id=eff_coords[0],
+                scope_id=eff_coords[1],
+            )
+            _record_audit_event(
+                session_id,
+                eff_coords,
+                event_type="gate_block",
+                tool_name=tool_name,
+                decision="block",
+                reason=message,
+            )
     return {"action": "block", "message": message}
 
 
@@ -8310,6 +8669,7 @@ def _on_pre_tool_call(
         any_browser = any(e["is_browser"] for e in entry_checks)
         any_primary_qa_shell = any(e["is_primary_qa_shell"] for e in entry_checks)
         any_exec = any(e["is_exec"] for e in entry_checks)
+        any_tier3 = any(e["is_shell"] and bool(_match_tier3_label(e["cmd"])) for e in entry_checks)
         saw_primary_disallowed = any(_is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
 
         if not session_id:
@@ -8336,12 +8696,15 @@ def _on_pre_tool_call(
             or any_browser
             or any_primary_qa_shell
             or any_exec
+            or any_tier3
         ):
             return _allow_or_modify()
 
         conn, must_close = _open_unpooled(session_id)
         if conn is None:
             return _allow_or_modify()
+        prev_tls_conn = getattr(_ACTIVE_HOOK_TLS, "conn", None)
+        _ACTIVE_HOOK_TLS.conn = conn
         try:
             scope_id = _resolve_scope_for_session(conn, session_id, prefer_owned=any_delegate)
             if not scope_id:
@@ -8411,7 +8774,12 @@ def _on_pre_tool_call(
                 if not (any_write or any_mut_shell or any_exec or any_browser or any_primary_qa_shell):
                     return _allow_or_modify()
 
-            # 3b. Active explicit root swarm: Vision-Only Primary (covers all wrapped actions)
+            # 3b. Tier-3 irreversible / external action parameter-bound approval / Morning Approval Queue
+            tier3_res = _check_tier3_gate(conn, session_id, coords, scope_id, entry_checks, role_profile=role_profile)
+            if tier3_res is not None:
+                return tier3_res
+
+            # 3c. Active explicit root swarm: Vision-Only Primary (covers all wrapped actions)
             if is_owner:
                 if _is_explicit_swarm_scope(conn, scope) and (
                     saw_primary_disallowed or any_write or any_exec or any_mut_shell or any_browser or any_primary_qa_shell
@@ -8493,6 +8861,40 @@ def _on_pre_tool_call(
                         target_list=targets,
                     ):
                         continue
+                    wt_raw = str((member or {}).get("worktree_path") or "").strip()
+                    if wt_raw and (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                        wt_dirs = _realpath_variants(Path(_from_msys_drive_path(wt_raw)))
+                        allowed_wt_dirs = [*wt_dirs, *own_scratch_dirs]
+                        if not targets:
+                            return _block_pre_tool_call(
+                                session_id,
+                                coords,
+                                wn,
+                                f"[swarm] Worker is worktree-isolated ({wt_raw!r}); could not verify target path for `{wn}`.",
+                            )
+                        for target in targets:
+                            if not _is_target_in_dirs(target, allowed_wt_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=cd_target):
+                                return _block_pre_tool_call(
+                                    session_id,
+                                    coords,
+                                    wn,
+                                    f"[swarm] Worker is worktree-isolated: path {target!r} is outside assigned worktree {wt_raw!r} and own scratch.",
+                                )
+                    if canon_role in _ORACLE_BUILDER_ROLES and targets:
+                        oracle_err = _oracle_tamper_reason(
+                            conn,
+                            scope,
+                            scope_id,
+                            wn,
+                            e["args_dict"],
+                            targets,
+                            is_mut_shell=e["is_mut_shell"],
+                            base_cwd=base_cwd,
+                            project_root=project_root,
+                            target_cwd=cd_target,
+                        )
+                        if oracle_err:
+                            return _block_pre_tool_call(session_id, coords, wn, oracle_err)
                     if e["is_write"] and not eff.can_write:
                         return _block_pre_tool_call(
                             session_id,
@@ -8530,10 +8932,57 @@ def _on_pre_tool_call(
                         )
 
                     if targets and restricted_paths:
+                        eff_pats = list(eff.write_paths)
+                        eff_root = project_root
+                        if wt_raw:
+                            wt_p = Path(_from_msys_drive_path(wt_raw))
+                            pr_roots = [
+                                r
+                                for r in (
+                                    project_root,
+                                    str((scope or {}).get("scope_path") or "").strip(),
+                                    base_cwd,
+                                )
+                                if r
+                            ]
+                            try:
+                                git_ptr = wt_p / ".git"
+                                if git_ptr.is_file():
+                                    gline = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
+                                    if gline.lower().startswith("gitdir:"):
+                                        gdir = Path(_from_msys_drive_path(gline.split(":", 1)[1].strip()))
+                                        if not gdir.is_absolute():
+                                            gdir = (wt_p / gdir).resolve()
+                                        # <repo>/.git/worktrees/<lane> -> parent.parent.parent is <repo>
+                                        if gdir.parent.name == "worktrees" and gdir.parent.parent.name == ".git":
+                                            pr_roots.append(str(gdir.parent.parent.parent))
+                            except Exception:
+                                pass
+                            pr_vars = [pv for r in pr_roots for pv in _realpath_variants(Path(_from_msys_drive_path(r)))]
+                            eff_pats = []
+                            for pat in eff.write_paths:
+                                sp = str(pat or "").strip()
+                                if not sp:
+                                    continue
+                                pp = Path(_from_msys_drive_path(sp))
+                                rel_found = None
+                                if pp.is_absolute() and pr_vars:
+                                    for pv in _realpath_variants(pp):
+                                        for prv in pr_vars:
+                                            if pv == prv or pv.is_relative_to(prv):
+                                                rel_found = pv.relative_to(prv)
+                                                break
+                                        if rel_found is not None:
+                                            break
+                                if rel_found is not None:
+                                    eff_pats.append((wt_p / rel_found).as_posix())
+                                else:
+                                    eff_pats.append(sp)
+                            eff_root = wt_raw
                         for target in targets:
                             if not any(
-                                _matches_allowed_target(target, pat, base_cwd, project_root, target_cwd=cd_target)
-                                for pat in eff.write_paths
+                                _matches_allowed_target(target, pat, base_cwd, eff_root, target_cwd=cd_target)
+                                for pat in eff_pats
                             ):
                                 return _block_pre_tool_call(
                                     session_id,
@@ -8587,6 +9036,7 @@ def _on_pre_tool_call(
                 )
             return _allow_or_modify()
         finally:
+            _ACTIVE_HOOK_TLS.conn = prev_tls_conn
             _close_conn(conn, force_close=must_close)
     except Exception as exc:
         _log_hook_warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
@@ -11078,6 +11528,11 @@ def _apply_config(ctx: Any) -> None:
     eff_epoch_cap = _coerce_int_clamped(_cfg_get("default_epoch_cap", 10), 10, 1, 100)
     eff_auto_route = _coerce_bool(_cfg_get("auto_model_routing", False), False)
     eff_notify = _coerce_bool(_cfg_get("notify_on_complete", True), True)
+    raw_iso = str(_cfg_get("isolation_mode", "auto") or "auto").strip().lower()
+    eff_iso = raw_iso if raw_iso in _ISOLATION_MODES else "auto"
+    raw_t3 = str(_cfg_get("tier3_overnight_policy", "queue") or "queue").strip().lower()
+    eff_t3 = raw_t3 if raw_t3 in _TIER3_OVERNIGHT_POLICIES else "queue"
+    eff_oracle = _coerce_bool(_cfg_get("oracle_anti_tamper", True), True)
 
     with _CONFIG_LOCK:
         _CLAIMS_ENFORCE_OVERRIDE = str(raw_enforce).strip().lower() if raw_enforce in ("off", "warn", "refuse") else None
@@ -11097,6 +11552,9 @@ def _apply_config(ctx: Any) -> None:
                 "default_epoch_cap": eff_epoch_cap,
                 "auto_model_routing": eff_auto_route,
                 "notify_on_complete": eff_notify,
+                "isolation_mode": eff_iso,
+                "tier3_overnight_policy": eff_t3,
+                "oracle_anti_tamper": eff_oracle,
             }
         )
         _CONFIG_LAST_REFRESH_TS = time.monotonic()

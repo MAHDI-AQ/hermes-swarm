@@ -1050,3 +1050,45 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
     if "refin" in rn or "merg" in rn or "integrat" in rn:
         return "refinery"
     return "coder"
+
+
+def infer_model_family(model_name: str) -> str:
+    """Classify a model identifier into a canonical family (claude|gemini|gpt|deepseek|llama|qwen|other)."""
+    raw = str(model_name or "").strip().lower()
+    if not raw:
+        return "other"
+    tail = raw.split("/")[-1]
+    if any(tok in tail for tok in ("claude", "sonnet", "opus", "haiku")):
+        return "claude"
+    if "gemini" in tail:
+        return "gemini"
+    if any(tok in tail for tok in ("gpt", "codex", "chatgpt")) or re.match(r"^o[134](?:-|$)", tail):
+        return "gpt"
+    if "deepseek" in tail:
+        return "deepseek"
+    if "llama" in tail:
+        return "llama"
+    if "qwen" in tail:
+        return "qwen"
+    return "other"
+
+
+def select_cross_family_judge_model(
+    author_family: str,
+    candidate_models: list[str] | tuple[str, ...],
+) -> str | None:
+    """Pick the first candidate model from a distinct model family when available."""
+    cands = [str(m).strip() for m in (candidate_models or []) if str(m or "").strip()]
+    if not cands:
+        return None
+    raw_af = str(author_family or "").strip().lower()
+    known = {"claude", "gemini", "gpt", "deepseek", "llama", "qwen", "other"}
+    af = raw_af if raw_af in known else infer_model_family(raw_af)
+    for m in cands:
+        mf = infer_model_family(m)
+        if mf != af and mf != "other":
+            return m
+    for m in cands:
+        if infer_model_family(m) != af:
+            return m
+    return cands[0]

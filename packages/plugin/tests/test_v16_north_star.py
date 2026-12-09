@@ -296,6 +296,7 @@ def test_v16_root_first_toolsets_and_blind_visual_verdict_gate(v16_env, monkeypa
             {
                 "outcome": "pass",
                 "target": st_fe,
+                "evidence": "vision_analyze ui_shot.png passed",
                 "summary": "Inspected ui_shot.png via vision_analyze; contrast and layout verified cleanly.",
             },
             session_id=critic,
@@ -329,7 +330,7 @@ def test_v16_warm_reassignment_dormant_lifecycle_coalesce_and_heartbeat_proxy(v1
         bus.close_pooled(db_file)
 
     ver_res = json.loads(
-        tools.hive_submit({"outcome": "pass", "target": st1, "summary": "Verified"}, session_id="sess_qa")
+        tools.hive_submit({"outcome": "pass", "target": st1, "evidence": "pytest passed", "summary": "Verified"}, session_id="sess_qa")
     )
     assert ver_res["ok"] is True
 
@@ -470,7 +471,7 @@ def test_v16_fact_upsert_batch_retire_claim_release_guard_coalesce_and_auth(v16_
         bus.close_pooled(db_file)
     multi_v = json.loads(
         tools.hive_submit(
-            {"outcome": "pass", "targets": [str(st1), str(st2)], "summary": "Verified api and ui cleanly"},
+            {"outcome": "pass", "targets": [str(st1), str(st2)], "evidence": "pytest passed", "summary": "Verified api and ui cleanly"},
             session_id=ver,
         )
     )
@@ -675,7 +676,7 @@ def test_v16_board_state_caps_work_packet_and_skill_lockstep(v16_env):
     assert "hive_inbox(wait=" not in coop_txt
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "18.0.0" and len(s_desc) <= 58
-    assert c_fm.get("version") == "18.0.0" and len(c_desc) <= 58
-    assert init.VERSION == "18.0.0" and bus.VERSION == "18.0.0"
-    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == "18.0.0"
+    assert s_fm.get("version") == "19.0.0" and len(s_desc) <= 58
+    assert c_fm.get("version") == "19.0.0" and len(c_desc) <= 58
+    assert init.VERSION == "19.0.0" and bus.VERSION == "19.0.0"
+    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == "19.0.0"

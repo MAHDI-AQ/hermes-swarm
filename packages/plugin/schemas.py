@@ -47,14 +47,11 @@ HIVE_SUBMIT = {
             "outcome": {
                 "type": "string",
                 "enum": ["done", "pass", "fail", "blocked", "needs_info"],
-                "description": (
-                    "Builders, writers, and researchers use 'done' or 'blocked'; "
-                    "reviewers (verifier, auditor, breaker, critic) use 'pass', 'fail', or 'needs_info'."
-                ),
+                "description": "Builders: 'done'/'blocked'; reviewers: 'pass'/'fail'/'needs_info'.",
             },
             "summary": {
                 "type": "string",
-                "description": "Concise summary of deliverables, test results, findings, or exact blocker.",
+                "description": "Deliverables, test results, findings, or blocker.",
             },
             "target": {
                 "type": "string",
@@ -76,6 +73,11 @@ HIVE_SUBMIT = {
                 "description": "Commands run and observed results (e.g. ['pytest -q: 14 passed']).",
             },
             "attachments": _ATTACHMENTS_PROP,
+            "claims": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "Cited claims [{text, source}] for citation oracles.",
+            },
         },
         "required": [],
     },
@@ -93,48 +95,48 @@ HIVE_POST = {
         "properties": {
             "to": {
                 "type": "string",
-                "description": "Recipient handle ('@api', 'coordinator', 'all', or 'human' only for genuine user decisions).",
+                "description": "Recipient ('@api', 'coordinator', 'all', or 'human').",
             },
             "message": {
                 "type": "string",
-                "description": "Clear, self-contained message body for the board or addressee.",
+                "description": "Message body.",
             },
             "attachments": _ATTACHMENTS_PROP,
             "reply_to": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Optional message seq number this post replies to directly.",
+                "description": "Seq number this replies to.",
             },
             "thread_id": {
                 "type": "string",
-                "description": "Optional topic thread slug (e.g. 'auth-contract', 'ui-qa').",
+                "description": "Topic thread slug.",
             },
             "channel": {
                 "type": "string",
-                "description": "Optional channel slug (default 'main').",
+                "description": "Channel slug (default 'main').",
             },
             "urgency": {
                 "type": "string",
                 "enum": ["normal", "high", "blocking"],
-                "description": "Message priority hint ('normal', 'high', or 'blocking').",
+                "description": "Priority hint.",
             },
             "pin": {
                 "type": "boolean",
-                "description": "Set true to pin an important contract or decision for all teammates.",
+                "description": "Pin message for teammates.",
             },
             "decision": {
                 "type": "boolean",
-                "description": "Set true when asking a blocking question and ending your turn for an answer.",
+                "description": "True when asking a blocking question.",
             },
             "resolves": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Message seq of an open decision request that this reply resolves.",
+                "description": "Decision seq resolved by this reply.",
             },
             "grant_paths": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Coordinator/owner only: grant extra writable workspace paths to a single addressee.",
+                "description": "Coordinator/owner: grant writable paths.",
             },
         },
         "required": [],
@@ -355,8 +357,8 @@ HIVE_TASK = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["dag", "claim", "split", "lease", "checkpoint"],
-                "description": "dag, claim, split, lease, or checkpoint.",
+                "enum": ["dag", "claim", "split", "lease", "checkpoint", "adopt_winner"],
+                "description": "dag, claim, split, lease, checkpoint, or adopt_winner.",
             },
             "filter": {
                 "type": "string",
@@ -425,6 +427,15 @@ HIVE_TASK = {
                 "items": {"type": "string"},
                 "description": "Fact keys that auto-wake this task.",
             },
+            "race_group": {
+                "type": "string",
+                "description": "Tournament race_group name for 'adopt_winner'.",
+            },
+            "winner_step_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Winning step ID for 'adopt_winner'.",
+            },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
@@ -481,6 +492,10 @@ HIVE_REVIEW = {
                 "type": "boolean",
                 "description": "Seal votes until quorum.",
             },
+            "ab_swap": {
+                "type": "boolean",
+                "description": "Swap option order on 'open'.",
+            },
             "max_rounds": {
                 "type": "integer",
                 "minimum": 1,
@@ -513,8 +528,7 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Manage swarm and campaign lifecycles: status, retire, cancel, open, close, reopen, "
-        "and continuous campaign/backlog actions. Do not poll status in a loop."
+        "Manage swarm/campaign lifecycles, audits, approvals, and DomainPacks. Do not poll status."
     ),
     "parameters": {
         "type": "object",
@@ -536,12 +550,15 @@ HIVE_SCOPE = {
                     "campaign_resume",
                     "backlog_add",
                     "backlog_list",
+                    "audit_verify",
+                    "approvals_list",
+                    "approval_resolve",
                 ],
-                "description": "Swarm, campaign, or backlog action.",
+                "description": "Swarm, campaign, backlog, audit, or approval action.",
             },
             "target": {
                 "type": ["string", "null"],
-                "description": "@name or 'all_settled' for 'retire'; '*' on 'cancel'.",
+                "description": "@name or 'all_settled' ('retire'); '*' ('cancel'); 'approve'/'reject' ('approval_resolve').",
             },
             "targets": {
                 "type": "array",
@@ -557,9 +574,18 @@ HIVE_SCOPE = {
                 "enum": ["auto", "software", "research", "planning", "design", "writing", "ops"],
                 "description": "Domain preset on 'open'.",
             },
+            "domain_pack": {
+                "type": "string",
+                "description": "DomainPack id on 'open'.",
+            },
+            "approval_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Pending approval ID.",
+            },
             "goal": {
                 "type": "string",
-                "description": "Goal on 'open' or 'campaign_open'.",
+                "description": "Goal on 'open'/'campaign_open'.",
             },
             "constraints": {
                 "type": "string",
@@ -567,17 +593,17 @@ HIVE_SCOPE = {
             },
             "summary": {
                 "type": "string",
-                "description": "Summary on 'close' or reason on 'retire'/'reopen'.",
+                "description": "Summary or reason.",
             },
             "attachments": _ATTACHMENTS_PROP,
             "parent_scope_id": {
                 "type": "string",
-                "description": "Parent swarm id for nested @lead.",
+                "description": "Parent swarm id.",
             },
             "parent_step_id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Parent task id for nested sub-swarm.",
+                "description": "Parent task id.",
             },
             "scope_id": {
                 "type": "string",
@@ -586,27 +612,27 @@ HIVE_SCOPE = {
             "mode": {
                 "type": "string",
                 "enum": ["bounded", "metric", "overnight"],
-                "description": "Campaign loop mode.",
+                "description": "Campaign mode.",
             },
             "max_epochs": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100,
-                "description": "Max campaign epochs.",
+                "description": "Max epochs.",
             },
             "max_cost_usd": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Campaign USD budget cap.",
+                "description": "USD budget cap.",
             },
             "target_metric": {
                 "type": "object",
-                "description": "Metric {name, op, value} for metric mode.",
+                "description": "Metric {name, op, value}.",
             },
             "backlog_items": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Backlog items for campaign/backlog_add.",
+                "description": "Backlog objectives.",
             },
         },
         "required": ["action"],
