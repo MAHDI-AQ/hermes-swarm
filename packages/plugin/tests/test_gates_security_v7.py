@@ -453,7 +453,7 @@ def test_standalone_verifier_verdicts_and_readonly_python_c_shell(env):
     vp_step = bus.step_create(conn, root, name="final-verifier", role_profile="verifier")
     bus.step_claim_cas(conn, root, "v_pass", role_name="final-verifier", step_id=vp_step)
     res_p = json.loads(
-        tools.hive_submit({"scope_id": root, "step_id": vp_step, "status": "done", "summary": "All green", "verdict": "PASS"}, session_id="v_pass")
+        tools.hive_submit({"scope_id": root, "step_id": vp_step, "status": "done", "evidence": "pytest passed", "summary": "All green", "verdict": "PASS"}, session_id="v_pass")
     )
     assert res_p["ok"] is True
     assert conn.execute("SELECT status FROM steps WHERE step_id=?", (vp_step,)).fetchone()["status"] == "done"

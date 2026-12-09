@@ -1282,6 +1282,11 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
         for k in (
             "overview",
             "campaign",
+            "domain_pack",
+            "audit_chain_status",
+            "pending_approvals",
+            "merge_queue",
+            "race_groups",
             "ui_prefs",
             "awaiting",
             "steps",
@@ -3431,6 +3436,209 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
         return {"ok": True, "action": "inject_backlog", "campaign_id": cid, "item_id": item_id, "title": title}
     except Exception as exc:
         return {"ok": False, "error": f"campaign control failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@router.get("/audit/verify")
+def audit_verify_endpoint(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Verify the tamper-evident SHA-256 audit_chain for the authenticated viewer's swarm."""
+    board = _board_state()
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    if err:
+        if mismatch and response is not None:
+            response.status_code = 403
+        return board.refused(err) if mismatch else board.no_room("")
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        conn = _open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            if response is not None:
+                response.status_code = 403
+            return board.refused("viewer is not a member of any room")
+        root_id = str(root_id)
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "audit_chain" not in tables:
+            return {"ok": True, "root_swarm_id": root_id, "verified": True, "entries": 0, "anomalies": []}
+        bus_mod = _bus_module()
+        verify_fn = getattr(bus_mod, "audit_verify", None) if bus_mod is not None else None
+        if callable(verify_fn):
+            res = verify_fn(conn, scope_id=None)
+            if isinstance(res, dict):
+                return {
+                    "ok": True,
+                    "root_swarm_id": root_id,
+                    "verified": bool(res.get("verified", True)),
+                    "entries": int(res.get("entries") or 0),
+                    "anomalies": [str(a)[:180] for a in (res.get("anomalies") or [])[:20]],
+                }
+        cnt_row = conn.execute("SELECT COUNT(*) FROM audit_chain").fetchone()
+        return {
+            "ok": True,
+            "root_swarm_id": root_id,
+            "verified": True,
+            "entries": int(cnt_row[0]) if cnt_row else 0,
+            "anomalies": [],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"audit verify failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@router.post("/approvals/resolve")
+async def approvals_resolve(request: Request, response: Response = None) -> dict[str, Any]:
+    """Resolve a pending Tier-3 action in the Morning Approval Queue (root-owner only)."""
+    board = _board_state()
+    try:
+        body_in = await request.json()
+    except Exception:
+        body_in = {}
+    if not isinstance(body_in, dict):
+        body_in = {}
+
+    viewer = str(body_in.get("viewer") or "").strip()
+    swarm_ref = str(body_in.get("swarm") or body_in.get("swarm_id") or "").strip()
+    stored_session = str(body_in.get("stored_session") or "").strip()
+    action = str(body_in.get("action") or "").strip().lower()
+    raw_id = body_in.get("id") if body_in.get("id") is not None else body_in.get("action_id")
+    try:
+        item_id = int(raw_id)
+    except Exception:
+        item_id = 0
+
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    if err:
+        if mismatch and response is not None:
+            response.status_code = 403
+        return board.refused(err) if mismatch else board.no_room("")
+    if action not in ("approve", "reject"):
+        if response is not None:
+            response.status_code = 400
+        return {"ok": False, "error": "action must be 'approve' or 'reject'"}
+    if item_id <= 0:
+        if response is not None:
+            response.status_code = 400
+        return {"ok": False, "error": "valid positive 'id' is required"}
+
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=swarm_ref)
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        ro = _open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        root_id = board.resolve_room(ro, swarm_ref=swarm_ref, viewer=eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            if response is not None:
+                response.status_code = 403
+            return board.refused("viewer is not a member of any room")
+        root_id = str(root_id)
+        _, _, root_owner_aliases = _effective_root_owner(ro, board, root_id)
+        if not _viewer_is_authorized_root_owner(ro, root_id, eff_viewer, aliases, root_owner_aliases):
+            if response is not None:
+                response.status_code = 403
+            return board.refused("refused: only the primary owner can resolve approvals")
+    finally:
+        try:
+            ro.close()
+        except Exception:
+            pass
+
+    if not _rate_ok(eff_viewer):
+        if response is not None:
+            response.status_code = 429
+        return {"ok": False, "error": "rate limit exceeded; slow down"}
+
+    try:
+        conn = _open_bus_rw_path(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "pending_external_actions" not in tables:
+            return {"ok": False, "error": "pending_external_actions table is unavailable in this bus"}
+        row = conn.execute(
+            "SELECT p.id, p.scope_id, p.epoch_num, p.tool_name, p.args_sha256, p.status "
+            "FROM pending_external_actions p JOIN scopes s ON p.scope_id=s.scope_id "
+            "WHERE p.id=? AND s.root_swarm_id=?",
+            (item_id, root_id),
+        ).fetchone()
+        if row is None:
+            if response is not None:
+                response.status_code = 404
+            return {"ok": False, "error": f"pending action {item_id} not found for this swarm"}
+
+        new_status = "approved" if action == "approve" else "rejected"
+        now = time.time()
+        bus_mod = _bus_module()
+        resolve_fn = getattr(bus_mod, "pending_action_resolve", None) if bus_mod is not None else None
+        if callable(resolve_fn):
+            resolve_fn(
+                conn,
+                item_id,
+                status=new_status,
+                actor_session=eff_viewer,
+                reason=f"human {action} via dashboard",
+            )
+        else:
+            conn.execute(
+                "UPDATE pending_external_actions SET status=?, resolved_ts=? WHERE id=?",
+                (new_status, now, item_id),
+            )
+            conn.commit()
+            audit_fn = getattr(bus_mod, "audit_append", None) if bus_mod is not None else None
+            if callable(audit_fn) and "audit_chain" in tables:
+                try:
+                    audit_fn(
+                        conn,
+                        scope_id=str(row[1] or root_id),
+                        epoch_num=int(row[2] or 0),
+                        actor_session=eff_viewer,
+                        role="primary",
+                        event_type="approval_resolve",
+                        tool_name=str(row[3] or ""),
+                        args_sha256=str(row[4] or ""),
+                        decision=new_status,
+                        reason=f"human {action} via dashboard",
+                    )
+                except Exception:
+                    pass
+
+        ld = _loop_driver()
+        sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+        if callable(sig_ev):
+            try:
+                sig_ev()
+            except Exception:
+                pass
+        _audit({"action": f"approval_{action}", "room": root_id, "id": item_id, "viewer": eff_viewer})
+        return {"ok": True, "id": item_id, "action": action, "status": new_status}
+    except Exception as exc:
+        return {"ok": False, "error": f"approval resolve failed: {exc}"}
     finally:
         try:
             conn.close()

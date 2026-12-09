@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "18.0.0"
-description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (Loops-Within-Loops campaigns, cyclic edge graphs, FTS5 hive_memory, blast-radius budgets, 32-64 agent pods, live plugin settings, and independent QA) across 9 static hive_* tools."
+version: "19.0.0"
+description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (worktree-per-worker isolation, 4-tier approval gates, oracle custody, SHA-256 audit chain, DomainPacks, and Loops-Within-Loops) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
@@ -118,4 +118,21 @@ config_schema:
     type: boolean
     label: "Notify on Completion"
     description: "Send OS notifications when a swarm or campaign completes, converges, or pauses."
+    default: true
+  isolation_mode:
+    type: string
+    label: "Worker Isolation Mode"
+    description: "How parallel writers isolate edits (auto uses git worktrees when available, falling back to shared claims)."
+    choices: [auto, worktree, shared_claims]
+    default: auto
+  tier3_overnight_policy:
+    type: string
+    label: "Tier-3 Overnight Policy"
+    description: "How irreversible/external Tier-3 actions are handled during unattended overnight campaigns."
+    choices: [queue, block]
+    default: queue
+  oracle_anti_tamper:
+    type: boolean
+    label: "Oracle Anti-Tamper Guard"
+    description: "Block builders from weakening or skipping assertions in oracle-protected test/spec paths without an approved amendment."
     default: true

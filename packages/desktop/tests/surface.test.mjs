@@ -2129,7 +2129,7 @@ queryHandler = ({ queryKey }) => {
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, height: {}, scopeId: {}, openSteps: {} }
 const v17MatrixHtml = renderToStaticMarkup(h(surface, { ctx }))
 queryHandler = prevQh17
-check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, density toggle, per-pane modal keys, 18.0.0)',
+check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, density toggle, per-pane modal keys, 19.0.0)',
   v17MatrixHtml.includes('data-density-toggle="1"') &&
   v17MatrixHtml.includes('Core Pod') &&
   v17MatrixHtml.includes('UI Pod') &&
@@ -2137,7 +2137,7 @@ check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, dens
   source.includes('getLightboxFor') &&
   source.includes('getMascotInspectorFor') &&
   source.includes('MASCOT_DWELL_MS') &&
-  source.includes("version: '18.0.0'")
+  source.includes("version: '19.0.0'")
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

@@ -10,6 +10,9 @@ import itertools
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -2275,6 +2278,200 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     return text if len(text) <= WORK_PACKET_MAX_CHARS else _clip(text, WORK_PACKET_MAX_CHARS)
 
 
+_SECRET_INCLUDE_RE = re.compile(r"(?:^|[\\/])(?:\.env(?:\.|$)|\.git(?:[\\/]|$)|.*(?:secret|credential|private_key).*|\S+\.(?:pem|key|pfx|p12)$)", re.IGNORECASE)
+
+
+def _safe_wt_slug(val: str, fallback: str = "lane") -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(val or "").strip())
+    return cleaned.strip("_-") or fallback
+
+
+def _run_git(cwd: str | os.PathLike[str], args: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def provision_worker_worktree(
+    project_root: str | os.PathLike[str],
+    bus_root: str | os.PathLike[str],
+    scope_id: str,
+    lane_name: str,
+    base_sha: str = "",
+) -> dict[str, Any]:
+    """Provision an isolated git worktree under `<bus_root>/worktrees/<scope>/<lane>` on `swarm/<scope>/<lane>`."""
+    proj = os.path.abspath(str(project_root or "").strip())
+    if not proj or not os.path.isdir(proj):
+        return {"ok": False, "fallback": "shared_claims", "reason": "project_root directory missing"}
+    try:
+        chk = _run_git(proj, ["rev-parse", "--is-inside-work-tree"])
+    except Exception as exc:
+        return {"ok": False, "fallback": "shared_claims", "reason": f"git unavailable: {exc}"}
+    if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+        return {"ok": False, "fallback": "shared_claims", "reason": "not a git repository"}
+
+    head_proc = _run_git(proj, ["rev-parse", base_sha or "HEAD"])
+    if head_proc.returncode != 0 or not head_proc.stdout.strip():
+        return {"ok": False, "fallback": "shared_claims", "reason": "no valid base commit (empty repo)"}
+    resolved_base = head_proc.stdout.strip()
+
+    sc_slug = _safe_wt_slug(scope_id, "scope")
+    ln_slug = _safe_wt_slug(lane_name, "lane")
+    branch_name = f"swarm/{sc_slug}/{ln_slug}"
+    wt_dir = os.path.join(os.path.abspath(str(bus_root)), "worktrees", sc_slug, ln_slug)
+    os.makedirs(os.path.dirname(wt_dir), exist_ok=True)
+
+    if os.path.isdir(os.path.join(wt_dir, ".git")) or os.path.isfile(os.path.join(wt_dir, ".git")):
+        return {
+            "ok": True,
+            "mode": "worktree",
+            "worktree_path": wt_dir.replace("\\", "/"),
+            "branch_name": branch_name,
+            "base_sha": resolved_base,
+            "reused": True,
+        }
+
+    add_proc = _run_git(proj, ["worktree", "add", "-B", branch_name, wt_dir, resolved_base])
+    if add_proc.returncode != 0:
+        return {
+            "ok": False,
+            "fallback": "shared_claims",
+            "reason": (add_proc.stderr or add_proc.stdout or "git worktree add failed").strip()[:300],
+        }
+
+    # Hydrate heavy deps via safe junction/symlink + .worktreeinclude (never copying secrets).
+    for dep_name in ("node_modules", ".venv"):
+        src_dep = os.path.join(proj, dep_name)
+        dst_dep = os.path.join(wt_dir, dep_name)
+        if os.path.isdir(src_dep) and not os.path.exists(dst_dep):
+            with contextlib.suppress(Exception):
+                if os.name == "nt":
+                    subprocess.run(["cmd", "/c", "mklink", "/J", dst_dep, src_dep], capture_output=True, check=False)
+                else:
+                    os.symlink(src_dep, dst_dep)
+    inc_file = os.path.join(proj, ".worktreeinclude")
+    if os.path.isfile(inc_file):
+        with contextlib.suppress(Exception):
+            for raw_ln in open(inc_file, encoding="utf-8", errors="ignore"):
+                rel = raw_ln.strip()
+                if not rel or rel.startswith("#") or ".." in rel.replace("\\", "/").split("/"):
+                    continue
+                if _SECRET_INCLUDE_RE.search(rel):
+                    continue
+                src_p = os.path.join(proj, rel)
+                dst_p = os.path.join(wt_dir, rel)
+                if os.path.isfile(src_p) and not os.path.exists(dst_p):
+                    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                    shutil.copy2(src_p, dst_p)
+
+    return {
+        "ok": True,
+        "mode": "worktree",
+        "worktree_path": wt_dir.replace("\\", "/"),
+        "branch_name": branch_name,
+        "base_sha": resolved_base,
+        "reused": False,
+    }
+
+
+def enqueue_and_rebase_worktree(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    lane_name: str,
+    branch_name: str,
+    worktree_path: str,
+    project_root: str,
+    bus_root: str,
+    base_sha: str = "",
+) -> dict[str, Any]:
+    """Enqueue completed worker branch and attempt fast-path integration onto swarm/<scope>/integrate."""
+    enq_fn = getattr(_bus, "merge_queue_enqueue", None)
+    upd_fn = getattr(_bus, "merge_queue_update", None)
+    q_row = enq_fn(conn, scope_id, int(step_id), lane_name, branch_name, base_sha, state="queued") if callable(enq_fn) else {"id": 0}
+    qid = int((q_row or {}).get("id") or 0)
+    proj = os.path.abspath(str(project_root or "").strip())
+    if not (proj and os.path.isdir(proj) and branch_name):
+        return {"ok": False, "state": "queued", "queue_id": qid}
+
+    sc_slug = _safe_wt_slug(scope_id, "scope")
+    int_branch = f"swarm/{sc_slug}/integrate"
+    int_wt = os.path.join(os.path.abspath(str(bus_root)), "worktrees", sc_slug, "_integrate")
+    os.makedirs(os.path.dirname(int_wt), exist_ok=True)
+
+    if not os.path.isdir(int_wt):
+        chk_int = _run_git(proj, ["rev-parse", "--verify", int_branch])
+        if chk_int.returncode != 0:
+            _run_git(proj, ["branch", int_branch, base_sha or "HEAD"])
+        _run_git(proj, ["worktree", "add", int_wt, int_branch])
+
+    # Commit any dirty tracked/untracked changes inside worker worktree first if needed
+    if worktree_path and os.path.isdir(worktree_path):
+        st = _run_git(worktree_path, ["status", "--porcelain"])
+        if st.returncode == 0 and st.stdout.strip():
+            _run_git(worktree_path, ["add", "-A"])
+            _run_git(worktree_path, ["commit", "-m", f"swarm({lane_name}): submit step #{step_id}"])
+
+    m_proc = _run_git(int_wt, ["merge", "--no-edit", branch_name])
+    if m_proc.returncode == 0:
+        if qid and callable(upd_fn):
+            upd_fn(conn, qid, state="merged", resolution_summary=f"Fast-path integrated {branch_name} onto {int_branch}")
+        return {"ok": True, "state": "merged", "queue_id": qid, "integrate_branch": int_branch}
+
+    cf_proc = _run_git(int_wt, ["diff", "--name-only", "--diff-filter=U"])
+    conflict_files = [ln.strip() for ln in (cf_proc.stdout or "").splitlines() if ln.strip()]
+    _run_git(int_wt, ["merge", "--abort"])
+    if qid and callable(upd_fn):
+        upd_fn(
+            conn,
+            qid,
+            state="conflict",
+            conflict_files=conflict_files,
+            resolution_summary=f"Conflict integrating {branch_name} onto {int_branch}; refinery required",
+        )
+    return {
+        "ok": False,
+        "state": "conflict",
+        "queue_id": qid,
+        "branch_name": branch_name,
+        "integrate_branch": int_branch,
+        "conflict_files": conflict_files,
+        "refinery_packet": {
+            "lane_name": lane_name,
+            "branch_name": branch_name,
+            "integrate_branch": int_branch,
+            "conflict_files": conflict_files,
+            "queue_id": qid,
+        },
+    }
+
+
+def cleanup_scope_worktrees(
+    project_root: str | os.PathLike[str],
+    bus_root: str | os.PathLike[str],
+    scope_id: str,
+) -> dict[str, Any]:
+    """Remove all git worktrees under `<bus_root>/worktrees/<scope_id>` and prune."""
+    sc_slug = _safe_wt_slug(scope_id, "scope")
+    wt_root = os.path.join(os.path.abspath(str(bus_root)), "worktrees", sc_slug)
+    removed: list[str] = []
+    if os.path.isdir(wt_root):
+        for entry in os.listdir(wt_root):
+            sub = os.path.join(wt_root, entry)
+            if project_root and os.path.isdir(str(project_root)):
+                _run_git(str(project_root), ["worktree", "remove", "--force", sub])
+            shutil.rmtree(sub, ignore_errors=True)
+            removed.append(sub.replace("\\", "/"))
+        shutil.rmtree(wt_root, ignore_errors=True)
+    if project_root and os.path.isdir(str(project_root)):
+        _run_git(str(project_root), ["worktree", "prune"])
+    return {"ok": True, "removed": removed, "count": len(removed)}
+
+
 def _resolve_model_tier_spec(ctx: Any, tier_name: str) -> dict[str, Any]:
     """Resolve model, provider, reasoning_effort, and service_tier from swarm_model_tiers and plugin config."""
     out: dict[str, Any] = {"model": None, "provider": None, "reasoning_effort": None, "service_tier": None}
@@ -4203,6 +4400,50 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         model = str(overrides["model"])
     if overrides.get("provider"):
         provider = str(overrides["provider"])
+    if profile.can_judge and not overrides.get("model"):
+        cf_sel = getattr(_policies, "select_cross_family_judge_model", None)
+        cf_inf = getattr(_policies, "infer_model_family", None)
+        if callable(cf_sel) and callable(cf_inf):
+            author_fam = ""
+            tgt_sid = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
+            if tgt_sid > 0:
+                t_st = _step_fetch(conn, scope_id, tgt_sid)
+                author_fam = str((t_st or {}).get("author_model_family") or "").strip()
+            if not author_fam:
+                with contextlib.suppress(Exception):
+                    r_af = conn.execute(
+                        "SELECT author_model_family FROM steps WHERE scope_id = ? AND trim(COALESCE(author_model_family, '')) != '' ORDER BY step_id DESC LIMIT 1",
+                        (scope_id,),
+                    ).fetchone()
+                    if r_af is not None:
+                        author_fam = str(r_af["author_model_family"] or "")
+            cands: list[str] = list(overrides.get("candidate_models") or ())
+            for t_k in ("reasoning", "coding", "vision", "fast"):
+                sp_c = _resolve_model_tier_spec(ctx, t_k)
+                if sp_c.get("model"):
+                    m_full = f"{sp_c['provider']}/{sp_c['model']}" if sp_c.get("provider") else str(sp_c["model"])
+                    if m_full not in cands:
+                        cands.append(m_full)
+            if author_fam and cands:
+                picked = cf_sel(author_fam, cands)
+                if picked and cf_inf(picked) != author_fam:
+                    if "/" in picked and ":" not in picked:
+                        provider, model = picked.split("/", 1)
+                    else:
+                        model = picked
+    with contextlib.suppress(Exception):
+        cf_inf = getattr(_policies, "infer_model_family", None)
+        if callable(cf_inf) and model:
+            fam = cf_inf(model)
+            cols_st = {r[1] for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+            if "author_model_family" in cols_st:
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET author_model_family = ? WHERE scope_id = ? AND step_id = ?",
+                        (fam, scope_id, int(step_id)),
+                    ),
+                )
     reasoning_effort = _resolve_reasoning_effort(ctx, profile, tier_spec, overrides=overrides, packet=packet)
     service_tier = str(overrides.get("service_tier") or packet.get("service_tier") or tier_spec.get("service_tier") or "").strip() or None
 
@@ -4362,6 +4603,15 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "lane_key": lane_key,
                 "launch_spec": launch_spec,
             }
+        wt_path_sp = str(overrides.get("worktree_path") or packet.get("worktree_path") or "").strip()
+        if wt_path_sp:
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE roster SET worktree_path = ? WHERE scope_id = ? AND child_session = ?",
+                    (wt_path_sp, scope_id, placeholder_session),
+                ),
+            )
 
     def _cleanup_placeholder() -> None:
         if placeholder_session:
@@ -4650,6 +4900,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "mode": "subagent_lifecycle",
                 "scope_id": scope_id,
                 "step_id": step_id,
+                "child_session": placeholder_session or None,
                 "subagent_id": subagent_id,
                 "role_profile": profile.name,
                 "lane_key": lane_key,
@@ -4713,6 +4964,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                     "mode": "delegate_task",
                     "scope_id": scope_id,
                     "step_id": step_id,
+                    "child_session": placeholder_session or None,
                     "subagent_id": subagent_id or None,
                     "role_profile": profile.name,
                     "lane_key": lane_key,

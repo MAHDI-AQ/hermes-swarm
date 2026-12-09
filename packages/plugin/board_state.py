@@ -732,6 +732,183 @@ def _build_campaign_summary(
     }
 
 
+def _load_sibling_mod(name: str) -> Any:
+    for mod_name in (name, f"packages.plugin.{name}"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            return mod
+    try:
+        return __import__(name)
+    except Exception:
+        return None
+
+
+def _build_v19_metadata(
+    conn: Any,
+    *,
+    existing_tables: set[str],
+    target_scope_ids: list[str],
+    root_swarm_id: str,
+    active_row: dict[str, Any],
+    root_scope: dict[str, Any],
+    goal_text: str,
+    steps: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return lightweight v19 metadata (domain_pack, audit_chain_status, pending_approvals, merge_queue, race_groups)."""
+    # 1. DomainPack
+    raw_pack_id = str(active_row.get("domain_pack") or root_scope.get("domain_pack") or "").strip()
+    dp_mod = _load_sibling_mod("domain_packs")
+    pack_obj: dict[str, Any] = {}
+    if dp_mod is not None:
+        try:
+            if raw_pack_id and hasattr(dp_mod, "get_domain_pack"):
+                pack_obj = dp_mod.get_domain_pack(raw_pack_id) or {}
+            if not pack_obj and hasattr(dp_mod, "auto_detect_domain_pack"):
+                pack_obj = dp_mod.auto_detect_domain_pack(goal_text, domain_hint=raw_pack_id or None) or {}
+        except Exception:
+            pack_obj = {}
+    if isinstance(pack_obj, dict) and pack_obj:
+        raw_vocab = pack_obj.get("ui_vocabulary")
+        vocab = (
+            {str(k)[:48]: str(v)[:80] for k, v in list(raw_vocab.items())[:24]}
+            if isinstance(raw_vocab, dict)
+            else {}
+        )
+        domain_pack = {
+            "id": str(pack_obj.get("id") or raw_pack_id or "software"),
+            "label": str(pack_obj.get("label") or raw_pack_id or "Software Engineering"),
+            "ui_vocabulary": vocab,
+        }
+    else:
+        pid = raw_pack_id or "software"
+        domain_pack = {
+            "id": pid,
+            "label": "Software Engineering" if pid == "software" else pid.replace(".", " ").title(),
+            "ui_vocabulary": {},
+        }
+
+    # 2. Audit chain status
+    audit_chain_status: dict[str, Any] = {"verified": True, "entries": 0, "anomalies": []}
+    if "audit_chain" in existing_tables:
+        try:
+            bus_mod = _load_sibling_mod("bus")
+            verify_fn = getattr(bus_mod, "audit_verify", None) if bus_mod is not None else None
+            if callable(verify_fn):
+                vres = verify_fn(conn, scope_id=None)
+                if isinstance(vres, dict):
+                    audit_chain_status = {
+                        "verified": bool(vres.get("verified", True)),
+                        "entries": int(vres.get("entries") or 0),
+                        "anomalies": [str(a)[:180] for a in (vres.get("anomalies") or [])[:10]],
+                    }
+            else:
+                arow = conn.execute("SELECT COUNT(*) FROM audit_chain").fetchone()
+                audit_chain_status["entries"] = int(arow[0]) if arow else 0
+        except Exception:
+            audit_chain_status = {"verified": False, "entries": 0, "anomalies": ["audit_verify_error"]}
+
+    # 3. Pending approvals (Morning Approval Queue)
+    scope_cands = list(dict.fromkeys(s for s in (*target_scope_ids, root_swarm_id) if s))
+    marks = ",".join("?" * len(scope_cands)) if scope_cands else "?"
+    pending_approvals: list[dict[str, Any]] = []
+    if "pending_external_actions" in existing_tables and scope_cands:
+        try:
+            for pr in conn.execute(
+                f"SELECT id, scope_id, epoch_num, actor_session, tool_name, args_sha256, tier, reason, status, created_ts "
+                f"FROM pending_external_actions WHERE scope_id IN ({marks}) AND status='pending' "
+                f"ORDER BY created_ts DESC, id DESC LIMIT 25",
+                tuple(scope_cands),
+            ).fetchall():
+                pending_approvals.append(
+                    {
+                        "id": int(pr[0]),
+                        "scope_id": str(pr[1] or ""),
+                        "epoch_num": int(pr[2] or 0),
+                        "actor_session": str(pr[3] or ""),
+                        "tool_name": str(pr[4] or ""),
+                        "args_sha256": str(pr[5] or ""),
+                        "tier": int(pr[6] or 3),
+                        "reason": _clean_preview(str(pr[7] or ""), 180),
+                        "status": str(pr[8] or "pending"),
+                        "created_ts": pr[9],
+                    }
+                )
+        except Exception:
+            pending_approvals = []
+
+    # 4. Merge queue summary
+    merge_queue: list[dict[str, Any]] = []
+    if "merge_queue" in existing_tables and scope_cands:
+        try:
+            for mr in conn.execute(
+                f"SELECT id, scope_id, step_id, lane_name, branch_name, base_sha, state, "
+                f"conflict_files_json, resolution_summary, created_ts, updated_ts "
+                f"FROM merge_queue WHERE scope_id IN ({marks}) ORDER BY id DESC LIMIT 25",
+                tuple(scope_cands),
+            ).fetchall():
+                cfiles_raw = _json_load(mr[7], [])
+                cfiles = [str(f)[:140] for f in cfiles_raw[:10]] if isinstance(cfiles_raw, list) else []
+                merge_queue.append(
+                    {
+                        "id": int(mr[0]),
+                        "scope_id": str(mr[1] or ""),
+                        "step_id": int(mr[2] or 0),
+                        "lane_name": str(mr[3] or ""),
+                        "branch_name": str(mr[4] or ""),
+                        "base_sha": str(mr[5] or ""),
+                        "state": str(mr[6] or "queued"),
+                        "conflict_files": cfiles,
+                        "resolution_summary": _clean_preview(str(mr[8] or ""), 160),
+                        "created_ts": mr[9],
+                        "updated_ts": mr[10],
+                    }
+                )
+        except Exception:
+            merge_queue = []
+
+    # 5. Race groups summary (derived from steps)
+    rg_map: dict[str, dict[str, Any]] = {}
+    for st in steps:
+        rg = str(st.get("race_group") or "").strip()
+        if not rg:
+            continue
+        grp = rg_map.get(rg)
+        if grp is None:
+            if len(rg_map) >= 20:
+                continue
+            grp = {
+                "race_group": rg,
+                "scope_id": str(st.get("scope_id") or ""),
+                "candidates": [],
+                "winner_step_id": None,
+                "state": "pending",
+            }
+            rg_map[rg] = grp
+        cand_state = str(st.get("state") or st.get("status") or "pending")
+        sid_val = int(st.get("step_id") or 0)
+        grp["candidates"].append(
+            {
+                "step_id": sid_val,
+                "title": _clean_preview(str(st.get("title") or ""), 80),
+                "state": cand_state,
+                "child_session": str(st.get("child_session") or ""),
+            }
+        )
+        if cand_state == "done" and grp["winner_step_id"] is None:
+            grp["winner_step_id"] = sid_val
+            grp["state"] = "decided"
+        elif grp["state"] != "decided" and cand_state in ("running", "queued", "active", "review"):
+            grp["state"] = "running"
+
+    return {
+        "domain_pack": domain_pack,
+        "audit_chain_status": audit_chain_status,
+        "pending_approvals": pending_approvals,
+        "merge_queue": merge_queue,
+        "race_groups": list(rg_map.values()),
+    }
+
+
 def _trim_artifacts_for_payload(
     artifacts: list[dict[str, Any]],
     *,
@@ -1771,6 +1948,26 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
         ).fetchone()
         if rvr:
             h.update(f"rv:{rvr[0]}:{rvr[1]}:{rvr[2]}:{rvr[3]}|".encode("utf-8"))
+    if "pending_external_actions" in existing_tables:
+        par = conn.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(MAX(resolved_ts),0) "
+            f"FROM pending_external_actions WHERE scope_id IN ({marks})",
+            scope_ids,
+        ).fetchone()
+        if par:
+            h.update(f"pa:{par[0]}:{par[1]}:{par[2]}|".encode("utf-8"))
+    if "merge_queue" in existing_tables:
+        mqr = conn.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(MAX(updated_ts),0) "
+            f"FROM merge_queue WHERE scope_id IN ({marks})",
+            scope_ids,
+        ).fetchone()
+        if mqr:
+            h.update(f"mq:{mqr[0]}:{mqr[1]}:{mqr[2]}|".encode("utf-8"))
+    if "audit_chain" in existing_tables:
+        acr = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq),0) FROM audit_chain").fetchone()
+        if acr:
+            h.update(f"ac:{acr[0]}:{acr[1]}|".encode("utf-8"))
 
     return f"{msg_max}:{h.hexdigest()[:12]}"
 
@@ -6495,8 +6692,18 @@ def state_payload(
         root_scope=root_scope,
         artifacts=artifacts,
     )
+    v19_meta = _build_v19_metadata(
+        conn,
+        existing_tables=existing_tables,
+        target_scope_ids=target_scope_ids,
+        root_swarm_id=str(root_scope["root_swarm_id"]),
+        active_row=active_row,
+        root_scope=root_scope,
+        goal_text=str(overview.get("goal") or ""),
+        steps=steps,
+    )
     slice_revs = {
-        "overview": _slice_hash((overview_for_hash, campaign_summary, needs_you, human_escalations, internal_escalations)),
+        "overview": _slice_hash((overview_for_hash, campaign_summary, v19_meta, needs_you, human_escalations, internal_escalations)),
         "board": f"{board_head_seq}:{len(messages)}:{total_messages}:{eff_board_before}",
         "members": _slice_hash([
             (
@@ -6559,6 +6766,11 @@ def state_payload(
         "slice_revs": slice_revs,
         "ui_prefs": ui_prefs,
         "campaign": campaign_summary,
+        "domain_pack": v19_meta["domain_pack"],
+        "audit_chain_status": v19_meta["audit_chain_status"],
+        "pending_approvals": v19_meta["pending_approvals"],
+        "merge_queue": v19_meta["merge_queue"],
+        "race_groups": v19_meta["race_groups"],
         "root_swarm": root_swarm_info,
         "swarm": root_swarm_info,
         "active_scope": active_scope,
