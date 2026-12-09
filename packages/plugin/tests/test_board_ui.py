@@ -70,7 +70,7 @@ def test_removed_legacy_routes_and_api_version(board_env):
     _, _, conn, root, _ = board_env
     assert board_state.API_VERSION == 3
     routes = {r.path for r in plugin_api.router.routes}
-    assert routes == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript", "/artifact", "/attachment"}
+    assert routes == {"/telemetry", "/state", "/events", "/ws", "/say", "/transcript", "/artifact", "/attachment", "/brief", "/campaign/control"}
     assert "/canvas" not in routes
     for legacy in ("/resolve", "/release", "/retire", "/close"):
         assert legacy not in routes

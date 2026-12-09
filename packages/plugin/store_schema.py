@@ -141,7 +141,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 SCHEMA_V7 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "artifacts")
 V12_TABLES = ("facts", "artifact_annotations", "reviews")
-ALL_TABLES = V7_TABLES + V12_TABLES
+V18_TABLES = ("campaigns", "epochs", "backlog_items", "events")
+ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "events", "threads", "notes", "escalations", "slots", "swarms", "members")
 _STEP_STATUSES = frozenset({"pending", "active", "waiting", "done", "failed", "blocked", "skipped"})
@@ -199,6 +200,15 @@ _V11_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 _V12_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "messages": (
         ("wake_exempt", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+}
+_V18_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "steps": (
+        ("edges_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("subscribe_facts_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ),
+    "scopes": (
+        ("budget_json", "TEXT NOT NULL DEFAULT '{}'"),
     ),
 }
 _DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
@@ -566,6 +576,102 @@ def ensure_v12_schema(conn: sqlite3.Connection) -> None:
                 conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
 
 
+def ensure_v18_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure v18.0 epoch, cyclic graph, FTS5 memory, budget, and event ledger schema."""
+    for stmt in (
+        """CREATE TABLE IF NOT EXISTS campaigns (
+            campaign_id TEXT PRIMARY KEY,
+            scope_id TEXT NOT NULL DEFAULT '',
+            root_swarm_id TEXT NOT NULL DEFAULT '',
+            owner_session TEXT NOT NULL DEFAULT '',
+            goal TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT 'bounded',
+            target_metric_json TEXT NOT NULL DEFAULT '{}',
+            max_epochs INTEGER NOT NULL DEFAULT 10,
+            max_wall_seconds REAL NOT NULL DEFAULT 0.0,
+            max_cost_usd REAL NOT NULL DEFAULT 0.0,
+            base_branch TEXT NOT NULL DEFAULT '',
+            campaign_branch TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'active',
+            invariants_json TEXT NOT NULL DEFAULT '[]',
+            signature_hash TEXT NOT NULL DEFAULT '',
+            current_epoch INTEGER NOT NULL DEFAULT 0,
+            total_cost_usd REAL NOT NULL DEFAULT 0.0,
+            capsule_text TEXT NOT NULL DEFAULT '',
+            morning_digest TEXT NOT NULL DEFAULT '',
+            created_ts REAL NOT NULL,
+            updated_ts REAL NOT NULL,
+            ended_ts REAL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_campaigns_scope ON campaigns(scope_id, state, created_ts DESC)",
+        """CREATE TABLE IF NOT EXISTS epochs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campaign_id TEXT NOT NULL,
+            epoch_num INTEGER NOT NULL,
+            scope_id TEXT NOT NULL DEFAULT '',
+            coordinator_session TEXT NOT NULL DEFAULT '',
+            branch_name TEXT NOT NULL DEFAULT '',
+            base_sha TEXT NOT NULL DEFAULT '',
+            end_sha TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'active',
+            outcome TEXT NOT NULL DEFAULT '',
+            metric_value REAL,
+            metric_delta REAL,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            wall_seconds REAL NOT NULL DEFAULT 0.0,
+            files_changed_json TEXT NOT NULL DEFAULT '[]',
+            error_signature TEXT NOT NULL DEFAULT '',
+            lessons_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL DEFAULT '',
+            started_ts REAL NOT NULL,
+            ended_ts REAL,
+            UNIQUE (campaign_id, epoch_num)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_epochs_camp ON epochs(campaign_id, epoch_num DESC)",
+        """CREATE TABLE IF NOT EXISTS backlog_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campaign_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            priority INTEGER NOT NULL DEFAULT 50,
+            status TEXT NOT NULL DEFAULT 'pending',
+            source TEXT NOT NULL DEFAULT 'initial',
+            epoch_num INTEGER NOT NULL DEFAULT 0,
+            files_hint_json TEXT NOT NULL DEFAULT '[]',
+            signature_hash TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_ts REAL NOT NULL,
+            updated_ts REAL NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_backlog_camp ON backlog_items(campaign_id, status, priority ASC, id ASC)",
+        """CREATE TABLE IF NOT EXISTS events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            scope_id TEXT NOT NULL DEFAULT '',
+            epoch_num INTEGER NOT NULL DEFAULT 0,
+            event_type TEXT NOT NULL,
+            actor TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}'
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_events_scope ON events(scope_id, seq ASC)",
+    ):
+        conn.execute(stmt)
+    try:
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5("
+            "fact_id UNINDEXED, scope_id UNINDEXED, namespace, key, value_text, kind)"
+        )
+    except sqlite3.OperationalError:
+        pass
+    for table, specs in _V18_COLUMNS.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     for table, specs in _V71_COLUMNS.items():
@@ -594,6 +700,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
             ensure_v7_columns(conn)
+            ensure_v18_schema(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
             return False
@@ -617,6 +724,7 @@ def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
             conn.execute(f'DROP TABLE IF EXISTS "_v6_{tbl}"')
         for tbl in _LEGACY_TABLES:
             conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+        ensure_v18_schema(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
         return True

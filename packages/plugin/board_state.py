@@ -199,6 +199,7 @@ _DEFAULT_UI_PREFS: dict[str, Any] = {
     "mascot_motion": "smooth",
     "default_members_density": "auto",
     "collapse_completed_threshold": 8,
+    "notify_on_complete": True,
 }
 _UI_PREFS_CACHE_LOCK = threading.RLock()
 _UI_PREFS_CACHE_KEY: tuple[str, float] = ("", -1.0)
@@ -222,6 +223,12 @@ def _sanitize_ui_prefs(raw: Any) -> dict[str, Any]:
             out["collapse_completed_threshold"] = max(1, min(128, t_val))
         except (TypeError, ValueError):
             pass
+    if "notify_on_complete" in raw and raw.get("notify_on_complete") is not None:
+        noc = raw.get("notify_on_complete")
+        if isinstance(noc, str):
+            out["notify_on_complete"] = noc.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            out["notify_on_complete"] = bool(noc)
     return out
 
 
@@ -246,7 +253,7 @@ def _resolve_ui_prefs() -> dict[str, Any]:
                     merged.update(sub)
             except Exception:
                 pass
-            for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold"):
+            for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold", "notify_on_complete"):
                 try:
                     v = get_cfg(k, None)
                     if v is not None:
@@ -279,7 +286,7 @@ def _resolve_ui_prefs() -> dict[str, Any]:
                                 if isinstance(sw_sec, dict):
                                     if isinstance(sw_sec.get("ui_prefs"), dict):
                                         parsed_cfg.update(sw_sec["ui_prefs"])
-                                    for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold"):
+                                    for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold", "notify_on_complete"):
                                         if k in sw_sec and sw_sec[k] is not None:
                                             parsed_cfg[k] = sw_sec[k]
                         except Exception:
@@ -573,6 +580,155 @@ def _build_overview_claims_summary(
         "deliverables_count": len(deliverables),
         "deliverables_truncated": len(deliverables) > max_deliverables,
         "raw_evidence_count": int(total_raw_evidence),
+    }
+
+
+def _build_campaign_summary(
+    conn: Any,
+    *,
+    existing_tables: set[str],
+    scope_cols: set[str],
+    target_scope_ids: list[str],
+    root_swarm_id: str,
+    active_scope_id: str,
+    active_row: dict[str, Any],
+    root_scope: dict[str, Any],
+    artifacts: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return lightweight v18 ``campaign`` summary for active/root scope, or ``None``."""
+    if "campaigns" not in existing_tables:
+        return None
+    try:
+        camp_cols = _table_columns(conn, "campaigns")
+        if not camp_cols:
+            return None
+        scope_cands = list(dict.fromkeys(s for s in (active_scope_id, root_swarm_id, *target_scope_ids) if s))
+        if not scope_cands:
+            return None
+        marks = ",".join("?" * len(scope_cands))
+        where_parts = [f"scope_id IN ({marks})"] if "scope_id" in camp_cols else []
+        params: list[Any] = list(scope_cands) if "scope_id" in camp_cols else []
+        if "root_swarm_id" in camp_cols and root_swarm_id:
+            where_parts.append("root_swarm_id=?")
+            params.append(root_swarm_id)
+        if not where_parts:
+            return None
+        order_col = "updated_ts" if "updated_ts" in camp_cols else ("created_ts" if "created_ts" in camp_cols else "rowid")
+        crow = conn.execute(
+            f"SELECT * FROM campaigns WHERE ({' OR '.join(where_parts)}) ORDER BY {order_col} DESC LIMIT 1",
+            tuple(params),
+        ).fetchone()
+    except Exception:
+        return None
+    if crow is None:
+        return None
+
+    cd = dict(crow)
+    cid = str(cd.get("campaign_id") or cd.get("id") or "")
+    if not cid:
+        return None
+
+    epochs_out: list[dict[str, Any]] = []
+    if "epochs" in existing_tables:
+        try:
+            ep_cols = _table_columns(conn, "epochs")
+            ep_order = "epoch_num ASC" if "epoch_num" in ep_cols else "id ASC"
+            for er in conn.execute(
+                f"SELECT * FROM epochs WHERE campaign_id=? ORDER BY {ep_order} LIMIT 24",
+                (cid,),
+            ).fetchall():
+                ed = dict(er)
+                epochs_out.append(
+                    {
+                        "epoch_num": int(ed.get("epoch_num") or len(epochs_out) + 1),
+                        "state": str(ed.get("state") or "pending"),
+                        "outcome": str(ed.get("outcome") or ""),
+                        "summary": _clean_preview(str(ed.get("summary") or ed.get("capsule_summary") or ""), 140),
+                        "cost_usd": round(float(ed.get("cost_usd") or 0.0), 4),
+                        "verified": bool(
+                            ed.get("verified")
+                            or str(ed.get("outcome") or "").strip().lower() in ("pass", "passed", "verified")
+                            or str(ed.get("state") or "").strip().lower() == "verified"
+                        ),
+                        "started_ts": ed.get("started_ts"),
+                        "ended_ts": ed.get("ended_ts"),
+                    }
+                )
+        except Exception:
+            epochs_out = []
+
+    backlog_counts = {"pending": 0, "active": 0, "done": 0, "failed": 0, "rejected": 0, "total": 0}
+    if "backlog_items" in existing_tables:
+        try:
+            for st_val, cnt_val in conn.execute(
+                "SELECT COALESCE(status, 'pending'), COUNT(*) FROM backlog_items WHERE campaign_id=? GROUP BY status",
+                (cid,),
+            ).fetchall():
+                st_k = str(st_val or "pending").strip().lower()
+                cnt_i = int(cnt_val or 0)
+                backlog_counts["total"] += cnt_i
+                if st_k in backlog_counts:
+                    backlog_counts[st_k] += cnt_i
+                else:
+                    backlog_counts[st_k] = cnt_i
+        except Exception:
+            pass
+
+    raw_budget = _json_load(cd.get("budget_json"), {}) if cd.get("budget_json") else {}
+    if (not raw_budget) and "budget_json" in scope_cols:
+        try:
+            brow = conn.execute(
+                "SELECT budget_json FROM scopes WHERE scope_id=? LIMIT 1",
+                (str(cd.get("scope_id") or active_scope_id),),
+            ).fetchone()
+            if brow is not None and brow[0]:
+                raw_budget = _json_load(brow[0], {})
+        except Exception:
+            raw_budget = {}
+    b_dict = raw_budget if isinstance(raw_budget, dict) else {}
+    max_cost = float(cd.get("max_cost_usd") or b_dict.get("max_cost_usd") or 0.0)
+    spent_cost = float(
+        cd.get("total_cost_usd")
+        if cd.get("total_cost_usd") is not None
+        else (b_dict.get("cost_usd") or sum(float(e.get("cost_usd") or 0.0) for e in epochs_out))
+    )
+    pct_used = round((spent_cost / max_cost) * 100.0, 1) if max_cost > 0.0 else 0.0
+    budget_status = {
+        "status": str(b_dict.get("status") or ("freeze_100" if (max_cost > 0 and spent_cost >= max_cost) else ("warn_80" if pct_used >= 80.0 else "ok"))),
+        "cost_usd": round(spent_cost, 4),
+        "max_cost_usd": round(max_cost, 4),
+        "pct_used": pct_used,
+    }
+
+    digest_preview = _clean_preview(str(cd.get("morning_digest") or ""), 280)
+    if not digest_preview:
+        for a in artifacts:
+            if str(a.get("name") or "").strip().lower() == "morning_digest.md":
+                digest_preview = _clean_preview(str(a.get("body") or ""), 280)
+                break
+    if not digest_preview:
+        try:
+            drow = conn.execute(
+                f"SELECT body FROM artifacts WHERE scope_id IN ({marks}) AND lower(name)='morning_digest.md' ORDER BY id DESC LIMIT 1",
+                tuple(scope_cands),
+            ).fetchone()
+            if drow is not None and drow[0]:
+                digest_preview = _clean_preview(str(drow[0]), 280)
+        except Exception:
+            pass
+
+    return {
+        "campaign_id": cid,
+        "scope_id": str(cd.get("scope_id") or active_scope_id),
+        "mode": str(cd.get("mode") or "bounded"),
+        "state": str(cd.get("state") or "active"),
+        "goal": _clean_preview(str(cd.get("goal") or ""), 200),
+        "current_epoch": int(cd.get("current_epoch") or (epochs_out[-1]["epoch_num"] if epochs_out else 1)),
+        "max_epochs": int(cd.get("max_epochs") or 10),
+        "epochs": epochs_out,
+        "backlog_counts": backlog_counts,
+        "budget_status": budget_status,
+        "morning_digest_preview": digest_preview,
     }
 
 
@@ -6328,8 +6484,19 @@ def state_payload(
             "active": overview_claims_stable,
         },
     }
+    campaign_summary = _build_campaign_summary(
+        conn,
+        existing_tables=existing_tables,
+        scope_cols=scope_cols,
+        target_scope_ids=target_scope_ids,
+        root_swarm_id=str(root_scope["root_swarm_id"]),
+        active_scope_id=active_scope_id,
+        active_row=active_row,
+        root_scope=root_scope,
+        artifacts=artifacts,
+    )
     slice_revs = {
-        "overview": _slice_hash((overview_for_hash, needs_you, human_escalations, internal_escalations)),
+        "overview": _slice_hash((overview_for_hash, campaign_summary, needs_you, human_escalations, internal_escalations)),
         "board": f"{board_head_seq}:{len(messages)}:{total_messages}:{eff_board_before}",
         "members": _slice_hash([
             (
@@ -6391,6 +6558,7 @@ def state_payload(
         "live_rev": eff_live_rev,
         "slice_revs": slice_revs,
         "ui_prefs": ui_prefs,
+        "campaign": campaign_summary,
         "root_swarm": root_swarm_info,
         "swarm": root_swarm_info,
         "active_scope": active_scope,

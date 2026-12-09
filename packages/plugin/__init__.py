@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "17.0.0"
+VERSION = "18.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -545,6 +545,10 @@ _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "mascot_motion": "reduced",
     "default_members_density": "compact",
     "collapse_completed_threshold": 12,
+    "max_cost_usd_default": 0.0,
+    "default_epoch_cap": 10,
+    "auto_model_routing": False,
+    "notify_on_complete": True,
 }
 _RUNTIME_CONFIG: dict[str, Any] = dict(_RUNTIME_CONFIG_DEFAULTS)
 _CONFIG_LAST_REFRESH_TS: float = 0.0
@@ -10769,6 +10773,159 @@ def _make_swarm_handler(ctx: Any):
     return handler
 
 
+def _make_swarm_goal_handler(ctx: Any):
+    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
+        goal = (raw_args or "").strip()
+        if not goal or goal.lower() in {"help", "?"}:
+            return (
+                "Usage: /swarm-goal <goal>\n"
+                "  Opens a Loops-Within-Loops multi-epoch campaign using default_epoch_cap and max_cost_usd_default."
+            )
+        session = (session_id or "").strip() or _session_env_session()
+        if session:
+            mark_swarm_opt_in(session, slash_or_skill=True)
+        rc = get_runtime_config(refresh=True)
+        args: dict[str, Any] = {
+            "action": "campaign_open",
+            "goal": goal,
+            "mode": "bounded",
+            "max_epochs": int(rc.get("default_epoch_cap", 10) or 10),
+        }
+        cost_cap = float(rc.get("max_cost_usd_default", 0.0) or 0.0)
+        if cost_cap > 0:
+            args["max_cost_usd"] = cost_cap
+        try:
+            out = ctx.dispatch_tool("hive_scope", args, session_id=session)
+            data = json.loads(out) if isinstance(out, str) else out
+        except Exception as exc:
+            return f"hermes-swarm /swarm-goal unavailable: {exc}"
+        if not isinstance(data, dict) or not data.get("ok"):
+            err = (data.get("error") if isinstance(data, dict) else None) or str(out)
+            return f"hermes-swarm /swarm-goal error: {err}"
+        cid = data.get("campaign_id") or data.get("scope_id") or "(opened)"
+        return f"hermes-swarm: opened campaign {cid} (max_epochs={args['max_epochs']})."
+
+    return handler
+
+
+def _make_swarm_campaign_ctl_handler(ctx: Any, action: str, verb: str):
+    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
+        session = (session_id or "").strip() or _session_env_session()
+        try:
+            out = ctx.dispatch_tool("hive_scope", {"action": action}, session_id=session)
+            data = json.loads(out) if isinstance(out, str) else out
+        except Exception as exc:
+            return f"hermes-swarm /{action.replace('_', '-')} unavailable: {exc}"
+        if not isinstance(data, dict) or not data.get("ok"):
+            err = (data.get("error") if isinstance(data, dict) else None) or str(out)
+            return f"hermes-swarm: could not {verb.rstrip('ed')} campaign ({err})."
+        cid = data.get("campaign_id") or data.get("scope_id") or "(active)"
+        return f"hermes-swarm: {verb} campaign {cid}."
+
+    return handler
+
+
+def _make_budget_and_span_middleware(hook_point: str):
+    def middleware(*args: Any, **kwargs: Any) -> Any:
+        # Support both (payload, next_fn) and (next_fn, payload) conventions cleanly
+        next_fn = None
+        payload: Any = kwargs
+        if len(args) >= 2 and callable(args[1]):
+            payload, next_fn = args[0], args[1]
+        elif len(args) >= 1 and callable(args[0]):
+            next_fn = args[0]
+            payload = args[1] if len(args) >= 2 else kwargs
+        elif callable(kwargs.get("next_fn")):
+            next_fn = kwargs["next_fn"]
+
+        sid = ""
+        if isinstance(payload, Mapping):
+            sid = str(payload.get("session_id") or "").strip()
+        if not sid:
+            sid = str(kwargs.get("session_id") or "").strip()
+
+        coords = _resolve_swarm_coords(sid) if sid else None
+        scope_id = coords[0] if coords else ""
+        t0 = time.monotonic()
+        had_err = False
+        froze = False
+        try:
+            if scope_id and hasattr(_bus, "record_usage_and_check_budget"):
+                try:
+                    conn, must_close = _open_unpooled(sid, scope_id=scope_id)
+                    try:
+                        bud = _bus.record_usage_and_check_budget(conn, scope_id)
+                        if isinstance(bud, Mapping) and bud.get("status") == "freeze_100":
+                            if hasattr(_bus, "campaign_for_scope") and hasattr(_bus, "campaign_update"):
+                                camp = _bus.campaign_for_scope(conn, scope_id)
+                                if isinstance(camp, Mapping) and camp.get("campaign_id"):
+                                    _bus.campaign_update(conn, str(camp["campaign_id"]), state="paused")
+                            conn.commit()
+                            froze = True
+                            return {
+                                "action": "block",
+                                "message": "[swarm] Blast-radius budget cap (100%) reached; campaign paused.",
+                            }
+                    finally:
+                        _close_conn(conn, force_close=must_close)
+                except Exception as exc:
+                    logger.debug("hermes-swarm middleware pre-check fail-open (%s): %s", hook_point, exc)
+
+            if callable(next_fn):
+                return next_fn(payload) if args and not callable(args[0]) else next_fn()
+            return None
+        except Exception:
+            had_err = True
+            raise
+        finally:
+            if scope_id and not froze:
+                elapsed = max(0.0, time.monotonic() - t0)
+                try:
+                    conn, must_close = _open_unpooled(sid, scope_id=scope_id)
+                    try:
+                        if hasattr(_bus, "record_usage_and_check_budget"):
+                            bud = _bus.record_usage_and_check_budget(
+                                conn,
+                                scope_id,
+                                wall_seconds=elapsed,
+                                tool_errors=1 if had_err else 0,
+                            )
+                            if isinstance(bud, Mapping) and bud.get("status") == "warn_80":
+                                logger.warning("hermes-swarm scope %s reached 80%% blast-radius budget warning", scope_id)
+                        if hasattr(_bus, "event_append"):
+                            _bus.event_append(
+                                conn,
+                                scope_id,
+                                event_type=f"middleware.{hook_point}",
+                                actor=sid,
+                                payload={"duration_ms": round(elapsed * 1000.0, 2), "error": had_err},
+                            )
+                        conn.commit()
+                    finally:
+                        _close_conn(conn, force_close=must_close)
+                except Exception as exc:
+                    logger.debug("hermes-swarm middleware span fail-open (%s): %s", hook_point, exc)
+
+    return middleware
+
+
+def _register_optional_middleware(ctx: Any) -> None:
+    reg_mw = getattr(ctx, "register_middleware", None)
+    if not callable(reg_mw):
+        return
+    for hook_point in ("llm_execution", "tool_execution"):
+        mw = _make_budget_and_span_middleware(hook_point)
+        try:
+            reg_mw(hook_point, mw)
+        except TypeError:
+            try:
+                reg_mw(mw)
+            except Exception as exc:
+                logger.debug("hermes-swarm optional middleware (%s) skipped: %s", hook_point, exc)
+        except Exception as exc:
+            logger.debug("hermes-swarm optional middleware (%s) skipped: %s", hook_point, exc)
+
+
 # ── Configuration & register(ctx) ────────────────────────────────────────────
 
 
@@ -10804,6 +10961,16 @@ def _coerce_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
         if isinstance(val, bool) or val is None:
             return default
         parsed = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except Exception:
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _coerce_float_clamped(val: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        if isinstance(val, bool) or val is None:
+            return default
+        parsed = float(str(val).strip()) if isinstance(val, str) else float(val)
     except Exception:
         return default
     return max(lo, min(hi, parsed))
@@ -10907,6 +11074,10 @@ def _apply_config(ctx: Any) -> None:
     raw_density = str(_cfg_get("default_members_density", "compact") or "compact").strip().lower()
     eff_density = raw_density if raw_density in _MEMBERS_DENSITIES else "compact"
     eff_collapse = _coerce_int_clamped(_cfg_get("collapse_completed_threshold", 12), 12, 4, 64)
+    eff_cost_cap = _coerce_float_clamped(_cfg_get("max_cost_usd_default", 0.0), 0.0, 0.0, 1000.0)
+    eff_epoch_cap = _coerce_int_clamped(_cfg_get("default_epoch_cap", 10), 10, 1, 100)
+    eff_auto_route = _coerce_bool(_cfg_get("auto_model_routing", False), False)
+    eff_notify = _coerce_bool(_cfg_get("notify_on_complete", True), True)
 
     with _CONFIG_LOCK:
         _CLAIMS_ENFORCE_OVERRIDE = str(raw_enforce).strip().lower() if raw_enforce in ("off", "warn", "refuse") else None
@@ -10922,6 +11093,10 @@ def _apply_config(ctx: Any) -> None:
                 "mascot_motion": eff_motion,
                 "default_members_density": eff_density,
                 "collapse_completed_threshold": eff_collapse,
+                "max_cost_usd_default": eff_cost_cap,
+                "default_epoch_cap": eff_epoch_cap,
+                "auto_model_routing": eff_auto_route,
+                "notify_on_complete": eff_notify,
             }
         )
         _CONFIG_LAST_REFRESH_TS = time.monotonic()
@@ -11132,6 +11307,25 @@ def register(ctx: Any) -> None:
         ),
         argument_mode="text",
     )
+    ctx.register_command(
+        "swarm-goal",
+        _make_swarm_goal_handler(ctx),
+        description="Start a Loops-Within-Loops multi-epoch swarm campaign for a goal.",
+        argument_mode="text",
+    )
+    ctx.register_command(
+        "swarm-pause",
+        _make_swarm_campaign_ctl_handler(ctx, "campaign_pause", "paused"),
+        description="Pause the active swarm campaign cleanly after the current step.",
+        argument_mode="none",
+    )
+    ctx.register_command(
+        "swarm-resume",
+        _make_swarm_campaign_ctl_handler(ctx, "campaign_resume", "resumed"),
+        description="Resume a paused swarm campaign.",
+        argument_mode="none",
+    )
+    _register_optional_middleware(ctx)
     skills_dir = Path(__file__).parent / "skills"
     try:
         reg_skill_params = inspect.signature(ctx.register_skill).parameters

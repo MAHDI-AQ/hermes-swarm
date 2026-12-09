@@ -3785,7 +3785,7 @@ def _open_scope_impl(
         "constraints": _text(args.get("constraints"), "constraints", limit=65536).strip(),
         "acceptance": _text(args.get("acceptance"), "acceptance", limit=65536).strip(),
     }
-    max_members = _int(args.get("max_members"), 0, low=0, high=24)
+    max_members = _int(args.get("max_members"), 0, low=0, high=64)
     parent_step_id = _int(args.get("parent_step_id"), 0, low=0) or None
     workstream = _text(args.get("workstream"), "workstream", limit=80).strip()
     owner_ref = _text(args.get("owner"), "owner", limit=120).strip()
@@ -3990,13 +3990,106 @@ def _settled_non_coord_targets(
     return ready_names, skipped
 
 
+def _has_dag_cycle(conn: Any, scope_id: str, target_step_id: int, new_dep_ids: list[int]) -> bool:
+    """Return True if assigning `new_dep_ids` as prerequisites of `target_step_id` introduces a DAG cycle."""
+    if not new_dep_ids or target_step_id <= 0 or conn is None or not scope_id:
+        return False
+    clean_deps = [int(d) for d in new_dep_ids if int(d or 0) > 0]
+    if target_step_id in clean_deps:
+        return True
+    adj: dict[int, list[int]] = {}
+    with contextlib.suppress(Exception):
+        for r in conn.execute("SELECT step_id, depends_on_json FROM steps WHERE scope_id = ?", (scope_id,)).fetchall():
+            sid_i = int(r["step_id"] or 0)
+            expr = _driver._load_depends_on_expr(r["depends_on_json"])
+            adj[sid_i] = list(_driver._dep_step_ids(expr))
+    seen: set[int] = set()
+    stack = list(clean_deps)
+    while stack:
+        cur = stack.pop()
+        if cur == target_step_id:
+            return True
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for nxt in adj.get(cur, ()):
+            if nxt not in seen:
+                stack.append(nxt)
+    return False
+
+
+def generate_morning_digest(store: Any, campaign_id: str, *, conn: Any = None, ctx: Any = None) -> dict[str, Any]:
+    """Compile a concise morning_digest.md artifact and post a display card via ctx.post_card when available."""
+    c = conn or getattr(store, "conn", None) or (store if hasattr(store, "execute") else None)
+    close_c = False
+    if c is None and isinstance(store, (str, Path)):
+        c = _bus.connect(str(store))
+        close_c = True
+    if c is None:
+        return {"ok": False, "error": "no store connection for morning digest"}
+    try:
+        camp_get = getattr(_bus, "campaign_get", None)
+        camp = camp_get(c, campaign_id) if callable(camp_get) else None
+        if not isinstance(camp, dict):
+            return {"ok": False, "error": f"campaign {campaign_id!r} not found"}
+        scope_id = str(camp.get("scope_id") or camp.get("root_swarm_id") or "").strip()
+        cap_fn = getattr(_bus, "build_epoch_capsule", None)
+        capsule = cap_fn(c, campaign_id) if callable(cap_fn) else ""
+        bl_fn = getattr(_bus, "backlog_list", None)
+        backlog = bl_fn(c, campaign_id) if callable(bl_fn) else []
+        bl_done = sum(1 for b in (backlog or []) if isinstance(b, dict) and str(b.get("status") or "").lower() == "done")
+        bl_open = sum(1 for b in (backlog or []) if isinstance(b, dict) and str(b.get("status") or "").lower() in ("pending", "active", "open"))
+        md_lines = [
+            f"# Morning Executive Brief — {camp.get('goal') or campaign_id}",
+            f"- **Campaign:** `{campaign_id}` | **Mode:** `{camp.get('mode', 'bounded')}` | **State:** `{camp.get('state', 'open')}`",
+            f"- **Epochs:** {int(camp.get('current_epoch') or 0)} / {int(camp.get('max_epochs') or 1)} | **Backlog:** {bl_done} done, {bl_open} open",
+        ]
+        if capsule:
+            md_lines.extend(["", "## Institutional Memory Capsule", str(capsule)[:4000]])
+        digest_md = "\n".join(md_lines)
+        art_id = 0
+        if scope_id:
+            with contextlib.suppress(Exception):
+                art = _bus.artifact_add(
+                    c,
+                    scope_id,
+                    str(camp.get("owner_session") or "coordinator"),
+                    "morning_digest.md",
+                    type_value="report",
+                    body=digest_md,
+                    meta={"campaign_id": campaign_id},
+                )
+                art_id = int((art or {}).get("id") or 0)
+        card_posted = False
+        if ctx is not None and callable(getattr(ctx, "post_card", None)):
+            with contextlib.suppress(Exception):
+                ctx.post_card(
+                    title=f"Morning Brief — {str(camp.get('goal') or campaign_id)[:60]}",
+                    body=digest_md,
+                    metadata={"campaign_id": campaign_id, "artifact_id": art_id},
+                )
+                card_posted = True
+        return {
+            "ok": True,
+            "campaign_id": campaign_id,
+            "scope_id": scope_id,
+            "artifact_id": art_id,
+            "card_posted": card_posted,
+            "digest": digest_md,
+        }
+    finally:
+        if close_c and c is not None:
+            with contextlib.suppress(Exception):
+                c.close()
+
+
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
     action = _text(args.get("action"), "action").strip().lower()
     if action == "list":
         action = "status"
-    is_root_open = action == "open" and not _text(args.get("parent_scope_id"), "parent_scope_id").strip()
-    if is_root_open:
+    is_root_open = action in ("open", "campaign_open") and not _text(args.get("parent_scope_id"), "parent_scope_id").strip()
+    if action == "open" and is_root_open:
         try:
             _check_opt_in_before_open(session_id, args)
             conflict = _check_scope_id_lineage_conflict(
@@ -4047,6 +4140,109 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                 **({"reused_existing": True} if scope.get("reused_existing") else {"orchestration_guidance": _DYNAMIC_ORCHESTRATION_GUIDANCE}),
                 next=open_next,
             )
+
+        if action in (
+            "campaign_open",
+            "campaign_status",
+            "campaign_next_epoch",
+            "campaign_pause",
+            "campaign_resume",
+            "backlog_add",
+            "backlog_list",
+        ):
+            ctx = kwargs.get("ctx") or get_ctx()
+            camp_id = _text(args.get("campaign_id") or args.get("scope_id"), "campaign_id", limit=128).strip()
+            if action == "campaign_open":
+                open_fn = getattr(_bus, "campaign_open", None)
+                if not callable(open_fn):
+                    return _fail("campaign engine unavailable in bus", error_code="unsupported")
+                goal_txt = _text(args.get("goal"), "goal", limit=16000).strip() or "Continuous autonomous campaign"
+                mode = _text(args.get("mode"), "mode", limit=32).strip().lower() or "bounded"
+                max_ep = _int(args.get("max_epochs"), 5, low=1, high=100)
+                max_cost = float(args.get("max_cost_usd") or 0.0)
+                target_metric = args.get("target_metric") if isinstance(args.get("target_metric"), dict) else None
+                sc_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True) or ""
+                if not sc_id:
+                    sc_obj = _open_scope_impl(conn, {"goal": goal_txt, "domain": args.get("domain") or "auto"}, session_id=session_id, ctx=ctx, auto_reuse_existing=True)
+                    sc_id = str(sc_obj.get("scope_id") or "")
+                camp_res = open_fn(
+                    conn,
+                    scope_id=sc_id,
+                    goal=goal_txt,
+                    mode=mode,
+                    max_epochs=max_ep,
+                    max_cost_usd=max_cost,
+                    target_metric=target_metric,
+                    owner_session=session_id or "owner",
+                )
+                bl_fn = getattr(_bus, "backlog_add", None)
+                added_bl = []
+                if callable(bl_fn):
+                    cid = str((camp_res or {}).get("campaign_id") or camp_id or sc_id)
+                    for item in _str_list(args.get("backlog_items")):
+                        added_bl.append(bl_fn(conn, cid, item))
+                ep_fn = getattr(_bus, "epoch_start", None)
+                if callable(ep_fn):
+                    with contextlib.suppress(Exception):
+                        ep_fn(conn, str((camp_res or {}).get("campaign_id") or camp_id or sc_id))
+                _driver.signal_board_event()
+                return _ok(action="campaign_open", scope_id=sc_id, campaign=camp_res, backlog_added=len(added_bl))
+
+            cget_fn = getattr(_bus, "campaign_get", None)
+            clist_fn = getattr(_bus, "campaign_list", None)
+            sc_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True) or ""
+            if not camp_id and callable(clist_fn):
+                camps = clist_fn(conn, scope_id=sc_id) if sc_id else clist_fn(conn)
+                if camps:
+                    camp_id = str(camps[0].get("campaign_id") or "")
+            if action == "campaign_status":
+                camp = cget_fn(conn, camp_id) if (callable(cget_fn) and camp_id) else None
+                brk_fn = getattr(_bus, "check_epoch_breakers", None)
+                brk = brk_fn(conn, camp_id) if (callable(brk_fn) and camp_id) else None
+                bl_fn = getattr(_bus, "backlog_list", None)
+                bl = bl_fn(conn, camp_id) if (callable(bl_fn) and camp_id) else []
+                return _ok(action="campaign_status", campaign_id=camp_id, scope_id=sc_id, campaign=camp, breakers=brk, backlog=bl)
+            if not camp_id:
+                return _fail("campaign_id is required (no active campaign found)")
+            if action == "campaign_next_epoch":
+                ep_close = getattr(_bus, "epoch_close", None)
+                ep_start = getattr(_bus, "epoch_start", None)
+                brk_fn = getattr(_bus, "check_epoch_breakers", None)
+                if callable(ep_close):
+                    with contextlib.suppress(Exception):
+                        ep_close(conn, camp_id, summary=_text(args.get("summary"), "summary", limit=8000).strip())
+                brk = brk_fn(conn, camp_id) if callable(brk_fn) else {}
+                if isinstance(brk, dict) and brk.get("tripped"):
+                    upd_fn = getattr(_bus, "campaign_update", None)
+                    if callable(upd_fn):
+                        upd_fn(conn, camp_id, state="paused", pause_reason=str(brk.get("reason") or "breaker_tripped"))
+                    dig = generate_morning_digest(conn, camp_id, conn=conn, ctx=ctx)
+                    return _ok(action="campaign_next_epoch", campaign_id=camp_id, paused=True, breakers=brk, digest=dig)
+                next_ep = ep_start(conn, camp_id) if callable(ep_start) else None
+                _driver.signal_board_event()
+                return _ok(action="campaign_next_epoch", campaign_id=camp_id, epoch=next_ep)
+            if action in ("campaign_pause", "campaign_resume"):
+                upd_fn = getattr(_bus, "campaign_update", None)
+                if not callable(upd_fn):
+                    return _fail("campaign_update unavailable")
+                new_state = "paused" if action == "campaign_pause" else "active"
+                res_u = upd_fn(conn, camp_id, state=new_state)
+                dig = generate_morning_digest(conn, camp_id, conn=conn, ctx=ctx) if new_state == "paused" else None
+                _driver.signal_board_event()
+                return _ok(action=action, campaign_id=camp_id, state=new_state, campaign=res_u, **({"digest": dig} if dig else {}))
+            if action == "backlog_add":
+                bl_fn = getattr(_bus, "backlog_add", None)
+                if not callable(bl_fn):
+                    return _fail("backlog_add unavailable")
+                items = _str_list(args.get("backlog_items"))
+                if not items and args.get("summary"):
+                    items = [_text(args.get("summary"), "summary", limit=4000).strip()]
+                added = [bl_fn(conn, camp_id, it) for it in items if it]
+                return _ok(action="backlog_add", campaign_id=camp_id, added=added, count=len(added))
+            if action == "backlog_list":
+                bl_fn = getattr(_bus, "backlog_list", None)
+                items = bl_fn(conn, camp_id) if callable(bl_fn) else []
+                return _ok(action="backlog_list", campaign_id=camp_id, items=items, count=len(items or []))
 
         scope_id = _resolve_scope_id(conn, args, session_id, prefer_owned=True)
         if not scope_id and action == "reopen" and session_id:
@@ -5453,6 +5649,11 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
 
         created_here = step_id == 0
         if not created_here:
+            if depends_on and _has_dag_cycle(conn, scope_id, int(step_id), depends_on):
+                return _fail(
+                    "Circular depends_on detected; use declarative 'edges' with max_loops for cycles.",
+                    error_code="dag_cycle",
+                )
             existing_step = _driver._step_fetch(conn, scope_id, step_id)
             if not existing_step:
                 return _fail(f"No matching task found for @{lane_name}; pick a distinct teammate name.")
@@ -6041,6 +6242,8 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             )
             if isinstance(res, dict) and not res.get("ok", True):
                 return _fail(str(res.get("error") or "invalid fact"), scope_id=scope_id)
+            ctx = kwargs.get("ctx") or get_ctx()
+            woken_subs = _driver.wake_fact_subscribers(ctx, conn, scope_id, res["key"], res["value"])
             _driver.signal_board_event()
             return _ok(
                 scope_id=scope_id,
@@ -6051,6 +6254,7 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 namespace=res["namespace"],
                 confidence=res["confidence"],
                 status=res["status"],
+                **({"woken_subscribers": woken_subs} if woken_subs else {}),
             )
 
         if action == "query":
@@ -6065,16 +6269,31 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             raw_min = args.get("min_confidence") if args.get("min_confidence") is not None else args.get("confidence")
             min_conf = _parse_memory_confidence(raw_min, default=0.0, field="min_confidence")
             limit = _int(args.get("limit"), 50, low=1, high=100)
-            res = _bus.fact_query(
-                conn,
-                scope_id,
-                namespace=namespace,
-                kind=kind,
-                since_id=since_id,
-                min_confidence=min_conf,
-                include_project_key=project_key,
-                limit=limit,
-            )
+            fts_query = _text(args.get("query"), "query", limit=512).strip()
+            max_tokens = _int(args.get("max_tokens"), 1500, low=100, high=8000)
+            search_fn = getattr(_bus, "fact_search", None)
+            if fts_query and callable(search_fn):
+                res = search_fn(
+                    conn,
+                    scope_id,
+                    fts_query,
+                    max_tokens=max_tokens,
+                    namespace=namespace,
+                    kind=kind,
+                )
+                if isinstance(res, list):
+                    res = {"facts": res, "has_more": False, "last_id": since_id}
+            else:
+                res = _bus.fact_query(
+                    conn,
+                    scope_id,
+                    namespace=namespace,
+                    kind=kind,
+                    since_id=since_id,
+                    min_confidence=min_conf,
+                    include_project_key=project_key,
+                    limit=limit,
+                )
             calm_facts = [
                 {
                     "fact_id": f["id"],
@@ -6727,6 +6946,11 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                         if did <= 0:
                             return _fail(f"subtask dependency {dep!r} not found", next="Pass earlier subtask names or live @names.")
                         ext_deps.append(did)
+                if ext_deps and _has_dag_cycle(conn, scope_id, parent_sid, ext_deps):
+                    return _fail(
+                        "Circular depends_on detected; use declarative 'edges' with max_loops for cycles.",
+                        error_code="dag_cycle",
+                    )
                 entry: dict[str, Any] = {"name": sname, "objective": sobj, "work_packet": pkt}
                 if srole_raw:
                     entry["role_profile"] = _driver.get_role_profile(srole_raw, strict=True).name
@@ -6734,10 +6958,26 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     entry["depends_on_indices"] = dep_indices
                 if ext_deps:
                     entry["depends_on"] = ext_deps
+                if isinstance(raw_item.get("edges"), list):
+                    entry["edges"] = raw_item["edges"]
+                if isinstance(raw_item.get("subscribe_facts"), list):
+                    entry["subscribe_facts"] = _str_list(raw_item["subscribe_facts"])
                 norm_subs.append(entry)
             res = _bus.step_split(conn, scope_id, parent_sid, norm_subs, actor_session=canon_caller or session_id)
             if isinstance(res, dict) and not res.get("ok", True):
                 return _fail(str(res.get("error") or "step split failed"), scope_id=scope_id)
+            if isinstance(res, dict):
+                created_list = res.get("steps") or []
+                for idx_c, c_step in enumerate(created_list):
+                    if idx_c < len(norm_subs):
+                        sub_spec = norm_subs[idx_c]
+                        if "edges" in sub_spec or "subscribe_facts" in sub_spec:
+                            with contextlib.suppress(Exception):
+                                cols_s = {r[1] for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+                                if "edges_json" in cols_s and "edges" in sub_spec:
+                                    _driver._db_write(conn, lambda _sid=int(c_step["step_id"]), _ed=json.dumps(sub_spec["edges"]): conn.execute("UPDATE steps SET edges_json = ? WHERE scope_id = ? AND step_id = ?", (_ed, scope_id, _sid)))
+                                if "subscribe_facts_json" in cols_s and "subscribe_facts" in sub_spec:
+                                    _driver._db_write(conn, lambda _sid=int(c_step["step_id"]), _sf=json.dumps(sub_spec["subscribe_facts"]): conn.execute("UPDATE steps SET subscribe_facts_json = ? WHERE scope_id = ? AND step_id = ?", (_sf, scope_id, _sid)))
             _driver.signal_board_event()
             return _ok(
                 scope_id=scope_id,
