@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "19.0.0"
+VERSION = "20.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -552,6 +552,9 @@ _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "isolation_mode": "auto",
     "tier3_overnight_policy": "queue",
     "oracle_anti_tamper": True,
+    "playbooks_opt_in": False,
+    "enable_flamegraph_spans": True,
+    "dynamic_topology_morph": True,
 }
 _ISOLATION_MODES = frozenset({"auto", "worktree", "shared_claims"})
 _TIER3_OVERNIGHT_POLICIES = frozenset({"queue", "block"})
@@ -3737,6 +3740,9 @@ def _is_bus_db_write_targets(targets: list[str]) -> bool:
             "session_lineage.db",
             "session_lineage.db-wal",
             "session_lineage.db-shm",
+            "playbooks.db",
+            "playbooks.db-wal",
+            "playbooks.db-shm",
         ):
             return True
         if base in ("swarm.db", "swarm.db-wal", "swarm.db-shm") and ("/sessions/" in norm or "/swarm-bus/" in norm or norm.startswith(("sessions/", "swarm-bus/"))):
@@ -4551,7 +4557,7 @@ def _is_active_vault_read(
 
 
 _SWARM_STORE_FILES_RE = re.compile(
-    r"(?:swarm_bus\.db(?:-wal|-shm)?|session_lineage\.db(?:-wal|-shm)?)",
+    r"(?:swarm_bus\.db(?:-wal|-shm)?|session_lineage\.db(?:-wal|-shm)?|playbooks\.db(?:-wal|-shm)?)",
     re.IGNORECASE,
 )
 
@@ -5439,7 +5445,7 @@ def _swarm_storage_access_block_reason(
         owns_scratch_ref = bool((own_scratch_dirs or own_wt_dirs) and _cmd_mentions_own_scratch(combined_check, [*own_scratch_dirs, *own_wt_dirs]))
         has_explicit_bus_store = any(
             tok in combined_check
-            for tok in ("swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db")
+            for tok in ("swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db", "playbooks.db")
         )
         if has_explicit_bus_store or ("plugin-data/swarm-bus" in combined_check and not owns_scratch_ref):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
@@ -11275,6 +11281,57 @@ def _make_swarm_campaign_ctl_handler(ctx: Any, action: str, verb: str):
     return handler
 
 
+def _make_swarm_replay_handler(ctx: Any):
+    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
+        ref = (raw_args or "").strip()
+        if not ref or ref.lower() in {"help", "?"}:
+            return (
+                "Usage: /swarm-replay <seq> | <scope_id>:<seq>\n"
+                "  Reconstructs messages, steps, facts, events, and git_tree_sha up to seq without mutating live state."
+            )
+        session = (session_id or "").strip() or _session_env_session()
+        scope_arg = ""
+        seq_str = ref
+        if ":" in ref:
+            scope_arg, seq_str = ref.split(":", 1)
+            scope_arg = scope_arg.strip()
+            seq_str = seq_str.strip()
+        try:
+            at_seq = int(seq_str)
+            if at_seq < 0:
+                raise ValueError("negative")
+        except Exception:
+            return f"hermes-swarm /swarm-replay: invalid seq {seq_str!r} (expected non-negative integer)."
+        if not hasattr(_bus, "replay_state_at_seq"):
+            return "hermes-swarm /swarm-replay unavailable: bus.replay_state_at_seq not loaded."
+        conn, mc = _open_unpooled(session, scope_id=scope_arg)
+        if conn is None:
+            return "hermes-swarm /swarm-replay: no active swarm store for this session."
+        try:
+            scope_id = scope_arg or _resolve_scope_for_session(conn, session, prefer_owned=True) or ""
+            if not scope_id:
+                return "hermes-swarm /swarm-replay: no active swarm scope found."
+            snap = _bus.replay_state_at_seq(conn, scope_id, at_seq)
+            if not isinstance(snap, Mapping) or snap.get("ok") is False:
+                err = (snap.get("error") if isinstance(snap, Mapping) else None) or "replay failed"
+                return f"hermes-swarm /swarm-replay error: {err}"
+            msgs = len(snap.get("messages") or [])
+            steps = len(snap.get("steps") or [])
+            facts = len(snap.get("facts") or [])
+            evs = len(snap.get("events") or [])
+            sha = str(snap.get("git_tree_sha") or "")[:12] or "none"
+            return (
+                f"hermes-swarm replay {scope_id} @ seq<={at_seq}: "
+                f"messages={msgs}, steps={steps}, facts={facts}, events={evs}, git_tree_sha={sha}"
+            )
+        except Exception as exc:
+            return f"hermes-swarm /swarm-replay error: {exc}"
+        finally:
+            _close_conn(conn, force_close=mc)
+
+    return handler
+
+
 def _make_budget_and_span_middleware(hook_point: str):
     def middleware(*args: Any, **kwargs: Any) -> Any:
         # Support both (payload, next_fn) and (next_fn, payload) conventions cleanly
@@ -11533,6 +11590,9 @@ def _apply_config(ctx: Any) -> None:
     raw_t3 = str(_cfg_get("tier3_overnight_policy", "queue") or "queue").strip().lower()
     eff_t3 = raw_t3 if raw_t3 in _TIER3_OVERNIGHT_POLICIES else "queue"
     eff_oracle = _coerce_bool(_cfg_get("oracle_anti_tamper", True), True)
+    eff_playbooks = _coerce_bool(_cfg_get("playbooks_opt_in", False), False)
+    eff_flame = _coerce_bool(_cfg_get("enable_flamegraph_spans", True), True)
+    eff_morph = _coerce_bool(_cfg_get("dynamic_topology_morph", True), True)
 
     with _CONFIG_LOCK:
         _CLAIMS_ENFORCE_OVERRIDE = str(raw_enforce).strip().lower() if raw_enforce in ("off", "warn", "refuse") else None
@@ -11555,6 +11615,9 @@ def _apply_config(ctx: Any) -> None:
                 "isolation_mode": eff_iso,
                 "tier3_overnight_policy": eff_t3,
                 "oracle_anti_tamper": eff_oracle,
+                "playbooks_opt_in": eff_playbooks,
+                "enable_flamegraph_spans": eff_flame,
+                "dynamic_topology_morph": eff_morph,
             }
         )
         _CONFIG_LAST_REFRESH_TS = time.monotonic()
@@ -11782,6 +11845,12 @@ def register(ctx: Any) -> None:
         _make_swarm_campaign_ctl_handler(ctx, "campaign_resume", "resumed"),
         description="Resume a paused swarm campaign.",
         argument_mode="none",
+    )
+    ctx.register_command(
+        "swarm-replay",
+        _make_swarm_replay_handler(ctx),
+        description="Time-travel replay of swarm state at a given sequence number (<seq> or <scope_id>:<seq>).",
+        argument_mode="text",
     )
     _register_optional_middleware(ctx)
     skills_dir = Path(__file__).parent / "skills"

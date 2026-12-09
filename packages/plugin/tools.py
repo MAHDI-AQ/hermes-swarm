@@ -36,6 +36,10 @@ try:
     from . import policies as _policies
 except ImportError:  # pragma: no cover
     _policies = None  # type: ignore[assignment]
+try:
+    from . import playbooks as _playbooks
+except ImportError:  # pragma: no cover
+    _playbooks = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -4497,6 +4501,35 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             r_d = {k: v for k, v in r_res.items() if k not in ("action", "scope_id", "approval_id")} if isinstance(r_res, dict) else {"result": r_res}
             return _ok(action="approval_resolve", scope_id=scope_id, approval_id=approval_id, **r_d)
 
+        if action == "fork":
+            fk_fn = getattr(_bus, "fork_scope_from_seq", None)
+            if not callable(fk_fn):
+                return _fail("fork_scope_from_seq unavailable in bus")
+            scope_row = _bus.scope_get(conn, scope_id) or {}
+            canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+            if session_id:
+                cm = _bus.member_row(conn, scope_id, canon_caller)
+                c_role = str((cm or {}).get("role_profile") or "").strip().lower()
+                is_auth = bool(
+                    canon_caller == str(scope_row.get("owner_session") or "")
+                    or session_id == str(scope_row.get("owner_session") or "")
+                    or _driver.is_coordinator_role(c_role)
+                )
+                if not is_auth:
+                    return _fail("only the scope owner or coordinator may fork a scope", error_code="unauthorized")
+            from_seq = _int(args.get("from_seq"), 0, low=0)
+            if from_seq <= 0:
+                row_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages WHERE scope_id = ?", (scope_id,)).fetchone()
+                from_seq = int((row_seq[0] if row_seq else 0) or 0)
+            steer_note = _text(args.get("steer_note") or args.get("summary"), "steer_note", limit=4000).strip() or None
+            override_goal = _text(args.get("goal"), "goal", limit=8000).strip() or None
+            fk_res = fk_fn(conn, scope_id, from_seq, override_goal=override_goal, steer_note=steer_note)
+            if isinstance(fk_res, dict) and not fk_res.get("ok", True):
+                return _fail(str(fk_res.get("error") or "fork failed"), scope_id=scope_id)
+            _driver.signal_board_event()
+            fk_d = {k: v for k, v in fk_res.items() if k not in ("action", "source_scope_id")} if isinstance(fk_res, dict) else {"result": fk_res}
+            return _ok(action="fork", source_scope_id=scope_id, from_seq=from_seq, **fk_d)
+
         if action in ("retire", "cancel"):
             raw_target = _text(args.get("target") or args.get("member"), "target").strip()
             raw_targets = _str_list(args.get("targets"))
@@ -4944,6 +4977,22 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     if wt_proj:
                         with contextlib.suppress(Exception):
                             _driver.cleanup_scope_worktrees(wt_proj, _bus_root_for_conn(conn), closed_sid)
+            if _playbooks is not None and hasattr(_driver, "_runtime_cfg_flag") and _driver._runtime_cfg_flag(ctx, "playbooks_opt_in", False):
+                with contextlib.suppress(Exception):
+                    pb_db = os.path.join(_bus_root_for_conn(conn), "playbooks.db")
+                    rec_fn = getattr(_playbooks, "record_candidate_rule", None)
+                    san_fn = getattr(_playbooks, "sanitize_playbook_guidance", None)
+                    if pb_db and callable(rec_fn):
+                        dom_pb = str(scope.get("domain_pack") or scope.get("domain_profile") or "general").strip()
+                        fail_rows = conn.execute(
+                            "SELECT name, role_profile, attempt FROM steps WHERE scope_id = ? AND attempt >= 2 LIMIT 5",
+                            (scope_id,),
+                        ).fetchall()
+                        for fr in fail_rows:
+                            raw_g = f"Lane {fr['name']} ({fr['role_profile']}) retried {fr['attempt']}x; split scope or run checks earlier."
+                            clean_g = str(san_fn(raw_g) or "").strip() if callable(san_fn) else raw_g
+                            if clean_g:
+                                rec_fn(pb_db, dom_pb, trigger_pattern=f"retry:{fr['role_profile']}", guidance=clean_g)
             _driver._silence_scope_runtime(
                 scope_id,
                 conn=conn,
@@ -7120,6 +7169,13 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                         next="Omit paths= when claiming an existing task, or ask @coordinator to grant paths via hive_post.",
                     )
             claimer = canon_caller or session_id or "worker"
+            affinity_note: list[dict[str, Any]] = []
+            aff_fn = getattr(_bus, "score_warm_affinity", None)
+            if target_sid <= 0 and callable(aff_fn):
+                with contextlib.suppress(Exception):
+                    affinity_note = list(
+                        aff_fn(conn, scope_id, required_paths=extra_paths or None, required_role=role_filter or None) or []
+                    )
             res = _bus.step_claim_ready(conn, scope_id, claimer, step_id=target_sid, role_profile=role_filter)
             if not res.get("claimed"):
                 return _fail(
@@ -7159,6 +7215,7 @@ def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 role=str(claimed_step.get("role_profile") or ""),
                 status="active",
                 paths=bound_paths,
+                **({"warm_affinity_top": affinity_note[:3]} if affinity_note else {}),
             )
 
         if action == "split":

@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "19.0.0"
-description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (worktree-per-worker isolation, 4-tier approval gates, oracle custody, SHA-256 audit chain, DomainPacks, and Loops-Within-Loops) across 9 static hive_* tools."
+version: "20.0.0"
+description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (time-travel replay & counterfactual fork, flamegraph, pod steering, Artifact Studio, Contract-Net affinity, and opt-in playbooks) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
@@ -39,6 +39,7 @@ provides_commands:
   - swarm-goal
   - swarm-pause
   - swarm-resume
+  - swarm-replay
 provides_skills:
   - swarm
   - swarm-cooperation
@@ -135,4 +136,19 @@ config_schema:
     type: boolean
     label: "Oracle Anti-Tamper Guard"
     description: "Block builders from weakening or skipping assertions in oracle-protected test/spec paths without an approved amendment."
+    default: true
+  playbooks_opt_in:
+    type: boolean
+    label: "Opt-In Reflexion Playbooks"
+    description: "Enable isolated playbooks.db rule injection (max 3 sanitized bullets <=120 tokens) and post-run rule mining; never touches MEMORY.md."
+    default: false
+  enable_flamegraph_spans:
+    type: boolean
+    label: "Enable Flamegraph Spans"
+    description: "Record lightweight execution spans for the Desktop Critical-Path Token/Latency Flamegraph."
+    default: true
+  dynamic_topology_morph:
+    type: boolean
+    label: "Dynamic Topology Morphing"
+    description: "Emit topology morph recommendations when a step fails >=2 verifications or exceeds 70% budget."
     default: true

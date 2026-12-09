@@ -37,10 +37,10 @@ except ImportError:
 
 EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
-version = VERSION = "19.0.0"
-ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_v18_schema, ensure_v19_schema, ensure_lineage_schema = (
+version = VERSION = "20.0.0"
+ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_v18_schema, ensure_v19_schema, ensure_v20_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,
-    _schema.ensure_v12_schema, _schema.ensure_v18_schema, _schema.ensure_v19_schema, _schema.ensure_lineage_schema,
+    _schema.ensure_v12_schema, _schema.ensure_v18_schema, _schema.ensure_v19_schema, _schema.ensure_v20_schema, _schema.ensure_lineage_schema,
 )
 SCHEMA_V7, migrate_v6_to_v7, normalize_claim_item = _schema.SCHEMA_V7, _schema.migrate_v6_to_v7, _schema.normalize_claim_item
 ROLE_PRIMARY, ROLE_COORDINATOR, ROLE_SPECIALIST, ROLE_LEAF, ROLE_ENGINEER = "primary", "coordinator", "specialist", "leaf", "engineer"
@@ -804,7 +804,8 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                     or "domain_profile" not in _schema._cols(conn, "scopes")
                     or "budget_json" not in _schema._cols(conn, "scopes")
                     or "domain_pack" not in _schema._cols(conn, "scopes")
-                    or "oracle_manifest_json" not in _schema._cols(conn, "scopes")):
+                    or "oracle_manifest_json" not in _schema._cols(conn, "scopes")
+                    or "paused_pods_json" not in _schema._cols(conn, "scopes")):
                     raise sqlite3.OperationalError("re-migrate needed")
             except sqlite3.OperationalError:
                 with _INIT_LOCK:
@@ -7545,3 +7546,240 @@ def audit_verify(
         "broken_seq": broken_seq,
         "anomalies": anomalies,
     }
+
+
+# ── v20.0.0 Time-Travel Replay, Counterfactual Fork, Pod Steering & Contract-Net Affinity ──
+def replay_state_at_seq(conn: sqlite3.Connection, scope_id: str, at_seq: int) -> dict[str, Any]:
+    """Reconstruct messages, steps, facts, events, and git_tree_sha up to seq <= at_seq."""
+    sc = scope_get(conn, scope_id)
+    if sc is None:
+        return {"ok": False, "error": f"no such scope {scope_id!r}"}
+    seq_cap = max(0, int(at_seq or 0))
+    ev_rows = [
+        {**dict(r), "payload": _parse_meta(r["payload_json"])}
+        for r in conn.execute("SELECT * FROM events WHERE scope_id=? AND seq<=? ORDER BY seq ASC", (scope_id, seq_cap)).fetchall()
+    ]
+    msg_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM messages WHERE scope_id=? AND COALESCE(NULLIF(board_seq, 0), id)<=? ORDER BY id ASC",
+            (scope_id, seq_cap),
+        ).fetchall()
+    ]
+    ts_candidates = [float(r["ts"] or 0.0) for r in ev_rows if r.get("ts")] + [float(r["ts"] or 0.0) for r in msg_rows if r.get("ts")]
+    cutoff_ts = max(ts_candidates) if ts_candidates else float(sc.get("created_ts") or _now())
+
+    step_rows: list[dict[str, Any]] = []
+    for r in conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall():
+        d = dict(r)
+        st_ts = float(d.get("started_ts") or 0.0)
+        if st_ts and st_ts > cutoff_ts:
+            continue
+        if d.get("ended_ts") and float(d["ended_ts"]) > cutoff_ts:
+            d["status"] = "active"
+            d["ended_ts"] = None
+        step_rows.append(d)
+
+    fact_rows: list[dict[str, Any]] = []
+    seen_fkeys: set[str] = set()
+    for r in conn.execute(
+        "SELECT * FROM facts WHERE scope_id=? AND created_ts<=? AND status IN ('active', 'verified', 'superseded') ORDER BY id DESC",
+        (scope_id, cutoff_ts),
+    ).fetchall():
+        fk = str(r["key"] or "").strip().lower()
+        if fk in seen_fkeys:
+            continue
+        seen_fkeys.add(fk)
+        fact_rows.append(_format_fact(r))
+    fact_rows.reverse()
+
+    art_row = conn.execute(
+        "SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND created_ts<=? AND git_tree_sha!='' ORDER BY id DESC LIMIT 1",
+        (scope_id, cutoff_ts),
+    ).fetchone()
+    git_sha = str(art_row["git_tree_sha"]) if art_row is not None else ""
+    if not git_sha:
+        for s in reversed(step_rows):
+            if str(s.get("git_base_sha") or "").strip():
+                git_sha = str(s["git_base_sha"]).strip()
+                break
+
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "at_seq": seq_cap,
+        "cutoff_ts": cutoff_ts,
+        "git_tree_sha": git_sha,
+        "messages": msg_rows,
+        "steps": step_rows,
+        "facts": fact_rows,
+        "events": ev_rows,
+    }
+
+
+def fork_scope_from_seq(
+    conn: sqlite3.Connection,
+    source_scope_id: str,
+    at_seq: int,
+    override_goal: str | None = None,
+    steer_note: str | None = None,
+    *,
+    new_scope_id: str = "",
+    owner_session: str = "",
+) -> dict[str, Any]:
+    """Create a counterfactual scope seeded with historical facts & git_base_sha up to at_seq + optional steer."""
+    src = scope_get(conn, source_scope_id)
+    if src is None:
+        return {"ok": False, "error": f"no such scope {source_scope_id!r}"}
+    snap = replay_state_at_seq(conn, source_scope_id, at_seq)
+    if not snap.get("ok"):
+        return snap
+    fork_id = (new_scope_id or f"sw-{uuid.uuid4().hex[:10]}").strip()[:64]
+    src_va = _parse_meta(src.get("vision_anchor_json"))
+    src_lp = _parse_meta(src.get("loop_spec_json"))
+    eff_goal = (override_goal or "").strip() or str(src_va.get("goal") or "")
+    new_va = dict(src_va)
+    new_va["goal"] = eff_goal
+    new_va["forked_from"] = {"scope_id": source_scope_id, "at_seq": int(at_seq), "git_base_sha": snap.get("git_tree_sha") or ""}
+    new_lp = dict(src_lp)
+    new_lp["forked_from_scope"] = source_scope_id
+    new_lp["forked_at_seq"] = int(at_seq)
+    if snap.get("git_tree_sha"):
+        new_lp["git_base_sha"] = snap["git_tree_sha"]
+    eff_owner = str(owner_session or src.get("owner_session") or "")
+    created = scope_open(
+        conn,
+        scope_id=fork_id,
+        root_swarm_id=fork_id,
+        owner_session=eff_owner,
+        tier=str(src.get("tier") or "B"),
+        vision_anchor=new_va,
+        loop_spec=new_lp,
+        max_members=int(src.get("max_members") or 0),
+        domain_profile=str(src.get("domain_profile") or "auto"),
+    )
+    copied_facts = 0
+    for f in snap.get("facts") or []:
+        try:
+            fact_put(
+                conn,
+                fork_id,
+                str(f["key"]),
+                f["value"],
+                kind=str(f.get("kind") or "env"),
+                namespace=str(f.get("namespace") or "workspace"),
+                confidence=float(f.get("confidence") or 0.8),
+                author_session=eff_owner,
+                evidence_ref=f"fork:{source_scope_id}@{at_seq}",
+            )
+            copied_facts += 1
+        except Exception:
+            pass
+    if steer_note and str(steer_note).strip():
+        post_msg(conn, fork_id, eff_owner or "owner", "owner", "steer", str(steer_note).strip(), parse_mentions=False)
+    event_append(conn, fork_id, "scope.forked", actor=eff_owner, payload={"source_scope_id": source_scope_id, "at_seq": int(at_seq), "git_base_sha": snap.get("git_tree_sha") or ""})
+    return {
+        "ok": True,
+        "scope_id": fork_id,
+        "source_scope_id": source_scope_id,
+        "at_seq": int(at_seq),
+        "git_base_sha": snap.get("git_tree_sha") or "",
+        "copied_facts": copied_facts,
+        "scope": created,
+    }
+
+
+def pod_list_paused(conn: sqlite3.Connection, scope_id: str) -> list[str]:
+    sc = scope_get(conn, scope_id)
+    if sc is None:
+        return []
+    raw = _decode_json_val(sc.get("paused_pods_json"))
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if str(x or "").strip()]
+
+
+def pod_is_paused(conn: sqlite3.Connection, scope_id: str, pod_label: str) -> bool:
+    lbl = str(pod_label or "").strip().lower()
+    if not lbl:
+        return False
+    return any(p.lower() == lbl for p in pod_list_paused(conn, scope_id))
+
+
+def pod_set_paused(conn: sqlite3.Connection, scope_id: str, pod_label: str, paused: bool = True) -> dict[str, Any]:
+    lbl = str(pod_label or "").strip()[:128]
+    if not (scope_id and lbl):
+        return {"ok": False, "error": "scope_id and pod_label are required"}
+
+    def _op() -> dict[str, Any]:
+        if scope_get(conn, scope_id) is None:
+            return {"ok": False, "error": f"no such scope {scope_id!r}"}
+        cur = pod_list_paused(conn, scope_id)
+        low = lbl.lower()
+        filtered = [p for p in cur if p.lower() != low]
+        if paused:
+            filtered.append(lbl)
+        conn.execute("UPDATE scopes SET paused_pods_json=? WHERE scope_id=?", (json.dumps(filtered, ensure_ascii=False), scope_id))
+        return {"ok": True, "scope_id": scope_id, "pod_label": lbl, "paused": bool(paused), "paused_pods": filtered}
+
+    res = _run_immediate(conn, _op)
+    if res.get("ok"):
+        event_append(conn, scope_id, "pod.paused" if paused else "pod.resumed", payload={"pod_label": lbl, "paused": bool(paused)})
+    return res
+
+
+def score_warm_affinity(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    required_paths: list[str] | None = None,
+    required_role: str | None = None,
+) -> list[dict[str, Any]]:
+    """Contract-Net affinity scorer ranking warm non-retired teammates by role match & path overlap."""
+    req_role = _policies.resolve_role_profile(str(required_role)).name if required_role else ""
+    req_paths = [normalize_claim_item(p) for p in (required_paths or []) if normalize_claim_item(p)]
+    members = roster_list(conn, scope_id)
+    steps = step_list(conn, scope_id)
+    active_sessions = {str(s.get("child_session") or "") for s in steps if s.get("status") == "active"}
+    done_counts: dict[str, int] = {}
+    for s in steps:
+        if s.get("status") == "done" and s.get("child_session"):
+            cs = str(s["child_session"])
+            done_counts[cs] = done_counts.get(cs, 0) + 1
+
+    ranked: list[dict[str, Any]] = []
+    for m in members:
+        st = str(m.get("state") or "")
+        if st == STATE_RETIRED:
+            continue
+        cs = str(m.get("child_session") or "")
+        if not cs or cs.startswith("spawning:"):
+            continue
+        rp = _policies.resolve_role_profile(str(m.get("role_profile") or "coder")).name
+        score = 0
+        if req_role and rp == req_role:
+            score += 40
+        if st in (STATE_WAITING, STATE_IDLE, STATE_DORMANT):
+            score += 15
+        if cs in active_sessions:
+            score -= 50
+        score += min(30, done_counts.get(cs, 0) * 10)
+        try:
+            ap = [normalize_claim_item(p) for p in json.loads(m.get("allowed_paths_json") or "[]") if normalize_claim_item(p)]
+        except Exception:
+            ap = []
+        overlap = 0
+        for rp_item in req_paths:
+            if any(rp_item == a or rp_item.startswith(a.rstrip("\\/") + os.sep) or a.startswith(rp_item.rstrip("\\/") + os.sep) for a in ap):
+                overlap += 1
+        score += overlap * 20
+        ranked.append({
+            "child_session": cs,
+            "role_name": str(m.get("role_name") or ""),
+            "role_profile": rp,
+            "state": st,
+            "score": score,
+            "path_overlap": overlap,
+            "done_steps": done_counts.get(cs, 0),
+        })
+    ranked.sort(key=lambda x: (x["score"], x["path_overlap"], x["done_steps"]), reverse=True)
+    return ranked

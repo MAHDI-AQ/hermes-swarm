@@ -24,6 +24,10 @@ from typing import Any
 from . import bus as _bus
 from . import event_hub as _event_hub
 from . import policies as _policies
+try:
+    from . import playbooks as _playbooks
+except ImportError:  # pragma: no cover
+    _playbooks = None  # type: ignore[assignment]
 from .policies import (
     CANONICAL_ROLES,
     ROLE_ALIASES,
@@ -2241,6 +2245,25 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     fact_lines = _compact_packet_facts(conn, scope_id, limit=12)
     if fact_lines:
         lines.append("Active hive_memory facts:\n" + "\n".join(fact_lines))
+    if not is_blinded and _runtime_cfg_flag(None, "playbooks_opt_in", False) and _playbooks is not None:
+        with contextlib.suppress(Exception):
+            pb_db = os.path.join(os.path.dirname(str(cur_db_file)), "playbooks.db") if cur_db_file else ""
+            if not pb_db and callable(getattr(_playbooks, "default_playbooks_db_path", None)):
+                pb_db = str(_playbooks.default_playbooks_db_path())
+            dom_pb = str(scope.get("domain_pack") or scope.get("domain_profile") or "general").strip()
+            sel_fn = getattr(_playbooks, "select_active_rules", None)
+            san_fn = getattr(_playbooks, "sanitize_playbook_guidance", None)
+            if pb_db and callable(sel_fn):
+                rules = list(sel_fn(pb_db, dom_pb, stack_tags=None, max_rules=3, max_tokens=120) or [])
+                pb_bullets: list[str] = []
+                for r_pb in rules[:3]:
+                    g_txt = str((r_pb.get("guidance") if isinstance(r_pb, dict) else r_pb) or "").strip()
+                    if callable(san_fn):
+                        g_txt = str(san_fn(g_txt) or "").strip()
+                    if g_txt:
+                        pb_bullets.append(f"- {g_txt[:150]}")
+                if pb_bullets:
+                    lines.append("Opt-in playbook tips:\n" + "\n".join(pb_bullets))
     tree_entries = _compact_workspace_tree(
         scope, packet, allowed_paths, review_paths, is_blinded=is_blinded, limit=35
     )
@@ -2470,6 +2493,71 @@ def cleanup_scope_worktrees(
     if project_root and os.path.isdir(str(project_root)):
         _run_git(str(project_root), ["worktree", "prune"])
     return {"ok": True, "removed": removed, "count": len(removed)}
+
+
+def _runtime_cfg_flag(ctx: Any, key: str, default: bool = False) -> bool:
+    """Read a boolean plugin setting from ctx or package get_runtime_config()."""
+    if ctx is not None and hasattr(ctx, "get_config"):
+        for k in (key, f"swarm_{key}"):
+            with contextlib.suppress(Exception):
+                val = ctx.get_config(k)
+                if val is not None:
+                    return bool(val)
+    pkg = sys.modules.get(__package__ or "")
+    fn = getattr(pkg, "get_runtime_config", None) if pkg is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            cfg = fn() or {}
+            if key in cfg and cfg[key] is not None:
+                return bool(cfg[key])
+    return bool(default)
+
+
+def should_morph_step_to_subgraph(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    *,
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Recommend topology morph when a step fails >=2 verifications or exceeds 70% budget."""
+    if not _runtime_cfg_flag(ctx, "dynamic_topology_morph", True):
+        return {"morph": False, "reason": "disabled"}
+    step = _step_fetch(conn, scope_id, int(step_id))
+    if not step:
+        return {"morph": False, "reason": "step_not_found"}
+    scope = _bus.scope_get(conn, scope_id) or {}
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    lane_key = str(step.get("lane_key") or step.get("name") or f"step-{step_id}")
+
+    fail_verdicts = conn.execute(
+        "SELECT COUNT(*) FROM artifacts WHERE scope_id = ? AND step_id = ? AND type = 'verdict' AND UPPER(meta_json) LIKE '%FAIL%'",
+        (scope_id, int(step_id)),
+    ).fetchone()[0]
+    fail_count = max(int(fail_verdicts or 0), max(0, int(step.get("attempt") or 1) - 1))
+
+    budget_ratio = 0.0
+    with contextlib.suppress(Exception):
+        b = _bus.budget_check(conn, root_id, scope_id) or {}
+        cap = float(b.get("max_cost_usd") or b.get("cap_usd") or b.get("token_cap") or 0.0)
+        spent = float(b.get("cost_usd") or b.get("spent_usd") or b.get("tokens_used") or 0.0)
+        if cap > 0:
+            budget_ratio = spent / cap
+
+    if fail_count >= 2 or budget_ratio >= 0.70:
+        reason = "repeated_verification_failures" if fail_count >= 2 else "budget_threshold_70pct"
+        payload = {
+            "step_id": int(step_id),
+            "lane_key": lane_key,
+            "reason": reason,
+            "fail_count": fail_count,
+            "budget_ratio": round(budget_ratio, 3),
+            "recommendation": "[scout -> 2x race_group -> critic] or @lead pod promotion",
+        }
+        with contextlib.suppress(Exception):
+            _publish_lifecycle_event("topology.morph_recommended", root_id, scope_id, lane_key, payload)
+        return {"morph": True, **payload}
+    return {"morph": False, "fail_count": fail_count, "budget_ratio": round(budget_ratio, 3)}
 
 
 def _resolve_model_tier_spec(ctx: Any, tier_name: str) -> dict[str, Any]:
@@ -4295,6 +4383,20 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     read_only: bool | None = bool(read_only_raw) if read_only_raw is not None else None
     workstream_src = overrides["workstream"] if ("workstream" in overrides and overrides["workstream"] is not None) else packet.get("workstream")
     workstream = str(workstream_src or "").strip()
+    if workstream and callable(getattr(_bus, "pod_is_paused", None)):
+        try:
+            if _bus.pod_is_paused(conn, scope_id, workstream):
+                return {
+                    "ok": False,
+                    "launched": False,
+                    "paused": True,
+                    "pod": workstream,
+                    "scope_id": scope_id,
+                    "step_id": int(step_id),
+                    "error": f"Pod '{workstream}' is paused; resume it before launching new steps.",
+                }
+        except Exception:
+            pass
 
     # Resolve write/read_only policy dynamically and provision per-lane scratch directory
     raw_allowed_src = overrides["allowed_paths"] if ("allowed_paths" in overrides and overrides["allowed_paths"] is not None) else packet.get("allowed_paths")

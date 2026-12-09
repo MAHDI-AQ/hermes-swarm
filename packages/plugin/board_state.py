@@ -909,6 +909,70 @@ def _build_v19_metadata(
     }
 
 
+def _build_v20_metadata(
+    conn: Any,
+    *,
+    active_scope_id: str,
+    active_row: dict[str, Any],
+    root_scope: dict[str, Any],
+) -> dict[str, Any]:
+    """Return lightweight v20 metadata (paused_pods[], playbook_stats) keeping overview < 70 KB."""
+    bus_mod = _load_sibling_mod("bus")
+    paused_pods: list[str] = []
+    list_paused_fn = getattr(bus_mod, "pod_list_paused", None) if bus_mod is not None else None
+    if callable(list_paused_fn):
+        try:
+            raw_p = list_paused_fn(conn, active_scope_id)
+            if isinstance(raw_p, (list, tuple)):
+                paused_pods = [str(p).strip()[:120] for p in raw_p if str(p).strip()][:50]
+        except Exception:
+            paused_pods = []
+    else:
+        raw_json = active_row.get("paused_pods_json") or root_scope.get("paused_pods_json") or "[]"
+        parsed = _json_load(raw_json, [])
+        if isinstance(parsed, list):
+            paused_pods = [str(p).strip()[:120] for p in parsed if str(p).strip()][:50]
+
+    opt_in = False
+    for plug_mod in _plugin_modules():
+        try:
+            cfg_fn = getattr(plug_mod, "get_runtime_config", None)
+            if callable(cfg_fn):
+                cfg = cfg_fn()
+                if isinstance(cfg, dict) and "playbooks_opt_in" in cfg:
+                    opt_in = bool(cfg.get("playbooks_opt_in", False))
+                    break
+            ctx = getattr(plug_mod, "_PLUGIN_CTX", None)
+            if ctx is not None and hasattr(ctx, "get_config"):
+                opt_in = bool(ctx.get_config("playbooks_opt_in", False))
+                break
+        except Exception:
+            continue
+
+    playbook_stats: dict[str, Any] = {
+        "opt_in": opt_in,
+        "active_rules": 0,
+        "quarantined_rules": 0,
+    }
+    pb_mod = _load_sibling_mod("playbooks")
+    if pb_mod is not None and hasattr(pb_mod, "playbook_stats"):
+        try:
+            hermes_home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+            pb_path = hermes_home / "plugin-data" / "swarm-bus" / "playbooks.db"
+            if pb_path.is_file():
+                st = pb_mod.playbook_stats(pb_path)
+                if isinstance(st, dict):
+                    playbook_stats["active_rules"] = int(st.get("active_rules") or 0)
+                    playbook_stats["quarantined_rules"] = int(st.get("quarantined_rules") or 0)
+        except Exception:
+            pass
+
+    return {
+        "paused_pods": paused_pods,
+        "playbook_stats": playbook_stats,
+    }
+
+
 def _trim_artifacts_for_payload(
     artifacts: list[dict[str, Any]],
     *,
@@ -1846,9 +1910,10 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     }
     scope_cols_h = _table_columns(conn, "scopes")
     wd_col = "COALESCE(watchdog_muted,0)" if "watchdog_muted" in scope_cols_h else "0"
+    pp_col = "COALESCE(paused_pods_json,'[]')" if "paused_pods_json" in scope_cols_h else "'[]'"
     scope_rows = conn.execute(
         f"SELECT scope_id, state, COALESCE(closed_ts,0), COALESCE(plan_json,''), "
-        f"COALESCE(summary,''), COALESCE(vision_anchor_json,''), {wd_col} "
+        f"COALESCE(summary,''), COALESCE(vision_anchor_json,''), {wd_col}, {pp_col} "
         f"FROM scopes WHERE root_swarm_id=? ORDER BY scope_id ASC",
         (root_swarm_id,),
     ).fetchall()
@@ -1860,7 +1925,7 @@ def head_seq_for_root(conn: Any, root_swarm_id: str) -> str:
     h = hashlib.sha256()
 
     for r in scope_rows:
-        h.update(f"sc:{r[0]}:{r[1]}:{r[2]}:{len(str(r[3]))}:{len(str(r[4]))}:{len(str(r[5]))}:{r[6]}|".encode("utf-8"))
+        h.update(f"sc:{r[0]}:{r[1]}:{r[2]}:{len(str(r[3]))}:{len(str(r[4]))}:{len(str(r[5]))}:{r[6]}:{r[7]}|".encode("utf-8"))
 
     msg_cols = _table_columns(conn, "messages")
     if "resolved_ts" in msg_cols:
@@ -6702,8 +6767,14 @@ def state_payload(
         goal_text=str(overview.get("goal") or ""),
         steps=steps,
     )
+    v20_meta = _build_v20_metadata(
+        conn,
+        active_scope_id=active_scope_id,
+        active_row=active_row,
+        root_scope=root_scope,
+    )
     slice_revs = {
-        "overview": _slice_hash((overview_for_hash, campaign_summary, v19_meta, needs_you, human_escalations, internal_escalations)),
+        "overview": _slice_hash((overview_for_hash, campaign_summary, v19_meta, v20_meta, needs_you, human_escalations, internal_escalations)),
         "board": f"{board_head_seq}:{len(messages)}:{total_messages}:{eff_board_before}",
         "members": _slice_hash([
             (
@@ -6771,6 +6842,8 @@ def state_payload(
         "pending_approvals": v19_meta["pending_approvals"],
         "merge_queue": v19_meta["merge_queue"],
         "race_groups": v19_meta["race_groups"],
+        "paused_pods": v20_meta["paused_pods"],
+        "playbook_stats": v20_meta["playbook_stats"],
         "root_swarm": root_swarm_info,
         "swarm": root_swarm_info,
         "active_scope": active_scope,

@@ -528,7 +528,7 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Manage swarm/campaign lifecycles, audits, approvals, and DomainPacks. Do not poll status."
+        "Manage swarms, campaigns, forks, audits, approvals, and DomainPacks."
     ),
     "parameters": {
         "type": "object",
@@ -543,6 +543,7 @@ HIVE_SCOPE = {
                     "open",
                     "close",
                     "reopen",
+                    "fork",
                     "campaign_open",
                     "campaign_status",
                     "campaign_next_epoch",
@@ -554,11 +555,20 @@ HIVE_SCOPE = {
                     "approvals_list",
                     "approval_resolve",
                 ],
-                "description": "Swarm, campaign, backlog, audit, or approval action.",
+                "description": "Swarm/campaign/fork/audit/approval action.",
             },
             "target": {
                 "type": ["string", "null"],
-                "description": "@name or 'all_settled' ('retire'); '*' ('cancel'); 'approve'/'reject' ('approval_resolve').",
+                "description": "@name/'all_settled' ('retire'); '*' ('cancel').",
+            },
+            "from_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Board seq for 'fork'.",
+            },
+            "steer_note": {
+                "type": "string",
+                "description": "Steer note for 'fork'.",
             },
             "targets": {
                 "type": "array",
