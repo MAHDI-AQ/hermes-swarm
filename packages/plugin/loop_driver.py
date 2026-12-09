@@ -2276,34 +2276,56 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
 
 
 def _resolve_model_tier_spec(ctx: Any, tier_name: str) -> dict[str, Any]:
-    """Resolve model, provider, reasoning_effort, and service_tier from swarm_model_tiers config."""
+    """Resolve model, provider, reasoning_effort, and service_tier from swarm_model_tiers and plugin config."""
     out: dict[str, Any] = {"model": None, "provider": None, "reasoning_effort": None, "service_tier": None}
-    if ctx is None or not hasattr(ctx, "get_config"):
-        return out
-    try:
-        tiers = ctx.get_config("swarm_model_tiers", {}) or {}
-    except Exception:
-        return out
-    if not isinstance(tiers, dict):
-        return out
-    entry = tiers.get(tier_name)
-    if isinstance(entry, dict):
-        out["model"] = str(entry.get("model") or "").strip() or None
-        out["provider"] = str(entry.get("provider") or "").strip() or None
-        effort = str(entry.get("reasoning_effort") or "").strip().lower() or None
-        out["reasoning_effort"] = effort
-        st = str(entry.get("service_tier") or "").strip() or None
-        out["service_tier"] = st
-        return out
-    if isinstance(entry, str) and entry.strip():
-        raw = entry.strip()
-        if "/" in raw and ":" not in raw:
-            prov, mod = raw.split("/", 1)
-            out["model"] = mod.strip() or None
-            out["provider"] = prov.strip() or None
-            return out
-        out["model"] = raw
+    norm_tier = str(tier_name or "").strip().lower()
+
+    def _apply_entry(entry: Any) -> bool:
+        if isinstance(entry, dict):
+            out["model"] = str(entry.get("model") or "").strip() or None
+            out["provider"] = str(entry.get("provider") or "").strip() or None
+            effort = str(entry.get("reasoning_effort") or "").strip().lower() or None
+            out["reasoning_effort"] = effort
+            st = str(entry.get("service_tier") or "").strip() or None
+            out["service_tier"] = st
+            return bool(out["model"] or out["provider"] or out["reasoning_effort"] or out["service_tier"])
+        if isinstance(entry, str) and entry.strip():
+            raw = entry.strip()
+            if "/" in raw and ":" not in raw:
+                prov, mod = raw.split("/", 1)
+                out["model"] = mod.strip() or None
+                out["provider"] = prov.strip() or None
+                return True
+            out["model"] = raw
+            return True
+        return False
+
+    if ctx is not None and hasattr(ctx, "get_config"):
+        with contextlib.suppress(Exception):
+            tiers = ctx.get_config("swarm_model_tiers", {}) or {}
+            if isinstance(tiers, dict) and norm_tier in tiers and _apply_entry(tiers.get(norm_tier)):
+                return out
+            if norm_tier:
+                direct = ctx.get_config(f"model_tier_{norm_tier}", None)
+                if direct and _apply_entry(direct):
+                    return out
+    with contextlib.suppress(Exception):
+        pkg = sys.modules.get(__package__) if __package__ else None
+        if pkg is None:
+            pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin")
+        cfg_fn = getattr(pkg, "get_runtime_config", None) if pkg is not None else None
+        if callable(cfg_fn):
+            rcfg = cfg_fn() or {}
+            if isinstance(rcfg, dict) and norm_tier:
+                val = rcfg.get(f"model_tier_{norm_tier}")
+                if val and _apply_entry(val):
+                    return out
     return out
+
+
+def _is_quota_or_rate_error(exc: Any) -> bool:
+    low = str(exc or "").lower()
+    return any(tok in low for tok in ("429", "quota", "rate_limit", "rate limit", "insufficient_quota", "capacity"))
 
 
 def _resolve_model_tier(ctx: Any, tier_name: str) -> tuple[str | None, str | None]:
@@ -3051,6 +3073,40 @@ def _submit_persistent_child_turn(
             err_close = False
             try:
                 err_conn, err_close = _connect_for_scope(worker_db)
+                if _is_quota_or_rate_error(exc) and m_now is not None and not bool(_json_loads(m_now.get("allowed_paths_json"), None) and False):
+                    cur_mod = str(m_now.get("model") or "").strip()
+                    fb_spec = _resolve_model_tier_spec(ctx, "fast")
+                    fb_mod = str(fb_spec.get("model") or "").strip() if fb_spec.get("model") != cur_mod else ""
+                    fb_prov = str(fb_spec.get("provider") or "").strip() if fb_mod else ""
+                    if cur_mod and not _RECENT_WAKE_DISPATCH.get((scope_id, canon_sid), {}).get("quota_retried"):
+                        with _RUNNERS_LOCK:
+                            _RECENT_WAKE_DISPATCH[(scope_id, canon_sid)] = {
+                                "ts": time.monotonic(),
+                                "ticket": 0,
+                                "norm": "",
+                                "reason": "quota_fallback",
+                                "quota_retried": True,
+                            }
+                        _db_write(
+                            err_conn,
+                            lambda: err_conn.execute(
+                                "UPDATE roster SET model = ?, provider = ?, state = 'waiting', stopped_ts = NULL "
+                                "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                                (fb_mod, fb_prov, scope_id, canon_sid),
+                            ),
+                        )
+                        wake_teammate(
+                            root_swarm_id,
+                            scope_id,
+                            canon_sid,
+                            "Model hit rate/quota limit; switched to fallback model — continue your task.",
+                            ctx=ctx,
+                            conn=err_conn,
+                            by_session="system",
+                            reason="quota_fallback",
+                            bypass_breaker=True,
+                        )
+                        return
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if not lifecycle_started and callable(rollback_fn):
                     rollback_fn(err_conn, scope_id, canon_sid, next_state="error", summary=str(exc)[:300])
@@ -5752,6 +5808,58 @@ def _retry_or_freeze_coder(
     return _escalate_freeze(ctx, conn, scope, target_step_id, att, max_attempts, reason, retry_res)
 
 
+def wake_fact_subscribers(
+    ctx: Any,
+    conn: Any,
+    scope_id: str,
+    fact_key: str,
+    fact_value: Any = None,
+) -> list[int]:
+    """Auto-wake dormant/waiting steps subscribed to `fact_key` via bus.matching_fact_subscribers."""
+    sub_fn = getattr(_bus, "matching_fact_subscribers", None)
+    if not callable(sub_fn) or conn is None or not scope_id or not fact_key:
+        return []
+    try:
+        matches = sub_fn(conn, scope_id, fact_key) or []
+    except Exception as exc:
+        logger.debug("matching_fact_subscribers failed (%s / %s): %s", scope_id, fact_key, exc)
+        return []
+    if not matches:
+        return []
+    sc = _bus.scope_get(conn, scope_id) or {}
+    root_id = str(sc.get("root_swarm_id") or scope_id)
+    woken_ids: list[int] = []
+    val_preview = _clip(
+        fact_value if isinstance(fact_value, str) else json.dumps(fact_value, ensure_ascii=False),
+        240,
+    )
+    for st in matches:
+        st_id = int(st.get("step_id") or 0)
+        if st_id <= 0:
+            continue
+        cs = str(st.get("child_session") or "").strip()
+        if cs:
+            wres = wake_teammate(
+                root_id,
+                scope_id,
+                cs,
+                f"Subscribed fact updated: {fact_key} = {val_preview}",
+                ctx=ctx,
+                conn=conn,
+                by_session="fact_trigger",
+                reason="fact_triggered",
+                step_id=st_id,
+                bypass_breaker=True,
+            )
+            if isinstance(wres, dict) and wres.get("ok"):
+                woken_ids.append(st_id)
+        else:
+            sp_res = spawn_step(ctx, conn, scope_id, st_id)
+            if isinstance(sp_res, dict) and sp_res.get("ok"):
+                woken_ids.append(st_id)
+    return woken_ids
+
+
 def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
     """Deterministic Python outer loop driven by subagent_stop / hive_submit."""
     scope = _bus.scope_get(conn, scope_id)
@@ -5775,6 +5883,81 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
         allowed_paths=packet.get("allowed_paths"),
         read_only=packet.get("read_only"),
     )
+
+    # 0. Zero-token declarative cyclic edge router
+    edge_fn = getattr(_bus, "evaluate_step_edges", None)
+    if callable(edge_fn) and status in ("done", "failed", "blocked", "waiting"):
+        tr: dict[str, Any] | None = None
+        with contextlib.suppress(Exception):
+            tr = edge_fn(conn, scope_id, int(step_id), status, metric_value=packet.get("metric_value"))
+        if isinstance(tr, dict):
+            tr_act = str(tr.get("action") or "").strip().lower()
+            if tr_act == "warm_reassign":
+                tgt_member = str(tr.get("target_member") or step.get("lane_key") or step.get("name") or "").strip()
+                brief_txt = str(tr.get("brief") or packet.get("objective") or f"Cyclic edge transition from step #{step_id}").strip()
+                reassign_fn = getattr(_bus, "step_reassign_warm", None)
+                if tgt_member and callable(reassign_fn):
+                    r_res = reassign_fn(conn, scope_id, tgt_member, brief_txt, role_profile=str(tr.get("role_profile") or ""))
+                    if isinstance(r_res, dict) and r_res.get("ok"):
+                        new_sid = int(r_res["step_id"])
+                        cs = str(r_res["child_session"])
+                        _db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE roster SET state = 'waiting' WHERE scope_id = ? AND child_session = ? AND state = 'active'",
+                                (scope_id, cs),
+                            ),
+                        )
+                        wake_teammate(
+                            str(scope.get("root_swarm_id") or scope_id),
+                            scope_id,
+                            cs,
+                            f"Cyclic edge #{step_id} -> #{new_sid}: {brief_txt}",
+                            ctx=ctx,
+                            conn=conn,
+                            by_session="cyclic_edge",
+                            reason="reassigned",
+                            step_id=new_sid,
+                            bypass_breaker=True,
+                        )
+                        return {
+                            "ok": True,
+                            "action": "cyclic_edge_reassigned",
+                            "scope_id": scope_id,
+                            "from_step_id": int(step_id),
+                            "step_id": new_sid,
+                            "target_member": tgt_member,
+                        }
+            elif tr_act == "trigger_step":
+                tgt_sid = int(tr.get("target_step_id") or 0)
+                if tgt_sid > 0:
+                    sp_res = spawn_step(ctx, conn, scope_id, tgt_sid)
+                    return {
+                        "ok": True,
+                        "action": "cyclic_edge_triggered",
+                        "scope_id": scope_id,
+                        "from_step_id": int(step_id),
+                        "target_step_id": tgt_sid,
+                        "spawn": sp_res,
+                    }
+            elif tr_act == "escalate_coordinator":
+                coord_r = conn.execute(
+                    "SELECT child_session FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' ORDER BY started_ts ASC LIMIT 1",
+                    (scope_id,),
+                ).fetchone()
+                esc_tgt = str(coord_r["child_session"]) if coord_r is not None else str(scope.get("owner_session") or "")
+                if esc_tgt:
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        esc_tgt,
+                        str(tr.get("reason") or f"Cyclic edge loop limit reached on step #{step_id}"),
+                        ctx=ctx,
+                        audience="coordinator" if coord_r is not None else "primary",
+                        step_id=int(step_id),
+                    )
+                    return {"ok": True, "action": "cyclic_edge_escalated", "scope_id": scope_id, "step_id": int(step_id)}
 
     # 1a. Crashed non-coordinator worker (writer or non-writer) -> retry in-place or 2-Fail Freeze
     if not is_coordinator_role(role) and not step_prof.can_judge and status == "failed":
@@ -5954,8 +6137,9 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 if sib_id:
                     _mark_step_terminal(conn, scope_id, sib_id, "skipped")
 
-    # 2b. Unblock any pending queued steps whose dependencies are now satisfied (including on_fail)
-    if status in ("done", "skipped", "failed", "blocked") and scope.get("state") == "open" and not scope.get("closed_ts"):
+    # 2b. Unblock any pending queued steps whose dependencies are now satisfied (including on_fail),
+    # and cascade terminal failed/cancelled upstream dependencies so impossible pending steps never strand.
+    if status in ("done", "skipped", "failed", "blocked", "cancelled") and scope.get("state") == "open" and not scope.get("closed_ts"):
         pending_steps = conn.execute(
             "SELECT * FROM steps WHERE scope_id = ? AND status = 'pending' "
             "AND (child_session IS NULL OR child_session = '') ORDER BY step_id ASC",
@@ -5967,11 +6151,21 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 (scope_id,),
             ).fetchall()
             st_by_id = {int(r["step_id"]): str(r["status"] or "").lower() for r in all_st_rows}
+            optimistic_nonfailed = {
+                k: (v if v in ("failed", "cancelled") else "done")
+                for k, v in st_by_id.items()
+            }
+            failed_ids = {k for k, v in st_by_id.items() if v in ("failed", "cancelled")}
             ready_names: list[str] = []
             for ps_row in pending_steps:
                 ps = dict(ps_row)
                 ps_deps = _load_depends_on_expr(ps.get("depends_on_json"))
-                if not _dep_step_ids(ps_deps):
+                dep_ids = _dep_step_ids(ps_deps)
+                if not dep_ids:
+                    continue
+                if failed_ids and (set(dep_ids) & failed_ids) and not _deps_satisfied_compat(ps, optimistic_nonfailed):
+                    _update_step_packet(conn, scope_id, int(ps["step_id"]), {"upstream_failed": int(step_id)})
+                    _mark_step_terminal(conn, scope_id, int(ps["step_id"]), "skipped")
                     continue
                 if _deps_satisfied_compat(ps, st_by_id):
                     ps_pkt = _json_loads(ps.get("work_packet_json"), {})

@@ -128,6 +128,7 @@ const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {}
 const $liveStreams = createMiniStore({})
 const $liveActivities = createMiniStore({})
 const $swarmStatus = createMiniStore({})
+const $statusBarSummary = createMiniStore({})
 const PaneContext = createContext({ mountId: 'default', mascotMotion: 'smooth', uiPrefs: {} })
 const _mountedPanes = new Set()
 let _lastActivePaneId = ''
@@ -1661,7 +1662,7 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v17.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ * hermes-swarm v18.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
  * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
  * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
@@ -3463,7 +3464,7 @@ const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
     buildCharacterLayers
   }
 /**
- * Hermes Swarm v17.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * Hermes Swarm v18.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
  * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
  *
  * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
@@ -11086,7 +11087,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '17.0.0',
+    version: '18.0.0',
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -11479,6 +11480,288 @@ const BlackboardPanel = memo(function BlackboardPanel({
             'list'
           )
         : jsx('div', { className: 'hsw-bb-empty hsw-dim', children: t('blackboard.empty') }, 'emp')
+    ]
+  })
+})
+
+const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
+  t,
+  ctx,
+  viewer,
+  scopeId,
+  campaign,
+  onOpenFiles = null,
+  onMutate = null
+}) {
+  const [busyAction, setBusyAction] = useState('')
+  const [briefOpen, setBriefOpen] = useState(null)
+  const [fetchedBrief, setFetchedBrief] = useState(null)
+
+  if (!campaign || typeof campaign !== 'object') return null
+
+  const campId = String(campaign.campaign_id || campaign.id || '')
+  const mode = String(campaign.mode || 'bounded').toLowerCase()
+  const state = String(campaign.state || 'running').toLowerCase()
+  const curEpoch = Math.max(0, Number(campaign.current_epoch) || 0)
+  const maxEpochs = Math.max(curEpoch, Number(campaign.max_epochs) || 0)
+  const epochs = Array.isArray(campaign.epochs) ? campaign.epochs : []
+  const backlog = (campaign.backlog_counts && typeof campaign.backlog_counts === 'object') ? campaign.backlog_counts : {}
+  const budget = (campaign.budget_status && typeof campaign.budget_status === 'object') ? campaign.budget_status : null
+  const budgetState = String((budget && budget.status) || 'ok').toLowerCase()
+  const isPaused = state === 'paused' || budgetState === 'freeze_100'
+  const isConverged = state === 'converged' || state === 'completed' || state === 'done'
+  const defaultBriefOpen = isConverged || isPaused
+  const showBrief = briefOpen !== null ? briefOpen : defaultBriefOpen
+
+  const epochSlots = useMemo(() => {
+    const byNum = new Map()
+    for (const ep of epochs) {
+      if (ep && ep.epoch_num != null) byNum.set(Number(ep.epoch_num), ep)
+    }
+    const count = Math.min(12, Math.max(epochs.length, curEpoch, Math.min(maxEpochs, 6)))
+    const list = []
+    for (let i = 1; i <= count; i++) {
+      const ep = byNum.get(i)
+      const st = ep ? String(ep.status || ep.state || '').toLowerCase() : i < curEpoch ? 'done' : i === curEpoch ? (isPaused ? 'paused' : 'active') : 'pending'
+      list.push({ num: i, st, ep })
+    }
+    return list
+  }, [epochs, curEpoch, maxEpochs, isPaused])
+
+  useEffect(() => {
+    if (!showBrief || !ctx || typeof ctx.rest !== 'function' || !viewer) return undefined
+    let alive = true
+    const qs = new URLSearchParams()
+    qs.set('viewer', viewer)
+    if (scopeId) qs.set('scope_id', scopeId)
+    if (campId) qs.set('campaign_id', campId)
+    ctx
+      .rest(`/brief?${qs.toString()}`)
+      .then(res => {
+        if (alive && res && res.ok !== false) setFetchedBrief(res)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [showBrief, ctx, viewer, scopeId, campId, curEpoch, state])
+
+  const sendControl = async action => {
+    if (!ctx || typeof ctx.rest !== 'function' || busyAction) return
+    setBusyAction(action)
+    try {
+      await ctx.rest('/campaign/control', {
+        method: 'POST',
+        body: { viewer, scope_id: scopeId || '', campaign_id: campId, action }
+      })
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      /* ignore transient error */
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const digestText = cleanUiText(
+    (fetchedBrief && (fetchedBrief.morning_digest || fetchedBrief.digest || fetchedBrief.summary)) ||
+      campaign.morning_digest_preview ||
+      ''
+  )
+  const verifiedEpochs = epochs.filter(ep => ['done', 'verified', 'passed', 'completed'].includes(String((ep && (ep.status || ep.state)) || '').toLowerCase())).length
+  const pctBudget = budget && Number(budget.pct) >= 0 ? Math.min(100, Math.round(Number(budget.pct))) : budgetState === 'freeze_100' ? 100 : budgetState === 'warn_80' ? 80 : 0
+
+  return jsxs('section', {
+    className: cn('hsw-card hsw-campaign-card', isPaused && 'is-paused', isConverged && 'is-converged'),
+    'data-campaign-id': campId || 'campaign',
+    'data-campaign-state': state,
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-campaign-head',
+          children: [
+            jsx('span', { className: 'hsw-section-label-inline', children: t('campaign.title') }, 'lbl'),
+            jsx('span', { className: 'hsw-chip hsw-mono', children: mode }, 'md'),
+            jsx(
+              'span',
+              {
+                className: cn('hsw-chip hsw-mono', isConverged ? 'is-good' : isPaused ? 'is-warn' : 'is-live'),
+                children: isConverged ? t('campaign.converged') : isPaused ? t('campaign.paused') : t('campaign.running')
+              },
+              'st'
+            ),
+            maxEpochs > 0
+              ? jsx('span', { className: 'hsw-mono hsw-dim', children: `E${curEpoch}/${maxEpochs}` }, 'epc')
+              : null,
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            !isConverged && ctx && viewer
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: cn('hsw-esc-btn', isPaused ? 'is-approve' : ''),
+                    'data-campaign-ctrl': isPaused ? 'resume' : 'pause',
+                    disabled: Boolean(busyAction),
+                    onClick: () => sendControl(isPaused ? 'resume' : 'pause'),
+                    children: isPaused ? t('campaign.resume') : t('campaign.pauseAfterEpoch')
+                  },
+                  'ctrl'
+                )
+              : null
+          ]
+        },
+        'hd'
+      ),
+      epochSlots.length
+        ? jsx(
+            'div',
+            {
+              className: 'hsw-epoch-strip',
+              'data-epoch-strip': '1',
+              children: epochSlots.map((slot, idx) => {
+                const isDone = ['done', 'verified', 'passed', 'completed'].includes(slot.st)
+                const isAct = ['active', 'running'].includes(slot.st)
+                const isFail = ['failed', 'error'].includes(slot.st)
+                const glyph = isDone ? '✓' : isAct ? '●' : isFail ? '✕' : '○'
+                const tip = slot.ep && slot.ep.summary ? `E${slot.num}: ${cleanUiText(slot.ep.summary)}` : `Epoch ${slot.num} (${slot.st})`
+                return jsxs(
+                  'span',
+                  {
+                    className: 'hsw-epoch-node-wrap',
+                    children: [
+                      idx > 0 ? jsx('span', { className: 'hsw-epoch-arrow hsw-dim', 'aria-hidden': 'true', children: '→' }, 'ar') : null,
+                      jsx(
+                        'span',
+                        {
+                          className: cn('hsw-epoch-pill hsw-mono', isDone && 'is-done', isAct && 'is-active', isFail && 'is-fail'),
+                          title: tip,
+                          children: `E${slot.num} ${glyph}`
+                        },
+                        'pl'
+                      )
+                    ]
+                  },
+                  String(slot.num)
+                )
+              })
+            },
+            'strip'
+          )
+        : null,
+      budget
+        ? jsxs(
+            'div',
+            {
+              className: cn('hsw-budget-gauge', budgetState === 'freeze_100' && 'is-freeze', budgetState === 'warn_80' && 'is-warn'),
+              'data-budget-status': budgetState,
+              children: [
+                jsx('span', { className: 'hsw-dim', children: t('campaign.budget') }, 'bl'),
+                jsx(
+                  'span',
+                  {
+                    className: 'hsw-budget-track',
+                    children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctBudget}%` } }, 'bf')
+                  },
+                  'bt'
+                ),
+                jsx(
+                  'span',
+                  {
+                    className: 'hsw-mono hsw-dim',
+                    children: budgetState === 'freeze_100' ? t('campaign.budgetFreeze') : budgetState === 'warn_80' ? t('campaign.budgetWarn') : `${pctBudget}%`
+                  },
+                  'bs'
+                )
+              ]
+            },
+            'bdg'
+          )
+        : null,
+      jsxs(
+        'div',
+        {
+          className: 'hsw-brief-card',
+          'data-morning-brief': '1',
+          children: [
+            jsxs(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-group-toggle hsw-brief-tgl',
+                'aria-expanded': showBrief,
+                onClick: () => setBriefOpen(!showBrief),
+                children: [
+                  jsx('span', { className: 'hsw-section-label-inline', children: t('campaign.morningBrief') }, 'lbl'),
+                  jsx('span', { className: 'hsw-mono hsw-dim', children: `${verifiedEpochs}/${Math.max(epochs.length, curEpoch)} ${t('campaign.epochsShort')}` }, 'vc'),
+                  Number(backlog.total || backlog.pending || backlog.done) > 0
+                    ? jsx('span', { className: 'hsw-mono hsw-dim', children: `· ${Number(backlog.done) || 0}/${Number(backlog.total) || (Number(backlog.done) || 0) + (Number(backlog.pending) || 0)} ${t('campaign.backlogShort')}` }, 'bk')
+                    : null,
+                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                  jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showBrief ? '⌄' : '›' }, 'chv')
+                ]
+              },
+              'btgl'
+            ),
+            showBrief
+              ? jsxs(
+                  'div',
+                  {
+                    className: 'hsw-brief-body',
+                    children: [
+                      digestText
+                        ? jsx('div', { className: 'hsw-brief-md', children: jsx(MdText, { text: digestText }) }, 'md')
+                        : jsx('div', { className: 'hsw-muted', children: t('campaign.briefPending') }, 'empty'),
+                      epochs.length > 0
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-brief-ledger',
+                              children: epochs.slice(-5).map(ep =>
+                                jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-brief-row',
+                                    children: [
+                                      jsx('span', { className: 'hsw-mono', children: `E${ep.epoch_num ?? '?'}` }, 'n'),
+                                      jsx('span', { className: 'hsw-chip hsw-mono', children: String(ep.status || ep.state || 'done') }, 's'),
+                                      jsx('span', { className: 'hsw-ellipsis hsw-muted', children: cleanUiText(ep.summary || ep.delta || '') || t('campaign.epochVerified') }, 'd')
+                                    ]
+                                  },
+                                  `ep-${ep.epoch_num}`
+                                )
+                              )
+                            },
+                            'ldg'
+                          )
+                        : null,
+                      onOpenFiles
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-brief-actions',
+                              children: jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link-btn',
+                                  onClick: () => onOpenFiles(),
+                                  children: t('overview.openFiles')
+                                },
+                                'of'
+                              )
+                            },
+                            'act'
+                          )
+                        : null
+                    ]
+                  },
+                  'bb'
+                )
+              : null
+          ]
+        },
+        'brief'
+      )
     ]
   })
 })
@@ -11923,6 +12206,22 @@ const Overview = memo(function Overview({
               ]
             },
             'goal'
+          )
+        : null,
+
+      data.campaign
+        ? jsx(
+            CampaignTrajectoryStrip,
+            {
+              t,
+              ctx,
+              viewer,
+              scopeId,
+              campaign: data.campaign,
+              onOpenFiles,
+              onMutate
+            },
+            'campaign'
           )
         : null,
 
@@ -20008,6 +20307,70 @@ const Panel = memo(function Panel({
   })
 })
 
+function useSwarmHostNotifications(ctx, data, t) {
+  const prevRef = useRef(null)
+  const lastKeyRef = useRef('')
+
+  useEffect(() => {
+    if (!data || data.ok !== true) return
+    const status = data.status || {}
+    const awaiting = data.awaiting || {}
+    const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : null
+    const prefs = data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
+    const allowNotify = prefs.notify_on_complete !== false
+    const closed = Boolean(status.closed)
+    const needsYou = !closed && Boolean(awaiting.needs_you ?? (data.overview && data.overview.needs_you))
+    const campState = camp ? String(camp.state || '').toLowerCase() : ''
+    const curEpoch = camp ? Number(camp.current_epoch) || 0 : 0
+    const budgetSt = camp && camp.budget_status ? String(camp.budget_status.status || '').toLowerCase() : ''
+    const title = String((data.root_swarm && data.root_swarm.title) || (data.overview && data.overview.goal_title) || 'Hermes Swarm')
+    const prog = (data.overview && data.overview.summary_progress) || {}
+    const done = Number(prog.done_only ?? prog.done) || 0
+    const total = Number(prog.total) || 0
+
+    const prev = prevRef.current
+    prevRef.current = { closed, needsYou, campState, curEpoch, budgetSt }
+    if (!prev) return
+
+    const emitNotify = (key, body) => {
+      if (!allowNotify || lastKeyRef.current === key) return
+      lastKeyRef.current = key
+      try {
+        if (ctx && ctx.os && typeof ctx.os.notify === 'function') {
+          ctx.os.notify({ title, body })
+        }
+      } catch {
+        /* isolate host notify */
+      }
+    }
+    const emitPet = text => {
+      try {
+        if (ctx && ctx.pet && typeof ctx.pet.say === 'function') {
+          ctx.pet.say(text)
+        }
+      } catch {
+        /* isolate host pet */
+      }
+    }
+
+    if (!prev.closed && closed) {
+      const msg = t ? t('campaign.notifyComplete', done, total) : `Swarm completed (${done}/${total} tasks).`
+      emitNotify(`closed:${done}:${total}`, msg)
+      emitPet(msg)
+    } else if (camp && prev.campState !== campState && (campState === 'converged' || campState === 'completed')) {
+      const msg = t ? t('campaign.notifyConverged', curEpoch) : `Campaign converged at Epoch E${curEpoch}.`
+      emitNotify(`converged:${curEpoch}`, msg)
+      emitPet(msg)
+    } else if (!prev.needsYou && needsYou) {
+      emitNotify(`needs_you:${data.board_head_seq || 0}`, t ? t('campaign.notifyNeedsYou') : 'Swarm needs your decision.')
+    } else if (camp && ((prev.budgetSt !== 'freeze_100' && budgetSt === 'freeze_100') || (prev.campState !== 'paused' && campState === 'paused'))) {
+      emitNotify(`paused:${curEpoch}:${budgetSt}`, t ? t('campaign.notifyPaused') : 'Campaign paused (budget or user stop).')
+    } else if (camp && curEpoch > prev.curEpoch && prev.curEpoch > 0) {
+      emitPet(t ? t('campaign.petEpoch', prev.curEpoch, curEpoch) : `Epoch E${prev.curEpoch} verified — advancing to E${curEpoch}!`)
+    }
+  }, [ctx, data, t])
+}
+
 // ── surface ───────────────────────────────────────────────────────────────
 
 function SwarmSurface({ ctx }) {
@@ -20411,6 +20774,38 @@ function SwarmSurface({ ctx }) {
 
   useEffect(() => retainFxLayer(), [])
 
+  useSwarmHostNotifications(ctx, data, t)
+
+  useEffect(() => {
+    if (!viewer) return undefined
+    const counts = (data && (data.tree_counts || data.counts)) || {}
+    const camp = data && data.campaign && typeof data.campaign === 'object' ? data.campaign : null
+    const ov = (data && data.overview) || {}
+    const tTotal = (tele && tele.total) || {}
+    const cachePct = Number(ov.cache_hit_pct ?? tTotal.cache_pct ?? 0) || 0
+    const open = Boolean(data && data.ok === true && !(data.status || {}).closed)
+    const cur = $statusBarSummary.get() || {}
+    const nextEntry = {
+      open,
+      active: Number(counts.active) || 0,
+      total: Number(counts.members) || 0,
+      epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+      cachePct: Math.round(cachePct)
+    }
+    const prev = cur[viewer]
+    if (
+      !prev ||
+      prev.open !== nextEntry.open ||
+      prev.active !== nextEntry.active ||
+      prev.total !== nextEntry.total ||
+      prev.epoch !== nextEntry.epoch ||
+      prev.cachePct !== nextEntry.cachePct
+    ) {
+      $statusBarSummary.set({ ...cur, [viewer]: nextEntry })
+    }
+    return undefined
+  }, [viewer, data, tele])
+
   const paneCtxValue = useMemo(() => {
     const prefs = (data && data.ui_prefs && typeof data.ui_prefs === 'object') ? data.ui_prefs : {}
     const rawMotion = String(prefs.mascot_motion || 'smooth').toLowerCase()
@@ -20459,6 +20854,31 @@ function SwarmSurface({ ctx }) {
         jsx(Band, { t, data, telemetry: tele, expanded, onToggle, offline: Boolean(query.isError) }, 'band')
       ]
     })
+  })
+}
+
+function SwarmStatusBarPill({ ctx }) {
+  const t = usePluginI18n(ID)
+  const focusedSid = useSafeAtomValue(host?.state?.focusedSessionId)
+  const focusedStored = useSafeAtomValue(host?.state?.focusedStoredSessionId)
+  const summaries = useSyncExternalStore($statusBarSummary.subscribe, $statusBarSummary.get, $statusBarSummary.get)
+  const sid = focusedSid || ''
+  const entry = (sid && summaries && summaries[sid]) || null
+  if (!entry || !entry.open) return null
+  const key = focusedStored || sid
+  const parts = [`${entry.active}/${entry.total}`]
+  if (entry.epoch > 0) parts.push(`E${entry.epoch}`)
+  if (entry.cachePct > 0) parts.push(`${entry.cachePct}%`)
+
+  return jsxs('button', {
+    type: 'button',
+    className: 'hsw-sb-pill hsw-mono',
+    title: t('cmd.toggle'),
+    onClick: () => key && setExpanded(key, !$ui.get().expanded[key]),
+    children: [
+      jsx('span', { className: 'hsw-dot-pulse', 'aria-hidden': 'true' }, 'd'),
+      jsx('span', { children: `Swarm · ${parts.join(' · ')}` }, 'txt')
+    ]
   })
 }
 
@@ -20780,6 +21200,31 @@ const CSS = `
 .hsw-matrix-name{font-size:10px;line-height:1.15;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-pod-sec{display:flex;flex-direction:column;gap:5px;min-width:0}
 .hsw-pod-head{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--ui-bg-tertiary) 60%,transparent)}
+.hsw-campaign-card{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-color:color-mix(in srgb,var(--ui-accent) 32%,var(--ui-stroke-tertiary))}
+.hsw-campaign-card.is-paused{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 45%,var(--ui-stroke-tertiary))}
+.hsw-campaign-card.is-converged{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 45%,var(--ui-stroke-tertiary))}
+.hsw-campaign-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.hsw-epoch-strip{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0}
+.hsw-epoch-node-wrap{display:inline-flex;align-items:center;gap:4px}
+.hsw-epoch-arrow{font-size:10px}
+.hsw-epoch-pill{display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;font-size:10.5px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-secondary)}
+.hsw-epoch-pill.is-done{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 46%,transparent);color:var(--ui-green,rgb(31,138,101))}
+.hsw-epoch-pill.is-active{border-color:color-mix(in srgb,var(--ui-accent) 55%,transparent);color:var(--ui-text-primary);background:color-mix(in srgb,var(--ui-accent) 16%,transparent)}
+.hsw-epoch-pill.is-fail{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 52%,transparent);color:var(--ui-red,rgb(207,45,86))}
+.hsw-budget-gauge{display:flex;align-items:center;gap:8px;font-size:11px;min-width:0}
+.hsw-budget-track{flex:1;height:5px;border-radius:999px;background:var(--ui-bg-tertiary);overflow:hidden;min-width:48px}
+.hsw-budget-fill{display:block;height:100%;border-radius:999px;background:var(--ui-accent);transition:width .25s ease}
+.hsw-budget-gauge.is-warn .hsw-budget-fill{background:var(--ui-yellow,#d9a441)}
+.hsw-budget-gauge.is-freeze .hsw-budget-fill{background:var(--ui-red,rgb(207,45,86))}
+.hsw-brief-card{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--ui-stroke-tertiary);padding-top:6px;min-width:0}
+.hsw-brief-tgl{padding:3px 2px}
+.hsw-brief-body{display:flex;flex-direction:column;gap:6px;font-size:12px;min-width:0}
+.hsw-brief-md{color:var(--ui-text-secondary);line-height:1.45;word-break:break-word}
+.hsw-brief-ledger{display:flex;flex-direction:column;gap:4px;min-width:0}
+.hsw-brief-row{display:flex;align-items:center;gap:6px;font-size:11px;min-width:0}
+.hsw-brief-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.hsw-sb-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:11px;cursor:pointer}
+.hsw-sb-pill:hover{color:var(--ui-text-primary);background:var(--ui-row-hover-background)}
 @container hsw-members (min-width: 560px){ .hsw-mc-grid.is-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px} }
 .hsw-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:10px 14px 6px}
 .hsw-search-wrap{flex:1 1 160px;min-width:0}
@@ -21900,6 +22345,27 @@ const EN = {
     statusEmpty: 'Ready',
     statusTitle: 'Overall swarm execution state'
   },
+  campaign: {
+    title: 'Campaign',
+    running: 'Running',
+    paused: 'Paused',
+    converged: 'Converged',
+    pauseAfterEpoch: 'Pause After Epoch',
+    resume: 'Resume',
+    budget: 'Budget',
+    budgetWarn: '80% warn',
+    budgetFreeze: 'Paused (100%)',
+    morningBrief: 'Morning Executive Brief',
+    epochsShort: 'epochs',
+    backlogShort: 'backlog',
+    briefPending: 'Epoch digest will appear after the current epoch completes.',
+    epochVerified: 'Verified epoch',
+    notifyComplete: (done, total) => `Swarm completed (${done}/${total} tasks).`,
+    notifyConverged: ep => `Campaign converged at Epoch E${ep}.`,
+    notifyNeedsYou: 'Swarm needs your decision.',
+    notifyPaused: 'Campaign paused (budget or user stop).',
+    petEpoch: (prev, next) => `Epoch E${prev} verified — advancing to E${next}!`
+  },
   cmd: {
     toggle: 'Swarm: show or hide the panel',
     toggleKeywords: 'swarm overview board members graph panel'
@@ -22295,6 +22761,27 @@ const AR = {
     statusEmpty: 'جاهز',
     statusTitle: 'حالة تنفيذ السرب'
   },
+  campaign: {
+    title: 'الحملة',
+    running: 'قيد التشغيل',
+    paused: 'متوقف مؤقتاً',
+    converged: 'اكتمل التقارب',
+    pauseAfterEpoch: 'إيقاف بعد الحقبة',
+    resume: 'استئناف',
+    budget: 'الميزانية',
+    budgetWarn: 'تنبيه 80%',
+    budgetFreeze: 'متوقف (100%)',
+    morningBrief: 'الملخص التنفيذي الصباحي',
+    epochsShort: 'حقب',
+    backlogShort: 'المتراكم',
+    briefPending: 'سيظهر ملخص الحقبة بعد اكتمال الحقبة الحالية.',
+    epochVerified: 'حقبة موثقة',
+    notifyComplete: (done, total) => `اكتمل السرب (${done}/${total} مهام).`,
+    notifyConverged: ep => `اكتمل تقارب الحملة عند الحقبة E${ep}.`,
+    notifyNeedsYou: 'السرب بانتظار قرارك.',
+    notifyPaused: 'توقفت الحملة مؤقتاً (الميزانية أو إيقاف المستخدم).',
+    petEpoch: (prev, next) => `تم توثيق الحقبة E${prev} — الانتقال إلى E${next}!`
+  },
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',
     toggleKeywords: 'سرب نظرة عامة لوحة أعضاء رسم'
@@ -22481,6 +22968,21 @@ export default {
         }
       }
     })
+
+    if (typeof ctx.registerStatusBarItem === 'function') {
+      const stopSb = ctx.registerStatusBarItem({
+        id: 'swarm-status',
+        align: 'right',
+        render: () => jsx(SwarmStatusBarPill, { ctx })
+      })
+      if (typeof stopSb === 'function') ctx.onDispose(stopSb)
+    } else if (typeof ctx.registerSlot === 'function') {
+      const stopSb = ctx.registerSlot('statusBar.right', {
+        id: 'swarm-status',
+        render: () => jsx(SwarmStatusBarPill, { ctx })
+      })
+      if (typeof stopSb === 'function') ctx.onDispose(stopSb)
+    }
 
     let dispose = labels()
     ctx.i18n.onLocaleChange(() => {

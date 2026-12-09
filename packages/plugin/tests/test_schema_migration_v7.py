@@ -145,13 +145,14 @@ def test_v7_schema_has_exactly_seven_tables_and_no_triggers_or_views(tmp_path, m
         tables = {
             r[0]
             for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'facts_fts%'"
             ).fetchall()
         }
         triggers = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
         views = conn.execute("SELECT name FROM sqlite_master WHERE type='view'").fetchall()
         assert tables == set(store_schema.ALL_TABLES)
-        assert len(tables) == 10
+        assert set(store_schema.V18_TABLES) <= tables
+        assert len(tables) == len(store_schema.ALL_TABLES) == 14
         assert triggers == []
         assert views == []
         assert conn.execute("PRAGMA user_version").fetchone()[0] == store_schema.SCHEMA_VERSION == 7
@@ -199,7 +200,7 @@ def test_v6_to_v7_migration_is_lossless_and_idempotent(tmp_path):
         tables = {
             r[0]
             for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'facts_fts%'"
             ).fetchall()
         }
         assert tables == set(store_schema.ALL_TABLES)
@@ -285,7 +286,7 @@ def test_hybrid_v7_tables_plus_recreated_v6_swarms_migrates_cleanly(tmp_path):
         tables = {
             r[0]
             for r in conn2.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'facts_fts%'"
             ).fetchall()
         }
         assert tables == set(store_schema.ALL_TABLES)

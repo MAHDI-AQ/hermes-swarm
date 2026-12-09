@@ -451,7 +451,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         requires_evidence_by_default=False,
         default_path_globs=(),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "file", "terminal", "browser", "vision"),
-        default_model_tier="reasoning",
+        default_model_tier="vision",
         default_reasoning_effort="high",
         max_attempts=2,
         ephemeral=False,
@@ -574,6 +574,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
 }
 
 CANONICAL_ROLES: tuple[str, ...] = tuple(ROLE_PROFILES.keys())
+MODEL_TIERS: tuple[str, ...] = ("reasoning", "coding", "fast", "vision")
 COORDINATOR_HELPER_ROLES = frozenset({"lead", "planner", "secretary"})
 
 ROLE_ALIASES: dict[str, str] = {

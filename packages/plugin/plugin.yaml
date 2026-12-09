@@ -1,6 +1,6 @@
 name: hermes-swarm
-version: "17.0.0"
-description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (32-agent @lead pods, universal domain playbooks, live plugin settings, independent QA, and 64x64 pixel mascot telemetry) across 9 static hive_* tools."
+version: "18.0.0"
+description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (Loops-Within-Loops campaigns, cyclic edge graphs, FTS5 hive_memory, blast-radius budgets, 32-64 agent pods, live plugin settings, and independent QA) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
 kind: standalone
@@ -36,6 +36,9 @@ provides_hooks:
   - post_approval_response
 provides_commands:
   - swarm-status
+  - swarm-goal
+  - swarm-pause
+  - swarm-resume
 provides_skills:
   - swarm
   - swarm-cooperation
@@ -92,3 +95,27 @@ config_schema:
     default: 12
     min: 4
     max: 64
+  max_cost_usd_default:
+    type: number
+    label: "Default Campaign Cost Cap (USD)"
+    description: "Default USD spend cap for autonomous campaigns (0 = unlimited, max 1000)."
+    default: 0
+    min: 0
+    max: 1000
+  default_epoch_cap:
+    type: integer
+    label: "Default Epoch Cap"
+    description: "Default maximum epochs for bounded or overnight campaigns (1-100)."
+    default: 10
+    min: 1
+    max: 100
+  auto_model_routing:
+    type: boolean
+    label: "Auto Model Routing"
+    description: "Automatically route roles by default_model_tier (reasoning, coding, fast, vision) when configured."
+    default: false
+  notify_on_complete:
+    type: boolean
+    label: "Notify on Completion"
+    description: "Send OS notifications when a swarm or campaign completes, converges, or pauses."
+    default: true

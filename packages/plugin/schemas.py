@@ -253,11 +253,21 @@ HIVE_MEMORY = {
                 "minimum": 0,
                 "description": "Fetch facts newer than this ID on 'query'.",
             },
+            "query": {
+                "type": "string",
+                "description": "FTS5 search query on 'query'.",
+            },
+            "max_tokens": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 8000,
+                "description": "Token budget for FTS5 query.",
+            },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100,
-                "description": "Maximum facts to return on 'query' (default 50).",
+                "description": "Max facts on 'query'.",
             },
         },
         "required": [],
@@ -346,40 +356,40 @@ HIVE_TASK = {
             "action": {
                 "type": "string",
                 "enum": ["dag", "claim", "split", "lease", "checkpoint"],
-                "description": "dag -> list tasks; claim -> take ready task; split -> add subtasks; lease -> transfer/release/renew paths; checkpoint -> save progress.",
+                "description": "dag, claim, split, lease, or checkpoint.",
             },
             "filter": {
                 "type": "string",
                 "enum": ["ready", "mine", "all"],
-                "description": "Filter for action='dag' (default 'all').",
+                "description": "Filter on 'dag'.",
             },
             "task": {
                 "type": "string",
-                "description": "Target task @name or ID for 'claim', 'split', or 'checkpoint' (defaults to your current task).",
+                "description": "Task @name or ID (defaults to current).",
             },
             "role": {
                 "type": "string",
-                "description": "Optional role filter when claiming the next ready task.",
+                "description": "Role filter on 'claim'.",
             },
             "paths": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "File paths or globs for 'claim' or 'lease'.",
+                "description": "Paths/globs for 'claim' or 'lease'.",
             },
             "subtasks": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string", "description": "Short unique subtask handle."},
-                        "objective": {"type": "string", "description": "Self-contained subtask brief."},
-                        "role": {"type": "string", "description": "Optional specialist role."},
+                        "name": {"type": "string", "description": "Subtask handle."},
+                        "objective": {"type": "string", "description": "Subtask brief."},
+                        "role": {"type": "string", "description": "Specialist role."},
                         "paths": {"type": "array", "items": {"type": "string"}},
                         "depends_on": {"type": "array", "items": {"type": "string"}},
                     },
                     "required": ["name", "objective"],
                 },
-                "description": "Subtasks to append under the parent task for action='split'.",
+                "description": "Subtasks for 'split'.",
             },
             "op": {
                 "type": "string",
@@ -405,11 +415,21 @@ HIVE_TASK = {
                 "items": {"type": "string"},
                 "description": "Files touched so far for 'checkpoint'.",
             },
+            "edges": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "Cyclic router edges [{on, target, max_loops}].",
+            },
+            "subscribe_facts": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Fact keys that auto-wake this task.",
+            },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100,
-                "description": "Maximum DAG nodes to return on 'dag'.",
+                "description": "Max DAG nodes on 'dag'.",
             },
         },
         "required": ["action"],
@@ -418,75 +438,72 @@ HIVE_TASK = {
 
 HIVE_REVIEW = {
     "name": "hive_review",
-    "description": (
-        "Run structured peer reviews with blinded voting, change requests, and quorum convergence "
-        "(open, critique, vote, resolve, or check status)."
-    ),
+    "description": "Run structured peer reviews with blinded voting, change requests, and quorum convergence.",
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["open", "critique", "vote", "resolve", "status"],
-                "description": "open -> start review; critique -> raise blocker/nit CR; vote -> cast decision; resolve -> close CRs; status -> inspect state.",
+                "description": "open, critique, vote, resolve, or status.",
             },
             "review_id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Review ID for 'critique', 'vote', 'resolve', or 'status'.",
+                "description": "Review ID.",
             },
             "artifact_ref": {
                 "type": "string",
-                "description": "Artifact handle, path, or @name under review on 'open'.",
+                "description": "Artifact handle, path, or @name on 'open'.",
             },
             "reviewers": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Reviewer @names or role tags on 'open'.",
+                "description": "Reviewer @names on 'open'.",
             },
             "rubric": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Short evaluation criteria lines on 'open'.",
+                "description": "Evaluation criteria on 'open'.",
             },
             "quorum_mode": {
                 "type": "string",
                 "enum": ["majority", "super", "unanimous"],
-                "description": "Quorum rule on 'open' (default 'majority').",
+                "description": "Quorum rule on 'open'.",
             },
             "min_votes": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 16,
-                "description": "Minimum votes required before converging on 'open'.",
+                "description": "Min votes on 'open'.",
             },
             "blind": {
                 "type": "boolean",
-                "description": "Seal peer votes until quorum submits (default true).",
+                "description": "Seal votes until quorum.",
             },
             "max_rounds": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 5,
-                "description": "Maximum critique rounds before escalating deadlocks (default 2).",
+                "description": "Max critique rounds.",
             },
             "decision": {
                 "type": "string",
                 "enum": ["approve", "request_changes", "abstain"],
-                "description": "Vote decision for action='vote'.",
+                "description": "Vote decision.",
             },
             "severity": {
                 "type": "string",
                 "enum": ["blocker", "nit"],
-                "description": "Change request severity for action='critique'.",
+                "description": "CR severity.",
             },
             "target": {
                 "type": "string",
-                "description": "Target file/section for 'critique' or CR ref for 'resolve'.",
+                "description": "Target file or CR ref.",
             },
             "body": {
                 "type": "string",
-                "description": "Critique finding, vote rationale, or resolution summary.",
+                "description": "Finding, rationale, or resolution.",
             },
         },
         "required": ["action"],
@@ -496,63 +513,100 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Manage the swarm lifecycle: check status, retire settled teammates, cancel, open a nested @lead sub-swarm via "
-        "parent_scope_id, close cleanly, or reopen a closed root swarm. Do not poll status in a loop."
+        "Manage swarm and campaign lifecycles: status, retire, cancel, open, close, reopen, "
+        "and continuous campaign/backlog actions. Do not poll status in a loop."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["status", "list", "retire", "cancel", "open", "close", "reopen"],
-                "description": (
-                    "status (or list); retire/cancel -> target/targets; open -> goal (parent_scope_id for sub-swarms); "
-                    "close -> summary; reopen -> closed root."
-                ),
+                "enum": [
+                    "status",
+                    "list",
+                    "retire",
+                    "cancel",
+                    "open",
+                    "close",
+                    "reopen",
+                    "campaign_open",
+                    "campaign_status",
+                    "campaign_next_epoch",
+                    "campaign_pause",
+                    "campaign_resume",
+                    "backlog_add",
+                    "backlog_list",
+                ],
+                "description": "Swarm, campaign, or backlog action.",
             },
             "target": {
                 "type": ["string", "null"],
-                "description": "Teammate @name or 'all_settled' for 'retire'; omit or '*' on 'cancel' to stop the swarm.",
+                "description": "@name or 'all_settled' for 'retire'; '*' on 'cancel'.",
             },
             "targets": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Teammate @names for batch 'retire'.",
+                "description": "@names for batch 'retire'.",
             },
             "force": {
                 "type": "boolean",
-                "description": "Optional on 'close'/'cancel': force shutdown.",
+                "description": "Force 'close'/'cancel'.",
             },
             "domain": {
                 "type": "string",
                 "enum": ["auto", "software", "research", "planning", "design", "writing", "ops"],
-                "description": "Optional domain preset on 'open'.",
+                "description": "Domain preset on 'open'.",
             },
             "goal": {
                 "type": "string",
-                "description": "Goal statement on 'open'.",
+                "description": "Goal on 'open' or 'campaign_open'.",
             },
             "constraints": {
                 "type": "string",
-                "description": "Constraints or acceptance criteria on 'open'.",
+                "description": "Constraints on 'open'.",
             },
             "summary": {
                 "type": "string",
-                "description": "Verified summary on 'close' or reason on 'retire'/'reopen'.",
+                "description": "Summary on 'close' or reason on 'retire'/'reopen'.",
             },
             "attachments": _ATTACHMENTS_PROP,
             "parent_scope_id": {
                 "type": "string",
-                "description": "Parent swarm id for nested @lead sub-swarms.",
+                "description": "Parent swarm id for nested @lead.",
             },
             "parent_step_id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Optional parent task id for nested sub-swarm.",
+                "description": "Parent task id for nested sub-swarm.",
             },
             "scope_id": {
                 "type": "string",
-                "description": "Optional swarm id; defaults to current swarm.",
+                "description": "Target swarm id.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["bounded", "metric", "overnight"],
+                "description": "Campaign loop mode.",
+            },
+            "max_epochs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Max campaign epochs.",
+            },
+            "max_cost_usd": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Campaign USD budget cap.",
+            },
+            "target_metric": {
+                "type": "object",
+                "description": "Metric {name, op, value} for metric mode.",
+            },
+            "backlog_items": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Backlog items for campaign/backlog_add.",
             },
         },
         "required": ["action"],

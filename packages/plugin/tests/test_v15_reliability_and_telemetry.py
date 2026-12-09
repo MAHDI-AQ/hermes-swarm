@@ -797,7 +797,7 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
     monkeypatch.delenv("HERMES_SWARM_DB_PATH", raising=False)
     monkeypatch.chdir(tmp_path)
 
-    assert init.VERSION == "17.0.0" and bus.VERSION == "17.0.0"
+    assert init.VERSION == "18.0.0" and bus.VERSION == "18.0.0"
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
@@ -805,16 +805,16 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
     changelog_txt = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert 'version: "17.0.0"' in manifest_txt
-    assert 'version: "17.0.0"' in swarm_txt
-    assert 'version: "17.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "17.0.0" and "version: '17.0.0'" in desktop_js
+    assert 'version: "18.0.0"' in manifest_txt
+    assert 'version: "18.0.0"' in swarm_txt
+    assert 'version: "18.0.0"' in coop_txt
+    assert desktop_pkg["version"] == "18.0.0" and "version: '18.0.0'" in desktop_js
     assert "## [15.0.0]" in changelog_txt
 
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "17.0.0" and len(s_desc) == 58
-    assert c_fm.get("version") == "17.0.0" and len(c_desc) == 57
+    assert s_fm.get("version") == "18.0.0" and len(s_desc) == 58
+    assert c_fm.get("version") == "18.0.0" and len(c_desc) == 57
 
     ha_str = str(HERMES_AGENT_DIR) if HERMES_AGENT_DIR is not None else ""
     added = bool(ha_str and ha_str not in sys.path)

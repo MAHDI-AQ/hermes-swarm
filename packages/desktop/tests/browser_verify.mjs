@@ -2934,6 +2934,10 @@ try {
   await page.waitForSelector('.hsw-drawer .hsw-thinking-block')
   await page.waitForSelector('.hsw-drawer .hsw-tool-card-head', { timeout: 5000 })
   await page.waitForTimeout(160)
+  const initialPinnedBottom = await page.evaluate(() => {
+    const body = document.querySelector('.hsw-drawer .hsw-lane-body')
+    return body ? body.scrollHeight - body.scrollTop - body.clientHeight <= 28 : false
+  })
 
   // Expand patch tool card first so +3 lines badge AND inline red/green diff AND Run unit probe AND Thinking all fit cleanly on screen
   await page.locator('.hsw-drawer .hsw-tool-card-head', { hasText: /src\/auth\.py/i }).click()
@@ -2945,7 +2949,7 @@ try {
   await page.locator('.hsw-drawer .hsw-tool-card-head', { hasText: /src\/guard\.py/i }).click()
   await page.waitForTimeout(80)
 
-  const liveLaneCheck = await page.evaluate(() => {
+  const liveLaneCheck = await page.evaluate((pinnedAtStart) => {
     const body = document.querySelector('.hsw-drawer .hsw-lane-body')
     const drawerText = document.querySelector('.hsw-drawer')?.textContent || ''
     const dupMatches = drawerText.match(/desktop\/plugin\.js/g) || []
@@ -2955,7 +2959,7 @@ try {
     const diffAdd = document.querySelectorAll('.hsw-drawer .hsw-diff-block .hsw-diff-line.is-add').length
     const diffDel = document.querySelectorAll('.hsw-drawer .hsw-diff-block .hsw-diff-line.is-del').length
     const writeBadge = document.querySelector('.hsw-drawer .hsw-tool-badge.is-write')?.textContent?.trim() || ''
-    const pinnedBottom = body ? body.scrollHeight - body.scrollTop - body.clientHeight <= 28 : false
+    const pinnedBottom = pinnedAtStart
     const diffCards = [...document.querySelectorAll('.hsw-drawer .hsw-tool-card')].filter(card => {
       const txt = card.textContent || ''
       return (/src\/auth\.py/i.test(txt) || /src\/guard\.py/i.test(txt)) && Boolean(card.querySelector('.hsw-diff-block'))
@@ -2984,7 +2988,7 @@ try {
       diffCardCount: diffCards.length,
       redundantDiffArgsCount
     }
-  })
+  }, initialPinnedBottom)
   assertCheck(
     'v11 Live Session starts pinned at bottom with latest-100, puts completed recent_tools ABOVE active Thinking, dedups normToolSig & renders InlineDiff +3 lines (zero redundant Arguments JSON)',
     liveLaneCheck.pinnedBottom &&

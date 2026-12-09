@@ -1281,6 +1281,8 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
     if "overview" in changed:
         for k in (
             "overview",
+            "campaign",
+            "ui_prefs",
             "awaiting",
             "steps",
             "claims",
@@ -3184,6 +3186,256 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
 def say(payload: dict, request: Request = None, response: Response = None) -> dict[str, Any]:
     """Speak into the room as its root primary: strictly ``viewer == root_scope.owner_session``."""
     return _write_say(payload or {}, request=request, response=response)
+
+
+@router.get("/brief")
+def brief(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Read-only Morning Executive Brief JSON for the authenticated viewer's swarm/campaign."""
+    board = _board_state()
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
+    if err:
+        if mismatch and response is not None:
+            response.status_code = 403
+        return board.refused(err) if mismatch else board.no_room("")
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        conn = _open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    state_conn = None
+    try:
+        st, refused_flag = board.payload_for(
+            conn,
+            swarm_ref=ref,
+            viewer=eff_viewer,
+            scope_id=(scope_id or "").strip(),
+            viewer_aliases=aliases,
+        )
+        if refused_flag or not st.get("ok"):
+            return st
+        root_id = str((st.get("root_swarm") or {}).get("id") or "")
+        act_scope_id = str((st.get("active_scope") or {}).get("id") or root_id)
+
+        morning_digest = ""
+        try:
+            crow = conn.execute(
+                "SELECT morning_digest FROM campaigns WHERE root_swarm_id=? ORDER BY updated_ts DESC LIMIT 1",
+                (root_id,),
+            ).fetchone()
+            if crow is not None and crow[0]:
+                morning_digest = str(crow[0])[:16384]
+        except Exception:
+            pass
+        if not morning_digest:
+            try:
+                drow = conn.execute(
+                    "SELECT a.body FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id "
+                    "WHERE s.root_swarm_id=? AND lower(a.name)='morning_digest.md' ORDER BY a.id DESC LIMIT 1",
+                    (root_id,),
+                ).fetchone()
+                if drow is not None and drow[0]:
+                    morning_digest = str(drow[0])[:16384]
+            except Exception:
+                morning_digest = ""
+
+        if _state_db().exists():
+            try:
+                state_conn = _open_state()
+            except Exception:
+                state_conn = None
+        tele = _telemetry_for_conn(
+            conn,
+            state_conn,
+            board,
+            root_id=root_id,
+            eff_viewer=eff_viewer,
+            scope_id=(scope_id or "").strip(),
+        )
+        totals = tele.get("totals") if isinstance(tele, dict) else {}
+        ov = st.get("overview") or {}
+        return {
+            "ok": True,
+            "swarm_id": root_id,
+            "scope_id": act_scope_id,
+            "generated_at": board.now_iso(),
+            "campaign": st.get("campaign"),
+            "mission_phase": ov.get("mission_phase"),
+            "summary_progress": ov.get("summary_progress"),
+            "swarm_badges": ov.get("swarm_badges") or [],
+            "cache_hit_pct": ov.get("cache_hit_pct", (totals or {}).get("cache_hit_pct", 0.0)),
+            "cost_usd": float((totals or {}).get("cost_usd") or (ov.get("telemetry_summary") or {}).get("cost_usd") or 0.0),
+            "checks": ((st.get("blackboard") or {}).get("checks") or {}).get("summary") or {},
+            "files_counts": (st.get("files") or {}).get("counts") or {},
+            "awaiting": st.get("awaiting") or {},
+            "morning_digest": morning_digest,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"brief read failed: {exc}"}
+    finally:
+        if state_conn is not None:
+            try:
+                state_conn.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@router.post("/campaign/control")
+def campaign_control(payload: dict, request: Request = None, response: Response = None) -> dict[str, Any]:
+    """Pause, resume, or inject backlog into the root owner's campaign."""
+    body_in = payload or {}
+    eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(
+        request,
+        str(body_in.get("viewer") or ""),
+        str(body_in.get("stored_session") or ""),
+    )
+    if err:
+        if mismatch and response is not None:
+            response.status_code = 403
+        return {"ok": False, "error": err}
+    if not _rate_ok(eff_viewer):
+        return {"ok": False, "error": f"slow down: {SAY_PER_MINUTE} requests a minute"}
+
+    bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=str(body_in.get("swarm") or ""))
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        bus_mod = _bus_module()
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        conn = _open_bus_rw_path(bus_path)
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+
+    try:
+        board = _board_state()
+        root_id = board.resolve_room(conn, str(body_in.get("swarm") or ""), eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+        _, _, root_owner_aliases = _effective_root_owner(conn, board, root_id)
+        if not _viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
+            if response is not None:
+                response.status_code = 403
+            return {"ok": False, "error": "only the root room's primary owner_session may control campaigns"}
+
+        action = str(body_in.get("action") or "").strip().lower()
+        if action not in ("pause", "resume", "inject_backlog"):
+            return {"ok": False, "error": "action must be one of: pause, resume, inject_backlog"}
+
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "campaigns" not in tables:
+            return {"ok": False, "error": "campaigns table is unavailable in this bus"}
+
+        req_cid = str(body_in.get("campaign_id") or "").strip()
+        camp_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(campaigns)").fetchall()}
+        scope_rows = [str(r[0]) for r in conn.execute("SELECT scope_id FROM scopes WHERE root_swarm_id=?", (root_id,)).fetchall()]
+        if req_cid:
+            crow = conn.execute("SELECT * FROM campaigns WHERE campaign_id=? LIMIT 1", (req_cid,)).fetchone()
+            if crow is not None and str(dict(crow).get("scope_id") or root_id) not in scope_rows and str(dict(crow).get("root_swarm_id") or "") != root_id:
+                if response is not None:
+                    response.status_code = 403
+                return {"ok": False, "error": "campaign does not belong to this room"}
+        else:
+            s_marks = ",".join("?" * max(1, len(scope_rows)))
+            s_vals = tuple(scope_rows or [root_id])
+            order_c = "updated_ts" if "updated_ts" in camp_cols else "rowid"
+            crow = conn.execute(
+                f"SELECT * FROM campaigns WHERE scope_id IN ({s_marks}) ORDER BY {order_c} DESC LIMIT 1",
+                s_vals,
+            ).fetchone()
+        if crow is None:
+            return {"ok": False, "error": "campaign not found"}
+
+        cd = dict(crow)
+        cid = str(cd.get("campaign_id") or "")
+        now = time.time()
+
+        if action in ("pause", "resume"):
+            new_state = "paused" if action == "pause" else "active"
+            upd_fn = getattr(bus_mod, "campaign_update", None)
+            if callable(upd_fn):
+                upd_fn(conn, cid, state=new_state)
+            else:
+                set_sql = "state=?, updated_ts=?" if "updated_ts" in camp_cols else "state=?"
+                vals: tuple[Any, ...] = (new_state, now, cid) if "updated_ts" in camp_cols else (new_state, cid)
+                conn.execute(f"UPDATE campaigns SET {set_sql} WHERE campaign_id=?", vals)
+                conn.commit()
+            ld = _loop_driver()
+            sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+            if callable(sig_ev):
+                try:
+                    sig_ev()
+                except Exception:
+                    pass
+            _audit({"action": f"campaign_{action}", "room": root_id, "campaign_id": cid, "viewer": eff_viewer})
+            return {"ok": True, "action": action, "campaign_id": cid, "state": new_state}
+
+        # inject_backlog
+        if "backlog_items" not in tables:
+            return {"ok": False, "error": "backlog_items table is unavailable in this bus"}
+        title = str(body_in.get("title") or body_in.get("objective") or body_in.get("body") or "").strip()[:240]
+        if not title:
+            return {"ok": False, "error": "title or body is required for inject_backlog"}
+        priority = int(body_in.get("priority") or 1)
+        add_fn = getattr(bus_mod, "backlog_add", None)
+        if callable(add_fn):
+            added = add_fn(conn, cid, title=title, priority=priority, source="user")
+            item_id = added.get("item_id") or added.get("id") if isinstance(added, dict) else added
+        else:
+            b_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(backlog_items)").fetchall()}
+            col_names = ["campaign_id", "title", "status"]
+            col_vals: list[Any] = [cid, title, "pending"]
+            if "priority" in b_cols:
+                col_names.append("priority")
+                col_vals.append(priority)
+            if "source" in b_cols:
+                col_names.append("source")
+                col_vals.append("user")
+            if "created_ts" in b_cols:
+                col_names.append("created_ts")
+                col_vals.append(now)
+            if "updated_ts" in b_cols:
+                col_names.append("updated_ts")
+                col_vals.append(now)
+            ph_b = ",".join("?" * len(col_names))
+            cur = conn.execute(
+                f"INSERT INTO backlog_items({','.join(col_names)}) VALUES ({ph_b})",
+                tuple(col_vals),
+            )
+            conn.commit()
+            item_id = cur.lastrowid
+        ld = _loop_driver()
+        sig_ev = getattr(ld, "signal_board_event", None) if ld is not None else None
+        if callable(sig_ev):
+            try:
+                sig_ev()
+            except Exception:
+                pass
+        _audit({"action": "campaign_inject_backlog", "room": root_id, "campaign_id": cid, "item_id": item_id, "viewer": eff_viewer})
+        return {"ok": True, "action": "inject_backlog", "campaign_id": cid, "item_id": item_id, "title": title}
+    except Exception as exc:
+        return {"ok": False, "error": f"campaign control failed: {exc}"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 _TRANSCRIPT_FIELDS = (
