@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "20.0.0"
+VERSION = "21.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -5606,6 +5606,12 @@ def _entry_is_scratch_confined(
             if not _is_target_in_dirs(rt, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd, allow_safe_tmp=True):
                 return False
             saw_target = True
+        for cd_m in re.finditer(r"(?:^|\s)(?:-o\s+)?cache_dir=([^\s'\"`;&|)>]+|'[^']+'|\"[^\"]+\")", cand, re.IGNORECASE):
+            cdir_raw = cd_m.group(1).strip("'\"")
+            cdir = _expand_shell_target(cdir_raw, var_map, scratch_dir=scratch_dir)
+            if not _is_target_in_dirs(cdir, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd, allow_safe_tmp=True):
+                return False
+            saw_target = True
         if _NODE_INLINE_RE.search(skel):
             js_chunks = (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"])
             js_blob = "\n".join(js_chunks)
@@ -5651,7 +5657,8 @@ def _entry_is_scratch_confined(
                 idx += 1
             if idx >= len(toks):
                 return False
-            verb = toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            verb_raw = toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            verb = re.sub(r"\.(?:exe|cmd|bat)$", "", verb_raw)
             if verb in _SCRATCH_READONLY_RUNNER_VERBS:
                 if verb in ("python", "python3", "py") and _PYTHON_INLINE_RE.search(seg_skel):
                     continue
@@ -8872,12 +8879,24 @@ def _on_pre_tool_call(
                         wt_dirs = _realpath_variants(Path(_from_msys_drive_path(wt_raw)))
                         allowed_wt_dirs = [*wt_dirs, *own_scratch_dirs]
                         if not targets:
-                            return _block_pre_tool_call(
-                                session_id,
-                                coords,
-                                wn,
-                                f"[swarm] Worker is worktree-isolated ({wt_raw!r}); could not verify target path for `{wn}`.",
+                            cwd_to_check = eff_cwd or base_cwd
+                            cwd_in_wt = bool(
+                                e["is_shell"]
+                                and not e["is_exec"]
+                                and cwd_to_check
+                                and any(
+                                    cv == d or cv.is_relative_to(d)
+                                    for cv in _realpath_variants(Path(_from_msys_drive_path(cwd_to_check)))
+                                    for d in allowed_wt_dirs
+                                )
                             )
+                            if not cwd_in_wt:
+                                return _block_pre_tool_call(
+                                    session_id,
+                                    coords,
+                                    wn,
+                                    f"[swarm] Worker is worktree-isolated ({wt_raw!r}); could not verify target path for `{wn}`.",
+                                )
                         for target in targets:
                             if not _is_target_in_dirs(target, allowed_wt_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=cd_target):
                                 return _block_pre_tool_call(

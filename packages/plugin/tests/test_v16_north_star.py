@@ -676,7 +676,7 @@ def test_v16_board_state_caps_work_packet_and_skill_lockstep(v16_env):
     assert "hive_inbox(wait=" not in coop_txt
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "20.0.0" and len(s_desc) <= 58
-    assert c_fm.get("version") == "20.0.0" and len(c_desc) <= 58
-    assert init.VERSION == "20.0.0" and bus.VERSION == "20.0.0"
-    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == "20.0.0"
+    assert s_fm.get("version") == "21.0.0" and len(s_desc) <= 58
+    assert c_fm.get("version") == "21.0.0" and len(c_desc) <= 58
+    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == "21.0.0"

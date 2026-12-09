@@ -151,7 +151,7 @@ def get_ctx() -> Any:
 
 
 _PROBE_CMD_RE = re.compile(
-    r"(?:^|[;&|\s])(?:diff\s+-u|git\s+diff\b|curl\s+|node\s+-e\b|node\s+--(?:check|test)\b|python3?\s+-c\b|python3?\s+-m\s+py_compile\b|pytest\b)",
+    r"(?:^|[;&|\s])(?:diff\s+-u|git\s+diff\b|curl\s+|node\s+-e\b|node\s+--(?:check|test)\b|python3?\s+-c\b|python3?\s+-m\s+py_compile\b|pytest\b|npx\s+playwright\b|wc\b|jq\b|csv(?:kit|look|stat)?\b|linkcheck\b|lynx\b)",
     re.IGNORECASE,
 )
 
@@ -281,6 +281,14 @@ def _infer_domain_profile(
     if dom in _VALID_DOMAINS:
         return dom
     blob = f"{goal} {constraints} {acceptance}".lower()
+    if any(
+        k in blob
+        for k in (
+            "pytest", "npm ", "server", "api", "endpoint", "repo", "typescript", "python",
+            "react", "bug", "refactor", "simulator", "frontend", "backend", "e2e", "unit test",
+        )
+    ):
+        return "software"
     for cand, kws in (
         ("research", ("research", "literature", "survey", "citations", "compare sources", "fact-check", "competitive intel", "benchmark", "dataset", "analytics")),
         ("planning", ("roadmap", "milestone", "strategy", "project plan", "timeline", "risk matrix", "prd", "gtm", "pricing")),
@@ -290,8 +298,6 @@ def _infer_domain_profile(
     ):
         if any(k in blob for k in kws):
             return cand
-    if any(k in blob for k in ("pytest", "npm ", "server", "api", "endpoint", "repo", "typescript", "python", "react", "bug", "refactor")):
-        return "software"
     if ctx is not None and hasattr(ctx, "session_cwd"):
         with contextlib.suppress(Exception):
             cwd = str(ctx.session_cwd() or "").strip()
@@ -2650,6 +2656,16 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 (scope_id, step_id, attempt_cur),
             ).fetchall()
             needs_ev_check = bool(ev_rows or need_cmd or (step_prof.requires_evidence_by_default and files_changed))
+            if needs_ev_check and step_prof.name in ("briefer", "synthesizer", "documenter", "researcher", "auditor"):
+                if stored_atts or evidence_refs:
+                    needs_ev_check = False
+                else:
+                    art_ok = conn.execute(
+                        "SELECT 1 FROM artifacts WHERE scope_id = ? AND step_id = ? AND type != 'evidence' LIMIT 1",
+                        (scope_id, step_id),
+                    ).fetchone()
+                    if art_ok is not None:
+                        needs_ev_check = False
             if needs_ev_check:
                 has_valid_ev = False
                 for er in ev_rows:
@@ -2757,12 +2773,24 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                         _bus.claim_release_all(conn, scope_id, sid_rel)
 
         merge_q_res: dict[str, Any] | None = None
+        handback_files: list[dict[str, Any]] = []
         if status_norm == "done":
             wt_member = _bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
             wt_path = str((wt_member or {}).get("worktree_path") or step_pkt.get("worktree_path") or "").strip()
             wt_branch = str(step_pkt.get("branch_name") or "").strip()
+            proj_root_wt = str(step_pkt.get("project_root") or _scope_project_root(conn, scope_id) or "").strip()
+            if wt_path and hasattr(_driver, "collect_worktree_handback_files"):
+                with contextlib.suppress(Exception):
+                    handback_files = _driver.collect_worktree_handback_files(
+                        conn,
+                        scope_id,
+                        step_id,
+                        str(step.get("lane_key") or step.get("name") or caller_lbl or f"step-{step_id}"),
+                        wt_path,
+                        float(step.get("started_ts") or 0.0),
+                        project_root=proj_root_wt,
+                    )
             if wt_path and wt_branch and hasattr(_driver, "enqueue_and_rebase_worktree"):
-                proj_root_wt = str(step_pkt.get("project_root") or _scope_project_root(conn, scope_id) or "").strip()
                 if proj_root_wt:
                     try:
                         merge_q_res = _driver.enqueue_and_rebase_worktree(
@@ -2798,6 +2826,7 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             status=final_status,
             **({"note": coerced_pass_note} if coerced_pass_note else {}),
             **({"attachments": stored_atts} if stored_atts else {}),
+            **({"handback_files": handback_files} if handback_files else {}),
             **({"merge_queue": merge_q_res} if merge_q_res else {}),
             **({"conflict": True, "conflict_files": list(merge_q_res.get("conflict_files") or [])} if (merge_q_res and merge_q_res.get("conflict")) else {}),
             next="End your turn now to wait for review or follow-up updates.",
@@ -4530,6 +4559,27 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
             fk_d = {k: v for k, v in fk_res.items() if k not in ("action", "source_scope_id")} if isinstance(fk_res, dict) else {"result": fk_res}
             return _ok(action="fork", source_scope_id=scope_id, from_seq=from_seq, **fk_d)
 
+        if action == "integrate":
+            scope_row = _bus.scope_get(conn, scope_id) or {}
+            canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+            if session_id:
+                cm = _bus.member_row(conn, scope_id, canon_caller)
+                c_role = str((cm or {}).get("role_profile") or "").strip().lower()
+                is_auth = bool(
+                    canon_caller == str(scope_row.get("owner_session") or "")
+                    or session_id == str(scope_row.get("owner_session") or "")
+                    or _driver.is_coordinator_role(c_role)
+                )
+                if not is_auth:
+                    return _fail("only the scope owner or coordinator may integrate worktrees", error_code="unauthorized")
+            int_fn = getattr(_driver, "integrate_scope_worktrees", None)
+            if not callable(int_fn):
+                return _fail("integrate_scope_worktrees unavailable")
+            int_res = int_fn(conn, scope_id, bus_root=_bus_root_for_conn(conn), project_root=_scope_project_root(conn, scope_id))
+            _driver.signal_board_event()
+            int_d = {k: v for k, v in int_res.items() if k not in ("action", "scope_id")} if isinstance(int_res, dict) else {"result": int_res}
+            return _ok(action="integrate", scope_id=scope_id, **int_d)
+
         if action in ("retire", "cancel"):
             raw_target = _text(args.get("target") or args.get("member"), "target").strip()
             raw_targets = _str_list(args.get("targets"))
@@ -4793,6 +4843,13 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     }
                     for m in reversed(msgs)
                 ]
+            cp_sum_fn = getattr(_bus, "campaign_pending_summary", None)
+            if callable(cp_sum_fn):
+                with contextlib.suppress(Exception):
+                    cp_sum = cp_sum_fn(conn, scope_id)
+                    if isinstance(cp_sum, dict) and int(cp_sum.get("pending_backlog_count") or 0) > 0:
+                        payload["campaign_pending_backlog"] = cp_sum
+                        payload["next_action"] = str(cp_sum.get("next_action") or "hive_scope(action='campaign_next_epoch')")
             return _ok(**payload)
 
         if action == "close":
@@ -4972,8 +5029,11 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     return json.dumps({**res, "scope_id": scope_id})
             for closed_sid in [*descendants, scope_id]:
                 _cleanup_scope_headless_tabs(closed_sid)
+                wt_proj = _scope_project_root(conn, closed_sid)
+                if wt_proj and hasattr(_driver, "integrate_scope_worktrees"):
+                    with contextlib.suppress(Exception):
+                        _driver.integrate_scope_worktrees(conn, closed_sid, bus_root=_bus_root_for_conn(conn), project_root=wt_proj)
                 if hasattr(_driver, "cleanup_scope_worktrees"):
-                    wt_proj = _scope_project_root(conn, closed_sid)
                     if wt_proj:
                         with contextlib.suppress(Exception):
                             _driver.cleanup_scope_worktrees(wt_proj, _bus_root_for_conn(conn), closed_sid)
@@ -6124,7 +6184,10 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     )
         wt_info: dict[str, Any] = {}
         if created_here and eff.can_write and not _driver.is_coordinator_role(profile.name):
-            iso_mode = _text(args.get("isolation_mode"), "isolation_mode", limit=32).strip().lower()
+            raw_iso = _text(args.get("isolation_mode"), "isolation_mode", limit=32).strip().lower()
+            iso_mode = raw_iso
+            if not iso_mode and profile.name in ("ops", "devops", "verifier", "auditor"):
+                iso_mode = "shared_claims"
             if not iso_mode and ctx is not None and hasattr(ctx, "get_config"):
                 with contextlib.suppress(Exception):
                     iso_mode = str(ctx.get_config("swarm_isolation_mode") or ctx.get_config("isolation_mode") or "").strip().lower()
