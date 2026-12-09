@@ -1761,16 +1761,15 @@ check('v12 Strip diff/edit/write payload keys prevents duplicate raw JSON Argume
   source.includes('compactArgs: stripDiffArgKeys(parsedArgs)')
 )
 
-check('v12 Enlarged +35-40% workstation avatar sizes rendered across TeamCard, MemberCard, LaneDetail, BoardCard & Graph',
-  expandedOverview.includes('width:46px;height:46px') &&
-  membersHtml.includes('width:46px;height:46px') &&
-  v10MembersHtml.includes('width:38px;height:38px') &&
-  drawerActive.includes('width:58px;height:58px') &&
-  boardHtml.includes('width:34px;height:34px') &&
+check('v17 Native 64/48/32 crisp pixel-art workstation avatar sizes rendered across TeamCard, MemberCard, LaneDetail, BoardCard & Graph',
+  expandedOverview.includes('width:64px;height:64px') &&
+  membersHtml.includes('width:64px;height:64px') &&
+  v10MembersHtml.includes('width:48px;height:48px') &&
+  drawerActive.includes('width:64px;height:64px') &&
+  boardHtml.includes('width:32px;height:32px') &&
   graphHtml.includes('width:48px;height:48px') &&
-  graphHtml.includes('width:34px;height:34px') &&
-  mentionsHtml.includes('width:30px;height:30px') &&
-  mentionsHtml.includes('width:26px;height:26px')
+  graphHtml.includes('width:32px;height:32px') &&
+  mentionsHtml.includes('width:32px;height:32px')
 )
 
 const v12State = {
@@ -2095,6 +2094,50 @@ check('v15 parked @coordinator Monitoring pill (is-warn, never Standby) & MIN_H=
     veils: (v15MonMembersHtml.match(/hsw-standby-veil/g) || []).length,
     panelStyle: /class="hsw-panel"[^>]*style="[^"]+"/.exec(v15MinHeightHtml)?.[0] || ''
   })
+)
+
+const v17DenseMembers = Array.from({ length: 28 }, (_, i) => ({
+  session: `rt-v17-m-${i}`,
+  scope_id: 'local-abc',
+  name: i === 0 ? 'lead-core' : `worker-${i}`,
+  role: i === 0 ? 'lead' : 'coder',
+  role_profile: i === 0 ? 'lead' : 'coder',
+  avatar_role: i === 0 ? 'lead' : 'coder',
+  pod_label: i < 14 ? 'Core Pod' : 'UI Pod',
+  is_lead: i === 0,
+  state: i < 4 ? 'active' : 'waiting',
+  display_state: i < 4 ? 'working' : 'standby',
+  activity_kind: i < 4 ? 'writing' : 'standby',
+  parked: i >= 4,
+  waiting_on_workers: [],
+  live_stream: null,
+  live_activity: null,
+  badges: [],
+  telemetry: { tool_calls: i + 1, tokens: 500 }
+}))
+const v17MatrixState = {
+  ...v15ZeroState,
+  members: v17DenseMembers,
+  overview: { ...v15ZeroState.overview, team_preview: v17DenseMembers.slice(0, 6) }
+}
+const prevQh17 = queryHandler
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+  if (queryKey[1] === 'lane') return { data: v11LaneTranscript, isError: false }
+  return { data: v17MatrixState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, height: {}, scopeId: {}, openSteps: {} }
+const v17MatrixHtml = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = prevQh17
+check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, density toggle, per-pane modal keys, 17.0.0)',
+  v17MatrixHtml.includes('data-density-toggle="1"') &&
+  v17MatrixHtml.includes('Core Pod') &&
+  v17MatrixHtml.includes('UI Pod') &&
+  v17MatrixHtml.includes('width:32px;height:32px') &&
+  source.includes('getLightboxFor') &&
+  source.includes('getMascotInspectorFor') &&
+  source.includes('MASCOT_DWELL_MS') &&
+  source.includes("version: '17.0.0'")
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

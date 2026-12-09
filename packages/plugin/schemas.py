@@ -9,6 +9,7 @@ TOOLSET_MANAGE = "swarm-manage"
 _ATTACHMENT_ITEMS = {
     "anyOf": [
         {"type": "string"},
+        {"type": "integer", "minimum": 1},
         {
             "type": "object",
             "properties": {
@@ -503,9 +504,9 @@ HIVE_SCOPE = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["status", "retire", "cancel", "open", "close", "reopen"],
+                "enum": ["status", "list", "retire", "cancel", "open", "close", "reopen"],
                 "description": (
-                    "status; retire/cancel -> target/targets; open -> goal (parent_scope_id for sub-swarms); "
+                    "status (or list); retire/cancel -> target/targets; open -> goal (parent_scope_id for sub-swarms); "
                     "close -> summary; reopen -> closed root."
                 ),
             },

@@ -71,7 +71,7 @@ from . import schemas as _schemas
 from . import tools as _tools
 
 PLUGIN_NAME = "hermes-swarm"
-VERSION = "16.0.0"
+VERSION = "17.0.0"
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")
@@ -532,6 +532,23 @@ _CLAIMS_ENFORCE_OVERRIDE: str | None = None
 _MODEL_TIERS: dict[str, dict[str, Any]] = {}
 _ACTIVATION_MODES = frozenset({"dynamic", "explicit", "slash_only"})
 _ACTIVATION_MODE: str = "dynamic"
+_DEFAULT_TOPOLOGIES = frozenset({"auto", "minimal", "managed", "triad"})
+_QA_GATE_MODES = frozenset({"strict", "advisory"})
+_MASCOT_MOTIONS = frozenset({"off", "reduced", "full"})
+_MEMBERS_DENSITIES = frozenset({"compact", "expanded"})
+_RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
+    "max_concurrent_children": 8,
+    "tree_cap": 32,
+    "default_topology": "auto",
+    "qa_gate_mode": "strict",
+    "require_visual_qa": True,
+    "mascot_motion": "reduced",
+    "default_members_density": "compact",
+    "collapse_completed_threshold": 12,
+}
+_RUNTIME_CONFIG: dict[str, Any] = dict(_RUNTIME_CONFIG_DEFAULTS)
+_CONFIG_LAST_REFRESH_TS: float = 0.0
+_CONFIG_YAML_MTIME: float | None = None
 
 _REARM_LOCK = threading.Lock()
 _REARM: dict[str, tuple[float, str]] = {}
@@ -695,6 +712,14 @@ def _get_activation_mode() -> str:
     with _CONFIG_LOCK:
         mode = str(_ACTIVATION_MODE or "dynamic").strip().lower()
     return mode if mode in _ACTIVATION_MODES else "dynamic"
+
+
+def get_runtime_config(*, refresh: bool = False) -> dict[str, Any]:
+    """Return a copy of the active v17 plugin runtime settings (optionally refreshing lazily)."""
+    if refresh:
+        _maybe_refresh_config(force=True)
+    with _CONFIG_LOCK:
+        return dict(_RUNTIME_CONFIG)
 
 
 def _is_slash_or_skill_segment(segment: str) -> bool:
@@ -3037,6 +3062,8 @@ def _is_mutating_terminal_text(cmd: str) -> bool:
     if analyzed["has_redirect"]:
         return True
     skel = analyzed["skeleton"]
+    if _SCRATCH_PKG_INSTALL_RE.search(cmd) or _SCRATCH_PKG_INSTALL_RE.search(skel):
+        return True
     if any(pat.search(skel) for pat in _MUTATING_SHELL_PATTERNS):
         return True
     inline_chunks = [*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]]
@@ -4926,6 +4953,40 @@ def _guarded_storage_roots() -> tuple[tuple[Path, ...], tuple[Path, ...], bool, 
 
 _PROTECTED_HH_SUBDIRS: tuple[str, ...] = ("tools",)
 _SCRATCH_SAFE_VERBS = frozenset({"mkdir", "rmdir", "touch", "rm", "del", "erase", "mv", "cp", "tee"})
+_SCRATCH_READONLY_RUNNER_VERBS = frozenset(
+    {
+        "python",
+        "python3",
+        "py",
+        "pytest",
+        "node",
+        "npx",
+        "playwright",
+        "echo",
+        "printf",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "rg",
+        "ls",
+        "dir",
+        "pwd",
+        "which",
+        "where",
+        "env",
+        "true",
+        "false",
+    }
+)
+_SCRATCH_PKG_INSTALL_RE = re.compile(
+    r"(?:^|\s)(?:pip\d*\s+install|uv\s+pip\s+install|npm\s+(?:install|i|ci|publish)|yarn\s+add|pnpm\s+add)\b",
+    re.IGNORECASE,
+)
+_JS_WRITE_TARGET_RE = re.compile(
+    r"(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\s*\(\s*['\"`]([^'\"`]+)['\"`]|"
+    r"(?:path)\s*:\s*['\"`]([^'\"`]+)['\"`]"
+)
 _DISALLOWED_SCRATCH_SHELL_RE = re.compile(
     r"(?:^|[\s;|&(])(?:sed\s+(?:-\S+\s+)*-i|(?:perl|ruby|awk)\s+-i|"
     r"git\s+(?:apply|checkout|reset|clean|restore|merge|rebase|cherry-pick|commit|rm|mv)|"
@@ -5128,6 +5189,10 @@ def _swarm_storage_access_block_reason(
         cmd = _terminal_command(shell_args)
         decoded_ps = _decode_ps_encoded_commands(cmd)
         raw_cands.extend(_extract_shell_raw_candidates(cmd, shell_args, hh, decoded_ps=decoded_ps))
+        for jt_m in _JS_WRITE_TARGET_RE.finditer("\n".join([cmd, *decoded_ps])):
+            jt = jt_m.group(1) or jt_m.group(2)
+            if jt:
+                raw_cands.append(jt)
         extra_sub = _expand_shell_inline_vars("\n".join([cmd, *decoded_ps]))
         norm_cmd = (cmd + "\n" + "\n".join(decoded_ps) + "\n" + extra_sub).replace("\\", "/").lower()
     else:
@@ -5245,6 +5310,58 @@ def _swarm_storage_access_block_reason(
     is_mut = is_write_tool or is_exec_code or (is_shell and _is_mutating_terminal(shell_args))
     own_scratch_dirs = _session_scratch_dirs_for_coords(coords, session_id=session_id) if coords else []
 
+    # Compute resolved mutation targets so read-only blob access inside mutating heredocs/scripts is allowed
+    mut_rps: list[Path] = []
+    mut_unresolved = False
+    if is_mut:
+        raw_mut_targets: list[str] = []
+        if is_write_tool:
+            raw_mut_targets = _write_targets(eff_tool, eff_args)
+        elif is_exec_code:
+            _, raw_mut_targets, mut_unresolved = _inspect_execute_code_detail(_terminal_command(eff_args))
+        elif is_shell:
+            scratch_hint = str(own_scratch_dirs[0]) if own_scratch_dirs else ""
+            raw_mut_targets = _mut_target_paths(
+                eff_tool,
+                shell_args,
+                is_write_tool=False,
+                is_exec_code=False,
+                scratch_dir=scratch_hint,
+            )
+            for cand in _shell_candidate_texts(norm_cmd):
+                c_ana = _analyze_shell(cand)
+                c_skel = c_ana["skeleton"]
+                if _PYTHON_INLINE_RE.search(c_skel):
+                    for chunk in (*c_ana["quoted_literals"], *c_ana["heredoc_bodies"]):
+                        sub_mut, _, sub_unres = _inspect_execute_code_detail(chunk)
+                        if sub_mut and sub_unres:
+                            mut_unresolved = True
+                if _NODE_INLINE_RE.search(c_skel):
+                    js_chunks_str = "\n".join((*c_ana["quoted_literals"], *c_ana["heredoc_bodies"]))
+                    js_blob = js_chunks_str.lower()
+                    js_targets = [
+                        m.group(1) or m.group(2)
+                        for m in _JS_WRITE_TARGET_RE.finditer(js_chunks_str)
+                        if (m.group(1) or m.group(2))
+                    ]
+                    if js_targets:
+                        raw_mut_targets.extend(js_targets)
+                    elif any(ind in js_blob for ind in _JS_MUTATION_INDICATORS) and not raw_mut_targets:
+                        mut_unresolved = True
+        base_cwd = _session_or_process_cwd(eff_args)
+        for mt in raw_mut_targets:
+            m_clean = _from_msys_drive_path(_expand_home_and_env(_normalize_uri_or_path_str(mt), _hermes_home_dir()))
+            if not m_clean:
+                continue
+            mp = Path(m_clean)
+            if mp.is_absolute():
+                mut_rps.extend(_realpath_variants(mp))
+            elif base_cwd:
+                try:
+                    mut_rps.extend(_realpath_variants(Path(_from_msys_drive_path(base_cwd)) / mp))
+                except Exception:
+                    pass
+
     if touched_protected_hh_mut:
         non_scratch_hh_mut = False
         for _, rp in real_resolved_targets:
@@ -5294,26 +5411,33 @@ def _swarm_storage_access_block_reason(
         allowed_blobs = _vault_dirs_for_coords(coords, session_id=session_id)
         in_own_blob = any(rp == d or rp.is_relative_to(d) for d in allowed_blobs)
         in_own_scratch = any(rp == d or rp.is_relative_to(d) for d in own_scratch_dirs)
-        if is_mut:
+        is_rp_mut = is_mut and (
+            mut_unresolved
+            or not mut_rps
+            or any(rp == mrp or rp.is_relative_to(mrp) or mrp.is_relative_to(rp) for mrp in mut_rps)
+        )
+        if is_rp_mut:
             if not in_own_scratch:
                 return "[swarm] Modifying internal swarm-bus, blob, or other sessions' scratch paths is blocked."
         else:
-            if eff_tool in ("execute_code",) or not (in_own_blob or in_own_scratch):
+            if (eff_tool in ("execute_code",) and mut_unresolved) or not (in_own_blob or in_own_scratch):
                 return "[swarm] Reading internal swarm-bus, other sessions' blobs, or other sessions' scratch directories is blocked."
 
     if has_store_hint and not touched_guarded and combined_check:
         raw_lows = {rc.replace("\\", "/").lower() for rc in raw_cands}
-        if any(
+        owns_scratch_ref = bool(own_scratch_dirs and _cmd_mentions_own_scratch(combined_check, own_scratch_dirs))
+        has_explicit_bus_store = any(
             tok in combined_check
-            for tok in ("plugin-data/swarm-bus", "swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db")
-        ):
+            for tok in ("swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db")
+        )
+        if has_explicit_bus_store or ("plugin-data/swarm-bus" in combined_check and not owns_scratch_ref):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
-        if ("swarm-bus" in raw_lows or "swarm_bus" in raw_lows or "session_lineage" in raw_lows) and any(
+        if ("swarm-bus" in raw_lows or "swarm_bus" in raw_lows or "session_lineage" in raw_lows) and not owns_scratch_ref and any(
             ind in combined_check for ind in ("plugin-data", "sessions", "blobs", "sqlite", "listdir", "iterdir", "glob", "iglob", "rglob", "walk", "open(", "joinpath", "join-path", "scandir", "swarm")
         ):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
         if "cache/scratch" in combined_check or ("cache" in raw_lows and "scratch" in raw_lows and any(ind in combined_check for ind in ("join", "listdir", "glob", "walk", "open("))):
-            if not own_scratch_dirs or not _cmd_mentions_own_scratch(combined_check, own_scratch_dirs):
+            if not owns_scratch_ref:
                 return "[swarm] Access to other sessions' scratch storage is blocked."
     return None
 
@@ -5341,6 +5465,18 @@ def _caller_own_scratch_dirs(
     return dirs
 
 
+def _is_safe_tmp_target(clean_path: str) -> bool:
+    norm = str(clean_path or "").replace("\\", "/").strip()
+    low = norm.lower()
+    if not low.startswith("/tmp/"):
+        return False
+    if ".." in low or any(tok in low for tok in ("hermes", "swarm_bus", "swarm-bus", "session_lineage")):
+        return False
+    if low.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")):
+        return False
+    return True
+
+
 def _is_target_in_dirs(
     target: str,
     dirs: list[Path] | tuple[Path, ...],
@@ -5348,18 +5484,25 @@ def _is_target_in_dirs(
     base_cwd: str = "",
     project_root: str = "",
     target_cwd: str = "",
+    allow_safe_tmp: bool = False,
 ) -> bool:
     if not dirs:
         return False
     clean = _from_msys_drive_path(_expand_home_and_env(_normalize_uri_or_path_str(target), _hermes_home_dir()))
     if not clean or any(ch in clean for ch in "*?[") or _is_bus_db_write_targets([clean]):
         return False
+    if allow_safe_tmp and _is_safe_tmp_target(clean):
+        return True
     p = Path(clean)
     variants: list[Path] = []
     if p.is_absolute():
         variants.extend(_realpath_variants(p))
     else:
-        for anchor in dict.fromkeys(a for a in (target_cwd, base_cwd, project_root) if str(a or "").strip()):
+        try:
+            proc_cwd = os.getcwd()
+        except Exception:
+            proc_cwd = ""
+        for anchor in dict.fromkeys(a for a in (target_cwd, base_cwd, project_root, proc_cwd) if str(a or "").strip()):
             anc = _from_msys_drive_path(str(anchor).strip())
             try:
                 variants.extend(_realpath_variants(Path(anc) / p))
@@ -5412,24 +5555,42 @@ def _entry_is_scratch_confined(
         var_map = _extract_shell_vars(cand)
         analyzed = _analyze_shell(cand)
         skel = analyzed["skeleton"]
-        if _NODE_INLINE_RE.search(skel) or _DISALLOWED_SCRATCH_SHELL_RE.search(skel):
+        if _DISALLOWED_SCRATCH_SHELL_RE.search(skel) or _SCRATCH_PKG_INSTALL_RE.search(cand):
             return False
         redir_targets = [_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in analyzed["targets"]]
         for rt in redir_targets:
-            if not _is_target_in_dirs(rt, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd):
+            if not _is_target_in_dirs(rt, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd, allow_safe_tmp=True):
                 return False
             saw_target = True
+        if _NODE_INLINE_RE.search(skel):
+            js_chunks = (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"])
+            js_blob = "\n".join(js_chunks)
+            if any(ind in js_blob.lower() for ind in _JS_MUTATION_INDICATORS):
+                js_targets = [m.group(1) or m.group(2) for m in _JS_WRITE_TARGET_RE.finditer(js_blob) if (m.group(1) or m.group(2))]
+                if not js_targets:
+                    return False
+                for jt in js_targets:
+                    exp_jt = _expand_shell_target(jt, var_map, scratch_dir=scratch_dir)
+                    if not _is_target_in_dirs(exp_jt, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd, allow_safe_tmp=True):
+                        return False
+                    saw_target = True
+            else:
+                saw_target = True
         if _PYTHON_INLINE_RE.search(skel):
+            py_mutated = False
             for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
                 sub_mut, sub_targets, sub_unres = _inspect_execute_code_detail(chunk)
                 if sub_mut:
+                    py_mutated = True
                     if sub_unres or not sub_targets:
                         return False
                     for st in sub_targets:
                         exp_st = _expand_shell_target(st, var_map, scratch_dir=scratch_dir)
-                        if not _is_target_in_dirs(exp_st, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd):
+                        if not _is_target_in_dirs(exp_st, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd, allow_safe_tmp=True):
                             return False
                         saw_target = True
+            if not py_mutated and (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                saw_target = True
         for seg in re.split(r"(?:&&|\|\||[;|\r\n]+)", cand):
             seg_clean = seg.strip()
             if not seg_clean:
@@ -5447,6 +5608,12 @@ def _entry_is_scratch_confined(
             if idx >= len(toks):
                 return False
             verb = toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if verb in _SCRATCH_READONLY_RUNNER_VERBS:
+                if verb in ("python", "python3", "py") and _PYTHON_INLINE_RE.search(seg_skel):
+                    continue
+                if verb == "node" and _NODE_INLINE_RE.search(seg_skel):
+                    continue
+                continue
             if verb not in _SCRATCH_SAFE_VERBS:
                 return False
             path_args = [
@@ -5457,7 +5624,7 @@ def _entry_is_scratch_confined(
             if not path_args:
                 return False
             for pa in path_args:
-                if not _is_target_in_dirs(pa, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd):
+                if not _is_target_in_dirs(pa, own_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=target_cwd, allow_safe_tmp=True):
                     return False
                 saw_target = True
     return saw_target
@@ -7994,6 +8161,8 @@ def _on_pre_tool_call(
             if w_name in ("hive_scope", "hive_spawn"):
                 act = str(w_args.get("action") or "").strip().lower()
                 if (w_name == "hive_scope" and act == "open") or w_name == "hive_spawn":
+                    if w_name == "hive_scope" and act == "open":
+                        _maybe_refresh_config(force=True)
                     allowed, reason = is_swarm_opt_in_allowed(session_id, w_args)
                     if not allowed:
                         return _block_pre_tool_call(session_id, coords, w_name, reason)
@@ -9286,6 +9455,7 @@ def _on_pre_llm_call(
     """KV-cache safe turn-start hook: stale notice veto, root-owner rebind + wake replay, merged rearm/steer (0 DB writes on normal turns)."""
     if not session_id:
         return None
+    _maybe_refresh_config()
     try:
         rearmed = _rearm_take(session_id)
         role_hint = _role_hint_take(session_id)
@@ -10602,55 +10772,176 @@ def _make_swarm_handler(ctx: Any):
 # ── Configuration & register(ctx) ────────────────────────────────────────────
 
 
+def _read_yaml_plugin_overrides() -> dict[str, Any]:
+    """Read optional plugins.hermes-swarm(.config) overrides from HERMES_HOME/config.yaml without PyYAML."""
+    cfg_path = _hermes_home_dir() / "config.yaml"
+    try:
+        if not cfg_path.is_file():
+            return {}
+        raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return {}
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(raw) or {}
+    except Exception:
+        return {}
+    if not isinstance(data, Mapping):
+        return {}
+    plugins = data.get("plugins")
+    if isinstance(plugins, Mapping):
+        entry = plugins.get("hermes-swarm")
+        if isinstance(entry, Mapping):
+            sub = entry.get("config")
+            if isinstance(sub, Mapping):
+                return dict(sub)
+            return {k: v for k, v in entry.items() if k != "enabled"}
+    return {}
+
+
+def _coerce_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        if isinstance(val, bool) or val is None:
+            return default
+        parsed = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except Exception:
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _coerce_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return default
+
+
+def _maybe_refresh_config(*, force: bool = False) -> None:
+    """Lazily refresh plugin settings on hive_scope(open) or turn start when config.yaml changes."""
+    global _CONFIG_LAST_REFRESH_TS, _CONFIG_YAML_MTIME
+    ctx = _PLUGIN_CTX
+    if ctx is None:
+        return
+    now = time.monotonic()
+    cfg_path = _hermes_home_dir() / "config.yaml"
+    cur_mtime: float | None = None
+    try:
+        if cfg_path.is_file():
+            cur_mtime = cfg_path.stat().st_mtime
+    except Exception:
+        cur_mtime = None
+    with _CONFIG_LOCK:
+        mtime_changed = cur_mtime is not None and cur_mtime != _CONFIG_YAML_MTIME
+        if not force and not mtime_changed and (now - _CONFIG_LAST_REFRESH_TS) < 2.0:
+            return
+        _CONFIG_LAST_REFRESH_TS = now
+        if cur_mtime is not None:
+            _CONFIG_YAML_MTIME = cur_mtime
+    _apply_config(ctx)
+
+
 def _apply_config(ctx: Any) -> None:
-    global _CLAIMS_ENFORCE_OVERRIDE, _MODEL_TIERS, _ACTIVATION_MODE
+    global _CLAIMS_ENFORCE_OVERRIDE, _MODEL_TIERS, _ACTIVATION_MODE, _CONFIG_LAST_REFRESH_TS, _CONFIG_YAML_MTIME
+    yaml_cfg = _read_yaml_plugin_overrides()
+
+    def _cfg_get(key: str, default: Any = None) -> Any:
+        sentinel = object()
+        val = sentinel
+        try:
+            val = ctx.get_config(key, sentinel)
+        except Exception:
+            val = sentinel
+        if val is not sentinel and val is not None:
+            return val
+        if key in yaml_cfg and yaml_cfg[key] is not None:
+            return yaml_cfg[key]
+        return default
+
     children = depth = None
     source = "fallback"
+    direct_children = _cfg_get("max_concurrent_children", None)
+    if direct_children is not None and not isinstance(direct_children, bool):
+        parsed_children = _coerce_int_clamped(direct_children, 8, 1, 32)
+        children = parsed_children
+        source = "config"
     for key in ("delegation", "delegation.max_concurrent_children"):
         try:
             val = ctx.get_config(key, None)
         except Exception:
             val = None
         if isinstance(val, Mapping):
-            children = val.get("max_concurrent_children") or children
+            if children is None:
+                children = val.get("max_concurrent_children") or children
             depth = val.get("max_spawn_depth") or depth
-            source = "config"
-        elif isinstance(val, int) and val > 0 and "max_concurrent" in key:
+            if children is not None or depth is not None:
+                source = "config"
+        elif isinstance(val, int) and val > 0 and "max_concurrent" in key and children is None:
             children = val
             source = "config"
 
-    try:
-        raw_enforce = ctx.get_config("claims_enforce", None)
-    except Exception:
-        raw_enforce = None
-    try:
-        raw_tiers = ctx.get_config("swarm_model_tiers", {})
-    except Exception:
-        raw_tiers = {}
+    raw_enforce = _cfg_get("claims_enforce", None)
+    raw_tiers = _cfg_get("swarm_model_tiers", {})
     raw_mode = None
     for mode_key in ("activation_mode", "opt_in_mode"):
-        try:
-            cand = ctx.get_config(mode_key, None)
-        except Exception:
-            cand = None
+        cand = _cfg_get(mode_key, None)
         if isinstance(cand, str) and cand.strip().lower() in _ACTIVATION_MODES:
             raw_mode = cand.strip().lower()
             break
+
+    eff_children = _coerce_int_clamped(children, 8, 1, 32)
+    eff_tree_cap = _coerce_int_clamped(_cfg_get("tree_cap", 32), 32, 4, 64)
+    raw_topo = str(_cfg_get("default_topology", "auto") or "auto").strip().lower()
+    eff_topo = raw_topo if raw_topo in _DEFAULT_TOPOLOGIES else "auto"
+    raw_qa = str(_cfg_get("qa_gate_mode", "strict") or "strict").strip().lower()
+    eff_qa = raw_qa if raw_qa in _QA_GATE_MODES else "strict"
+    eff_vis_qa = _coerce_bool(_cfg_get("require_visual_qa", True), True)
+    raw_motion = str(_cfg_get("mascot_motion", "reduced") or "reduced").strip().lower()
+    eff_motion = raw_motion if raw_motion in _MASCOT_MOTIONS else "reduced"
+    raw_density = str(_cfg_get("default_members_density", "compact") or "compact").strip().lower()
+    eff_density = raw_density if raw_density in _MEMBERS_DENSITIES else "compact"
+    eff_collapse = _coerce_int_clamped(_cfg_get("collapse_completed_threshold", 12), 12, 4, 64)
 
     with _CONFIG_LOCK:
         _CLAIMS_ENFORCE_OVERRIDE = str(raw_enforce).strip().lower() if raw_enforce in ("off", "warn", "refuse") else None
         _MODEL_TIERS = dict(raw_tiers) if isinstance(raw_tiers, Mapping) else {}
         _ACTIVATION_MODE = raw_mode or "dynamic"
+        _RUNTIME_CONFIG.update(
+            {
+                "max_concurrent_children": eff_children,
+                "tree_cap": eff_tree_cap,
+                "default_topology": eff_topo,
+                "qa_gate_mode": eff_qa,
+                "require_visual_qa": eff_vis_qa,
+                "mascot_motion": eff_motion,
+                "default_members_density": eff_density,
+                "collapse_completed_threshold": eff_collapse,
+            }
+        )
+        _CONFIG_LAST_REFRESH_TS = time.monotonic()
 
     try:
         if hasattr(_bus, "set_limits"):
-            _bus.set_limits(children_max=children, spawn_depth=depth, source=source)
+            try:
+                sig = inspect.signature(_bus.set_limits)
+                if "tree_cap" in sig.parameters:
+                    _bus.set_limits(children_max=eff_children, spawn_depth=depth, tree_cap=eff_tree_cap, source=source)
+                else:
+                    _bus.set_limits(children_max=eff_children, spawn_depth=depth, source=source)
+            except Exception:
+                _bus.set_limits(children_max=eff_children, spawn_depth=depth, source=source)
         if hasattr(_bus, "set_claim_enforcement") and _CLAIMS_ENFORCE_OVERRIDE:
             _bus.set_claim_enforcement(_CLAIMS_ENFORCE_OVERRIDE)
         if hasattr(_bus, "set_retention_days"):
-            _bus.set_retention_days(ctx.get_config("retention_days", None))
+            _bus.set_retention_days(_cfg_get("retention_days", None))
         if hasattr(_bus, "set_member_cap"):
-            _bus.set_member_cap(ctx.get_config("swarm_max_members", getattr(_bus, "SWARM_MAX_MEMBERS", 16)))
+            _bus.set_member_cap(_cfg_get("swarm_max_members", getattr(_bus, "SWARM_MAX_MEMBERS", 16)))
     except Exception as exc:
         logger.debug("hermes-swarm config apply partial: %s", exc)
 

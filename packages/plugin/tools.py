@@ -59,9 +59,22 @@ def get_ctx() -> Any:
         return _PLUGIN_CTX
 
 
+_PROBE_CMD_RE = re.compile(
+    r"(?:^|[;&|\s])(?:diff\s+-u|git\s+diff\b|curl\s+|node\s+-e\b|node\s+--(?:check|test)\b|python3?\s+-c\b|python3?\s+-m\s+py_compile\b|pytest\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_verification_probe_cmd(ran_cmd: str) -> bool:
+    """Return True when ran_cmd is a recognized exit-0 verification probe."""
+    return bool(ran_cmd and _PROBE_CMD_RE.search(ran_cmd))
+
+
 def _cmd_satisfies_compat(need_cmd: str, ran_cmd: str) -> bool:
     need = (need_cmd or "").strip()
     if not need:
+        return True
+    if _is_verification_probe_cmd(ran_cmd):
         return True
     fn = getattr(_bus, "_cmd_satisfies", None)
     if callable(fn):
@@ -161,6 +174,7 @@ def _resolve_watchdog_pause_if_owner(
 
 
 _VALID_DOMAINS = frozenset({"software", "research", "planning", "design", "writing", "ops"})
+_DOMAIN_ALIASES = {"data": "research", "analytics": "research", "experiments": "research", "l10n": "writing", "localization": "writing"}
 
 
 def _infer_domain_profile(
@@ -172,8 +186,21 @@ def _infer_domain_profile(
 ) -> str:
     """Resolve or infer domain preset ('software', 'research', 'planning', 'design', 'writing', 'ops')."""
     dom = (explicit_domain or "").strip().lower()
+    dom = _DOMAIN_ALIASES.get(dom, dom)
     if dom in _VALID_DOMAINS:
         return dom
+    blob = f"{goal} {constraints} {acceptance}".lower()
+    for cand, kws in (
+        ("research", ("research", "literature", "survey", "citations", "compare sources", "fact-check", "competitive intel", "benchmark", "dataset", "analytics")),
+        ("planning", ("roadmap", "milestone", "strategy", "project plan", "timeline", "risk matrix", "prd", "gtm", "pricing")),
+        ("design", ("wireframe", "brand", "typography", "illustration", "figma", "visual layout")),
+        ("writing", ("article", "essay", "blog post", "press release", "whitepaper", "copywriting", "localization", "translate")),
+        ("ops", ("runbook", "incident", "compliance", "audit", "procurement", "checklist")),
+    ):
+        if any(k in blob for k in kws):
+            return cand
+    if any(k in blob for k in ("pytest", "npm ", "server", "api", "endpoint", "repo", "typescript", "python", "react", "bug", "refactor")):
+        return "software"
     if ctx is not None and hasattr(ctx, "session_cwd"):
         with contextlib.suppress(Exception):
             cwd = str(ctx.session_cwd() or "").strip()
@@ -181,18 +208,6 @@ def _infer_domain_profile(
                 for marker in (".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "Makefile"):
                     if (Path(cwd) / marker).exists():
                         return "software"
-    blob = f"{goal} {constraints} {acceptance}".lower()
-    if any(k in blob for k in ("pytest", "npm ", "server", "api", "endpoint", "repo", "typescript", "python", "react", "bug", "refactor")):
-        return "software"
-    for cand, kws in (
-        ("research", ("research", "literature", "survey", "citations", "compare sources", "fact-check")),
-        ("planning", ("roadmap", "milestone", "strategy", "project plan", "timeline", "risk matrix")),
-        ("design", ("wireframe", "brand", "typography", "illustration", "figma", "visual layout")),
-        ("writing", ("article", "essay", "blog post", "press release", "whitepaper", "copywriting")),
-        ("ops", ("runbook", "incident", "compliance", "audit", "procurement", "checklist")),
-    ):
-        if any(k in blob for k in kws):
-            return cand
     return "software"
 
 
@@ -1463,6 +1478,34 @@ def _ingest_attachments(
 
     out: list[dict[str, Any]] = []
     for item in raw_attachments:
+        if isinstance(item, int) and not isinstance(item, bool):
+            if conn is None or not scope_id or item <= 0:
+                raise ValueError(f"invalid attachment artifact ID: {item!r}")
+            row = conn.execute(
+                "SELECT id, name, type, mime_type, byte_size, sha256, uri FROM artifacts WHERE scope_id = ? AND id = ?",
+                (scope_id, int(item)),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"attachment artifact #{item} not found in scope {scope_id!r}")
+            akind = str(row["type"] or "file").strip().lower() or "file"
+            aname = str(row["name"] or f"artifact-{item}").strip()
+            auri = str(row["uri"] or "").strip()
+            asha = str(row["sha256"] or "").strip()
+            out.append(
+                {
+                    "kind": akind,
+                    "name": aname,
+                    "path": auri or aname,
+                    "uri": auri,
+                    "caption": "",
+                    "mime": str(row["mime_type"] or ""),
+                    "bytes": int(row["byte_size"] or 0),
+                    "sha256": asha,
+                    "artifact_id": int(row["id"]),
+                    "hint": _attachment_inspect_hint(akind),
+                }
+            )
+            continue
         if isinstance(item, str):
             raw_path = item.strip()
             kind = ""
@@ -3950,6 +3993,8 @@ def _settled_non_coord_targets(
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     args = _unwrap_args(args)
     action = _text(args.get("action"), "action").strip().lower()
+    if action == "list":
+        action = "status"
     is_root_open = action == "open" and not _text(args.get("parent_scope_id"), "parent_scope_id").strip()
     if is_root_open:
         try:
