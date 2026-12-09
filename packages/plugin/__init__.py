@@ -11334,16 +11334,21 @@ def _make_swarm_replay_handler(ctx: Any):
 
 def _make_budget_and_span_middleware(hook_point: str):
     def middleware(*args: Any, **kwargs: Any) -> Any:
-        # Support both (payload, next_fn) and (next_fn, payload) conventions cleanly
+        # Support Hermes host (next_call=...) as well as (payload, next_fn) / (next_fn, payload)
         next_fn = None
+        next_from_kw = False
         payload: Any = kwargs
         if len(args) >= 2 and callable(args[1]):
             payload, next_fn = args[0], args[1]
         elif len(args) >= 1 and callable(args[0]):
             next_fn = args[0]
             payload = args[1] if len(args) >= 2 else kwargs
+        elif callable(kwargs.get("next_call")):
+            next_fn = kwargs["next_call"]
+            next_from_kw = True
         elif callable(kwargs.get("next_fn")):
             next_fn = kwargs["next_fn"]
+            next_from_kw = True
 
         sid = ""
         if isinstance(payload, Mapping):
@@ -11352,10 +11357,11 @@ def _make_budget_and_span_middleware(hook_point: str):
             sid = str(kwargs.get("session_id") or "").strip()
 
         coords = _resolve_swarm_coords(sid) if sid else None
-        scope_id = coords[0] if coords else ""
+        scope_id = str(coords[1] or coords[0]) if coords else ""
         t0 = time.monotonic()
         had_err = False
         froze = False
+        freeze_msg = "[swarm] Blast-radius budget cap (100%) reached; campaign paused."
         try:
             if scope_id and hasattr(_bus, "record_usage_and_check_budget"):
                 try:
@@ -11369,17 +11375,20 @@ def _make_budget_and_span_middleware(hook_point: str):
                                     _bus.campaign_update(conn, str(camp["campaign_id"]), state="paused")
                             conn.commit()
                             froze = True
-                            return {
-                                "action": "block",
-                                "message": "[swarm] Blast-radius budget cap (100%) reached; campaign paused.",
-                            }
                     finally:
                         _close_conn(conn, force_close=must_close)
                 except Exception as exc:
                     logger.debug("hermes-swarm middleware pre-check fail-open (%s): %s", hook_point, exc)
 
+            if froze:
+                if hook_point == "llm_execution":
+                    raise RuntimeError(freeze_msg)
+                return {"action": "block", "message": freeze_msg}
+
             if callable(next_fn):
-                return next_fn(payload) if args and not callable(args[0]) else next_fn()
+                if next_from_kw or (args and callable(args[0])):
+                    return next_fn()
+                return next_fn(payload)
             return None
         except Exception:
             had_err = True
