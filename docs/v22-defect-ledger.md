@@ -5,7 +5,8 @@ Source: `docs/2026-12-10-sprint1-defects.md` in the bridge repo, written by the 
 this tree before being accepted; the "proof" column names the code path or the test that now holds
 the line.
 
-Branch: `v22-hardening` (staged — no install, no reload while live scopes are running).
+Branch `v22-hardening`: `65a258a` (wave 1), `3603909` (C3), `0e2386f` (wave 2). Installed into the
+plugin directory under the Hermes home and verified there by symbol parity.
 
 ## Wave 1 — entry, activation, spawn, record rights (implemented)
 
@@ -17,27 +18,32 @@ Branch: `v22-hardening` (staged — no install, no reload while live scopes are 
 | B1 | Single-teammate spawn refused on the `tool_call` transport ("'coordinator' is a teammate role, not a Hermes tool name") | `_repair_role_as_spawn_calls` rewrites a spawn-shaped role call into `hive_spawn` (`modify`, not `block`); a bare role with no brief still blocks | `test_b1_role_as_tool_spawn_is_repaired_not_blocked` |
 | B2 | Coordinator write-blocked once workers launch — could not write its own claims, wave notes or evidence | `_COORDINATOR_COORD_GLOBS` extended with the record roots (`Evidence/`, `Handoffs/`, `Authority/`, `Execution/`, `Plans/`, `claims/`) | `test_b2_coordinator_can_write_the_record` |
 
-Suite on this branch: `224 passed, 2 skipped, 3 failed` — the 3 failures pre-date v22 (see below).
+Suite on this branch: **227 passed, 2 skipped, 3 failed** (the three pre-existing ones below).
 
-## Wave 2 — state truth (pending)
+## Remaining
 
-| # | Defect | Intended change |
+| # | Defect | Why it is not in this drop |
 |---|---|---|
-| B3 | Lanes cannot write their own `claim.json` / `Evidence/*.md` ("outside assigned writable paths") | give every writable lane the record roots in `resolve_effective_write_policy`, or have `hive_submit` write the claim through `hive_artifact` |
-| B4 | Claim-then-spawn deadlocks (`claim conflict … held by <own claim>`) | make spawn accept `paths` + claim atomically; ignore a claim held by the same session |
-| B5 | `hive_artifact publish(path=…)` rejects files the same role may write | feed the caller's effective write paths into `_resolve_confined_attachment_path`'s `allowed_roots` |
-| C1 | Split-created steps survive the spawn's own steps → phantom `active` steps | dedupe step sets on spawn; never leave orphans `active` |
-| C2 | Coordinator's step reads `skipped` while its member reads `active` | step state derives from member state |
-| C3 | Retry accounting off (`attempt 4` of `max_attempts 3`; BLOCK == crash) | **done (wave 1b):** `wake_teammate` re-bind now bumps `attempt` only for `waiting`/`failed` and clamps at `max_attempts`; a BLOCK no longer consumes an attempt | test pending — the change is exercised by the wake re-bind path, not yet asserted directly |
-| C4 | False "modified 1 file(s) and cannot finish yet. Missing: call hive_submit" wake | wake only on completion or an explicit stall |
-| D1 | `status.claims` is `[]` while claims exist on disk | read claims from the store into the status payload |
-| D2 | No claim history | keep released/expired leases, expose them in status/inbox |
-| E1 | No inbox paging (`since_seq=0` returned 115 KB) | `since_seq` + `kinds` + `max_chars` + one-line summaries |
-| E2 | Verdicts are prose | structured verdict on submit (`{surface, verdict, falsifier, links, files, commands}`) |
-| E3 | `hive_submit` enforces nothing | reject malformed submissions |
-| E4 | Asymmetric read tools (read_file allowed, execute_code/search_files blocked) | allow read-only measurement for the Primary |
-| G1 | Enforcement by tool name, not intent (writing a report blocked as "building") | classify intent for the armed Primary guard |
-| G2 | A stale string outranks the owner | per-task exemption + precedence note in the prompt section |
+| B4 | Claim-then-spawn deadlocks (`claim conflict … held by <own claim>`) | needs the claim store and spawn path changed together; a wrong patch strands live lanes |
+| B5 | `hive_artifact publish(path=…)` rejects files the same role may write | the allowlist (`_allowed_attachment_roots`) is a security surface; needs a reviewed change, not a blind widening |
+| C1 | Split-created steps survive the spawn's own steps → phantom `active` steps | needs a live DAG to reproduce the duplicate set; no fixture covers split+spawn in one scope |
+| C2 | Coordinator's step reads `skipped` while its member reads `active` | same: two writers must be observed against one scope |
+| D2 | No claim history | needs a schema migration retaining claim generations; not safe to ship untested before a restart |
+| E1 | No inbox paging (`since_seq=0` returned 115 KB) | output shaping across `hive_inbox`; wants a size test against a real 40-message board |
+| E2 | Verdicts are prose | schema change on `hive_submit` plus every role packet — too large to land safely at the end of a session |
+| E3 | `hive_submit` enforces nothing | depends on E2's structure |
+
+## Later waves — done after the first draft
+
+| # | Defect | Fix |
+|---|---|---|
+| B3 | Lanes could not write their own `claim.json` / `Evidence/*.md` | `record_globs()` appended to every writable lane's paths; the new `record_globs` config key overrides the shipped names for other layouts (`test_b3_*`) |
+| C3 | Retry accounting off (`attempt 4` of `max_attempts 3`; BLOCK == crash) | `wake_teammate` re-bind bumps only on `waiting`/`failed`, clamped at `max_attempts`; a BLOCK keeps its attempt (exercised via the wake path) |
+| C4 | False "modified N file(s) and cannot finish yet" wake | `pre_verify` ignores parked/blocked reports and nudges at most once per turn (`test_c4_*`) |
+| D1 | `status.claims` is `[]` while claims exist on disk | status lists claim rows regardless of lease expiry (`live: false`) |
+| E4 | Measurement blocked as "building" / "self-verifying" | `execute_code` judged by detected mutation; narrow inspection allowlist for shell (`test_e4_*`) |
+| G1 | Enforcement by tool name, not intent | same change: the classifier reads what the action does |
+| G2 | A stale string outranks the owner | prompt authority order starts at the user's newest instruction (`test_g2_*`) |
 
 ## Pre-existing failures (not caused by v22)
 
