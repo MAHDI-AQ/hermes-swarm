@@ -106,7 +106,7 @@ def test_v19_lockstep_15_settings_domain_packs_and_refs(v19_env):
         parse_manifest_file = None
     if parse_manifest_file is not None:
         m = parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
-        assert len(m.config_schema) == 18
+        assert len(m.config_schema) == 19
         assert {"isolation_mode", "tier3_overnight_policy", "oracle_anti_tamper"} <= set(m.config_schema.keys())
 
     # 3. All 11 built-in DomainPacks + auto_detect_domain_pack

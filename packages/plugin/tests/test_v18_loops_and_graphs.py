@@ -122,7 +122,7 @@ def test_v18_lockstep_settings_commands_middleware_and_skills(v18_env):
     if parse_manifest_file is not None:
         m = parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
         assert expected_keys <= set((m.config_schema or {}).keys())
-        assert len(m.config_schema) == 18
+        assert len(m.config_schema) == 19
 
     (hh_dir / "config.yaml").write_text(
         "plugins:\n  hermes-swarm:\n    max_cost_usd_default: 25.5\n    default_epoch_cap: 15\n    auto_model_routing: true\n    notify_on_complete: false\n",

@@ -197,3 +197,78 @@ def test_b2_coordinator_can_write_the_record():
     assert eff.can_write
     for token in ("evidence/", "handoffs/", "claims/"):
         assert token in globs, f"coordinator cannot write its record: missing {token} in {eff.write_paths}"
+
+
+# ---------------------------------------------------------------- B3 / C4 / G2
+
+
+def test_b3_lane_may_write_the_record():
+    eff = policies.resolve_effective_write_policy("coder", allowed_paths=["src/**"])
+    globs = " ".join(eff.write_paths).lower()
+    assert "src/**" in globs
+    assert "evidence/" in globs and "claims/" in globs, eff.write_paths
+
+
+def test_b3_record_globs_are_config_overridable():
+    try:
+        policies.set_record_globs("Notes/**, audit/*.md")
+        eff = policies.resolve_effective_write_policy("coder", allowed_paths=["src/**"])
+        globs = " ".join(eff.write_paths).lower()
+        assert "notes/**" in globs and "audit/*.md" in globs, eff.write_paths
+    finally:
+        policies.set_record_globs("")
+    assert "evidence/" in " ".join(policies.resolve_effective_write_policy("coder", allowed_paths=["src/**"]).write_paths).lower()
+
+
+def test_c4_parked_lane_is_not_forced_to_submit(env):
+    sid = "sess_c4"
+    init.mark_swarm_opt_in(sid, slash_or_skill=True)
+    base = {"session_id": sid, "changed_paths": ["a.py"], "coding": True}
+    # a parked/blocked report is not a completion
+    assert init._on_pre_verify(**base, final_response="Blocked — waiting on a decision from @coordinator", attempt=0) is None
+    # never nudge the same turn twice
+    assert init._on_pre_verify(**base, final_response="Done, all checks pass", attempt=1) is None
+
+
+def test_g2_owner_outranks_stale_strings():
+    prompt = init._ROOT_PROMPT_PREFIX
+    assert "user's newest instruction" in prompt
+    assert "Runtime Hooks >" not in prompt, "a stale string must not outrank the owner"
+
+
+# ---------------------------------------------------------------- E4 / G1
+
+
+def test_e4_armed_primary_may_measure_read_only(env):
+    sid = "sess_e4"
+    init.mark_swarm_opt_in(sid, slash_or_skill=True)
+    # hashing / counting inside a script is measurement, not building
+    assert not _blocked(
+        init._on_pre_tool_call(
+            tool_name="execute_code",
+            args={"code": "import hashlib,pathlib\np=pathlib.Path('a.md')\nprint(hashlib.sha256(p.read_bytes()).hexdigest(), len(p.read_text().splitlines()))"},
+            session_id=sid,
+        )
+    )
+    # plain inspection commands are allowed
+    assert not _blocked(
+        init._on_pre_tool_call(tool_name="terminal", args={"command": "sha256sum docs/x.md"}, session_id=sid)
+    )
+    assert not _blocked(
+        init._on_pre_tool_call(tool_name="terminal", args={"command": "git diff --stat | tail -5"}, session_id=sid)
+    )
+
+
+def test_e4_armed_primary_still_cannot_build(env):
+    sid = "sess_e4b"
+    init.mark_swarm_opt_in(sid, slash_or_skill=True)
+    assert _blocked(
+        init._on_pre_tool_call(
+            tool_name="execute_code",
+            args={"code": "open('server.py','w').write('x=1')\n"},
+            session_id=sid,
+        )
+    )
+    assert _blocked(
+        init._on_pre_tool_call(tool_name="terminal", args={"command": "pytest -q"}, session_id=sid)
+    )

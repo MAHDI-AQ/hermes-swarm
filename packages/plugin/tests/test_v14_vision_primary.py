@@ -566,10 +566,16 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
             loop_driver.reset_runtime_for_start()
         assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(ws_dir / "ui.py")}, session_id=owner) is None
         assert ctx.hooks["pre_tool_call"](tool_name="vision_analyze", args={"path": str(ws_dir / "shot.png")}, session_id=owner) is None
+        # Measuring stays legal after close; only building/verifying actions are locked.
+        assert (
+            ctx.hooks["pre_tool_call"](
+                tool_name="execute_code", args={"code": "print('self-verify')"}, session_id=owner
+            )
+            is None
+        )
         for post_tool, post_args in (
             ("write_file", {"path": str(ws_dir / "fix.py"), "content": "x=2\n"}),
             ("patch", {"path": str(ws_dir / "ui.py"), "old_string": "ok", "new_string": "ok2"}),
-            ("execute_code", {"code": "print('self-verify')"}),
             ("terminal", {"command": "pytest -q"}),
             ("browser_exec", {"action": "snapshot"}),
             ("delegate_task", {"goal": "Self-check UI"}),
@@ -827,7 +833,7 @@ def test_v14_coordinator_helpers_policies_and_packet_split(v14_env):
     assert eff_pl_default.can_write is True and eff_pl_default.write_paths == policies._COORDINATOR_COORD_GLOBS  # noqa: SLF001
     assert eff_pl_default.can_mutating_shell is False
     eff_pl_override = policies.resolve_effective_write_policy(pl, allowed_paths=["specs/dag.md"])
-    assert eff_pl_override.can_write is True and eff_pl_override.write_paths == ("specs/dag.md",)
+    assert eff_pl_override.can_write is True and eff_pl_override.write_paths[0] == "specs/dag.md"
 
     parent_ts = ["file", "terminal", "notes", "web", "delegate_task", "swarm-manage"]
     for no_notes_role in ("secretary", "librarian"):

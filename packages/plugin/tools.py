@@ -4770,13 +4770,20 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
                     "state": mst,
                 })
             now = time.time()
+            # D1: never report an empty claim list while claim rows exist. Live leases sort first;
+            # expired ones stay visible (live=false) instead of silently vanishing from status.
             claim_rows = conn.execute(
-                "SELECT item, holder_session, lease_gen, expires_ts FROM claims "
-                "WHERE scope_id = ? AND expires_ts > ? ORDER BY ts DESC LIMIT 100",
+                "SELECT item, holder_session, lease_gen, expires_ts, ts FROM claims "
+                "WHERE scope_id = ? ORDER BY CASE WHEN expires_ts > ? THEN 0 ELSE 1 END, ts DESC LIMIT 100",
                 (scope_id, now),
             ).fetchall()
             claims = [
-                {"item": r["item"], "holder": session_labels.get(str(r["holder_session"] or ""), (r["holder_session"] or "")[-8:]), "expires_in": max(0, int(r["expires_ts"] - now))}
+                {
+                    "item": r["item"],
+                    "holder": session_labels.get(str(r["holder_session"] or ""), (r["holder_session"] or "")[-8:]),
+                    "expires_in": max(0, int(r["expires_ts"] - now)),
+                    "live": bool(float(r["expires_ts"] or 0) > now),
+                }
                 for r in claim_rows
             ]
             child_scopes = [

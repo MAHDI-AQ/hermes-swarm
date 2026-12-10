@@ -609,7 +609,7 @@ def test_v12_starhop_root_fixes_toolsets_effort_teardown_drain_and_envelope_repa
     assert {"swarm", "swarm-cooperation"} <= set(ctx.skills.keys())
     launch_out = ctx.hooks["pre_llm_call"](session_id="prim_sh", user_message="/swarm Ship it")
     assert launch_out is None
-    assert "Treat live `hive_*` tool schemas" in init._ROOT_PROMPT_PREFIX and "persistent memory" in init._ROOT_PROMPT_PREFIX
+    assert "user's newest instruction" in init._ROOT_PROMPT_PREFIX and "persistent memory" in init._ROOT_PROMPT_PREFIX
     assert "/swarm-status" in init._SWARM_USAGE and "/swarm status" not in init._SWARM_USAGE
     assert "/swarm-status" in (ctx.commands["swarm-status"]["fn"]("help"))
 

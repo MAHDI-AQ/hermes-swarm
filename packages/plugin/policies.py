@@ -835,6 +835,34 @@ def _clamp_coordinator_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
+_DEFAULT_RECORD_GLOBS: tuple[str, ...] = (
+    # The swarm's own audit trail. Project-relative and convention-only: any writable lane may keep
+    # claims and evidence even when its assigned paths are a narrow slice of the tree. Installers who
+    # use different folder names override this with the `record_globs` setting.
+    "Evidence/**",
+    "evidence/**",
+    "claims/**",
+    "Claims/**",
+    "claim.json",
+    "Handoffs/**",
+    "handoffs/**",
+)
+
+_RECORD_GLOBS_OVERRIDE: tuple[str, ...] | None = None
+
+
+def set_record_globs(globs: Any) -> None:
+    """Replace the record-write globs from plugin config (empty/None restores the defaults)."""
+    global _RECORD_GLOBS_OVERRIDE
+    items = _coerce_str_tuple(globs)
+    _RECORD_GLOBS_OVERRIDE = items or None
+
+
+def record_globs() -> tuple[str, ...]:
+    """Active record-write globs (config override or the shipped defaults)."""
+    return _RECORD_GLOBS_OVERRIDE or _DEFAULT_RECORD_GLOBS
+
+
 def resolve_effective_write_policy(
     profile: RoleProfile | str,
     *,
@@ -889,7 +917,7 @@ def resolve_effective_write_policy(
         return EffectiveWritePolicy(
             can_write=True,
             can_mutating_shell=bool(prof.allow_mutating_shell_by_default or prof.allow_scoped_shell),
-            write_paths=paths,
+            write_paths=tuple(dict.fromkeys((*paths, *record_globs()))),
             review_paths=(),
             read_only=False,
             profile_name=prof.name,
