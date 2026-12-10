@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>hermes-swarm v24 — Whole-Plugin Architecture</title>
+<style>
+  :root{
+    --bg:#0b0e14; --panel:#121722; --panel2:#161d2b; --line:#263145;
+    --ink:#e7ecf5; --muted:#8b9ab3; --dim:#5f6d85;
+    --accent:#5eead4; --accent2:#818cf8; --warn:#fbbf24; --bad:#fb7185; --good:#34d399;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.5}
+  a{color:var(--accent)}
+  .wrap{max-width:1320px;margin:0 auto;padding:28px 24px 80px}
+  header.top{border-bottom:1px solid var(--line);padding-bottom:18px;margin-bottom:20px}
+  .eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent)}
+  h1{font-size:30px;line-height:1.15;margin:8px 0 6px;letter-spacing:-.02em}
+  .sub{color:var(--muted);font-size:14px;max-width:980px}
+  .receipt{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+  .pill{font-family:var(--mono);font-size:11px;border:1px solid var(--line);background:var(--panel);padding:5px 9px;border-radius:999px;color:var(--muted)}
+  .pill b{color:var(--ink);font-weight:600}
+  .pill.good{border-color:#1f6f57;color:#a7f3d0}
+  .pill.warn{border-color:#7c5a14;color:#fde68a}
+  .pill.bad{border-color:#7f2438;color:#fecdd3}
+  nav.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:22px 0 18px;position:sticky;top:0;background:linear-gradient(var(--bg) 70%,transparent);padding:8px 0;z-index:5}
+  nav.tabs button{font-family:var(--mono);font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);background:transparent;border:1px solid transparent;padding:8px 11px;border-radius:8px;cursor:pointer}
+  nav.tabs button:hover{color:var(--ink);background:var(--panel)}
+  nav.tabs button.on{color:var(--bg);background:var(--accent);border-color:var(--accent);font-weight:700}
+  section.view{display:none}
+  section.view.on{display:block;animation:fade .18s ease}
+  @keyframes fade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+  .grid{display:grid;gap:14px}
+  .g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+  @media(max-width:1000px){.g3,.g4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:680px){.g2,.g3,.g4{grid-template-columns:1fr}.wrap{padding:18px 14px 60px}h1{font-size:24px}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+  .card h3{margin:0 0 8px;font-size:14px;letter-spacing:.01em}
+  .card p{margin:0;color:var(--muted);font-size:13px}
+  .kpi{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px}
+  .kpi .v{font-family:var(--mono);font-size:24px;letter-spacing:-.03em;color:var(--ink)}
+  .kpi .l{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.12em;margin-top:3px}
+  .kpi .d{font-size:11px;color:var(--muted);margin-top:4px}
+  .lane{display:grid;grid-template-columns:150px 1fr;gap:0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel)}
+  .lane+.lane{margin-top:10px}
+  .lane>.tag{padding:14px;background:var(--panel2);border-right:1px solid var(--line)}
+  .lane>.tag .n{font-family:var(--mono);font-size:10px;color:var(--accent);letter-spacing:.14em}
+  .lane>.tag .t{font-size:13px;font-weight:650;margin-top:5px}
+  .lane>.tag .m{font-family:var(--mono);font-size:10px;color:var(--dim);margin-top:6px}
+  .lane>.body{padding:12px 14px;display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+  .mod{font-family:var(--mono);font-size:11px;color:var(--ink);background:#0f1520;border:1px solid var(--line);border-radius:7px;padding:5px 8px;cursor:pointer;white-space:nowrap}
+  .mod:hover{border-color:var(--accent);color:var(--accent)}
+  .mod.facade{border-color:#3b4a68;background:#101a2a;color:#c7d2fe}
+  .mod.hot{border-color:#7c5a14;color:#fde68a}
+  .hint{font-family:var(--mono);font-size:10px;color:var(--dim);margin:8px 0 0}
+  .flow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;margin-top:8px}
+  @media(max-width:900px){.flow{grid-template-columns:1fr}}
+  .step{position:relative;background:var(--panel);border:1px solid var(--line);padding:12px;border-radius:10px;margin-right:18px}
+  .step:last-child{margin-right:0}
+  .step:after{content:"→";position:absolute;right:-14px;top:50%;transform:translateY(-50%);color:var(--accent);font-family:var(--mono)}
+  .step:last-child:after{content:""}
+  .step .n{font-family:var(--mono);font-size:10px;color:var(--accent)}
+  .step .t{font-size:12px;font-weight:650;margin:4px 0}
+  .step .d{font-size:11px;color:var(--muted)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:10px;text-transform:uppercase;letter-spacing:.12em;color:var(--dim);font-weight:600}
+  td.mono,code{font-family:var(--mono);font-size:11.5px}
+  code{background:#0f1520;border:1px solid var(--line);padding:1px 5px;border-radius:5px}
+  .good{color:var(--good)} .warn{color:var(--warn)} .bad{color:var(--bad)} .mut{color:var(--muted)}
+  .bar{height:7px;background:#0f1520;border:1px solid var(--line);border-radius:999px;overflow:hidden}
+  .bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--accent2),var(--accent))}
+  .bar.warnbar>i{background:linear-gradient(90deg,#f59e0b,#fde68a)}
+  ul.tight{margin:6px 0 0;padding-left:18px;color:var(--muted);font-size:12.5px}
+  ul.tight li{margin:4px 0}
+  ul.tight b{color:var(--ink);font-weight:600}
+  .road{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+  @media(max-width:1000px){.road{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  @media(max-width:620px){.road{grid-template-columns:1fr}}
+  .road .w{border:1px solid var(--line);border-radius:10px;padding:11px;background:var(--panel)}
+  .road .w .id{font-family:var(--mono);font-size:10px;color:var(--accent)}
+  .road .w .h{font-size:12px;font-weight:650;margin:4px 0 6px}
+  .road .w .s{font-size:10.5px;color:var(--muted)}
+  .road .w .ok{font-family:var(--mono);font-size:9.5px;color:var(--good);margin-top:7px;letter-spacing:.08em}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:820px){.split{grid-template-columns:1fr}}
+  .panel-list{display:grid;gap:8px}
+  .row{display:flex;gap:10px;align-items:flex-start;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:#0f1520}
+  .row .i{font-family:var(--mono);font-size:10px;color:var(--accent);min-width:64px;padding-top:2px}
+  .row .x{font-size:12px;color:var(--muted)}
+  .row .x b{color:var(--ink);font-weight:600}
+  .legend{display:flex;flex-wrap:wrap;gap:12px;font-family:var(--mono);font-size:10px;color:var(--dim);margin-top:10px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:1px}
+  footer{margin-top:34px;border-top:1px solid var(--line);padding-top:14px;color:var(--dim);font-family:var(--mono);font-size:10.5px;display:flex;flex-wrap:wrap;gap:14px;justify-content:space-between}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="top">
+  <div class="eyebrow">Whole-plugin architecture · delivery receipt</div>
+  <h1>hermes-swarm <span style="color:var(--accent)">v24.0.0</span></h1>
+  <div class="sub">100% plugin-only orchestration and Agentic Development Environment for Hermes. This page is generated from the shipped <code>v24-production-hardening</code> tree (commit <code>5fdd854</code>): what was built, what changed, what is verified, and what is still debt. Every number below is measured from source, not estimated.</div>
+  <div class="receipt">
+    <span class="pill"><b>commit</b> 5fdd854</span>
+    <span class="pill"><b>branch</b> v24-production-hardening</span>
+    <span class="pill good"><b>origin/master</b> pushed</span>
+    <span class="pill good"><b>origin/v24</b> pushed</span>
+    <span class="pill"><b>pytest</b> 315 passed · 2 skipped · 0 failed</span>
+    <span class="pill"><b>installed</b> 24.0.0 · 129 files</span>
+    <span class="pill warn"><b>core SDK</b> 2 files modified (uncommitted)</span>
+  </div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button data-v="map" class="on">1 · Map</button>
+  <button data-v="flows">2 · Flows</button>
+  <button data-v="data">3 · Storage &amp; API</button>
+  <button data-v="security">4 · Security</button>
+  <button data-v="waves">5 · Waves &amp; defects</button>
+  <button data-v="delta">6 · Delta / debt</button>
+  <button data-v="verify">7 · Receipt</button>
+</nav>
+
+<!-- ================= MAP ================= -->
+<section class="view on" id="v-map">
+  <div class="grid g4" style="margin-bottom:14px">
+    <div class="kpi"><div class="v">109</div><div class="l">Python modules</div><div class="d">19 top-level + 90 subpackage</div></div>
+    <div class="kpi"><div class="v">67,755</div><div class="l">runtime Python LOC</div><div class="d">+10,267 vs v23 (measured)</div></div>
+    <div class="kpi"><div class="v">23,067</div><div class="l">Desktop LOC · 22 modules</div><div class="d">plugin.js 984,860 B</div></div>
+    <div class="kpi"><div class="v">1,816</div><div class="l">largest module LOC</div><div class="d">was 9,103 (tools.py)</div></div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <h3>Read the map</h3>
+    <p>Each band is a real dependency layer. <span class="mod facade" style="padding:2px 6px">blue</span> modules are thin facades; <span class="mod hot" style="padding:2px 6px">amber</span> modules are still above the 1,100-L guide. Click any module to pin its role below. Facades forward attributes and propagate <code>monkeypatch.setattr</code> into their owning submodule, so tests and hooks keep their old import surface.</p>
+    <div class="legend">
+      <span><i class="dot" style="background:#818cf8"></i>facade / router</span>
+      <span><i class="dot" style="background:#5eead4"></i>cohesive submodule</span>
+      <span><i class="dot" style="background:#fbbf24"></i>over 1,100 L</span>
+      <span><i class="dot" style="background:#fb7185"></i>external core seam</span>
+    </div>
+  </div>
+
+  <div class="lane">
+    <div class="tag"><div class="n">L1 · HOST</div><div class="t">Hermes Agent</div><div class="m">hooks · tools · commands<br/>desktop slot API</div></div>
+    <div class="body">
+      <span class="mod facade" data-info="18 lifecycle/gate hooks registered by register(ctx): pre/post tool, pre/post LLM, API, compaction, session end, approvals.">18 hooks</span>
+      <span class="mod facade" data-info="9 hive_* tools registered with defer=&quot;never&quot; when the host supports it. Teammates additionally receive permitted tools directly on the child agent.">9 hive_* tools</span>
+      <span class="mod facade" data-info="6 slash commands: /swarm, /swarm-status, /swarm-goal, /swarm-pause, /swarm-resume, /swarm-replay.">6 commands</span>
+      <span class="mod facade" data-info="2 bundled skills (swarm, swarm-cooperation) + 6 on-demand references. 161 L total.">2 skills</span>
+      <span class="mod facade" data-info="DelegationProvider bridges role-named calls to hive_spawn; B1-SEC role-as-tool repair.">DelegationProvider</span>
+      <span class="mod" style="border-color:#7f2438;color:#fecdd3" data-info="Generic defer=&quot;never&quot; capability lives in hermes-agent (2 files, 84 insertions). Authorized by Owner Decision #1, but currently an uncommitted working-tree patch in the installed core.">core SDK seam ⚠</span>
+    </div>
+  </div>
+
+  <div class="lane">
+    <div class="tag"><div class="n">L2 · ENTRY &amp; POLICY</div><div class="t">Runtime / guards</div><div class="m">facades · 777 L + 14,134 L</div></div>
+    <div class="body">
+      <span class="mod facade" data-info="248 L register(ctx) facade: tool/hook/command/skill registration, boot reconcile, watchdog wiring.">__init__.py · 248</span>
+      <span class="mod facade" data-info="42 L facade. RuntimeState singleton in sys.modules[&quot;_hermes_swarm_shared_runtime_v24&quot;]; scalar globals are real descriptors.">runtime_state · 42</span>
+      <span class="mod facade" data-info="57 L facade over 7 hook submodules.">hooks · 57</span>
+      <span class="mod facade" data-info="31 L facade over 6 guard submodules.">intent_guard · 31</span>
+      <span class="mod" data-info="Opt-in classification, /swarm off disarm, synthetic user-frame rejection (NC-29..31), armed hint.">_hooks/opt_in · 553</span>
+      <span class="mod" data-info="18 host hooks; close-race, claim retention, oracle amendment, judge scratch.">_hooks/lifecycle · 972</span>
+      <span class="mod" data-info="Cold-session Gate 2b-lite, envelope unwrap, tier-3, claims, Vision-Only Primary gates.">_hooks/pre_tool · 922</span>
+      <span class="mod" data-info="Tier-3 approval matching, oracle custody, per-segment shell/PS/execute_code inspection.">_hooks/tier3_oracle · 880</span>
+      <span class="mod" data-info="Cross-OS tokenizer, Python AST, JS bracket/stdin mutation, storage confinement, primary gates.">_guard/* · 4,517</span>
+      <span class="mod" data-info="25 role profiles, 104 aliases, capability policy. Still 1,446 L.">policies · 1,446</span>
+    </div>
+  </div>
+
+  <div class="lane">
+    <div class="tag"><div class="n">L3 · COORDINATION</div><div class="t">Tools + bus</div><div class="m">facades · 90 L + 19,565 L</div></div>
+    <div class="body">
+      <span class="mod facade" data-info="70 L facade; TOOL_HANDLERS bound to collab submodule; _BusCaps signature cache.">tools · 70</span>
+      <span class="mod facade" data-info="20 L facade; installs a monkeypatch-propagating ModuleType subclass.">bus · 20</span>
+      <span class="mod" data-info="Scope open/close/reopen/fork/replay/authorization; partition routing.">_bus/scopes · 700</span>
+      <span class="mod" data-info="Pooled connections, _run_immediate, schema cache (ino, ctime_ns, schema_version).">_bus/pool · 648</span>
+      <span class="mod" data-info="session_lineage.db routing; db_path_for_owner; active roots.">_bus/lineage · 690</span>
+      <span class="mod" data-info="DAG steps and edges; evaluate_step_edges returns target, target_member, target_step_id.">_bus/steps · 696 + 664</span>
+      <span class="mod" data-info="Roster lifecycle, park/wake/retire/revive, warm reuse.">_bus/roster · 800</span>
+      <span class="mod" data-info="Append-only messages, O(1) board_seq via scope_counters, CAS spill.">_bus/messaging · 865</span>
+      <span class="mod" data-info="Tree-wide claims, claim history, path overlap DP.">_bus/claims · 737</span>
+      <span class="mod" data-info="CAS blobs, retention_pass, artifacts/facts/FTS5 memory.">_bus/blobs · 488 · memory 644</span>
+      <span class="mod" data-info="hive_scope/spawn/post/inbox/task/submit/memory/artifact/review handlers.">_tools/* · 9,765</span>
+    </div>
+  </div>
+
+  <div class="lane">
+    <div class="tag"><div class="n">L4 · EXECUTION</div><div class="t">Runner &amp; worktrees</div><div class="m">facade · 62 L + 10,087 L</div></div>
+    <div class="body">
+      <span class="mod facade" data-info="62 L facade over 14 runner modules.">loop_driver · 62</span>
+      <span class="mod" data-info="RunnerState singleton: locks, coalesce, active runners, AIMD, bounce, timers.">_runner/state · 828</span>
+      <span class="mod" data-info="Persistent child build, direct hive tools, frozen snapshot generation, host loading.">_runner/hermes_bridge · 759</span>
+      <span class="mod" data-info="compile_work_packet, domain packs, playbooks, role prompts, dep helpers.">_runner/work_packet · 969</span>
+      <span class="mod" data-info="spawn_step; launch and warm-resume paths.">_runner/spawn · 1,016</span>
+      <span class="mod" data-info="wake_teammate, coalescing, durable pending wake payloads.">_runner/wake_steer · 934</span>
+      <span class="mod" data-info="Event-driven wake_member(wait), park_close, retired guard.">_runner/wait_member · 977</span>
+      <span class="mod" data-info="on_step_completed, cyclic edges, freeze/escalate, rollups, coordinator notifications.">_runner/outer_loop · 1,013</span>
+      <span class="mod" data-info="Per-repo git lock, junction unlink, provision, filtered staging, checked commit.">_runner/worktrees_git · 681</span>
+      <span class="mod" data-info="CAS-only handback; no raw shutil.copy2 onto project_root.">_runner/worktrees_handback · 487</span>
+      <span class="mod hot" data-info="Anti-stall watchdog, partitioned-root sweep, hourly retention, passive WAL.">watchdog · 1,792</span>
+      <span class="mod" data-info="11+ DomainPacks and verification oracles.">domain_packs · 575</span>
+    </div>
+  </div>
+
+  <div class="lane">
+    <div class="tag"><div class="n">L5 · PROJECTION</div><div class="t">Board API v3</div><div class="m">facade · 77 L + 10,393 L</div></div>
+    <div class="body">
+      <span class="mod facade" data-info="77 L facade; API_VERSION = 3 preserved.">board_state · 77</span>
+      <span class="mod" data-info="Viewer fencing, room discovery, DB identity, schema info.">_board/room_auth · 983</span>
+      <span class="mod" data-info="Single-roundtrip per-table watermarks and _SLICE_CACHE.">_board/watermarks · 521</span>
+      <span class="mod" data-info="state_payload / stream_payload / payload_for assembly.">_board/projection · 910</span>
+      <span class="mod" data-info="Members, runtime liveness, orphans, canonical 11-state mascot activity.">_board/members_liveness · 1,015</span>
+      <span class="mod" data-info="Messages, files/artifacts, claims, claim history, blackboard.">_board/artifacts_board · 950</span>
+      <span class="mod" data-info="Hive graph, mentions, timeline waterfall, critical path.">_board/graph_timeline · 831</span>
+      <span class="mod" data-info="Strict needs_you escalations and human-only gates.">_board/escalations · 772</span>
+      <span class="mod facade" data-info="155 L FastAPI router facade; 15 routes; ?mode=ro; synthetic package on bare load.">dashboard/plugin_api · 155</span>
+      <span class="mod" data-info="Viewer/room/rate-limit/DB auth; normalizes scope_id=all to root.">dashboard/auth · 890</span>
+      <span class="mod" data-info="GET /state, /telemetry, /brief, /audit/verify, /replay, /flamegraph, /transcript.">routes_read · 1,043</span>
+      <span class="mod" data-info="WS /ws fine slices, lane deltas, lightweight rev signature.">ws_transport · 777</span>
+    </div>
+  </div>
+
+  <div class="lane">
+    <div class="tag"><div class="n">L6 · COCKPIT</div><div class="t">Hermes Desktop</div><div class="m">22 modules · 23,067 L</div></div>
+    <div class="body">
+      <span class="mod facade" data-info="register(ctx) host slots, ctx.onEvent('*') router.">14-index · 170</span>
+      <span class="mod" data-info="SDK bindings, atoms, live streams, lightbox, mascot inspector.">01-state · 1,383</span>
+      <span class="mod" data-info="WS -> SSE -> 3.5s HTTP poll; useSwarm/useTelemetry/useLane.">06-transport · 403</span>
+      <span class="mod" data-info="Mascot data, SVG renderer, WAAPI rig; 311 byte-identical SVGs.">03a/b/c · 3,162</span>
+      <span class="mod" data-info="Overview chrome, workstreams, blackboard/governance panels.">07a/b/c · 3,828</span>
+      <span class="mod" data-info="Ascending board feed, filters, sticky sentinel.">08-board · 675</span>
+      <span class="mod" data-info="Transcript, lane detail, adaptive cards/tiles/matrix.">09a/b/c · 3,320</span>
+      <span class="mod" data-info="Hive hex canvas, mentions, timeline, flamegraph, replay scrubber.">10a/b · 3,309</span>
+      <span class="mod" data-info="Files tab, command palette, resizable panel, status bar.">11-panel · 1,600</span>
+      <span class="mod" data-info="65 RTL logical-property conversions; EN/AR bundles with parity.">12-styles · 1,111 · 13-i18n · 920</span>
+    </div>
+  </div>
+
+  <div class="lane">
+    <div class="tag"><div class="n">L7 · PERSISTENCE</div><div class="t">SQLite + files</div><div class="m">schema v8 · API v3</div></div>
+    <div class="body">
+      <span class="mod" data-info="SCHEMA_VERSION 8, 19 base tables + facts_fts, idempotent migrations.">store_schema · 812</span>
+      <span class="mod" data-info="Owner partitions sessions/<owner>/swarm.db; lineage routes session, scope_id, tip_session_id.">partitions + lineage</span>
+      <span class="mod" data-info="New in v24: O(1) board_seq allocator.">scope_counters</span>
+      <span class="mod" data-info="New in v24: durable AIMD, bounces, pending wake payloads, edge loops.">runtime_kv</span>
+      <span class="mod" data-info="CAS blobs (25 MiB), SHA-256 audit_chain, playbooks.db, live_state.json sidecar.">blobs · audit · playbooks</span>
+    </div>
+  </div>
+
+  <div class="card" id="modinfo" style="margin-top:14px">
+    <h3>Module detail</h3>
+    <p>Click any module chip above.</p>
+  </div>
+</section>
+
+<!-- ================= FLOWS ================= -->
+<section class="view" id="v-flows">
+  <div class="card" style="margin-bottom:14px"><h3>Seven load-bearing flows</h3><p>Each flow names the facade entry point and the modules that actually do the work. These are the paths the v24 tests and live E2E exercise.</p></div>
+
+  <h3 style="font-size:13px;margin:18px 0 8px;color:var(--muted)">1 · Entry, opt-in, cold-session dormancy</h3>
+  <div class="flow">
+    <div class="step"><div class="n">01</div><div class="t">User intent</div><div class="d">/swarm, /swarm-goal, skill read (advisory), explicit request</div></div>
+    <div class="step"><div class="n">02</div><div class="t">Opt-in classifier</div><div class="d">_hooks/opt_in rejects synthetic user frames; /swarm off disarms</div></div>
+    <div class="step"><div class="n">03</div><div class="t">Arm + hint</div><div class="d">_SWARM_ARMED_HINT delivered on Turn 1, not Turn 2</div></div>
+    <div class="step"><div class="n">04</div><div class="t">Cold fast-pass</div><div class="d">_KNOWN_COLD_SESSIONS O(1); zero SQLite opens off-swarm</div></div>
+    <div class="step"><div class="n">05</div><div class="t">Vision-Only Primary</div><div class="d">pre_tool gates project writes; measurement allowed</div></div>
+  </div>
+
+  <h3 style="font-size:13px;margin:22px 0 8px;color:var(--muted)">2 · Scope open and teammate spawn</h3>
+  <div class="flow">
+    <div class="step"><div class="n">01</div><div class="t">hive_scope(open)</div><div class="d">_tools/scope → _bus/scopes; partition + lineage row</div></div>
+    <div class="step"><div class="n">02</div><div class="t">hive_spawn</div><div class="d">role policy, warm revival or fresh clone</div></div>
+    <div class="step"><div class="n">03</div><div class="t">spawn_step</div><div class="d">_runner/spawn builds child via host bridge</div></div>
+    <div class="step"><div class="n">04</div><div class="t">Direct tools</div><div class="d">permitted hive_* promoted into child.tools; frozen snapshot</div></div>
+    <div class="step"><div class="n">05</div><div class="t">Roster row</div><div class="d">scope, role, session, worktree, state=spawning</div></div>
+  </div>
+
+  <h3 style="font-size:13px;margin:22px 0 8px;color:var(--muted)">3 · Worker turn, submit, verification</h3>
+  <div class="flow">
+    <div class="step"><div class="n">01</div><div class="t">wake_teammate</div><div class="d">steer/withdraw drained before park; durable wake text</div></div>
+    <div class="step"><div class="n">02</div><div class="t">Child turn</div><div class="d">PersistentRunner, KV-cache prefix reuse, stream callbacks</div></div>
+    <div class="step"><div class="n">03</div><div class="t">hive_submit</div><div class="d">evidence + verdict; anti-self-judge and critic fix</div></div>
+    <div class="step"><div class="n">04</div><div class="t">on_step_completed</div><div class="d">edges, loops, rollups; parent coordinator notified</div></div>
+    <div class="step"><div class="n">05</div><div class="t">Close / reopen</div><div class="d">tree-wide QA summary; child pods covered</div></div>
+  </div>
+
+  <h3 style="font-size:13px;margin:22px 0 8px;color:var(--muted)">4 · Worktree and merge queue (data-loss path)</h3>
+  <div class="flow">
+    <div class="step"><div class="n">01</div><div class="t">Provision</div><div class="d">per-repo lock; &lt;bus_root&gt;/wt/&lt;sha12&gt;; junction hydrate</div></div>
+    <div class="step"><div class="n">02</div><div class="t">Worker edits</div><div class="d">confined to worktree; host project read-only</div></div>
+    <div class="step"><div class="n">03</div><div class="t">Stage + commit</div><div class="d">filtered pathspec; checked git commit return code</div></div>
+    <div class="step"><div class="n">04</div><div class="t">Merge queue</div><div class="d">serialized; failed/cancelled lanes never reach root</div></div>
+    <div class="step"><div class="n">05</div><div class="t">Handback</div><div class="d">CAS blobs only; junction unlink before cleanup</div></div>
+  </div>
+
+  <h3 style="font-size:13px;margin:22px 0 8px;color:var(--muted)">5 · Board projection and transport</h3>
+  <div class="flow">
+    <div class="step"><div class="n">01</div><div class="t">Read-only DB</div><div class="d">?mode=ro; viewer fencing; root owner</div></div>
+    <div class="step"><div class="n">02</div><div class="t">Watermarks</div><div class="d">single round trip per table; _SLICE_CACHE</div></div>
+    <div class="step"><div class="n">03</div><div class="t">Payload v3</div><div class="d">state/stream payload; incremental audit verify</div></div>
+    <div class="step"><div class="n">04</div><div class="t">WS / SSE</div><div class="d">fine slices, lane deltas, zero idle polling</div></div>
+    <div class="step"><div class="n">05</div><div class="t">5-tab cockpit</div><div class="d">Overview, Board, Members, Files, Graph</div></div>
+  </div>
+
+  <h3 style="font-size:13px;margin:22px 0 8px;color:var(--muted)">6 · Watchdog, retention, liveness</h3>
+  <div class="flow">
+    <div class="step"><div class="n">01</div><div class="t">10s sweep</div><div class="d">S1–S5 stall heuristics; 300s long-tool heartbeat</div></div>
+    <div class="step"><div class="n">02</div><div class="t">Partition roots</div><div class="d">lineage active roots only; legacy base DB skipped</div></div>
+    <div class="step"><div class="n">03</div><div class="t">Nudge ladder</div><div class="d">bounded, human-mute ceiling</div></div>
+    <div class="step"><div class="n">04</div><div class="t">Retention</div><div class="d">hourly; closed partitions + orphan CAS; audit chain intact</div></div>
+    <div class="step"><div class="n">05</div><div class="t">WAL</div><div class="d">passive checkpoint above 16 MiB; no live TRUNCATE</div></div>
+  </div>
+
+  <h3 style="font-size:13px;margin:22px 0 8px;color:var(--muted)">7 · Install and upgrade</h3>
+  <div class="flow">
+    <div class="step"><div class="n">01</div><div class="t">Stage</div><div class="d">clean tree into sibling staging dir; tests/caches excluded</div></div>
+    <div class="step"><div class="n">02</div><div class="t">Swap</div><div class="d">atomic dir swap; Windows lock fallback to file.new + os.replace</div></div>
+    <div class="step"><div class="n">03</div><div class="t">Manifest</div><div class="d">SHA-256 per file; version; source; partial_locked flag</div></div>
+    <div class="step"><div class="n">04</div><div class="t">Verify</div><div class="d">manifest + repo parity + config + namespace + import</div></div>
+    <div class="step"><div class="n">05</div><div class="t">Activate</div><div class="d">new chat for Python; Desktop reload for plugin.js</div></div>
+  </div>
+</section>
+
+<!-- ================= DATA ================= -->
+<section class="view" id="v-data">
+  <div class="grid g3" style="margin-bottom:14px">
+    <div class="kpi"><div class="v">8</div><div class="l">SCHEMA_VERSION</div><div class="d">19 base tables + facts_fts</div></div>
+    <div class="kpi"><div class="v">3</div><div class="l">Board API version</div><div class="d">15 routes · 14 HTTP + 1 WS</div></div>
+    <div class="kpi"><div class="v">3</div><div class="l">lineage tables</div><div class="d">session, scope, active roots</div></div>
+  </div>
+
+  <div class="split">
+    <div class="card">
+      <h3>Storage topology</h3>
+      <table>
+        <tr><th>Store</th><th>Contents</th><th>v24 change</th></tr>
+        <tr><td class="mono">swarm_bus.db</td><td>scopes, steps, edges, roster, messages, claims, claim_history, artifacts, facts, reviews, verdicts, campaigns, worktrees, merge queue, pending actions, audit_chain</td><td>19 tables, FTS5 facts, <code>idx_audit_actor_ts</code></td></tr>
+        <tr><td class="mono">sessions/&lt;owner&gt;/swarm.db</td><td>owner partition; same schema</td><td>legacy base DB no longer swept</td></tr>
+        <tr><td class="mono">scope_counters</td><td>next board sequence per root</td><td class="good">new: O(1) board_seq</td></tr>
+        <tr><td class="mono">runtime_kv</td><td>AIMD, bounces, pending wake payloads, edge loops</td><td class="good">new: durable control state</td></tr>
+        <tr><td class="mono">session_lineage.db</td><td>session_routes, scope_routes, active_roots</td><td>partition routing, read-only lookups</td></tr>
+        <tr><td class="mono">playbooks.db</td><td>opt-in Reflexion rules, quarantined→active→demoted</td><td>single canonical path, WAL</td></tr>
+        <tr><td class="mono">blobs/</td><td>CAS artifacts, 25 MiB cap, SHA-256</td><td>retention + ref-counted GC</td></tr>
+        <tr><td class="mono">audit_chain</td><td>SHA-256 chained decisions</td><td>O(1) incremental verify on /state</td></tr>
+        <tr><td class="mono">live_state.json</td><td>cross-process live turns/streams/telemetry</td><td class="good">new: 500 ms atomic sidecar</td></tr>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3>HTTP / WS surface (15 routes)</h3>
+      <table>
+        <tr><th>Route</th><th>Method</th><th>Notes</th></tr>
+        <tr><td class="mono">/state</td><td>GET</td><td>v3 payload, slice cache, incremental audit</td></tr>
+        <tr><td class="mono">/telemetry</td><td>GET</td><td>state.db ⋈ live telemetry</td></tr>
+        <tr><td class="mono">/events</td><td>GET</td><td>SSE watermark shim, event-driven</td></tr>
+        <tr><td class="mono">/ws</td><td>WS</td><td>ready→hello→patch→lane_delta</td></tr>
+        <tr><td class="mono">/say</td><td>POST</td><td>root owner only, rate-limited</td></tr>
+        <tr><td class="mono">/transcript</td><td>GET</td><td>lane transcript</td></tr>
+        <tr><td class="mono">/artifact</td><td>GET</td><td>confined CAS blob</td></tr>
+        <tr><td class="mono">/attachment</td><td>GET</td><td>confined attachment</td></tr>
+        <tr><td class="mono">/brief</td><td>GET</td><td>room brief</td></tr>
+        <tr><td class="mono">/campaign/control</td><td>POST</td><td>pause/resume</td></tr>
+        <tr><td class="mono">/audit/verify</td><td>GET</td><td>full chain verify</td></tr>
+        <tr><td class="mono">/approvals/resolve</td><td>POST</td><td>root human owner only</td></tr>
+        <tr><td class="mono">/replay</td><td>GET</td><td>state at seq</td></tr>
+        <tr><td class="mono">/fork</td><td>POST</td><td>fork scope at seq</td></tr>
+        <tr><td class="mono">/flamegraph</td><td>GET</td><td>Kahn topo + spans; <code>all</code>→root</td></tr>
+      </table>
+      <p class="hint">All GET routes open the DB with <code>?mode=ro</code>; every mutation is audited.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SECURITY ================= -->
+<section class="view" id="v-security">
+  <div class="card" style="margin-bottom:14px"><h3>Invariant matrix</h3><p>The acceptance contract from the consultation, and where each invariant is enforced in v24. A green row is covered by a targeted v24 test; amber is enforced but not exercised end-to-end in this session.</p></div>
+  <table>
+    <tr><th>Invariant</th><th>Enforcement</th><th>v24 state</th></tr>
+    <tr><td><b>CS-1</b> cold-session storage isolation</td><td><code>_guard/storage_paths</code> + <code>_hooks/pre_tool</code>; only active swarm paths blocked</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>CS-2</b> O(1) non-swarm dormancy</td><td><code>_KNOWN_COLD_SESSIONS</code> fast-pass; no middlewares; zero SQLite opens</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>B1-SEC</b> role-as-tool repair</td><td>pre_tool rewrites role calls to <code>hive_spawn</code>, then runs all gates</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>A2-REG</b> advisory discovery</td><td>skill read never arms; explicit arm only; <code>/swarm off</code> disarms</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>C1–C5</b> lifecycle, adoption, retries</td><td>roster 5 states, park_close, claim retention, retry attempt accounting</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>B2–B5</b> boundaries, judges, claims, attachments</td><td>judge read-only, tree-wide claims, confined attachments, CAS</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>E1–E4</b> measurement rights</td><td>read-only measurement allowed; mutation detected by shell/AST/JS scan</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>G1/G2</b> authority precedence</td><td>user &gt; repo &gt; hooks &gt; schemas &gt; config &gt; memory; stale memory ignored</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>D1/D2</b> deterministic board</td><td>read-only projection, viewer fencing, strict <code>needs_you</code></td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>0 = unlimited</b> scaling</td><td><code>clamp_nonneg_int(... allow_zero_unlimited=True)</code>; cycle detection unconditional</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>Tier-3 approvals</b></td><td>root human only; single-use <code>approval_has_valid(consume=True)</code>; per-segment matching</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>Oracle custody</b></td><td><code>subject_to_oracle_guard</code>; amendment SQL; judge scratch</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>Worktree safety</b></td><td>CAS-only handback, junction unlink, per-repo lock, checked commit</td><td class="good">enforced · tested</td></tr>
+    <tr><td><b>Plugin-only</b></td><td>plugin code lives in <code>packages/plugin</code>; no import of bridge</td><td class="warn">core SDK patch ⚠</td></tr>
+  </table>
+  <div class="card" style="margin-top:14px;border-color:#7f2438">
+    <h3 class="bad">The one honest exception: hermes-agent core</h3>
+    <p>Owner Decision #1 authorized a small generic <code>defer="never"</code> capability so Primary can call <code>hive_*</code> directly. It is implemented as a working-tree patch in the installed <code>hermes-agent</code>: <code>hermes_cli/plugins_context.py</code> (+21/−1) and <code>tools/deferral.py</code> (+76/−13), 84 insertions total, uncommitted. It is not a plugin file; a Hermes update can overwrite it. Everything else remains plugin-only.</p>
+  </div>
+</section>
+
+<!-- ================= WAVES ================= -->
+<section class="view" id="v-waves">
+  <div class="road" style="margin-bottom:16px">
+    <div class="w"><div class="id">W0</div><div class="h">P0 correctness</div><div class="s">lifecycle, worktrees, security, direct tools, cyclic edges</div><div class="ok">SHIPPED</div></div>
+    <div class="w"><div class="id">W1</div><div class="h">Scale engine</div><div class="s">SQLite contention, cold cost, durable control state</div><div class="ok">SHIPPED</div></div>
+    <div class="w"><div class="id">W2</div><div class="h">Schemas &amp; board</div><div class="s">Loose-In parity, cache, transport slices</div><div class="ok">SHIPPED</div></div>
+    <div class="w"><div class="id">W3</div><div class="h">Decomposition</div><div class="s">facades + 7 subpackages + seam fixes</div><div class="ok">SHIPPED</div></div>
+    <div class="w"><div class="id">W4</div><div class="h">Desktop &amp; E2E</div><div class="s">22 modules, RTL, live gateway</div><div class="ok">SHIPPED</div></div>
+    <div class="w"><div class="id">W5</div><div class="h">Installer &amp; docs</div><div class="s">atomic swap, SHA-256, 24.0.0</div><div class="ok">SHIPPED</div></div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <h3>Defects closed</h3>
+    <p>46 verified items from the consultation: 15 brief defects (<code>B-01..B-15</code>) + 28 new code catches (<code>NC-1..NC-28</code>) + 3 live opt-in catches (<code>NC-29..NC-31</code>). Five more were caught during the v24 integration itself and are listed separately. The table names the landed fix, not the plan.</p>
+  </div>
+
+  <div class="split">
+    <div class="panel-list">
+      <div class="row"><div class="i">NC-11</div><div class="x"><b>Teammates get hive_* directly.</b> Direct promotion into <code>child.tools</code>, frozen snapshot, plugin-only. Primary uses the core <code>defer="never"</code> flag.</div></div>
+      <div class="row"><div class="i">NC-12/2/15</div><div class="x"><b>Worktree data loss closed.</b> No <code>shutil.copy2</code> onto project_root; CAS-only harvest; junction unlink; per-repo lock; checked commit; ff/3-way landing.</div></div>
+      <div class="row"><div class="i">NC-16/17/18</div><div class="x"><b>Lifecycle truth.</b> Close keeps members dormant/standby, not retired; park keeps claims on open steps; retired lanes warm-revive without duplicate ghost rows.</div></div>
+      <div class="row"><div class="i">NC-22/23/1</div><div class="x"><b>Broken public actions repaired.</b> Edges return canonical keys; fork uses <code>events.seq</code>; reparent passes kwargs; epoch 0 renders unlimited.</div></div>
+      <div class="row"><div class="i">NC-24/B-03</div><div class="x"><b>Tier-3 self-approval closed.</b> Root human only; single-use consumption; approvals persisted; per-segment shell/PS/execute_code matching.</div></div>
+      <div class="row"><div class="i">NC-25</div><div class="x"><b>Artifact confinement.</b> No arbitrary local reads; CAS blobs; reparse checks; artifact_add failures surface.</div></div>
+      <div class="row"><div class="i">NC-5/B-13</div><div class="x"><b>Scale engine.</b> WeakKeyDictionary locks; once-per-inode schema cache; scope_counters; runtime_kv; 1s batch flush; no live TRUNCATE; retention in watchdog.</div></div>
+      <div class="row"><div class="i">B-01/B-14</div><div class="x"><b>Cold purity.</b> No stale write lockout leak; zero SQLite opens on cold turns; cross-OS tokenizer fixes Windows backslash false blocks.</div></div>
+    </div>
+    <div class="panel-list">
+      <div class="row"><div class="i">NC-3/B-07</div><div class="x"><b>Oracle + judge.</b> Amendment SQL repaired; 7 builders added; judge scratch decoupled from review_paths.</div></div>
+      <div class="row"><div class="i">NC-26</div><div class="x"><b>Critic verdicts accepted.</b> Judge roles derived dynamically; same-model-family surfaced.</div></div>
+      <div class="row"><div class="i">NC-27/28</div><div class="x"><b>Fractal hierarchy.</b> Child close wakes parent coordinator; tree-wide QA; sibling claim overlap; consistent latest coordinator; @parent routing.</div></div>
+      <div class="row"><div class="i">NC-19/20/21</div><div class="x"><b>Warm wake.</b> No stuck-active race; durable wake text; event-driven wait with zero 350 ms polling.</div></div>
+      <div class="row"><div class="i">NC-8/B-12</div><div class="x"><b>Board performance.</b> Slice cache, O(1) audit, fine WS slices, unified telemetry, correct flamegraph topo/tip/spans.</div></div>
+      <div class="row"><div class="i">B-09/B-10</div><div class="x"><b>Schema/config parity.</b> Full Loose-In params, role enum, line anchors; config choices/defaults centralized; 0=unlimited restored.</div></div>
+      <div class="row"><div class="i">B-11</div><div class="x"><b>No 128-session cliff.</b> Active liveness unbounded; only text buffers capped; settled entries evicted.</div></div>
+      <div class="row"><div class="i">B-15/NC-9</div><div class="x"><b>Installer + cockpit.</b> Atomic stage/swap, SHA-256 verify, RTL logical CSS, 22-module build, live E2E.</div></div>
+      <div class="row"><div class="i">NC-29/30/31</div><div class="x"><b>Opt-in hijacks.</b> Synthetic user frames ignored; <code>/swarm off</code> disarms; casual “using swarm” no longer arms.</div></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px;border-color:#7c5a14">
+    <h3 class="warn">Caught during v24 integration (not in the consultation)</h3>
+    <div class="panel-list" style="margin-top:8px">
+      <div class="row"><div class="i">SEAM-1</div><div class="x">Nested <code>_tools</code> relative import silently disabled <code>runtime_state.get_runtime_config</code>: campaign default epochs fell back to 10, QA gate to strict. Fixed with parent-package resolution + regression test.</div></div>
+      <div class="row"><div class="i">SEAM-2</div><div class="x">Same seam made <code>_ensure_watchdog_started</code> a silent no-op. Fixed.</div></div>
+      <div class="row"><div class="i">SEAM-3</div><div class="x">Facade decomposition made the watchdog's “test-patched db” heuristic always true, so it swept the stale legacy base DB. Fixed: only explicit override sweeps it.</div></div>
+      <div class="row"><div class="i">SEAM-4</div><div class="x">Schema-parity lint only read the 70-line facade and could not see handler properties. Tests now scan <code>_tools/*</code>.</div></div>
+      <div class="row"><div class="i">SEAM-5</div><div class="x"><code>/flamegraph?scope_id=all</code> returned 404 while <code>/state</code> and <code>/telemetry</code> normalized it. Caught by the new live E2E; fixed and regression-tested.</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= DELTA ================= -->
+<section class="view" id="v-delta">
+  <div class="split" style="margin-bottom:14px">
+    <div class="card">
+      <h3 class="good">What is measurably better</h3>
+      <table>
+        <tr><th>Metric</th><th>v23</th><th>v24</th></tr>
+        <tr><td>Largest Python module</td><td>9,103 L</td><td class="good">1,816 L (−80%)</td></tr>
+        <tr><td>Modules over 1,800 L</td><td>4</td><td class="good">1 (1,816)</td></tr>
+        <tr><td>Facade size</td><td>monoliths</td><td class="good">20–155 L</td></tr>
+        <tr><td>Collected tests</td><td>240</td><td class="good">317</td></tr>
+        <tr><td>Desktop modules</td><td>14</td><td>22 (all ≤1,800)</td></tr>
+        <tr><td>RTL coverage</td><td>none</td><td class="good">5 tabs × 3 widths</td></tr>
+        <tr><td>Installer parity</td><td>line-based</td><td class="good">SHA-256 per file</td></tr>
+        <tr><td>Live gateway E2E</td><td>none</td><td class="good">uvicorn + Chromium</td></tr>
+        <tr><td>Worktree failures writing root</td><td>yes</td><td class="good">no</td></tr>
+        <tr><td>Teammates using tool_search for hive_*</td><td>always</td><td class="good">never</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3 class="warn">What is not better / still debt</h3>
+      <ul class="tight">
+        <li><b>Raw LOC rose +10,267 (+17.9%).</b> The consultation projected −8,500. Facade and re-export scaffolding cost more than the deleted boilerplate. Reported, not hidden.</li>
+        <li><b>Three modules remain above 1,100 L:</b> <code>event_hub.py</code> 1,816, <code>watchdog.py</code> 1,792, <code>policies.py</code> 1,446. A W3.4 split is optional and not done.</li>
+        <li><b>Docs dossiers 01–06 are v23 behavioral baselines.</b> They carry addenda and resolve through the new facade map; their line numbers were not rewritten line-by-line.</li>
+        <li><b>Core SDK patch is uncommitted.</b> 84 insertions in two <code>hermes-agent</code> files. It survives today, but a core update can overwrite it. No upstreaming or patch file is in place.</li>
+        <li><b>No live multi-agent swarm run this session.</b> The user explicitly said “no swarm”. Runtime correctness is covered by 317 tests, the live gateway E2E, and the installer gate — not by an actual multi-agent build.</li>
+        <li><b>Windows lock path is simulated.</b> The installer's <code>PermissionError</code> fallback is tested with monkeypatched rename/replace; it was not exercised against a real locked Electron handle.</li>
+        <li><b>No human visual review of the cockpit.</b> Headless Chromium proves layout/overflow/console behavior, not aesthetic judgment.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="grid g3">
+    <div class="kpi"><div class="v">−80%</div><div class="l">largest module</div><div class="d">9,103 → 1,816 L</div></div>
+    <div class="kpi"><div class="v">+10,267</div><div class="l">net Python LOC</div><div class="d">the honest miss</div></div>
+    <div class="kpi"><div class="v">+77</div><div class="l">tests collected</div><div class="d">240 → 317</div></div>
+  </div>
+</section>
+
+<!-- ================= VERIFY ================= -->
+<section class="view" id="v-verify">
+  <div class="card" style="margin-bottom:14px">
+    <h3>Claim ladder · one candidate, one SHA</h3>
+    <p>Each row is a different fact at a different layer. No row is inferred from the one above it.</p>
+  </div>
+  <table>
+    <tr><th>Row</th><th>State</th><th>Evidence</th></tr>
+    <tr><td>Source complete</td><td class="good">YES</td><td>branch <code>v24-production-hardening</code>, commit <code>5fdd854</code>, clean tree, 167 files, +85,704/−66,040</td></tr>
+    <tr><td>Gate complete</td><td class="good">YES</td><td><code>pytest packages/plugin/tests -q</code> → 315 passed, 2 skipped, 0 failed (317 collected), 86.76 s</td></tr>
+    <tr><td>Built</td><td class="good">YES</td><td><code>node build.mjs</code> → v24.0.0, 22 modules, 23,067 L, 984,860 B, <code>node --check OK</code></td></tr>
+    <tr><td>Desktop contract</td><td class="good">YES</td><td><code>surface.test.mjs</code> ALL CHECKS PASSED; <code>browser_verify.mjs</code> EN + AR RTL all tabs, 0 overflow/console/page errors</td></tr>
+    <tr><td>Live transport</td><td class="good">YES</td><td><code>live_gateway_e2e.py</code> 2 passed: real uvicorn HTTP+WS+SSE and compiled plugin.js in Chromium</td></tr>
+    <tr><td>Namespace disjoint</td><td class="good">YES</td><td><code>check_tool_namespaces.py</code> 9 + 7, intersection [], 0 collisions</td></tr>
+    <tr><td>Installed</td><td class="good">YES</td><td><code>install.py</code> staged+swapped 119 plugin + 2 desktop + 8 skill files; config already enabled</td></tr>
+    <tr><td>Install parity</td><td class="good">YES</td><td><code>install.py --verify</code> → OK, version 24.0.0, 129 files, skills [swarm, swarm-cooperation]</td></tr>
+    <tr><td>Installed runtime</td><td class="good">YES</td><td><code>hermes plugins doctor</code> on installed path → 24.0.0, import/registration OK, 9 tools, 18 hooks</td></tr>
+    <tr><td>Pushed</td><td class="good">YES</td><td>origin/master = origin/v24-production-hardening = <code>5fdd85445132c878a72a3a3b6bef74a5a6e73f52</code></td></tr>
+    <tr><td>Live multi-agent behavior</td><td class="warn">UNVERIFIED</td><td>no swarm run in this session by explicit user instruction</td></tr>
+    <tr><td>Real locked-file upgrade</td><td class="warn">UNVERIFIED</td><td>simulated PermissionError only</td></tr>
+  </table>
+
+  <div class="split" style="margin-top:14px">
+    <div class="card">
+      <h3>Git receipt</h3>
+      <table>
+        <tr><th>Ref</th><th>SHA</th><th>State</th></tr>
+        <tr><td class="mono">master</td><td class="mono">5fdd854</td><td class="good">pushed</td></tr>
+        <tr><td class="mono">v24-production-hardening</td><td class="mono">5fdd854</td><td class="good">pushed</td></tr>
+        <tr><td class="mono">v23-production-hardening</td><td class="mono">87df413</td><td>deleted locally; contained in master</td></tr>
+        <tr><td class="mono">v22-hardening</td><td class="mono">d9143f6</td><td>deleted locally; contained in master</td></tr>
+      </table>
+      <p class="hint">Remote: github.com/MAHDI-AQ/hermes-swarm</p>
+    </div>
+    <div class="card">
+      <h3>What to do next</h3>
+      <ul class="tight">
+        <li><b>Load the new plugin:</b> open a new chat (Python tools/hooks) and reload Hermes Desktop from the tray (plugin.js).</li>
+        <li><b>Run one real swarm</b> on a small task to turn the last UNVERIFIED row green.</li>
+        <li><b>Decide the core patch's home:</b> commit it in a hermes-agent fork, upstream it, or carry a patch file so an update cannot erase it.</li>
+        <li><b>Optional W3.4:</b> split <code>event_hub</code>, <code>watchdog</code>, <code>policies</code> to meet the 1,100-L guide.</li>
+        <li><b>Optional docs pass:</b> regenerate dossiers 01–06 instead of addenda.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <span>hermes-swarm v24.0.0 · commit 5fdd854 · generated 2026-12-11</span>
+  <span>source: packages/plugin + packages/desktop · measured, not estimated</span>
+</footer>
+</div>
+
+<script>
+(function(){
+  const tabs=[...document.querySelectorAll('#tabs button')];
+  const views=[...document.querySelectorAll('section.view')];
+  function show(v){
+    tabs.forEach(b=>b.classList.toggle('on',b.dataset.v===v));
+    views.forEach(s=>s.classList.toggle('on',s.id==='v-'+v));
+    history.replaceState(null,'','#'+v);
+  }
+  tabs.forEach(b=>b.addEventListener('click',()=>show(b.dataset.v)));
+  const hash=location.hash.replace('#','');
+  if(hash && document.getElementById('v-'+hash)) show(hash);
+
+  const info=document.getElementById('modinfo');
+  document.querySelectorAll('.mod[data-info]').forEach(el=>{
+    el.addEventListener('click',()=>{
+      while(info.firstChild) info.removeChild(info.firstChild);
+      const h=document.createElement('h3');
+      h.textContent=el.textContent.trim();
+      const p=document.createElement('p');
+      p.textContent=el.dataset.info;
+      info.appendChild(h);
+      info.appendChild(p);
+      info.scrollIntoView({behavior:'smooth',block:'nearest'});
+    });
+  });
+})();
+</script>
+</body>
+</html>
