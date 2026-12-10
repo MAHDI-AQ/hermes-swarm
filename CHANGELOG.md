@@ -26,6 +26,21 @@ Wave 1 of the v22 hardening pass against `docs/v22-defect-ledger.md` (defects A1
 - **Coordinator may write the swarm record (`policies.py`).** `_COORDINATOR_COORD_GLOBS` now includes
   `Evidence/`, `Handoffs/`, `Authority/`, `Execution/`, `Plans/` and `claims/`, so the coordinator can
   keep claim records, wave notes and evidence while project source stays read-only.
+- **Measurement is not building (`__init__.py`).** `execute_code` is now judged by what it does: a
+  read-only measurement script (hash, line count) is allowed even for an armed Primary, and a detected
+  mutation still blocks. Plain inspection commands (`sha256sum`, `wc`, `git diff`, …) pass a narrow
+  allowlist before the QA/shell classifier, so "inspect the proof" no longer fails as "self-verify".
+- **Every writable lane keeps the record (`policies.py`, `plugin.yaml`).** Lanes get the record globs in
+  addition to their assigned paths, so a coder can always write its own claim and evidence note. The new
+  `record_globs` setting overrides the shipped folder names for installers with other conventions.
+- **Wake hygiene and honest retries (`__init__.py`, `loop_driver.py`).** A lane that parks or reports a
+  blocker is no longer forced into a partial submit, `pre_verify` nudges at most once per turn, and a
+  retry consumes an attempt only for a real failure (clamped at `max_attempts`).
+- **Claims are visible (`tools.py`).** `hive_scope(action="status")` lists claim rows even when the lease
+  has expired (`live: false`) instead of reporting an empty list while claims exist.
+- **Owner precedence (`__init__.py`).** The Primary prompt's authority order now starts at the user's
+  newest instruction; a stale sentence in a prompt, memory, skill or tool description can no longer
+  outrank what the owner just asked for.
 
 ## [21.0.0] - 2026-12-09 — Worktree CWD-Safe Shell, Venv Read-Only QA, Auto-Handback, 3-Tier QA & Zero-Turn Integration
 
