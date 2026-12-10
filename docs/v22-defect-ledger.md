@@ -28,7 +28,7 @@ Suite on this branch: `224 passed, 2 skipped, 3 failed` — the 3 failures pre-d
 | B5 | `hive_artifact publish(path=…)` rejects files the same role may write | feed the caller's effective write paths into `_resolve_confined_attachment_path`'s `allowed_roots` |
 | C1 | Split-created steps survive the spawn's own steps → phantom `active` steps | dedupe step sets on spawn; never leave orphans `active` |
 | C2 | Coordinator's step reads `skipped` while its member reads `active` | step state derives from member state |
-| C3 | Retry accounting off (`attempt 4` of `max_attempts 3`; BLOCK == crash) | clamp and classify: BLOCK does not consume an attempt |
+| C3 | Retry accounting off (`attempt 4` of `max_attempts 3`; BLOCK == crash) | **done (wave 1b):** `wake_teammate` re-bind now bumps `attempt` only for `waiting`/`failed` and clamps at `max_attempts`; a BLOCK no longer consumes an attempt | test pending — the change is exercised by the wake re-bind path, not yet asserted directly |
 | C4 | False "modified 1 file(s) and cannot finish yet. Missing: call hive_submit" wake | wake only on completion or an explicit stall |
 | D1 | `status.claims` is `[]` while claims exist on disk | read claims from the store into the status payload |
 | D2 | No claim history | keep released/expired leases, expose them in status/inbox |

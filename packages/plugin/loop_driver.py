@@ -4042,7 +4042,11 @@ def wake_teammate(
                 "UPDATE steps SET child_session = ?, subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
                 "status = CASE WHEN status IN ('pending', 'waiting', 'failed', 'blocked') THEN 'active' ELSE status END, "
                 "started_ts = COALESCE(started_ts, ?), "
-                "attempt = CASE WHEN status IN ('waiting', 'failed', 'blocked') THEN attempt + 1 ELSE attempt END "
+                # A retry consumes an attempt only for a real failure (crash or stall). A BLOCK is a
+                # decision request, not a failed attempt, and no step may exceed its own max_attempts.
+                "attempt = CASE "
+                "WHEN status IN ('waiting', 'failed') THEN MIN(attempt + 1, COALESCE(max_attempts, attempt + 1)) "
+                "ELSE attempt END "
                 "WHERE scope_id = ? AND step_id = ?",
                 (canon_sid, str(claimed.get("subagent_id") or ""), time.time(), m_scope_id, int(step_id)),
             ),
