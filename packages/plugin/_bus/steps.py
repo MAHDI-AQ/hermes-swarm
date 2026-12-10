@@ -1,0 +1,696 @@
+"""Swarm bus submodule: steps."""
+from __future__ import annotations
+
+import json, os, sqlite3
+from typing import Any
+
+from ._ref import bus_ref as _b
+
+def _normalize_depends_on(depends_on: Any) -> Any:
+    """Normalize depends_on into compact JSON-serializable int list or predicate dict."""
+    if depends_on is None or depends_on == "":
+        return []
+    if isinstance(depends_on, str):
+        raw_s = depends_on.strip()
+        if not raw_s:
+            return []
+        try:
+            depends_on = json.loads(raw_s)
+        except Exception:
+            return []
+    if isinstance(depends_on, (list, tuple, set)):
+        out: list[Any] = []
+        for x in depends_on:
+            if isinstance(x, (dict, list, tuple)):
+                out.append(_normalize_depends_on(x))
+            else:
+                try:
+                    out.append(int(x))
+                except (TypeError, ValueError):
+                    pass
+        return out
+    if isinstance(depends_on, dict):
+        norm: dict[str, Any] = {}
+        for k in ("all", "any", "on_fail"):
+            if k in depends_on:
+                val = depends_on[k]
+                norm[k] = _normalize_depends_on(val if isinstance(val, (list, tuple, set)) else [val])
+        if "quorum" in depends_on and isinstance(depends_on["quorum"], dict):
+            q = depends_on["quorum"]
+            try:
+                req_k = max(0, int(q.get("k", 1)))
+            except (TypeError, ValueError):
+                req_k = 1
+            of_raw = q.get("of", [])
+            norm["quorum"] = {"k": req_k, "of": _normalize_depends_on(of_raw if isinstance(of_raw, (list, tuple, set)) else [of_raw])}
+        return norm
+    try:
+        return [int(depends_on)]
+    except (TypeError, ValueError):
+        return []
+
+def step_create(conn: sqlite3.Connection, scope_id: str, name: str = "", *, role_profile: str = "coder",
+                kind: str = "lane", max_attempts: int | None = None, depends_on: list[int] | dict[str, Any] | None = None,
+                work_packet: Any = None, requires_verdict: bool | int = 0, evidence_cmd: str = "",
+                git_base_sha: str = "", lane_key: str | None = None, race_group: str = "",
+                edges: Any = None, subscribe_facts: Any = None, backlog_item_id: int | None = None) -> int:
+    resolved_max = (
+        max(1, int(max_attempts))
+        if max_attempts is not None
+        else max(1, int(_b._policies.resolve_role_profile(role_profile).max_attempts))
+    )
+    deps_json = json.dumps(_normalize_depends_on(depends_on), ensure_ascii=False)
+    edges_json = _b._to_json(list(edges) if isinstance(edges, (list, tuple)) else (edges or []), "[]")
+    subs_list = [str(x).strip().lower() for x in (subscribe_facts or []) if str(x or "").strip()] if isinstance(subscribe_facts, (list, tuple, set)) else []
+    subs_json = json.dumps(list(dict.fromkeys(subs_list)), ensure_ascii=False)
+    eff_wp = dict(work_packet) if isinstance(work_packet, dict) else (_b._parse_meta(work_packet) if isinstance(work_packet, str) and work_packet.strip().startswith("{") else {})
+    if backlog_item_id is not None and int(backlog_item_id) > 0:
+        eff_wp["backlog_item_id"] = int(backlog_item_id)
+    elif work_packet is None:
+        eff_wp = None
+    wp_json = _b._to_json(eff_wp if eff_wp is not None else work_packet, "{}")
+    def _op() -> int:
+        if _b.scope_get(conn, scope_id) is None:
+            raise ValueError(f"no such scope {scope_id!r}")
+        cur = conn.execute(
+            "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"
+            " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key, race_group, edges_json, subscribe_facts_json)"
+            " VALUES(?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (scope_id, (name or "").strip()[:128], (role_profile or "coder").strip().lower(), (kind or "lane").strip().lower(),
+             resolved_max, deps_json, wp_json, 1 if requires_verdict else 0,
+             (evidence_cmd or "").strip(), (git_base_sha or "").strip(), lane_key, (race_group or "").strip()[:128],
+             edges_json, subs_json))
+        return int(cur.lastrowid or 0)
+    return int(_b._run_immediate(conn, _op))
+
+def step_get(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM steps WHERE scope_id=? AND step_id=?", (scope_id, int(step_id))).fetchone()
+    return dict(row) if row else None
+
+def step_list(conn: sqlite3.Connection, scope_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM steps WHERE scope_id=?" + (" AND status=?" if status else "") + " ORDER BY step_id ASC"
+    return [dict(r) for r in conn.execute(sql, [scope_id, status] if status else [scope_id]).fetchall()]
+
+def step_for_session(conn: sqlite3.Connection, scope_id: str, child_session: str) -> dict[str, Any] | None:
+    m = _b.member_row(conn, scope_id, child_session)
+    canon = m["child_session"] if m else child_session
+    row = conn.execute(
+        "SELECT * FROM steps WHERE scope_id=? AND child_session IN (?, ?) ORDER BY (status='active') DESC, (status='waiting') DESC, step_id DESC LIMIT 1",
+        (scope_id, canon, child_session),
+    ).fetchone()
+    return dict(row) if row else None
+
+def resolve_step_id_by_name(conn: sqlite3.Connection, scope_id: str, name: Any) -> int | None:
+    """Resolve @name, step name, lane_key, or numeric step ID within scope_id to its active/latest step_id."""
+    if not scope_id or name is None or isinstance(name, bool):
+        return None
+    if isinstance(name, int):
+        row = step_get(conn, scope_id, int(name))
+        return int(row["step_id"]) if row is not None else None
+    clean = str(name).strip().lstrip("@").strip()
+    if not clean:
+        return None
+    if clean.isdigit():
+        by_id = step_get(conn, scope_id, int(clean))
+        if by_id is not None:
+            return int(by_id["step_id"])
+    low = clean.lower()
+    prio = (
+        "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'waiting' THEN 1 WHEN 'pending' THEN 2"
+        " WHEN 'done' THEN 3 WHEN 'blocked' THEN 4 WHEN 'failed' THEN 5 ELSE 6 END, step_id DESC LIMIT 1"
+    )
+    row = conn.execute(
+        f"SELECT step_id FROM steps WHERE scope_id=? AND (lower(trim(COALESCE(lane_key, '')))=? OR lower(trim(COALESCE(name, '')))=?) {prio}",
+        (scope_id, low, low),
+    ).fetchone()
+    if row is not None:
+        return int(row["step_id"])
+    member = _b.resolve_member(conn, scope_id, clean)
+    if member is not None:
+        m_row = conn.execute(
+            f"SELECT step_id FROM steps WHERE scope_id=? AND child_session=? {prio}",
+            (scope_id, str(member["child_session"])),
+        ).fetchone()
+        if m_row is not None:
+            return int(m_row["step_id"])
+    return None
+
+def find_existing_open_step_for_lane(conn: sqlite3.Connection, scope_id: str, member_name: str) -> dict[str, Any] | None:
+    """Return any non-terminal ('pending', 'active', 'waiting') step owned by member_name in scope_id."""
+    clean = str(member_name or "").strip().lstrip("@").strip().lower()
+    if not scope_id or not clean:
+        return None
+    prio = "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END, step_id DESC LIMIT 1"
+    row = conn.execute(
+        f"SELECT * FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting')"
+        f" AND (lower(trim(COALESCE(lane_key, '')))=? OR lower(trim(COALESCE(name, '')))=?) {prio}",
+        (scope_id, clean, clean),
+    ).fetchone()
+    if row is not None:
+        return dict(row)
+    member = _b.resolve_member(conn, scope_id, clean)
+    if member is not None and str(member.get("state") or "") != _b.STATE_RETIRED:
+        cs = str(member.get("child_session") or "").strip()
+        if cs:
+            m_row = conn.execute(
+                f"SELECT * FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting') AND child_session=? {prio}",
+                (scope_id, cs),
+            ).fetchone()
+            if m_row is not None:
+                return dict(m_row)
+    return None
+
+def _eval_dep_expr(expr: Any, smap: dict[int, str]) -> bool:
+    if isinstance(expr, bool):
+        return bool(expr)
+    if isinstance(expr, (int, str)):
+        try:
+            return smap.get(int(expr)) in ("done", "skipped")
+        except (TypeError, ValueError):
+            return False
+    if isinstance(expr, list):
+        return all(_eval_dep_expr(d, smap) for d in expr)
+    if isinstance(expr, dict):
+        if "all" in expr:
+            items = expr["all"] if isinstance(expr["all"], list) else [expr["all"]]
+            if not all(_eval_dep_expr(d, smap) for d in items):
+                return False
+        if "any" in expr:
+            items = expr["any"] if isinstance(expr["any"], list) else [expr["any"]]
+            if items and not any(_eval_dep_expr(d, smap) for d in items):
+                return False
+        if "quorum" in expr:
+            q = expr["quorum"] if isinstance(expr["quorum"], dict) else {}
+            try:
+                req_k = max(0, int(q.get("k", 1)))
+            except (TypeError, ValueError):
+                req_k = 1
+            of_items = q.get("of", [])
+            if not isinstance(of_items, list):
+                of_items = [of_items]
+            if req_k > 0 and sum(1 for d in of_items if _eval_dep_expr(d, smap)) < req_k:
+                return False
+        if "on_fail" in expr:
+            fail_items = expr["on_fail"] if isinstance(expr["on_fail"], list) else [expr["on_fail"]]
+            if fail_items:
+                hit_fail = False
+                for d in fail_items:
+                    try:
+                        if smap.get(int(d)) in ("failed", "blocked"):
+                            hit_fail = True
+                            break
+                    except (TypeError, ValueError):
+                        continue
+                if not hit_fail:
+                    return False
+        return True
+    return False
+
+def _deps_satisfied(row: sqlite3.Row | dict[str, Any], smap: dict[int, str]) -> bool:
+    try:
+        deps = json.loads(row["depends_on_json"] or "[]")
+    except Exception:
+        deps = []
+    return _eval_dep_expr(deps, smap)
+
+def step_siblings_in_race_group(conn: sqlite3.Connection, scope_id: str, race_group: str, *, exclude_step_id: int = 0) -> list[dict[str, Any]]:
+    """Return all steps in scope_id sharing race_group (optionally excluding exclude_step_id)."""
+    rg = (race_group or "").strip()
+    if not scope_id or not rg:
+        return []
+    sql = "SELECT * FROM steps WHERE scope_id=? AND race_group=?"
+    params: list[Any] = [scope_id, rg]
+    if int(exclude_step_id or 0) > 0:
+        sql += " AND step_id!=?"
+        params.append(int(exclude_step_id))
+    return [dict(r) for r in conn.execute(sql + " ORDER BY step_id ASC", params).fetchall()]
+
+def step_ready(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
+    smap = {int(r["step_id"]): str(r["status"]) for r in rows}
+    return [dict(r) for r in rows if r["status"] == "pending" and _deps_satisfied(r, smap)]
+
+def step_claim_cas(conn: sqlite3.Connection, scope_id: str, child_session: str, role_name: str = "",
+                   *, subagent_id: str | None = None, lane_key: str | None = None, step_id: int | None = None) -> dict[str, Any] | None:
+    """Atomically claim a ready pending step under BEGIN IMMEDIATE."""
+    if not child_session:
+        raise ValueError("child_session is required")
+    wanted, target_step = (role_name or "").strip().lower(), int(step_id) if (step_id is not None and int(step_id) > 0) else 0
+    def _op() -> dict[str, Any] | None:
+        rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
+        smap = {int(r["step_id"]): str(r["status"]) for r in rows}
+        ready = [r for r in rows if r["status"] == "pending" and _deps_satisfied(r, smap)]
+        if not ready:
+            return None
+        if target_step:
+            chosen = next((r for r in ready if int(r["step_id"]) == target_step), None)
+            if chosen is None:
+                return None
+        else:
+            has_pinned_subagent = bool(subagent_id and any((r["subagent_id"] or "") == subagent_id for r in rows if r["status"] == "pending"))
+            chosen = next((r for r in ready if subagent_id and (r["subagent_id"] or "") == subagent_id), None)
+            if chosen is None and has_pinned_subagent:
+                return None
+            if chosen is None and lane_key:
+                chosen = next((r for r in ready if (r["lane_key"] or "") == lane_key), None)
+                if chosen is None:
+                    return None
+            if chosen is None and wanted:
+                chosen = next((r for r in ready if str(r["name"] or "").strip().lower() == wanted), None) or next((r for r in ready if str(r["role_profile"] or "").strip().lower() == wanted), None)
+            chosen = chosen or ready[0]
+        cur = conn.execute("UPDATE steps SET status='active', child_session=?, subagent_id=?, started_ts=COALESCE(started_ts, ?) WHERE scope_id=? AND step_id=? AND status='pending'",
+                           (child_session, subagent_id, _b._now(), scope_id, int(chosen["step_id"])))
+        return step_get(conn, scope_id, int(chosen["step_id"])) if cur.rowcount == 1 else None
+    return _b._run_immediate(conn, _op)
+
+def step_reassign_warm(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    member_name: str,
+    brief: str = "",
+    *,
+    paths: list[str] | None = None,
+    workstream: str = "",
+    depends_on: list[int] | dict[str, Any] | None = None,
+    created_by: str = "",
+    role_profile: str = "",
+    requires_verdict: bool | int | None = None,
+    git_base_sha: str = "",
+) -> dict[str, Any]:
+    """Create a fresh active follow-up step for an existing finished/dormant teammate reusing its warm child_session."""
+    raw_ref = str(member_name or "").strip()
+    clean_ref = raw_ref.lstrip("@").strip()
+    if not (scope_id and clean_ref):
+        return {"ok": False, "error": "scope_id and member_name are required"}
+    clean_paths = [str(p).strip() for p in (paths or []) if str(p).strip()]
+
+    def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
+            return {"ok": False, "error": f"scope {scope_id!r} is missing or closed"}
+        m = _b.resolve_member(conn, scope_id, clean_ref) or _b.member_row(conn, scope_id, raw_ref)
+        if m is None:
+            return {"ok": False, "error": f"member {raw_ref!r} not found in scope {scope_id!r}"}
+        if str(m.get("state") or "") == _b.STATE_RETIRED:
+            return {"ok": False, "error": f"member {m.get('role_name') or raw_ref!r} is retired", "retired": True}
+        cs = str(m.get("child_session") or "").strip()
+        if not cs or cs.startswith("spawning:"):
+            return {"ok": False, "error": f"member {m.get('role_name') or raw_ref!r} has no warm session"}
+        lane_name = str(m.get("role_name") or clean_ref).strip()[:128]
+        open_st = conn.execute(
+            "SELECT step_id, status FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting')"
+            " AND (child_session=? OR lower(trim(COALESCE(lane_key, '')))=lower(?) OR lower(trim(COALESCE(name, '')))=lower(?))"
+            " ORDER BY step_id DESC LIMIT 1",
+            (scope_id, cs, lane_name, lane_name),
+        ).fetchone()
+        if open_st is not None:
+            return {
+                "ok": False,
+                "error": f"member @{lane_name} already has open step #{int(open_st['step_id'])} ({open_st['status']})",
+                "step_id": int(open_st["step_id"]),
+                "status": str(open_st["status"]),
+            }
+        wave_row = conn.execute(
+            "SELECT COALESCE(MAX(wave_num), 0) AS mw FROM steps WHERE scope_id=?"
+            " AND (child_session=? OR lower(trim(COALESCE(lane_key, '')))=lower(?) OR lower(trim(COALESCE(name, '')))=lower(?))",
+            (scope_id, cs, lane_name, lane_name),
+        ).fetchone()
+        prev_wave = int(wave_row["mw"] or 0) if wave_row is not None else 0
+        next_wave = max(1, prev_wave + 1)
+        # NC-22: Carry forward edges_json and edge_loops from the most recent prior step on this lane
+        prev_step_row = conn.execute(
+            "SELECT edges_json, work_packet_json FROM steps WHERE scope_id=?"
+            " AND (child_session=? OR lower(trim(COALESCE(lane_key, '')))=lower(?) OR lower(trim(COALESCE(name, '')))=lower(?))"
+            " ORDER BY step_id DESC LIMIT 1",
+            (scope_id, cs, lane_name, lane_name),
+        ).fetchone()
+        prev_edges_json = str(prev_step_row["edges_json"] or "[]") if prev_step_row is not None else "[]"
+        prev_pkt = _b._parse_meta(prev_step_row["work_packet_json"]) if prev_step_row is not None else {}
+        prev_edge_loops = prev_pkt.get("edge_loops") if isinstance(prev_pkt.get("edge_loops"), dict) else None
+
+        eff_role = (role_profile or str(m.get("role_profile") or "coder")).strip().lower()
+        prof = _b._policies.resolve_role_profile(eff_role)
+        max_att = max(1, int(prof.max_attempts))
+        next_attempt = 1
+        try:
+            cur_paths = json.loads(m.get("allowed_paths_json") or "[]")
+            if not isinstance(cur_paths, list):
+                cur_paths = []
+        except Exception:
+            cur_paths = []
+        merged_paths = _b._merge_allowed_path_list(cur_paths, clean_paths) if clean_paths else [str(p) for p in cur_paths if str(p).strip()]
+        pkt: dict[str, Any] = {
+            "objective": (brief or "").strip(),
+            "reassigned_from_wave": prev_wave,
+        }
+        if prev_edge_loops:
+            pkt["edge_loops"] = dict(prev_edge_loops)
+        if workstream:
+            pkt["workstream"] = str(workstream).strip()[:128]
+        if created_by:
+            pkt["created_by"] = str(created_by).strip()[:128]
+        if merged_paths:
+            pkt["allowed_paths"] = merged_paths
+        deps_json = json.dumps(_normalize_depends_on(depends_on), ensure_ascii=False)
+        req_v = 1 if (requires_verdict if requires_verdict is not None else 0) else 0
+        now = _b._now()
+        cur = conn.execute(
+            "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, wave_num, depends_on_json,"
+            " work_packet_json, edges_json, requires_verdict, evidence_cmd, git_base_sha, child_session, subagent_id, lane_key, race_group, started_ts)"
+            " VALUES(?, ?, ?, 'lane', 'active', ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?)",
+            (
+                scope_id, lane_name, eff_role, next_attempt, max_att, next_wave, deps_json,
+                json.dumps(pkt, ensure_ascii=False), prev_edges_json, req_v, (git_base_sha or "").strip(),
+                cs, m.get("subagent_id"), lane_name, now,
+            ),
+        )
+        new_step_id = int(cur.lastrowid or 0)
+        # NC-19: Leave roster.state='waiting' so roster_try_wake performs the single atomic waiting -> active CAS!
+        conn.execute(
+            "UPDATE roster SET state=?, stopped_ts=NULL, pending_wake=0, last_seen_ts=?, owner_pid=?, boot_epoch_id=?, orphaned=0, allowed_paths_json=?"
+            " WHERE scope_id=? AND child_session=? AND state!='retired'",
+            (_b.STATE_WAITING, now, os.getpid(), _b.BOOT_EPOCH_ID, json.dumps(merged_paths, ensure_ascii=False), scope_id, cs),
+        )
+        updated_m = _b.member_row(conn, scope_id, cs)
+        return {
+            "ok": True,
+            "reassigned": True,
+            "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "step_id": new_step_id,
+            "attempt": next_attempt,
+            "max_attempts": max_att,
+            "wave_num": next_wave,
+            "child_session": cs,
+            "tip_session_id": str((updated_m or {}).get("tip_session_id") or cs),
+            "member_name": lane_name,
+            "role_name": lane_name,
+            "role_profile": eff_role,
+            "allowed_paths": merged_paths,
+            "roster": updated_m,
+        }
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("ok") and res.get("roster") is not None:
+        _b._partition_sync_member(conn, scope_id, res.get("roster"))
+    return res
+
+def step_mark_done(conn: sqlite3.Connection, scope_id: str, step_id: int, status: str = "done") -> dict[str, Any] | None:
+    """Mark a non-coder step (e.g., verifier) terminal without creating a delta artifact."""
+    st = (status or "done").strip().lower()
+    if st not in ("done", "failed", "skipped"):
+        raise ValueError(f"invalid terminal status {status!r}")
+    def _op() -> dict[str, Any] | None:
+        conn.execute("UPDATE steps SET status=?, ended_ts=? WHERE scope_id=? AND step_id=?", (st, _b._now(), scope_id, int(step_id)))
+        return step_get(conn, scope_id, int(step_id))
+    return _b._run_immediate(conn, _op)
+
+def step_mark_failed_if_active(conn: sqlite3.Connection, scope_id: str, step_id: int, reason: str = "") -> bool:
+    """Atomically flip an active step to 'failed' (e.g. premature exit without hive_submit)."""
+    def _op() -> bool:
+        step = step_get(conn, scope_id, step_id)
+        if step is None or step.get("status") != "active":
+            return False
+        pkt = _b._parse_meta(step.get("work_packet_json"))
+        if reason:
+            pkt["last_failure"] = reason[:4000]
+        return conn.execute("UPDATE steps SET status='failed', ended_ts=?, work_packet_json=? WHERE scope_id=? AND step_id=? AND status='active'",
+                            (_b._now(), json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id))).rowcount == 1
+    return bool(_b._run_immediate(conn, _op))
+
+def step_supersede_lane_failures(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    lane_key: str,
+    new_step_id: int,
+    *,
+    child_session: str = "",
+) -> int:
+    """Mark prior failed/blocked steps on the same lane_key or child_session as superseded skipped."""
+    lk = (lane_key or "").strip().lower()
+    cs = (child_session or "").strip()
+    nid = int(new_step_id or 0)
+    if not scope_id or (not lk and not cs):
+        return 0
+    def _op() -> int:
+        sess_ids: set[str] = set()
+        if cs:
+            m = _b.member_row(conn, scope_id, cs)
+            sess_ids.add(cs)
+            if m is not None:
+                sess_ids.add(str(m["child_session"]))
+                if m.get("tip_session_id"):
+                    sess_ids.add(str(m["tip_session_id"]))
+        rows = conn.execute(
+            "SELECT step_id, status, name, role_profile, lane_key, child_session, work_packet_json, escalation_json"
+            " FROM steps WHERE scope_id=? AND step_id!=? AND status IN ('failed', 'blocked', 'waiting')",
+            (scope_id, nid),
+        ).fetchall()
+        now, count = _b._now(), 0
+        for r in rows:
+            if _b._policies.is_coordinator_role(str(r["role_profile"] or "")):
+                continue
+            row_lk = str(r["lane_key"] or "").strip().lower()
+            row_name = str(r["name"] or "").strip().lower()
+            row_cs = str(r["child_session"] or "").strip()
+            match_lane = bool(lk and (row_lk == lk or row_name == lk))
+            match_sess = bool(sess_ids and row_cs in sess_ids)
+            if not (match_lane or match_sess):
+                continue
+            esc_raw = r["escalation_json"]
+            esc = _b._parse_meta(esc_raw) if esc_raw else {}
+            if str(r["status"] or "") == "waiting":
+                is_frozen = bool(esc.get("frozen") or (esc.get("state") == "open" and "frozen after " in str(esc.get("question") or "").lower()))
+                if not is_frozen:
+                    continue
+            pkt = _b._parse_meta(r["work_packet_json"])
+            pkt["superseded_by"] = nid
+            pkt["superseded_ts"] = now
+            if esc and esc.get("state") == "open":
+                esc.update({"state": "resolved", "resolved_by": "superseded", "resolved_ts": now, "updated_ts": now})
+                esc_raw = json.dumps(esc, ensure_ascii=False)
+                smid = int(esc.get("msg_id") or 0)
+                if smid > 0:
+                    conn.execute(
+                        "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'superseded' ELSE resolved_by END"
+                        " WHERE scope_id=? AND id=? AND kind='need_decision' AND resolved_ts IS NULL AND COALESCE(lower(audience), '')!='human'",
+                        (now, scope_id, smid),
+                    )
+            conn.execute(
+                "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?), work_packet_json=?, escalation_json=?"
+                " WHERE scope_id=? AND step_id=?",
+                (now, json.dumps(pkt, ensure_ascii=False), esc_raw, scope_id, int(r["step_id"])),
+            )
+            count += 1
+        return count
+    return int(_b._run_immediate(conn, _op))
+
+def step_reactivate_blocked_for_member(conn: sqlite3.Connection, scope_id: str, session_id: str) -> int:
+    """Reactivate blocked/waiting steps owned by session_id when an authority wakes or unblocks them."""
+    if not (scope_id and session_id):
+        return 0
+    def _op() -> int:
+        m = _b.member_row(conn, scope_id, session_id)
+        ids = tuple(dict.fromkeys(x for x in (session_id, str(m["child_session"]) if m else "", str(m.get("tip_session_id") or "") if m else "") if x))
+        if not ids:
+            return 0
+        ph = ",".join("?" * len(ids))
+        rows = conn.execute(
+            f"SELECT step_id, escalation_json FROM steps WHERE scope_id=? AND status IN ('blocked', 'waiting') AND child_session IN ({ph})",
+            (scope_id, *ids),
+        ).fetchall()
+        now, count = _b._now(), 0
+        for r in rows:
+            esc_raw = r["escalation_json"]
+            if esc_raw:
+                esc = _b._parse_meta(esc_raw)
+                if esc.get("state") == "open" and str(esc.get("audience") or "").lower() != "human":
+                    esc.update({"state": "resolved", "resolved_by": "reactivated", "resolved_ts": now, "updated_ts": now})
+                    esc_raw = json.dumps(esc, ensure_ascii=False)
+            cur = conn.execute(
+                "UPDATE steps SET status='active', ended_ts=NULL, escalation_json=? WHERE scope_id=? AND step_id=? AND status IN ('blocked', 'waiting')",
+                (esc_raw, scope_id, int(r["step_id"])),
+            )
+            count += int(cur.rowcount or 0)
+        _b._resolve_non_human_escalations_tx(conn, scope_id, target_sessions=ids, by_session="reactivated", now=now, unwait=True)
+        return count
+    return int(_b._run_immediate(conn, _op))
+
+def step_clear_assignee(conn: sqlite3.Connection, scope_id: str, step_id: int) -> bool:
+    """Atomically clear assigned child_session and subagent_id before clean respawn/retry."""
+    if not (scope_id and int(step_id or 0) > 0):
+        return False
+    return bool(_b._run_immediate(conn, lambda: conn.execute(
+        "UPDATE steps SET child_session=NULL, subagent_id=NULL WHERE scope_id=? AND step_id=?",
+        (scope_id, int(step_id)),
+    ).rowcount == 1))
+
+def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_session: str, status: str = "done",
+                summary: str = "", files_changed: list[str] | None = None, evidence_refs: list[str] | None = None,
+                git_tree_sha: str = "", *, attempt_override: int | None = None, escalation_reason: str = "") -> dict[str, Any]:
+    def _op() -> dict[str, Any]:
+        step = step_get(conn, scope_id, step_id)
+        if step is None:
+            raise ValueError(f"no step {step_id} in scope {scope_id!r}")
+        raw = (status or "done").strip().lower()
+        is_needs_info = raw in ("needs_info", "need_info", "needs-info")
+        norm = "waiting" if is_needs_info else ("done" if raw in _b.DONE_STATUSES else ("failed" if raw in _b.FAILED_STATUSES else (raw if raw in ("waiting", "blocked", "skipped") else "")))
+        if not norm:
+            raise ValueError(f"invalid submit status {status!r}")
+        m = _b.member_row(conn, scope_id, producer_session) if producer_session else None
+        canon = str(m["child_session"]) if m else producer_session
+        step_att = max(1, int(step["attempt"] or 1))
+        max_att = max(step_att, int(step["max_attempts"] or _b._policies.DEFAULT_MAX_ATTEMPTS))
+        step_owner = str(step.get("child_session") or "")
+        is_owner_followup = bool(step_owner and canon in (step_owner, producer_session) and step.get("status") == "done")
+        if (
+            attempt_override is not None
+            and norm not in ("blocked",)
+            and not is_needs_info
+            and int(attempt_override) > step_att
+            and (is_owner_followup or step.get("status") in ("active", "waiting"))
+        ):
+            attempt = min(max_att, int(attempt_override))
+        else:
+            attempt = step_att
+        is_briefer = str(step.get("role_profile") or "").lower() in ("briefer", "librarian", "researcher") and norm == "done"
+        art = _b.artifact_add(conn, scope_id, canon, f"brief:{step.get('name') or step_id}" if is_briefer else "submit",
+                           type_value="context_pack" if is_briefer else "delta", body=(summary or "")[:_b.MAX_ARTIFACT_BODY],
+                           meta={"status": norm, "files_changed": list(files_changed or []), "evidence_refs": list(evidence_refs or [])},
+                           step_id=int(step_id), attempt=attempt, git_tree_sha=git_tree_sha or "")
+        final_status = "waiting" if (norm == "done" and int(step["requires_verdict"] or 0) and not _b._has_valid_verdict(conn, scope_id, step, attempt)) else norm
+        now = _b._now()
+        if final_status in ("done", "failed", "blocked", "skipped"):
+            conn.execute("UPDATE steps SET status=?, attempt=?, ended_ts=? WHERE scope_id=? AND step_id=?", (final_status, attempt, now, scope_id, int(step_id)))
+        else:
+            conn.execute("UPDATE steps SET status=?, attempt=? WHERE scope_id=? AND step_id=?", (final_status, attempt, scope_id, int(step_id)))
+        if norm in ("done", "skipped"):
+            sess_ids = tuple(dict.fromkeys(x for x in (canon, producer_session, str(m.get("tip_session_id") or "") if m else "") if x))
+            _b._resolve_non_human_escalations_tx(conn, scope_id, step_id=int(step_id), target_sessions=sess_ids, by_session="submitted", now=now, unwait=False)
+        msg_id, bseq = 0, 0
+        esc_reason = (escalation_reason or "").strip()
+        esc_res: dict[str, Any] | None = None
+        if is_needs_info or (norm in ("waiting", "blocked") and esc_reason):
+            q_txt = esc_reason or (summary or "").strip() or f"Step #{step_id} needs clarification"
+            esc_res = _b.escalation_open(
+                conn,
+                scope_id,
+                step_id=int(step_id),
+                asked_by=canon or producer_session,
+                question=q_txt,
+                tried=(summary or "").strip()[:1000],
+            )
+            msg_id = int(esc_res.get("message_id") or 0)
+            bseq = int(esc_res.get("board_seq") or 0)
+        elif summary.strip():
+            try:
+                mref = _b.post_msg(conn, scope_id, canon, step.get("name") or _b._resolve_sender_name(conn, scope_id, canon, member=m), "info",
+                                f"step #{step_id} ({final_status}): {summary.strip()}"[:_b.MAX_BODY], to_session=None, parse_mentions=False)
+                msg_id, bseq = int(mref), mref.board_seq
+            except Exception:
+                pass
+        scope = _b.scope_get(conn, scope_id)
+        out: dict[str, Any] = {"ok": True, "scope_id": scope_id, "root_swarm_id": str(scope.get("root_swarm_id") or scope_id) if scope else scope_id,
+                               "step_id": int(step_id), "attempt": attempt,
+                               "status": final_status, "artifact_id": int(art["id"]), "gate": _b.gate_eval(conn, scope_id, int(step_id))}
+        if esc_res is not None:
+            out["escalation"] = esc_res
+            out["escalation_open"] = True
+        if msg_id:
+            out.update({"message_id": msg_id, "board_seq": bseq})
+        return out
+    res = _b._run_immediate(conn, _op)
+    if not res.get("ok", True):
+        return res
+    _b._publish_scope_event(
+        conn,
+        "step.submitted",
+        root_swarm_id=str(res.get("root_swarm_id") or scope_id),
+        scope_id=scope_id,
+        session_id=producer_session or "",
+        payload={"step_id": int(step_id), "status": res.get("status"), "attempt": res.get("attempt")},
+    )
+    return res
+
+def _has_coordinator_ancestor(conn: sqlite3.Connection, scope_id: str, scope: dict[str, Any]) -> bool:
+    walk_pid = scope.get("parent_scope_id")
+    seen_p: set[str] = {scope_id}
+    while walk_pid and str(walk_pid) not in seen_p:
+        seen_p.add(str(walk_pid))
+        psc = _b.scope_get(conn, str(walk_pid))
+        if psc is None:
+            break
+        if int(psc.get("depth") or 0) > 0:
+            return True
+        if conn.execute(
+            "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' AND lower(role_profile) IN ('coordinator','lead') LIMIT 1",
+            (str(walk_pid),),
+        ).fetchone() is not None:
+            return True
+        walk_pid = psc.get("parent_scope_id")
+    return False
+
+def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, reason: str = "") -> dict[str, Any]:
+    """Retry if attempt < max_attempts; otherwise 2-Fail Freeze (waiting + internal escalation)."""
+    scope = _b.scope_get(conn, scope_id)
+    if scope is None:
+        raise ValueError(f"no such scope {scope_id!r}")
+    def _op() -> dict[str, Any]:
+        step = step_get(conn, scope_id, step_id)
+        if step is None:
+            raise ValueError(f"no step {step_id} in scope {scope_id!r}")
+        attempt, max_att = int(step["attempt"] or 1), int(step["max_attempts"] or 2)
+        if str(step.get("status") or "") in ("blocked", "waiting"):
+            return {"ok": True, "action": "hold", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": str(step.get("status") or "waiting"), "reason": reason}
+        if attempt < max_att:
+            nxt = attempt + 1
+            pkt = _b._parse_meta(step["work_packet_json"])
+            if reason:
+                pkt["last_failure"] = reason[:4000]
+            conn.execute("UPDATE steps SET status='pending', attempt=?, child_session=NULL, subagent_id=NULL, started_ts=NULL, ended_ts=NULL, work_packet_json=? WHERE scope_id=? AND step_id=?",
+                         (nxt, json.dumps(pkt, ensure_ascii=False), scope_id, int(step_id)))
+            return {"ok": True, "action": "retry", "scope_id": scope_id, "step_id": int(step_id), "attempt": nxt, "max_attempts": max_att, "status": "pending", "reason": reason}
+        root = _b.scope_get(conn, str(scope["root_swarm_id"])) or scope
+        root_owner = str(root.get("owner_session") or "")
+        holder = scope.get("owner_session") or _b.OWNER
+        if scope.get("parent_scope_id"):
+            parent = _b.scope_get(conn, str(scope["parent_scope_id"]))
+            if parent and parent.get("owner_session"):
+                holder = str(parent["owner_session"])
+        has_coord_anc = _has_coordinator_ancestor(conn, scope_id, scope)
+        if scope.get("parent_scope_id") or (int(scope.get("depth") or 0) >= 2 and (has_coord_anc or (holder and holder not in (_b.OWNER, root_owner)))):
+            aud = "coordinator"
+        elif holder in (_b.OWNER, root_owner):
+            aud = "primary"
+        else:
+            aud = "coordinator"
+        now = _b._now()
+        msg_id, bseq = 0, 0
+        try:
+            mref = _b.post_msg(
+                conn,
+                scope_id,
+                scope.get("owner_session") or "system",
+                "loop-driver",
+                "need_decision",
+                f"Step #{step_id} frozen ({attempt}/{max_att}): {reason}"[:_b.MAX_BODY],
+                to_session=holder if holder != _b.OWNER else None,
+                audience=aud,
+            )
+            msg_id, bseq = int(mref), mref.board_seq
+        except Exception as exc:
+            _log.debug("step_retry_or_freeze post_msg skipped: %s", exc)
+        esc: dict[str, Any] = {
+            "state": "open", "frozen": True, "holder": holder, "audience": aud,
+            "asked_by": step.get("child_session") or scope.get("owner_session") or "",
+            "question": f"Step {step.get('name') or step_id} frozen after {attempt}/{max_att} attempts: {reason}"[:4000],
+            "tried": reason[:4000], "created_ts": now, "updated_ts": now,
+        }
+        if msg_id > 0:
+            esc.update({"msg_id": msg_id, "board_seq": bseq})
+        conn.execute("UPDATE steps SET status='waiting', escalation_json=? WHERE scope_id=? AND step_id=?", (json.dumps(esc, ensure_ascii=False), scope_id, int(step_id)))
+        out = {"ok": True, "action": "freeze", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": "waiting", "holder": holder, "audience": aud, "reason": reason, "escalated": True}
+        if msg_id > 0:
+            out.update({"message_id": msg_id, "board_seq": bseq})
+        return out
+    return _b._run_immediate(conn, _op)

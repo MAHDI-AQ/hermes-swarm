@@ -1,0 +1,990 @@
+"""Swarm tools submodule: common."""
+from __future__ import annotations
+
+import importlib, importlib.util
+import contextlib, hashlib, inspect, json, logging, os, re, subprocess, sys, threading, time
+from pathlib import Path
+from typing import Any
+
+from ._ref import tools_ref as _t
+
+def _import_parent_sibling(mod_suffix: str, filename: str, *, required: bool = True):
+    parent_pkg = (__package__ or "").rpartition(".")[0]
+    if parent_pkg:
+        try:
+            return importlib.import_module(f".{mod_suffix}", package=parent_pkg)
+        except ImportError:
+            if not required:
+                return None
+    existing = sys.modules.get(mod_suffix) or sys.modules.get(f"hermes_swarm_{mod_suffix}")
+    if existing is not None:
+        return existing
+    fp = Path(__file__).resolve().parent.parent / filename
+    if not fp.is_file():
+        if not required:
+            return None
+        raise ImportError(f"sibling module not found: {fp}")
+    spec = importlib.util.spec_from_file_location(mod_suffix, fp)
+    if spec is None or spec.loader is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    sys.modules[mod_suffix] = m
+    spec.loader.exec_module(m)
+    return m
+
+_bus = _import_parent_sibling("bus", "bus.py", required=True)
+_driver = _import_parent_sibling("loop_driver", "loop_driver.py", required=True)
+_schemas = _import_parent_sibling("schemas", "schemas.py", required=True)
+_path_utils = _import_parent_sibling("path_utils", "path_utils.py", required=False)
+_domain_packs = _import_parent_sibling("domain_packs", "domain_packs.py", required=False)
+_policies = _import_parent_sibling("policies", "policies.py", required=False)
+_playbooks = _import_parent_sibling("playbooks", "playbooks.py", required=False)
+logger = logging.getLogger(__name__)
+
+def _bus_root_for_conn(conn: Any) -> str:
+    """Resolve the bus_root directory corresponding to an open SQLite connection."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        for r in rows:
+            db_p = str(r[2] if len(r) > 2 else "").strip()
+            if db_p and db_p != ":memory:":
+                return str(Path(db_p).resolve().parent)
+    except Exception:
+        pass
+    try:
+        return str(_bus.resolve_bus_root())
+    except Exception:
+        return ""
+
+def _canonical_bus_root_for_conn(conn: Any) -> Path:
+    """Resolve the canonical shared swarm-bus root (collapsing sessions/<owner>/ partitions)."""
+    raw_db = _conn_db_file(conn) if conn is not None else ""
+    sb_root = getattr(_bus, "swarm_bus_root", None)
+    if callable(sb_root):
+        with contextlib.suppress(Exception):
+            return Path(sb_root(raw_db or None))
+    br_fn = getattr(_bus, "bus_root", None)
+    if callable(br_fn):
+        with contextlib.suppress(Exception):
+            return Path(br_fn())
+    p_raw = _bus_root_for_conn(conn) if conn is not None else ""
+    if p_raw:
+        p = Path(p_raw)
+        if p.parent.name == "sessions":
+            return p.parent.parent
+        return p
+    if _path_utils is not None and callable(getattr(_path_utils, "swarm_bus_root", None)):
+        return Path(_path_utils.swarm_bus_root())
+    return Path(os.getcwd())
+
+def _latest_scope_coordinator(
+    conn: Any,
+    scope_id: str,
+    *,
+    exclude_session: str = "",
+) -> dict[str, Any] | None:
+    """Return the latest non-retired @coordinator/@lead roster row for scope_id."""
+    if conn is None or not scope_id:
+        return None
+    excl = str(exclude_session or "").strip()
+    if excl:
+        row = conn.execute(
+            "SELECT * FROM roster "
+            "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') "
+            "AND state != 'retired' AND child_session != ? "
+            "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
+            (scope_id, excl),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM roster "
+            "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') "
+            "AND state != 'retired' "
+            "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+_BUS_CAPS: Any = None
+
+def _bus_fn_params(fn: Any) -> frozenset[str]:
+    """Return cached parameter names for callable *fn* (resolved once per function identity)."""
+    return _BUS_CAPS.params(fn)
+
+_RUNTIME_STATE_MOD: Any = None
+
+
+def _runtime_cfg() -> dict[str, Any]:
+    """Read normalized plugin runtime config centrally from runtime_state.get_runtime_config().
+
+    Resolved lazily through the parent package: ``_tools`` is one level below the
+    plugin package, so a relative ``from . import runtime_state`` would look for a
+    nonexistent ``_tools.runtime_state`` and silently fall back to defaults.
+    """
+    global _RUNTIME_STATE_MOD
+    try:
+        if _RUNTIME_STATE_MOD is None:
+            _RUNTIME_STATE_MOD = _import_parent_sibling("runtime_state", "runtime_state.py", required=True)
+        rc = _RUNTIME_STATE_MOD.get_runtime_config()
+        if isinstance(rc, dict):
+            return rc
+    except Exception:
+        pass
+    return {}
+
+def _read_qa_gate_mode(ctx: Any = None) -> str:
+    v = str(_runtime_cfg().get("qa_gate_mode") or "").strip().lower()
+    return v if v in ("strict", "adaptive", "advisory") else "strict"
+
+def _read_isolation_mode() -> str:
+    v = str(_runtime_cfg().get("isolation_mode") or "").strip().lower()
+    return v if v in ("auto", "worktree", "shared_claims") else "auto"
+
+_CTX_LOCK = threading.Lock()
+
+_PLUGIN_CTX: Any = None
+
+_AUTO_OPEN_LOCK = threading.Lock()
+
+_SESSION_OPEN_LOCKS: dict[str, threading.Lock] = {}
+
+def _session_open_lock(session_id: str) -> threading.Lock:
+    key = (session_id or "__default__").strip() or "__default__"
+    with _AUTO_OPEN_LOCK:
+        lk = _SESSION_OPEN_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _SESSION_OPEN_LOCKS[key] = lk
+        return lk
+
+def set_ctx(ctx: Any) -> None:
+    """Bind the active PluginContext for handlers like hive_spawn/hive_wake."""
+    global _PLUGIN_CTX
+    with _CTX_LOCK:
+        _PLUGIN_CTX = ctx
+
+def get_ctx() -> Any:
+    with _CTX_LOCK:
+        return _PLUGIN_CTX
+
+_PROBE_CMD_RE = re.compile(
+    r"(?:^|[;&|\s])(?:diff\s+-u|git\s+diff\b|curl\s+|node\s+-e\b|node\s+--(?:check|test)\b|python3?\s+-c\b|python3?\s+-m\s+py_compile\b|pytest\b|npx\s+playwright\b|wc\b|jq\b|csv(?:kit|look|stat)?\b|linkcheck\b|lynx\b)",
+    re.IGNORECASE,
+)
+
+def _is_verification_probe_cmd(ran_cmd: str) -> bool:
+    """Return True when ran_cmd is a recognized exit-0 verification probe."""
+    return bool(ran_cmd and _PROBE_CMD_RE.search(ran_cmd))
+
+def _cmd_satisfies_compat(need_cmd: str, ran_cmd: str) -> bool:
+    need = (need_cmd or "").strip()
+    if not need:
+        return True
+    if _is_verification_probe_cmd(ran_cmd):
+        return True
+    fn = getattr(_bus, "_cmd_satisfies", None)
+    if callable(fn):
+        try:
+            return bool(fn(need, ran_cmd))
+        except Exception:
+            pass
+    norm = getattr(_bus, "_norm_cmd", None)
+    n_need = norm(need) if callable(norm) else " ".join(need.split())
+    n_ran = norm(ran_cmd or "") if callable(norm) else " ".join((ran_cmd or "").split())
+    if not n_need:
+        return True
+    if n_need in n_ran:
+        return True
+    for sep in ("&&", ";"):
+        if sep in n_ran:
+            tail = n_ran.split(sep, 1)[1].strip()
+            if n_need in tail:
+                return True
+    return False
+
+def _plugin_module() -> Any:
+    parent_pkg = (__package__ or "").rpartition(".")[0]
+    pkg = sys.modules.get(parent_pkg) if parent_pkg else None
+    if pkg is None:
+        pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin") or sys.modules.get("plugin")
+    return pkg
+
+def _db_path() -> str:
+    fn = getattr(_bus, "db_path", None)
+    if callable(fn):
+        try:
+            return str(fn())
+        except Exception:
+            pass
+    home = os.environ.get("HERMES_HOME")
+    if not home and os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            candidate = Path(local) / "hermes"
+            if candidate.exists():
+                home = str(candidate)
+    if not home:
+        home = str(Path.home() / ".hermes")
+    return str(Path(home) / "plugin-data" / "swarm-bus" / "swarm_bus.db")
+
+def _connect() -> Any:
+    return _bus.connect(_db_path())
+
+_DEFAULT_DB_PATH_FN = _db_path
+
+def _is_explicit_db_override() -> tuple[bool, str]:
+    """Return (is_override, base_or_override_path) honoring test _db_path monkeypatches & env overrides."""
+    env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    cur = env_ov or str(_db_path() or "").strip()
+    if env_ov:
+        return True, cur
+    if _db_path is not _DEFAULT_DB_PATH_FN:
+        return True, cur
+    with contextlib.suppress(Exception):
+        bus_fn = getattr(_bus, "db_path", None)
+        bus_cur = str(bus_fn() or "").strip() if callable(bus_fn) else ""
+        if cur and bus_cur and Path(cur).resolve() != Path(bus_cur).resolve():
+            return True, cur
+    return False, cur
+
+def _conn_db_file(conn: Any) -> str:
+    """Return actual DB file backing conn, falling back to _db_path()."""
+    if conn is not None:
+        conn_path_fn = getattr(_bus, "_conn_db_path", None)
+        if callable(conn_path_fn):
+            with contextlib.suppress(Exception):
+                raw = str(conn_path_fn(conn) or "").strip()
+                if raw and raw not in (":memory:", "file::memory:") and not raw.startswith("file:"):
+                    return raw
+    return _db_path()
+
+def _partition_owner_for_scope(conn: Any, scope: dict[str, Any] | None = None) -> str:
+    """Return root_owner_session iff conn lives in a per-owner partition DB, else ''."""
+    if conn is None:
+        return ""
+    part_fn = getattr(_bus, "_partition_context_for_conn", None)
+    if not callable(part_fn) or part_fn(conn) is None:
+        return ""
+    sc = dict(scope or {})
+    root_id = str(sc.get("root_swarm_id") or sc.get("scope_id") or "").strip()
+    if root_id:
+        root_sc = _bus.scope_get(conn, root_id)
+        if isinstance(root_sc, dict) and root_sc.get("owner_session"):
+            return str(root_sc["owner_session"]).strip()
+    own = str(sc.get("owner_session") or "").strip()
+    if own and not sc.get("parent_scope_id"):
+        return own
+    lineage_fn = getattr(_bus, "lineage_resolve", None)
+    if callable(lineage_fn) and root_id:
+        with contextlib.suppress(Exception):
+            route = lineage_fn(scope_id=root_id)
+            if isinstance(route, dict) and route.get("root_owner_session"):
+                return str(route["root_owner_session"]).strip()
+    return own
+
+def _connect_for_session(
+    args: dict[str, Any] | None,
+    session_id: str,
+    *,
+    create_for_owner: bool = False,
+) -> tuple[Any | None, Path | None, bool]:
+    """Open caller's partitioned DB (or explicit override DB), returning (conn, db_file, should_close)."""
+    is_ov, cur = _is_explicit_db_override()
+    if is_ov:
+        ov_path = Path(cur)
+        db_for_fn = getattr(_bus, "db_path_for_session", None)
+        if callable(db_for_fn):
+            target = db_for_fn(session_id, create_for_owner=create_for_owner, base_db_path=cur, explicit_override=cur)
+            if target is not None:
+                ov_path = Path(target)
+        return _bus.connect(str(ov_path)), ov_path, False
+
+    sess = str(session_id or "").strip()
+    if not sess:
+        return None, None, False
+    explicit_sid = _text((args or {}).get("scope_id"), "scope_id").strip() if isinstance(args, dict) else ""
+    target_path: Path | None = None
+    resolve_fn = getattr(_bus, "lineage_resolve", None)
+    if explicit_sid and callable(resolve_fn):
+        route = resolve_fn(sess, scope_id=explicit_sid, base_db_path=cur)
+        if isinstance(route, dict) and route.get("db_path"):
+            target_path = Path(route["db_path"])
+    if target_path is None:
+        db_for_fn = getattr(_bus, "db_path_for_session", None)
+        if callable(db_for_fn):
+            res = db_for_fn(sess, create_for_owner=create_for_owner, base_db_path=cur)
+            if res is not None:
+                target_path = Path(res)
+    if target_path is None:
+        return None, None, False
+    if not create_for_owner and not target_path.is_file():
+        return None, None, False
+    if _BUS_CAPS.has(_bus.connect, "pooled"):
+        return _bus.connect(target_path, pooled=False), target_path, True
+    return _bus.connect(target_path), target_path, False
+
+def _no_conn_fail(args: dict[str, Any] | None, *, default_msg: str = "no active scope for this session") -> str:
+    explicit = _text((args or {}).get("scope_id"), "scope_id").strip() if isinstance(args, dict) else ""
+    if explicit:
+        return _fail("Not authorized to access the requested scope.")
+    return _fail(default_msg)
+
+class _ToolCtx:
+    """Centralized DB/scope/session resolution context for hive_* tool handlers."""
+
+    __slots__ = (
+        "args",
+        "conn",
+        "db_file",
+        "close_conn",
+        "checkpoint_db",
+        "scope_id",
+        "scope_row",
+        "canon_caller",
+        "caller_name",
+        "ctx",
+        "error",
+    )
+
+    def __init__(
+        self,
+        args: dict[str, Any],
+        conn: Any = None,
+        db_file: Path | None = None,
+        close_conn: bool = False,
+        scope_id: str | None = None,
+        scope_row: dict[str, Any] | None = None,
+        canon_caller: str = "",
+        caller_name: str = "owner",
+        ctx: Any = None,
+        error: str = "",
+    ) -> None:
+        self.args = args
+        self.conn: Any = conn
+        self.db_file = db_file
+        self.close_conn = close_conn
+        self.checkpoint_db: Path | None = None
+        self.scope_id = scope_id or ""
+        self.scope_row = scope_row or {}
+        self.canon_caller = canon_caller
+        self.caller_name = caller_name
+        self.ctx = ctx
+        self.error = error
+
+    def bind_scope(self, scope_id: str, session_id: str = "") -> None:
+        self.scope_id = scope_id
+        conn = self.conn
+        if conn is None:
+            return
+        self.scope_row = _bus.scope_get(conn, scope_id) or {}
+        self.canon_caller = _canonical_session(conn, scope_id, session_id) if session_id else ""
+        self.caller_name = _caller_name(conn, scope_id, session_id)
+
+    def reopen_for_owner(self, session_id: str) -> bool:
+        if self.close_conn and self.conn is not None:
+            with contextlib.suppress(Exception):
+                self.conn.close()
+        conn, db_file, close_conn = _connect_for_session(self.args, session_id, create_for_owner=True)
+        self.conn = conn
+        self.db_file = db_file
+        self.close_conn = close_conn
+        return conn is not None
+
+@contextlib.contextmanager
+def _open_tool_ctx(
+    raw_args: Any,
+    session_id: str = "",
+    *,
+    create_for_owner: bool = False,
+    prefer_owned: bool = False,
+    require_scope: bool = True,
+    allow_missing_conn: bool = False,
+    missing_scope_msg: str = "no active scope for this session",
+    missing_scope_next: str = "",
+    kwargs: dict[str, Any] | None = None,
+):
+    """Resolve args, partitioned bus connection, scope, and caller identity with automatic cleanup."""
+    args = _unwrap_args(raw_args)
+    tctx = _ToolCtx(args=args, ctx=(kwargs or {}).get("ctx") or get_ctx())
+    try:
+        try:
+            conn, db_file, close_conn = _connect_for_session(args, session_id, create_for_owner=create_for_owner)
+            if conn is None and not allow_missing_conn:
+                tctx.error = _no_conn_fail(args, default_msg=missing_scope_msg)
+                yield tctx
+                return
+        except Exception as exc:
+            tctx.error = _fail(f"bus unavailable: {exc}")
+            yield tctx
+            return
+        tctx.conn = conn
+        tctx.db_file = db_file
+        tctx.close_conn = close_conn
+        if require_scope and conn is not None:
+            try:
+                scope_id = _resolve_scope_id(conn, args, session_id, prefer_owned=prefer_owned)
+            except ValueError as exc:
+                tctx.error = _fail(str(exc))
+                yield tctx
+                return
+            if not scope_id:
+                tctx.error = _fail(missing_scope_msg, **({"next": missing_scope_next} if missing_scope_next else {}))
+                yield tctx
+                return
+            tctx.bind_scope(scope_id, session_id)
+        yield tctx
+    finally:
+        if tctx.close_conn and tctx.conn is not None:
+            with contextlib.suppress(Exception):
+                tctx.conn.close()
+        if tctx.checkpoint_db is not None:
+            with contextlib.suppress(Exception):
+                chk_fn = getattr(_bus, "close_and_checkpoint", None)
+                if callable(chk_fn):
+                    chk_fn(tctx.checkpoint_db)
+
+def _check_opt_in_before_open(session_id: str, args: dict[str, Any]) -> None:
+    """Enforce opt-in gate BEFORE creating any partitioned SQLite files on disk."""
+    sess = str(session_id or "").strip()
+    if not sess:
+        raise ValueError("Not authorized to access the requested scope.")
+    pkg = _plugin_module()
+    gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
+    if callable(gate_fn):
+        allowed, gate_reason = gate_fn(sess, args)
+        if not allowed:
+            raise ValueError(
+                gate_reason
+                or "Swarm launch blocked: user did not invoke /swarm or explicitly request a swarm."
+            )
+
+def _scrub(text: str) -> str:
+    out = text or ""
+    try:
+        path = _db_path()
+    except Exception:
+        path = ""
+    for needle in (path, path.replace("\\", "/") if path else ""):
+        if needle:
+            out = out.replace(needle, "<bus-db>")
+    return out
+
+def _ok(**fields: Any) -> str:
+    return json.dumps({"ok": True, **fields})
+
+_ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
+    ("already belongs to another session", "scope_id_conflict", False),
+    ("depends_on cycle detected", "invalid_param", False),
+    ("only an active @coordinator", "unauthorized", False),
+    ("only @coordinator or @lead", "unauthorized", False),
+    ("not authorized", "unauthorized", False),
+    ("bus unavailable", "bus_unavailable", True),
+    ("database is locked", "bus_busy", True),
+    ("busy", "bus_busy", True),
+    ("timed out", "timeout", True),
+    ("timeout", "timeout", True),
+    ("internal error", "internal_error", True),
+    ("is required", "missing_param", False),
+    ("required", "missing_param", False),
+    ("must be one of", "invalid_param", False),
+    ("must be", "invalid_param", False),
+    ("invalid", "invalid_param", False),
+    ("unknown", "invalid_param", False),
+    ("not found", "not_found", False),
+    ("no matching", "not_found", False),
+    ("no active scope", "no_scope", False),
+    ("already closed", "scope_closed", False),
+    ("is closed", "scope_closed", False),
+    ("cancelled", "scope_closed", False),
+    ("spawn @coordinator first", "coordinator_required", False),
+    ("vision-only", "coordinator_required", False),
+    ("independent verification required", "verification_required", False),
+    ("run verification checks", "evidence_required", False),
+    ("already active", "conflict", False),
+    ("held by", "conflict", False),
+    ("conflict", "conflict", False),
+    ("budget", "budget_exceeded", False),
+)
+
+def _classify_error(error: str) -> tuple[str, bool]:
+    low = str(error or "").lower()
+    for needle, code, retryable in _ERROR_CODE_RULES:
+        if needle in low:
+            return code, retryable
+    return "rejected", False
+
+def _fail(error: str, **extra: Any) -> str:
+    """Uniform actionable error payload: {ok: False, error, error_code, retryable, hint, ...}."""
+    clean = _scrub(error)
+    payload: dict[str, Any] = {"ok": False, "error": clean, **extra}
+    code, retryable = _classify_error(clean)
+    payload.setdefault("error_code", code)
+    payload.setdefault("retryable", retryable)
+    if "hint" not in payload:
+        nxt = extra.get("next")
+        if isinstance(nxt, str) and nxt.strip():
+            payload["hint"] = nxt.strip()
+        elif retryable:
+            payload["hint"] = "Transient condition; retry the same call shortly."
+    return json.dumps(payload)
+
+def _unwrap_args(raw_args: Any) -> dict[str, Any]:
+    """Unwrap accidental {"arguments": {...}} or {"input": {...}} tool wrapper payloads."""
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                raw_args = parsed
+        except Exception:
+            return {}
+    if not isinstance(raw_args, dict):
+        return {}
+    wrap_keys = ("arguments", "input", "args", "params")
+    for wrap_key in wrap_keys:
+        inner = raw_args.get(wrap_key)
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except Exception:
+                inner = None
+        if isinstance(inner, dict) and inner and set(raw_args.keys()) <= set(wrap_keys):
+            return dict(inner)
+    return dict(raw_args)
+
+def _parse_bool(value: Any, default: bool | None = None) -> bool | None:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        raise ValueError(f"expected boolean, got {value!r}")
+    return bool(value)
+
+def _text(value: Any, field: str, *, limit: int | None = None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        value = str(value)
+    elif not isinstance(value, str):
+        raise ValueError(f"{field} must be a string, got {type(value).__name__}")
+    return value[:limit] if limit else value
+
+def _int(value: Any, default: int, *, low: int | None = None, high: int | None = None) -> int:
+    try:
+        out = int(value)
+    except (TypeError, ValueError):
+        out = default
+    if low is not None:
+        out = max(low, out)
+    if high is not None:
+        out = min(high, out)
+    return out
+
+def _str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return []
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+        return [part.strip() for part in s.split(",") if part.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    raise ValueError(f"expected list of strings, got {type(value).__name__}")
+
+def _guess_attachment_kind(path_obj: Path) -> str:
+    ext = path_obj.suffix.lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+        return "image"
+    if ext in (".diff", ".patch"):
+        return "diff"
+    if ext == ".log":
+        return "log"
+    if ext in (".json", ".csv", ".parquet"):
+        return "data"
+    if ext in (".md", ".txt", ".html"):
+        return "report"
+    return "file"
+
+def _attachment_inspect_hint(kind: str) -> str:
+    return "inspect with vision_analyze" if (kind or "").lower() in ("image", "screenshot", "visual_diff") else "inspect with read_file"
+
+def _is_session_authorized_for_scope(conn: Any, target_scope_id: str, session_id: str) -> bool:
+    """Delegate scope authorization to canonical bus.is_session_authorized_for_scope."""
+    auth_fn = getattr(_bus, "is_session_authorized_for_scope", None)
+    if callable(auth_fn):
+        return bool(auth_fn(conn, target_scope_id, session_id))
+    sess = str(session_id or "").strip()
+    if not sess or not target_scope_id or conn is None:
+        return False
+    sc = _bus.scope_get(conn, target_scope_id)
+    if not isinstance(sc, dict):
+        return False
+    if sess == str(sc.get("owner_session") or ""):
+        return True
+    canon = _canonical_session(conn, target_scope_id, sess)
+    if _bus.member_row(conn, target_scope_id, canon or sess) is not None:
+        return True
+    return False
+
+def _is_session_authorized_for_tree_read(conn: Any, target_scope_id: str, session_id: str) -> bool:
+    """Allow read-only access to sibling/child/parent scopes sharing the caller's authorized root_swarm_id tree."""
+    if _is_session_authorized_for_scope(conn, target_scope_id, session_id):
+        return True
+    sess = str(session_id or "").strip()
+    sc_id = str(target_scope_id or "").strip()
+    if not sess or not sc_id or conn is None:
+        return False
+    target_sc = _bus.scope_get(conn, sc_id)
+    if not isinstance(target_sc, dict):
+        return False
+    target_root = str(target_sc.get("root_swarm_id") or sc_id).strip()
+    if not target_root:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM scopes s "
+            "LEFT JOIN roster r ON r.scope_id = s.scope_id "
+            "WHERE (s.root_swarm_id = ? OR s.scope_id = ?) "
+            "AND (s.owner_session = ? OR r.child_session = ? OR r.tip_session_id = ? OR COALESCE(r.subagent_id, '') = ?) "
+            "LIMIT 1",
+            (target_root, target_root, sess, sess, sess, sess),
+        ).fetchone()
+        if row is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        caller_sid = _resolve_scope_id(conn, {}, sess)
+        if caller_sid:
+            caller_sc = _bus.scope_get(conn, caller_sid)
+            if isinstance(caller_sc, dict) and str(caller_sc.get("root_swarm_id") or caller_sid).strip() == target_root:
+                return _is_session_authorized_for_scope(conn, caller_sid, sess)
+    except Exception:
+        pass
+    return False
+
+def _scope_project_root(conn: Any, scope_id: str) -> str:
+    """Best-effort project root (loop_spec project_root/cwd) for path normalization."""
+    try:
+        sc = _bus.scope_get(conn, scope_id) or {}
+        lp = _driver._json_loads(sc.get("loop_spec_json"), {})
+        if not isinstance(lp, dict):
+            return ""
+        return str(lp.get("project_root") or lp.get("cwd") or "").strip()
+    except Exception:
+        return ""
+
+def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: bool = False) -> str | None:
+    explicit = _text(args.get("scope_id"), "scope_id").strip()
+    if explicit:
+        if not _is_session_authorized_for_scope(conn, explicit, session_id):
+            raise ValueError("Not authorized to access the requested scope.")
+        return explicit
+    if session_id:
+        if prefer_owned:
+            owned_all = conn.execute(
+                "SELECT scope_id, parent_scope_id FROM scopes WHERE owner_session = ? AND state != 'closed' "
+                "ORDER BY created_ts DESC",
+                (session_id,),
+            ).fetchall()
+            child_owned = [str(r["scope_id"]) for r in owned_all if r["parent_scope_id"]]
+            if len(child_owned) > 1:
+                raise ValueError(
+                    f"Multiple active child scopes ({', '.join(child_owned[:6])}); pass scope_id explicitly."
+                )
+        fn = _bus.scope_of_session
+        try:
+            if _BUS_CAPS.has(fn, "prefer_owned"):
+                sid = fn(conn, session_id, prefer_owned=prefer_owned)
+            elif prefer_owned:
+                owned = conn.execute(
+                    "SELECT scope_id FROM scopes WHERE owner_session = ? AND state != 'closed' "
+                    "ORDER BY created_ts DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                sid = str(owned["scope_id"]) if owned else fn(conn, session_id)
+            else:
+                sid = fn(conn, session_id)
+        except Exception:
+            sid = fn(conn, session_id)
+        if sid:
+            return sid
+        row = conn.execute(
+            "SELECT scope_id FROM scopes WHERE owner_session = ? AND state != 'closed' "
+            "ORDER BY created_ts DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if row:
+            return str(row["scope_id"])
+        row = conn.execute(
+            "SELECT scope_id FROM scopes WHERE owner_session = ? ORDER BY created_ts DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if row:
+            return str(row["scope_id"])
+    return None
+
+def _git_tree_sha(cwd: str = "") -> str:
+    """Canonical repo state fingerprint (delegates to bus.compute_git_tree_sha)."""
+    work = cwd or os.getcwd()
+    fn = getattr(_bus, "compute_git_tree_sha", None)
+    if callable(fn):
+        try:
+            return str(fn(work) or "")
+        except Exception as exc:
+            logger.debug("bus.compute_git_tree_sha fallback: %s", exc)
+    try:
+        head = subprocess.run(
+            ["git", "--no-optional-locks", "-C", work, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if head.returncode != 0:
+            return ""
+        status = subprocess.run(
+            ["git", "--no-optional-locks", "-C", work, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        diff = subprocess.run(
+            ["git", "--no-optional-locks", "-C", work, "diff", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        payload = (head.stdout or "").strip() + "\n" + (status.stdout or "") + "\n" + (diff.stdout or "")
+        return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+    except Exception:
+        return ""
+
+def _canonical_session(conn: Any, scope_id: str, session_id: str) -> str:
+    if not (scope_id and session_id):
+        return session_id
+    finder = getattr(_bus, "roster_find_by_session", None)
+    if callable(finder):
+        row = finder(conn, scope_id, session_id)
+        if row and row.get("child_session"):
+            return str(row["child_session"])
+    return session_id
+
+def _caller_name(conn: Any, scope_id: str, session_id: str) -> str:
+    if not session_id:
+        return "owner"
+    canon = _canonical_session(conn, scope_id, session_id)
+    row = conn.execute(
+        "SELECT role_name FROM roster WHERE scope_id = ? AND child_session = ?",
+        (scope_id, canon),
+    ).fetchone()
+    if row and row["role_name"]:
+        return str(row["role_name"])
+    scope = _bus.scope_get(conn, scope_id) or {}
+    if session_id == scope.get("owner_session"):
+        root_id = str(scope.get("root_swarm_id") or scope_id)
+        root_scope = _bus.scope_get(conn, root_id) if root_id != scope_id else scope
+        if root_scope and session_id == root_scope.get("owner_session") and not scope.get("parent_scope_id"):
+            return "primary"
+        return "coordinator"
+    return session_id[-8:] if len(session_id) > 8 else session_id
+
+def _active_step_for_session(conn: Any, scope_id: str, session_id: str) -> dict | None:
+    if not session_id:
+        return None
+    canon = _canonical_session(conn, scope_id, session_id)
+    mrow = _bus.member_row(conn, scope_id, canon) if canon else None
+    sub_id = str((mrow or {}).get("subagent_id") or "")
+    ids = tuple(dict.fromkeys(x for x in (canon, session_id, sub_id) if x))
+    if not ids:
+        return None
+    ph = ",".join("?" for _ in ids)
+    row = conn.execute(
+        f"SELECT * FROM steps WHERE scope_id = ? "
+        f"AND (child_session IN ({ph}) OR subagent_id IN ({ph})) "
+        "ORDER BY (status = 'active') DESC, (status = 'waiting') DESC, (status = 'pending') DESC, step_id DESC LIMIT 1",
+        (scope_id, *ids, *ids),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+def _roster_names_map(conn: Any, scope_id: str, scope: dict | None = None) -> dict[str, str]:
+    rows = conn.execute(
+        "SELECT role_name, role_profile, child_session, state FROM roster "
+        "WHERE scope_id = ? AND state != 'retired' ORDER BY started_ts ASC",
+        (scope_id,),
+    ).fetchall()
+    names: dict[str, str] = {}
+    for r in rows:
+        rn = str(r["role_name"] or "").strip().lower()
+        rp = str(r["role_profile"] or "").strip().lower()
+        cs = str(r["child_session"] or "")
+        if rn and cs:
+            names[rn] = cs
+        if cs and rp in ("coordinator", "lead"):
+            names.setdefault("coordinator", cs)
+            names.setdefault("lead", cs)
+    sc = scope or _bus.scope_get(conn, scope_id) or {}
+    owner = str(sc.get("owner_session") or "")
+    if owner:
+        names.setdefault("owner", owner)
+        names.setdefault("lead", owner)
+        if not sc.get("parent_scope_id"):
+            names.setdefault("primary", owner)
+        names.setdefault("coordinator", owner)
+    root_id = str(sc.get("root_swarm_id") or "")
+    if root_id:
+        root_sc = _bus.scope_get(conn, root_id) or {}
+        root_owner = str(root_sc.get("owner_session") or "")
+        if root_owner:
+            names.setdefault("primary", root_owner)
+            names.setdefault("owner", root_owner)
+    return names
+
+def _parse_mentions_compat(conn: Any, scope_id: str, body: str, names: dict[str, str]) -> tuple[list[str], bool, str]:
+    fn = getattr(_bus, "parse_mentions", None)
+    if callable(fn):
+        try:
+            params = _BUS_CAPS.param_names(fn)
+            if len(params) >= 3 or (params and params[0] == "conn"):
+                res = fn(conn, scope_id, body)
+            else:
+                res = fn(body, names)
+            if isinstance(res, tuple) and len(res) == 3:
+                return list(res[0]), bool(res[1]), str(res[2] or "")
+            if isinstance(res, dict):
+                return (
+                    list(res.get("sessions") or res.get("targets") or []),
+                    bool(res.get("broadcast")),
+                    str(res.get("channel") or ""),
+                )
+        except Exception as exc:
+            logger.debug("bus.parse_mentions fallback: %s", exc)
+    # Deterministic fallback mirroring bus.parse_mentions
+    found: list[str] = []
+    broadcast = False
+    channel = ""
+    for i, ch in enumerate(body or ""):
+        if ch != "@":
+            continue
+        if i and (body[i - 1].isalnum() or body[i - 1] in "_-"):
+            continue
+        rest = body[i + 1 :]
+        token = ""
+        if rest.startswith("#"):
+            token, rest = "#", rest[1:]
+        for nxt in rest:
+            if nxt.isalnum() or nxt in "_-":
+                token += nxt
+            else:
+                break
+        token = token.lower()
+        if not token:
+            continue
+        if token.startswith("#"):
+            cand = token[1:]
+            if cand and not channel:
+                channel = cand
+            continue
+        if token == "all":
+            broadcast = True
+            continue
+        hit = names.get(token)
+        if hit is None:
+            group = [
+                sid
+                for name, sid in names.items()
+                if name.startswith(token + "-") and name[len(token) + 1 :].isdigit()
+            ]
+            found.extend(group)
+        else:
+            found.append(hit)
+    return list(dict.fromkeys(found)), broadcast, channel
+
+def _resolve_step_id_ref(conn: Any, scope_id: str, ref: Any) -> int:
+    """Resolve an integer step ID, numeric string, or @name/lane_key reference into a step_id (0 if unset)."""
+    if ref is None or isinstance(ref, bool):
+        return 0
+    if isinstance(ref, int):
+        return max(0, ref)
+    s = str(ref).strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    resolver = getattr(_bus, "resolve_step_id_by_name", None)
+    if callable(resolver):
+        hit = resolver(conn, scope_id, s)
+        if hit is not None:
+            return int(hit)
+    clean = s.lstrip("@#").strip()
+    if clean.isdigit():
+        return int(clean)
+    return 0
+
+def _parse_json_dict_arg(raw: Any) -> dict[str, Any]:
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("{"):
+            with contextlib.suppress(Exception):
+                val = json.loads(s)
+                if isinstance(val, dict):
+                    return val
+    return {}
+
+def _parse_json_list_arg(raw: Any) -> list[Any]:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("["):
+            with contextlib.suppress(Exception):
+                val = json.loads(s)
+                if isinstance(val, list):
+                    return val
+    return [raw] if str(raw).strip() else []
+
+_CONTRACT_TYPE_CHECKS: dict[str, tuple[type, ...]] = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list, tuple),
+    "object": (dict,),
+}
+
+_MEMORY_ACTION_ALIASES: dict[str, str] = {
+    "list": "query",
+    "get": "query",
+    "read": "query",
+    "search": "query",
+    "find": "query",
+    "lookup": "query",
+    "set": "put",
+    "add": "put",
+    "store": "put",
+    "write": "put",
+    "save": "put",
+    "record": "put",
+    "update": "put",
+    "confirm": "verify",
+    "dispute": "verify",
+    "delete": "retract",
+    "remove": "retract",
+    "forget": "retract",
+}

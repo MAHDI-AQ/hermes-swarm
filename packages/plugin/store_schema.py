@@ -1,4 +1,4 @@
-"""Swarm bus SQLite schema (v8: 19 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
+"""Swarm bus SQLite schema (v8 + v24 scale tables: 21 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
 from __future__ import annotations
 
 import importlib.util
@@ -182,6 +182,19 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_ts REAL NOT NULL, updated_ts REAL NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
+    """CREATE TABLE IF NOT EXISTS scope_counters (
+        root_swarm_id TEXT PRIMARY KEY,
+        next_board_seq INTEGER NOT NULL DEFAULT 0,
+        claims_version INTEGER NOT NULL DEFAULT 0,
+        updated_ts REAL NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS runtime_kv (
+        scope_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_ts REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(scope_id, key)
+    )""",
 )
 SCHEMA_V8 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 SCHEMA_V7 = SCHEMA_V8
@@ -190,7 +203,8 @@ V12_TABLES = ("facts", "artifact_annotations", "reviews")
 V18_TABLES = ("campaigns", "epochs", "backlog_items", "events")
 V19_TABLES = ("merge_queue", "pending_external_actions", "audit_chain")
 V8_TABLES = ("claim_history", "worktrees")
-ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES
+V24_TABLES = ("scope_counters", "runtime_kv")
+ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES + V24_TABLES
 _SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts", "events")
 _LEGACY_TABLES = ("counters", "wakes", "acked", "threads", "notes", "escalations", "slots", "swarms", "members")
 _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -665,6 +679,7 @@ def ensure_v19_schema(conn: sqlite3.Connection) -> None:
             entry_hash TEXT NOT NULL DEFAULT ''
         )""",
         "CREATE INDEX IF NOT EXISTS idx_audit_scope ON audit_chain(scope_id, seq ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_actor_ts ON audit_chain(actor_session, ts)",
     ):
         conn.execute(stmt)
     for table, specs in _V19_COLUMNS.items():
@@ -717,6 +732,26 @@ def ensure_v8_schema(conn: sqlite3.Connection) -> None:
     _apply_additive_columns(conn, _V8_COLUMNS)
 
 
+def ensure_v24_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure v24 scale tables (scope_counters and runtime_kv)."""
+    for stmt in (
+        """CREATE TABLE IF NOT EXISTS scope_counters (
+            root_swarm_id TEXT PRIMARY KEY,
+            next_board_seq INTEGER NOT NULL DEFAULT 0,
+            claims_version INTEGER NOT NULL DEFAULT 0,
+            updated_ts REAL NOT NULL DEFAULT 0
+        )""",
+        """CREATE TABLE IF NOT EXISTS runtime_kv (
+            scope_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value_json TEXT NOT NULL,
+            updated_ts REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(scope_id, key)
+        )""",
+    ):
+        conn.execute(stmt)
+
+
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
     _apply_additive_columns(conn, _V71_COLUMNS)
@@ -736,6 +771,7 @@ def _ensure_all_v8(conn: sqlite3.Connection) -> None:
     ensure_v19_schema(conn)
     ensure_v20_schema(conn)
     ensure_v8_schema(conn)
+    ensure_v24_schema(conn)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> bool:

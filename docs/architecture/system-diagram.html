@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>hermes-swarm v23.0.0 System Architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: 'JetBrains Mono', monospace;
+      background: #020617;
+      min-height: 100vh;
+      padding: 2rem;
+      color: #f8fafc;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+
+    .header {
+      margin-bottom: 1.5rem;
+    }
+
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 0.875rem;
+      margin-bottom: 0.4rem;
+    }
+
+    .pulse-dot {
+      width: 12px;
+      height: 12px;
+      background: #22d3ee;
+      border-radius: 50%;
+      box-shadow: 0 0 12px rgba(34, 211, 238, 0.7);
+      animation: pulse 2s infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.88); }
+    }
+
+    h1 {
+      font-size: 1.4rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.82rem;
+      margin-left: 1.65rem;
+    }
+
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.55);
+      border-radius: 1rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+      overflow-x: auto;
+    }
+
+    svg {
+      width: 100%;
+      min-width: 1020px;
+      display: block;
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1rem;
+      margin-top: 1.5rem;
+    }
+
+    .card {
+      background: rgba(15, 23, 42, 0.55);
+      border-radius: 0.75rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      margin-bottom: 0.75rem;
+    }
+
+    .card-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.rose { background: #fb7185; }
+
+    .card h3 {
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+
+    .card ul {
+      list-style: none;
+      color: #94a3b8;
+      font-size: 0.75rem;
+      line-height: 1.55;
+    }
+
+    .card li {
+      margin-bottom: 0.35rem;
+    }
+
+    .footer {
+      text-align: center;
+      margin-top: 1.25rem;
+      color: #475569;
+      font-size: 0.72rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>hermes-swarm v23.0.0 — End-to-End Architecture</h1>
+      </div>
+      <p class="subtitle">100% Plugin-Only Multi-Agent Orchestration · Board API v3 · SQLite v8 WAL · Zero Hermes Core Edits · HEAD 87df413</p>
+    </div>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 1200 845" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/>
+          </pattern>
+          <marker id="arrow-cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 9 3.5, 0 7" fill="#22d3ee"/>
+          </marker>
+          <marker id="arrow-emerald" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 9 3.5, 0 7" fill="#34d399"/>
+          </marker>
+          <marker id="arrow-violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 9 3.5, 0 7" fill="#a78bfa"/>
+          </marker>
+          <marker id="arrow-orange" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 9 3.5, 0 7" fill="#fb923c"/>
+          </marker>
+          <marker id="arrow-rose" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 9 3.5, 0 7" fill="#fb7185"/>
+          </marker>
+          <marker id="arrow-slate" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 9 3.5, 0 7" fill="#94a3b8"/>
+          </marker>
+        </defs>
+
+        <!-- Background Grid -->
+        <rect width="1200" height="845" fill="#020617"/>
+        <rect width="1200" height="845" fill="url(#grid)"/>
+
+        <!-- =================================================================
+             BOUNDARY ZONES (Drawn behind arrows & component boxes)
+             ================================================================= -->
+
+        <!-- Security & Guardrail Perimeter -->
+        <rect x="30" y="175" width="1140" height="150" rx="12" fill="rgba(136, 19, 55, 0.06)" stroke="#fb7185" stroke-width="1.2" stroke-dasharray="4,4"/>
+        <text x="46" y="194" fill="#fb7185" font-size="9" font-weight="600">SECURITY &amp; ISOLATION PERIMETER · Zero Hermes Core Edits · O(1) Cold-Session Dormancy (_KNOWN_COLD_SESSIONS) · CS-1 / B1-SEC / B3 / B5</text>
+
+        <!-- Persistence Zone -->
+        <rect x="30" y="595" width="1140" height="150" rx="12" fill="rgba(120, 53, 15, 0.06)" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="8,4"/>
+        <text x="46" y="614" fill="#fbbf24" font-size="9" font-weight="600">PERSISTENCE &amp; PARTITION VAULT (&lt;HERMES_HOME&gt;/plugin-data/swarm-bus/) · Per-Owner Isolated Partitions · SQLite WAL</text>
+
+        <!-- =================================================================
+             ARROWS & DATA FLOWS (Drawn BEFORE component boxes for clean z-order)
+             ================================================================= -->
+
+        <!-- Host <-> Hooks -->
+        <line x1="155" y1="135" x2="155" y2="205" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow-rose)"/>
+        <text x="163" y="164" fill="#fb7185" font-size="8">18 hooks</text>
+
+        <!-- Host -> Tools (deferred hive_*) -->
+        <path d="M 270 88 L 300 88 L 300 155 L 1030 155 L 1030 205" fill="none" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#arrow-slate)"/>
+        <text x="680" y="149" fill="#94a3b8" font-size="8" text-anchor="middle">Deferred Tool Calls (3,570.25 tok)</text>
+
+        <!-- Desktop <-> Board API WS/SSE -->
+        <path d="M 420 135 L 420 162 L 15 162 L 15 396 L 46 396" fill="none" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#arrow-cyan)"/>
+        <text x="215" y="388" fill="#22d3ee" font-size="8" text-anchor="middle">ctx.socket('/ws') · SSE · ctx.rest</text>
+
+        <!-- EventHub Bridge -> Desktop -->
+        <path d="M 885 365 L 885 342 L 605 342 L 605 137" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+        <text x="745" y="337" fill="#fb923c" font-size="8" text-anchor="middle">ctx.onEvent('*') Coalesced Bridge</text>
+
+        <!-- Slash Commands -> Hooks / Tools -->
+        <line x1="830" y1="135" x2="830" y2="165" stroke="#34d399" stroke-width="1.3"/>
+        <path d="M 830 165 L 195 165 L 195 205" fill="none" stroke="#34d399" stroke-width="1.3" marker-end="url(#arrow-emerald)"/>
+
+        <!-- Security Row internal flows: Hooks -> Intent Guard -> Tier-3 -> Tools -->
+        <line x1="300" y1="258" x2="328" y2="258" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-rose)"/>
+        <line x1="595" y1="258" x2="623" y2="258" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-rose)"/>
+        <line x1="880" y1="258" x2="908" y2="258" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-rose)"/>
+
+        <!-- Hooks -> EventHub (LIVE_TELEMETRY / LIVE_ACTIVITY / stream) -->
+        <path d="M 190 310 L 190 348 L 690 348 L 690 363" fill="none" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+
+        <!-- Tools -> Execution Plane -->
+        <path d="M 1030 310 L 1030 442 L 610 442 L 610 463" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow-emerald)"/>
+
+        <!-- Tools -> Persistence (direct bus mutations) -->
+        <path d="M 1110 310 L 1110 448 L 1182 448 L 1182 678 L 1152 678" fill="none" stroke="#a78bfa" stroke-width="1.4" marker-end="url(#arrow-violet)"/>
+
+        <!-- Execution -> EventHub -->
+        <line x1="250" y1="465" x2="250" y2="429" stroke="#fb923c" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+        <line x1="690" y1="465" x2="690" y2="429" stroke="#fb923c" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+        <line x1="940" y1="465" x2="940" y2="429" stroke="#fb923c" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+
+        <!-- Execution <-> Git Worktrees -->
+        <path d="M 790 520 L 806 520 L 806 445 L 1160 445 L 1160 137" fill="none" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#arrow-slate)"/>
+        <text x="1152" y="352" fill="#94a3b8" font-size="8" text-anchor="end">git worktree / merge</text>
+
+        <!-- Execution -> Persistence (BEGIN IMMEDIATE) -->
+        <line x1="225" y1="575" x2="225" y2="623" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow-violet)"/>
+        <text x="233" y="590" fill="#a78bfa" font-size="8">BEGIN IMMEDIATE</text>
+        <line x1="595" y1="575" x2="595" y2="623" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow-violet)"/>
+        <line x1="985" y1="575" x2="985" y2="623" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow-violet)"/>
+
+        <!-- Board API ?mode=ro -> Persistence + EventHub -->
+        <path d="M 105 427 L 105 585 L 135 585 L 135 623" fill="none" stroke="#a78bfa" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arrow-violet)"/>
+        <text x="108" y="510" fill="#a78bfa" font-size="8">?mode=ro</text>
+        <line x1="590" y1="396" x2="618" y2="396" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+
+        <!-- =================================================================
+             ROW 1: EXTERNAL HOST, DESKTOP COCKPIT, COMMANDS & GIT WORKTREES
+             ================================================================= -->
+
+        <!-- Hermes Agent Host (External Slate) -->
+        <rect x="40" y="40" width="230" height="95" rx="6" fill="#0f172a"/>
+        <rect x="40" y="40" width="230" height="95" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+        <text x="155" y="61" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Hermes Agent Host</text>
+        <text x="155" y="78" fill="#94a3b8" font-size="8.5" text-anchor="middle">Core LLM Loop · Gateway FastAPI</text>
+        <text x="155" y="93" fill="#94a3b8" font-size="8.5" text-anchor="middle">state.db Transcripts &amp; Model Usage</text>
+        <text x="155" y="108" fill="#94a3b8" font-size="8.5" text-anchor="middle">subagent_lifecycle · DelegationProvider</text>
+        <text x="155" y="124" fill="#cbd5e1" font-size="7.5" text-anchor="middle">0 core edits · lazy runtime binding</text>
+
+        <!-- Hermes Desktop Cockpit (Frontend Cyan) -->
+        <rect x="330" y="40" width="330" height="95" rx="6" fill="#0f172a"/>
+        <rect x="330" y="40" width="330" height="95" rx="6" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="495" y="61" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Hermes Desktop Cockpit</text>
+        <text x="495" y="78" fill="#94a3b8" font-size="8.5" text-anchor="middle">packages/desktop/src/01..14.js -&gt; plugin.js (24.3K L)</text>
+        <text x="495" y="93" fill="#94a3b8" font-size="8.5" text-anchor="middle">Overview · Board · Members · Files · Graph/Replay</text>
+        <text x="495" y="108" fill="#94a3b8" font-size="8.5" text-anchor="middle">64x64 crispEdges WAAPI Mascots · EN/AR i18n</text>
+        <text x="495" y="124" fill="#22d3ee" font-size="7.5" text-anchor="middle">composer.top · #hsw-fx-layer · zero middleware</text>
+
+        <!-- Slash Commands & Bundled Skills (Backend Emerald) -->
+        <rect x="720" y="40" width="220" height="95" rx="6" fill="#0f172a"/>
+        <rect x="720" y="40" width="220" height="95" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="830" y="61" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Commands &amp; Skills</text>
+        <text x="830" y="78" fill="#94a3b8" font-size="8.5" text-anchor="middle">6 Slash Commands (/swarm*)</text>
+        <text x="830" y="93" fill="#94a3b8" font-size="8.5" text-anchor="middle">2 Skills: swarm · swarm-cooperation</text>
+        <text x="830" y="108" fill="#94a3b8" font-size="8.5" text-anchor="middle">6 On-Demand References (161 L)</text>
+        <text x="830" y="124" fill="#34d399" font-size="7.5" text-anchor="middle">A2 advisory discovery · G2 authority</text>
+
+        <!-- Git Worktree Pool (External Slate) -->
+        <rect x="990" y="40" width="170" height="95" rx="6" fill="#0f172a"/>
+        <rect x="990" y="40" width="170" height="95" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+        <text x="1075" y="61" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Git Worktrees</text>
+        <text x="1075" y="78" fill="#94a3b8" font-size="8.5" text-anchor="middle">swarm/&lt;sc&gt;/&lt;ln&gt;</text>
+        <text x="1075" y="93" fill="#94a3b8" font-size="8.5" text-anchor="middle">Win /wt/&lt;sha12&gt; MAX_PATH</text>
+        <text x="1075" y="108" fill="#94a3b8" font-size="8.5" text-anchor="middle">mklink /J (.venv/node_mod)</text>
+        <text x="1075" y="124" fill="#cbd5e1" font-size="7.5" text-anchor="middle">handback + merge_queue</text>
+
+        <!-- =================================================================
+             ROW 2: SECURITY PERIMETER & 9 HIVE TOOLS
+             ================================================================= -->
+
+        <!-- 18 Lifecycle Hooks & Opt-In (Security Rose) -->
+        <rect x="50" y="205" width="250" height="105" rx="6" fill="#0f172a"/>
+        <rect x="50" y="205" width="250" height="105" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+        <text x="175" y="226" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">18 Lifecycle Hooks &amp; Opt-In</text>
+        <text x="175" y="243" fill="#94a3b8" font-size="8.5" text-anchor="middle">hooks.py (4.6K L) · runtime_state.py (3.3K L)</text>
+        <text x="175" y="258" fill="#94a3b8" font-size="8.5" text-anchor="middle">pre_llm_call · pre_tool_call · pre_verify</text>
+        <text x="175" y="273" fill="#94a3b8" font-size="8.5" text-anchor="middle">subagent_start/stop · post_compaction</text>
+        <text x="175" y="288" fill="#94a3b8" font-size="8.5" text-anchor="middle">B1-SEC Role-as-Tool Repair · Sticky Prefix</text>
+        <text x="175" y="302" fill="#fb7185" font-size="7.5" text-anchor="middle">Vision-Only Primary · _KNOWN_COLD_SESSIONS</text>
+
+        <!-- Intent Guard & Policies (Security Rose) -->
+        <rect x="330" y="205" width="265" height="105" rx="6" fill="#0f172a"/>
+        <rect x="330" y="205" width="265" height="105" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+        <text x="462" y="226" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Intent Guard &amp; Policies</text>
+        <text x="462" y="243" fill="#94a3b8" font-size="8.5" text-anchor="middle">intent_guard.py (3.6K L) · policies.py (1.4K L)</text>
+        <text x="462" y="258" fill="#94a3b8" font-size="8.5" text-anchor="middle">Shell Scanner · PS -EncodedCommand · Py AST</text>
+        <text x="462" y="273" fill="#94a3b8" font-size="8.5" text-anchor="middle">25 Canonical Roles + primary (104 Aliases)</text>
+        <text x="462" y="288" fill="#94a3b8" font-size="8.5" text-anchor="middle">NTFS ADS · Reparse/Junction · CS-1 Storage</text>
+        <text x="462" y="302" fill="#fb7185" font-size="7.5" text-anchor="middle">B3 Judge Isolation · 27 Config Defaults</text>
+
+        <!-- Tier-3, Oracle & Claims Gates (Security Rose) -->
+        <rect x="625" y="205" width="255" height="105" rx="6" fill="#0f172a"/>
+        <rect x="625" y="205" width="255" height="105" rx="6" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.5"/>
+        <text x="752" y="226" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Tier-3, Oracle &amp; Claims Gates</text>
+        <text x="752" y="243" fill="#94a3b8" font-size="8.5" text-anchor="middle">pending_external_actions Overnight Queue</text>
+        <text x="752" y="258" fill="#94a3b8" font-size="8.5" text-anchor="middle">oracle_anti_tamper (oracles/ skip/assert guard)</text>
+        <text x="752" y="273" fill="#94a3b8" font-size="8.5" text-anchor="middle">2D Glob-Overlap Claims + Subtree Carving</text>
+        <text x="752" y="288" fill="#94a3b8" font-size="8.5" text-anchor="middle">SHA-256 audit_chain + Denial-Spike Alert</text>
+        <text x="752" y="302" fill="#fb7185" font-size="7.5" text-anchor="middle">Anti-Self-Judge · Skill/Memory Tamper Lock</text>
+
+        <!-- 9 hive_* Tools & Schemas (Backend Emerald) -->
+        <rect x="910" y="205" width="240" height="105" rx="6" fill="#0f172a"/>
+        <rect x="910" y="205" width="240" height="105" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="1030" y="226" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">9 hive_* Tools &amp; Schemas</text>
+        <text x="1030" y="243" fill="#94a3b8" font-size="8.5" text-anchor="middle">tools.py (9.1K L) · schemas.py (383 L)</text>
+        <text x="1030" y="258" fill="#94a3b8" font-size="8.5" text-anchor="middle">leaf: submit · manage: scope, spawn</text>
+        <text x="1030" y="273" fill="#94a3b8" font-size="8.5" text-anchor="middle">collab: post, inbox, memory, artifact, task, review</text>
+        <text x="1030" y="288" fill="#94a3b8" font-size="8.5" text-anchor="middle">B5 Confinement · C1 Adopt · E1-E3 Contracts</text>
+        <text x="1030" y="302" fill="#34d399" font-size="7.5" text-anchor="middle">Loose-In / Strict-Out · 9 vs 7 Disjoint</text>
+
+        <!-- =================================================================
+             GAP STRIP: BOARD API v3 & EVENTHUB MESSAGE BUS (y=365..427)
+             ================================================================= -->
+
+        <!-- Board API v3 & Push Transport (Message Bus Orange) -->
+        <rect x="50" y="365" width="540" height="62" rx="6" fill="#0f172a"/>
+        <rect x="50" y="365" width="540" height="62" rx="6" fill="rgba(251, 146, 60, 0.25)" stroke="#fb923c" stroke-width="1.5"/>
+        <text x="320" y="384" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">FastAPI Board API v3 &amp; Read Projection</text>
+        <text x="320" y="400" fill="#cbd5e1" font-size="8.5" text-anchor="middle">plugin_api.py (4.7K L, 15 routes) · board_state.py (7.4K L, API_VERSION=3, ?mode=ro)</text>
+        <text x="320" y="416" fill="#fdba74" font-size="8" text-anchor="middle">WS /ws (hello/patch/lane_delta) · SSE /events (data_version) · strict needs_you · replay/fork/flamegraph</text>
+
+        <!-- EventHub, Stream Ring & Coalescing Bridge (Message Bus Orange) -->
+        <rect x="620" y="365" width="530" height="62" rx="6" fill="#0f172a"/>
+        <rect x="620" y="365" width="530" height="62" rx="6" fill="rgba(251, 146, 60, 0.25)" stroke="#fb923c" stroke-width="1.5"/>
+        <text x="885" y="384" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">EventHub, Live Stream Ring &amp; Telemetry</text>
+        <text x="885" y="400" fill="#cbd5e1" font-size="8.5" text-anchor="middle">event_hub.py (1.4K L) · EVENT_HUB (rev/root_rev) · LIVE_MEMBER_STREAM (128 LRU, 6s settle)</text>
+        <text x="885" y="416" fill="#fdba74" font-size="8" text-anchor="middle">Lock-free Desktop Bridge (0.10s stream / 0.12s activity / 0.40s telemetry) · LIVE_TELEMETRY join state.db</text>
+
+        <!-- =================================================================
+             ROW 3: EXECUTION, WORKTREES, WATCHDOG & DOMAIN PACKS
+             ================================================================= -->
+
+        <!-- PersistentRunner & Concurrency (Backend Emerald) -->
+        <rect x="50" y="465" width="350" height="110" rx="6" fill="#0f172a"/>
+        <rect x="50" y="465" width="350" height="110" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="225" y="486" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">PersistentRunner &amp; Concurrency</text>
+        <text x="225" y="503" fill="#94a3b8" font-size="8.5" text-anchor="middle">loop_driver.py (7.7K L) · DaemonThreadPool (up to 512)</text>
+        <text x="225" y="518" fill="#94a3b8" font-size="8.5" text-anchor="middle">state.db Resume (_DB_PERSISTED_MARKER) + Stand-In</text>
+        <text x="225" y="533" fill="#94a3b8" font-size="8.5" text-anchor="middle">Exact Steer / Withdraw / Tail-Drain · KV-Cache Turn 2+</text>
+        <text x="225" y="548" fill="#94a3b8" font-size="8.5" text-anchor="middle">3-Tier _DynamicSemaphore (0 = unlimited) · AIMD 429</text>
+        <text x="225" y="564" fill="#34d399" font-size="7.5" text-anchor="middle">Coordinators &amp; Unblockers bypass leaf/global caps</text>
+
+        <!-- Outer-Loop DAG, Worktrees & Campaigns (Backend Emerald) -->
+        <rect x="430" y="465" width="360" height="110" rx="6" fill="#0f172a"/>
+        <rect x="430" y="465" width="360" height="110" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="610" y="486" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Outer-Loop DAG, Worktrees &amp; Campaigns</text>
+        <text x="610" y="503" fill="#94a3b8" font-size="8.5" text-anchor="middle">compile_work_packet (131 KB max, blinded isolation)</text>
+        <text x="610" y="518" fill="#94a3b8" font-size="8.5" text-anchor="middle">Progress-Aware Loop Breaker · Dynamic Topology Morph</text>
+        <text x="610" y="533" fill="#94a3b8" font-size="8.5" text-anchor="middle">Multi-Outcome Handback + integrate_scope_worktrees</text>
+        <text x="610" y="548" fill="#94a3b8" font-size="8.5" text-anchor="middle">Campaigns (bounded/metric/overnight) · 4 Breakers</text>
+        <text x="610" y="564" fill="#34d399" font-size="7.5" text-anchor="middle">Contract-Net Affinity · Zero-Token Edge Transitions</text>
+
+        <!-- Anti-Stall Watchdog & DomainPacks (Backend Emerald) -->
+        <rect x="820" y="465" width="330" height="110" rx="6" fill="#0f172a"/>
+        <rect x="820" y="465" width="330" height="110" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="985" y="486" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">Watchdog &amp; DomainPacks</text>
+        <text x="985" y="503" fill="#94a3b8" font-size="8.5" text-anchor="middle">watchdog.py (1.7K L) · S1-S5 Heuristics (10s Poll)</text>
+        <text x="985" y="518" fill="#94a3b8" font-size="8.5" text-anchor="middle">Long-Tool Heartbeat (300s) · 2-Nudge Ladder -&gt; Mute</text>
+        <text x="985" y="533" fill="#94a3b8" font-size="8.5" text-anchor="middle">domain_packs.py (575 L) · 11 Built-In + Custom YAML</text>
+        <text x="985" y="548" fill="#94a3b8" font-size="8.5" text-anchor="middle">Workstream Taxonomy · Verification Oracles</text>
+        <text x="985" y="564" fill="#34d399" font-size="7.5" text-anchor="middle">Dormant on cold install (starts only if open scopes)</text>
+
+        <!-- =================================================================
+             ROW 4: PERSISTENCE PLANE (SQLITE v8, LINEAGE, CAS, PLAYBOOKS)
+             ================================================================= -->
+
+        <!-- swarm_bus.db / swarm.db (Database Violet) -->
+        <rect x="50" y="625" width="410" height="105" rx="6" fill="#0f172a"/>
+        <rect x="50" y="625" width="410" height="105" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="255" y="646" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">swarm_bus.db / sessions/&lt;owner&gt;/swarm.db</text>
+        <text x="255" y="663" fill="#94a3b8" font-size="8.5" text-anchor="middle">store_schema.py (SCHEMA_VERSION=8) · bus.py (8.7K L)</text>
+        <text x="255" y="678" fill="#94a3b8" font-size="8.5" text-anchor="middle">19 Base Tables + facts_fts FTS5 · 0 Views · 0 Triggers</text>
+        <text x="255" y="693" fill="#94a3b8" font-size="8.5" text-anchor="middle">scopes, steps, roster, messages, claims, artifacts, reviews,</text>
+        <text x="255" y="707" fill="#94a3b8" font-size="8.5" text-anchor="middle">campaigns, epochs, events, merge_queue, audit_chain</text>
+        <text x="255" y="722" fill="#a78bfa" font-size="7.5" text-anchor="middle">_POOL (2/thread) · _run_immediate (16 retries) · v6 lazy migrate</text>
+
+        <!-- session_lineage.db (Database Violet) -->
+        <rect x="485" y="625" width="220" height="105" rx="6" fill="#0f172a"/>
+        <rect x="485" y="625" width="220" height="105" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="595" y="646" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">session_lineage.db</text>
+        <text x="595" y="663" fill="#94a3b8" font-size="8.5" text-anchor="middle">LINEAGE_SCHEMA_VERSION = 1</text>
+        <text x="595" y="678" fill="#94a3b8" font-size="8.5" text-anchor="middle">session_routes · active_roots</text>
+        <text x="595" y="693" fill="#94a3b8" font-size="8.5" text-anchor="middle">scope_routes (tip_session alias)</text>
+        <text x="595" y="722" fill="#a78bfa" font-size="7.5" text-anchor="middle">Zero-payload ?mode=ro partition map</text>
+
+        <!-- CAS Blob Vault & Scratch (Database Violet) -->
+        <rect x="730" y="625" width="205" height="105" rx="6" fill="#0f172a"/>
+        <rect x="730" y="625" width="205" height="105" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="832" y="646" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">CAS Vault &amp; Scratch</text>
+        <text x="832" y="663" fill="#94a3b8" font-size="8.5" text-anchor="middle">blobs/&lt;root&gt;/&lt;sha256&gt; (25 MiB)</text>
+        <text x="832" y="678" fill="#94a3b8" font-size="8.5" text-anchor="middle">swarm-blob:// Symlink-Rejecting</text>
+        <text x="832" y="693" fill="#94a3b8" font-size="8.5" text-anchor="middle">scratch/&lt;scope&gt;/&lt;lane&gt;</text>
+        <text x="832" y="722" fill="#a78bfa" font-size="7.5" text-anchor="middle">audit.log JSONL · nosniff serving</text>
+
+        <!-- playbooks.db (Database Violet) -->
+        <rect x="960" y="625" width="190" height="105" rx="6" fill="#0f172a"/>
+        <rect x="960" y="625" width="190" height="105" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="1055" y="646" fill="#f8fafc" font-size="11" font-weight="700" text-anchor="middle">playbooks.db</text>
+        <text x="1055" y="663" fill="#94a3b8" font-size="8.5" text-anchor="middle">playbooks.py (273 L)</text>
+        <text x="1055" y="678" fill="#94a3b8" font-size="8.5" text-anchor="middle">Opt-In Reflexion Store</text>
+        <text x="1055" y="693" fill="#94a3b8" font-size="8.5" text-anchor="middle">quarantined-&gt;active-&gt;demoted</text>
+        <text x="1055" y="722" fill="#a78bfa" font-size="7.5" text-anchor="middle">Never touches MEMORY.md</text>
+
+        <!-- =================================================================
+             LEGEND (Placed 25px below lowest boundary box y=745)
+             ================================================================= -->
+        <rect x="30" y="770" width="1140" height="54" rx="8" fill="rgba(15, 23, 42, 0.75)" stroke="#1e293b" stroke-width="1"/>
+        <text x="48" y="791" fill="#f8fafc" font-size="9.5" font-weight="700">Legend:</text>
+
+        <rect x="110" y="782" width="16" height="11" rx="2" fill="rgba(8, 51, 68, 0.4)" stroke="#22d3ee" stroke-width="1.2"/>
+        <text x="132" y="791" fill="#94a3b8" font-size="8.5">Frontend Cockpit</text>
+
+        <rect x="255" y="782" width="16" height="11" rx="2" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.2"/>
+        <text x="277" y="791" fill="#94a3b8" font-size="8.5">Backend Runtime / Tools / Runner</text>
+
+        <rect x="490" y="782" width="16" height="11" rx="2" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.2"/>
+        <text x="512" y="791" fill="#94a3b8" font-size="8.5">SQLite v8 / Lineage / CAS / Playbooks</text>
+
+        <rect x="745" y="782" width="16" height="11" rx="2" fill="rgba(251, 146, 60, 0.25)" stroke="#fb923c" stroke-width="1.2"/>
+        <text x="767" y="791" fill="#94a3b8" font-size="8.5">EventHub / SSE / WS Bus</text>
+
+        <rect x="940" y="782" width="16" height="11" rx="2" fill="rgba(136, 19, 55, 0.4)" stroke="#fb7185" stroke-width="1.2"/>
+        <text x="962" y="791" fill="#94a3b8" font-size="8.5">Security / Guards</text>
+
+        <rect x="110" y="803" width="16" height="11" rx="2" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.2"/>
+        <text x="132" y="812" fill="#94a3b8" font-size="8.5">External Host / Git Worktrees</text>
+
+        <line x1="340" y1="808" x2="364" y2="808" stroke="#fb7185" stroke-width="1.4" stroke-dasharray="4,3"/>
+        <text x="372" y="812" fill="#94a3b8" font-size="8.5">Security Gate / ?mode=ro Read Flow</text>
+
+        <rect x="615" y="803" width="16" height="11" rx="2" fill="transparent" stroke="#fb7185" stroke-width="1.2" stroke-dasharray="3,2"/>
+        <text x="637" y="812" fill="#94a3b8" font-size="8.5">Security Perimeter</text>
+
+        <rect x="780" y="803" width="16" height="11" rx="2" fill="transparent" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,2"/>
+        <text x="802" y="812" fill="#94a3b8" font-size="8.5">Storage Partition Boundary</text>
+      </svg>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>3-Tier Execution &amp; Cockpit (24.3K JS L)</h3>
+        </div>
+        <ul>
+          <li>• Vision-Only Primary -&gt; @coordinator (+ @lead) -&gt; 25 ROLE_PROFILES + primary (26 total).</li>
+          <li>• Persistent teammates park at $0 tokens and resume state.db history + KV-cache prefix.</li>
+          <li>• 5-tab Desktop surface (Overview, Board, Members, Files, Graph) over WS / SSE / poll.</li>
+          <li>• 64x64 crispEdges WAAPI mascots + EN/AR i18n + top-layer #hsw-fx-layer popovers.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot emerald"></div>
+          <h3>Plugin Runtime &amp; Storage (57.5K Py L)</h3>
+        </div>
+        <ul>
+          <li>• 9 deferred hive_* tools (3,570.25 tok) disjoint from 7 bridge swarm_* tools.</li>
+          <li>• SQLite v8 WAL (19 tables + facts_fts), session_lineage.db, playbooks.db, 25 MiB CAS.</li>
+          <li>• BEGIN IMMEDIATE write serialization + exact steer/withdraw/tail-drain lifecycle.</li>
+          <li>• Git worktrees (Win /wt/&lt;sha12&gt; + mklink /J), merge queue, S1-S5 watchdog, 11+ DomainPacks.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot rose"></div>
+          <h3>Security &amp; Consultation Focus</h3>
+        </div>
+        <ul>
+          <li>• O(1) cold-session dormancy, CS-1 storage isolation, B1-SEC, B3 judge isolation, B5 paths.</li>
+          <li>• Strict human-only needs_you, ?mode=ro reads, SHA-256 audit_chain, Tier-3 overnight queue.</li>
+          <li>• Key scale/bug targets: 6 monoliths, 128-cap stream ring, retention_pass, _STALE_WRITE_LOCKOUT_RE.</li>
+          <li>• Verified across 30 pytest modules (240 passed/2 skipped) + surface.test.mjs + browser_verify.mjs.</li>
+        </ul>
+      </div>
+    </div>
+
+    <p class="footer">
+      hermes-swarm v23.0.0 · branch v23-production-hardening (HEAD 87df413) · Board API v3 · SQLite SCHEMA_VERSION 8 · 2026-12-10
+    </p>
+  </div>
+</body>
+</html>

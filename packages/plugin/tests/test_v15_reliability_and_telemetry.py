@@ -855,7 +855,8 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
 
     leak_re = re.compile(r"beatforge|relaylab|circuitlab|pulselab|starhop|swarm-demos|\bhive_wake\b", re.IGNORECASE)
     forbin_re = re.compile(r"\b(?:" + "gi" + "rl" + r")\b|-" + "gi" + r"rl\b", re.IGNORECASE)
-    v15_changelog = changelog_txt.split("## [14.0.0]")[0]
+    v15_block = re.search(r"(?ms)^## \[15\.0\.0\].*?(?=^## \[)", changelog_txt)
+    v15_changelog = v15_block.group(0) if v15_block else ""
     for label, txt in (
         ("plugin.yaml", manifest_txt),
         ("skills/swarm/SKILL.md", swarm_txt),

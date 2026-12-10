@@ -7,6 +7,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from . import runtime_state as _rs
+try:
+    from . import path_utils as _path_utils
+except ImportError:  # pragma: no cover
+    _path_utils = None  # type: ignore[assignment]
 
 _SWARM_USAGE = (
     "hermes-swarm usage:\n"
@@ -235,11 +239,16 @@ def _make_swarm_goal_handler(ctx: Any):
         if session:
             _rs.mark_swarm_opt_in(session, slash_or_skill=True, user_armed=True)
         rc = _rs.get_runtime_config(refresh=True)
+        raw_cap = rc.get("default_epoch_cap")
+        if _path_utils is not None and callable(getattr(_path_utils, "clamp_nonneg_int", None)):
+            ep_cap = _path_utils.clamp_nonneg_int(raw_cap, 10, allow_zero_unlimited=True)
+        else:
+            ep_cap = 10 if (raw_cap is None or isinstance(raw_cap, bool)) else max(0, int(raw_cap))
         args: dict[str, Any] = {
             "action": "campaign_open",
             "goal": goal,
             "mode": "bounded",
-            "max_epochs": int(rc.get("default_epoch_cap", 10) or 10),
+            "max_epochs": ep_cap,
         }
         cost_cap = float(rc.get("max_cost_usd_default", 0.0) or 0.0)
         if cost_cap > 0:
@@ -306,6 +315,10 @@ def _make_swarm_replay_handler(ctx: Any):
             scope_id = scope_arg or _rs._resolve_scope_for_session(conn, session, prefer_owned=True) or ""
             if not scope_id:
                 return "hermes-swarm /swarm-replay: no active swarm scope found."
+            if scope_arg:
+                auth_fn = getattr(bus_m, "is_session_authorized_for_scope", None)
+                if callable(auth_fn) and not auth_fn(conn, scope_id, session):
+                    return "hermes-swarm /swarm-replay: not authorized to replay the requested scope."
             snap = bus_m.replay_state_at_seq(conn, scope_id, at_seq)
             if not isinstance(snap, Mapping) or snap.get("ok") is False:
                 err = (snap.get("error") if isinstance(snap, Mapping) else None) or "replay failed"

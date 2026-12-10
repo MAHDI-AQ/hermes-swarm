@@ -184,11 +184,11 @@ def test_v21_handback_integrate_domain_profile_campaign_and_noncode_evidence(v21
         "All tests pass",
     ) == "software"
 
-    # 2. Git repo + worktree handback of gitignored PNG + zero-turn hive_scope(action="integrate")
+    # 2. Git repo + worktree CAS handback of non-ignored PNG + clean git-only hive_scope(action="integrate")
     subprocess.run(["git", "init"], cwd=ws_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=ws_dir, check=True, capture_output=True)
-    (ws_dir / ".gitignore").write_text("artifacts/*.png\n", encoding="utf-8")
+    (ws_dir / ".gitignore").write_text("dist/\n", encoding="utf-8")
     (ws_dir / "base.py").write_text("v = 1\n", encoding="utf-8")
     subprocess.run(["git", "add", ".gitignore", "base.py"], cwd=ws_dir, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=ws_dir, check=True, capture_output=True)
@@ -202,6 +202,9 @@ def test_v21_handback_integrate_domain_profile_campaign_and_noncode_evidence(v21
     subprocess.run(["git", "commit", "-m", "ui"], cwd=wt_path, check=True, capture_output=True)
     (wt_path / "artifacts").mkdir(parents=True, exist_ok=True)
     (wt_path / "artifacts" / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    # Ignored build artifacts must NOT be harvested or mirrored
+    (wt_path / "dist").mkdir(parents=True, exist_ok=True)
+    (wt_path / "dist" / "bundle.js").write_text("ignored\n", encoding="utf-8")
 
     _call_tool(ctx, "hive_scope", {"action": "open", "scope_id": "sw-v21-int", "vision_anchor": "Integrate", "force": True})
     db = bus.db_path_for_owner("sess_v21_pri")
@@ -209,7 +212,10 @@ def test_v21_handback_integrate_domain_profile_campaign_and_noncode_evidence(v21
     try:
         st_ui = bus.step_create(conn, "sw-v21-int", "ui-1", role_profile="coder")
         handed = loop_driver.collect_worktree_handback_files(conn, "sw-v21-int", st_ui, "ui-1", str(wt_path), time.time() - 60, project_root=str(ws_dir))
-        assert any("shot.png" in str(h.get("rel_path") or h.get("path") or "") for h in handed)
+        assert any("shot.png" in str(h.get("rel_path") or h.get("path") or "") and str(h.get("uri") or "").startswith("swarm-blob://") for h in handed)
+        assert not any("bundle.js" in str(h.get("rel_path") or "") for h in handed)
+        # Handback is CAS-only and must NEVER raw-copy uncommitted files onto project_root
+        assert not (ws_dir / "artifacts" / "shot.png").exists()
         bus.merge_queue_enqueue(conn, "sw-v21-int", st_ui, "ui-1", wt["branch_name"], base_sha)
 
         # Campaign pending summary
@@ -228,7 +234,9 @@ def test_v21_handback_integrate_domain_profile_campaign_and_noncode_evidence(v21
 
     int_res = _call_tool(ctx, "hive_scope", {"action": "integrate", "scope_id": "sw-v21-int"})
     assert int_res["ok"] is True
-    assert (ws_dir / "artifacts" / "shot.png").is_file()
+    # Committed worktree branch changes land cleanly on project_root via git merge (not raw shutil.copy2)
+    assert (ws_dir / "ui.py").is_file() and (ws_dir / "ui.py").read_text(encoding="utf-8") == "ui = True\n"
+    assert not (ws_dir / "dist" / "bundle.js").exists()
 
     sub_br = _call_tool(ctx, "hive_submit", {"scope_id": "sw-v21-int", "outcome": "done", "evidence": "wc -l brief.md", "summary": "Brief complete"}, session_id="sess_v21_br")
     assert sub_br["ok"] is True

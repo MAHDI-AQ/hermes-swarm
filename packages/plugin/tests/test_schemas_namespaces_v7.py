@@ -69,15 +69,57 @@ def test_every_schema_has_matching_handler_and_valid_parameters():
 def test_public_schemas_hide_internal_db_plumbing():
     scope_props = schemas.HIVE_SCOPE["parameters"]["properties"]
     assert "force" in scope_props
-    for hidden in ("owner", "tier", "max_members", "include_messages", "steps"):
+    for hidden in ("owner", "tier", "max_members", "steps"):
         assert hidden not in scope_props, f"HIVE_SCOPE must not expose {hidden}"
     spawn_props = schemas.HIVE_SPAWN["parameters"]["properties"]
     assert "step_id" in spawn_props
     for hidden in ("requires_verdict", "ephemeral", "durable"):
         assert hidden not in spawn_props, f"HIVE_SPAWN must not expose {hidden}"
     worker_props = spawn_props["workers"]["items"]["properties"]
-    for declared in ("paths", "workstream", "read_only", "depends_on", "model_tier", "acceptance_cmd"):
+    for declared in ("paths", "workstream", "read_only", "depends_on", "model_tier", "acceptance_cmd", "fresh", "allow_dep_install"):
         assert declared in worker_props, f"HIVE_SPAWN.workers missing declared field {declared}"
+    assert worker_props["role"].get("enum") == schemas._ROLES_ENUM
+
+
+def test_wave2_schema_completeness_loose_in_and_handler_parity():
+    leaf_tokens = len(json.dumps(schemas.LEAF_SCHEMAS)) / 4.0
+    all_tokens = len(json.dumps(schemas.ALL_SCHEMAS)) / 4.0
+    assert leaf_tokens <= 500, f"swarm-leaf exceeds 500 tok budget: {leaf_tokens:.1f}"
+    assert all_tokens <= 4600, f"ALL_SCHEMAS exceeds 4,600 tok budget: {all_tokens:.1f}"
+
+    # Loose-In: no schema sets additionalProperties=False on top-level parameters
+    for sc in schemas.ALL_SCHEMAS:
+        assert sc["parameters"].get("additionalProperties") is not False, f"{sc['name']} broke Loose-In"
+
+    by_name = {s["name"]: s["parameters"]["properties"] for s in schemas.ALL_SCHEMAS}
+
+    # Verify all Wave 2.1 primary parameters & enums
+    assert "steps" in by_name["hive_task"]
+    assert by_name["hive_task"]["step_id"]["type"] == "integer" and by_name["hive_task"]["step_id"]["minimum"] == 1
+
+    scope_p = by_name["hive_scope"]
+    for k in ("campaign_id", "status", "reason", "limit", "include_vision", "include_messages", "include_children"):
+        assert k in scope_p, f"HIVE_SCOPE missing {k}"
+    assert scope_p["status"]["enum"] == ["approved", "rejected", "pending"]
+
+    assert by_name["hive_post"]["kind"]["enum"] == ["info", "need_decision", "verdict", "steer"]
+    assert by_name["hive_submit"]["step_id"]["type"] == "integer"
+    assert by_name["hive_inbox"]["advance"]["type"] == "boolean"
+    for k in ("line_start", "line_end", "annotations_limit"):
+        assert k in by_name["hive_artifact"], f"HIVE_ARTIFACT missing {k}"
+    assert by_name["hive_spawn"]["fresh"]["type"] == "boolean"
+    assert by_name["hive_spawn"]["allow_dep_install"]["type"] == "boolean"
+    assert by_name["hive_spawn"]["workers"]["items"]["properties"]["role"]["enum"] == schemas._ROLES_ENUM
+
+    # Schema-vs-handler parity lint: every declared schema property must be referenced in the
+    # handler sources (thin ``tools.py`` facade + decomposed ``_tools/*`` submodules).
+    handler_files = [REPO_ROOT / "packages" / "plugin" / "tools.py", *sorted((REPO_ROOT / "packages" / "plugin" / "_tools").glob("*.py"))]
+    tools_src = "\n".join(p.read_text(encoding="utf-8") for p in handler_files)
+    for sc in schemas.ALL_SCHEMAS:
+        for prop in sc["parameters"]["properties"]:
+            assert f'"{prop}"' in tools_src or f"'{prop}'" in tools_src, (
+                f"Schema property {sc['name']}.{prop} is not referenced in tools.py/_tools"
+            )
 
 
 def test_tool_namespaces_disjoint():

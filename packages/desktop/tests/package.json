@@ -1,0 +1,18 @@
+{
+  "name": "@hermes-swarm/desktop-tests",
+  "private": true,
+  "type": "module",
+  "description": "Optional dev-only test dependencies for Hermes Swarm Desktop SSR, Playwright RTL, and live gateway E2E verification. Production packages/desktop/plugin.js has zero npm dependencies.",
+  "scripts": {
+    "test:surface": "node ./surface.test.mjs",
+    "test:browser": "node ./browser_verify.mjs",
+    "test": "node ./surface.test.mjs && node ./browser_verify.mjs"
+  },
+  "devDependencies": {
+    "@tanstack/react-query": "^5.104.1",
+    "esbuild": "^0.28.2",
+    "playwright": "^1.65.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0"
+  }
+}

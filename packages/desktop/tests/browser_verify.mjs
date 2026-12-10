@@ -15,6 +15,7 @@
 // Run:
 //   node packages/desktop/tests/browser_verify.mjs [optional_plugin_js_path] [--screenshots <dir>]
 
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
@@ -87,6 +88,7 @@ const HERMES_HOME =
     ? join(process.env.LOCALAPPDATA, 'hermes')
     : join(homedir(), '.hermes'))
 const HERMES_AGENT = join(HERMES_HOME, 'hermes-agent')
+const LOCAL_TEST_NODE_MODULES = join(HERE, 'node_modules')
 const APP_NODE_MODULES = process.env.HERMES_DESKTOP_NODE_MODULES || join(HERMES_AGENT, 'apps', 'desktop', 'node_modules')
 const PNPM_DIR = join(HERMES_AGENT, 'node_modules', '.pnpm')
 
@@ -106,18 +108,22 @@ function findPnpmPkg(prefix, subpath) {
 }
 
 const playwrightEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, 'playwright', 'index.mjs'),
+  join(LOCAL_TEST_NODE_MODULES, 'playwright', 'index.js'),
   join(PNPM_DIR, 'node_modules', 'playwright', 'index.mjs'),
   join(PNPM_DIR, 'node_modules', 'playwright', 'index.js'),
   join(APP_NODE_MODULES, 'playwright', 'index.mjs'),
   findPnpmPkg('playwright@', join('playwright', 'index.mjs'))
 ])
 const esbuildEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, 'esbuild', 'lib', 'main.js'),
   join(APP_NODE_MODULES, 'esbuild', 'lib', 'main.js'),
   findPnpmPkg('esbuild@', join('esbuild', 'lib', 'main.js'))
 ])
 
 if (!playwrightEntry || !esbuildEntry) {
-  console.error('Missing Playwright or esbuild in Hermes desktop installation:', {
+  console.error('Missing Playwright or esbuild in local test node_modules or Hermes desktop installation:', {
+    LOCAL_TEST_NODE_MODULES,
     HERMES_AGENT,
     playwrightEntry,
     esbuildEntry
@@ -206,18 +212,52 @@ export function useValue(a) {
 }
 
 const i18nStore = { bundles: {}, locale: 'en' }
+const localeAtom = atom('en')
+const localeListeners = new Set()
+
 export function __setI18nBundles(bundles) {
   i18nStore.bundles = bundles || {}
 }
 
+export function __translate(key, ...args) {
+  const walk = src => key.split('.').reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), src)
+  const val = walk(i18nStore.bundles[i18nStore.locale]) ?? walk(i18nStore.bundles.en)
+  if (typeof val === 'function') return String(val(...args))
+  if (typeof val === 'string') return val
+  return key
+}
+
+export function __setLocale(loc) {
+  const next = String(loc || 'en')
+  i18nStore.locale = next
+  localeAtom.set(next)
+  for (const fn of localeListeners) {
+    try {
+      fn(next)
+    } catch {
+      /* isolate */
+    }
+  }
+}
+
+export function __onLocaleChange(fn) {
+  if (typeof fn !== 'function') return () => {}
+  localeListeners.add(fn)
+  return () => localeListeners.delete(fn)
+}
+
 export function usePluginI18n() {
-  return useCallback((key, ...args) => {
-    const walk = src => key.split('.').reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), src)
-    const val = walk(i18nStore.bundles[i18nStore.locale]) ?? walk(i18nStore.bundles.en)
-    if (typeof val === 'function') return String(val(...args))
-    if (typeof val === 'string') return val
-    return key
-  }, [])
+  const loc = useValue(localeAtom)
+  return useCallback(
+    (key, ...args) => {
+      const walk = src => key.split('.').reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), src)
+      const val = walk(i18nStore.bundles[loc]) ?? walk(i18nStore.bundles.en)
+      if (typeof val === 'function') return String(val(...args))
+      if (typeof val === 'string') return val
+      return key
+    },
+    [loc]
+  )
 }
 
 const sessionAtom = atom({ sessionId: 's-viewer', storedSessionId: 's-viewer' })
@@ -336,8 +376,8 @@ const ctx = {
   },
   i18n: {
     register: bundles => SdkNs.__setI18nBundles(bundles),
-    t: k => k,
-    onLocaleChange: () => {}
+    t: (k, ...args) => SdkNs.__translate(k, ...args),
+    onLocaleChange: fn => SdkNs.__onLocaleChange(fn)
   },
   onDispose: () => {},
   registerMany: () => () => {},
@@ -536,20 +576,44 @@ window.__HSW_TEST = {
   setWidth(px) {
     document.getElementById('composer-host').style.setProperty('--host-width', px + 'px')
   },
+  setLocale(locale = 'en', dir = 'ltr') {
+    document.documentElement.lang = String(locale || 'en')
+    document.documentElement.dir = String(dir || 'ltr')
+    SdkNs.__setLocale(locale)
+  },
   setTranscript(sid, data) {
     testState.transcriptByMember[sid] = data
   }
 }
 `
 
+const reactEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, 'react', 'index.js'),
+  join(APP_NODE_MODULES, 'react', 'index.js')
+])
+const reactJsxEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, 'react', 'jsx-runtime.js'),
+  join(APP_NODE_MODULES, 'react', 'jsx-runtime.js')
+])
+const reactDomClientEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, 'react-dom', 'client.js'),
+  join(APP_NODE_MODULES, 'react-dom', 'client.js')
+])
+const reactQueryEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, '@tanstack', 'react-query', 'build', 'modern', 'index.js'),
+  join(APP_NODE_MODULES, '@tanstack', 'react-query', 'build', 'modern', 'index.js')
+])
 const queryCoreEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, '@tanstack', 'query-core', 'build', 'modern', 'index.js'),
   join(APP_NODE_MODULES, '@tanstack', 'query-core', 'build', 'modern', 'index.js'),
   findPnpmPkg('@tanstack+query-core@', join('@tanstack', 'query-core', 'build', 'modern', 'index.js'))
 ])
 const schedulerEntry = findFirstExisting([
+  join(LOCAL_TEST_NODE_MODULES, 'scheduler', 'index.js'),
   join(APP_NODE_MODULES, 'scheduler', 'index.js'),
   findPnpmPkg('scheduler@', join('scheduler', 'index.js'))
 ])
+const PRIMARY_NODE_MODULES = existsSync(LOCAL_TEST_NODE_MODULES) ? LOCAL_TEST_NODE_MODULES : APP_NODE_MODULES
 
 const buildRes = await esbuild.build({
   stdin: {
@@ -565,9 +629,10 @@ const buildRes = await esbuild.build({
   target: ['chrome120'],
   preserveSymlinks: false,
   nodePaths: [
+    LOCAL_TEST_NODE_MODULES,
     APP_NODE_MODULES,
     join(PNPM_DIR, 'node_modules')
-  ],
+  ].filter(Boolean),
   plugins: [
     {
       name: 'hermes-sdk-and-app-deps',
@@ -578,16 +643,14 @@ const buildRes = await esbuild.build({
         }))
         b.onLoad({ filter: /^sdk-shim$/, namespace: 'hsw-sdk' }, () => ({
           contents: SDK_SHIM_CODE,
-          resolveDir: APP_NODE_MODULES,
+          resolveDir: PRIMARY_NODE_MODULES,
           loader: 'js'
         }))
         b.onResolve({ filter: /^(react|react\/jsx-runtime|react-dom\/client|@tanstack\/react-query|@tanstack\/query-core|scheduler)$/ }, args => {
-          if (args.path === 'react') return { path: join(APP_NODE_MODULES, 'react', 'index.js') }
-          if (args.path === 'react/jsx-runtime') return { path: join(APP_NODE_MODULES, 'react', 'jsx-runtime.js') }
-          if (args.path === 'react-dom/client') return { path: join(APP_NODE_MODULES, 'react-dom', 'client.js') }
-          if (args.path === '@tanstack/react-query') {
-            return { path: join(APP_NODE_MODULES, '@tanstack', 'react-query', 'build', 'modern', 'index.js') }
-          }
+          if (args.path === 'react' && reactEntry) return { path: reactEntry }
+          if (args.path === 'react/jsx-runtime' && reactJsxEntry) return { path: reactJsxEntry }
+          if (args.path === 'react-dom/client' && reactDomClientEntry) return { path: reactDomClientEntry }
+          if (args.path === '@tanstack/react-query' && reactQueryEntry) return { path: reactQueryEntry }
           if (args.path === '@tanstack/query-core' && queryCoreEntry) return { path: queryCoreEntry }
           if (args.path === 'scheduler' && schedulerEntry) return { path: schedulerEntry }
           return undefined
@@ -1009,11 +1072,47 @@ function assertCheck(name, ok, detail = '') {
   }
 }
 
+function killBrowserTree(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true })
+    } catch {
+      /* process already exited */
+    }
+  } else {
+    try {
+      process.kill(-pid, 'SIGKILL')
+    } catch {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        /* process already exited */
+      }
+    }
+  }
+}
+
+async function closeBrowserSafely(browserInst, pid) {
+  try {
+    await Promise.race([
+      browserInst.close(),
+      new Promise(resolveTimeout => setTimeout(resolveTimeout, 5000))
+    ])
+  } catch {
+    /* fall through to tree kill */
+  } finally {
+    killBrowserTree(pid)
+  }
+}
+
 const executablePath = findChromiumExe()
 const browser = await chromium.launch({
   headless: true,
+  args: ['--mute-audio'],
   ...(executablePath ? { executablePath } : {})
 })
+const browserPid = typeof browser.process === 'function' ? browser.process()?.pid ?? null : null
 
 try {
   const context = await browser.newContext({
@@ -4053,10 +4152,377 @@ try {
     JSON.stringify({ v15OverviewCheck, v15HudOv1200, v15HudOv280, v15StudioCheck, v15MonBefore, v15MonActiveNames, v15MinHCheck, v15CoderDomPersonas, isChecksDisabled, disabledChecksBefore, disabledChecksAfter, v15FilesNotesText, v15AttachmentRestUrl })
   )
 
+  // ── SUITE 13: Arabic RTL (dir="rtl", locale="ar") across ALL 5 tabs & 340/760/1200px ──
+  const rtlState = structuredClone(v12State)
+  rtlState.board_head_seq = 820
+  rtlState.head_seq = 820
+  rtlState.rev = 'r820'
+  rtlState.live_rev = 820
+  rtlState.slice_revs = { overview: 820, members: 820, board: 820, files: 820, blackboard: 820, graph: 820, activity: 820 }
+  rtlState.audit_chain_status = { verified: true, entries: 14, anomalies: [] }
+  rtlState.overview = {
+    ...rtlState.overview,
+    goal_title: 'تطوير محرك الفيزياء والتحقق من واجهة السرب العربية',
+    goal: 'تسليم حل تصادم دقيق مع لوحة تحكم متجاوبة بالكامل في الاتجاه من اليمين إلى اليسار.',
+    locks: ['crates/physics-core/src/narrowphase/gjk_epa_solver.rs', 'packages/desktop/plugin.js'],
+    workstreams: (rtlState.overview?.workstreams || []).map((ws, i) => ({
+      ...ws,
+      title: i === 0 ? 'مسار عمل محرك التصادم والتحقق الرقمي' : 'مسار عمل تنسيق الواجهة والقياسات'
+    }))
+  }
+  rtlState.messages = [
+    {
+      board_seq: 819,
+      db_id: 819,
+      sender_session: 's-v12-coder',
+      sender: 'coder',
+      to_session: 's-v12-coord',
+      to_label: 'coordinator',
+      kind: 'need_decision',
+      body: 'فحص دقة التسامح للملف `crates/physics-core/src/gjk_epa_solver.rs` #819:\n```rust\nlet epsilon = f32::EPSILON * 64.0; // ltr_isolated_code_block_check_in_arabic_rtl\n```\nيرجى اعتماد التعديل قبل الدمج.',
+      ts: NOW_S - 25
+    },
+    {
+      board_seq: 820,
+      db_id: 820,
+      sender_session: 's-v12-coord',
+      sender: 'coordinator',
+      to_session: 's-v12-coder',
+      to_label: 'coder',
+      kind: 'steer',
+      woke_recipient: true,
+      body: '@coder اعتمدت الفحص #819 — واصل تنفيذ اختبارات `packages/desktop/plugin.js` الآن.',
+      ts: NOW_S - 8
+    }
+  ]
+  const rtlTranscripts = {
+    's-v12-coder': {
+      ok: true,
+      name: 'coder',
+      head: 3,
+      items: [
+        { id: 1, role: 'user', content: 'نفّذ اختبارات التحقق وتأكد من سلامة الكود.', ts: NOW_S - 90 },
+        {
+          id: 2,
+          role: 'assistant',
+          is_commentary: true,
+          reasoning: 'التحقق من ملفات الفروقات وتشغيل الاختبارات على حزمة سطح المكتب.',
+          tool_calls: [
+            {
+              id: 'tc-rtl-1',
+              name: 'terminal',
+              arguments: JSON.stringify({ command: 'node packages/desktop/tests/surface.test.mjs' })
+            }
+          ],
+          tool_call_labels: {
+            'tc-rtl-1': [
+              {
+                name: 'terminal',
+                emoji: '⌘',
+                text: 'node packages/desktop/tests/surface.test.mjs',
+                preview: 'ALL SURFACE CHECKS PASSED'
+              }
+            ]
+          },
+          content: 'جارٍ تشغيل اختبارات التحقق الآن.',
+          ts: NOW_S - 60
+        },
+        {
+          id: 3,
+          role: 'tool',
+          tool_call_id: 'tc-rtl-1',
+          tool_name: 'terminal',
+          content: 'ALL SURFACE CHECKS PASSED (exit 0)',
+          ts: NOW_S - 55
+        }
+      ]
+    }
+  }
+
+  await page.evaluate(
+    ({ st, tel, tx, pngB64 }) => {
+      window.__HSW_TEST.resetSpies()
+      window.__HSW_TEST.setLocale('ar', 'rtl')
+      window.__HSW_TEST.setAttachment('sha_v12_shot', { ok: true, name: 'cockpit-rtl.png', mime: 'image/png', data_b64: pngB64 })
+      window.__HSW_TEST.setScenario(st, tel, tx, st.messages)
+      window.__HSW_TEST.pushWs({ type: 'hello', state: st, telemetry: tel })
+    },
+    { st: rtlState, tel: v12Tele, tx: rtlTranscripts, pngB64: v12PngB64 }
+  )
+  await page.waitForTimeout(100)
+
+  const rtlDirCheck = await page.evaluate(() => ({
+    htmlDir: document.documentElement.dir,
+    htmlLang: document.documentElement.lang,
+    docDir: getComputedStyle(document.documentElement).direction,
+    rootDir: getComputedStyle(document.querySelector('.hsw-root')).direction
+  }))
+  assertCheck(
+    'Arabic RTL context active (dir="rtl", locale="ar", computed direction:rtl)',
+    rtlDirCheck.htmlDir === 'rtl' && rtlDirCheck.htmlLang === 'ar' && rtlDirCheck.docDir === 'rtl' && rtlDirCheck.rootDir === 'rtl',
+    JSON.stringify(rtlDirCheck)
+  )
+
+  async function measureRtlOverflow(selectors) {
+    return page.evaluate(sels => {
+      const issues = []
+      const hostEl = document.querySelector('#mount-top')
+      const hostRect = hostEl ? hostEl.getBoundingClientRect() : null
+      for (const sel of sels) {
+        const els = document.querySelectorAll(sel)
+        els.forEach((el, idx) => {
+          const rect = el.getBoundingClientRect()
+          if (rect.width <= 0 || rect.height <= 0) return
+          const cs = getComputedStyle(el)
+          const isHScroller = sel === '.hsw-md-pre' || sel === '.hsw-breadcrumbs' || sel === '.hsw-diff-block'
+          if (!isHScroller && el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'auto' && cs.overflowX !== 'scroll') {
+            issues.push(`${sel}[${idx}] scrollWidth=${Math.round(el.scrollWidth)} > clientWidth=${Math.round(el.clientWidth)}`)
+          }
+          if (hostRect && (rect.right > hostRect.right + 1.5 || rect.left < hostRect.left - 1.5)) {
+            issues.push(`${sel}[${idx}] rect=[${Math.round(rect.left)},${Math.round(rect.right)}] outside host=[${Math.round(hostRect.left)},${Math.round(hostRect.right)}]`)
+          }
+          if (['.hsw-ws-card', '.hsw-team-card', '.hsw-member-card', '.hsw-drawer-head', '.hsw-foot', '.hsw-band'].includes(sel)) {
+            const kids = el.querySelectorAll('span, button, div, strong')
+            kids.forEach(kid => {
+              if (kid.classList.contains('hsw-absorb-chip')) return
+              const kr = kid.getBoundingClientRect()
+              if (kr.width <= 0 || kr.height <= 0) return
+              if (kr.right > rect.right + 1.5 || kr.left < rect.left - 1.5) {
+                issues.push(`${sel}[${idx}] child .${(kid.className || '').toString().trim()} [${Math.round(kr.left)},${Math.round(kr.right)}] outside parent [${Math.round(rect.left)},${Math.round(rect.right)}]`)
+              }
+            })
+          }
+        })
+      }
+      return issues
+    }, selectors)
+  }
+
+  async function inspectRtlLtrIsolationAndArabicLabels() {
+    return page.evaluate(() => {
+      const ltrSelectors = [
+        '.hsw-diff-wrap',
+        '.hsw-diff-block',
+        '.hsw-diff-split',
+        '.hsw-file-chip',
+        '.hsw-file-name',
+        '.hsw-file-thumb-name',
+        '.hsw-lock-pill > .hsw-mono',
+        '.hsw-tool-pre',
+        '.hsw-tool-preview',
+        '.hsw-md-code',
+        '.hsw-md-pre',
+        '.hsw-md-seq',
+        '.hsw-callout-seq',
+        '.hsw-scrubber-track',
+        '.hsw-audit-pill'
+      ]
+      const ltrChecked = []
+      const ltrViolations = []
+      for (const sel of ltrSelectors) {
+        for (const el of document.querySelectorAll(sel)) {
+          const r = el.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) continue
+          const dir = getComputedStyle(el).direction
+          ltrChecked.push(sel)
+          if (dir !== 'ltr') {
+            ltrViolations.push(`${sel}: direction=${dir}`)
+          }
+        }
+      }
+      const arabicRe = /[\u0600-\u06FF]/
+      const arabicLabelsChecked = []
+      const arabicClipped = []
+      const labelSels = [
+        '.hsw-band-title',
+        '.hsw-tab',
+        '.hsw-section-label',
+        '.hsw-graph-seg',
+        '.hsw-files [role="tab"]',
+        '.hsw-bb-tab',
+        '.hsw-triage-pill',
+        '.hsw-fx-btn',
+        '.hsw-back-btn',
+        '.hsw-link-btn'
+      ]
+      for (const sel of labelSels) {
+        for (const el of document.querySelectorAll(sel)) {
+          const txt = (el.innerText || el.textContent || '').trim()
+          if (!arabicRe.test(txt)) continue
+          const r = el.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) {
+            arabicClipped.push(`${sel}(${txt}) zero-size`)
+            continue
+          }
+          const cs = getComputedStyle(el)
+          arabicLabelsChecked.push(txt)
+          if (cs.textOverflow !== 'ellipsis' && el.scrollWidth > el.clientWidth + 1.5) {
+            arabicClipped.push(`${sel}(${txt}) scrollW=${Math.round(el.scrollWidth)}>clientW=${Math.round(el.clientWidth)}`)
+          }
+        }
+      }
+      return { ltrChecked, ltrViolations, arabicLabelsChecked, arabicClipped }
+    })
+  }
+
+  const RTL_WIDTHS = [340, 760, 1200]
+  const totalLtrBlocksChecked = new Set()
+  const allLtrViolations = []
+  const allArabicClipped = []
+
+  for (const w of RTL_WIDTHS) {
+    await page.evaluate(px => window.__HSW_TEST.setWidth(px), w)
+    await page.waitForTimeout(70)
+
+    // Collapsed Band (RTL)
+    if ((await page.locator('.hsw-panel').count()) > 0) {
+      await page.click('.hsw-band')
+      await page.waitForSelector('.hsw-panel', { state: 'detached' })
+    }
+    let rtlIssues = await measureRtlOverflow(['.hsw-root', '.hsw-band'])
+    const bandTxtAr = (await page.locator('.hsw-band').innerText()).trim()
+    assertCheck(
+      `RTL [${w}px] Band renders Arabic cleanly with 0 overflow`,
+      rtlIssues.length === 0 && bandTxtAr.includes('السرب'),
+      rtlIssues.length ? rtlIssues.slice(0, 3).join('; ') : `text=${JSON.stringify(bandTxtAr.slice(0, 40))}`
+    )
+
+    // Expand Panel -> Overview (نظرة عامة)
+    await page.click('.hsw-band')
+    await page.waitForSelector('.hsw-panel')
+    await page.locator('.hsw-tab', { hasText: /نظرة عامة/ }).click()
+    await page.waitForTimeout(80)
+    rtlIssues = await measureRtlOverflow(OVERFLOW_SELECTORS)
+    let rtlMeta = await inspectRtlLtrIsolationAndArabicLabels()
+    rtlMeta.ltrChecked.forEach(s => totalLtrBlocksChecked.add(s))
+    allLtrViolations.push(...rtlMeta.ltrViolations.map(v => `[${w}px Overview] ${v}`))
+    allArabicClipped.push(...rtlMeta.arabicClipped.map(v => `[${w}px Overview] ${v}`))
+    assertCheck(
+      `RTL [${w}px] Overview (نظرة عامة) 0 overflow & Arabic labels intact`,
+      rtlIssues.length === 0 && rtlMeta.arabicLabelsChecked.length > 0 && rtlMeta.arabicClipped.length === 0,
+      rtlIssues.slice(0, 3).join('; ') || rtlMeta.arabicClipped.slice(0, 3).join('; ')
+    )
+
+    // Board (اللوحة)
+    await page.locator('.hsw-tab', { hasText: /اللوحة/ }).click()
+    await page.waitForSelector('.hsw-board-card')
+    await page.waitForTimeout(70)
+    rtlIssues = await measureRtlOverflow(OVERFLOW_SELECTORS)
+    rtlMeta = await inspectRtlLtrIsolationAndArabicLabels()
+    rtlMeta.ltrChecked.forEach(s => totalLtrBlocksChecked.add(s))
+    allLtrViolations.push(...rtlMeta.ltrViolations.map(v => `[${w}px Board] ${v}`))
+    allArabicClipped.push(...rtlMeta.arabicClipped.map(v => `[${w}px Board] ${v}`))
+    assertCheck(
+      `RTL [${w}px] Board (اللوحة) 0 overflow & LTR code/seq isolation`,
+      rtlIssues.length === 0 && rtlMeta.ltrViolations.length === 0 && rtlMeta.arabicClipped.length === 0,
+      rtlIssues.slice(0, 3).join('; ') || rtlMeta.ltrViolations.slice(0, 3).join('; ')
+    )
+
+    // Members (الأعضاء) + LaneDetail
+    await page.locator('.hsw-tab', { hasText: /الأعضاء/ }).click()
+    await page.waitForSelector('.hsw-member-card')
+    await page.waitForTimeout(80)
+    rtlIssues = await measureRtlOverflow(OVERFLOW_SELECTORS)
+    assertCheck(`RTL [${w}px] Members (الأعضاء) 0 overflow`, rtlIssues.length === 0, rtlIssues.slice(0, 3).join('; '))
+
+    const coderCard = page.locator('.hsw-member-card', { hasText: '@coder' }).first()
+    if ((await coderCard.count()) > 0) {
+      await coderCard.click()
+    } else {
+      await page.locator('.hsw-member-card').first().click()
+    }
+    await page.waitForSelector('.hsw-drawer-head')
+    await page.waitForTimeout(80)
+    const firstToolHead = page.locator('.hsw-drawer .hsw-tool-card-head').first()
+    if ((await firstToolHead.count()) > 0) {
+      await firstToolHead.click().catch(() => {})
+      await page.waitForTimeout(50)
+    }
+    rtlIssues = await measureRtlOverflow(OVERFLOW_SELECTORS)
+    rtlMeta = await inspectRtlLtrIsolationAndArabicLabels()
+    rtlMeta.ltrChecked.forEach(s => totalLtrBlocksChecked.add(s))
+    allLtrViolations.push(...rtlMeta.ltrViolations.map(v => `[${w}px LaneDetail] ${v}`))
+    allArabicClipped.push(...rtlMeta.arabicClipped.map(v => `[${w}px LaneDetail] ${v}`))
+    assertCheck(
+      `RTL [${w}px] LaneDetail 0 overflow & LTR tool/code isolation`,
+      rtlIssues.length === 0 && rtlMeta.ltrViolations.length === 0 && rtlMeta.arabicClipped.length === 0,
+      rtlIssues.slice(0, 3).join('; ') || rtlMeta.ltrViolations.slice(0, 3).join('; ')
+    )
+    if (w < 820) {
+      const backBtn = page.locator('.hsw-back-btn')
+      if ((await backBtn.count()) > 0) await backBtn.click()
+    }
+
+    // Files (الملفات)
+    await page.locator('.hsw-tab', { hasText: /الملفات/ }).click()
+    await page.waitForSelector('.hsw-files')
+    await page.waitForTimeout(80)
+    const diffChip = page.locator('.hsw-file-chip.is-diff').first()
+    if ((await diffChip.count()) > 0) {
+      await diffChip.click()
+      await page.waitForTimeout(60)
+    }
+    rtlIssues = await measureRtlOverflow([...OVERFLOW_SELECTORS, '.hsw-locks-strip', '.hsw-file-preview'])
+    rtlMeta = await inspectRtlLtrIsolationAndArabicLabels()
+    rtlMeta.ltrChecked.forEach(s => totalLtrBlocksChecked.add(s))
+    allLtrViolations.push(...rtlMeta.ltrViolations.map(v => `[${w}px Files] ${v}`))
+    allArabicClipped.push(...rtlMeta.arabicClipped.map(v => `[${w}px Files] ${v}`))
+    assertCheck(
+      `RTL [${w}px] Files (الملفات) 0 overflow & LTR diff/file-chip isolation`,
+      rtlIssues.length === 0 && rtlMeta.ltrViolations.length === 0 && rtlMeta.arabicClipped.length === 0,
+      rtlIssues.slice(0, 3).join('; ') || rtlMeta.ltrViolations.slice(0, 3).join('; ')
+    )
+
+    // Graph (الرسم — المجموعات / تدفق الرسائل / الجدول الزمني)
+    await page.locator('.hsw-tab', { hasText: /الرسم/ }).click()
+    await page.waitForSelector('.hsw-graph')
+    await page.waitForTimeout(80)
+    rtlIssues = await measureRtlOverflow(OVERFLOW_SELECTORS)
+    rtlMeta = await inspectRtlLtrIsolationAndArabicLabels()
+    rtlMeta.ltrChecked.forEach(s => totalLtrBlocksChecked.add(s))
+    allLtrViolations.push(...rtlMeta.ltrViolations.map(v => `[${w}px Graph] ${v}`))
+    allArabicClipped.push(...rtlMeta.arabicClipped.map(v => `[${w}px Graph] ${v}`))
+    assertCheck(
+      `RTL [${w}px] Graph (الرسم) 0 overflow & Arabic labels intact`,
+      rtlIssues.length === 0 && rtlMeta.ltrViolations.length === 0 && rtlMeta.arabicClipped.length === 0,
+      rtlIssues.slice(0, 3).join('; ') || rtlMeta.ltrViolations.slice(0, 3).join('; ')
+    )
+    const rtlMentionsBtn = page.getByRole('button', { name: /تدفق الرسائل/ })
+    if ((await rtlMentionsBtn.count()) > 0) {
+      await rtlMentionsBtn.click()
+      await page.waitForTimeout(60)
+      const gMentionsOv = await measureRtlOverflow(OVERFLOW_SELECTORS)
+      assertCheck(`RTL [${w}px] Graph Message flow (تدفق الرسائل) 0 overflow`, gMentionsOv.length === 0, gMentionsOv.slice(0, 3).join('; '))
+    }
+    const rtlTimelineBtn = page.getByRole('button', { name: /الجدول الزمني/ })
+    if ((await rtlTimelineBtn.count()) > 0) {
+      await rtlTimelineBtn.click()
+      await page.waitForTimeout(60)
+      const gTlOv = await measureRtlOverflow(OVERFLOW_SELECTORS)
+      assertCheck(`RTL [${w}px] Graph Timeline (الجدول الزمني) 0 overflow`, gTlOv.length === 0, gTlOv.slice(0, 3).join('; '))
+    }
+    const rtlClustersBtn = page.getByRole('button', { name: /المجموعات/ })
+    if ((await rtlClustersBtn.count()) > 0) {
+      await rtlClustersBtn.click()
+      await page.waitForTimeout(40)
+    }
+  }
+
+  assertCheck(
+    'RTL technical code/diff/file-chip blocks preserve direction:ltr isolation inside dir="rtl"',
+    totalLtrBlocksChecked.size >= 5 && allLtrViolations.length === 0,
+    `checkedSelectors=${[...totalLtrBlocksChecked].join(', ')}, violations=${allLtrViolations.join(' | ')}`
+  )
+  assertCheck(
+    'RTL Arabic labels render cleanly without clipping across all 5 tabs & 3 widths',
+    allArabicClipped.length === 0,
+    allArabicClipped.slice(0, 5).join(' | ')
+  )
+
   assertCheck('Zero console errors during Chromium verification', consoleErrors.length === 0, consoleErrors.join(' | '))
   assertCheck('Zero uncaught page errors during Chromium verification', pageErrors.length === 0, pageErrors.join(' | '))
 } finally {
-  await browser.close()
+  await closeBrowserSafely(browser, browserPid)
   server.close()
 }
 

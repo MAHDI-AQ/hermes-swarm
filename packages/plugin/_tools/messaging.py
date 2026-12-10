@@ -1,0 +1,1022 @@
+"""Swarm tools submodule: messaging."""
+from __future__ import annotations
+
+import contextlib, json, os, re, time
+from typing import Any
+
+from ._ref import tools_ref as _t
+
+def _retired_addressee_hint(conn: Any, scope_id: str, target_ref: str) -> str:
+    """Return active same-role and live teammate suggestions when addressing a retired teammate."""
+    if conn is None or not scope_id:
+        return ""
+    clean = str(target_ref or "").strip().lstrip("@").strip().lower()
+    retired_role = ""
+    if clean:
+        with contextlib.suppress(Exception):
+            r_row = conn.execute(
+                "SELECT role_profile FROM roster WHERE scope_id = ? AND state = 'retired' "
+                "AND (LOWER(role_name) = ? OR child_session = ?) ORDER BY stopped_ts DESC LIMIT 1",
+                (scope_id, clean, target_ref),
+            ).fetchone()
+            if r_row is not None:
+                retired_role = str(r_row["role_profile"] or "").strip().lower()
+    active_rows = conn.execute(
+        "SELECT role_name, role_profile FROM roster WHERE scope_id = ? AND state != 'retired' ORDER BY started_ts ASC",
+        (scope_id,),
+    ).fetchall()
+    same_role: list[str] = []
+    live_all: list[str] = []
+    for row in active_rows:
+        rn = str(row["role_name"] or "").strip()
+        rp = str(row["role_profile"] or "").strip().lower()
+        if not rn:
+            continue
+        handle = f"@{rn}"
+        if handle not in live_all:
+            live_all.append(handle)
+        if retired_role and rp == retired_role and handle not in same_role:
+            same_role.append(handle)
+    parts: list[str] = []
+    if same_role:
+        parts.append(f"Active {retired_role}: {', '.join(same_role)}.")
+    if live_all:
+        parts.append(f"Live addressees: {', '.join(live_all)} (or @all).")
+    elif not parts:
+        parts.append("No other live teammates in scope; use @all or ask @coordinator.")
+    return " ".join(parts)
+
+def _open_decision_escalation_impl(
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    session_id: str,
+    question: str,
+    *,
+    tried: str = "",
+    to_ref: str = "",
+    req_aud: str = "",
+    step_id: int = 0,
+    ctx: Any = None,
+) -> str:
+    """Open a need_decision escalation routed cleanly by scope authority, with HTML notice framing."""
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
+    root_owner = str((root_scope or scope).get("owner_session") or "")
+    canon_caller = _t._canonical_session(conn, scope_id, session_id)
+    is_root_owner = (not canon_caller) or (canon_caller == root_owner)
+    if not is_root_owner and (to_ref.lower() == "human" or req_aud == "human"):
+        to_ref = ""
+        req_aud = ""
+    esc_fn = getattr(_t._bus, "escalation_open", None)
+    if callable(esc_fn):
+        esc_kw: dict[str, Any] = {
+            "step_id": step_id,
+            "asked_by": canon_caller or "unknown",
+            "question": question,
+            "tried": tried,
+            "to": to_ref,
+        }
+        if _t._BUS_CAPS.has(esc_fn, "audience"):
+            esc_kw["audience"] = req_aud or ("human" if (is_root_owner and to_ref.lower() == "human") else "")
+        res = esc_fn(conn, scope_id, **esc_kw)
+        holder = str((res or {}).get("holder") or scope.get("owner_session") or "")
+        aud = str((res or {}).get("audience") or "coordinator")
+        msg_id = int((res or {}).get("message_id") or 0)
+        bseq = int((res or {}).get("board_seq") or 0)
+        notify_target = root_owner if holder in ("owner", "primary", "") else holder
+        if aud != "human" and notify_target:
+            notice_parts = [f"scope={scope_id}", "kind=escalation", f"msg_id={msg_id}"]
+            if bseq:
+                notice_parts.append(f"bseq={bseq}")
+            if step_id:
+                notice_parts.append(f"step={step_id}")
+            esc_notice = (
+                f"[System note: swarm {' '.join(notice_parts)}]\n"
+                f"Decision needed (#{bseq or msg_id}): {question}"
+                + (f" | tried: {tried}" if tried else "")
+            )
+            _t._driver.notify_owner_or_wake(
+                conn,
+                root_id,
+                scope_id,
+                notify_target,
+                esc_notice,
+                ctx=ctx,
+                audience=aud,
+                ticket=msg_id,
+                board_seq=bseq,
+                step_id=step_id,
+                by_session=canon_caller,
+            )
+        _t._driver.signal_board_event()
+        return json.dumps({"ok": True, "scope_id": scope_id, "step_id": step_id, **(res if isinstance(res, dict) else {"state": "open"})})
+
+    target_scope = scope_id
+    holder = str(scope.get("owner_session") or "owner")
+    if session_id and session_id == scope.get("owner_session") and scope.get("parent_scope_id"):
+        target_scope = str(scope["parent_scope_id"])
+        parent_scope = _t._bus.scope_get(conn, target_scope) or {}
+        holder = str(parent_scope.get("owner_session") or "owner")
+    elif not scope.get("parent_scope_id") and session_id == scope.get("owner_session"):
+        holder = "owner"
+
+    esc_obj = {
+        "state": "open",
+        "question": question,
+        "tried": tried,
+        "opened_by": canon_caller or "unknown",
+        "holder": holder,
+        "opened_ts": time.time(),
+    }
+    if step_id:
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE steps SET status = 'waiting', escalation_json = ? WHERE scope_id = ? AND step_id = ?",
+                (json.dumps(esc_obj), scope_id, step_id),
+            ),
+        )
+
+    sender_name = _t._caller_name(conn, scope_id, session_id)
+    body = f"Decision needed: {question}"
+    if tried:
+        body += f" | tried: {tried}"
+    msg_ref = _t._bus.post_msg(
+        conn,
+        target_scope,
+        sender_session=canon_caller or sender_name,
+        sender_name=sender_name,
+        kind="need_decision",
+        body=body[:2000],
+        to_session=None if holder == "owner" else holder,
+    )
+    msg_id, bseq = _t._driver._unpack_msg_ref(msg_ref)
+    _t._driver.signal_board_event()
+    return _t._ok(
+        scope_id=scope_id,
+        target_scope=target_scope,
+        step_id=step_id,
+        holder=holder,
+        message_id=msg_id,
+        board_seq=bseq,
+    )
+
+def _resolve_escalation_msg_impl(
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    session_id: str,
+    msg_seq: int,
+    answer: str,
+    *,
+    ctx: Any = None,
+) -> str:
+    """Resolve an open need_decision message by message id or board_seq and wake its requester."""
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    try:
+        mrow = conn.execute(
+            "SELECT id, sender_session FROM messages "
+            "WHERE scope_id = ? AND kind = 'need_decision' AND (id = ? OR board_seq = ?) "
+            "ORDER BY id DESC LIMIT 1",
+            (scope_id, msg_seq, msg_seq),
+        ).fetchone()
+    except Exception:
+        mrow = conn.execute(
+            "SELECT id, sender_session FROM messages "
+            "WHERE scope_id = ? AND kind = 'need_decision' AND id = ? LIMIT 1",
+            (scope_id, msg_seq),
+        ).fetchone()
+    raw_msg_id = int(mrow["id"]) if mrow is not None else msg_seq
+    asked_sid = str(mrow["sender_session"] or "") if mrow is not None else ""
+    canon_resolver = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+    resolver_actor = canon_resolver or session_id or "owner"
+    res = _t._bus.escalation_resolve_msg(conn, scope_id, raw_msg_id, resolver_actor, answer)
+    if isinstance(res, dict) and res.get("ok") is False:
+        return json.dumps({**res, "scope_id": scope_id, "message_id": raw_msg_id})
+    resolver_ids = {s for s in (canon_resolver, session_id) if s}
+    if asked_sid and asked_sid not in resolver_ids:
+        _t._driver.wake_teammate(
+            root_id,
+            scope_id,
+            asked_sid,
+            f"Decision resolved (#{msg_seq}): {answer}",
+            ctx=ctx,
+            conn=conn,
+            by_session=resolver_actor,
+            reason="escalation_resolved",
+            bypass_breaker=True,
+        )
+    _t._driver.signal_board_event()
+    return _t._ok(scope_id=scope_id, message_id=raw_msg_id, resolved=True, result=res)
+
+def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    """Legacy compatibility wrapper delegating escalation open/resolve/up/list via _open_tool_ctx."""
+    with _t._open_tool_ctx(args, session_id, require_scope=True, kwargs=kwargs) as tctx:
+        if tctx.error:
+            return tctx.error
+        args, conn, scope_id, scope, ctx = tctx.args, tctx.conn, tctx.scope_id, tctx.scope_row, tctx.ctx
+        if not scope:
+            return _t._fail(f"scope {scope_id!r} not found")
+        try:
+            action = _t._text(args.get("action"), "action").strip().lower()
+            if not action:
+                action = "open" if args.get("question") else "list"
+
+            step_id = _t._int(args.get("step_id"), 0, low=0)
+            if not step_id and action in ("open", "up", "resolve"):
+                step = _t._active_step_for_session(conn, scope_id, session_id)
+                if step:
+                    step_id = int(step["step_id"])
+
+            if action == "list":
+                rows = conn.execute(
+                    "SELECT step_id, name, status, escalation_json FROM steps "
+                    "WHERE scope_id = ? AND escalation_json IS NOT NULL AND escalation_json != '' "
+                    "ORDER BY step_id DESC LIMIT 20",
+                    (scope_id,),
+                ).fetchall()
+                items = [
+                    {"step_id": int(r["step_id"]), "name": r["name"], "status": r["status"], **esc}
+                    for r in rows
+                    if (esc := _t._driver._json_loads(r["escalation_json"], {}))
+                ]
+                return _t._ok(scope_id=scope_id, escalations=items)
+
+            if action == "open":
+                question = _t._text(args.get("question"), "question", limit=8000).strip()
+                if not question:
+                    return _t._fail("question is required for action='open'")
+                return _open_decision_escalation_impl(
+                    conn,
+                    scope,
+                    scope_id,
+                    session_id,
+                    question,
+                    tried=_t._text(args.get("tried"), "tried", limit=8000).strip(),
+                    to_ref=_t._text(args.get("to"), "to").strip(),
+                    req_aud=_t._text(args.get("audience"), "audience").strip().lower(),
+                    step_id=step_id,
+                    ctx=ctx,
+                )
+
+            if action == "up":
+                if not step_id:
+                    return _t._fail("step_id is required for action='up'")
+                step = _t._driver._step_fetch(conn, scope_id, step_id)
+                if not step:
+                    return _t._fail(f"step {step_id} not found")
+                esc_obj = _t._driver._json_loads(step.get("escalation_json"), {})
+                parent_scope_id = scope.get("parent_scope_id")
+                root_id = str(scope.get("root_swarm_id") or scope_id)
+                if parent_scope_id:
+                    parent_scope = _t._bus.scope_get(conn, parent_scope_id) or {}
+                    new_holder = str(parent_scope.get("owner_session") or "owner")
+                    dest_scope = str(parent_scope_id)
+                    aud = "coordinator" if parent_scope.get("parent_scope_id") else "primary"
+                else:
+                    new_holder = str(scope.get("owner_session") or "owner")
+                    dest_scope = scope_id
+                    aud = "primary"
+                esc_obj["holder"] = new_holder
+                esc_obj["audience"] = aud
+                esc_obj["escalated_up_ts"] = time.time()
+                esc_mid = int(esc_obj.get("message_id") or esc_obj.get("msg_id") or 0)
+                res_by = tctx.canon_caller or session_id or "escalated_up"
+                step_holder = str(step.get("child_session") or esc_obj.get("asked_by") or "")
+
+                def _up_db() -> None:
+                    conn.execute(
+                        "UPDATE steps SET escalation_json = ? WHERE scope_id = ? AND step_id = ?",
+                        (json.dumps(esc_obj), scope_id, step_id),
+                    )
+                    now_up = time.time()
+                    if esc_mid:
+                        conn.execute(
+                            "UPDATE messages SET resolved_ts = COALESCE(resolved_ts, ?), resolved_by = COALESCE(NULLIF(resolved_by, ''), ?) "
+                            "WHERE scope_id = ? AND id = ? AND kind = 'need_decision' AND resolved_ts IS NULL AND lower(audience) != 'human'",
+                            (now_up, res_by, scope_id, esc_mid),
+                        )
+                    elif step_holder:
+                        conn.execute(
+                            "UPDATE messages SET resolved_ts = COALESCE(resolved_ts, ?), resolved_by = COALESCE(NULLIF(resolved_by, ''), ?) "
+                            "WHERE scope_id = ? AND kind = 'need_decision' AND sender_session = ? "
+                            "AND resolved_ts IS NULL AND lower(audience) != 'human'",
+                            (now_up, res_by, scope_id, step_holder),
+                        )
+
+                _t._driver._db_write(conn, _up_db)
+                msg_body = f"[escalated from {scope_id} step={step_id}] {esc_obj.get('question', '')}"[:2000]
+                msg_id, bseq = _t._driver._unpack_msg_ref(
+                    _t._bus.post_msg(
+                        conn,
+                        dest_scope,
+                        sender_session=session_id or "lead",
+                        sender_name=tctx.caller_name,
+                        kind="need_decision",
+                        body=msg_body,
+                        to_session=None if new_holder == "owner" else new_holder,
+                        audience=aud,
+                    )
+                )
+                if new_holder and new_holder != "owner":
+                    _t._driver.notify_owner_or_wake(
+                        conn,
+                        root_id,
+                        dest_scope,
+                        new_holder,
+                        msg_body,
+                        ctx=ctx,
+                        audience=aud,
+                        ticket=msg_id,
+                        board_seq=bseq,
+                        step_id=step_id,
+                        by_session=session_id,
+                    )
+                return _t._ok(scope_id=scope_id, target_scope=dest_scope, step_id=step_id, holder=new_holder, message_id=msg_id)
+
+            if action == "resolve":
+                answer = _t._text(args.get("answer"), "answer", limit=8000).strip()
+                msg_seq = _t._int(args.get("message_id") or args.get("seq"), 0, low=0)
+                if not answer:
+                    return _t._fail("answer is required for action='resolve'")
+                root_id = str(scope.get("root_swarm_id") or scope_id)
+                if step_id:
+                    step_before = _t._driver._step_fetch(conn, scope_id, step_id) or {}
+                    esc_before = _t._driver._json_loads(step_before.get("escalation_json"), {})
+                    res = _t._bus.escalation_resolve(conn, scope_id, step_id, session_id or "owner", answer)
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        return json.dumps({**res, "scope_id": scope_id, "step_id": step_id})
+                    blocked_sid = str(esc_before.get("asked_by") or step_before.get("child_session") or "")
+                    if blocked_sid and blocked_sid != session_id:
+                        _t._driver.wake_teammate(
+                            root_id,
+                            scope_id,
+                            blocked_sid,
+                            f"Decision resolved: {answer}",
+                            ctx=ctx,
+                            conn=conn,
+                            by_session=session_id or "coordinator",
+                            reason="escalation_resolved",
+                            step_id=step_id,
+                            bypass_breaker=True,
+                        )
+                    _t._driver.signal_board_event()
+                    return _t._ok(scope_id=scope_id, step_id=step_id, resolved=True, result=res)
+                if msg_seq and hasattr(_t._bus, "escalation_resolve_msg"):
+                    return _resolve_escalation_msg_impl(conn, scope, scope_id, session_id, msg_seq, answer, ctx=ctx)
+                return _t._fail("step_id (or message_id) and answer are required for action='resolve'")
+
+            return _t._fail("action must be one of: open, resolve, up, list")
+        except ValueError as exc:
+            return _t._fail(str(exc))
+        except Exception as exc:
+            _t.logger.warning("hive_escalate failed: %s", exc)
+            return _t._fail(f"internal error: {exc}")
+
+def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
+    with _t._open_tool_ctx(args, session_id, require_scope=True) as tctx:
+        if tctx.error:
+            return tctx.error
+        args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
+        try:
+            channel = _t._text(args.get("channel"), "channel").strip() or "main"
+            thread_id = _t._text(args.get("thread_id"), "thread_id", limit=128).strip()
+            pinned_only = bool(_t._parse_bool(args.get("pinned_only"), False))
+            limit = _t._int(args.get("limit"), 40, low=1, high=200)
+            raw_since = args.get("since_seq")
+            since_seq = _t._int(raw_since, 0, low=0) if raw_since is not None else None
+            raw_before = args.get("before_seq")
+            before_seq = _t._int(raw_before, 0, low=0) if raw_before is not None else None
+            kinds_filter = [k.strip().lower() for k in _t._str_list(args.get("kinds")) if k.strip()]
+            from_member = _t._text(args.get("from_member"), "from_member", limit=128).strip().lstrip("@")
+            compact_explicit = _t._parse_bool(args.get("compact"), None)
+            compact = True if compact_explicit is None else bool(compact_explicit)
+            strict_compact = compact_explicit is True
+            default_max_chars = 200000 if compact_explicit is False else 8000
+            max_chars = _t._int(args.get("max_chars"), default_max_chars, low=200, high=200000)
+            advance_parsed = _t._parse_bool(args.get("advance"), True)
+            advance = True if advance_parsed is None else bool(advance_parsed)
+
+            inbox_kwargs: dict[str, Any] = {
+                "since_seq": since_seq,
+                "channel": channel,
+                "limit": limit,
+                "advance": advance,
+            }
+            inbox_params = _t._bus_fn_params(_t._bus.inbox_bounded)
+            supports_thread = "thread_id" in inbox_params
+            supports_pinned = "pinned_only" in inbox_params
+            supports_kinds = "kinds" in inbox_params
+            supports_from = "from_member" in inbox_params
+            supports_before = "before_seq" in inbox_params
+            supports_max_chars = "max_chars" in inbox_params
+            supports_compact = "compact" in inbox_params
+            if supports_thread and thread_id:
+                inbox_kwargs["thread_id"] = thread_id
+            if supports_pinned and pinned_only:
+                inbox_kwargs["pinned_only"] = True
+            if supports_kinds and kinds_filter:
+                inbox_kwargs["kinds"] = kinds_filter
+            if supports_from and from_member:
+                inbox_kwargs["from_member"] = from_member
+            if supports_before and before_seq is not None and before_seq > 0:
+                inbox_kwargs["before_seq"] = before_seq
+            if supports_max_chars:
+                inbox_kwargs["max_chars"] = max_chars
+            if supports_compact and strict_compact:
+                inbox_kwargs["compact"] = True
+
+            res = _t._bus.inbox_bounded(
+                conn,
+                scope_id,
+                session_id or "owner",
+                **inbox_kwargs,
+            )
+            if isinstance(res, dict):
+                msgs = res.get("messages")
+                truncated_by_budget = bool(res.get("has_more"))
+                if isinstance(msgs, list):
+                    if thread_id and not supports_thread:
+                        msgs = [m for m in msgs if isinstance(m, dict) and str(m.get("thread_id") or "") == thread_id]
+                    if pinned_only and not supports_pinned:
+                        msgs = [m for m in msgs if isinstance(m, dict) and bool(m.get("pinned"))]
+                    if kinds_filter and not supports_kinds:
+                        k_set = set(kinds_filter)
+                        msgs = [m for m in msgs if isinstance(m, dict) and str(m.get("kind") or "").strip().lower() in k_set]
+                    if from_member and not supports_from:
+                        fm_low = from_member.lower()
+                        msgs = [
+                            m for m in msgs
+                            if isinstance(m, dict)
+                            and fm_low in {
+                                str(m.get("sender_name") or "").strip().lstrip("@").lower(),
+                                str(m.get("from") or "").strip().lstrip("@").lower(),
+                                str(m.get("sender_session") or "").strip().lower(),
+                            }
+                        ]
+                    if before_seq is not None and before_seq > 0 and not supports_before:
+                        msgs = [
+                            m for m in msgs
+                            if isinstance(m, dict)
+                            and int(m.get("board_seq") or m.get("seq") or m.get("id") or 0) < before_seq
+                        ]
+                    norm_msgs: list[dict[str, Any]] = []
+                    char_budget = 0
+                    for m in msgs:
+                        if not isinstance(m, dict):
+                            continue
+                        m.pop("attachments_json", None)
+                        if not m.get("board_seq") and m.get("id"):
+                            m["board_seq"] = _t._driver._board_seq_for(conn, int(m["id"]))
+                        m["seq"] = m.get("board_seq") or m.get("id")
+                        atts = m.get("attachments")
+                        if isinstance(atts, list):
+                            for att in atts:
+                                if isinstance(att, dict) and not att.get("hint"):
+                                    att["hint"] = _t._attachment_inspect_hint(str(att.get("kind") or "file"))
+                        body_txt = str(m.get("body") or "")
+                        if strict_compact:
+                            if not m.get("preview") and body_txt:
+                                m["preview"] = _t._driver._clip(body_txt, 320)
+                            if m.get("preview") or m.get("attachments") or m.get("artifact_id"):
+                                m.pop("body", None)
+                            est_len = len(str(m.get("preview") or "")) + 80
+                            if norm_msgs and (char_budget + est_len) > max_chars:
+                                truncated_by_budget = True
+                                break
+                        else:
+                            if compact and norm_msgs and m.get("body_omitted") and not body_txt:
+                                truncated_by_budget = True
+                                break
+                            rem_body = max_chars - char_budget - 80
+                            if compact and norm_msgs and rem_body < 120:
+                                truncated_by_budget = True
+                                break
+                            if compact and rem_body > 0 and len(body_txt) > rem_body:
+                                body_txt = _t._driver._clip(body_txt, rem_body)
+                                m["body"] = body_txt
+                                m["truncated"] = True
+                            elif compact and len(body_txt) > max_chars:
+                                body_txt = _t._driver._clip(body_txt, max_chars)
+                                m["body"] = body_txt
+                                m["truncated"] = True
+                            est_len = len(body_txt) + 80
+                            if not compact and norm_msgs and (char_budget + est_len) > max_chars:
+                                truncated_by_budget = True
+                                break
+                        char_budget += est_len
+                        norm_msgs.append(m)
+                    res["messages"] = norm_msgs
+                    res["count"] = len(norm_msgs)
+                    if norm_msgs:
+                        seqs = [int(m.get("seq") or 0) for m in norm_msgs if int(m.get("seq") or 0) > 0]
+                        if seqs:
+                            res["next_since_seq"] = max(seqs)
+                if truncated_by_budget:
+                    res["has_more"] = True
+                else:
+                    res.setdefault("has_more", False)
+                sc = tctx.scope_row or _t._bus.scope_get(conn, scope_id) or {}
+                root_id = str(sc.get("root_swarm_id") or scope_id)
+                bhead = _t._driver._root_board_head(conn, root_id, scope_id, int(res.get("head_seq") or 0))
+                if bhead:
+                    res["head_seq"] = bhead
+                res.pop("board_head_seq", None)
+                return json.dumps({"ok": True, **res, "compact": compact, "max_chars": max_chars, "scope_id": scope_id})
+            return _t._ok(scope_id=scope_id, messages=res)
+        except ValueError as exc:
+            return _t._fail(str(exc))
+        except Exception as exc:
+            _t.logger.warning("hive_inbox failed: %s", exc)
+            return _t._fail(f"internal error: {exc}")
+
+def _retired_mention_match(conn: Any, scope_id: str, body: str) -> str | None:
+    rows = conn.execute(
+        "SELECT role_name FROM roster WHERE scope_id = ? AND state = 'retired'",
+        (scope_id,),
+    ).fetchall()
+    retired = {str(r["role_name"] or "").strip().lower() for r in rows if r["role_name"]}
+    if not retired:
+        return None
+    for i, ch in enumerate(body or ""):
+        if ch != "@" or (i and (body[i - 1].isalnum() or body[i - 1] in "_-")):
+            continue
+        rest = body[i + 1 :]
+        if rest.startswith("#"):
+            continue
+        tok = ""
+        for nxt in rest:
+            if nxt.isalnum() or nxt in "_-":
+                tok += nxt
+            else:
+                break
+        if tok.lower() in retired:
+            return tok
+    return None
+
+_DECORATOR_TOKENS = frozenset(
+    {
+        "dataclass",
+        "property",
+        "staticmethod",
+        "classmethod",
+        "pytest",
+        "override",
+        "functools",
+        "abstractmethod",
+        "validator",
+    }
+)
+
+_LEADING_AT_RE = re.compile(r"^\s*@([A-Za-z][A-Za-z0-9_-]*)(?=[\s,:!?.]|$)")
+
+def _leading_unknown_mention(body: str, names: dict[str, str]) -> str | None:
+    m = _LEADING_AT_RE.match(body or "")
+    if not m:
+        return None
+    tok = m.group(1)
+    low = tok.lower()
+    if low in _DECORATOR_TOKENS or low == "all" or low in names:
+        return None
+    return tok
+
+def _resolve_parent_post_target(
+    conn: Any,
+    scope: dict[str, Any],
+    scope_id: str,
+    *,
+    canon_sender: str,
+    session_id: str,
+    self_sids: set[str],
+    explicit_to: str,
+) -> tuple[str | None, dict[str, Any] | None, str | None, str]:
+    """Resolve parent scope and latest live @coordinator for cross-scope @parent posts (NC-28)."""
+    parent_sid = str(scope.get("parent_scope_id") or "").strip()
+    if not parent_sid:
+        return None, None, None, f"scope {scope_id!r} has no parent scope for to={explicit_to!r}"
+    parent_sc = _t._bus.scope_get(conn, parent_sid) or {}
+    if not parent_sc or parent_sc.get("state") == "closed" or parent_sc.get("closed_ts"):
+        return None, None, None, f"parent scope {parent_sid!r} is closed or unavailable"
+    p_coord = _t._latest_scope_coordinator(conn, parent_sid, exclude_session=canon_sender or session_id)
+    if p_coord and str(p_coord.get("child_session") or "").strip():
+        return parent_sid, parent_sc, str(p_coord["child_session"]).strip(), ""
+    p_own = str(parent_sc.get("owner_session") or "").strip()
+    if p_own and p_own not in self_sids:
+        return parent_sid, parent_sc, p_own, ""
+    return None, None, None, f"no live @coordinator found in parent scope {parent_sid!r}"
+
+def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    with _t._open_tool_ctx(args, session_id, require_scope=False, kwargs=kwargs) as tctx:
+        if tctx.error:
+            return tctx.error
+        args, conn, ctx = tctx.args, tctx.conn, tctx.ctx
+        try:
+            scope_id = _t._resolve_scope_id(conn, args, session_id)
+            explicit_to = _t._text(
+                args.get("to") if args.get("to") is not None else (args.get("recipient") or args.get("target")),
+                "to",
+            ).strip()
+            raw_body = args.get("message")
+            if raw_body is None:
+                raw_body = args.get("body")
+            if raw_body is None:
+                raw_body = args.get("text")
+            if raw_body is None:
+                raw_body = args.get("content")
+            pre_body = _t._text(raw_body, "message", limit=4000).strip()
+            if not scope_id and session_id:
+                cand_sid = _t._resolve_reopenable_root_scope_id(conn, session_id)
+                if cand_sid and _t._targets_coordinator_or_all(conn, cand_sid, explicit_to, pre_body):
+                    scope_id = cand_sid
+            if not scope_id:
+                return _t._fail("no active scope for this session", next="Start a swarm with hive_spawn or reply directly.")
+            scope = _t._bus.scope_get(conn, scope_id) or {}
+            if not scope:
+                return _t._fail(f"scope {scope_id!r} not found")
+            auto_reopened = False
+            reopened_coord_sess = ""
+            if scope.get("state") == "closed" or scope.get("closed_ts"):
+                canon_pre = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+                scope_own = str(scope.get("owner_session") or "")
+                is_root_own = bool(
+                    not scope.get("parent_scope_id")
+                    and str(scope.get("closed_by") or "").strip().lower() != "cancelled"
+                    and session_id
+                    and scope_own
+                    and canon_pre == scope_own
+                )
+                if is_root_own and _t._targets_coordinator_or_all(conn, scope_id, explicit_to, pre_body):
+                    rres = _t._reopen_scope_runtime(
+                        conn,
+                        scope,
+                        scope_id,
+                        caller_session=canon_pre or session_id,
+                        reason=pre_body[:240],
+                        ctx=ctx,
+                    )
+                    if not (isinstance(rres, dict) and rres.get("ok")):
+                        return _t._fail("swarm is already closed")
+                    scope = _t._bus.scope_get(conn, scope_id) or scope
+                    auto_reopened = True
+                    reopened_coord_sess = str(rres.get("coordinator_session") or "").strip()
+                else:
+                    return _t._fail("swarm is already closed")
+            root_id = str(scope.get("root_swarm_id") or scope_id)
+            root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
+            root_owner = str((root_scope or scope).get("owner_session") or "")
+            post_params = _t._bus_fn_params(_t._bus.post_msg)
+            supports_spill = hasattr(_t._bus, "blob_store_bytes") and "attachments" in post_params
+            max_body = int(getattr(_t._bus, "MAX_BODY", 64000) or 64000)
+            msg_cap = 262144 if supports_spill else max_body
+            body = _t._text(raw_body, "message", limit=msg_cap).strip()
+            if not body:
+                return _t._fail("message is required", next="Pass message text to post on the board.")
+            resolves_ref = _t._int(args.get("resolves"), 0, low=0)
+            is_decision = (bool(_t._parse_bool(args.get("decision"), False)) or explicit_to.lower() == "human") and not bool(resolves_ref)
+            grant_paths = _t._str_list(args.get("grant_paths"))
+            thread_id = _t._text(args.get("thread_id"), "thread_id", limit=128).strip()
+            reply_to = _t._int(args.get("reply_to"), 0, low=0)
+            urgency = _t._text(args.get("urgency"), "urgency", limit=32).strip().lower() or "normal"
+            if urgency not in ("low", "normal", "high", "urgent", "blocking"):
+                return _t._fail("urgency must be 'normal', 'high', or 'blocking'")
+            if urgency == "blocking" and "blocking" not in set(getattr(_t._bus, "URGENCIES", ("low", "normal", "high", "urgent"))):
+                urgency = "urgent"
+            pin = bool(_t._parse_bool(args.get("pin"), False))
+            if grant_paths and (is_decision or resolves_ref):
+                return _t._fail("grant_paths cannot be combined with decision or resolves")
+
+            if resolves_ref and hasattr(_t._bus, "escalation_resolve_msg"):
+                return _resolve_escalation_msg_impl(
+                    conn,
+                    scope,
+                    scope_id,
+                    session_id,
+                    resolves_ref,
+                    body,
+                    ctx=ctx,
+                )
+
+            canon_sender = _t._canonical_session(conn, scope_id, session_id)
+            caller_step = _t._active_step_for_session(conn, scope_id, session_id)
+            caller_step_id = int((caller_step or {}).get("step_id") or 0)
+            caller_attempt = max(1, int((caller_step or {}).get("attempt") or 1))
+            stored_atts = _t._ingest_attachments(
+                conn,
+                scope,
+                scope_id,
+                args.get("attachments"),
+                producer_session=canon_sender or session_id or "owner",
+                step_id=caller_step_id,
+                attempt=caller_attempt,
+                ctx=ctx,
+            )
+
+            if is_decision:
+                return _open_decision_escalation_impl(
+                    conn,
+                    scope,
+                    scope_id,
+                    session_id,
+                    body,
+                    to_ref=explicit_to,
+                    step_id=caller_step_id,
+                    ctx=ctx,
+                )
+
+            raw_kind = _t._text(args.get("kind"), "kind").strip().lower()
+            if not raw_kind:
+                kind = "steer" if grant_paths else "info"
+            elif raw_kind in ("info", "need_decision", "verdict", "steer"):
+                kind = raw_kind
+            else:
+                kind = "info"
+            channel = _t._text(args.get("channel"), "channel").strip().lower() or "main"
+            sender_name = _t._caller_name(conn, scope_id, session_id)
+            names = _t._roster_names_map(conn, scope_id, scope)
+
+            self_sids = {s for s in (canon_sender, session_id) if s}
+            canon_member = _t._bus.member_row(conn, scope_id, canon_sender) if canon_sender else None
+            canon_role = str((canon_member or {}).get("role_profile") or "").strip().lower()
+            parent_sid_post = str(scope.get("parent_scope_id") or "").strip()
+            delivery_scope_id = scope_id
+            delivery_scope = scope
+            cross_scope_parent = False
+            targets: list[str | None] = []
+            if explicit_to:
+                explicit_clean = explicit_to.lstrip("@").strip()
+                low = explicit_clean.lower()
+                wants_parent = low in ("parent", "parent_coordinator", "parent-coordinator")
+                wants_parent_coord = bool(
+                    parent_sid_post
+                    and low == "coordinator"
+                    and (_t._driver.is_coordinator_role(canon_role) or (low in names and names[low] in self_sids) or low not in names)
+                )
+                if wants_parent or wants_parent_coord:
+                    p_sid, p_sc, p_target, p_err = _resolve_parent_post_target(
+                        conn,
+                        scope,
+                        scope_id,
+                        canon_sender=canon_sender,
+                        session_id=session_id,
+                        self_sids=self_sids,
+                        explicit_to=explicit_to,
+                    )
+                    if p_err or not p_sid or p_sc is None or not p_target:
+                        return _t._fail(p_err or "parent coordinator unavailable")
+                    delivery_scope_id = p_sid
+                    delivery_scope = p_sc
+                    cross_scope_parent = True
+                    targets = [p_target]
+                elif low in ("all", "*", "broadcast"):
+                    targets = [None]
+                elif low in names:
+                    targets = [names[low]]
+                else:
+                    resolver = getattr(_t._bus, "resolve_member", None)
+                    hit = resolver(conn, scope_id, explicit_clean) if callable(resolver) else None
+                    if isinstance(hit, dict) and hit.get("child_session"):
+                        if str(hit.get("state") or "").lower() == "retired":
+                            hint = _retired_addressee_hint(conn, scope_id, explicit_clean)
+                            return _t._fail(
+                                f"addressee {explicit_to!r} is retired in scope {scope_id!r}. {hint}".strip()
+                            )
+                        targets = [str(hit["child_session"])]
+                    else:
+                        matched = [
+                            sid
+                            for sid in names.values()
+                            if sid in (explicit_to, explicit_clean) or sid.endswith(explicit_clean)
+                        ]
+                        if not matched:
+                            return _t._fail(f"no live member matching {explicit_to!r} in scope {scope_id!r}")
+                        targets = [matched[0]]
+            else:
+                lead_m = _LEADING_AT_RE.match(body or "")
+                if lead_m and lead_m.group(1).lower() in ("parent", "parent_coordinator", "parent-coordinator"):
+                    p_sid, p_sc, p_target, p_err = _resolve_parent_post_target(
+                        conn,
+                        scope,
+                        scope_id,
+                        canon_sender=canon_sender,
+                        session_id=session_id,
+                        self_sids=self_sids,
+                        explicit_to=f"@{lead_m.group(1)}",
+                    )
+                    if p_err or not p_sid or p_sc is None or not p_target:
+                        return _t._fail(p_err or "parent coordinator unavailable")
+                    delivery_scope_id = p_sid
+                    delivery_scope = p_sc
+                    cross_scope_parent = True
+                    targets = [p_target]
+                else:
+                    mentioned_sessions, is_broadcast, mention_ch = _t._parse_mentions_compat(conn, scope_id, body, names)
+                    if mention_ch and channel == "main":
+                        channel = mention_ch
+                    if is_broadcast:
+                        targets = [None]
+                    elif mentioned_sessions:
+                        filtered_mentions: list[str | None] = [s for s in mentioned_sessions if s not in self_sids]
+                        targets = filtered_mentions if filtered_mentions else [None]
+                    else:
+                        retired_tok = _retired_mention_match(conn, scope_id, body)
+                        if retired_tok:
+                            hint = _retired_addressee_hint(conn, scope_id, retired_tok)
+                            return _t._fail(
+                                f"addressee @{retired_tok} is retired in scope {scope_id!r}. {hint}".strip()
+                            )
+                        unknown_tok = _leading_unknown_mention(body, names)
+                        if unknown_tok:
+                            live_refs = ", ".join(f"@{k}" for k in sorted(names)) or "(none)"
+                            return _t._fail(
+                                f"unknown addressee @{unknown_tok!r} in scope {scope_id!r}. "
+                                f"Live addressees: {live_refs} (or @all)."
+                            )
+                        targets = [None]
+
+            if kind == "steer" and (len(targets) != 1 or targets[0] is None):
+                return _t._fail("steering/grant_paths requires a single addressee (pass 'to' or @name)")
+
+            is_authority_sender = bool(
+                canon_sender
+                and (
+                    canon_sender in {str(scope.get("owner_session") or ""), root_owner}
+                    or _t._driver.is_coordinator_role(canon_role)
+                )
+            )
+            granted_paths: list[str] = []
+            post_body = body
+            if grant_paths:
+                if cross_scope_parent:
+                    return _t._fail("grant_paths is not allowed on cross-scope @parent posts")
+                if not is_authority_sender:
+                    return _t._fail("only scope owner or coordinator may pass grant_paths")
+                if kind != "steer":
+                    return _t._fail("grant_paths requires kind='steer'")
+                concrete_targets = [t for t in targets if t and t not in self_sids]
+                if len(concrete_targets) != 1:
+                    return _t._fail("grant_paths requires a single live teammate addressee (pass 'to' or single @name)")
+                t_sess = concrete_targets[0]
+                grant_fn = getattr(_t._bus, "grant_member_paths", None)
+                if callable(grant_fn):
+                    gres = grant_fn(conn, scope_id, t_sess, grant_paths)
+                    if isinstance(gres, dict) and gres.get("ok") is False:
+                        return json.dumps({**gres, "scope_id": scope_id})
+                    if isinstance(gres, dict) and gres.get("allowed_paths"):
+                        granted_paths = list(gres["allowed_paths"])
+                    else:
+                        granted_paths = list(grant_paths)
+                else:
+                    mrow = _t._bus.member_row(conn, scope_id, t_sess) or {}
+                    prev_p = _t._driver._json_loads(mrow.get("allowed_paths_json"), [])
+                    merged_p = list(dict.fromkeys([*(str(x) for x in prev_p if x), *grant_paths]))
+                    _t._driver._db_write(
+                        conn,
+                        lambda ts=t_sess, mp=merged_p: conn.execute(
+                            "UPDATE roster SET allowed_paths_json = ? WHERE scope_id = ? AND child_session = ?",
+                            (json.dumps(mp), scope_id, ts),
+                        ),
+                    )
+                    granted_paths = merged_p
+                post_body = f"{body}\nGranted writable paths: {', '.join(grant_paths)}"
+                if not supports_spill and max_body > 0:
+                    post_body = post_body[:max_body]
+
+            if kind == "steer":
+                _t._resolve_watchdog_pause_if_owner(conn, delivery_scope_id, delivery_scope, session_id)
+
+            post_extra: dict[str, Any] = {}
+            if stored_atts and "attachments" in post_params:
+                post_extra["attachments"] = stored_atts
+            if reply_to and "reply_to" in post_params:
+                post_extra["reply_to"] = reply_to
+            if thread_id and "thread_id" in post_params:
+                post_extra["thread_id"] = thread_id
+            if urgency != "normal" and "urgency" in post_params:
+                post_extra["urgency"] = urgency
+            if pin and "pin" in post_params:
+                post_extra["pin"] = True
+
+            msg_refs = [
+                _t._driver._unpack_msg_ref(
+                    _t._bus.post_msg(
+                        conn,
+                        delivery_scope_id,
+                        sender_session=canon_sender or sender_name,
+                        sender_name=sender_name,
+                        kind=kind,
+                        body=post_body,
+                        to_session=target,
+                        channel=channel,
+                        **post_extra,
+                    )
+                )
+                for target in targets
+            ]
+            msg_ids = [m for m, _ in msg_refs]
+            board_seqs = [b for _, b in msg_refs]
+            if stored_atts and msg_ids:
+                _t._record_attachments_message_link(conn, stored_atts, msg_ids[0])
+
+            att_wake_suffix = ""
+            if stored_atts:
+                att_notes = [
+                    f"[{a.get('kind', 'file')}: {a.get('name', 'file')} ({a.get('path') or a.get('uri')}) — {a.get('hint', 'inspect with read_file')}]"
+                    for a in stored_atts
+                ]
+                att_wake_suffix = "\nAttachments: " + " ".join(att_notes)
+
+            woke_names: list[str] = []
+            woke_sessions: set[str] = set()
+            session_labels = _t._driver._scope_session_labels(conn, delivery_scope_id, delivery_scope)
+            supports_bypass = _t._BUS_CAPS.has(_t._driver.notify_owner_or_wake, "bypass_breaker")
+            sender_origin = f"@{sender_name} (child {scope_id})" if cross_scope_parent else f"@{sender_name}"
+            # Concrete non-None addressees wake automatically; @all (None) and self never wake
+            for target_sess, (mid, bseq) in zip(targets, msg_refs):
+                if not target_sess or target_sess in self_sids:
+                    continue
+                if not cross_scope_parent:
+                    has_open_direct = False
+                    if not is_authority_sender and canon_sender:
+                        try:
+                            row_nd = conn.execute(
+                                "SELECT 1 FROM messages WHERE scope_id = ? AND kind = 'need_decision' "
+                                "AND sender_session = ? AND to_session = ? "
+                                "AND resolved_ts IS NULL AND lower(audience) != 'human' LIMIT 1",
+                                (scope_id, target_sess, canon_sender),
+                            ).fetchone()
+                            has_open_direct = row_nd is not None
+                        except Exception as exc:
+                            _t.logger.debug("need_decision direct lookup skipped (%s): %s", scope_id, exc)
+                    if (is_authority_sender or has_open_direct) and hasattr(_t._bus, "escalation_resolve_for_session"):
+                        try:
+                            _t._bus.escalation_resolve_for_session(conn, scope_id, target_sess, canon_sender)
+                        except Exception as exc:
+                            _t.logger.debug("escalation_resolve_for_session failed (%s / %s): %s", scope_id, target_sess, exc)
+                    if is_authority_sender:
+                        react_fn = getattr(_t._bus, "step_reactivate_blocked_for_member", None)
+                        if callable(react_fn):
+                            with contextlib.suppress(Exception):
+                                react_cnt = int(react_fn(conn, scope_id, target_sess) or 0)
+                                if react_cnt > 0:
+                                    _t._resolve_watchdog_pause_if_owner(conn, scope_id, scope, session_id)
+                wake_kw: dict[str, Any] = {}
+                if auto_reopened and target_sess == reopened_coord_sess and supports_bypass:
+                    wake_kw["bypass_breaker"] = True
+                wres = _t._driver.notify_owner_or_wake(
+                    conn,
+                    root_id,
+                    delivery_scope_id,
+                    target_sess,
+                    f"From {sender_origin} (#{bseq}): {post_body}{att_wake_suffix}",
+                    ctx=ctx,
+                    ticket=mid,
+                    board_seq=bseq,
+                    by_session=canon_sender or sender_name,
+                    **wake_kw,
+                )
+                if wres.get("woke") or wres.get("steered") or wres.get("queued"):
+                    woke_sessions.add(target_sess)
+                    lbl = (session_labels.get(target_sess) or target_sess[-8:]).lstrip("@")
+                    handle = f"@{lbl}" if lbl else "@teammate"
+                    if handle not in woke_names:
+                        woke_names.append(handle)
+            if auto_reopened and reopened_coord_sess and reopened_coord_sess not in woke_sessions and reopened_coord_sess not in self_sids:
+                mid0, bseq0 = msg_refs[0]
+                wake_kw2: dict[str, Any] = {"bypass_breaker": True} if supports_bypass else {}
+                wres2 = _t._driver.notify_owner_or_wake(
+                    conn,
+                    root_id,
+                    delivery_scope_id,
+                    reopened_coord_sess,
+                    f"From {sender_origin} (#{bseq0}): {post_body}{att_wake_suffix}",
+                    ctx=ctx,
+                    ticket=mid0,
+                    board_seq=bseq0,
+                    by_session=canon_sender or sender_name,
+                    **wake_kw2,
+                )
+                if wres2.get("woke") or wres2.get("steered") or wres2.get("queued"):
+                    lbl2 = (session_labels.get(reopened_coord_sess) or reopened_coord_sess[-8:]).lstrip("@")
+                    handle2 = f"@{lbl2}" if lbl2 else "@coordinator"
+                    if handle2 not in woke_names:
+                        woke_names.append(handle2)
+            _t._driver.signal_board_event()
+            return _t._ok(
+                scope_id=delivery_scope_id,
+                **({"from_scope_id": scope_id, "target_scope_id": delivery_scope_id} if cross_scope_parent else {}),
+                message_id=msg_ids[0],
+                board_seq=board_seqs[0],
+                channel=channel,
+                woke=woke_names,
+                **({"reopened": True} if auto_reopened else {}),
+                **({"granted_paths": granted_paths} if granted_paths else {}),
+                **({"attachments": stored_atts} if stored_atts else {}),
+                **({"thread_id": thread_id} if thread_id else {}),
+                **({"reply_to": reply_to} if reply_to else {}),
+            )
+        except ValueError as exc:
+            return _t._fail(str(exc))
+        except Exception as exc:
+            _t.logger.warning("hive_post failed: %s", exc)
+            return _t._fail(f"internal error: {exc}")

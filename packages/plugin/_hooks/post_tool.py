@@ -1,0 +1,758 @@
+"""Post-tool evidence capture, git-tree SHA hashing, terminal output capture, and pre_verify hook."""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .facade import import_plugin_module as _import_plugin_module
+
+_ig = _import_plugin_module(__package__, "intent_guard")
+_policies = _import_plugin_module(__package__, "policies")
+_rs = _import_plugin_module(__package__, "runtime_state")
+from .opt_in import _find_role_as_tool_name, _iter_wrapped_tool_calls, _parse_json_mapping, logger
+from .telemetry_budget import (
+    _args_hash, _check_budget_and_record_span, _consec_err_clear_session, _consec_err_update,
+    _extract_error_text, _extract_lockout_path, _failure_streak_update, _is_stale_write_lockout_result,
+)
+
+
+_NON_EVIDENCE_SHELL_VERBS = frozenset(
+    {
+        "ls", "dir", "find", "wc", "head", "tail", "cat", "sed", "grep", "rg", "pwd", "echo", "date",
+        "mkdir", "rm", "cp", "mv", "chmod", "chown", "netstat", "ps", "which", "where", "env", "cd",
+        "pushd", "popd", "stat", "file", "du", "df", "tree", "type", "more", "less", "sort", "uniq",
+        "basename", "dirname", "realpath", "readlink", "true", "false", "get-childitem", "gci",
+        "get-content", "gc", "select-string", "sls", "measure-object", "select-object", "format-table", "out-string",
+    }
+)
+
+
+def _invalidate_git_sha_cache(cwd: str = "") -> None:
+    with _rs._GIT_CACHE_LOCK:
+        if cwd:
+            _rs._GIT_SHA_CACHE.pop(cwd, None)
+        else:
+            _rs._GIT_SHA_CACHE.clear()
+    inv_fn = getattr(_rs._bus_mod(), "invalidate_git_sha_cache", None)
+    if callable(inv_fn):
+        try:
+            inv_fn(cwd)
+        except Exception:
+            pass
+
+
+def _compute_git_tree_sha(cwd: str = "") -> str:
+    fn = getattr(_rs._bus_mod(), "compute_git_tree_sha", None)
+    if callable(fn):
+        try:
+            return str(fn(cwd) or "")
+        except Exception:
+            pass
+    work = cwd or os.getcwd()
+    now = time.monotonic()
+    index_mtime = 0.0
+    try:
+        git_idx = Path(work) / ".git" / "index"
+        if git_idx.exists():
+            index_mtime = git_idx.stat().st_mtime
+    except Exception:
+        pass
+    with _rs._GIT_CACHE_LOCK:
+        cached = _rs._GIT_SHA_CACHE.get(work)
+        if cached and (now - cached[0]) < _rs._GIT_SHA_TTL_SECONDS and cached[1] == index_mtime:
+            return cached[2]
+
+    kw: dict[str, Any] = {
+        "cwd": work,
+        "capture_output": True,
+        "text": True,
+        "timeout": 2.0,
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        head_res = subprocess.run(["git", "rev-parse", "HEAD"], **kw)
+        if head_res.returncode != 0:
+            digest = f"nogit:{hashlib.sha256(work.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+        else:
+            status_res = subprocess.run(["git", "status", "--porcelain"], **kw)
+            diff_res = subprocess.run(["git", "diff", "HEAD"], **kw)
+            stat_lines: list[str] = []
+            for raw_line in (status_res.stdout or "").splitlines():
+                rel = raw_line[3:].strip() if len(raw_line) > 3 else ""
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                if rel:
+                    try:
+                        st = (Path(work) / rel).stat()
+                        stat_lines.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+                    except OSError:
+                        stat_lines.append(f"{rel}:missing")
+            payload = f"{head_res.stdout.strip()}\n{status_res.stdout}\n{diff_res.stdout}\n" + "\n".join(stat_lines)
+            digest = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+    except Exception:
+        digest = f"nogit:{hashlib.sha256(work.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+
+    with _rs._GIT_CACHE_LOCK:
+        if len(_rs._GIT_SHA_CACHE) >= 64:
+            _rs._GIT_SHA_CACHE.clear()
+        _rs._GIT_SHA_CACHE[work] = (now, index_mtime, digest)
+    return digest
+
+
+def _terminal_capture(task_id: str, tool_call_id: str, command: str, returncode: int) -> None:
+    now = time.monotonic()
+    tid = str(task_id or "")
+    tcid = str(tool_call_id or "")
+    cmd = str(command or "")
+    entry = (now, cmd, int(returncode))
+    with _rs._TERMINAL_LOCK:
+        key = ("tcid", tcid) if tcid else ("cmd", tid, cmd)
+        _rs._TERMINAL_OUTPUTS[key] = entry
+        _rs._TERMINAL_OUTPUTS.move_to_end(key)
+        while len(_rs._TERMINAL_OUTPUTS) > _rs._TERMINAL_CAP:
+            _rs._TERMINAL_OUTPUTS.popitem(last=False)
+
+
+def _terminal_take(task_id: str, tool_call_id: str, fallback_cmd: str = "") -> tuple[str, int] | None:
+    now = time.monotonic()
+    tid = str(task_id or "")
+    tcid = str(tool_call_id or "")
+    cmd = str(fallback_cmd or "")
+    with _rs._TERMINAL_LOCK:
+        entry = _rs._TERMINAL_OUTPUTS.pop(("tcid", tcid), None) if tcid else None
+        if entry is None and cmd:
+            entry = _rs._TERMINAL_OUTPUTS.pop(("cmd", tid, cmd), None)
+    if not entry:
+        return None
+    ts, captured_cmd, rc = entry
+    if (now - ts) > _rs._TERMINAL_TTL_SECONDS:
+        return None
+    return captured_cmd, rc
+
+
+def _buffer_pending_evidence(session_id: str, entry: dict[str, Any]) -> None:
+    if not session_id:
+        return
+    with _rs._PENDING_EV_LOCK:
+        bucket = _rs._PENDING_EVIDENCE.setdefault(session_id, [])
+        bucket.append(entry)
+        if len(bucket) > 16:
+            del bucket[:-16]
+
+
+def _flush_pending_evidence(conn: Any, session_id: str) -> int:
+    if not session_id:
+        return 0
+    with _rs._PENDING_EV_LOCK:
+        entries = _rs._PENDING_EVIDENCE.pop(session_id, [])
+    if not entries:
+        return 0
+    ev_fn = getattr(_rs._bus_mod(), "evidence_record", None)
+    if not callable(ev_fn):
+        return 0
+    flushed = 0
+    for idx, item in enumerate(entries):
+        try:
+            ev_fn(
+                conn,
+                item["scope_id"],
+                int(item["step_id"]),
+                int(item["attempt"]),
+                item["session_id"],
+                item["command"],
+                int(item["returncode"]),
+                item["git_tree_sha"],
+            )
+            flushed += 1
+        except Exception as exc:
+            logger.debug("pending evidence flush skipped: %s", exc)
+            remaining = entries[idx:]
+            with _rs._PENDING_EV_LOCK:
+                existing = _rs._PENDING_EVIDENCE.setdefault(session_id, [])
+                _rs._PENDING_EVIDENCE[session_id] = (remaining + existing)[-16:]
+            break
+    return flushed
+
+
+def _step_has_open_escalation(step: Mapping[str, Any] | None) -> bool:
+    if not step:
+        return False
+    raw = step.get("escalation_json")
+    try:
+        esc = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw if isinstance(raw, Mapping) else {})
+    except Exception:
+        esc = {}
+    return isinstance(esc, Mapping) and str(esc.get("state") or "") == "open"
+
+
+def _on_transform_terminal_output(
+    *,
+    command: str = "",
+    output: str = "",
+    returncode: int | None = 0,
+    task_id: str = "",
+    env_type: str = "",
+    tool_call_id: Any = "",
+    **_: Any,
+) -> str | None:
+    if returncode is None:
+        return None
+    try:
+        _terminal_capture(task_id, str(tool_call_id or ""), command, int(returncode))
+    except Exception as exc:
+        logger.warning("hermes-swarm transform_terminal_output capture failed: %s", exc)
+    return None
+
+
+def _extract_terminal_exit_code(result: Any, status: str = "") -> int | None:
+    if isinstance(result, Mapping):
+        for k in ("exit_code", "returncode", "return_code", "code"):
+            val = result.get(k)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    elif isinstance(result, str) and result.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(result)
+            if isinstance(parsed, Mapping):
+                for k in ("exit_code", "returncode", "return_code", "code"):
+                    val = parsed.get(k)
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        return val
+        except Exception:
+            pass
+    if str(status or "").lower() in ("error", "failed", "failure"):
+        return 1
+    return None
+
+
+def _is_non_evidence_shell_cmd(cmd: str) -> bool:
+    text = str(cmd or "").strip()
+    if not text:
+        return True
+    first_seg = re.split(r"(?:&&|\|\||[;|\n])", text, maxsplit=1)[0].strip()
+    toks = first_seg.split()
+    if not toks:
+        return True
+    verb = toks[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    verb = re.sub(r"\.(?:exe|cmd|bat)$", "", verb)
+    if verb in _NON_EVIDENCE_SHELL_VERBS:
+        return True
+    if verb == "git" and len(toks) > 1 and toks[1].lower() in ("status", "diff", "log", "show", "branch", "rev-parse"):
+        return True
+    return False
+
+
+def _result_is_error(tool_name: str, result: Any, status: str, term_rc: int | None) -> bool:
+    if term_rc is not None and term_rc != 0:
+        return True
+    if str(status or "").lower() in ("error", "failed", "failure"):
+        return True
+    if isinstance(result, Mapping):
+        if result.get("ok") is False or result.get("error"):
+            return True
+    elif isinstance(result, str):
+        s = result.lstrip()
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, Mapping) and (parsed.get("ok") is False or parsed.get("error")):
+                    return True
+            except Exception:
+                pass
+        low = s[:120].lower()
+        if low.startswith(("error:", "failed:", "exception:")) and tool_name in _rs.WRITE_TOOLS:
+            return True
+    return False
+
+
+def _on_post_tool_call(
+    *,
+    tool_name: str = "",
+    args: Any = None,
+    result: Any = None,
+    task_id: str = "",
+    session_id: str = "",
+    tool_call_id: Any = "",
+    status: str = "",
+    **kwargs: Any,
+) -> None:
+    try:
+        tcid = str(tool_call_id or "").strip()
+        if tool_name == "tool_call":
+            raw_entries = _iter_wrapped_tool_calls(tool_name, args)
+            if len(raw_entries) == 1 and raw_entries[0][0] == "tool_call":
+                inner = _rs._take_tool_call_inner(session_id, tcid) if (session_id and tcid) else ""
+                if inner:
+                    raw_entries = [(inner, raw_entries[0][1])]
+            elif session_id and tcid:
+                _rs._take_tool_call_inner(session_id, tcid)
+        else:
+            if session_id and tcid:
+                _rs._take_tool_call_inner(session_id, tcid)
+            raw_entries = [(tool_name, args)]
+
+        entry_meta: list[dict[str, Any]] = []
+        for en, ea in raw_entries:
+            e_name = en or tool_name
+            e_args = ea if (tool_name == "tool_call" and e_name != "tool_call") else (ea if ea is not None else args)
+            e_term = e_name == "terminal"
+            e_write = e_name in _rs.WRITE_TOOLS
+            e_shell = e_name in _rs._SHELL_TOOLS
+            e_exec = e_name == "execute_code"
+            e_mut_term = _ig._is_mutating_execute_code(e_args) if e_exec else (e_shell and _ig._is_mutating_terminal(e_args))
+            e_cmd = ""
+            e_rc: int | None = None
+            if e_term:
+                raw_cmd = _ig._terminal_command(e_args)
+                taken = _terminal_take(task_id, tcid, raw_cmd)
+                if taken is not None:
+                    e_cmd, e_rc = taken
+                else:
+                    e_cmd = raw_cmd
+                    e_rc = _extract_terminal_exit_code(result, status)
+            entry_meta.append(
+                {
+                    "name": e_name, "args": e_args, "is_term": e_term, "is_write": e_write,
+                    "is_shell": e_shell, "is_exec": e_exec, "is_mut_term": e_mut_term,
+                    "cmd": e_cmd, "term_rc": e_rc,
+                }
+            )
+
+        primary = entry_meta[-1] if entry_meta else {
+            "name": tool_name, "args": args, "is_term": tool_name == "terminal",
+            "is_write": tool_name in _rs.WRITE_TOOLS, "is_shell": tool_name in _rs._SHELL_TOOLS,
+            "is_exec": tool_name == "execute_code", "is_mut_term": False, "cmd": "", "term_rc": None,
+        }
+        resolved_tool = primary["name"]
+        eff_args = primary["args"]
+        coords = _rs._resolve_swarm_coords(session_id) if session_id else None
+        is_swarm = coords is not None
+
+        if is_swarm and session_id and resolved_tool:
+            _rs._mark_recent_swarm_session(session_id)
+            for em in entry_meta:
+                if em["name"] == "browser_exec" or em["name"].startswith("browser_"):
+                    _rs._record_scope_browser_urls(coords[1], em["args"], result)
+            canon_hint = _rs._tip_alias_get(session_id) or session_id
+            failed = any(_result_is_error(em["name"], result, status, em["term_rc"]) for em in entry_meta)
+            with _rs._SPAN_TIMING_LOCK:
+                t0 = _rs._TOOL_START_TS.pop((session_id, tcid), None)
+            if t0 is not None or failed:
+                files_delta = 0
+                loc_delta = 0
+                if not failed:
+                    for em in entry_meta:
+                        if em["is_write"]:
+                            files_delta += 1
+                            em_d = _rs._args_dict(em["args"])
+                            txt_blob = str(em_d.get("content") or em_d.get("new_string") or "")
+                            if txt_blob:
+                                loc_delta += txt_blob.count("\n") + 1
+                _check_budget_and_record_span(
+                    session_id,
+                    coords,
+                    hook_point="tool_execution",
+                    elapsed_s=(time.monotonic() - t0) if t0 is not None else 0.0,
+                    had_err=failed,
+                    files_changed=files_delta,
+                    loc_churn=loc_delta,
+                    emit_span=(t0 is not None),
+                )
+            if failed:
+                err_snip = _rs._flat(_extract_error_text(result), 80)
+                _rs.touch_live_activity(
+                    session_id, activity_kind="blocked", kind="thinking", label=f"{resolved_tool} failed",
+                    detail=err_snip or f"{resolved_tool} failed", tool=resolved_tool,
+                    root_swarm_id=coords[0], scope_id=coords[1], keep_since_ts=False, min_interval_s=0.0, ok=False,
+                )
+                if _rs._mark_tool_error_counted(session_id, tcid):
+                    _rs._telemetry_bump_tool_error(session_id)
+            else:
+                _rs.touch_live_activity(
+                    session_id, activity_kind="thinking", kind="thinking", label="Thinking…",
+                    detail="Processing tool result", tool=resolved_tool,
+                    root_swarm_id=coords[0], scope_id=coords[1], keep_since_ts=False, min_interval_s=0.0, ok=True,
+                )
+            _failure_streak_update(canon_hint, resolved_tool, _args_hash(eff_args), failed)
+            if any(em["name"] in ("hive_post", "hive_escalate") or (em["is_write"] and not failed) for em in entry_meta):
+                _consec_err_clear_session(canon_hint, session_id)
+            else:
+                _consec_err_update(canon_hint, resolved_tool, result, failed, args=eff_args)
+
+        if session_id:
+            for em in entry_meta:
+                em_name = em["name"]
+                em_args = em["args"]
+                em_rc = em["term_rc"]
+                act_arg = str(_rs._args_dict(em_args).get("action") or "").strip().lower()
+                if em_name in ("hive_scope", "hive_spawn"):
+                    _rs._clear_non_swarm_seen(session_id)
+                    res_map = _parse_json_mapping(result)
+                    if isinstance(res_map, Mapping) and res_map.get("ok") is True:
+                        if (em_name == "hive_scope" and act_arg == "open") or em_name == "hive_spawn":
+                            sc_id = str(res_map.get("scope_id") or "").strip()
+                            r_id = str(res_map.get("root_swarm_id") or "").strip() or sc_id
+                            if sc_id:
+                                _rs.mark_swarm_opt_in(session_id, user_armed=True)
+                                _rs._clear_swarm_discovery(session_id)
+                                _rs._session_coords_set(session_id, r_id, sc_id)
+                                _rs._record_session_key_binding(session_id)
+                                _rs._mark_recent_swarm_session(session_id)
+                                _rs._ensure_watchdog_started(_rs.get_plugin_ctx())
+                                coords = (r_id, sc_id)
+                                is_swarm = True
+                        elif em_name == "hive_scope" and act_arg == "cancel":
+                            sc_id = str(res_map.get("scope_id") or (coords[1] if coords else "")).strip()
+                            if sc_id:
+                                _rs.flush_scope_usage_buffer(sc_id, session_id=session_id, force=True)
+                            target_arg = str(_rs._args_dict(em_args).get("target") or "").strip().lstrip("@*")
+                            if target_arg.lower() in ("", "scope", "all"):
+                                _rs.mark_swarm_opt_out(session_id)
+                            _rs._mark_recent_swarm_session(session_id)
+                        elif em_name == "hive_scope" and act_arg == "close":
+                            sc_id = str(res_map.get("scope_id") or (coords[1] if coords else "")).strip()
+                            if sc_id:
+                                _rs.flush_scope_usage_buffer(sc_id, session_id=session_id, force=True)
+                            _rs._clear_swarm_discovery(session_id)
+                            _rs._mark_recent_swarm_session(session_id)
+                        elif em_name == "hive_scope" and act_arg in ("suspend", "resume"):
+                            sc_id = str(res_map.get("scope_id") or (coords[1] if coords else "")).strip()
+                            if sc_id:
+                                _rs.set_scope_suspended(sc_id, act_arg == "suspend")
+                elif (
+                    em_name in _rs._DISCOVERY_TOOL_NAMES
+                    and str(kwargs.get("platform") or "").strip().lower() != "subagent"
+                    and not is_swarm
+                    and not _rs._is_opted_out_ram(session_id)
+                    and not _rs._is_turn_status_only(session_id)
+                    and (_rs._get_activation_mode() != "slash_only" or _rs._is_slash_or_skill_opted_in(session_id))
+                    and not _result_is_error(em_name, result, status, em_rc)
+                    and _ig._detect_swarm_discovery_target(em_name, em_args)
+                ):
+                    _rs.mark_swarm_discovery(session_id)
+                    if not _rs._is_user_armed(session_id):
+                        _rs._role_hint_put(session_id, _rs._SWARM_DISCOVERY_HINT)
+                elif (tool_name == "tool_call" or em_name == "tool_call") and not _rs._is_opted_out_ram(session_id):
+                    if _result_is_error(em_name, result, status, em_rc):
+                        bad_role_raw, canon_role = _find_role_as_tool_name(tool_name, args, active_swarm=(is_swarm or _rs._is_opted_in_ram(session_id)))
+                        if bad_role_raw:
+                            _rs._role_hint_put(
+                                session_id,
+                                f"[swarm] '{bad_role_raw}' is a teammate role, not a Hermes tool name. "
+                                f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...').",
+                            )
+                if is_swarm and em_name in ("write_file", "create_file") and _result_is_error(em_name, result, status, em_rc):
+                    err_txt = _extract_error_text(result)
+                    if _is_stale_write_lockout_result(result, err_txt):
+                        target_p = str(_rs._args_dict(em_args).get("path") or _rs._args_dict(em_args).get("file_path") or "").strip() or _extract_lockout_path(err_txt) or "that file"
+                        _rs._role_hint_put(
+                            session_id,
+                            f"[swarm] write_file hit a Windows read-tracking lockout on '{target_p}'. "
+                            "Do NOT re-read or rm the file — use patch(path=..., old_string=..., new_string=...) to update existing files cleanly.",
+                        )
+
+        mut_or_term_entries = [em for em in entry_meta if (em["is_term"] or em["is_write"] or em["is_mut_term"])]
+        if not session_id or not is_swarm or not mut_or_term_entries:
+            return
+
+        for em in mut_or_term_entries:
+            if em["is_write"] or em["is_mut_term"]:
+                _invalidate_git_sha_cache(_ig._cwd_for_args(em["args"]))
+
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is None:
+            return
+        try:
+            scope_id = _rs._resolve_scope_for_session(conn, session_id)
+            if not scope_id:
+                return
+            sc_obj = _rs._scope_get(conn, scope_id)
+            root_id = str((sc_obj or {}).get("root_swarm_id") or scope_id)
+            member = _rs._roster_row(conn, scope_id, session_id)
+            canon_sid = str((member or {}).get("child_session") or session_id)
+            _rs._session_coords_set(canon_sid, root_id, scope_id)
+            if session_id != canon_sid:
+                _rs._session_coords_set(session_id, root_id, scope_id)
+            if member is not None:
+                _rs._touch_roster_debounced(conn, scope_id, canon_sid)
+            step = _rs._step_for_session(conn, scope_id, canon_sid)
+            if step is None and member is None:
+                return
+
+            step_id = int(step["step_id"]) if step is not None else 0
+            attempt = _rs._effective_turn_epoch(member, step)
+            post_project_root = _ig._project_root_for_step(sc_obj, step)
+            post_allowed = _rs._step_allowed_paths(step) or _rs._roster_allowed_paths(member)
+            post_scratch = _rs._step_scratch_dir(step, post_allowed)
+            post_scratch_dirs = _ig._caller_own_scratch_dirs(canon_sid, coords, step, member, write_paths=post_allowed)
+            for em in mut_or_term_entries:
+                em_cwd = _ig._cwd_for_args(em["args"])
+                if em["is_mut_term"]:
+                    _rs._turn_mut_mark(canon_sid, em_cwd)
+                if em["is_write"] or em["is_mut_term"]:
+                    mut_targets = _ig._mut_target_paths(em["name"], em["args"], is_write_tool=em["is_write"], is_exec_code=em["is_exec"], scratch_dir=post_scratch)
+                    is_pure_doc_edit = (
+                        (em["is_write"] or (em["is_shell"] and not em["is_exec"] and not _ig._shell_has_compound_mutation(em["args"])))
+                        and bool(mut_targets) and all(_ig._is_pure_doc_path(p) for p in mut_targets)
+                    )
+                    em_cmd = _ig._terminal_command(em["args"]) if em["is_shell"] else ""
+                    em_eff_cwd = _ig._extract_shell_cd(em_cmd, base_cwd=em_cwd, project_root=post_project_root, scratch_dir=post_scratch) or em_cwd
+                    em_cd_t = em_eff_cwd if em_eff_cwd != em_cwd else ""
+                    is_own_scratch_edit = _ig._entry_is_scratch_confined(
+                        em["name"], em["args"], post_scratch_dirs, is_write=em["is_write"], is_shell=em["is_shell"],
+                        is_exec=em["is_exec"], scratch_dir=post_scratch, base_cwd=em_cwd, target_cwd=em_cd_t,
+                        project_root=post_project_root, target_list=mut_targets,
+                    )
+                    if not (is_pure_doc_edit or is_own_scratch_edit):
+                        inv_fn = getattr(_rs._bus_mod(), "evidence_invalidate", None)
+                        if callable(inv_fn):
+                            inv_name = os.path.basename(str(mut_targets[0]).replace("\\", "/").rstrip("/"))[:120] if mut_targets else ""
+                            inv_tag = f"file:{inv_name}" if inv_name else ""
+                            inv_kwargs: dict[str, Any] = {"force": True}
+                            try:
+                                inv_params = inspect.signature(inv_fn).parameters
+                                if "invalidating_file" in inv_params and inv_name:
+                                    inv_kwargs["invalidating_file"] = inv_name
+                                elif "invalidated_by" in inv_params and inv_name:
+                                    inv_kwargs["invalidated_by"] = inv_name
+                                elif "reason" in inv_params and inv_name:
+                                    inv_kwargs["reason"] = f"edited {inv_name}"
+                            except Exception:
+                                pass
+                            inv_fn(conn, scope_id, step_id, attempt, inv_tag, **inv_kwargs)
+                    continue
+
+                tree_sha = _compute_git_tree_sha(em_cwd)
+                if em["is_term"] and not _ig._is_spoof_command(em["cmd"]) and not _is_non_evidence_shell_cmd(em["cmd"]):
+                    ev_fn = getattr(_rs._bus_mod(), "evidence_record", None)
+                    if callable(ev_fn):
+                        rc = int(em["term_rc"] if em["term_rc"] is not None else 0)
+                        try:
+                            ev_fn(conn, scope_id, step_id, attempt, canon_sid, em["cmd"], rc, tree_sha)
+                        except Exception as exc:
+                            logger.warning("evidence_record buffered after error: %s", exc)
+                            _buffer_pending_evidence(
+                                canon_sid,
+                                {
+                                    "scope_id": scope_id, "step_id": step_id, "attempt": attempt,
+                                    "session_id": canon_sid, "command": em["cmd"], "returncode": rc, "git_tree_sha": tree_sha,
+                                },
+                            )
+        finally:
+            _rs._close_conn(conn, force_close=must_close)
+    except Exception as exc:
+        _rs._log_hook_warning("hermes-swarm post_tool_call error (fail-open): %s", exc)
+
+
+def _norm_cmd_str(text: Any) -> str:
+    return " ".join(re.sub(r"""["'`]""", "", str(text or "")).split())
+
+
+def _cwd_for_changed_paths(changed_paths: list[str] | None, *session_ids: str) -> str:
+    if not changed_paths:
+        mut_cwd = _rs._turn_mut_cwd(*session_ids)
+        if mut_cwd:
+            return mut_cwd
+    cwd = _ig._cwd_for_args({})
+    if cwd:
+        return cwd
+    for raw in changed_paths or []:
+        p = Path(str(raw))
+        if p.is_absolute() and p.parent.exists():
+            return str(p.parent)
+    return _rs._turn_mut_cwd(*session_ids)
+
+
+def _has_valid_current_evidence(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    attempt: int,
+    cur_sha: str,
+    required_cmd: str = "",
+) -> bool:
+    need_norm = _norm_cmd_str(required_cmd)
+    rows = conn.execute(
+        "SELECT git_tree_sha, meta_json FROM artifacts "
+        "WHERE scope_id=? AND step_id=? AND attempt=? AND type='evidence' ORDER BY id DESC",
+        (scope_id, int(step_id), max(1, int(attempt or 1))),
+    ).fetchall()
+    for r in rows:
+        raw_meta = r["meta_json"] if isinstance(r, Mapping) or hasattr(r, "keys") else r[1]
+        raw_sha = r["git_tree_sha"] if isinstance(r, Mapping) or hasattr(r, "keys") else r[0]
+        try:
+            meta = json.loads(raw_meta or "{}") if isinstance(raw_meta, str) else (raw_meta or {})
+        except Exception:
+            meta = {}
+        if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
+            continue
+        if need_norm and need_norm not in _norm_cmd_str(meta.get("command") or ""):
+            continue
+        if cur_sha and str(raw_sha or "").strip() != cur_sha:
+            continue
+        return True
+    return False
+
+
+def _has_current_turn_delta(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    attempt: int,
+    cur_sha: str,
+    turn_floor_ts: float = 0.0,
+) -> bool:
+    row = conn.execute(
+        "SELECT git_tree_sha, created_ts FROM artifacts "
+        "WHERE scope_id=? AND step_id=? AND attempt=? AND type='evidence' ORDER BY id DESC LIMIT 1",
+        (scope_id, int(step_id), max(1, int(attempt or 1))),
+    ).fetchone()
+    if row is None:
+        return False
+    raw_sha = row["git_tree_sha"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+    created_ts = float((row["created_ts"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[1]) or 0.0)
+    if cur_sha and str(raw_sha or "").strip() and str(raw_sha or "").strip() != cur_sha:
+        return False
+    if turn_floor_ts > 0.0 and created_ts <= turn_floor_ts:
+        return False
+    return True
+
+
+def _has_open_need_decision(conn: Any, scope_id: str, canon_sid: str, session_id: str) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM messages WHERE scope_id=? AND kind='need_decision' "
+            "AND sender_session IN (?, ?) AND (resolved_ts IS NULL OR resolved_ts=0) LIMIT 1",
+            (scope_id, canon_sid, session_id),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _on_pre_verify(
+    *,
+    session_id: str = "",
+    platform: str = "",
+    model: str = "",
+    coding: bool = False,
+    attempt: int = 0,
+    final_response: str = "",
+    changed_paths: list[str] | None = None,
+    **kwargs: Any,
+) -> dict[str, str] | None:
+    """Require valid current-tree verification evidence and hive_submit on mutating turns (SQLite-backed, per-turn LRU)."""
+    if not session_id:
+        return None
+    canon_hint = _rs._tip_alias_get(session_id)
+    if not changed_paths and not _rs._turn_mut_has(session_id, canon_hint):
+        return None
+    if _rs._is_default_open() and _rs._resolve_swarm_coords(session_id) is None and (not canon_hint or _rs._resolve_swarm_coords(canon_hint) is None):
+        db_file = _rs._resolve_hook_db_path(session_id) or ""
+        if not db_file or _rs._db_missing_for_default_open(db_file) or not _rs._has_open_scopes_ro(db_file):
+            return None
+    conn, must_close = _rs._open_hook_conn(session_id)
+    if conn is None:
+        return None
+    try:
+        scope_id = _rs._resolve_scope_for_session(conn, session_id)
+        if not scope_id:
+            return None
+        member = _rs._roster_row(conn, scope_id, session_id)
+        canon_sid = str((member or {}).get("child_session") or session_id)
+        if not changed_paths and not _rs._turn_mut_has(canon_sid, session_id):
+            return None
+        step = _rs._step_for_session(conn, scope_id, canon_sid)
+        if step is None and member is None:
+            return None
+
+        # C4-REG: check SQLite bus state (waiting/blocked/open escalation/need_decision) instead of prose substrings
+        if step is not None:
+            st_status = str(step.get("status") or "").strip().lower()
+            if st_status in ("waiting", "blocked") or _step_has_open_escalation(step):
+                return None
+        if _has_open_need_decision(conn, scope_id, canon_sid, session_id):
+            return None
+
+        role_profile = str((step or {}).get("role_profile") or (member or {}).get("role_profile") or "").strip().lower()
+        if not role_profile:
+            return None
+        profile = _policies.resolve_role_profile(role_profile)
+        if profile.can_manage:
+            return None
+        allowed_paths = _rs._step_allowed_paths(step) or _rs._roster_allowed_paths(member)
+        read_only_flag = _rs._step_or_roster_read_only(step, member)
+        eff = _policies.resolve_effective_write_policy(profile, allowed_paths=allowed_paths or None, read_only=read_only_flag)
+        if not eff.can_write and not profile.requires_evidence_by_default:
+            return None
+
+        cwd = _cwd_for_changed_paths(changed_paths, canon_sid, session_id)
+        cur_sha = _compute_git_tree_sha(cwd)
+        step_active = step is not None and str(step.get("status") or "") == "active"
+        turn_epoch = _rs._effective_turn_epoch(member, step)
+        step_req_cmd = _rs._step_acceptance_cmd(step)
+        req_cmd = step_req_cmd if step_active else ""
+        needs_ev = bool(profile.requires_evidence_by_default or step_req_cmd)
+
+        if not needs_ev:
+            ev_ok = True
+        elif step_active:
+            ev_ok = _has_valid_current_evidence(conn, scope_id, int(step["step_id"]), turn_epoch, cur_sha, required_cmd=req_cmd)
+            gate_fn = getattr(_rs._bus_mod(), "gate_eval", None)
+            if ev_ok and callable(gate_fn):
+                gate = gate_fn(conn, scope_id, int(step["step_id"]))
+                if isinstance(gate, Mapping) and not gate.get("evidence_ok", gate.get("ok", True)):
+                    ev_ok = False
+        else:
+            ev_ok = _has_valid_current_evidence(conn, scope_id, int(step["step_id"]), turn_epoch, cur_sha) if step is not None else False
+            if not ev_ok:
+                ev_ok = _has_valid_current_evidence(conn, scope_id, 0, turn_epoch, cur_sha)
+            if not ev_ok and step is not None:
+                st_id = int(step["step_id"])
+                st_att = max(1, int(step.get("attempt") or 1))
+                pinned_ep, pinned_start = _rs._turn_epoch_pinned(canon_sid)
+                if pinned_ep is not None and pinned_start is not None:
+                    floor_ts = pinned_start
+                else:
+                    wake_n = int((member or {}).get("wake_count") or 0)
+                    floor_ts = max(float((member or {}).get("last_turn_end_ts") or 0.0), float((member or {}).get("last_seen_ts") or 0.0) if wake_n > 0 else 0.0)
+                if _has_current_turn_delta(conn, scope_id, st_id, st_att, cur_sha, floor_ts):
+                    ev_ok = _has_valid_current_evidence(conn, scope_id, st_id, st_att, cur_sha, required_cmd=step_req_cmd)
+
+        missing: list[str] = []
+        if not ev_ok:
+            missing.append("run verification checks after your latest edits")
+        if step_active:
+            if profile.can_judge:
+                missing.append("call hive_submit(outcome='pass'|'fail'|'needs_info', summary=..., files=...)")
+            else:
+                missing.append("call hive_submit(outcome='done', summary=..., files=..., evidence=...)")
+        if not missing:
+            return None
+
+        # Per-turn LRU: max 1 nudge per turn without killing verification on retries
+        turn_key = str(kwargs.get("turn_id") or f"ep:{turn_epoch}:att:{int(attempt or 0)}")
+        if _rs._nudged_turn_check_and_mark(canon_sid, turn_key):
+            return None
+
+        label = str((step or {}).get("name") or "").strip() or profile.name
+        count = len(changed_paths) if changed_paths else 1
+        return {
+            "action": "continue",
+            "message": f"[swarm] {label} modified {count} file(s) and cannot finish yet. Missing: {'; '.join(missing)}.",
+        }
+    except Exception as exc:
+        _rs._log_hook_warning("hermes-swarm pre_verify error (fail-open): %s", exc)
+        return None
+    finally:
+        _rs._close_conn(conn, force_close=must_close)

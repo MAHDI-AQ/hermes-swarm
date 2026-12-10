@@ -1,0 +1,922 @@
+"""Tool-call envelope repair, role-as-tool interception, and pre_tool_call enforcement gates."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .facade import import_plugin_module as _import_plugin_module
+
+_ig = _import_plugin_module(__package__, "intent_guard")
+_policies = _import_plugin_module(__package__, "policies")
+_rs = _import_plugin_module(__package__, "runtime_state")
+from .opt_in import (
+    _SPAWN_ARG_KEYS, _find_role_as_tool_name, _iter_wrapped_tool_calls, _match_swarm_role_name,
+    _parse_json_mapping, _unwrap_tool_call,
+)
+from .tier3_oracle import (
+    _ACTIVE_HOOK_TLS, _block_pre_tool_call, _check_tier3_gate, _match_tier3_label, _oracle_tamper_reason,
+)
+from .telemetry_budget import (
+    _args_hash, _check_budget_and_record_span, _consec_err_get, _failure_streak_get,
+    classify_tool_activity,
+)
+
+
+_WAKE_ACTIONS = frozenset({"wake", "steer", "wait"})
+_SCOPE_ACTIONS = frozenset({"open", "plan", "status", "retire", "cancel", "close", "reopen", "suspend", "resume"})
+_MEMORY_ACTIONS = frozenset({"put", "query", "verify", "retract"})
+_ARTIFACT_ACTIONS = frozenset({"publish", "list", "fetch", "slice", "annotate"})
+_TASK_ACTIONS = frozenset({"dag", "claim", "split", "lease", "checkpoint"})
+_REVIEW_ACTIONS = frozenset({"open", "critique", "vote", "resolve", "status"})
+_HIVE_NAME_HINT_RE = re.compile(r"\b(hive_(?:scope|spawn|post|inbox|submit|memory|artifact|task|review|wake|escalate|claim))\b")
+
+
+def _is_swarm_or_opted_in(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    if _rs._is_opted_in_ram(sid):
+        return True
+    return _rs._resolve_swarm_coords(sid) is not None
+
+
+def _infer_hive_tool_from_args(arg_map: Mapping[str, Any], *, allow_generic: bool = False) -> str:
+    if not isinstance(arg_map, Mapping) or not arg_map:
+        return ""
+    act = str(arg_map.get("action") or "").strip().lower()
+    if act:
+        if act in _MEMORY_ACTIONS and (
+            allow_generic
+            or any(k in arg_map for k in ("key", "value", "namespace", "kind", "confidence", "fact_id", "min_confidence", "since_id", "verdict", "reason", "supersedes_id", "evidence_ref", "project_key"))
+        ):
+            return "hive_memory"
+        if act in _ARTIFACT_ACTIONS:
+            if act in ("publish", "fetch", "slice", "annotate") and (
+                allow_generic or any(k in arg_map for k in ("artifact_id", "parts", "path", "kind", "body", "severity", "anchor", "start_line", "end_line", "version", "tags", "tag"))
+            ):
+                return "hive_artifact"
+            if act == "list":
+                if any(k in arg_map for k in ("filter", "role_profile", "role", "task", "step_id", "task_id", "status")):
+                    return "hive_task"
+                if allow_generic or any(k in arg_map for k in ("artifact_id", "kind", "author", "tag", "tags", "mime", "parts", "limit")):
+                    return "hive_artifact"
+        if act in _TASK_ACTIONS:
+            if act == "claim" and "items" in arg_map and not any(k in arg_map for k in ("task", "step_id", "task_id", "role", "role_profile", "paths")):
+                return "hive_task"
+            if allow_generic or any(k in arg_map for k in ("task", "step_id", "task_id", "parent_step_id", "parent_id", "subtasks", "paths", "to_session", "to_agent", "to", "ttl_s", "op", "summary", "done", "files", "artifacts", "role", "role_profile", "filter")):
+                return "hive_task"
+        if act in _REVIEW_ACTIONS:
+            if any(k in arg_map for k in ("review_id", "artifact_ref", "rubric", "reviewers", "quorum_mode", "quorum", "min_votes", "blind", "max_rounds", "decision", "severity", "crs")):
+                return "hive_review"
+            if act in ("critique", "vote") and (allow_generic or any(k in arg_map for k in ("verdict", "summary", "body", "severity", "comments", "comment"))):
+                return "hive_review"
+            if act == "resolve" and any(k in arg_map for k in ("message_id", "question", "answer")):
+                return "hive_post"
+            if act == "resolve" and allow_generic:
+                return "hive_review"
+        if act in _SCOPE_ACTIONS and not ("question" in arg_map and "goal" not in arg_map and "target" not in arg_map):
+            if allow_generic or any(k in arg_map for k in ("scope_id", "target", "goal", "summary", "force", "domain", "constraints", "parent_scope_id", "parent_step_id", "reason")):
+                return "hive_scope"
+        if act in _WAKE_ACTIONS:
+            return "hive_post"
+    if any(k in arg_map for k in ("role", "role_profile", "brief", "objective")):
+        return "hive_spawn"
+    if "outcome" in arg_map or ("summary" in arg_map and any(k in arg_map for k in ("files", "evidence", "target", "status", "verdict", "files_changed", "evidence_refs", "attachments"))):
+        return "hive_submit"
+    if "step_id" in arg_map and any(k in arg_map for k in ("verdict", "evidence_refs", "files_changed", "status")):
+        return "hive_submit"
+    if "review_id" in arg_map or "artifact_ref" in arg_map or ("rubric" in arg_map and "reviewers" in arg_map):
+        return "hive_review"
+    if "artifact_id" in arg_map or ("start_line" in arg_map and "end_line" in arg_map):
+        return "hive_artifact"
+    if "subtasks" in arg_map:
+        return "hive_task"
+    if "fact_id" in arg_map or ("namespace" in arg_map and "key" in arg_map):
+        return "hive_memory"
+    if "question" in arg_map and "tried" in arg_map:
+        return "hive_post"
+    if any(k in arg_map for k in ("since_seq", "pinned_only")):
+        return "hive_inbox"
+    if "channel" in arg_map and "message" not in arg_map and "body" not in arg_map:
+        return "hive_inbox"
+    if "items" in arg_map and (allow_generic or "scope_id" in arg_map or "ttl_seconds" in arg_map or "action" in arg_map):
+        return "hive_task"
+    if any(k in arg_map for k in ("tier", "goal", "steps")):
+        return "hive_scope"
+    if ("message" in arg_map or "body" in arg_map) and (
+        allow_generic or any(k in arg_map for k in ("to", "decision", "resolves", "grant_paths", "scope_id", "kind", "urgency", "attachments", "reply_to", "thread_id", "pin"))
+    ):
+        return "hive_post"
+    if "race_group" in arg_map and ("name" in arg_map or "brief" in arg_map):
+        return "hive_spawn"
+    return ""
+
+
+def _is_empty_tool_call_payload(args: Any, *, _depth: int = 0) -> bool:
+    if _depth > 4 or args is None:
+        return True
+    if isinstance(args, str) and args.strip() in ("", "{}"):
+        return True
+    payload = _rs._args_dict(args)
+    if not payload:
+        return True
+    if "calls" in payload:
+        calls = payload.get("calls")
+        if isinstance(calls, str):
+            try:
+                calls = json.loads(calls)
+            except Exception:
+                pass
+        if calls is None or calls == [] or calls == "":
+            return True
+        if isinstance(calls, (list, tuple)):
+            return not any(not _is_empty_tool_call_payload(item, _depth=_depth + 1) for item in calls)
+        if isinstance(calls, Mapping):
+            return _is_empty_tool_call_payload(calls, _depth=_depth + 1)
+    fn_obj = payload.get("function")
+    flat_name_raw = (
+        payload.get("name") or payload.get("tool") or payload.get("tool_name")
+        or (fn_obj.get("name") if isinstance(fn_obj, Mapping) else fn_obj)
+    )
+    flat_name_str = str(flat_name_raw or "").strip()
+    has_name = bool(flat_name_str) and flat_name_str.lower() != "tool_call"
+    raw_a = (
+        payload.get("arguments") if "arguments" in payload else (
+            payload.get("args") if "args" in payload else (
+                payload.get("params") if "params" in payload else (
+                    fn_obj.get("arguments") if isinstance(fn_obj, Mapping) and "arguments" in fn_obj else None
+                )
+            )
+        )
+    )
+    parsed_a = _parse_json_mapping(raw_a)
+    if parsed_a is not None:
+        has_args = not _is_empty_tool_call_payload(parsed_a, _depth=_depth + 1) if "calls" in parsed_a else bool(parsed_a)
+    else:
+        has_args = False
+    has_extra = any(k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls") for k in payload.keys())
+    return not (has_name or has_args or has_extra)
+
+
+def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict[str, Any] | None:
+    if not isinstance(args, Mapping):
+        return None
+    payload = dict(args)
+    if _is_empty_tool_call_payload(payload):
+        return None
+    in_swarm = (
+        _is_swarm_or_opted_in(session_id)
+        or _rs._is_discovery_locked(session_id)
+    )
+    changed = False
+    raw_calls = payload.get("calls")
+    calls_list: list[Any] = []
+    if raw_calls is None:
+        flat_name_raw = (
+            payload.get("name") or payload.get("tool") or payload.get("tool_name")
+            or (payload.get("function", {}).get("name") if isinstance(payload.get("function"), Mapping) else payload.get("function"))
+        )
+        flat_name = str(flat_name_raw or "").strip()
+        flat_args_raw = (
+            payload.get("arguments") if "arguments" in payload else (
+                payload.get("args") if "args" in payload else (
+                    payload.get("params") if "params" in payload else (
+                        payload.get("function", {}).get("arguments") if isinstance(payload.get("function"), Mapping) else None
+                    )
+                )
+            )
+        )
+        has_flat_envelope = any(k in payload for k in ("name", "tool", "tool_name", "function", "arguments", "args", "params"))
+        if has_flat_envelope:
+            nested_map = _parse_json_mapping(flat_args_raw)
+            if not flat_name and isinstance(nested_map, Mapping) and "calls" in nested_map:
+                nested_calls = nested_map.get("calls")
+                if isinstance(nested_calls, str):
+                    try:
+                        parsed_nc = json.loads(nested_calls)
+                    except Exception:
+                        parsed_nc = None
+                else:
+                    parsed_nc = nested_calls
+                if isinstance(parsed_nc, Mapping):
+                    calls_list = [dict(parsed_nc)]
+                    changed = True
+                elif isinstance(parsed_nc, (list, tuple)):
+                    if not parsed_nc:
+                        return None
+                    calls_list = list(parsed_nc)
+                    changed = True
+            if not calls_list:
+                entry: dict[str, Any] = {}
+                if flat_name:
+                    entry["name"] = flat_name
+                if flat_args_raw is not None:
+                    entry["arguments"] = flat_args_raw
+                else:
+                    extra = {k: v for k, v in payload.items() if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls")}
+                    if extra:
+                        entry["arguments"] = extra
+                calls_list = [entry]
+                changed = True
+        else:
+            if not in_swarm:
+                return None
+            inferred_top = _infer_hive_tool_from_args(payload, allow_generic=True)
+            if not inferred_top:
+                return None
+            calls_list = [{"name": inferred_top, "arguments": dict(payload)}]
+            changed = True
+    else:
+        if isinstance(raw_calls, str):
+            try:
+                parsed_calls = json.loads(raw_calls)
+            except Exception:
+                return None
+            if isinstance(parsed_calls, Mapping):
+                calls_list = [dict(parsed_calls)]
+            elif isinstance(parsed_calls, list):
+                calls_list = list(parsed_calls)
+            else:
+                return None
+            changed = True
+        elif isinstance(raw_calls, Mapping):
+            calls_list = [dict(raw_calls)]
+            changed = True
+        elif isinstance(raw_calls, (list, tuple)):
+            calls_list = list(raw_calls)
+        else:
+            return None
+
+    if not calls_list:
+        return None
+    normalized: list[dict[str, Any]] = []
+    targets_hive = False
+    has_dict_entry = any(isinstance(x, Mapping) or (isinstance(x, str) and _parse_json_mapping(x) is not None) for x in calls_list[:64])
+    if not has_dict_entry:
+        return None
+    str_name_hints: list[str] = []
+
+    for raw_item in calls_list:
+        if isinstance(raw_item, str):
+            parsed_item = _parse_json_mapping(raw_item)
+            if parsed_item is None:
+                changed = True
+                m_hint = _HIVE_NAME_HINT_RE.search(raw_item[:200])
+                if m_hint:
+                    str_name_hints.append(m_hint.group(1))
+                if normalized and len(str_name_hints) >= 1:
+                    break
+                continue
+            item = parsed_item
+            changed = True
+        elif isinstance(raw_item, Mapping):
+            item = dict(raw_item)
+        else:
+            changed = True
+            continue
+
+        fn_obj = item.get("function")
+        if isinstance(fn_obj, Mapping):
+            item.pop("function", None)
+            if not str(item.get("name") or "").strip() and fn_obj.get("name"):
+                item["name"] = str(fn_obj.get("name") or "").strip()
+            if item.get("arguments") is None and "arguments" in fn_obj:
+                item["arguments"] = fn_obj.get("arguments")
+            changed = True
+
+        name = str(item.get("name") or "").strip()
+        if not name:
+            for alias_k in ("tool", "tool_name", "function"):
+                alias_val = item.pop(alias_k, None)
+                if isinstance(alias_val, str) and alias_val.strip():
+                    name = alias_val.strip()
+                    changed = True
+                    break
+
+        raw_arg = item.get("arguments")
+        if raw_arg is None:
+            for arg_alias in ("args", "params"):
+                if arg_alias in item:
+                    raw_arg = item.pop(arg_alias)
+                    changed = True
+                    break
+
+        arg_map = _parse_json_mapping(raw_arg)
+        extra_fields = {k: v for k, v in item.items() if k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params")}
+        if extra_fields and (arg_map is None or arg_map == {}) and (
+            name in _rs._HIVE_TOOL_NAMES or (in_swarm and (bool(name) or _infer_hive_tool_from_args(extra_fields, allow_generic=True)))
+        ):
+            arg_map = extra_fields
+            raw_arg = extra_fields
+            changed = True
+
+        if not name and arg_map is not None and (
+            in_swarm
+            or str(arg_map.get("action") or "").strip().lower() == "reopen"
+        ):
+            inferred = _infer_hive_tool_from_args(arg_map, allow_generic=True)
+            if inferred:
+                name = inferred
+                if name == "hive_task" and "items" in arg_map and not any(k in arg_map for k in ("task", "step_id", "task_id")):
+                    arg_map = dict(arg_map)
+                    if str(arg_map.get("action") or "").strip().lower() in ("", "claim"):
+                        arg_map["action"] = "lease"
+                    if "paths" not in arg_map:
+                        arg_map["paths"] = arg_map["items"]
+                elif name == "hive_post" and "question" in arg_map and "tried" in arg_map:
+                    arg_map = dict(arg_map)
+                    arg_map.setdefault("decision", True)
+                    if not arg_map.get("message") and not arg_map.get("body"):
+                        arg_map["message"] = str(arg_map.get("question") or "")
+                changed = True
+
+        if name.startswith("hive_") or name in _rs._HIVE_TOOL_NAMES:
+            targets_hive = True
+
+        out_entry: dict[str, Any] = {}
+        if name:
+            out_entry["name"] = name
+        if arg_map is not None:
+            out_entry["arguments"] = arg_map
+        elif raw_arg is not None:
+            out_entry["arguments"] = raw_arg
+        else:
+            out_entry["arguments"] = {}
+        normalized.append(out_entry)
+
+    if str_name_hints:
+        for out_entry in normalized:
+            if not out_entry.get("name"):
+                out_entry["name"] = str_name_hints[0]
+                targets_hive = True
+                changed = True
+                break
+
+    if not normalized or not changed or not (in_swarm or targets_hive):
+        return None
+    return {"calls": normalized}
+
+
+def _spawn_shaped_args(arg_map: Mapping[str, Any]) -> bool:
+    if not isinstance(arg_map, Mapping) or not arg_map:
+        return False
+    return any(k in arg_map for k in _SPAWN_ARG_KEYS)
+
+
+def _repair_role_as_spawn_calls(
+    wrapped_calls: list[tuple[str, dict[str, Any]]],
+    *,
+    active_swarm: bool = False,
+) -> list[dict[str, Any]] | None:
+    out: list[dict[str, Any]] = []
+    changed = False
+    for wn, wa in wrapped_calls:
+        raw_role, canon_role = _match_swarm_role_name(wn, active_swarm=active_swarm)
+        if raw_role and _spawn_shaped_args(wa):
+            spawn_args = dict(wa)
+            spawn_args.setdefault("name", str(raw_role).lstrip("@"))
+            spawn_args.setdefault("role", canon_role)
+            if "brief" not in spawn_args:
+                for bk in ("goal", "task", "objective", "prompt", "instructions"):
+                    val = spawn_args.get(bk)
+                    if isinstance(val, str) and val.strip():
+                        spawn_args["brief"] = val.strip()
+                        break
+            out.append({"name": "hive_spawn", "arguments": spawn_args})
+            changed = True
+        else:
+            out.append({"name": wn, "arguments": dict(wa)})
+    return out if changed else None
+
+
+def _on_pre_tool_call(
+    *,
+    tool_name: str = "",
+    args: Any = None,
+    session_id: str = "",
+    tool_call_id: Any = "",
+    **_: Any,
+) -> dict[str, Any] | None:
+    """Repair malformed tool_call envelopes, enforce circuit breaker, budget, Primary guard, write policy, and claims."""
+    try:
+        repaired: dict[str, Any] | None = None
+        if tool_name == "tool_call" and isinstance(args, Mapping):
+            repaired = _maybe_repair_tool_call_envelope(args, session_id=session_id)
+        pending_modify = repaired
+        eff_args = repaired if repaired is not None else args
+        tcid = str(tool_call_id or "").strip()
+        u_name, u_args = _unwrap_tool_call(tool_name, eff_args)
+        if tool_name == "tool_call" and tcid and u_name:
+            _rs._remember_tool_call_inner(session_id, tcid, u_name)
+
+        eff_tool = u_name or tool_name
+        wrapped_calls = _iter_wrapped_tool_calls(tool_name, eff_args)
+
+        def _allow_or_modify() -> dict[str, Any] | None:
+            return {"action": "modify", "args": pending_modify} if pending_modify is not None else None
+
+        coords = _rs._resolve_swarm_coords(session_id) if session_id else None
+        is_swarm = coords is not None
+        if is_swarm or _rs._is_opted_in_ram(session_id):
+            _rs._record_session_key_binding(session_id)
+            if is_swarm and session_id:
+                _rs._mark_recent_swarm_session(session_id)
+            if session_id and any(wn in _rs._HIVE_TOOL_NAMES for wn, _ in wrapped_calls):
+                _rs._clear_non_swarm_seen(session_id)
+
+        if is_swarm and session_id and tool_name:
+            with _rs._SPAN_TIMING_LOCK:
+                _rs._TOOL_START_TS[(session_id, tcid)] = time.monotonic()
+                if len(_rs._TOOL_START_TS) > _rs._TERMINAL_CAP:
+                    _rs._TOOL_START_TS.popitem(last=False)
+            if all(wn not in ("hive_post", "hive_escalate", "hive_scope") for wn, _ in wrapped_calls):
+                freeze_msg = _check_budget_and_record_span(session_id, coords, hook_point="tool_execution")
+                if freeze_msg:
+                    return _block_pre_tool_call(session_id, coords, eff_tool, freeze_msg)
+            for wn, wa in wrapped_calls:
+                if wn == "browser_exec" or wn.startswith("browser_"):
+                    _rs._record_scope_browser_urls(coords[1], eff_args, wa)
+            ak, label, detail, legacy_kind = classify_tool_activity(
+                tool_name, eff_args, role_profile=_rs._get_session_role_profile(session_id),
+            )
+            _rs.touch_live_activity(
+                session_id, activity_kind=ak, kind=legacy_kind, label=label, detail=detail,
+                tool=eff_tool, root_swarm_id=coords[0], scope_id=coords[1], keep_since_ts=False, min_interval_s=0.0,
+            )
+            if _rs._mark_tool_call_counted(session_id, tcid):
+                _rs._telemetry_bump_tool_call(session_id, tool_kind=ak)
+
+        # 1. In-RAM Loop-Entropy Circuit Breaker
+        if (
+            is_swarm and session_id and tool_name
+            and tool_name not in ("hive_post", "hive_escalate")
+            and all(wn not in ("hive_post", "hive_escalate") for wn, _ in wrapped_calls)
+        ):
+            canon_hint = _rs._tip_alias_get(session_id) or session_id
+            ah = _args_hash(eff_args)
+            breaker_candidates: list[tuple[str, str]] = [(tool_name, ah)]
+            for wn, wa in wrapped_calls:
+                if wn and wn != tool_name:
+                    breaker_candidates.append((wn, _args_hash(wa)))
+            for b_tool, b_ah in breaker_candidates:
+                streak = max(_failure_streak_get(canon_hint, b_tool, b_ah), _failure_streak_get(session_id, b_tool, b_ah))
+                if streak >= _rs.CIRCUIT_BREAKER_THRESHOLD:
+                    return _block_pre_tool_call(
+                        session_id, coords, b_tool,
+                        f"[swarm] `{b_tool}` failed {streak} consecutive times with identical arguments. "
+                        "Try a different approach, or raise the blocker via `hive_post(message=..., decision=True)`.",
+                    )
+                c_cnt, c_snip = _consec_err_get(canon_hint, b_tool)
+                s_cnt, s_snip = _consec_err_get(session_id, b_tool) if canon_hint != session_id else (0, "")
+                err_streak = max(c_cnt, s_cnt)
+                err_snip = c_snip if c_cnt >= s_cnt else s_snip
+                if err_streak >= _rs.CIRCUIT_BREAKER_THRESHOLD:
+                    hint = f" ({err_snip})" if err_snip else ""
+                    return _block_pre_tool_call(
+                        session_id, coords, b_tool,
+                        f"[swarm] `{b_tool}` repeated the same normalized error {err_streak} consecutive times{hint}. "
+                        "Switch strategy, inspect the root cause, or escalate via `hive_post(message=..., decision=True)`.",
+                    )
+
+        # 1b. B1-SEC: Role-as-Tool Interceptor — rewrite in-place and ALWAYS continue through all downstream gates!
+        if (
+            not _rs._is_opted_out_ram(session_id)
+            and not _rs._is_turn_status_only(session_id)
+            and (_rs._get_activation_mode() != "slash_only" or _rs._is_slash_or_skill_opted_in(session_id) or is_swarm)
+        ):
+            bad_role_raw, canon_role = _find_role_as_tool_name(
+                tool_name, eff_args, active_swarm=(is_swarm or _rs._is_opted_in_ram(session_id)),
+            )
+            if bad_role_raw:
+                repaired_spawn = (
+                    _repair_role_as_spawn_calls(wrapped_calls, active_swarm=(is_swarm or _rs._is_opted_in_ram(session_id)))
+                    if tool_name == "tool_call"
+                    else None
+                )
+                if repaired_spawn is not None:
+                    base = dict(eff_args) if isinstance(eff_args, Mapping) else {}
+                    base["calls"] = repaired_spawn
+                    for flat_k in ("name", "tool", "tool_name", "function", "arguments", "args", "params"):
+                        base.pop(flat_k, None)
+                    pending_modify = base
+                    eff_args = base
+                    wrapped_calls = _iter_wrapped_tool_calls("tool_call", eff_args)
+                    u_name, u_args = _unwrap_tool_call("tool_call", eff_args)
+                    eff_tool = u_name or "tool_call"
+                else:
+                    return _block_pre_tool_call(
+                        session_id, coords, eff_tool,
+                        f"[swarm] '{bad_role_raw}' is a teammate role, not a Hermes tool name. "
+                        f"Spawn teammates with hive_spawn(name='{bad_role_raw}', role='{canon_role}', brief='...').",
+                    )
+
+        # 2. Layer-3 Opt-In Gate across ALL wrapped calls (hive_scope(open) / hive_spawn)
+        for w_name, w_args in wrapped_calls:
+            if w_name in ("hive_scope", "hive_spawn"):
+                act = str(w_args.get("action") or "").strip().lower()
+                if (w_name == "hive_scope" and act == "open") or w_name == "hive_spawn":
+                    if w_name == "hive_scope" and act == "open":
+                        _rs._maybe_refresh_config(force=True)
+                    allowed, reason = _rs.is_swarm_opt_in_allowed(session_id, w_args)
+                    if not allowed:
+                        return _block_pre_tool_call(session_id, coords, w_name, reason)
+
+        # 2b. Unconditional DB tamper + swarm-bus isolation + global memory + installed runtime + skill_manage protection
+        saw_dev_skill_prot = False
+        _needs_cold_fn = getattr(_ig, "_needs_cold_guard_scan", None)
+        _run_gate_2b = is_swarm or not callable(_needs_cold_fn) or any(_needs_cold_fn(wn, wa) for wn, wa in wrapped_calls)
+        if _run_gate_2b:
+            for w_name, w_args in wrapped_calls:
+                if w_name.startswith("hive_") or w_name == "tool_call":
+                    continue
+                w_write = w_name in _rs.WRITE_TOOLS
+                w_shell = w_name in _rs._SHELL_TOOLS
+                w_exec = w_name == "execute_code"
+                w_cmd = _ig._terminal_command(w_args) if w_shell else ""
+                w_targets = _ig._write_targets(w_name, w_args) if w_write else []
+                if (w_shell and _ig._is_bus_tamper(w_cmd, is_exec_code=w_exec)) or (w_write and _ig._is_bus_db_write_targets(w_targets)):
+                    return _block_pre_tool_call(
+                        session_id, coords, w_name,
+                        "[swarm] Direct mutation of swarm_bus.db or internal bus write APIs is "
+                        "blocked for all sessions (including Primary). Use `hive_scope`, `hive_spawn`, "
+                        "`hive_post`, or `hive_submit` instead.",
+                    )
+                storage_err = _ig._swarm_storage_access_block_reason(
+                    w_name, w_args, w_args, is_write_tool=w_write, is_shell=w_shell, is_exec_code=w_exec, session_id=session_id,
+                )
+                if storage_err:
+                    return _block_pre_tool_call(session_id, coords, w_name, storage_err)
+                if _ig._is_memory_tool_swarm_pollution(
+                    w_name, w_args, is_write_tool=w_write, is_shell=w_shell, is_exec_code=w_exec, write_targets=w_targets, shell_cmd=w_cmd,
+                ):
+                    return _block_pre_tool_call(session_id, coords, w_name, _rs._MEMORY_SWARM_BLOCK_MSG)
+                if _ig._is_skill_manage_protected(w_name, w_args):
+                    return _block_pre_tool_call(
+                        session_id, coords, w_name,
+                        "[swarm] Modifying bundled `swarm` or `swarm-cooperation` skills via `skill_manage` "
+                        "is blocked across all sessions. Plugin updates belong in source control.",
+                    )
+                if (
+                    (w_write and (_ig._is_installed_plugin_targets(w_targets) or _ig._is_installed_swarm_skill_targets(w_targets)))
+                    or (w_shell and (_ig._is_installed_plugin_shell_tamper(w_cmd, w_args, is_exec_code=w_exec) or _ig._is_installed_swarm_skill_shell_tamper(w_cmd, w_args, is_exec_code=w_exec)))
+                ):
+                    return _block_pre_tool_call(
+                        session_id, coords, w_name,
+                        "[swarm] Live-editing installed `plugins/hermes-swarm`, `desktop-plugins/hermes-swarm`, "
+                        "or `$HERMES_HOME/skills/swarm*` files is blocked across all sessions.",
+                    )
+                if (w_write and _ig._is_swarm_skill_write_targets(w_targets)) or (w_shell and _ig._is_swarm_skill_shell_tamper(w_cmd, w_args, is_exec_code=w_exec)):
+                    saw_dev_skill_prot = True
+
+        if saw_dev_skill_prot and _rs._has_open_or_recent_swarm_ro(session_id):
+            return _block_pre_tool_call(
+                session_id, coords, eff_tool,
+                "[swarm] Modifying bundled `swarm` or `swarm-cooperation` skills is blocked while a swarm scope is active or recently closed.",
+            )
+
+        if tool_name == "tool_call" and (is_swarm or _rs._is_opted_in_ram(session_id)) and _is_empty_tool_call_payload(eff_args):
+            return _block_pre_tool_call(
+                session_id, coords, eff_tool,
+                "[swarm] Empty or incomplete `tool_call` arguments (likely truncated). "
+                "Invoke the target tool directly by name or provide valid JSON like "
+                "`{'calls': [{'name': 'hive_post', 'arguments': {'to': 'coordinator', 'message': '...'}}]}`.",
+            )
+
+        if all(wn.startswith("hive_") for wn, _ in wrapped_calls):
+            return _allow_or_modify()
+
+        if tool_name == "tool_call" and eff_tool == "tool_call" and len(wrapped_calls) == 1:
+            return _allow_or_modify()
+
+        if not session_id:
+            return _allow_or_modify()
+
+        if not is_swarm:
+            if (
+                not _rs._is_user_armed(session_id)
+                or _rs._is_opted_out_ram(session_id)
+                or _rs._is_turn_status_only(session_id)
+            ):
+                return _allow_or_modify()
+            if any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls):
+                return _block_pre_tool_call(session_id, coords, eff_tool, _rs._SWARM_DISCOVERY_BLOCK_MSG)
+            return _allow_or_modify()
+
+        entry_checks: list[dict[str, Any]] = []
+        for wn, wa in wrapped_calls:
+            if not wn or wn.startswith("hive_") or wn == "tool_call":
+                continue
+            w_args_d = _rs._args_dict(wa) if (wn != tool_name or isinstance(wa, Mapping)) else _rs._args_dict(eff_args)
+            w_shell = wn in _rs._SHELL_TOOLS
+            w_exec = wn == "execute_code"
+            w_shell_args = w_args_d if (wn != tool_name and w_args_d) else eff_args
+            w_cmd = _ig._terminal_command(w_shell_args) if w_shell else ""
+            w_mut_shell = _ig._is_mutating_execute_code(w_shell_args) if w_exec else (w_shell and _ig._is_mutating_terminal(w_shell_args))
+            entry_checks.append(
+                {
+                    "name": wn, "args": wa, "args_dict": w_args_d, "shell_args": w_shell_args, "cmd": w_cmd,
+                    "is_delegate": wn == "delegate_task", "is_write": wn in _rs.WRITE_TOOLS,
+                    "is_shell": w_shell, "is_exec": w_exec, "is_mut_shell": w_mut_shell,
+                    "is_browser": wn == "browser_exec" or wn.startswith("browser_"),
+                    "is_primary_qa_shell": w_shell and _ig._is_primary_disallowed_shell(w_cmd, w_shell_args),
+                }
+            )
+
+        any_delegate = any(e["is_delegate"] for e in entry_checks)
+        any_write = any(e["is_write"] for e in entry_checks)
+        any_mut_shell = any(e["is_mut_shell"] for e in entry_checks)
+        any_browser = any(e["is_browser"] for e in entry_checks)
+        any_primary_qa_shell = any(e["is_primary_qa_shell"] for e in entry_checks)
+        any_exec = any(e["is_exec"] for e in entry_checks)
+        any_tier3 = any(e["is_shell"] and bool(_match_tier3_label(e["cmd"], is_exec_code=e["is_exec"])) for e in entry_checks)
+        saw_primary_disallowed = any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls)
+
+        if entry_checks and all(_ig._is_active_vault_read(e["name"], e["args_dict"], coords, session_id=session_id) for e in entry_checks):
+            return _allow_or_modify()
+
+        if not (saw_primary_disallowed or any_delegate or any_write or any_mut_shell or any_browser or any_primary_qa_shell or any_exec or any_tier3):
+            return _allow_or_modify()
+
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is None:
+            return _allow_or_modify()
+        prev_tls_conn = getattr(_ACTIVE_HOOK_TLS, "conn", None)
+        _ACTIVE_HOOK_TLS.conn = conn
+        try:
+            scope_id = _rs._resolve_scope_for_session(conn, session_id, prefer_owned=any_delegate)
+            if not scope_id:
+                return _allow_or_modify()
+            scope = _rs._scope_get(conn, scope_id)
+            root_id = str((scope or {}).get("root_swarm_id") or scope_id)
+            _rs._session_coords_set(session_id, root_id, scope_id)
+            if scope and (str(scope.get("state") or "open") in ("closing", "closed", "cancelled", "suspended") or scope.get("closed_ts") or _rs.is_scope_suspended(scope)):
+                return _allow_or_modify()
+
+            member = _rs._roster_row(conn, scope_id, session_id)
+            canon_sid = str((member or {}).get("child_session") or session_id)
+            _rs._session_coords_set(canon_sid, root_id, scope_id)
+            step = _rs._step_for_session(conn, scope_id, canon_sid)
+            role_profile = str((member or {}).get("role_profile") or (step or {}).get("role_profile") or "").strip().lower()
+            if role_profile:
+                _rs._record_session_role_profile(canon_sid, role_profile)
+                if session_id != canon_sid:
+                    _rs._record_session_role_profile(session_id, role_profile)
+            is_owner = bool(scope and str(scope.get("owner_session") or "") in (session_id, canon_sid) and not member and not step)
+
+            # 3. delegate_task -> atomic tree budget ceiling + member ban + Vision-Only Primary ban
+            if any_delegate:
+                budget = _rs._bus_mod().budget_check(conn, root_id, scope_id)
+                if isinstance(budget, Mapping) and (not budget.get("ok", True) or budget.get("allowed") is False):
+                    live = budget.get("tree_live", budget.get("live", "?"))
+                    cap = budget.get("tree_cap", budget.get("max_members", budget.get("cap", "?")))
+                    return _block_pre_tool_call(
+                        session_id, coords, "delegate_task",
+                        f"[swarm] Team member limit reached ({live}/{cap} active members). "
+                        "Retire finished teammates with `hive_scope(action='retire', target='@name')` "
+                        "or wait for active work to finish before spawning another teammate.",
+                    )
+                if member is not None:
+                    m_canon_role = _policies.resolve_role_profile(role_profile).name if role_profile else ""
+                    if _policies.is_coordinator_role(m_canon_role):
+                        deleg_msg = f"[swarm] Role '{role_profile or 'coordinator'}' should spawn teammates with `hive_spawn` rather than calling `delegate_task` inside an active swarm."
+                    else:
+                        deleg_msg = "[swarm] Swarm teammates cannot call `delegate_task`; coordinate with peers or request extra lanes from `@coordinator` via `hive_post(to='@coordinator', message=...)`."
+                    return _block_pre_tool_call(session_id, coords, "delegate_task", deleg_msg)
+                if is_owner and _rs._is_explicit_swarm_scope(conn, scope):
+                    return _block_pre_tool_call(session_id, coords, "delegate_task", _rs._PRIMARY_SPAWN_COORD_BLOCK_MSG)
+                if not (any_write or any_mut_shell or any_exec or any_browser or any_primary_qa_shell):
+                    return _allow_or_modify()
+
+            # 3b. Tier-3 gate
+            tier3_res = _check_tier3_gate(conn, session_id, coords, scope_id, entry_checks, role_profile=role_profile)
+            if tier3_res is not None:
+                return tier3_res
+
+            # 3c. Active explicit root swarm: Vision-Only Primary
+            if is_owner:
+                if _rs._is_explicit_swarm_scope(conn, scope) and (
+                    saw_primary_disallowed or any_write or any_exec or any_mut_shell or any_browser or any_primary_qa_shell
+                ):
+                    has_coord = (
+                        conn.execute(
+                            "SELECT 1 FROM roster WHERE scope_id=? AND state!='retired' AND LOWER(role_profile) IN ('coordinator','lead') LIMIT 1",
+                            (scope_id,),
+                        ).fetchone() is not None
+                    )
+                    return _block_pre_tool_call(
+                        session_id, coords, eff_tool,
+                        _rs._PRIMARY_VISION_BLOCK_MSG if has_coord else _rs._PRIMARY_SPAWN_COORD_BLOCK_MSG,
+                    )
+                return _allow_or_modify()
+
+            # 4. Table-driven policies.resolve_effective_capabilities / resolve_effective_write_policy
+            if role_profile:
+                profile = _policies.resolve_role_profile(role_profile)
+                canon_role = profile.name
+                step_pkt = _rs._step_work_packet(step)
+                allowed_paths = _rs._step_allowed_paths(step) or _rs._roster_allowed_paths(member)
+                read_only_flag = _rs._step_or_roster_read_only(step, member)
+                project_root = _ig._project_root_for_step(scope, step)
+                wt_raw = str((member or {}).get("worktree_path") or "").strip()
+                res_caps_fn = getattr(_policies, "resolve_effective_capabilities", None)
+                if callable(res_caps_fn):
+                    eff = res_caps_fn(
+                        profile,
+                        allowed_paths=allowed_paths or None,
+                        read_only=read_only_flag,
+                        worktree_path=wt_raw,
+                        project_roots=(project_root,) if project_root else None,
+                    )
+                else:
+                    eff = _policies.resolve_effective_write_policy(profile, allowed_paths=allowed_paths or None, read_only=read_only_flag)
+                scratch_dir = _rs._step_scratch_dir(step, eff.write_paths)
+                own_scratch_dirs = _ig._caller_own_scratch_dirs(canon_sid, coords, step, member, write_paths=eff.write_paths)
+                allow_scratch_only = (
+                    not _policies.is_coordinator_role(canon_role)
+                    and bool(
+                        getattr(
+                            profile,
+                            "can_write_scratch",
+                            bool(
+                                getattr(profile, "allow_scratch_write", False)
+                                or profile.allow_write_by_default
+                                or profile.can_judge
+                                or canon_role in ("verifier", "critic", "auditor", "breaker")
+                            ),
+                        )
+                    )
+                )
+                restricted_paths = tuple(eff.write_paths) not in ((), ("**",), ("*",), ("./**",))
+                is_clamped = bool(getattr(eff, "clamped", False) or (_policies.is_coordinator_role(canon_role) and not eff.read_only and restricted_paths))
+                for e in entry_checks:
+                    wn = e["name"]
+                    if role_profile in ("coordinator", "lead") and e["is_shell"] and _ig._is_coordinator_sleep_poll(e["cmd"]):
+                        return _block_pre_tool_call(
+                            session_id, coords, wn,
+                            "[swarm] Avoid sleep-polling loops in the terminal. End your turn cleanly — "
+                            "your session pauses automatically and wakes when a teammate posts or submits.",
+                        )
+                    if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                        continue
+                    base_cwd = _ig._session_or_process_cwd(e["args_dict"]) or _ig._session_or_process_cwd(eff_args)
+                    eff_cwd = _ig._extract_shell_cd(e["cmd"], base_cwd=base_cwd, project_root=project_root, scratch_dir=scratch_dir) or base_cwd
+                    cd_target = eff_cwd if eff_cwd != base_cwd else ""
+                    targets = _ig._mut_target_paths(wn, e["shell_args"] if e["is_shell"] else e["args_dict"], is_write_tool=e["is_write"], is_exec_code=e["is_exec"], scratch_dir=scratch_dir)
+                    for tgt in targets:
+                        unsafe_msg = _ig._has_unsafe_target_path(tgt, worktree_root=wt_raw)
+                        if unsafe_msg:
+                            return _block_pre_tool_call(session_id, coords, wn, unsafe_msg)
+                    if allow_scratch_only and _ig._entry_is_scratch_confined(
+                        wn, e["shell_args"] if e["is_shell"] else e["args_dict"], own_scratch_dirs,
+                        is_write=e["is_write"], is_shell=e["is_shell"], is_exec=e["is_exec"],
+                        scratch_dir=scratch_dir, base_cwd=base_cwd, target_cwd=cd_target, project_root=project_root, target_list=targets,
+                        allow_safe_tmp=not bool(wt_raw),
+                    ):
+                        continue
+                    if wt_raw and (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                        wt_dirs = _ig._realpath_variants(Path(_ig._from_msys_drive_path(wt_raw)))
+                        allowed_wt_dirs = [*wt_dirs, *own_scratch_dirs]
+                        if not targets:
+                            cwd_to_check = eff_cwd or base_cwd
+                            cwd_in_wt = bool(
+                                e["is_shell"] and not e["is_exec"] and cwd_to_check
+                                and any(cv == d or cv.is_relative_to(d) for cv in _ig._realpath_variants(Path(_ig._from_msys_drive_path(cwd_to_check))) for d in allowed_wt_dirs)
+                            )
+                            if not cwd_in_wt:
+                                return _block_pre_tool_call(session_id, coords, wn, f"[swarm] Worker is worktree-isolated ({wt_raw!r}); could not verify target path for `{wn}`.")
+                        for target in targets:
+                            if not _ig._is_target_in_dirs(target, allowed_wt_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=cd_target, worktree_root=wt_raw):
+                                return _block_pre_tool_call(session_id, coords, wn, f"[swarm] Worker is worktree-isolated: path {target!r} is outside assigned worktree {wt_raw!r} and own scratch.")
+                    if wt_raw and not bool(step_pkt.get("allow_dep_install")):
+                        dep_mut_fn = getattr(_ig, "_is_hydrated_dep_mutation", None)
+                        if callable(dep_mut_fn):
+                            dep_err = dep_mut_fn(
+                                targets,
+                                wt_raw,
+                                e["cmd"],
+                                base_cwd=base_cwd,
+                                target_cwd=cd_target,
+                            )
+                            if dep_err:
+                                return _block_pre_tool_call(session_id, coords, wn, dep_err)
+                    is_oracle_guarded = bool(
+                        getattr(
+                            profile,
+                            "subject_to_oracle_guard",
+                            bool(profile.allow_write_by_default and not profile.can_manage and not profile.can_judge),
+                        )
+                    )
+                    if is_oracle_guarded and targets:
+                        oracle_err = _oracle_tamper_reason(
+                            conn, scope, scope_id, wn, e["args_dict"], targets,
+                            is_mut_shell=e["is_mut_shell"], base_cwd=base_cwd, project_root=(wt_raw or project_root), target_cwd=cd_target,
+                        )
+                        if oracle_err:
+                            return _block_pre_tool_call(session_id, coords, wn, oracle_err)
+                    if e["is_write"] and not eff.can_write:
+                        return _block_pre_tool_call(
+                            session_id, coords, wn,
+                            f"[swarm] Role '{role_profile}' cannot run `{wn}` under its current read-only / path policy. "
+                            "Share findings via `hive_post` or `hive_submit`, or request writable paths via `hive_post(message=..., decision=True)`.",
+                        )
+                    if e["is_mut_shell"] and not eff.can_mutating_shell:
+                        if role_profile in ("coordinator", "lead") or _policies.is_coordinator_role(canon_role):
+                            mut_msg = f"[swarm] Role '{role_profile}' stays out of implementation/mutating commands. Use read-only commands, or delegate mutating build/test commands to a specialist via `hive_spawn` / `hive_post`."
+                        else:
+                            mut_msg = f"[swarm] Role '{role_profile}' cannot run mutating shell commands here. Use read-only commands, or ask `@coordinator` via `hive_post(message=..., decision=True)`."
+                        return _block_pre_tool_call(session_id, coords, wn, mut_msg)
+                    if restricted_paths and (e["is_write"] or ((is_clamped or e["is_exec"]) and e["is_mut_shell"])) and not targets:
+                        return _block_pre_tool_call(
+                            session_id, coords, wn,
+                            f"[swarm] Could not verify target write path(s) for `{wn}` under restricted paths {list(eff.write_paths)} for role '{role_profile}'.",
+                        )
+                    if targets and restricted_paths:
+                        eff_pats = list(eff.write_paths)
+                        eff_root = project_root
+                        if wt_raw:
+                            wt_p = Path(_ig._from_msys_drive_path(wt_raw))
+                            pr_roots = [r for r in (project_root, str((scope or {}).get("scope_path") or "").strip(), base_cwd) if r]
+                            try:
+                                git_ptr = wt_p / ".git"
+                                if git_ptr.is_file():
+                                    gline = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
+                                    if gline.lower().startswith("gitdir:"):
+                                        gdir = Path(_ig._from_msys_drive_path(gline.split(":", 1)[1].strip()))
+                                        if not gdir.is_absolute():
+                                            gdir = (wt_p / gdir).resolve()
+                                        if gdir.parent.name == "worktrees" and gdir.parent.parent.name == ".git":
+                                            pr_roots.append(str(gdir.parent.parent.parent))
+                            except Exception:
+                                pass
+                            pr_vars = [pv for r in pr_roots for pv in _ig._realpath_variants(Path(_ig._from_msys_drive_path(r)))]
+                            eff_pats = []
+                            for pat in eff.write_paths:
+                                sp = str(pat or "").strip()
+                                if not sp:
+                                    continue
+                                pp = Path(_ig._from_msys_drive_path(sp))
+                                rel_found = None
+                                if pp.is_absolute() and pr_vars:
+                                    for pv in _ig._realpath_variants(pp):
+                                        for prv in pr_vars:
+                                            if pv == prv or pv.is_relative_to(prv):
+                                                rel_found = pv.relative_to(prv)
+                                                break
+                                        if rel_found is not None:
+                                            break
+                                if rel_found is not None:
+                                    eff_pats.append((wt_p / rel_found).as_posix())
+                                else:
+                                    eff_pats.append(sp)
+                            eff_root = wt_raw
+                        for target in targets:
+                            if not any(_ig._matches_allowed_target(target, pat, base_cwd, eff_root, target_cwd=cd_target) for pat in eff_pats):
+                                return _block_pre_tool_call(
+                                    session_id, coords, wn,
+                                    f"[swarm] Path {target!r} is outside assigned writable paths {list(eff.write_paths)} for role '{role_profile}'.",
+                                )
+
+            # 5. Claims gate
+            mode = "warn" if (not _rs._CLAIMS_ENFORCE_OVERRIDE and str((scope or {}).get("tier") or "B").upper() == "A") else (_rs._CLAIMS_ENFORCE_OVERRIDE or "refuse")
+            with _rs._CONFIG_LOCK:
+                ov = _rs._CLAIMS_ENFORCE_OVERRIDE
+            if ov in ("off", "warn", "refuse"):
+                mode = ov
+            if mode == "off":
+                return _allow_or_modify()
+            items_scratch = _rs._step_scratch_dir(step, _rs._step_allowed_paths(step) or _rs._roster_allowed_paths(member))
+            items: list[str] = []
+            for e in entry_checks:
+                if not (e["is_write"] or e["is_mut_shell"] or e["is_exec"]):
+                    continue
+                items.extend(_ig._mut_target_paths(e["name"], e["shell_args"] if e["is_shell"] else e["args_dict"], is_write_tool=e["is_write"], is_exec_code=e["is_exec"], scratch_dir=items_scratch))
+            items = list(dict.fromkeys(items))
+            if not items:
+                return _allow_or_modify()
+            bus_m = _rs._bus_mod()
+            conflict_fn = getattr(bus_m, "claim_conflicts_prefix", None) or getattr(bus_m, "claim_conflicts", None)
+            if not callable(conflict_fn):
+                return _allow_or_modify()
+            conflicts = conflict_fn(conn, scope_id, canon_sid, items)
+            if conflicts and mode == "refuse":
+                first = conflicts[0]
+                holder = first.get("holder_label") or _rs._short_id(str(first.get("holder_session") or first.get("holder") or ""))
+                expires_in = first.get("expires_in", "?")
+                return _block_pre_tool_call(
+                    session_id, coords, eff_tool,
+                    f"[swarm] Claim conflict on {first.get('item')!r}: held by {holder} ({expires_in}s left). "
+                    "Coordinate via hive_post or wait for release before editing.",
+                )
+            return _allow_or_modify()
+        finally:
+            _ACTIVE_HOOK_TLS.conn = prev_tls_conn
+            _rs._close_conn(conn, force_close=must_close)
+    except Exception as exc:
+        _rs._log_hook_warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
+        return None

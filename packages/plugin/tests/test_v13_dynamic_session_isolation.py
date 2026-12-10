@@ -1318,7 +1318,7 @@ def test_v13_1_wave35_workspace_confinement_blind_patch_retired_coord_and_member
                 if junc_bus.exists():
                     os.rmdir(junc_bus)
 
-    # 2. #811 P2 blind-patch lockout shield (stale_write_blocked=True + "without a full view")
+    # 2. #811 P2 blind-patch lockout shield (swarmed write_file only — never leaks to cold sessions or failed patch)
     blind_dict = {
         "error": "Refusing to overwrite docs/DESIGN.md: Your patch changed this file without a full view of its current content.",
         "stale_write_blocked": True,
@@ -1330,9 +1330,22 @@ def test_v13_1_wave35_workspace_confinement_blind_patch_retired_coord_and_member
     sig_blind_wf = init._normalize_error_signature(blind_dict, "write_file")
     assert sig_blind[0] and sig_blind_wf[0] == sig_partial[0]
 
-    sid_bp = "sess_p2_blind_patch"
+    # B-01: Cold non-swarm session must NEVER receive a [swarm] stale-write lockout hint
+    sid_bp_cold = "sess_p2_blind_patch_cold"
     ctx.hooks["post_tool_call"](
-        tool_name="patch",
+        tool_name="write_file",
+        args={"path": str(ws_dir / "docs" / "DESIGN.md")},
+        result=partial_str,
+        status="error",
+        session_id=sid_bp_cold,
+    )
+    assert ctx.hooks["pre_llm_call"](session_id=sid_bp_cold, platform="desktop", user_message="Continue") is None
+
+    # Active swarmed worker hitting write_file stale_write_blocked receives the patch recovery hint
+    sid_bp = "sess_p2_blind_patch"
+    init._session_coords_set(sid_bp, "sw-v131-bp", "sw-v131-bp")
+    ctx.hooks["post_tool_call"](
+        tool_name="write_file",
         args={"path": str(ws_dir / "docs" / "DESIGN.md")},
         result=blind_dict,
         status="error",

@@ -1,0 +1,477 @@
+"""Swarm bus submodule: verification."""
+from __future__ import annotations
+
+import hashlib, json, os, re, sqlite3
+from typing import Any
+
+from ._ref import bus_ref as _b
+
+_NON_WRITER_VERIF_ROLES = frozenset({
+    "coordinator", "lead", "planner", "secretary", "researcher", "librarian",
+    "briefer", "analyst", "strategist", "synthesizer", "verifier", "auditor",
+    "breaker", "critic", "security",
+})
+
+
+def _collect_verification_tree_scopes(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
+    root = _b.scope_get(conn, scope_id)
+    if root is None:
+        return []
+    scopes_out: list[dict[str, Any]] = [root]
+    seen = {scope_id}
+    for d in _b._scope_descendants_bottom_up(conn, scope_id):
+        sid = str(d.get("scope_id") or "").strip()
+        if sid and sid not in seen:
+            seen.add(sid)
+            scopes_out.append(d)
+    if not str(root.get("parent_scope_id") or "").strip():
+        r_id = str(root.get("root_swarm_id") or scope_id).strip()
+        for r in conn.execute("SELECT * FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC", (r_id,)).fetchall():
+            sid = str(r["scope_id"] or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                scopes_out.append(dict(r))
+    return scopes_out
+
+
+def _norm_model_family(raw_model: str) -> str:
+    txt = str(raw_model or "").strip().lower()
+    if not txt:
+        return ""
+    for fam in ("claude", "gemini", "gpt", "o1", "o3", "o4", "llama", "deepseek", "qwen", "mistral", "grok", "kimi", "glm"):
+        if fam in txt:
+            return "openai" if fam in ("o1", "o3", "o4") else fam
+    if "/" in txt:
+        txt = txt.split("/", 1)[1]
+    return txt.split("-", 1)[0].split(":", 1)[0].strip()[:32]
+
+
+def _judge_role_names() -> frozenset[str]:
+    profs = getattr(_b._policies, "ROLE_PROFILES", {}) or {}
+    names = {str(k).strip().lower() for k, p in profs.items() if getattr(p, "can_judge", False)}
+    return frozenset(names or {"verifier", "auditor", "breaker", "critic", "security"})
+
+
+def scope_verification_summary(conn: sqlite3.Connection, scope_id: str, *, include_descendants: bool = True) -> dict[str, Any]:
+    """Summarize deliverable writer steps, passed independent judge steps, and judge-backed converged reviews across scope tree."""
+    empty = {
+        "has_writer_steps": False,
+        "has_judge_pass": False,
+        "has_converged_review": False,
+        "writer_steps": [],
+        "judge_pass_steps": [],
+        "converged_review_ids": [],
+        "same_model_family_warnings": [],
+    }
+    if not scope_id:
+        return empty
+    if include_descendants:
+        tree_scopes = _collect_verification_tree_scopes(conn, scope_id)
+    else:
+        sc_only = _b.scope_get(conn, scope_id)
+        tree_scopes = [sc_only] if sc_only is not None else []
+    if not tree_scopes:
+        return empty
+    target_scope_ids = [str(s["scope_id"]) for s in tree_scopes]
+    ph = ",".join("?" * len(target_scope_ids))
+
+    alias_cache: dict[str, set[str]] = {}
+    def _aliases(sess: str) -> set[str]:
+        clean = str(sess or "").strip()
+        if not clean:
+            return set()
+        cached = alias_cache.get(clean)
+        if cached is not None:
+            return cached
+        acc = {clean}
+        for tid in target_scope_ids:
+            acc.update(_b._review_viewer_aliases(conn, tid, clean))
+        alias_cache[clean] = acc
+        return acc
+
+    def _find_member(sid_hint: str, sess: str) -> dict[str, Any] | None:
+        clean = str(sess or "").strip()
+        if not clean:
+            return None
+        ordered = [sid_hint, *(tid for tid in target_scope_ids if tid != sid_hint)] if sid_hint else target_scope_ids
+        for tid in ordered:
+            m = _b.member_row(conn, tid, clean)
+            if m is not None:
+                return m
+        return None
+
+    owner_aliases: set[str] = set()
+    root_swarm_id = str(tree_scopes[0].get("root_swarm_id") or scope_id).strip()
+    root_sc = _b.scope_get(conn, root_swarm_id) if root_swarm_id else None
+    for sc in (*tree_scopes, *( [root_sc] if root_sc is not None else [] )):
+        own = str(sc.get("owner_session") or "").strip()
+        if own:
+            owner_aliases.update(_aliases(own))
+
+    steps = [dict(r) for r in conn.execute(f"SELECT * FROM steps WHERE scope_id IN ({ph}) ORDER BY step_id ASC", tuple(target_scope_ids)).fetchall()]
+    verdict_rows = conn.execute(
+        f"SELECT scope_id, step_id, producer_session, meta_json, body FROM artifacts"
+        f" WHERE scope_id IN ({ph}) AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
+        tuple(target_scope_ids),
+    ).fetchall()
+    latest_verdict_by_step: dict[tuple[str, int], tuple[str, str, dict[str, Any]]] = {}
+    for vr in verdict_rows:
+        v_sid = str(vr["scope_id"] or "")
+        t_sid = int(vr["step_id"] or 0)
+        key = (v_sid, t_sid)
+        if key in latest_verdict_by_step:
+            continue
+        meta = _b._parse_meta(vr["meta_json"])
+        vword = str(meta.get("verdict") or "").strip().upper()
+        if not vword:
+            bup = str(vr["body"] or "").strip().upper()
+            if bup.startswith("PASS"):
+                vword = "PASS"
+            elif bup.startswith("FAIL"):
+                vword = "FAIL"
+        latest_verdict_by_step[key] = (vword, str(vr["producer_session"] or "").strip(), meta)
+
+    writer_steps: list[str] = []
+    judge_pass_steps: list[str] = []
+    same_family_warnings: list[dict[str, Any]] = []
+    for st in steps:
+        status = str(st.get("status") or "pending").strip().lower()
+        if status in ("skipped", "cancelled", "canceled"):
+            continue
+        pkt = _b._parse_meta(st.get("work_packet_json"))
+        if pkt.get("cancelled"):
+            continue
+        st_scope = str(st.get("scope_id") or scope_id)
+        sid_i = int(st["step_id"])
+        st_name = str(st.get("name") or st.get("lane_key") or f"step-{sid_i}")
+        role_raw = str(st.get("role_profile") or "coder").strip().lower()
+        prof = _b._policies.resolve_role_profile(role_raw)
+        if prof.can_judge:
+            if status != "done":
+                continue
+            cs = str(st.get("child_session") or "").strip()
+            cs_aliases = _aliases(cs) if cs else set()
+            self_lv = latest_verdict_by_step.get((st_scope, sid_i))
+            has_self_pass = bool(self_lv and self_lv[0] == "PASS" and self_lv[1] and not (_aliases(self_lv[1]) & owner_aliases))
+            has_target_pass = bool(
+                cs_aliases and any(
+                    v == "PASS" and prod and bool(_aliases(prod) & cs_aliases) and not (_aliases(prod) & owner_aliases)
+                    for v, prod, _m in latest_verdict_by_step.values()
+                )
+            )
+            has_unresolved_fail = bool(
+                (self_lv and self_lv[0] == "FAIL")
+                or (cs_aliases and any(v == "FAIL" and prod and bool(_aliases(prod) & cs_aliases) for v, prod, _m in latest_verdict_by_step.values()))
+            )
+            if (has_self_pass or has_target_pass) and not has_unresolved_fail:
+                judge_pass_steps.append(st_name)
+        elif not (
+            prof.name in _NON_WRITER_VERIF_ROLES
+            or _b._policies.is_coordinator_role(prof.name)
+            or not prof.allow_write_by_default
+        ):
+            writer_steps.append(st_name)
+            lv = latest_verdict_by_step.get((st_scope, sid_i))
+            cs_author = str(st.get("child_session") or "").strip()
+            author_aliases = _aliases(cs_author) if cs_author else set()
+            if lv and lv[0] == "PASS" and lv[1]:
+                prod_aliases = _aliases(lv[1])
+                if not (prod_aliases & owner_aliases) and not (prod_aliases & author_aliases):
+                    jm = _find_member(st_scope, lv[1])
+                    j_prof = _b._policies.resolve_role_profile(str(jm.get("role_profile") or "")) if jm else None
+                    if j_prof is None or j_prof.can_judge:
+                        judge_pass_steps.append(f"{st_name}:verdict")
+                        lv_meta = lv[2]
+                        if lv_meta.get("same_model_family"):
+                            fam = str(lv_meta.get("judge_model_family") or lv_meta.get("author_model_family") or "")
+                            same_family_warnings.append({
+                                "scope_id": st_scope,
+                                "step_id": sid_i,
+                                "step_name": st_name,
+                                "judge_session": lv[1],
+                                "model_family": fam,
+                            })
+
+    rev_rows = conn.execute(
+        f"SELECT id, scope_id, state, round, author_session, votes_json FROM reviews WHERE scope_id IN ({ph}) ORDER BY id ASC",
+        tuple(target_scope_ids),
+    ).fetchall()
+    converged_ids: list[int] = []
+    for r in rev_rows:
+        if str(r["state"] or "").strip().lower() != "converged":
+            continue
+        rev_sid = str(r["scope_id"] or scope_id)
+        rev_round = int(r["round"] or 1)
+        rev_author = str(r["author_session"] or "").strip()
+        author_aliases = _aliases(rev_author) if rev_author else set()
+        votes = _b._decode_json_val(r["votes_json"])
+        if not isinstance(votes, list):
+            continue
+        has_judge_approval = False
+        for v in votes:
+            if not isinstance(v, dict):
+                continue
+            if str(v.get("decision") or "").strip().lower() != "approve":
+                continue
+            if int(v.get("round") or rev_round) != rev_round:
+                continue
+            vsess = str(v.get("reviewer_session") or "").strip()
+            if not vsess:
+                continue
+            v_aliases = _aliases(vsess)
+            if (v_aliases & author_aliases) or (v_aliases & owner_aliases):
+                continue
+            jm = _find_member(rev_sid, vsess)
+            if jm is None:
+                continue
+            j_prof = _b._policies.resolve_role_profile(str(jm.get("role_profile") or ""))
+            if j_prof.can_judge:
+                has_judge_approval = True
+                break
+        if has_judge_approval:
+            converged_ids.append(int(r["id"]))
+
+    return {
+        "has_writer_steps": bool(writer_steps),
+        "has_judge_pass": bool(judge_pass_steps),
+        "has_converged_review": bool(converged_ids),
+        "writer_steps": writer_steps,
+        "judge_pass_steps": judge_pass_steps,
+        "converged_review_ids": converged_ids,
+        "same_model_family_warnings": same_family_warnings,
+    }
+
+def evidence_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
+                    session_id: str, command: str, returncode: int, git_tree_sha: str = "") -> dict[str, Any]:
+    sid_int = int(step_id or 0)
+    if sid_int == 0 and not (session_id or "").strip():
+        raise ValueError("session_id is required when step_id == 0")
+    m = _b.member_row(conn, scope_id, session_id) if session_id else None
+    canon = str(m["child_session"]) if m else session_id
+    slug = "evidence:" + hashlib.sha1((command or "").encode("utf-8")).hexdigest()[:8]
+    return _b.artifact_add(conn, scope_id, canon, slug, type_value="evidence", body=f"$ {command}\nexit={int(returncode)}"[:_b.MAX_ARTIFACT_BODY],
+                        meta={"command": command, "returncode": int(returncode), "valid": True},
+                        step_id=sid_int, attempt=max(1, int(attempt or 1)), git_tree_sha=(git_tree_sha or "").strip())
+
+def evidence_invalidate(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
+                        new_tree_sha: str = "", *, force: bool = False, session_id: str = "", producer_session: str = "") -> int:
+    """Invalidate prior attempt evidence when files are mutated after a test run; step_id==0 requires producer match."""
+    sid_int = int(step_id or 0)
+    prod = (producer_session or session_id or "").strip()
+    if sid_int == 0 and not prod:
+        return 0
+    def _op() -> int:
+        sql = "SELECT id, git_tree_sha, meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='evidence'"
+        params: list[Any] = [scope_id, sid_int, max(1, int(attempt or 1))]
+        if prod:
+            m = _b.member_row(conn, scope_id, prod)
+            canon = str(m["child_session"]) if m else prod
+            sql += " AND producer_session IN (?, ?)"
+            params.extend([canon, prod])
+        rows = conn.execute(sql, params).fetchall()
+        now, count = _b._now(), 0
+        for r in rows:
+            if not force and new_tree_sha and (r["git_tree_sha"] or "") == new_tree_sha:
+                continue
+            meta = _b._parse_meta(r["meta_json"])
+            if meta.get("valid") is False:
+                continue
+            meta.update({"valid": False, "stale": True, "invalidated_by_tree": new_tree_sha, "invalidated_ts": now})
+            conn.execute("UPDATE artifacts SET meta_json=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), int(r["id"])))
+            count += 1
+        return count
+    return int(_b._run_immediate(conn, _op))
+
+def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
+                   judge_session: str, verdict: str, body: str = "", evidence_refs: list[str] | None = None, *, standalone: bool = False) -> dict[str, Any]:
+    """Record PASS/FAIL verdict; allows dynamic can_judge roles while enforcing anti-self-judge and surfacing model-family parity."""
+    word = str(verdict or "").strip().upper()
+    if word not in ("PASS", "FAIL") or not judge_session:
+        raise ValueError("verdict (PASS|FAIL) and judge_session are required")
+    def _op() -> dict[str, Any]:
+        scope, step = _b.scope_get(conn, scope_id), _b.step_get(conn, scope_id, step_id)
+        if scope is None or step is None:
+            raise ValueError(f"missing scope or step {step_id}")
+        jm = _b.member_row(conn, scope_id, judge_session)
+        canon = str(jm["child_session"]) if jm else judge_session
+        judge_roles = sorted(_judge_role_names())
+        step_role = str(step.get("role_profile") or "").lower()
+        step_can_judge = bool(step_role in judge_roles or (step_role and _b._policies.resolve_role_profile(step_role).can_judge))
+        is_standalone_verifier = bool(standalone and step_can_judge)
+        if canon == (scope.get("owner_session") or "") or (not is_standalone_verifier and canon == (step.get("child_session") or "")):
+            raise ValueError("judge cannot be step author or scope owner_session")
+        j_role = str(jm.get("role_profile") or "").lower() if jm else ""
+        if j_role and j_role not in judge_roles and not _b._policies.resolve_role_profile(j_role).can_judge:
+            raise ValueError(f"{j_role} cannot judge verdicts")
+        jph = ",".join("?" * len(judge_roles))
+        bad_delta = conn.execute(
+            "SELECT 1 FROM artifacts a LEFT JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
+            " WHERE a.scope_id=? AND a.producer_session IN (?, ?) AND a.type='delta'"
+            " AND a.name NOT LIKE 'report:%'"
+            f" AND ((?=0 AND a.step_id=?) OR COALESCE(lower(s.role_profile), 'coder') NOT IN ({jph}))"
+            " LIMIT 1",
+            (scope_id, canon, judge_session, 1 if is_standalone_verifier else 0, int(step_id), *judge_roles),
+        ).fetchone()
+        if bad_delta is not None:
+            raise ValueError("judge produced a write delta artifact in this scope")
+        author_cs = str(step.get("child_session") or "").strip()
+        am = _b.member_row(conn, scope_id, author_cs) if author_cs else None
+        author_fam = _norm_model_family(str(step.get("author_model_family") or (am.get("model") if am else "") or ""))
+        judge_fam = _norm_model_family(str((jm.get("model") if jm else "") or ""))
+        same_fam = bool(author_fam and judge_fam and author_fam == judge_fam)
+        att = max(1, int(attempt or step["attempt"] or 1))
+        art_meta = {
+            "verdict": word,
+            "evidence_refs": list(evidence_refs or []),
+            "same_model_family": same_fam,
+            "author_model_family": author_fam,
+            "judge_model_family": judge_fam,
+        }
+        art = _b.artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=(body or word)[:_b.MAX_ARTIFACT_BODY],
+                           meta=art_meta, step_id=int(step_id), attempt=att)
+        msg_ref = _b.post_msg(conn, scope_id, canon, _b._resolve_sender_name(conn, scope_id, canon, scope=scope, member=jm), "verdict",
+                           f"{word}: {(body or '').strip()}"[:_b.MAX_BODY], verdict_of_step=int(step_id), verdict_of_attempt=att)
+        now = _b._now()
+        if word == "PASS" and step["status"] in ("active", "waiting"):
+            conn.execute("UPDATE steps SET status='done', ended_ts=? WHERE scope_id=? AND step_id=?", (now, scope_id, int(step_id)))
+        elif word == "FAIL" and step["status"] in ("done", "waiting"):
+            conn.execute("UPDATE steps SET status='failed', ended_ts=? WHERE scope_id=? AND step_id=?", (now, scope_id, int(step_id)))
+        return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "attempt": att,
+                "verdict": word, "judge_session": canon, "artifact_id": int(art["id"]),
+                "message_id": int(msg_ref), "board_seq": msg_ref.board_seq,
+                "same_model_family": same_fam, "author_model_family": author_fam, "judge_model_family": judge_fam}
+    return _b._run_immediate(conn, _op)
+
+def _has_valid_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], attempt: int) -> bool:
+    scope = _b.scope_get(conn, scope_id)
+    owner, author = (scope.get("owner_session") or "") if scope else "", step.get("child_session") or ""
+    step_role = str(step.get("role_profile") or "").lower()
+    step_can_judge = bool(
+        step_role in ("verifier", "auditor", "breaker")
+        or (step_role in _b._policies.ROLE_PROFILES and _b._policies.resolve_role_profile(step_role).can_judge)
+    )
+    for r in conn.execute(
+        "SELECT producer_session, meta_json, body FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='verdict' ORDER BY attempt DESC, version DESC, id DESC",
+        (scope_id, int(step["step_id"]), attempt),
+    ).fetchall():
+        prod = str(r["producer_session"] or "")
+        if not prod or prod == owner or (not step_can_judge and prod == author):
+            continue
+        v = str(_b._parse_meta(r["meta_json"]).get("verdict") or "").upper()
+        if not v and (r["body"] or "").strip().upper().startswith("PASS"):
+            v = "PASS"
+        return v == "PASS"
+    return False
+
+_CD_PREFIX_RE = re.compile(r"^\s*(?:cd(?:\s+/d)?|pushd|Set-Location)\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))\s*(?:&&|;)\s*", re.IGNORECASE)
+
+_TAIL_PIPE_RE = re.compile(r"\s*\|\s*(?:tail|head|Select-Object)\b.*$", re.IGNORECASE)
+
+_NODE_TEST_DIR_RE = re.compile(r"\b(node\s+--test)\s+(?:\./)?tests/?(?=\s|$)", re.IGNORECASE)
+
+def _norm_cmd(text: Any) -> str:
+    return " ".join(re.sub(r"""["'`]""", "", str(text or "")).split())
+
+def _extract_cd_dir_and_clean(text: Any) -> tuple[str, str]:
+    s = str(text or "").strip()
+    cd_dir = ""
+    while True:
+        m = _CD_PREFIX_RE.match(s)
+        if not m:
+            break
+        raw_d = next((g for g in m.groups() if g), "")
+        if raw_d:
+            cd_dir = raw_d.replace("\\", "/").rstrip("/")
+        s = s[m.end():].strip()
+    for _ in range(3):
+        s2 = _TAIL_PIPE_RE.sub("", s).strip()
+        s2 = re.sub(r"\s+2>&1\b", "", s2).strip()
+        if s2 == s:
+            break
+        s = s2
+    return cd_dir, _norm_cmd(s)
+
+def _strip_cd_base(cmd_text: str, base_dir: str) -> str:
+    norm = cmd_text.replace("\\", "/")
+    if base_dir:
+        pref = re.escape(base_dir.rstrip("/") + "/")
+        norm = re.sub(rf"(^|\s)(?:\./)?{pref}", r"\1", norm, flags=re.IGNORECASE if os.name == "nt" else 0)
+    return re.sub(r"(^|\s)\./", r"\1", norm)
+
+def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
+    """Match expected acceptance_cmd against executed command, stripping cd/tail/head/2>&1 and resolving cd base paths."""
+    need_raw = _norm_cmd(need_cmd)
+    if not need_raw:
+        return True
+    ran_raw = _norm_cmd(ran_cmd)
+    if not ran_raw:
+        return False
+    if need_raw in ran_raw:
+        return True
+    need_dir, need = _extract_cd_dir_and_clean(need_cmd)
+    ran_dir, ran = _extract_cd_dir_and_clean(ran_cmd)
+    if not need:
+        return True
+    if need in ran:
+        return True
+    need_slash, ran_slash = need.replace("\\", "/"), ran.replace("\\", "/")
+    if need_slash in ran_slash:
+        return True
+    if ran_dir or need_dir:
+        base_dir = ran_dir or need_dir
+        n_rel = _strip_cd_base(need_slash, base_dir)
+        r_rel = _strip_cd_base(ran_slash, base_dir)
+        cmp_n, cmp_r = (n_rel.lower(), r_rel.lower()) if os.name == "nt" else (n_rel, r_rel)
+        if cmp_n in cmp_r:
+            return True
+    need_nt = _NODE_TEST_DIR_RE.sub(r"\1", need)
+    return bool(need_nt != need and need_nt in ran)
+
+def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any]:
+    """Evaluate step gate allowing >= step.attempt evidence/verdicts while enforcing tree SHA and invalidation."""
+    step = _b.step_get(conn, scope_id, step_id)
+    if step is None:
+        return {"ok": False, "step_id": int(step_id), "reason": "step not found"}
+    attempt = int(step["attempt"] or 1)
+    if step["status"] in ("skipped", "failed", "blocked"):
+        return {"ok": step["status"] == "skipped", "step_id": int(step_id), "attempt": attempt, "reason": step["status"]}
+    delta = conn.execute(
+        "SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='delta'"
+        " ORDER BY attempt DESC, version DESC, id DESC LIMIT 1",
+        (scope_id, int(step_id), attempt),
+    ).fetchone()
+    expected_sha = (delta["git_tree_sha"] if delta else "") or ""
+    ev_rows = conn.execute(
+        "SELECT attempt, producer_session, name, git_tree_sha, meta_json FROM artifacts"
+        " WHERE scope_id=? AND step_id=? AND attempt>=? AND type='evidence'"
+        " ORDER BY attempt DESC, version DESC, id DESC",
+        (scope_id, int(step_id), attempt),
+    ).fetchall()
+    need_raw, evidence_ok, ev_reason = (step.get("evidence_cmd") or "").strip(), True, ""
+    step_prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or ""))
+    is_ro_no_cmd = (not step_prof.allow_write_by_default) and (not need_raw)
+    if need_raw or (ev_rows and not is_ro_no_cmd):
+        evidence_ok = False
+        latest_by_cmd: dict[tuple[str, str], sqlite3.Row] = {}
+        for r in ev_rows:
+            key = (str(r["producer_session"] or ""), str(r["name"] or ""))
+            if key not in latest_by_cmd:
+                latest_by_cmd[key] = r
+        for r in latest_by_cmd.values():
+            meta = _b._parse_meta(r["meta_json"])
+            if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
+                continue
+            if need_raw and not _cmd_satisfies(need_raw, meta.get("command") or ""):
+                continue
+            if expected_sha and (r["git_tree_sha"] or "").strip() != expected_sha:
+                continue
+            evidence_ok = True
+            break
+        if not evidence_ok:
+            ev_reason = f"missing valid exit=0 evidence for attempt {attempt}" + (f" matching tree {expected_sha[:8]}" if expected_sha else "")
+    verdict_ok = _has_valid_verdict(conn, scope_id, step, attempt) if int(step["requires_verdict"] or 0) else True
+    verdict_reason = "" if verdict_ok else f"missing PASS verdict for attempt {attempt}"
+    reasons = [x for x in (ev_reason, verdict_reason) if x]
+    return {"ok": evidence_ok and verdict_ok, "step_id": int(step_id), "attempt": attempt, "status": step["status"],
+            "evidence_ok": evidence_ok, "verdict_ok": verdict_ok, "expected_tree_sha": expected_sha,
+            "reason": "; ".join(reasons) if reasons else "verified"}

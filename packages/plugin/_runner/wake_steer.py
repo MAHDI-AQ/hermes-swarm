@@ -1,0 +1,934 @@
+"""Teammate wake dispatch, coalescing, pending-wake replay & owner notifications."""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+from typing import Any
+
+from .state import (
+    COORD_WAKE_COALESCE_WINDOW_S,
+    EXIT_RACE_RETRY_DELAY_S,
+    MIN_WAKE_COOLDOWN_S,
+    WAKE_COALESCE_WINDOW_S,
+    _COOLDOWN_LOCK,
+    _COOLDOWN_TIMERS,
+    _COORD_WAKE_LOCK,
+    _GENERIC_RESUME_TEXTS,
+    _OWNER_NOTICE_LOCK,
+    _QUEUED_WAKES,
+    _QUEUED_WAKE_TEXTS,
+    _RECENT_COORD_WAKES,
+    _RECENT_OWNER_NOTICES,
+    _RECENT_WAKE_DISPATCH,
+    _REDELIVERY_TIMERS,
+    _RUNNERS_LOCK,
+    _SHUTTING_DOWN,
+    _STEER_REDELIVERY_CTX,
+    _board_seq_for,
+    _bus,
+    _cancel_cooldown_timer,
+    _connect_for_scope,
+    _db_for_scope_or_conn,
+    _db_write,
+    _event_owner_for_scope,
+    _json_loads,
+    _publish_lifecycle_event,
+    get_role_profile,
+    is_coordinator_role,
+    logger,
+    resolve_effective_write_policy,
+    signal_board_event,
+)
+from .runtime_kv import (
+    _clear_pending_wake_payload,
+    _kv_get,
+    _persist_pending_wake_payload,
+    hydrate_aimd_state,
+)
+from .hermes_bridge import _can_persistent_resume, _resolve_live_parent_agent, _suppress_post_tool_call_hook
+from .work_packet import (
+    _clip,
+    _prebind_member_claims,
+    _reopen_closing_scope,
+    _step_fetch,
+    compile_work_packet,
+)
+from .cancel_steer import _is_live_in_runtime, _is_runner_exiting, steer_or_wake_active_runner
+from .child_turn import _record_and_check_breaker, _submit_persistent_child_turn
+from .cancel_steer import cancel_scope_runners, cancel_active_runner, drain_steer_tickets_for_session
+from .runtime_kv import note_rate_limit_backoff, note_request_success
+from .spawn import spawn_step
+
+
+def _norm_wake_dedup(text: str) -> str:
+    return " ".join(str(text or "").split()).strip().lower()
+
+
+def _record_recent_wake(
+    scope_id: str,
+    child_session: str,
+    *,
+    ticket: int = 0,
+    wakeup_text: str = "",
+    reason: str = "",
+) -> None:
+    key = (str(scope_id), str(child_session))
+    now = time.monotonic()
+    with _RUNNERS_LOCK:
+        if len(_RECENT_WAKE_DISPATCH) > 512:
+            cutoff = now - max(WAKE_COALESCE_WINDOW_S * 4.0, 30.0)
+            for k in [kk for kk, rec in _RECENT_WAKE_DISPATCH.items() if float(rec.get("ts") or 0.0) < cutoff]:
+                _RECENT_WAKE_DISPATCH.pop(k, None)
+        _RECENT_WAKE_DISPATCH[key] = {
+            "ts": now,
+            "ticket": int(ticket or 0),
+            "norm": _norm_wake_dedup(wakeup_text),
+            "reason": str(reason or "").strip().lower(),
+        }
+
+
+def _should_coalesce_recent_wake(
+    conn: Any,
+    scope_id: str,
+    child_session: str,
+    *,
+    ticket: int = 0,
+    wakeup_text: str = "",
+    reason: str = "",
+    state: str = "",
+    is_live: bool = False,
+) -> bool:
+    key = (str(scope_id), str(child_session))
+    now = time.monotonic()
+    with _RUNNERS_LOCK:
+        prev = _RECENT_WAKE_DISPATCH.get(key)
+        is_queued = key in _QUEUED_WAKES
+    if not prev or (now - float(prev.get("ts") or 0.0)) >= WAKE_COALESCE_WINDOW_S:
+        return False
+    tkt = int(ticket or 0)
+    prev_tkt = int(prev.get("ticket") or 0)
+    norm_msg = _norm_wake_dedup(wakeup_text)
+    rsn = str(reason or "").strip().lower()
+    if tkt > 0 and tkt == prev_tkt:
+        return True
+    reactivation_reasons = {
+        "reactivated",
+        "exit_race_retry",
+        "missed_steer_redelivery",
+        "gateway_restart_replay",
+        "escalation_resolved",
+        "mention",
+        "wake",
+        "continue",
+        "notify",
+    }
+    has_newer_unread = False
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            unread = _bus.unread_mentions_for(conn, scope_id, child_session, include_broadcast=False) or []
+            max_u = max([int(m.get("id") or 0) for m in unread], default=0)
+            has_newer_unread = max_u > max(tkt, prev_tkt, 0)
+    if not has_newer_unread and rsn in reactivation_reasons and (
+        not norm_msg or norm_msg in _GENERIC_RESUME_TEXTS or norm_msg == prev.get("norm")
+    ):
+        return True
+    if (state in ("active", "spawning") or is_live or is_queued) and (
+        norm_msg == prev.get("norm") or norm_msg in _GENERIC_RESUME_TEXTS
+    ):
+        return True
+    return False
+
+
+def wake_teammate(
+    root_swarm_id: str,
+    scope_id: str,
+    target_session: str,
+    wakeup_text: str,
+    *,
+    ctx: Any = None,
+    conn: Any = None,
+    by_session: str = "",
+    reason: str = "",
+    step_id: int = 0,
+    ticket: int = 0,
+    allow_stand_in: bool = True,
+    bypass_breaker: bool = False,
+    reassign_step: bool = True,
+    _cooldown_retry: bool = False,
+    _exit_race_retry: bool = False,
+) -> dict[str, Any]:
+    """Wake a parked/errored teammate via atomic CAS + PersistentRunner, or steer if active."""
+    wake_db = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=root_swarm_id, session_id=target_session)
+    if conn is not None:
+        c = conn
+    else:
+        c, _ = _connect_for_scope(wake_db)
+    root_id = str(root_swarm_id or "").strip()
+    if not root_id and scope_id:
+        sc0 = _bus.scope_get(c, scope_id)
+        root_id = str((sc0 or {}).get("root_swarm_id") or scope_id)
+
+    member = (
+        _bus.roster_find_in_tree(c, root_id, target_session)
+        if root_id
+        else _bus.roster_find_by_session(c, scope_id, target_session)
+    )
+    if member is None and scope_id:
+        member = _bus.resolve_member(c, scope_id, target_session)
+    if member is None:
+        return {"ok": False, "woke": False, "error": f"member {target_session!r} not found"}
+
+    m_scope_id = str(member["scope_id"])
+    canon_sid = str(member["child_session"])
+    role_name = str(member.get("role_name") or canon_sid)
+    state = str(member.get("state") or "").lower()
+    if state == "retired":
+        return {"ok": False, "woke": False, "retired": True, "error": f"teammate {role_name!r} is retired"}
+    tip_sid = str(member.get("tip_session_id") or "")
+    if by_session and by_session in {canon_sid, tip_sid, str(target_session)}:
+        return {"ok": False, "woke": False, "self_wake_blocked": True, "error": f"teammate @{role_name} cannot wake self"}
+
+    scope = _bus.scope_get(c, m_scope_id)
+    if not scope or scope.get("state") == "closed" or scope.get("closed_ts"):
+        return {"ok": False, "woke": False, "error": f"scope {m_scope_id!r} is closed"}
+    if scope.get("state") == "closing":
+        _reopen_closing_scope(c, m_scope_id)
+
+    sub_id_ref = str(member.get("subagent_id") or "")
+    runner_exiting = _is_runner_exiting(m_scope_id, canon_sid)
+    is_live, _live_ag = (False, None) if runner_exiting else _is_live_in_runtime(m_scope_id, canon_sid, sub_id_ref)
+    if not _cooldown_retry and _should_coalesce_recent_wake(
+        c,
+        m_scope_id,
+        canon_sid,
+        ticket=int(ticket or 0),
+        wakeup_text=wakeup_text,
+        reason=reason,
+        state=state,
+        is_live=is_live,
+    ):
+        return {
+            "ok": True,
+            "woke": False,
+            "coalesced": True,
+            "reason": "coalesced_duplicate_wake",
+            "scope_id": m_scope_id,
+            "child_session": canon_sid,
+        }
+    is_warm_parked_reassignment = (
+        reason == "reassigned" and state == "active" and not is_live and not runner_exiting
+    )
+    if not runner_exiting and not is_warm_parked_reassignment and (state in ("active", "spawning") or is_live):
+        with _RUNNERS_LOCK:
+            _STEER_REDELIVERY_CTX[(m_scope_id, canon_sid)] = (root_id, ctx)
+        steered = steer_or_wake_active_runner(
+            m_scope_id,
+            canon_sid,
+            wakeup_text,
+            ticket=int(ticket or 0),
+            subagent_id=sub_id_ref,
+        )
+        queued_stashed = False
+        if not steered and (wakeup_text or "").strip():
+            q_key = (m_scope_id, canon_sid)
+            with _RUNNERS_LOCK:
+                if q_key in _QUEUED_WAKES:
+                    _QUEUED_WAKE_TEXTS.setdefault(q_key, []).append(wakeup_text.strip())
+                    queued_stashed = True
+            if not queued_stashed:
+                steered = steer_or_wake_active_runner(
+                    m_scope_id,
+                    canon_sid,
+                    wakeup_text,
+                    ticket=int(ticket or 0),
+                    subagent_id=sub_id_ref,
+                )
+        if not steered and not queued_stashed and ctx is not None and getattr(ctx, "subagent_lifecycle", None) is not None and step_id:
+            st_row = _step_fetch(c, m_scope_id, step_id)
+            pkt = _json_loads((st_row or {}).get("work_packet_json"), {})
+            if pkt.get("_handle"):
+                try:
+                    steered = bool(ctx.subagent_lifecycle.steer(pkt["_handle"], wakeup_text))
+                except Exception as exc:
+                    logger.debug("subagent_lifecycle.steer fallback failed (%s): %s", canon_sid, exc)
+        durable_pending = False
+        retry_scheduled = False
+        if not steered and not queued_stashed and (wakeup_text or "").strip():
+            # Steer raced the runner's turn end (or no steer channel): never report a phantom queue.
+            # Persist pending_wake so the watchdog replays it, and retry once after the runner parks.
+            try:
+                _db_write(
+                    c,
+                    lambda: c.execute(
+                        "UPDATE roster SET pending_wake = 1 WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                        (m_scope_id, canon_sid),
+                    ),
+                )
+                _persist_pending_wake_payload(
+                    c,
+                    m_scope_id,
+                    canon_sid,
+                    wakeup_text=wakeup_text,
+                    kind="exit_race",
+                    step_id=int(step_id or 0),
+                    ticket=int(ticket or 0),
+                    by_session=by_session,
+                    reason=reason or "exit_race_retry",
+                )
+                durable_pending = True
+            except Exception as exc:
+                logger.debug("pending_wake persist on steer miss failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+            if not _exit_race_retry and not _SHUTTING_DOWN:
+                retry_db = wake_db
+                retry_key = (m_scope_id, canon_sid)
+
+                def _exit_race_rewake() -> None:
+                    with _RUNNERS_LOCK:
+                        _REDELIVERY_TIMERS.pop(retry_key, None)
+                    if _SHUTTING_DOWN:
+                        return
+                    rc = None
+                    rc_close = False
+                    try:
+                        rc, rc_close = _connect_for_scope(retry_db)
+                        sc_rc = _bus.scope_get(rc, m_scope_id) or {}
+                        if sc_rc.get("state") != "open" or sc_rc.get("closed_ts"):
+                            return
+                        wake_teammate(
+                            root_id,
+                            m_scope_id,
+                            canon_sid,
+                            wakeup_text,
+                            ctx=ctx,
+                            conn=rc,
+                            by_session=by_session,
+                            reason=reason or "exit_race_retry",
+                            step_id=step_id,
+                            ticket=ticket,
+                            allow_stand_in=allow_stand_in,
+                            bypass_breaker=True,
+                            reassign_step=reassign_step,
+                            _exit_race_retry=True,
+                        )
+                    except Exception as exc:
+                        logger.debug("exit-race rewake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+                    finally:
+                        if rc_close and rc is not None:
+                            with contextlib.suppress(Exception):
+                                rc.close()
+
+                rt = threading.Timer(EXIT_RACE_RETRY_DELAY_S, _exit_race_rewake)
+                rt.daemon = True
+                with _RUNNERS_LOCK:
+                    prev_rt = _REDELIVERY_TIMERS.pop(retry_key, None)
+                    _REDELIVERY_TIMERS[retry_key] = rt
+                if prev_rt is not None:
+                    with contextlib.suppress(Exception):
+                        prev_rt.cancel()
+                rt.start()
+                retry_scheduled = True
+        if steered or queued_stashed:
+            _clear_pending_wake_payload(c, m_scope_id, canon_sid)
+            _record_recent_wake(
+                m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+            )
+        if (steered or queued_stashed) and is_live and not _is_runner_exiting(m_scope_id, canon_sid) and state not in ("active", "spawning", "retired"):
+            try:
+                _db_write(
+                    c,
+                    lambda: c.execute(
+                        "UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? "
+                        "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                        (time.time(), m_scope_id, canon_sid),
+                    ),
+                )
+            except Exception as exc:
+                logger.debug("roster active state sync failed (%s): %s", canon_sid, exc)
+        signal_board_event()
+        return {
+            "ok": True,
+            "woke": False,
+            "steered": steered,
+            "queued": (not steered) and (queued_stashed or durable_pending or retry_scheduled),
+            "queued_stashed": queued_stashed,
+            "queued_durable": durable_pending,
+            "retry_scheduled": retry_scheduled,
+            "live_registry_guard": bool(is_live and state not in ("active", "spawning")),
+            "state": "active" if (is_live and (steered or queued_stashed)) else state,
+            "scope_id": m_scope_id,
+            "child_session": canon_sid,
+        }
+
+    allowed, trip_reason = _record_and_check_breaker(
+        m_scope_id,
+        by_session,
+        canon_sid,
+        member,
+        scope,
+        bypass_breaker=bypass_breaker,
+        count_bounce=not _cooldown_retry,
+        conn=c,
+        ctx=ctx,
+    )
+    if not allowed:
+        try:
+            esc = _bus.escalation_open(
+                c,
+                m_scope_id,
+                step_id=int(step_id or 0),
+                asked_by=canon_sid,
+                question=f"[Wake Breaker] @{role_name}: {trip_reason}",
+                tried=wakeup_text[:300],
+                audience="coordinator",
+            )
+            holder = str(esc.get("holder") or scope.get("owner_session") or "")
+            if holder.strip().lower() in ("owner", "primary", ""):
+                root_sc = _bus.scope_get(c, root_id) if (root_id and root_id != m_scope_id) else scope
+                holder = str(scope.get("owner_session") or (root_sc or {}).get("owner_session") or "")
+            if holder:
+                notify_owner_or_wake(
+                    c,
+                    root_id,
+                    m_scope_id,
+                    holder,
+                    f"[Wake Breaker in {m_scope_id}] @{role_name}: {trip_reason}",
+                    ctx=ctx,
+                    audience=(
+                        "primary"
+                        if holder == str(scope.get("owner_session") or "") and not scope.get("parent_scope_id")
+                        else "coordinator"
+                    ),
+                    by_session=canon_sid,
+                )
+        except Exception as exc:
+            logger.warning("wake breaker escalation open failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+        return {"ok": False, "woke": False, "breaker_tripped": True, "error": trip_reason}
+
+    use_cooldown = (
+        MIN_WAKE_COOLDOWN_S
+        if (not bypass_breaker and reason not in ("tail_drain", "reassigned", "retry") and int(member.get("wake_count") or 0) >= 2)
+        else 0.0
+    )
+    expected_wake_states: tuple[str, ...] = (
+        ("waiting", "standby", "idle", "sleeping", "dormant", "error", "active")
+        if is_warm_parked_reassignment
+        else ("waiting", "standby", "idle", "sleeping", "dormant", "error")
+    )
+    if state == "dormant":
+        react_dorm_fn = getattr(_bus, "roster_reactivate_dormant", None)
+        if callable(react_dorm_fn):
+            with contextlib.suppress(Exception):
+                react_dorm_fn(c, m_scope_id, canon_sid)
+    claimed = _bus.roster_try_wake(
+        c,
+        m_scope_id,
+        canon_sid,
+        expected_states=expected_wake_states,
+        target_state="active",
+        min_cooldown_s=use_cooldown,
+    )
+    if claimed is None:
+        refreshed = _bus.member_row(c, m_scope_id, canon_sid)
+        if refreshed and str(refreshed.get("state") or "") in ("waiting", "standby", "idle", "sleeping", "dormant", "error") and use_cooldown > 0:
+            timer_key = (m_scope_id, canon_sid)
+
+            def _delayed_wake() -> None:
+                with _COOLDOWN_LOCK:
+                    _COOLDOWN_TIMERS.pop(timer_key, None)
+                if _SHUTTING_DOWN:
+                    return
+                chk_conn = None
+                chk_close = False
+                try:
+                    chk_conn, chk_close = _connect_for_scope(wake_db)
+                    sc_chk = _bus.scope_get(chk_conn, m_scope_id) or {}
+                    root_chk = _bus.scope_get(chk_conn, root_id) if root_id and root_id != m_scope_id else sc_chk
+                    if (
+                        sc_chk.get("state") != "open"
+                        or sc_chk.get("closed_ts")
+                        or (root_chk and (root_chk.get("state") != "open" or root_chk.get("closed_ts")))
+                    ):
+                        return
+                    wake_teammate(
+                        root_id,
+                        m_scope_id,
+                        canon_sid,
+                        wakeup_text,
+                        ctx=ctx,
+                        conn=chk_conn,
+                        by_session=by_session,
+                        reason=reason or "cooldown_retry",
+                        step_id=step_id,
+                        ticket=ticket,
+                        allow_stand_in=allow_stand_in,
+                        bypass_breaker=bypass_breaker,
+                        _cooldown_retry=True,
+                    )
+                except Exception as exc:
+                    logger.warning("delayed cooldown wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+                finally:
+                    if chk_close and chk_conn is not None:
+                        with contextlib.suppress(Exception):
+                            chk_conn.close()
+
+            _cancel_cooldown_timer(m_scope_id, canon_sid)
+            try:
+                _db_write(
+                    c,
+                    lambda: c.execute(
+                        "UPDATE roster SET pending_wake = 1 WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                        (m_scope_id, canon_sid),
+                    ),
+                )
+                _persist_pending_wake_payload(
+                    c,
+                    m_scope_id,
+                    canon_sid,
+                    wakeup_text=wakeup_text,
+                    kind="cooldown",
+                    step_id=int(step_id or 0),
+                    ticket=int(ticket or 0),
+                    by_session=by_session,
+                    reason=reason or "cooldown_retry",
+                )
+            except Exception as exc:
+                logger.debug("pending_wake persist on cooldown defer failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+            t = threading.Timer(MIN_WAKE_COOLDOWN_S, _delayed_wake)
+            t.daemon = True
+            with _COOLDOWN_LOCK:
+                if _SHUTTING_DOWN:
+                    return {"ok": False, "woke": False, "error": "swarm runtime is shutting down"}
+                _COOLDOWN_TIMERS[timer_key] = t
+            t.start()
+            return {"ok": True, "woke": False, "deferred_cooldown": True, "scope_id": m_scope_id, "child_session": canon_sid}
+        if refreshed and str(refreshed.get("state") or "") == "active":
+            steered = steer_or_wake_active_runner(
+                m_scope_id, canon_sid, wakeup_text, ticket=int(ticket or 0), subagent_id=str(refreshed.get("subagent_id") or "")
+            )
+            return {"ok": True, "woke": False, "steered": steered, "race_loser": True, "scope_id": m_scope_id, "child_session": canon_sid}
+        return {"ok": False, "woke": False, "error": "wake CAS failed (retired or scope closed)"}
+
+    st_pre = _step_fetch(c, m_scope_id, int(step_id)) if step_id else None
+    _clear_pending_wake_payload(c, m_scope_id, canon_sid)
+    can_bind_step = False
+    if step_id and st_pre is not None:
+        existing_child = str(st_pre.get("child_session") or "")
+        st_role = str(st_pre.get("role_profile") or "").strip().lower()
+        member_role = str(claimed.get("role_profile") or "").strip().lower()
+        is_coord_on_leaf = is_coordinator_role(member_role) and not is_coordinator_role(st_role)
+        is_different_owner = bool(existing_child and existing_child != canon_sid)
+        if reassign_step and not is_different_owner and not is_coord_on_leaf:
+            can_bind_step = True
+
+    if can_bind_step:
+        _db_write(
+            c,
+            lambda: c.execute(
+                "UPDATE steps SET child_session = ?, subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
+                "status = CASE WHEN status IN ('pending', 'waiting', 'failed', 'blocked') THEN 'active' ELSE status END, "
+                "started_ts = COALESCE(started_ts, ?), "
+                # A retry consumes an attempt only for a real failure (crash or stall). Waiting/blocked
+                # states must NEVER increment attempt, and no step may exceed its own max_attempts.
+                "attempt = CASE "
+                "WHEN status = 'failed' THEN MIN(attempt + 1, COALESCE(max_attempts, attempt + 1)) "
+                "ELSE attempt END "
+                "WHERE scope_id = ? AND step_id = ?",
+                (canon_sid, str(claimed.get("subagent_id") or ""), time.time(), m_scope_id, int(step_id)),
+            ),
+        )
+
+    allowed_paths = _json_loads(claimed.get("allowed_paths_json"), [])
+    profile = get_role_profile(str(claimed.get("role_profile") or "coder"))
+    eff_wake = resolve_effective_write_policy(profile, allowed_paths=allowed_paths)
+    claim_notes: list[str] = []
+    if eff_wake.can_write and not is_coordinator_role(profile.name) and allowed_paths:
+        _, claim_notes = _prebind_member_claims(
+            c,
+            m_scope_id,
+            canon_sid,
+            allowed_paths,
+            caller_session=by_session,
+            owner_session=str(scope.get("owner_session") or ""),
+        )
+
+    unread = _bus.unread_mentions_for(c, m_scope_id, canon_sid, include_broadcast=False)
+    injected_steer_ids = [
+        int(m["id"])
+        for m in unread
+        if str(m.get("kind") or "").lower() == "steer" and m.get("id")
+    ]
+    max_injected_seq = max(
+        [int(ticket or 0), *(int(m.get("id") or 0) for m in unread if m.get("id"))]
+    )
+    session_has_history = bool(
+        claimed.get("tip_session_id")
+        or claimed.get("endpoint")
+        or claimed.get("stopped_ts")
+        or int(claimed.get("wake_count") or 0) > 1
+        or (st_pre is not None and str(st_pre.get("child_session") or "") == canon_sid)
+    )
+    lines = [f"Resuming @{role_name}:"]
+    if can_bind_step:
+        st_obj = _step_fetch(c, m_scope_id, int(step_id))
+        if st_obj:
+            if session_has_history:
+                pkt_obj = _json_loads(st_obj.get("work_packet_json"), {})
+                if reason != "reassigned":
+                    obj_txt = str(pkt_obj.get("objective") or pkt_obj.get("brief") or st_obj.get("name") or "").strip()
+                    lane_lbl = str(st_obj.get("lane_key") or st_obj.get("name") or step_id)
+                    if obj_txt and obj_txt not in (wakeup_text or ""):
+                        lines.append(f"Task #{step_id} (@{lane_lbl}): {_clip(obj_txt, 1200)}")
+                f_delta = str(pkt_obj.get("failure_delta") or pkt_obj.get("last_failure") or "").strip()
+                if f_delta and f_delta not in (wakeup_text or ""):
+                    lines.append(f"Prior feedback:\n{f_delta}")
+            else:
+                lines.append(compile_work_packet(c, m_scope_id, st_obj))
+    if claim_notes:
+        lines.append("Paths currently held by other teammates: " + "; ".join(claim_notes))
+    if wakeup_text:
+        lines.append(wakeup_text)
+    if unread:
+        extra: list[str] = []
+        tkt_int = int(ticket or 0)
+        has_wake_body = bool((wakeup_text or "").strip())
+        for m in unread[-20:]:
+            if tkt_int > 0 and has_wake_body and int(m.get("id") or 0) == tkt_int:
+                continue
+            sender = m.get("sender_name") or m.get("sender_session")
+            snippet = _clip(str(m.get("body") or ""), 2000)
+            att_notes: list[str] = []
+            atts = m.get("attachments")
+            if isinstance(atts, list):
+                for att in atts:
+                    if not isinstance(att, dict):
+                        continue
+                    akind = str(att.get("kind") or "file").lower()
+                    apath = str(att.get("path") or "")
+                    aname = str(att.get("name") or apath or "attachment")
+                    hint = "inspect with vision_analyze" if akind in ("image", "screenshot", "visual_diff") else "inspect with read_file"
+                    att_notes.append(f"[{akind}: {aname} ({apath}) — {hint}]" if apath else f"[{akind}: {aname}]")
+            att_suffix = (" " + " ".join(att_notes)) if att_notes else ""
+            extra.append(f"@{sender}: {snippet}{att_suffix}")
+        lines.append("Unread messages:\n" + "\n".join(extra))
+    full_wake_msg = "\n\n".join(lines)
+
+    p_agent = _resolve_live_parent_agent(ctx, root_id)
+    if _can_persistent_resume(p_agent, claimed, allow_stand_in):
+        ev_owner = _event_owner_for_scope(c, scope, m_scope_id)
+        dispatch = _submit_persistent_child_turn(
+            root_swarm_id=root_id,
+            scope_id=m_scope_id,
+            canon_sid=canon_sid,
+            subagent_id=str(claimed.get("subagent_id") or ""),
+            wakeup_text=full_wake_msg,
+            parent_agent=p_agent,
+            allow_stand_in=allow_stand_in,
+            ctx=ctx,
+            db_path=wake_db,
+            root_owner_session=ev_owner,
+        )
+        if dispatch.get("ok"):
+            _record_recent_wake(
+                m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+            )
+            _publish_lifecycle_event(
+                "lifecycle.wake",
+                root_id,
+                m_scope_id,
+                canon_sid,
+                {"role_name": role_name, "wake_count": int(claimed.get("wake_count") or 1), "reason": reason or "wake"},
+                root_owner_session=ev_owner,
+            )
+            if max_injected_seq > 0 or injected_steer_ids:
+                adv_fn = getattr(_bus, "roster_advance_wake_seq", None)
+                if callable(adv_fn):
+                    try:
+                        adv_fn(
+                            c,
+                            m_scope_id,
+                            canon_sid,
+                            max_injected_seq,
+                            steer_ids=injected_steer_ids or None,
+                        )
+                    except Exception as exc:
+                        logger.debug("roster_advance_wake_seq failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+        signal_board_event()
+        return {
+            "ok": bool(dispatch.get("ok")),
+            "woke": bool(dispatch.get("ok")),
+            "mode": "persistent_runner",
+            "scope_id": m_scope_id,
+            "child_session": canon_sid,
+            "wake_count": int(claimed.get("wake_count") or 1),
+            **dispatch,
+        }
+
+    subagent_id = str(claimed.get("subagent_id") or "")
+    if ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
+        try:
+            with _suppress_post_tool_call_hook(False):
+                ctx.dispatch_tool("delegate_task", {"action": "continue", "subagent_id": subagent_id, "message": full_wake_msg})
+            _record_recent_wake(
+                m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+            )
+            _publish_lifecycle_event(
+                "lifecycle.wake",
+                root_id,
+                m_scope_id,
+                canon_sid,
+                {"role_name": role_name, "wake_count": int(claimed.get("wake_count") or 1), "reason": reason or "wake"},
+            )
+            signal_board_event()
+            return {
+                "ok": True,
+                "woke": True,
+                "mode": "delegate_task.continue",
+                "scope_id": m_scope_id,
+                "child_session": canon_sid,
+                "wake_count": int(claimed.get("wake_count") or 1),
+            }
+        except Exception as exc:
+            logger.debug("delegate_task.continue wake failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+
+    _record_recent_wake(
+        m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
+    )
+    signal_board_event()
+    return {
+        "ok": True,
+        "woke": True,
+        "mode": "cas_only",
+        "scope_id": m_scope_id,
+        "child_session": canon_sid,
+        "wake_count": int(claimed.get("wake_count") or 1),
+    }
+
+
+def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> list[dict[str, Any]]:
+    """Replay durable pending_wake=1 flags on waiting members after gateway restart."""
+    if _SHUTTING_DOWN or not root_swarm_id:
+        return []
+    hydrate_aimd_state(conn)
+    rows = conn.execute(
+        "SELECT r.scope_id, r.child_session, r.role_name "
+        "FROM roster r JOIN scopes s ON r.scope_id = s.scope_id "
+        "WHERE s.root_swarm_id = ? AND s.state = 'open' AND s.closed_ts IS NULL "
+        "AND r.state IN ('waiting', 'standby', 'idle', 'sleeping') "
+        "AND COALESCE(r.pending_wake, 0) = 1 "
+        "ORDER BY r.last_seen_ts ASC",
+        (str(root_swarm_id),),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for r in rows:
+        sid = str(r["scope_id"])
+        cs = str(r["child_session"])
+        st_row = conn.execute(
+            "SELECT step_id, name FROM steps WHERE scope_id = ? AND child_session = ? "
+            "AND status IN ('pending', 'active', 'waiting') ORDER BY step_id DESC LIMIT 1",
+            (sid, cs),
+        ).fetchone()
+        unread = _bus.unread_mentions_for(conn, sid, cs, include_broadcast=False)
+        saved_pw = _kv_get(conn, sid, f"pending_wake:{cs}")
+        saved_text = str(saved_pw.get("wakeup_text") or "").strip() if isinstance(saved_pw, dict) else ""
+        saved_step_id = int(saved_pw.get("step_id") or 0) if isinstance(saved_pw, dict) else 0
+        saved_ticket = int(saved_pw.get("ticket") or 0) if isinstance(saved_pw, dict) else 0
+        st_id = int(st_row["step_id"]) if st_row is not None else saved_step_id
+        if not st_id and not unread and not saved_text:
+            with contextlib.suppress(Exception):
+                _db_write(
+                    conn,
+                    lambda _sid=sid, _cs=cs: conn.execute(
+                        "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                        (_sid, _cs),
+                    ),
+                )
+            _clear_pending_wake_payload(conn, sid, cs)
+            continue
+        if saved_text:
+            replay_text = saved_text
+        else:
+            parts = ["Resuming pending task after gateway restart."]
+            if st_row is not None:
+                parts.append(f"Task: {st_row['name'] or ''}")
+            replay_text = " ".join(parts)
+        wres = wake_teammate(
+            str(root_swarm_id),
+            sid,
+            cs,
+            replay_text,
+            ctx=ctx,
+            conn=conn,
+            reason="gateway_restart_replay",
+            step_id=st_id,
+            ticket=saved_ticket,
+            allow_stand_in=True,
+            bypass_breaker=True,
+        )
+        if isinstance(wres, dict) and wres.get("ok") and not wres.get("deferred_cooldown") and not wres.get("queued_durable"):
+            _clear_pending_wake_payload(conn, sid, cs)
+        results.append(
+            {
+                "scope_id": sid,
+                "child_session": cs,
+                "step_id": st_id,
+                "wakeup_text": replay_text,
+                "wake": wres,
+            }
+        )
+    return results
+
+
+def notify_owner_or_wake(
+    conn: Any,
+    root_swarm_id: str,
+    scope_id: str,
+    target_session: str,
+    message: str,
+    *,
+    ctx: Any = None,
+    audience: str = "",
+    ticket: int = 0,
+    board_seq: int = 0,
+    step_id: int = 0,
+    by_session: str = "",
+    allow_closed: bool = False,
+    bypass_dedup: bool = False,
+) -> dict[str, Any]:
+    """Wake target across the root_swarm_id tree (never silently dropping child-coord inject_message)."""
+    scope = (_bus.scope_get(conn, scope_id) or {}) if scope_id else {}
+    root_id = str(root_swarm_id or scope.get("root_swarm_id") or scope_id).strip()
+    root_scope = _bus.scope_get(conn, root_id) if root_id and root_id != scope_id else scope
+    if not allow_closed and (
+        scope.get("state") == "closed"
+        or scope.get("closed_ts")
+        or (root_scope and (root_scope.get("state") == "closed" or root_scope.get("closed_ts")))
+    ):
+        return {"ok": False, "woke": False, "skipped": "scope_closed"}
+
+    if audience == "human" or target_session == "human":
+        signal_board_event()
+        return {"ok": True, "woke": False, "audience": "human"}
+
+    ticket_int = int(ticket or 0)
+    bseq = int(board_seq or 0) or (_board_seq_for(conn, ticket_int) if ticket_int > 0 else 0)
+    if ticket_int > 0 and not bypass_dedup:
+        dedup_key = (root_id or scope_id, ticket_int)
+        now_ts = time.monotonic()
+        with _OWNER_NOTICE_LOCK:
+            if len(_RECENT_OWNER_NOTICES) > 512:
+                stale = [k for k, ts in _RECENT_OWNER_NOTICES.items() if now_ts - ts > 300.0]
+                for k in stale:
+                    _RECENT_OWNER_NOTICES.pop(k, None)
+            prev_ts = _RECENT_OWNER_NOTICES.get(dedup_key)
+            if prev_ts is not None and (now_ts - prev_ts) < 300.0:
+                return {"ok": True, "woke": False, "deduped": True, "ticket": ticket_int, "board_seq": bseq}
+            _RECENT_OWNER_NOTICES[dedup_key] = now_ts
+
+    resolved_target = str(target_session or "").strip()
+    if resolved_target.lstrip("@").lower() in ("owner", "primary"):
+        resolved_target = str((root_scope or {}).get("owner_session") or "")
+
+    # Unified coordinator/owner wake coalescing across hive_submit + subagent_stop
+    if not bypass_dedup and resolved_target and by_session and ticket_int <= 0 and conn is not None:
+        sender_step_sig: tuple[int, str, int] = (0, "", 0)
+        with contextlib.suppress(Exception):
+            s_row = conn.execute(
+                "SELECT step_id, status, attempt FROM steps WHERE scope_id = ? AND child_session = ? "
+                "ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
+                (scope_id, by_session),
+            ).fetchone()
+            if s_row is not None:
+                sender_step_sig = (int(s_row["step_id"] or 0), str(s_row["status"] or ""), int(s_row["attempt"] or 1))
+        if sender_step_sig != (0, "", 0):
+            c_key = (scope_id, resolved_target, by_session)
+            now_m = time.monotonic()
+            with _COORD_WAKE_LOCK:
+                if len(_RECENT_COORD_WAKES) > 512:
+                    for k_old in [
+                        k for k, v in _RECENT_COORD_WAKES.items()
+                        if now_m - float(v.get("ts") or 0.0) > COORD_WAKE_COALESCE_WINDOW_S * 4
+                    ]:
+                        _RECENT_COORD_WAKES.pop(k_old, None)
+                prev_cw = _RECENT_COORD_WAKES.get(c_key)
+                if (
+                    prev_cw is not None
+                    and (now_m - float(prev_cw.get("ts") or 0.0)) < COORD_WAKE_COALESCE_WINDOW_S
+                    and prev_cw.get("step_sig") == sender_step_sig
+                ):
+                    return {
+                        "ok": True,
+                        "woke": False,
+                        "coalesced": True,
+                        "reason": "coalesced_coordinator_wake",
+                        "scope_id": scope_id,
+                        "target": resolved_target,
+                        "board_seq": bseq,
+                    }
+                _RECENT_COORD_WAKES[c_key] = {"ts": now_m, "step_sig": sender_step_sig}
+
+    member = (
+        _bus.roster_find_in_tree(conn, root_id, resolved_target)
+        if root_id and resolved_target
+        else _bus.roster_find_by_session(conn, scope_id, resolved_target)
+    )
+    if member is not None:
+        return wake_teammate(
+            root_id,
+            str(member["scope_id"]),
+            str(member["child_session"]),
+            message,
+            ctx=ctx,
+            conn=conn,
+            by_session=by_session,
+            reason=audience or "notify",
+            ticket=ticket_int,
+            step_id=int(step_id or 0),
+            bypass_breaker=True,
+            reassign_step=False,
+        )
+
+    route_key = (
+        str(_json_loads((scope or {}).get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
+        or str(_json_loads((root_scope or {}).get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
+    )
+    root_owner = str((root_scope or {}).get("owner_session") or "")
+    dest = route_key or resolved_target or root_owner
+    if dest.lstrip("@").lower() in ("owner", "primary"):
+        dest = route_key or root_owner
+    is_final_closed = bool(
+        allow_closed
+        and (
+            scope.get("state") == "closed"
+            or scope.get("closed_ts")
+            or (root_scope and (root_scope.get("state") == "closed" or root_scope.get("closed_ts")))
+        )
+    )
+    if message.startswith(("[System note: swarm", "[swarm-notice ", "<!-- swarm ")):
+        notice_body = message
+        if is_final_closed and notice_body.startswith("[System note: swarm"):
+            hdr_end = notice_body.find("]")
+            if hdr_end != -1:
+                hdr = notice_body[:hdr_end]
+                extra_toks: list[str] = []
+                if ticket_int > 0 and "msg_id=" not in hdr and "id=" not in hdr:
+                    extra_toks.append(f"msg_id={ticket_int}")
+                if "final=" not in hdr:
+                    extra_toks.append("final=1")
+                if extra_toks:
+                    notice_body = hdr + " " + " ".join(extra_toks) + notice_body[hdr_end:]
+    else:
+        meta_parts = [f"scope={scope_id}"]
+        if ticket_int > 0:
+            meta_parts.append(f"msg_id={ticket_int}")
+        if is_final_closed:
+            meta_parts.append("final=1")
+        notice_body = f"[System note: swarm {' '.join(meta_parts)}]\n{message}".strip()
+    injected = False
+    if ctx is not None and hasattr(ctx, "inject_message") and dest:
+        with contextlib.suppress(Exception):
+            res_inj = ctx.inject_message(notice_body, session_key=dest)
+            injected = True if res_inj is None else bool(res_inj)
+    signal_board_event()
+    return {"ok": True, "woke": injected, "mode": "inject_message", "target": dest, "board_seq": bseq}

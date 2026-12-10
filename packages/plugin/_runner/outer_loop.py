@@ -1,0 +1,1013 @@
+"""Outer loop driver: on_step_completed, cyclic retries, freeze/escalate & rollups."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import json
+import os
+import time
+from typing import Any
+
+from .state import (
+    SCOPE_DIGEST_MAX_CHARS,
+    _bus,
+    _db_write,
+    _json_loads,
+    _mark_step_terminal,
+    _norm_path,
+    is_coordinator_role,
+    logger,
+    resolve_effective_write_policy,
+    resolve_role_profile,
+    signal_board_event,
+)
+from .work_packet import (
+    _clip,
+    _create_step,
+    _dep_step_ids,
+    _deps_satisfied_compat,
+    _load_depends_on_expr,
+    _release_holder_claims,
+    _step_fetch,
+    _steps_in_scope,
+    _update_step_packet,
+)
+from .worktrees_handback import collect_worktree_handback_files
+from .spawn import spawn_step
+from .wake_steer import notify_owner_or_wake, wake_teammate
+from .wait_member import wake_member
+
+
+def _has_verifier_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> bool:
+    rows = conn.execute(
+        "SELECT step_id, work_packet_json FROM steps WHERE scope_id = ? AND role_profile = 'verifier'",
+        (scope_id,),
+    ).fetchall()
+    for r in rows:
+        pkt = _json_loads(r["work_packet_json"], {})
+        if int(pkt.get("verify_of_step") or 0) == int(step_id) and int(pkt.get("verify_of_attempt") or 0) == int(attempt):
+            return True
+    return False
+
+
+def _latest_verdict_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM artifacts WHERE scope_id = ? AND step_id = ? AND attempt = ? AND type = 'verdict' ORDER BY id DESC LIMIT 1",
+        (scope_id, int(step_id), int(attempt)),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
+    deliverables = [s for s in steps if not is_coordinator_role(str(s.get("role_profile") or ""))]
+    pool = deliverables if deliverables else steps
+    done = sum(1 for s in pool if s.get("status") == "done")
+    skipped = [s.get("name") or s.get("step_id") for s in pool if s.get("status") == "skipped"]
+    total = len(pool)
+    failed = [s.get("name") or s.get("step_id") for s in pool if s.get("status") in ("failed", "blocked", "waiting")]
+    goal = _clip(str(_json_loads(scope.get("vision_anchor_json"), {}).get("goal") or ""), 600)
+    parts = [f"Completed {done}/{total} tasks" + (f" ({len(skipped)} skipped)." if skipped else ".")]
+    if goal:
+        parts.append(f"Goal: {goal}")
+    if failed:
+        parts.append(f"Needs attention: {', '.join(str(x) for x in failed[:12])}")
+    scope_id = str(scope.get("scope_id") or "")
+    if scope_id:
+        try:
+            verdict_rows = conn.execute(
+                "SELECT name, meta_json, body FROM artifacts WHERE scope_id = ? AND type = 'verdict' ORDER BY id DESC LIMIT 12",
+                (scope_id,),
+            ).fetchall()
+            if verdict_rows:
+                pass_n = sum(1 for r in verdict_rows if "PASS" in str(_json_loads(r["meta_json"], {}).get("verdict") or "").upper())
+                parts.append(f"Verifications recorded: {pass_n}/{len(verdict_rows)} passed.")
+            att_rows = conn.execute(
+                "SELECT name, type, uri, sha256 FROM artifacts WHERE scope_id = ? "
+                "AND type IN ('image', 'screenshot', 'visual_diff', 'file', 'diff', 'report', 'log') "
+                "ORDER BY id DESC LIMIT 24",
+                (scope_id,),
+            ).fetchall()
+            if att_rows:
+                seen_keys: set[str] = set()
+                labels: list[str] = []
+                for r in att_rows:
+                    raw_n = str(r["name"] or r["uri"] or r["type"] or "")
+                    clean_n = raw_n.split("#", 1)[0].strip() if "#" in raw_n else raw_n.strip()
+                    sha = str(r["sha256"] or "").strip().lower()
+                    stem = os.path.splitext(os.path.basename(clean_n))[0].lower()
+                    dedup_key = f"sha:{sha}:{stem}" if (sha and stem) else (f"name:{clean_n.lower()}" if clean_n else "")
+                    if dedup_key and dedup_key in seen_keys:
+                        continue
+                    if dedup_key:
+                        seen_keys.add(dedup_key)
+                    if clean_n:
+                        labels.append(clean_n)
+                    if len(labels) >= 12:
+                        break
+                if labels:
+                    parts.append("Shared deliverables: " + ", ".join(labels))
+        except Exception:
+            pass
+    return _clip(" ".join(parts), SCOPE_DIGEST_MAX_CHARS)
+
+
+def _notify_parent(ctx: Any, scope: dict, text: str) -> None:
+    route_key = str(_json_loads(scope.get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
+    target_key = route_key or str(scope.get("owner_session") or "")
+    if not text.startswith(("[System note:", "[swarm-notice ", "<!-- swarm ")):
+        scope_id = str(scope.get("scope_id") or "")
+        text = f"[System note: swarm scope={scope_id}]\n{text}".strip()
+    if ctx is not None and hasattr(ctx, "inject_message") and target_key:
+        with contextlib.suppress(Exception):
+            ctx.inject_message(text, session_key=target_key)
+
+
+def _has_delta_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM artifacts WHERE scope_id = ? AND step_id = ? AND attempt = ? AND type = 'delta' LIMIT 1",
+        (scope_id, int(step_id), int(attempt)),
+    ).fetchone()
+    return row is not None
+
+
+def _has_open_escalation(step: dict) -> bool:
+    esc = _json_loads(step.get("escalation_json"), {})
+    return isinstance(esc, dict) and esc.get("state") == "open"
+
+
+def _crashed_verifier_count(conn: Any, scope_id: str, target_step_id: int, target_attempt: int) -> int:
+    rows = conn.execute(
+        "SELECT work_packet_json FROM steps WHERE scope_id = ? AND role_profile = 'verifier' AND status = 'skipped'",
+        (scope_id,),
+    ).fetchall()
+    count = 0
+    for r in rows:
+        pkt = _json_loads(r["work_packet_json"], {})
+        tid = int(pkt.get("verify_of_step") or pkt.get("target_step_id") or 0)
+        tatt = int(pkt.get("verify_of_attempt") or 1)
+        if tid == int(target_step_id) and tatt == int(target_attempt):
+            count += 1
+    return count
+
+
+def _escalate_freeze(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    step_id: int,
+    attempt: int,
+    max_attempts: int,
+    reason: str,
+    retry_res: dict,
+) -> dict:
+    scope_id = str(scope["scope_id"])
+    root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
+    parent_scope_id = scope.get("parent_scope_id")
+    st_row = _step_fetch(conn, scope_id, step_id) or {}
+    step_label = str(st_row.get("lane_key") or st_row.get("name") or f"task-{step_id}")
+    freeze_msg = (
+        f"@{step_label} froze after {attempt}/{max_attempts} attempts: {_clip(reason, 1000)}"
+    )
+    if parent_scope_id:
+        p_sid = str(parent_scope_id)
+        parent_scope = _bus.scope_get(conn, p_sid)
+        coord_parent = conn.execute(
+            "SELECT child_session FROM roster WHERE scope_id = ? "
+            "AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+            "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
+            (p_sid,),
+        ).fetchone()
+        parent_target = str(coord_parent["child_session"]) if coord_parent is not None else str((parent_scope or {}).get("owner_session") or "")
+        _bus.post_msg(
+            conn,
+            p_sid,
+            sender_session=scope.get("owner_session") or scope_id,
+            sender_name=scope_id,
+            kind="need_decision",
+            body=freeze_msg,
+            to_session=parent_target or None,
+            audience="coordinator",
+        )
+        if parent_target:
+            notify_owner_or_wake(
+                conn,
+                root_swarm_id,
+                p_sid,
+                parent_target,
+                freeze_msg,
+                ctx=ctx,
+                audience="coordinator",
+                by_session=str(scope.get("owner_session") or scope_id),
+            )
+    owner_sid = str(scope.get("owner_session") or "")
+    aud = "primary" if not parent_scope_id else "coordinator"
+    notify_owner_or_wake(
+        conn,
+        root_swarm_id,
+        scope_id,
+        owner_sid,
+        freeze_msg,
+        ctx=ctx,
+        audience=aud,
+        by_session=f"step:{step_id}",
+    )
+    return {
+        "ok": True,
+        "action": "frozen_escalated",
+        "scope_id": scope_id,
+        "step_id": int(step_id),
+        "retry": retry_res,
+    }
+
+
+def _retire_member_preserving_waiting(conn: Any, scope_id: str, child_session: str, summary: str = "") -> None:
+    """Retire a prior attempt's member without marking waiting steps as failed."""
+    if not child_session:
+        return
+    retire_fn = getattr(_bus, "roster_retire", None)
+    if callable(retire_fn):
+        try:
+            sig = inspect.signature(retire_fn)
+            kw: dict[str, Any] = {}
+            if "fail_waiting" in sig.parameters:
+                kw["fail_waiting"] = False
+            if "summary" in sig.parameters:
+                kw["summary"] = summary
+            elif "reason" in sig.parameters:
+                kw["reason"] = summary
+            retire_fn(conn, scope_id, child_session, **kw)
+            return
+        except Exception as exc:
+            logger.debug("bus.roster_retire fallback: %s", exc)
+    now = time.time()
+    def _do_retire_fb() -> None:
+        conn.execute(
+            "UPDATE roster SET state = 'retired', stopped_ts = COALESCE(stopped_ts, ?), last_seen_ts = ? "
+            "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+            (now, now, scope_id, child_session),
+        )
+        conn.execute(
+            "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+            (scope_id, child_session),
+        )
+    _db_write(conn, _do_retire_fb)
+
+
+def _scope_needs_refinery(conn: Any, scope_id: str) -> bool:
+    """Only run refinery if >=2 mutators used worktrees or edited overlapping files."""
+    if (
+        conn.execute(
+            "SELECT 1 FROM roster WHERE scope_id = ? AND trim(worktree_path) != '' LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        is not None
+    ):
+        return True
+    rows = conn.execute(
+        "SELECT a.step_id, a.meta_json, s.role_profile FROM artifacts a JOIN steps s "
+        "ON a.scope_id = s.scope_id AND a.step_id = s.step_id "
+        "WHERE a.scope_id = ? AND a.type = 'delta'",
+        (scope_id,),
+    ).fetchall()
+    seen_files: dict[str, int] = {}
+    for r in rows:
+        prof = resolve_role_profile(str(r["role_profile"] or ""))
+        if not prof.needs_refinery:
+            continue
+        sid = int(r["step_id"] or 0)
+        meta = _json_loads(r["meta_json"], {})
+        for fp in meta.get("files_changed") or []:
+            norm = _norm_path(str(fp))
+            if not norm:
+                continue
+            prev = seen_files.get(norm)
+            if prev is not None and prev != sid:
+                return True
+            seen_files[norm] = sid
+    return False
+
+
+def _retry_or_freeze_coder(
+    ctx: Any,
+    conn: Any,
+    scope: dict,
+    target_step_id: int,
+    reason: str,
+    *,
+    failure_delta: str,
+    attempt_hint: int = 1,
+) -> dict:
+    scope_id = str(scope["scope_id"])
+    root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
+    cur_step = _step_fetch(conn, scope_id, target_step_id)
+    prev_holder = str((cur_step or {}).get("child_session") or "").strip()
+    prev_member = _bus.member_row(conn, scope_id, prev_holder) if prev_holder else None
+    retry_res = _bus.step_retry_or_freeze(conn, scope_id, target_step_id, reason)
+    frozen = bool(
+        retry_res.get("action") == "freeze"
+        or retry_res.get("frozen")
+        or retry_res.get("escalated")
+        or retry_res.get("status") == "waiting"
+    )
+    if not frozen:
+        _release_holder_claims(conn, scope_id, f"step:{int(target_step_id)}")
+        _update_step_packet(conn, scope_id, int(target_step_id), {"failure_delta": failure_delta})
+        # Prefer waking the SAME persistent teammate in-place with failure_delta when resumable
+        is_resumable = bool(
+            prev_member is not None
+            and str(prev_member.get("state") or "") != "retired"
+            and int(prev_member.get("ephemeral") or 0) == 0
+            and (prev_member.get("subagent_id") or prev_member.get("goal") or prev_member.get("endpoint"))
+        )
+        if is_resumable:
+            wres = wake_teammate(
+                root_swarm_id,
+                scope_id,
+                prev_holder,
+                f"[Retry Attempt {int(retry_res.get('attempt') or 2)}] {failure_delta}",
+                ctx=ctx,
+                conn=conn,
+                by_session=str(scope.get("owner_session") or ""),
+                reason="retry",
+                step_id=int(target_step_id),
+                bypass_breaker=True,
+            )
+            if wres.get("ok"):
+                return {
+                    "ok": True,
+                    "action": "retried_coder",
+                    "scope_id": scope_id,
+                    "step_id": int(target_step_id),
+                    "retry": retry_res,
+                    "wake": wres,
+                }
+        if prev_holder:
+            _release_holder_claims(conn, scope_id, prev_holder)
+            if prev_member and str(prev_member.get("state") or "") != "retired":
+                _retire_member_preserving_waiting(conn, scope_id, prev_holder, summary="retired before retry")
+        clear_fn = getattr(_bus, "step_clear_assignee", None)
+        if callable(clear_fn):
+            clear_fn(conn, scope_id, int(target_step_id))
+        else:
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
+                    (scope_id, int(target_step_id)),
+                ),
+            )
+        spawn_res = spawn_step(ctx, conn, scope_id, int(target_step_id))
+        return {
+            "ok": True,
+            "action": "retried_coder",
+            "scope_id": scope_id,
+            "step_id": int(target_step_id),
+            "retry": retry_res,
+            "spawn": spawn_res,
+        }
+    max_attempts = int(retry_res.get("max_attempts") or 2)
+    att = int(retry_res.get("attempt") or attempt_hint)
+    return _escalate_freeze(ctx, conn, scope, target_step_id, att, max_attempts, reason, retry_res)
+
+
+def wake_fact_subscribers(
+    ctx: Any,
+    conn: Any,
+    scope_id: str,
+    fact_key: str,
+    fact_value: Any = None,
+) -> list[int]:
+    """Auto-wake dormant/waiting steps subscribed to `fact_key` via bus.matching_fact_subscribers."""
+    sub_fn = getattr(_bus, "matching_fact_subscribers", None)
+    if not callable(sub_fn) or conn is None or not scope_id or not fact_key:
+        return []
+    try:
+        matches = sub_fn(conn, scope_id, fact_key) or []
+    except Exception as exc:
+        logger.debug("matching_fact_subscribers failed (%s / %s): %s", scope_id, fact_key, exc)
+        return []
+    if not matches:
+        return []
+    sc = _bus.scope_get(conn, scope_id) or {}
+    root_id = str(sc.get("root_swarm_id") or scope_id)
+    woken_ids: list[int] = []
+    val_preview = _clip(
+        fact_value if isinstance(fact_value, str) else json.dumps(fact_value, ensure_ascii=False),
+        240,
+    )
+    for st in matches:
+        st_id = int(st.get("step_id") or 0)
+        if st_id <= 0:
+            continue
+        cs = str(st.get("child_session") or "").strip()
+        if cs:
+            wres = wake_teammate(
+                root_id,
+                scope_id,
+                cs,
+                f"Subscribed fact updated: {fact_key} = {val_preview}",
+                ctx=ctx,
+                conn=conn,
+                by_session="fact_trigger",
+                reason="fact_triggered",
+                step_id=st_id,
+                bypass_breaker=True,
+            )
+            if isinstance(wres, dict) and wres.get("ok"):
+                woken_ids.append(st_id)
+        else:
+            sp_res = spawn_step(ctx, conn, scope_id, st_id)
+            if isinstance(sp_res, dict) and sp_res.get("ok"):
+                woken_ids.append(st_id)
+    return woken_ids
+
+
+def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
+    """Deterministic Python outer loop driven by subagent_stop / hive_submit."""
+    scope = _bus.scope_get(conn, scope_id)
+    if not scope:
+        return {"ok": False, "error": f"scope {scope_id!r} not found"}
+    if scope.get("state") in ("closed", "closing") or scope.get("closed_ts"):
+        return {"ok": True, "action": "noop", "reason": "scope_closed"}
+
+    step = _step_fetch(conn, scope_id, step_id)
+    if not step:
+        return {"ok": False, "error": f"step {step_id} not found"}
+
+    tier = str(scope.get("tier") or "B").upper()
+    role = str(step.get("role_profile") or "coder")
+    status = str(step.get("status") or "")
+    attempt = max(1, int(step.get("attempt") or 1))
+    packet = _json_loads(step.get("work_packet_json"), {})
+    step_prof = resolve_role_profile(role)
+    eff_step = resolve_effective_write_policy(
+        step_prof,
+        allowed_paths=packet.get("allowed_paths"),
+        read_only=packet.get("read_only"),
+    )
+
+    # Harvest worktree deliverables across ALL outcomes (done, failed, blocked, waiting, skipped, cancelled)
+    if status in ("done", "failed", "blocked", "waiting", "skipped", "cancelled"):
+        wt_p = str(packet.get("worktree_path") or "").strip()
+        if not wt_p and step.get("child_session"):
+            m_wt = _bus.member_row(conn, scope_id, str(step["child_session"]))
+            wt_p = str((m_wt or {}).get("worktree_path") or "").strip()
+        if wt_p and os.path.isdir(wt_p):
+            lp_sc = _json_loads(scope.get("loop_spec_json"), {})
+            proj_hb = str(
+                packet.get("project_root")
+                or (lp_sc.get("project_root") or lp_sc.get("cwd") or "" if isinstance(lp_sc, dict) else "")
+                or ""
+            ).strip()
+            lane_hb = str(step.get("lane_key") or step.get("name") or f"step-{step_id}")
+            with contextlib.suppress(Exception):
+                collect_worktree_handback_files(
+                    conn,
+                    scope_id,
+                    int(step_id),
+                    lane_hb,
+                    wt_p,
+                    float(step.get("started_ts") or 0.0),
+                    project_root=proj_hb,
+                    base_sha=str(packet.get("base_sha") or ""),
+                )
+
+    # 0. Zero-token declarative cyclic edge router
+    edge_fn = getattr(_bus, "evaluate_step_edges", None)
+    if callable(edge_fn) and status in ("done", "failed", "blocked", "waiting"):
+        tr: dict[str, Any] | None = None
+        with contextlib.suppress(Exception):
+            tr = edge_fn(conn, scope_id, int(step_id), status, metric_value=packet.get("metric_value"))
+        if isinstance(tr, dict) and tr.get("matched", True):
+            tr_act = str(tr.get("action") or "").strip().lower()
+            if tr_act == "warm_reassign":
+                raw_tgt = str(tr.get("target_member") or tr.get("target") or "").strip()
+                if not raw_tgt or raw_tgt.lower() == "self":
+                    tgt_member = str(step.get("lane_key") or step.get("name") or "").strip()
+                else:
+                    tgt_member = raw_tgt.lstrip("@").strip()
+                brief_txt = str(tr.get("brief") or packet.get("objective") or f"Cyclic edge transition from step #{step_id}").strip()
+                reassign_fn = getattr(_bus, "step_reassign_warm", None)
+                if tgt_member and callable(reassign_fn):
+                    r_res = reassign_fn(conn, scope_id, tgt_member, brief_txt, role_profile=str(tr.get("role_profile") or ""))
+                    if isinstance(r_res, dict) and r_res.get("ok"):
+                        new_sid = int(r_res["step_id"])
+                        cs = str(r_res["child_session"])
+                        _db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE roster SET state = 'waiting' WHERE scope_id = ? AND child_session = ? AND state = 'active'",
+                                (scope_id, cs),
+                            ),
+                        )
+                        wake_teammate(
+                            str(scope.get("root_swarm_id") or scope_id),
+                            scope_id,
+                            cs,
+                            f"Cyclic edge #{step_id} -> #{new_sid}: {brief_txt}",
+                            ctx=ctx,
+                            conn=conn,
+                            by_session="cyclic_edge",
+                            reason="reassigned",
+                            step_id=new_sid,
+                            bypass_breaker=True,
+                        )
+                        return {
+                            "ok": True,
+                            "action": "cyclic_edge_reassigned",
+                            "scope_id": scope_id,
+                            "from_step_id": int(step_id),
+                            "step_id": new_sid,
+                            "target_member": tgt_member,
+                        }
+            elif tr_act == "trigger_step":
+                tgt_sid = 0
+                raw_step_ref = tr.get("target_step_id")
+                if raw_step_ref in (None, "", 0, "0"):
+                    raw_step_ref = tr.get("target")
+                if isinstance(raw_step_ref, int):
+                    tgt_sid = raw_step_ref
+                elif raw_step_ref is not None:
+                    s_ref = str(raw_step_ref).strip().lstrip("#")
+                    if s_ref.lower().startswith("step:"):
+                        s_ref = s_ref[5:].strip()
+                    if s_ref.isdigit():
+                        tgt_sid = int(s_ref)
+                    elif s_ref:
+                        clean_lbl = s_ref.lstrip("@").strip()
+                        row_t = conn.execute(
+                            "SELECT step_id FROM steps WHERE scope_id = ? "
+                            "AND (LOWER(lane_key) = LOWER(?) OR LOWER(name) = LOWER(?)) "
+                            "ORDER BY (status = 'pending') DESC, step_id DESC LIMIT 1",
+                            (scope_id, clean_lbl, clean_lbl),
+                        ).fetchone()
+                        if row_t is not None:
+                            tgt_sid = int(row_t["step_id"] or 0)
+                if tgt_sid > 0:
+                    sp_res = spawn_step(ctx, conn, scope_id, tgt_sid)
+                    return {
+                        "ok": True,
+                        "action": "cyclic_edge_triggered",
+                        "scope_id": scope_id,
+                        "from_step_id": int(step_id),
+                        "target_step_id": tgt_sid,
+                        "spawn": sp_res,
+                    }
+            elif tr_act == "escalate_coordinator":
+                coord_r = conn.execute(
+                    "SELECT child_session FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+                    "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
+                    (scope_id,),
+                ).fetchone()
+                esc_tgt = str(coord_r["child_session"]) if coord_r is not None else str(scope.get("owner_session") or "")
+                if esc_tgt:
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        esc_tgt,
+                        str(tr.get("reason") or f"Cyclic edge loop limit reached on step #{step_id}"),
+                        ctx=ctx,
+                        audience="coordinator" if coord_r is not None else "primary",
+                        step_id=int(step_id),
+                    )
+                    return {"ok": True, "action": "cyclic_edge_escalated", "scope_id": scope_id, "step_id": int(step_id)}
+
+    # 1a. Crashed non-coordinator worker (writer or non-writer) -> retry in-place or 2-Fail Freeze
+    if not is_coordinator_role(role) and not step_prof.can_judge and status == "failed":
+        crash_reason = "refinery_crashed" if step_prof.name == "refinery" else "worker_crashed"
+        return _retry_or_freeze_coder(
+            ctx,
+            conn,
+            scope,
+            int(step_id),
+            crash_reason,
+            failure_delta=f"Previous {role} crashed or exited with failure without submitting ({crash_reason}).",
+            attempt_hint=attempt,
+        )
+
+    # 1b. Opt-in requires_verdict=1 writer -> reuse persistent @verifier or spawn once
+    if (
+        eff_step.can_write
+        and not is_coordinator_role(role)
+        and not step_prof.can_judge
+        and step_prof.name != "refinery"
+        and int(step.get("requires_verdict") or 0) == 1
+        and status in ("done", "waiting")
+        and tier in ("B", "C")
+        and _has_delta_for(conn, scope_id, step_id, attempt)
+        and not _has_open_escalation(step)
+    ):
+        if not _has_verifier_for(conn, scope_id, step_id, attempt):
+            coder_sid = str(step.get("child_session") or "")
+            existing_v = conn.execute(
+                "SELECT child_session, role_name FROM roster WHERE scope_id = ? AND role_profile = 'verifier' "
+                "AND state != 'retired' AND child_session != ? AND child_session != ? "
+                "ORDER BY started_ts ASC LIMIT 1",
+                (scope_id, coder_sid, str(scope.get("owner_session") or "")),
+            ).fetchone()
+            v_step_id = _create_step(
+                conn,
+                scope_id,
+                name=str(existing_v["role_name"]) if existing_v and existing_v["role_name"] else f"verify-{step.get('lane_key') or step_id}",
+                role_profile="verifier",
+                objective=(
+                    f"Independently verify step {step_id} ({step.get('lane_key') or step.get('name')}) "
+                    f"attempt {attempt}. Run acceptance checks and submit PASS or FAIL verdict."
+                ),
+                acceptance_cmd=str(step.get("evidence_cmd") or packet.get("acceptance_cmd") or ""),
+                lane_key=str(existing_v["role_name"]) if existing_v and existing_v["role_name"] else f"verify-{step_id}-a{attempt}",
+                extra_packet={
+                    "verify_of_step": int(step_id),
+                    "target_step_id": int(step_id),
+                    "verify_of_attempt": int(attempt),
+                    "coder_session": coder_sid,
+                },
+            )
+            spawn_res = spawn_step(ctx, conn, scope_id, v_step_id)
+            return {
+                "ok": True,
+                "action": "spawned_verifier",
+                "scope_id": scope_id,
+                "verified_step_id": int(step_id),
+                "verifier_step_id": v_step_id,
+                "spawn": spawn_res,
+            }
+
+    # 2. Verifier/auditor completed or crashed -> handle crash replacement, PASS, or FAIL (retry / 2-Fail Freeze)
+    if step_prof.can_judge:
+        target_step_id = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
+        target_attempt = int(packet.get("verify_of_attempt") or 1)
+        if not target_step_id and status != "failed":
+            cs_judge = str(step.get("child_session") or "").strip()
+            if cs_judge:
+                v_row = conn.execute(
+                    "SELECT step_id, attempt FROM artifacts WHERE scope_id = ? AND type = 'verdict' "
+                    "AND producer_session = ? AND step_id > 0 AND step_id != ? ORDER BY id DESC LIMIT 1",
+                    (scope_id, cs_judge, int(step_id)),
+                ).fetchone()
+                if v_row is not None:
+                    target_step_id = int(v_row["step_id"] or 0)
+                    target_attempt = max(1, int(v_row["attempt"] or 1))
+        if status == "failed":
+            if target_step_id:
+                _mark_step_terminal(conn, scope_id, int(step_id), "skipped")
+                target_step = _step_fetch(conn, scope_id, target_step_id)
+                max_v_attempts = max(1, int((target_step or {}).get("max_attempts") or 2))
+                crashed_count = _crashed_verifier_count(conn, scope_id, target_step_id, target_attempt)
+                if crashed_count < max_v_attempts:
+                    t_pkt = _json_loads((target_step or {}).get("work_packet_json"), {})
+                    v_step_id = _create_step(
+                        conn,
+                        scope_id,
+                        name=f"verify-{(target_step or {}).get('lane_key') or target_step_id}",
+                        role_profile="verifier",
+                        objective=(
+                            f"Independently verify step {target_step_id} ({(target_step or {}).get('lane_key') or target_step_id}) "
+                            f"attempt {target_attempt} (replacement after verifier crash). Run acceptance checks and submit PASS or FAIL."
+                        ),
+                        acceptance_cmd=str((target_step or {}).get("evidence_cmd") or t_pkt.get("acceptance_cmd") or ""),
+                        lane_key=f"verify-{target_step_id}-a{target_attempt}-r{crashed_count + 1}",
+                        extra_packet={
+                            "verify_of_step": target_step_id,
+                            "target_step_id": target_step_id,
+                            "verify_of_attempt": target_attempt,
+                            "coder_session": (target_step or {}).get("child_session") or "",
+                        },
+                    )
+                    spawn_res = spawn_step(ctx, conn, scope_id, v_step_id)
+                    return {
+                        "ok": True,
+                        "action": "replaced_crashed_verifier",
+                        "scope_id": scope_id,
+                        "verified_step_id": target_step_id,
+                        "verifier_step_id": v_step_id,
+                        "spawn": spawn_res,
+                    }
+                return _retry_or_freeze_coder(
+                    ctx,
+                    conn,
+                    scope,
+                    target_step_id,
+                    "verifier_crashed",
+                    failure_delta="Verification crashed repeatedly (verifier_crashed); re-verify/re-submit.",
+                    attempt_hint=target_attempt,
+                )
+            return _retry_or_freeze_coder(
+                ctx,
+                conn,
+                scope,
+                int(step_id),
+                f"{role}_crashed",
+                failure_delta=f"Previous {role} crashed or exited with failure without submitting ({role}_crashed).",
+                attempt_hint=attempt,
+            )
+        elif target_step_id:
+            verdict_art = _latest_verdict_for(conn, scope_id, target_step_id, target_attempt)
+            verdict_val = ""
+            reason = ""
+            if verdict_art:
+                meta = _json_loads(verdict_art.get("meta_json"), {})
+                verdict_val = str(meta.get("verdict") or verdict_art.get("name") or "").upper()
+                reason = str(verdict_art.get("body") or "")
+            if "FAIL" in verdict_val:
+                return _retry_or_freeze_coder(
+                    ctx,
+                    conn,
+                    scope,
+                    target_step_id,
+                    reason or "verifier failed",
+                    failure_delta=reason or "Previous verifier attempt failed.",
+                    attempt_hint=target_attempt,
+                )
+
+    # 2a-race. Read-only race_group winner cancels sibling racers cleanly
+    rg_name = str(step.get("race_group") or packet.get("race_group") or "").strip()
+    if rg_name and not eff_step.can_write and status in ("done", "skipped"):
+        sib_fn = getattr(_bus, "step_siblings_in_race_group", None)
+        if callable(sib_fn):
+            try:
+                siblings = sib_fn(conn, scope_id, rg_name, exclude_step_id=int(step_id))
+            except Exception:
+                siblings = []
+            winner_name = str(step.get("lane_key") or step.get("name") or f"step-{step_id}")
+            for sib in siblings:
+                st_s = str(sib.get("status") or "").lower()
+                if st_s in ("done", "skipped", "failed", "blocked"):
+                    continue
+                sib_cs = str(sib.get("child_session") or "").strip()
+                sib_id = int(sib.get("step_id") or 0)
+                if sib_cs:
+                    with contextlib.suppress(Exception):
+                        wake_member(
+                            ctx,
+                            conn,
+                            scope_id,
+                            sib_cs,
+                            "cancel",
+                            message=f"@{winner_name} finished first for race group '{rg_name}'.",
+                            by_session=str(step.get("child_session") or ""),
+                        )
+                if sib_id:
+                    _mark_step_terminal(conn, scope_id, sib_id, "skipped")
+
+    # 2b. Unblock any pending queued steps whose dependencies are now satisfied (including on_fail),
+    # and cascade terminal failed/cancelled upstream dependencies so impossible pending steps never strand.
+    if status in ("done", "skipped", "failed", "blocked", "cancelled") and scope.get("state") == "open" and not scope.get("closed_ts"):
+        pending_steps = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? AND status = 'pending' "
+            "AND (child_session IS NULL OR child_session = '') ORDER BY step_id ASC",
+            (scope_id,),
+        ).fetchall()
+        if pending_steps:
+            all_st_rows = conn.execute(
+                "SELECT step_id, status FROM steps WHERE scope_id = ?",
+                (scope_id,),
+            ).fetchall()
+            st_by_id = {int(r["step_id"]): str(r["status"] or "").lower() for r in all_st_rows}
+            optimistic_nonfailed = {
+                k: (v if v in ("failed", "cancelled") else "done")
+                for k, v in st_by_id.items()
+            }
+            failed_ids = {k for k, v in st_by_id.items() if v in ("failed", "cancelled")}
+            ready_names: list[str] = []
+            for ps_row in pending_steps:
+                ps = dict(ps_row)
+                ps_deps = _load_depends_on_expr(ps.get("depends_on_json"))
+                dep_ids = _dep_step_ids(ps_deps)
+                ps_pkt = _json_loads(ps.get("work_packet_json"), {})
+                if not dep_ids:
+                    if ps_pkt.get("auto_spawn_on_ready") and ctx is not None:
+                        sp_res = spawn_step(ctx, conn, scope_id, int(ps["step_id"]))
+                        if isinstance(sp_res, dict) and sp_res.get("launched"):
+                            continue
+                        ps_name = str(ps.get("lane_key") or ps.get("name") or ps["step_id"])
+                        ready_names.append(f"@{ps_name}")
+                    continue
+                if failed_ids and (set(dep_ids) & failed_ids) and not _deps_satisfied_compat(ps, optimistic_nonfailed):
+                    _update_step_packet(conn, scope_id, int(ps["step_id"]), {"upstream_failed": int(step_id)})
+                    _mark_step_terminal(conn, scope_id, int(ps["step_id"]), "skipped")
+                    continue
+                if _deps_satisfied_compat(ps, st_by_id):
+                    if ps_pkt.get("auto_spawn_on_ready"):
+                        if ctx is not None:
+                            sp_res = spawn_step(ctx, conn, scope_id, int(ps["step_id"]))
+                            if isinstance(sp_res, dict) and sp_res.get("launched"):
+                                continue
+                        ps_name = str(ps.get("lane_key") or ps.get("name") or ps["step_id"])
+                        ready_names.append(f"@{ps_name}")
+            if ready_names:
+                coord_r = conn.execute(
+                    "SELECT role_name, child_session FROM roster "
+                    "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+                    "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
+                    (scope_id,),
+                ).fetchone()
+                wake_target = str(coord_r["child_session"]) if coord_r is not None else str(scope.get("owner_session") or "")
+                wake_label = str(coord_r["role_name"] or "coordinator") if coord_r is not None else ("coordinator" if scope.get("parent_scope_id") else "primary")
+                if wake_target and wake_target != str(step.get("child_session") or ""):
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        wake_target,
+                        f"@{wake_label} Prerequisites completed; {', '.join(ready_names)} is now ready to start.",
+                        ctx=ctx,
+                        audience="coordinator" if (coord_r is not None or scope.get("parent_scope_id")) else "primary",
+                        by_session=str(step.get("child_session") or ""),
+                    )
+
+    # 3. Check if all steps in scope are terminal (done/skipped) using atomic CAS helpers
+    steps = _steps_in_scope(conn, scope_id)
+    open_steps = [s for s in steps if s.get("status") not in ("done", "skipped")]
+    if open_steps and steps and scope.get("state") == "open" and not scope.get("closed_ts"):
+        worker_steps = [
+            s for s in steps if not is_coordinator_role(s.get("role_profile"))
+        ]
+        st_lookup = {int(s["step_id"]): str(s.get("status") or "").lower() for s in steps}
+        optimistic_lookup = {
+            k: ("done" if v in ("pending", "active", "waiting") else v)
+            for k, v in st_lookup.items()
+        }
+        no_live_workers = not any(
+            str(s.get("status") or "").lower() in ("active", "waiting")
+            for s in worker_steps
+        )
+        all_pending_blocked = all(
+            not _deps_satisfied_compat(s, st_lookup)
+            and not _deps_satisfied_compat(s, optimistic_lookup)
+            for s in worker_steps
+            if str(s.get("status") or "").lower() == "pending" and not s.get("child_session")
+        )
+        if worker_steps and no_live_workers and (
+            all(str(s.get("status") or "").lower() in ("done", "skipped", "failed", "blocked") for s in worker_steps)
+            or (all_pending_blocked and any(str(s.get("status") or "").lower() in ("failed", "blocked") for s in worker_steps))
+        ):
+            blockers: list[str] = []
+            gate_fn = getattr(_bus, "gate_eval", None)
+            for ws_item in worker_steps:
+                ws_pkt = _json_loads(ws_item.get("work_packet_json"), {})
+                if ws_pkt.get("superseded_by"):
+                    continue
+                ws_st = str(ws_item.get("status") or "").lower()
+                ws_lbl = str(ws_item.get("lane_key") or ws_item.get("name") or ws_item.get("step_id"))
+                if ws_st in ("failed", "blocked"):
+                    blockers.append(f"{ws_lbl} ({ws_st})")
+                elif ws_st == "done" and callable(gate_fn):
+                    with contextlib.suppress(Exception):
+                        gev = gate_fn(conn, scope_id, int(ws_item["step_id"])) or {}
+                        if not gev.get("ok"):
+                            blockers.append(f"{ws_lbl} (unverified)")
+            coord_row = conn.execute(
+                "SELECT role_name, child_session, state FROM roster "
+                "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+                "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            if coord_row is not None and str(coord_row["state"] or "").lower() in ("waiting", "standby", "idle", "sleeping"):
+                coord_cs = str(coord_row["child_session"] or "")
+                if coord_cs and coord_cs != str(step.get("child_session") or ""):
+                    cname = str(coord_row["role_name"] or "coordinator")
+                    msg_c = (
+                        f"@{cname} Teammates paused cleanly, but these tasks block closing: {', '.join(blockers[:8])}. "
+                        "Retry/verify them, supersede them, or force shutdown via hive_scope(action='close', force=True) / hive_scope(action='cancel')."
+                        if blockers
+                        else f"@{cname} All teammate tasks have finished. Review or verify the results, retire finished teammates, and submit your final summary to @primary."
+                    )
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        coord_cs,
+                        msg_c,
+                        ctx=ctx,
+                        audience="coordinator",
+                        by_session=str(step.get("child_session") or ""),
+                    )
+            elif coord_row is None:
+                owner_cs = str(scope.get("owner_session") or "")
+                if owner_cs and owner_cs != str(step.get("child_session") or ""):
+                    is_root = not scope.get("parent_scope_id")
+                    olabel = "primary" if is_root else "coordinator"
+                    msg_o = (
+                        f"@{olabel} Teammates are idle, but these tasks still block clean close: {', '.join(blockers[:8])}. "
+                        "Retry them with hive_spawn, close anyway with hive_scope(action='close', force=True, summary=...), or stop via hive_scope(action='cancel')."
+                        if blockers
+                        else f"@{olabel} All teammate tasks have finished. Review the deliverables and close the swarm when ready."
+                    )
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        owner_cs,
+                        msg_o,
+                        ctx=ctx,
+                        audience=olabel,
+                        by_session=str(step.get("child_session") or ""),
+                    )
+    if not open_steps and steps:
+        if tier in ("B", "C") and _scope_needs_refinery(conn, scope_id):
+            claim_ref_fn = getattr(_bus, "scope_claim_refinery", None)
+            if callable(claim_ref_fn):
+                coder_cmds = [
+                    str(s.get("evidence_cmd") or "").strip()
+                    for s in steps
+                    if resolve_role_profile(str(s.get("role_profile") or "")).needs_refinery
+                    and str(s.get("evidence_cmd") or "").strip()
+                ]
+                ref_cmd = " && ".join(dict.fromkeys(coder_cmds)) if coder_cmds else ""
+                ref_kwargs: dict[str, Any] = {
+                    "work_packet": {
+                        "objective": f"Integrate verified changes for scope {scope_id} and run final suite.",
+                        "acceptance_cmd": ref_cmd,
+                        "lane_key": "refinery",
+                    },
+                }
+                sig = inspect.signature(claim_ref_fn)
+                if "require_multi_mutator" in sig.parameters:
+                    ref_kwargs["require_multi_mutator"] = True
+                ref_id = claim_ref_fn(conn, scope_id, **ref_kwargs)
+                if ref_id and ref_cmd:
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET evidence_cmd = ? WHERE scope_id = ? AND step_id = ?",
+                            (ref_cmd, scope_id, int(ref_id)),
+                        ),
+                    )
+            else:
+                ref_id = None
+            if ref_id:
+                spawn_res = spawn_step(ctx, conn, scope_id, int(ref_id))
+                return {
+                    "ok": True,
+                    "action": "spawned_refinery",
+                    "scope_id": scope_id,
+                    "refinery_step_id": int(ref_id),
+                    "spawn": spawn_res,
+                }
+
+        claim_dig_fn = getattr(_bus, "scope_claim_digest", None)
+        claimed_digest = bool(claim_dig_fn(conn, scope_id)) if callable(claim_dig_fn) else True
+        if not claimed_digest:
+            return {
+                "ok": True,
+                "action": "noop",
+                "reason": "digest_or_refinery_already_claimed",
+                "scope_id": scope_id,
+            }
+
+        digest = _compile_scope_digest(conn, scope, steps)
+        target_scope = scope.get("parent_scope_id") or scope_id
+        now_dig = time.time()
+        dig_producer = scope.get("owner_session") or scope_id
+        dig_name = f"scope_digest:{scope_id}"
+
+        def _upsert_digest_artifact() -> None:
+            # Preserve any wave fingerprint stored in artifacts.meta_json by bus.scope_claim_digest.
+            cur = conn.execute(
+                """
+                UPDATE artifacts
+                   SET body = ?, producer_session = ?, created_ts = ?
+                 WHERE scope_id = ? AND step_id = 0 AND attempt = 1 AND name = ? AND type = 'scope_digest'
+                """,
+                (digest, dig_producer, now_dig, target_scope, dig_name),
+            )
+            if not cur.rowcount:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO artifacts
+                        (scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts)
+                    VALUES (?, 0, 1, ?, 'scope_digest', ?, '{}', '', ?, ?)
+                    """,
+                    (target_scope, dig_name, digest, dig_producer, now_dig),
+                )
+
+        with contextlib.suppress(Exception):
+            _db_write(conn, _upsert_digest_artifact)
+        notify_owner_or_wake(
+            conn,
+            str(scope.get("root_swarm_id") or scope_id),
+            str(target_scope),
+            str(scope.get("owner_session") or ""),
+            f"[System note: swarm scope={scope_id} kind=scope_ready]\nTeam update: {digest}",
+            ctx=ctx,
+            audience="primary" if not scope.get("parent_scope_id") else "coordinator",
+        )
+        return {
+            "ok": True,
+            "action": "scope_digest_ready",
+            "scope_id": scope_id,
+            "digest": digest,
+        }
+
+    ready = _bus.step_ready(conn, scope_id) if hasattr(_bus, "step_ready") else []
+    signal_board_event()
+    return {
+        "ok": True,
+        "action": "step_completed",
+        "scope_id": scope_id,
+        "step_id": int(step_id),
+        "ready_step_ids": [int(s["step_id"]) for s in ready if isinstance(s, dict) and "step_id" in s],
+    }

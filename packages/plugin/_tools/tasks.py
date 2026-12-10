@@ -1,0 +1,901 @@
+"""Swarm tools submodule: tasks."""
+from __future__ import annotations
+
+import contextlib, fnmatch, json, os, time
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from ._ref import tools_ref as _t
+
+def _is_task_owner_or_coord(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+    canon_caller: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Return (is_owner_or_coordinator, caller_member_row)."""
+    caller_member = _t._bus.member_row(conn, scope_id, canon_caller) if canon_caller else None
+    caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
+    if not canon_caller:
+        return False, caller_member
+    root_id = str(scope_row.get("root_swarm_id") or scope_id)
+    root_sc = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
+    root_owner = str((root_sc or scope_row).get("owner_session") or "")
+    scope_owner = str(scope_row.get("owner_session") or "")
+    is_priv = _t._driver.is_coordinator_role(caller_role) or (canon_caller in {root_owner, scope_owner})
+    return is_priv, caller_member
+
+def _normalize_task_path(raw_p: Any, project_root: str = "") -> str:
+    """Normalize a claim/task path or glob to POSIX forward-slash form; return '' on '..' traversal."""
+    s = str(raw_p or "").strip()
+    if not s:
+        return ""
+    if ".." in [p for p in s.replace("\\", "/").split("/") if p]:
+        return ""
+    norm_fn = getattr(_t._bus, "claim_normalize_path", None)
+    if project_root and callable(norm_fn):
+        with contextlib.suppress(Exception):
+            s = norm_fn(s, project_root)
+    s = s.replace("\\", "/")
+    while "//" in s:
+        s = s.replace("//", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if len(s) > 1:
+        s = s.rstrip("/")
+    parts = [p for p in s.split("/") if p]
+    if ".." in parts:
+        return ""
+    return s
+
+def _caller_task_write_globs(
+    conn: Any,
+    scope_id: str,
+    canon_caller: str,
+    caller_member: dict[str, Any] | None,
+    *,
+    parent_step: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    """Return (can_write, existing_allowed_globs) for a non-coordinator/non-owner caller."""
+    c_role = str((caller_member or {}).get("role_profile") or (parent_step or {}).get("role_profile") or "coder").strip().lower()
+    c_prof = _t._driver.resolve_role_profile(c_role)
+    if not c_prof.allow_scoped_write or c_prof.can_judge:
+        return False, []
+    p_pkt = _t._driver._json_loads((parent_step or {}).get("work_packet_json"), {})
+    if isinstance(p_pkt, dict) and p_pkt.get("read_only"):
+        return False, []
+    raw_globs: list[str] = []
+    if isinstance(p_pkt, dict):
+        raw_globs.extend(str(x) for x in (p_pkt.get("allowed_paths") or []) if x)
+    if caller_member is not None:
+        m_paths = _t._driver._json_loads(caller_member.get("allowed_paths_json"), [])
+        if isinstance(m_paths, list):
+            raw_globs.extend(str(x) for x in m_paths if x)
+    if canon_caller:
+        act = _t._active_step_for_session(conn, scope_id, canon_caller)
+        if act is not None:
+            a_pkt = _t._driver._json_loads(act.get("work_packet_json"), {})
+            if isinstance(a_pkt, dict):
+                raw_globs.extend(str(x) for x in (a_pkt.get("allowed_paths") or []) if x)
+    return True, list(dict.fromkeys(raw_globs))
+
+def _task_paths_within_globs(requested: list[str], auth_globs: list[str], project_root: str = "") -> bool:
+    """Return True iff every path/glob in requested is strictly contained in auth_globs."""
+    if not requested:
+        return True
+    if not auth_globs:
+        return False
+    norm_auth = [g for g in (_normalize_task_path(ag, project_root) for ag in auth_globs) if g]
+    if not norm_auth:
+        return False
+    for raw_rp in requested:
+        rp = _normalize_task_path(raw_rp, project_root)
+        if not rp:
+            return False
+        rp_l = rp.lower()
+        rp_is_glob = any(c in rp_l for c in "*?[")
+        covered = False
+        for ag in norm_auth:
+            ag_l = ag.lower()
+            if rp_l == ag_l:
+                covered = True
+                break
+            if rp_is_glob:
+                if ag_l == "**":
+                    covered = True
+                    break
+                if ag_l.endswith("/**"):
+                    pref = ag_l[:-3].rstrip("/")
+                    if pref and rp_l.startswith(pref + "/"):
+                        covered = True
+                        break
+                elif ag_l.endswith("/*"):
+                    pref = ag_l[:-2].rstrip("/")
+                    if pref and "**" not in rp_l and rp_l.startswith(pref + "/") and "/" not in rp_l[len(pref) + 1 :]:
+                        covered = True
+                        break
+            else:
+                if ag_l == "**":
+                    covered = True
+                    break
+                if ag_l.endswith("/**"):
+                    pref = ag_l[:-3].rstrip("/")
+                    if pref and (rp_l == pref or rp_l.startswith(pref + "/")):
+                        covered = True
+                        break
+                elif any(c in ag_l for c in "*?["):
+                    if fnmatch.fnmatch(rp_l, ag_l):
+                        covered = True
+                        break
+                    with contextlib.suppress(Exception):
+                        if PurePosixPath(rp_l).match(ag_l):
+                            covered = True
+                            break
+                else:
+                    p_clean = ag_l.rstrip("/")
+                    if p_clean and (rp_l == p_clean or rp_l.startswith(p_clean + "/")):
+                        covered = True
+                        break
+        if not covered:
+            return False
+    return True
+
+def hive_task(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    with _t._open_tool_ctx(args, session_id, require_scope=True, kwargs=kwargs) as tctx:
+        if tctx.error:
+            return tctx.error
+        try:
+            return _hive_task_body(tctx, session_id=session_id, task_id=task_id, **kwargs)
+        except ValueError as exc:
+            return _t._fail(str(exc))
+        except Exception as exc:
+            _t.logger.warning("hive_task failed: %s", exc)
+            return _t._fail(f"internal error: {exc}")
+
+def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
+    action = _t._text(args.get("action"), "action", limit=32).strip().lower()
+    if not action:
+        return _t._fail("action is required", next="Pass action='dag'|'claim'|'split'|'lease'|'checkpoint'.")
+    scope_row = _t._bus.scope_get(conn, scope_id) or {}
+    canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+    caller_name = _t._caller_name(conn, scope_id, session_id)
+    labels = _t._driver._scope_session_labels(conn, scope_id, scope_row)
+
+    if action == "dag":
+        flt = _t._text(args.get("filter"), "filter", limit=24).strip().lower() or "all"
+        if flt not in ("ready", "mine", "all"):
+            return _t._fail("filter must be one of: ready, mine, all")
+        limit = _t._int(args.get("limit"), 50, low=1, high=100)
+        steps = _t._driver._steps_in_scope(conn, scope_id)
+        smap = {int(s["step_id"]): str(s.get("status") or "pending").lower() for s in steps}
+        name_by_id = {int(s["step_id"]): str(s.get("lane_key") or s.get("name") or s["step_id"]) for s in steps}
+        nodes: list[dict[str, Any]] = []
+        for s in steps:
+            sid_i = int(s["step_id"])
+            st_val = smap[sid_i]
+            cs = str(s.get("child_session") or "")
+            dep_expr = _t._driver._load_depends_on_expr(s.get("depends_on_json"))
+            dep_ids = _t._driver._dep_step_ids(dep_expr)
+            is_ready = bool(st_val == "pending" and not cs and _t._driver._deps_satisfied_compat(s, smap))
+            is_mine = bool(canon_caller and cs == canon_caller)
+            if flt == "ready" and not is_ready:
+                continue
+            if flt == "mine" and not is_mine:
+                continue
+            pkt = _t._driver._json_loads(s.get("work_packet_json"), {})
+            blocked_by = [f"@{name_by_id[d]}" if d in name_by_id else f"#{d}" for d in dep_ids if smap.get(d) not in ("done", "skipped")]
+            nodes.append(
+                {
+                    "step_id": sid_i,
+                    "name": name_by_id[sid_i],
+                    "role": str(s.get("role_profile") or ""),
+                    "status": st_val,
+                    "ready": is_ready,
+                    "blocked_by": blocked_by,
+                    "paths": list(pkt.get("allowed_paths") or []),
+                    "owner": labels.get(cs) if cs else None,
+                }
+            )
+            if len(nodes) >= limit:
+                break
+        return _t._ok(scope_id=scope_id, filter=flt, nodes=nodes, count=len(nodes))
+
+    if action == "claim":
+        task_ref = args.get("task") if args.get("task") is not None else args.get("step_id")
+        target_sid = _t._resolve_step_id_ref(conn, scope_id, task_ref) if task_ref is not None and str(task_ref).strip() else 0
+        if task_ref is not None and str(task_ref).strip() and target_sid <= 0:
+            return _t._fail(
+                f"task {task_ref!r} not found in scope {scope_id!r}",
+                next="Call hive_task(action='dag', filter='ready') to find claimable tasks.",
+            )
+        role_filter = _t._text(args.get("role"), "role", limit=64).strip()
+        extra_paths = _t._str_list(args.get("paths"))
+        is_owner_or_coord, caller_member = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+        if extra_paths and not is_owner_or_coord:
+            can_w, auth_globs = _caller_task_write_globs(conn, scope_id, canon_caller, caller_member)
+            proj_root_claim = _t._scope_project_root(conn, scope_id)
+            if not can_w or not _task_paths_within_globs(extra_paths, auth_globs, proj_root_claim):
+                return _t._fail(
+                    "Only @coordinator or scope owner can expand task allowed_paths beyond your existing scope.",
+                    error_code="unauthorized",
+                    next="Omit paths= when claiming an existing task, or ask @coordinator to grant paths via hive_post.",
+                )
+        claimer = canon_caller or session_id or "worker"
+        affinity_note: list[dict[str, Any]] = []
+        aff_fn = getattr(_t._bus, "score_warm_affinity", None)
+        if target_sid <= 0 and callable(aff_fn):
+            with contextlib.suppress(Exception):
+                affinity_note = list(
+                    aff_fn(conn, scope_id, required_paths=extra_paths or None, required_role=role_filter or None) or []
+                )
+        res = _t._bus.step_claim_ready(conn, scope_id, claimer, step_id=target_sid, role_profile=role_filter)
+        if not res.get("claimed"):
+            return _t._fail(
+                str(res.get("error") or "no matching ready unassigned task"),
+                scope_id=scope_id,
+                next="Call hive_task(action='dag', filter='ready') to inspect available tasks.",
+            )
+        claimed_step = res.get("step") or _t._driver._step_fetch(conn, scope_id, int(res["step_id"])) or {}
+        c_sid = int(claimed_step.get("step_id") or res["step_id"])
+        c_pkt = _t._driver._json_loads(claimed_step.get("work_packet_json"), {})
+        c_prof = _t._driver.get_role_profile(str(claimed_step.get("role_profile") or "coder"))
+        merged_paths = list(dict.fromkeys([*(str(x) for x in (c_pkt.get("allowed_paths") or []) if x), *extra_paths]))
+        eff = _t._driver.resolve_effective_write_policy(c_prof, allowed_paths=merged_paths or None, read_only=c_pkt.get("read_only"))
+        bound_paths: list[str] = []
+        if eff.can_write and merged_paths:
+            bound, c_notes = _t._driver._prebind_member_claims(conn, scope_id, claimer, merged_paths)
+            if c_notes and not bound:
+                _t.logger.debug("claim prebind note on hive_task(claim): %s", c_notes)
+            bound_paths = merged_paths
+            if merged_paths != list(c_pkt.get("allowed_paths") or []):
+                _t._driver._update_step_packet(conn, scope_id, c_sid, {"allowed_paths": merged_paths})
+            if _t._bus.member_row(conn, scope_id, claimer) is not None:
+                with contextlib.suppress(Exception):
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE roster SET allowed_paths_json = ? WHERE scope_id = ? AND child_session = ?",
+                            (json.dumps(merged_paths), scope_id, claimer),
+                        ),
+                    )
+        _t._driver.signal_board_event()
+        return _t._ok(
+            scope_id=scope_id,
+            claimed=True,
+            step_id=c_sid,
+            name=str(claimed_step.get("lane_key") or claimed_step.get("name") or f"task-{c_sid}"),
+            role=str(claimed_step.get("role_profile") or ""),
+            status="active",
+            paths=bound_paths,
+            **({"warm_affinity_top": affinity_note[:3]} if affinity_note else {}),
+        )
+
+    if action == "split":
+        task_ref = args.get("task") if args.get("task") is not None else args.get("step_id")
+        parent_sid = (
+            _t._resolve_step_id_ref(conn, scope_id, task_ref)
+            if task_ref is not None and str(task_ref).strip()
+            else int((_t._active_step_for_session(conn, scope_id, session_id) or {}).get("step_id") or 0)
+        )
+        if parent_sid <= 0:
+            return _t._fail("task (@name or ID) is required to split", next="Call hive_task(action='dag') to inspect task IDs.")
+        parent_step = _t._driver._step_fetch(conn, scope_id, parent_sid)
+        if not parent_step:
+            return _t._fail(f"task #{parent_sid} not found in scope {scope_id!r}", next="Call hive_task(action='dag') to inspect task IDs.")
+        if _t._driver.is_coordinator_role(str(parent_step.get("role_profile") or "")):
+            return _t._fail(
+                "Cannot split @coordinator's orchestration step; use hive_task(action='plan_steps') or hive_spawn instead.",
+                error_code="invalid_param",
+                step_id=parent_sid,
+                next="Call hive_task(action='plan_steps', steps=[...]) to declare planned DAG steps, or hive_spawn(workers=[...]) to launch teammates.",
+            )
+        is_owner_or_coord, caller_member = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+        parent_pkt = _t._driver._json_loads(parent_step.get("work_packet_json"), {})
+        parent_allowed = [str(x) for x in (parent_pkt.get("allowed_paths") or []) if x] if isinstance(parent_pkt, dict) else []
+        can_split_write, split_auth_globs = (True, [])
+        proj_root_split = _t._scope_project_root(conn, scope_id)
+        if not is_owner_or_coord:
+            p_owner = str(parent_step.get("child_session") or "").strip()
+            if p_owner and p_owner != canon_caller:
+                return _t._fail(
+                    "Only the assigned teammate or @coordinator may split this task.",
+                    error_code="unauthorized",
+                )
+            can_split_write, split_auth_globs = _caller_task_write_globs(
+                conn,
+                scope_id,
+                canon_caller,
+                caller_member,
+                parent_step=parent_step,
+            )
+        raw_subs = args.get("subtasks") if args.get("subtasks") is not None else args.get("steps")
+        if isinstance(raw_subs, str):
+            with contextlib.suppress(Exception):
+                raw_subs = json.loads(raw_subs)
+        if not isinstance(raw_subs, list) or not raw_subs:
+            return _t._fail("subtasks must be a non-empty list for action='split'")
+        sub_idx_by_name: dict[str, int] = {}
+        for idx, item in enumerate(raw_subs):
+            if isinstance(item, dict) and item.get("name"):
+                sub_idx_by_name[str(item["name"]).strip().lstrip("@").lower()] = idx
+        norm_subs: list[dict[str, Any]] = []
+        for idx, raw_item in enumerate(raw_subs):
+            if not isinstance(raw_item, dict):
+                return _t._fail(f"subtasks[{idx}] must be an object")
+            sname = _t._text(raw_item.get("name"), "name", limit=128).strip() or f"sub-{idx + 1}"
+            sobj = _t._text(raw_item.get("objective"), "objective", limit=16000).strip() or sname
+            srole_raw = _t._text(raw_item.get("role"), "role", limit=64).strip()
+            spaths = _t._str_list(raw_item.get("paths"))
+            pkt: dict[str, Any] = {"objective": sobj}
+            if not is_owner_or_coord:
+                if spaths:
+                    if not can_split_write or not _task_paths_within_globs(spaths, split_auth_globs, proj_root_split):
+                        return _t._fail(
+                            "Only @coordinator or scope owner can grant paths outside your existing allowed_paths.",
+                            error_code="unauthorized",
+                            next="Keep split subtask paths within your assigned allowed_paths or omit paths to inherit them.",
+                        )
+                    pkt["allowed_paths"] = spaths
+                elif parent_allowed or split_auth_globs:
+                    pkt["allowed_paths"] = list(parent_allowed or split_auth_globs)
+                if not can_split_write or (isinstance(parent_pkt, dict) and parent_pkt.get("read_only")):
+                    pkt["read_only"] = True
+            elif spaths:
+                pkt["allowed_paths"] = spaths
+            dep_indices: list[int] = []
+            ext_deps: list[int] = []
+            for dep in _t._str_list(raw_item.get("depends_on")):
+                dclean = dep.strip().lstrip("@").lower()
+                if dclean in sub_idx_by_name:
+                    if sub_idx_by_name[dclean] < idx:
+                        dep_indices.append(sub_idx_by_name[dclean])
+                    else:
+                        return _t._fail(
+                            f"subtask dependency {dep!r} creates a forward/self cycle within split",
+                            next="Subtask dependencies may only reference earlier subtasks or live steps.",
+                        )
+                else:
+                    did = _t._resolve_step_id_ref(conn, scope_id, dep)
+                    if did <= 0:
+                        return _t._fail(f"subtask dependency {dep!r} not found", next="Pass earlier subtask names or live @names.")
+                    ext_deps.append(did)
+            if ext_deps and _t._has_dag_cycle(conn, scope_id, parent_sid, ext_deps):
+                return _t._fail(
+                    "Circular depends_on detected; use declarative 'edges' with max_loops for cycles.",
+                    error_code="dag_cycle",
+                )
+            entry: dict[str, Any] = {"name": sname, "objective": sobj, "work_packet": pkt}
+            if srole_raw:
+                entry["role_profile"] = _t._driver.get_role_profile(srole_raw, strict=True).name
+            if dep_indices:
+                entry["depends_on_indices"] = dep_indices
+            if ext_deps:
+                entry["depends_on"] = ext_deps
+            if isinstance(raw_item.get("edges"), list):
+                entry["edges"] = raw_item["edges"]
+            if isinstance(raw_item.get("subscribe_facts"), list):
+                entry["subscribe_facts"] = _t._str_list(raw_item["subscribe_facts"])
+            norm_subs.append(entry)
+        res = _t._bus.step_split(conn, scope_id, parent_sid, norm_subs, actor_session=canon_caller or session_id)
+        if isinstance(res, dict) and not res.get("ok", True):
+            return _t._fail(str(res.get("error") or "step split failed"), scope_id=scope_id)
+        if isinstance(res, dict):
+            created_list = res.get("steps") or []
+            for idx_c, c_step in enumerate(created_list):
+                if idx_c < len(norm_subs):
+                    sub_spec = norm_subs[idx_c]
+                    if "edges" in sub_spec or "subscribe_facts" in sub_spec:
+                        with contextlib.suppress(Exception):
+                            cols_s = {r[1] for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+                            if "edges_json" in cols_s and "edges" in sub_spec:
+                                _t._driver._db_write(conn, lambda _sid=int(c_step["step_id"]), _ed=json.dumps(sub_spec["edges"]): conn.execute("UPDATE steps SET edges_json = ? WHERE scope_id = ? AND step_id = ?", (_ed, scope_id, _sid)))
+                            if "subscribe_facts_json" in cols_s and "subscribe_facts" in sub_spec:
+                                _t._driver._db_write(conn, lambda _sid=int(c_step["step_id"]), _sf=json.dumps(sub_spec["subscribe_facts"]): conn.execute("UPDATE steps SET subscribe_facts_json = ? WHERE scope_id = ? AND step_id = ?", (_sf, scope_id, _sid)))
+        _t._driver.signal_board_event()
+        return _t._ok(
+            scope_id=scope_id,
+            parent_step_id=parent_sid,
+            created_steps=[
+                {"step_id": int(s["step_id"]), "name": str(s["name"]), "role": str(s["role_profile"])}
+                for s in (res.get("steps") or [])
+            ],
+            rewired_steps=list(res.get("rewired_steps") or []),
+        )
+
+    if action == "lease":
+        op = _t._text(args.get("op"), "op", limit=24).strip().lower()
+        paths = _t._str_list(args.get("paths"))
+        if op not in ("renew", "release", "transfer", "history"):
+            return _t._fail("op must be one of: renew, release, transfer, history")
+        if op == "history":
+            ch_fn = getattr(_t._bus, "claim_history_list", None)
+            if not callable(ch_fn):
+                return _t._ok(scope_id=scope_id, op="history", history=[], count=0)
+            hist_limit = _t._int(args.get("limit"), 50, low=1, high=200)
+            ch_sig = _t._bus_fn_params(ch_fn)
+            ch_kw: dict[str, Any] = {}
+            if "limit" in ch_sig:
+                ch_kw["limit"] = hist_limit
+            if "item" in ch_sig and paths:
+                ch_kw["item"] = paths[0]
+            rows_h = list(ch_fn(conn, scope_id, **ch_kw) or [])
+            return _t._ok(scope_id=scope_id, op="history", history=rows_h, count=len(rows_h))
+        release_all = bool(_t._parse_bool(args.get("all"), False))
+        task_rel_ref = args.get("task")
+        if not paths and not (op == "release" and (release_all or (task_rel_ref is not None and str(task_rel_ref).strip()))):
+            return _t._fail("paths is required for action='lease'")
+        ttl_s = _t._int(args.get("ttl_s"), 600, low=30, high=3600)
+        holder = canon_caller or session_id or caller_name
+        if op == "renew":
+            renewed: list[str] = []
+            conflicts: list[Any] = []
+            for p in paths:
+                r = _t._bus.claim_upsert(conn, scope_id, p, holder, ttl=ttl_s)
+                if r.get("ok", True):
+                    renewed.append(p)
+                else:
+                    conflicts.append(r)
+            _t._driver.signal_board_event()
+            if conflicts and not renewed:
+                return _t._fail(f"lease conflict on {paths[0]!r}", conflicts=conflicts)
+            return _t._ok(scope_id=scope_id, op="renew", renewed=renewed, **({"conflicts": conflicts} if conflicts else {}))
+        if op == "release":
+            rel_holders = [h for h in dict.fromkeys((canon_caller, session_id)) if h]
+            if not rel_holders and not (task_rel_ref is not None and str(task_rel_ref).strip()):
+                return _t._fail("caller session_id is required for op='release'")
+            if not paths and (release_all or (task_rel_ref is not None and str(task_rel_ref).strip())):
+                rel_targets: list[str] = []
+                if task_rel_ref is not None and str(task_rel_ref).strip():
+                    rel_sid = _t._resolve_step_id_ref(conn, scope_id, task_rel_ref)
+                    if rel_sid > 0:
+                        rel_targets.append(f"step:{rel_sid}")
+                        st_r = _t._driver._step_fetch(conn, scope_id, rel_sid) or {}
+                        if st_r.get("child_session"):
+                            rel_targets.append(str(st_r["child_session"]))
+                else:
+                    rel_targets.extend(rel_holders)
+                released_bulk: list[str] = []
+                now_rel = time.time()
+                for rh in dict.fromkeys(rel_targets):
+                    for cr in conn.execute(
+                        "SELECT item FROM claims WHERE scope_id = ? AND holder_session = ? AND expires_ts > ?",
+                        (scope_id, rh, now_rel),
+                    ).fetchall():
+                        it_s = str(cr["item"] or "")
+                        if it_s and it_s not in released_bulk:
+                            released_bulk.append(it_s)
+                    if hasattr(_t._bus, "claim_release_all_for_session"):
+                        _t._bus.claim_release_all_for_session(conn, scope_id, rh)
+                    elif hasattr(_t._bus, "claim_release_all"):
+                        _t._bus.claim_release_all(conn, scope_id, rh)
+                _t._driver.signal_board_event()
+                return _t._ok(scope_id=scope_id, op="release", all=release_all, released=released_bulk, count=len(released_bulk))
+            rel_kw: dict[str, Any] = {}
+            if _t._BUS_CAPS.has(_t._bus.claim_release, "project_root"):
+                proj_root_rel = _t._scope_project_root(conn, scope_id)
+                if proj_root_rel:
+                    rel_kw["project_root"] = proj_root_rel
+            released: list[str] = []
+            not_held: list[Any] = []
+            held_claims: list[Any] = []
+            for p in paths:
+                rel_ok = False
+                last_err = f"{p!r} is not held by you"
+                for rh in rel_holders:
+                    r = _t._bus.claim_release(conn, scope_id, p, rh, **rel_kw)
+                    if isinstance(r, dict) and r.get("ok", True):
+                        rel_ok = True
+                        break
+                    if isinstance(r, dict) and r.get("error"):
+                        last_err = str(r["error"])
+                    if isinstance(r, dict) and isinstance(r.get("held_claims"), list):
+                        for hc in r["held_claims"]:
+                            if hc not in held_claims:
+                                held_claims.append(hc)
+                if rel_ok:
+                    released.append(p)
+                else:
+                    not_held.append({"item": p, "error": last_err})
+            if not released:
+                return _t._fail(
+                    str(not_held[0]["error"]) if not_held else f"lease release failed for {paths[0]!r}",
+                    scope_id=scope_id,
+                    op="release",
+                    released=[],
+                    not_held=not_held,
+                    held_claims=held_claims[:50],
+                    error_code="not_held",
+                    next=(
+                        "Release one of your held_claims exactly as listed."
+                        if held_claims
+                        else "You hold no leases in this swarm; nothing to release."
+                    ),
+                )
+            _t._driver.signal_board_event()
+            return _t._ok(
+                scope_id=scope_id,
+                op="release",
+                released=released,
+                **({"not_held": not_held, "held_claims": held_claims[:50]} if not_held else {}),
+            )
+        caller_holder = canon_caller or session_id
+        if not caller_holder:
+            return _t._fail("caller session_id is required for op='transfer'")
+        to_ref = _t._text(args.get("to"), "to", limit=128).strip()
+        if not to_ref:
+            return _t._fail("to (@name) is required for op='transfer'")
+        to_member = _t._bus.resolve_member(conn, scope_id, to_ref.lstrip("@"))
+        if not to_member or str(to_member.get("state") or "") == "retired":
+            return _t._fail(f"recipient {to_ref!r} not found or retired in scope {scope_id!r}")
+        to_sess = str(to_member["child_session"])
+        res = _t._bus.claim_transfer(
+            conn,
+            scope_id,
+            caller_holder,
+            to_sess,
+            paths,
+            ttl_s=ttl_s,
+            from_session=caller_holder,
+            to_session=to_sess,
+        )
+        t_lbl = f"@{to_member.get('role_name') or to_ref.lstrip('@')}"
+        if isinstance(res, dict):
+            transferred = list(res.get("transferred") or [])
+            conflicts = list(res.get("conflicts") or [])
+            if not res.get("ok", True) or not transferred:
+                return _t._fail(
+                    str(res.get("error") or f"lease transfer failed for {paths[0]!r}"),
+                    scope_id=scope_id,
+                    op="transfer",
+                    to=t_lbl,
+                    transferred=transferred,
+                    **({"conflicts": conflicts} if conflicts else {}),
+                )
+            _t._driver.signal_board_event()
+            return _t._ok(
+                scope_id=scope_id,
+                op="transfer",
+                to=t_lbl,
+                transferred=transferred,
+                **({"conflicts": conflicts} if conflicts else {}),
+            )
+        if not res:
+            return _t._fail(f"lease transfer failed for {paths[0]!r}", scope_id=scope_id, op="transfer", to=t_lbl)
+        _t._driver.signal_board_event()
+        return _t._ok(scope_id=scope_id, op="transfer", to=t_lbl, transferred=res)
+
+    if action == "checkpoint":
+        task_ref = args.get("task")
+        st = (
+            _t._driver._step_fetch(conn, scope_id, _t._resolve_step_id_ref(conn, scope_id, task_ref))
+            if (task_ref is not None and str(task_ref).strip())
+            else _t._active_step_for_session(conn, scope_id, session_id)
+        )
+        if not st:
+            return _t._fail("no matching task found for checkpoint", next="Claim or check your task via hive_task(action='dag').")
+        summary = _t._text(args.get("summary"), "summary", limit=8000).strip()
+        if not summary:
+            return _t._fail("summary is required for action='checkpoint'")
+        files_l = _t._str_list(args.get("files"))
+        st_id = int(st["step_id"])
+        att = max(1, int(st.get("attempt") or 1))
+        art = _t._bus.artifact_add(
+            conn,
+            scope_id,
+            canon_caller or session_id or caller_name,
+            f"checkpoint-{st_id}",
+            type_value="delta" if files_l else "report",
+            body=summary,
+            meta={"kind": "checkpoint", "files": files_l},
+            step_id=st_id,
+            attempt=att,
+        )
+        _t._driver._update_step_packet(conn, scope_id, st_id, {"checkpoint": summary[:1000]})
+        _t._driver.signal_board_event()
+        return _t._ok(scope_id=scope_id, step_id=st_id, checkpointed=True, artifact_id=art.get("id"))
+
+    if action == "adopt_winner":
+        is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+        if session_id and not is_owner_or_coord:
+            return _t._fail("Only @coordinator or scope owner may adopt a race_group winner.", error_code="unauthorized")
+        race_group = _t._text(args.get("race_group"), "race_group", limit=64).strip()
+        win_ref = args.get("winner_step_id") if args.get("winner_step_id") is not None else args.get("task")
+        win_sid = _t._resolve_step_id_ref(conn, scope_id, win_ref)
+        if win_sid <= 0:
+            return _t._fail("winner_step_id (or task) is required for action='adopt_winner'")
+        win_step = _t._driver._step_fetch(conn, scope_id, win_sid)
+        if not win_step:
+            return _t._fail(f"winner step #{win_sid} not found in scope {scope_id!r}")
+        if not race_group:
+            race_group = str(win_step.get("race_group") or "").strip()
+        if not race_group:
+            return _t._fail("race_group is required (or winner step must belong to a race_group)")
+        if str(win_step.get("race_group") or "").strip() != race_group:
+            return _t._fail(f"step #{win_sid} does not belong to race_group {race_group!r}")
+        racers = conn.execute(
+            "SELECT step_id, status, child_session, lane_key FROM steps WHERE scope_id = ? AND race_group = ?",
+            (scope_id, race_group),
+        ).fetchall()
+        if str(win_step.get("status") or "").lower() != "done":
+            _t._driver._mark_step_terminal(conn, scope_id, win_sid, "done")
+        pruned_ids: list[int] = []
+        for r_row in racers:
+            r_sid = int(r_row["step_id"])
+            if r_sid == win_sid:
+                continue
+            if str(r_row["status"] or "").lower() not in ("done", "skipped", "cancelled"):
+                _t._driver._mark_step_terminal(conn, scope_id, r_sid, "skipped")
+            pruned_ids.append(r_sid)
+            r_cs = str(r_row["child_session"] or "").strip()
+            if r_cs:
+                with contextlib.suppress(Exception):
+                    _t._driver.wake_member(
+                        ctx,
+                        conn,
+                        scope_id,
+                        r_cs,
+                        "retire",
+                        message=f"Lost race_group '{race_group}' to step #{win_sid}",
+                        by_session=session_id,
+                    )
+        _t._driver.signal_board_event()
+        return _t._ok(
+            scope_id=scope_id,
+            action="adopt_winner",
+            race_group=race_group,
+            winner_step_id=win_sid,
+            pruned_step_ids=pruned_ids,
+        )
+
+    if action == "plan_steps":
+        is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+        if session_id and not is_owner_or_coord:
+            return _t._fail("Only @coordinator or scope owner may plan_steps.", error_code="unauthorized")
+        raw_steps = args.get("steps") if args.get("steps") is not None else args.get("subtasks")
+        if isinstance(raw_steps, str):
+            with contextlib.suppress(Exception):
+                raw_steps = json.loads(raw_steps)
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return _t._fail("steps (or subtasks) must be a non-empty list for action='plan_steps'")
+        idx_by_name: dict[str, int] = {}
+        for idx, it in enumerate(raw_steps):
+            if isinstance(it, dict) and it.get("name"):
+                idx_by_name[str(it["name"]).strip().lstrip("@").lower()] = idx
+        norm_specs: list[dict[str, Any]] = []
+        for idx, raw_it in enumerate(raw_steps):
+            if not isinstance(raw_it, dict):
+                return _t._fail(f"steps[{idx}] must be an object")
+            sname = _t._text(raw_it.get("name"), "name", limit=128).strip() or f"step-{idx + 1}"
+            sobj = _t._text(raw_it.get("objective") or raw_it.get("brief"), "objective", limit=16000).strip() or sname
+            srole_raw = _t._text(raw_it.get("role") or raw_it.get("role_profile"), "role", limit=64).strip() or "coder"
+            sprof = _t._driver.get_role_profile(srole_raw, strict=True)
+            spaths = _t._str_list(raw_it.get("paths") if raw_it.get("paths") is not None else raw_it.get("allowed_paths"))
+            s_ro = _t._parse_bool(raw_it.get("read_only"), None)
+            s_ws = _t._text(raw_it.get("workstream"), "workstream", limit=128).strip()
+            s_acc = _t._text(raw_it.get("acceptance_cmd") or raw_it.get("evidence_cmd"), "acceptance_cmd", limit=2000).strip()
+            s_cs = _t._parse_json_dict_arg(raw_it.get("contract_schema"))
+            s_rf = _t._str_list(raw_it.get("required_fields"))
+            pkt: dict[str, Any] = {"objective": sobj}
+            if spaths:
+                pkt["allowed_paths"] = spaths
+            if s_ro is not None:
+                pkt["read_only"] = s_ro
+            if s_ws:
+                pkt["workstream"] = s_ws
+            if s_acc:
+                pkt["acceptance_cmd"] = s_acc
+            if s_cs:
+                pkt["contract_schema"] = s_cs
+            if s_rf:
+                pkt["required_fields"] = s_rf
+            dep_indices: list[int] = []
+            ext_deps: list[int] = []
+            for dep in _t._str_list(raw_it.get("depends_on")):
+                dclean = dep.strip().lstrip("@").lower()
+                if dclean in idx_by_name:
+                    if idx_by_name[dclean] < idx:
+                        dep_indices.append(idx_by_name[dclean])
+                    else:
+                        return _t._fail(
+                            f"step dependency {dep!r} creates a forward/self cycle within plan_steps",
+                            error_code="dag_cycle",
+                        )
+                else:
+                    did = _t._resolve_step_id_ref(conn, scope_id, dep)
+                    if did <= 0:
+                        return _t._fail(f"step dependency {dep!r} not found", next="Pass earlier step names or live @names.")
+                    ext_deps.append(did)
+            norm_specs.append({
+                "name": sname,
+                "lane_key": sname,
+                "role_profile": sprof.name,
+                "objective": sobj,
+                "allowed_paths": spaths,
+                "acceptance_cmd": s_acc,
+                "work_packet": pkt,
+                "depends_on": ext_deps,
+                "depends_on_indices": dep_indices,
+            })
+        plan_fn = getattr(_t._bus, "plan_steps", None)
+        created_planned: list[dict[str, Any]] = []
+        if callable(plan_fn):
+            p_res = plan_fn(conn, scope_id, norm_specs, actor_session=canon_caller or session_id)
+            if isinstance(p_res, dict) and not p_res.get("ok", True):
+                return _t._fail(str(p_res.get("error") or "plan_steps failed"), scope_id=scope_id)
+            raw_created = (p_res.get("steps") if isinstance(p_res, dict) else p_res) or []
+            created_planned = [
+                {
+                    "step_id": int(s["step_id"]),
+                    "name": str(s.get("lane_key") or s.get("name") or ""),
+                    "role": str(s.get("role_profile") or ""),
+                }
+                for s in raw_created
+                if isinstance(s, dict)
+            ]
+        else:
+            created_ids: list[int] = []
+            for spec in norm_specs:
+                deps_resolved = list(spec["depends_on"])
+                for di in spec["depends_on_indices"]:
+                    if 0 <= di < len(created_ids):
+                        deps_resolved.append(created_ids[di])
+                sid_new = _t._driver._create_step(
+                    conn,
+                    scope_id,
+                    name=spec["name"],
+                    role_profile=spec["role_profile"],
+                    objective=spec["objective"],
+                    allowed_paths=spec["allowed_paths"],
+                    acceptance_cmd=spec["acceptance_cmd"],
+                    depends_on=deps_resolved,
+                    requires_verdict=False,
+                    lane_key=spec["lane_key"],
+                    extra_packet={k: v for k, v in spec["work_packet"].items() if k not in ("objective", "allowed_paths")},
+                )
+                created_ids.append(int(sid_new))
+                created_planned.append({
+                    "step_id": int(sid_new),
+                    "name": spec["name"],
+                    "role": spec["role_profile"],
+                })
+        _t._driver.signal_board_event()
+        return _t._ok(scope_id=scope_id, action="plan_steps", planned=created_planned, count=len(created_planned))
+
+    if action in ("cancel", "reparent", "skip", "requeue"):
+        is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
+        if session_id and not is_owner_or_coord:
+            return _t._fail(f"Only @coordinator or scope owner may {action} tasks.", error_code="unauthorized")
+        task_ref = args.get("task") if args.get("task") is not None else args.get("step_id")
+        target_sid = _t._resolve_step_id_ref(conn, scope_id, task_ref)
+        if target_sid <= 0:
+            return _t._fail(f"task {task_ref!r} not found in scope {scope_id!r}", next="Call hive_task(action='dag') to inspect task IDs.")
+        target_step = _t._driver._step_fetch(conn, scope_id, target_sid)
+        if not target_step:
+            return _t._fail(f"task #{target_sid} not found in scope {scope_id!r}")
+        reason_t = _t._text(args.get("summary") or args.get("reason"), "summary", limit=2000).strip()
+
+        if action == "cancel":
+            was_active = str(target_step.get("status") or "").strip().lower() == "active"
+            active_child_sid = str(target_step.get("child_session") or "").strip()
+            cancel_fn = getattr(_t._bus, "step_cancel", None)
+            persisted_status = "skipped"
+            if callable(cancel_fn):
+                c_res = cancel_fn(conn, scope_id, target_sid, actor_session=canon_caller or session_id, reason=reason_t)
+                if isinstance(c_res, dict) and not c_res.get("ok", True):
+                    return _t._fail(str(c_res.get("error") or "step cancel failed"), scope_id=scope_id)
+                if isinstance(c_res, dict) and c_res.get("status"):
+                    persisted_status = str(c_res["status"])
+            else:
+                def _cancel_fallback_tx() -> None:
+                    pkt = _t._driver._json_loads(target_step.get("work_packet_json"), {})
+                    if not isinstance(pkt, dict):
+                        pkt = {}
+                    pkt["cancelled"] = True
+                    pkt["cancel_reason"] = reason_t or "cancelled"
+                    if canon_caller or session_id:
+                        pkt["cancelled_by"] = canon_caller or session_id
+                    conn.execute(
+                        "UPDATE steps SET status = 'skipped', ended_ts = COALESCE(ended_ts, ?), work_packet_json = ? "
+                        "WHERE scope_id = ? AND step_id = ?",
+                        (time.time(), json.dumps(pkt, ensure_ascii=False), scope_id, target_sid),
+                    )
+
+                _t._driver._db_write(conn, _cancel_fallback_tx)
+            runner_cancelled = False
+            if was_active and active_child_sid:
+                car_fn = getattr(_t._driver, "cancel_active_runner", None)
+                if callable(car_fn):
+                    with contextlib.suppress(Exception):
+                        runner_cancelled = bool(car_fn(scope_id, active_child_sid, reason="cancel"))
+            if hasattr(_t._bus, "claim_release_all"):
+                with contextlib.suppress(Exception):
+                    _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
+            _t._driver.signal_board_event()
+            return _t._ok(
+                scope_id=scope_id,
+                action="cancel",
+                step_id=target_sid,
+                status=persisted_status,
+                cancelled=True,
+                **({"runner_cancelled": runner_cancelled} if was_active and active_child_sid else {}),
+            )
+
+        if action == "skip":
+            skip_fn = getattr(_t._bus, "step_skip", None)
+            if callable(skip_fn):
+                s_res = skip_fn(conn, scope_id, target_sid, actor_session=canon_caller or session_id, reason=reason_t)
+                if isinstance(s_res, dict) and not s_res.get("ok", True):
+                    return _t._fail(str(s_res.get("error") or "step skip failed"), scope_id=scope_id)
+            else:
+                _t._driver._mark_step_terminal(conn, scope_id, target_sid, "skipped")
+            if hasattr(_t._bus, "claim_release_all"):
+                with contextlib.suppress(Exception):
+                    _t._bus.claim_release_all(conn, scope_id, f"step:{target_sid}")
+            _t._driver.signal_board_event()
+            return _t._ok(scope_id=scope_id, action="skip", step_id=target_sid, status="skipped")
+
+        if action == "reparent":
+            raw_deps_rp = args.get("depends_on")
+            new_deps: list[int] = []
+            for dep in _t._str_list(raw_deps_rp):
+                did = _t._resolve_step_id_ref(conn, scope_id, dep)
+                if did <= 0:
+                    return _t._fail(f"depends_on target {dep!r} not found", next="Pass valid step IDs or @names.")
+                if did not in new_deps:
+                    new_deps.append(did)
+            if new_deps and _t._has_dag_cycle(conn, scope_id, target_sid, new_deps):
+                return _t._fail("Circular depends_on detected; cannot reparent.", error_code="dag_cycle")
+            rep_fn = getattr(_t._bus, "step_reparent", None)
+            if callable(rep_fn):
+                r_res = rep_fn(conn, scope_id, target_sid, depends_on=new_deps, actor_session=canon_caller or session_id)
+                if isinstance(r_res, dict) and not r_res.get("ok", True):
+                    return _t._fail(str(r_res.get("error") or "step reparent failed"), scope_id=scope_id)
+            else:
+                _t._driver._db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET depends_on_json = ? WHERE scope_id = ? AND step_id = ?",
+                        (json.dumps(new_deps), scope_id, target_sid),
+                    ),
+                )
+            _t._driver.signal_board_event()
+            return _t._ok(scope_id=scope_id, action="reparent", step_id=target_sid, depends_on=new_deps)
+
+        # action == "requeue"
+        cur_st = str(target_step.get("status") or "").lower()
+        is_step_orphaned = bool(int(target_step.get("orphaned") or 0))
+        if not is_step_orphaned and cur_st == "active":
+            cs_step = str(target_step.get("child_session") or "").strip()
+            if cs_step:
+                mr_step = _t._bus.member_row(conn, scope_id, cs_step)
+                if mr_step is not None:
+                    pid_step = int(mr_step.get("owner_pid") or 0)
+                    ep_step = str(mr_step.get("boot_epoch_id") or "").strip()
+                    if (
+                        int(mr_step.get("orphaned") or 0) == 1
+                        or (ep_step and ep_step != _t._bus.BOOT_EPOCH_ID)
+                        or (pid_step > 0 and pid_step != os.getpid() and not _t._bus._pid_is_alive(pid_step))
+                    ):
+                        is_step_orphaned = True
+        if cur_st == "active" and not is_step_orphaned:
+            return _t._fail(f"task #{target_sid} is currently active; cancel or wait for submission before requeuing.")
+        cur_att = max(0, int(target_step.get("attempt") or 0))
+        cur_max = max(1, int(target_step.get("max_attempts") or 2))
+        new_max = max(cur_max, cur_att + 1)
+
+        def _requeue_tx() -> None:
+            cols_st = set(_t._bus._cols(conn, "steps")) if hasattr(_t._bus, "_cols") else set()
+            orph_sql = ", orphaned = 0" if "orphaned" in cols_st else ""
+            conn.execute(
+                f"UPDATE steps SET status = 'pending', child_session = NULL, subagent_id = NULL, "
+                f"started_ts = NULL, ended_ts = NULL, escalation_json = NULL, max_attempts = ?{orph_sql} "
+                f"WHERE scope_id = ? AND step_id = ?",
+                (new_max, scope_id, target_sid),
+            )
+
+        _t._driver._db_write(conn, _requeue_tx)
+        _t._driver.signal_board_event()
+        return _t._ok(scope_id=scope_id, action="requeue", step_id=target_sid, status="pending", max_attempts=new_max, recovered_orphan=is_step_orphaned)
+
+    return _t._fail("action must be one of: dag, claim, split, plan_steps, lease, checkpoint, adopt_winner, cancel, reparent, skip, requeue")

@@ -1,0 +1,1677 @@
+function WorkstreamDetail({
+  t,
+  ctx,
+  viewer = '',
+  scopeId,
+  data,
+  workstream,
+  onBack,
+  onSelectScope,
+  onFilterBoard = null,
+  onFilterMembers = null,
+  onSelectMember = null,
+  onOpenFiles = null
+}) {
+  const [showRawEvidence, setShowRawEvidence] = useState(false)
+  const [showAllDeliv, setShowAllDeliv] = useState(false)
+  const [showAllEv, setShowAllEv] = useState(false)
+  const [openArtKey, setOpenArtKey] = useState('')
+  const allSteps = data.steps || []
+  const members = data.members || []
+  const stepIdSet = new Set((workstream.step_ids || []).map(Number))
+  const resolveProducerSession = art => {
+    if (!art) return ''
+    if (art.producer_session) return String(art.producer_session)
+    const target = cleanHandle(art.producer_label || '').toLowerCase()
+    if (!target) return ''
+    const hit = members.find(m => cleanHandle(m.name || m.role || '').toLowerCase() === target)
+    return hit && hit.session ? String(hit.session) : ''
+  }
+  const renderArtifactRow = (a, idx, prefix) => {
+    const key = `${prefix}-${a.id || a.artifact_id || a.sha256 || a.name || idx}`
+    const att = { ...a, artifact_id: a.artifact_id || a.id, kind: a.kind || a.type }
+    const artScope = a.scope_id || workstream.scope_id || (scopeId === 'all' ? '' : scopeId || '')
+    const canPreview = Boolean(att.sha256 || att.data_b64 || att.text || att.body || att.mime || att.mime_type || att.artifact_id)
+    const isOpen = openArtKey === key
+    const prodSession = resolveProducerSession(a)
+    return jsxs(
+      'div',
+      {
+        className: 'hsw-deliv-row',
+        children: [
+          jsxs(
+            'div',
+            {
+              className: 'hsw-task-row',
+              children: [
+                jsx('span', { className: 'hsw-chip', children: a.friendly_kind || friendlyArtifactType(t, a.type || a.kind, att) }, 'tp'),
+                isRasterImageAttachment(att)
+                  ? jsx(AttachmentThumb, { t, ctx, viewer, scopeId: artScope, att }, 'th')
+                  : jsx(
+                      FileChip,
+                      {
+                        t,
+                        ctx,
+                        scopeId: artScope,
+                        att,
+                        expanded: isOpen,
+                        onToggle: canPreview ? () => setOpenArtKey(cur => (cur === key ? '' : key)) : undefined
+                      },
+                      'fc'
+                    ),
+                jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                a.producer_label
+                  ? prodSession && onSelectMember
+                    ? jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-link hsw-mono',
+                          onClick: () => onSelectMember(prodSession),
+                          children: `@${cleanHandle(a.producer_label)}`
+                        },
+                        'pr'
+                      )
+                    : jsx('span', { className: 'hsw-muted', children: `@${cleanHandle(a.producer_label)}` }, 'pr')
+                  : null
+              ]
+            },
+            'top'
+          ),
+          isOpen && canPreview
+            ? jsx(
+                FilePreviewDrawer,
+                {
+                  t,
+                  ctx,
+                  viewer,
+                  scopeId: artScope,
+                  att,
+                  onClose: () => setOpenArtKey('')
+                },
+                'prev'
+              )
+            : null
+        ]
+      },
+      key
+    )
+  }
+  const scopedSteps = stepIdSet.size
+    ? allSteps.filter(s => stepIdSet.has(Number(s.id || s.step_id)))
+    : workstream.scope_id
+      ? allSteps.filter(s => s.scope_id === workstream.scope_id)
+      : allSteps
+
+  const claimsSummary = (data.overview || {}).claims_summary || {}
+  const allDeliverables = claimsSummary.deliverables || (data.artifacts || []).filter(a => a.type !== 'evidence')
+  const deliverables = allDeliverables.filter(
+    a => !workstream.scope_id || !a.scope_id || a.scope_id === workstream.scope_id || stepIdSet.has(Number(a.step_id))
+  )
+  const rawEvidence = (data.artifacts || []).filter(
+    a => a.type === 'evidence' && (!workstream.scope_id || !a.scope_id || a.scope_id === workstream.scope_id)
+  )
+  const rawCount = workstream.raw_evidence_count ?? rawEvidence.length
+  const wsCancelled =
+    Number(workstream.cancelled ?? workstream.skipped) ||
+    scopedSteps.filter(s => isCancelledState(s.status || s.state)).length
+  const done = Number(workstream.done_only ?? workstream.done) || 0
+  const rawTotal = Number(workstream.total) || scopedSteps.length || 0
+  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(workstream.active_total ?? rawTotal) || scopedSteps.length || 0
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+  const wsDisp = resolveWorkstreamDisplay(workstream, done, total, wsCancelled)
+  const pTone = wsDisp.pTone
+  const stepsOrigin = useZeroOrigin(scopedSteps.length)
+  const delivOrigin = useZeroOrigin(deliverables.length)
+  const rawOrigin = useZeroOrigin(rawCount)
+
+  return jsxs('div', {
+    className: 'hsw-rows hsw-overview',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-drill-head',
+          children: [
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-back-btn',
+                onClick: onBack,
+                children: `‹ ${t('overview.back')}`
+              },
+              'back'
+            ),
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            onFilterBoard
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link-btn hsw-ws-jump-btn',
+                    onClick: () => onFilterBoard(workstream.id),
+                    children: t('overview.filterBoard')
+                  },
+                  'f-board'
+                )
+              : null,
+            onFilterMembers
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link-btn hsw-ws-jump-btn',
+                    onClick: () => onFilterMembers(workstream.id),
+                    children: t('overview.filterMembers')
+                  },
+                  'f-mem'
+                )
+              : null,
+            workstream.is_child_scope && workstream.scope_id
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link-btn',
+                    onClick: () => onSelectScope(workstream.scope_id),
+                    children: t('scope.open')
+                  },
+                  'open-scope'
+                )
+              : null
+          ]
+        },
+        'head'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-card hsw-drill-summary',
+          children: [
+            jsxs(
+              'div',
+              {
+                className: 'hsw-ws-top',
+                children: [
+                  jsx(StateDot, { state: wsDisp.state }, 'dot'),
+                  jsx('span', { className: 'hsw-ws-title', children: workstream.title }, 'title'),
+                  jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
+                  wsCancelled > 0
+                    ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
+                    : null,
+                  wsDisp.isWorking && wsDisp.hasIssues
+                    ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
+                    : null,
+                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-prog-wrap',
+                      children: [
+                        jsx(
+                          'div',
+                          {
+                            className: 'hsw-prog-track',
+                            children: jsx('div', {
+                              className: cn('hsw-prog-fill', `is-${pTone}`),
+                              style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
+                            })
+                          },
+                          'track'
+                        ),
+                        jsx(
+                          DualAbsorbMetric,
+                          {
+                            primary: done,
+                            secondary: total,
+                            format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                            tone: 'muted',
+                            primaryGainTone: 'activated',
+                            secondaryGainTone: 'info',
+                            placement: 'below',
+                            metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:done`,
+                            className: 'hsw-mono'
+                          },
+                          'cnt'
+                        )
+                      ]
+                    },
+                    'prog'
+                  )
+                ]
+              },
+              'top'
+            ),
+            workstream.description ? jsx('div', { className: 'hsw-ws-desc', children: workstream.description }, 'desc') : null
+          ]
+        },
+        'summary'
+      ),
+      scopedSteps.length
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-section',
+              children: [
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-section-label',
+                    children: [
+                      jsx('span', { children: `${t('overview.tasks')} · ` }, 'txt'),
+                      jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: scopedSteps.length,
+                          format: v => String(Math.round(v)),
+                          deltaFormat: d => Math.round(d),
+                          tone: 'muted',
+                          gainTone: 'info',
+                          placement: 'compact',
+                          animateFrom: stepsOrigin,
+                          metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:steps`
+                        },
+                        'cnt'
+                      )
+                    ]
+                  },
+                  'lbl'
+                ),
+                ...scopedSteps.map(s => {
+                  const sub = s.sub_progress || null
+                  return jsxs(
+                    'div',
+                    {
+                      className: 'hsw-task-row',
+                      title: s.goal || '',
+                      children: [
+                        jsx(StateDot, { m: s }, 'dot'),
+                        jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }, 'nm'),
+                        s.role_profile ? jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(s.role_profile) }, 'rp') : null,
+                        s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }, 'att') : null,
+                        sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }, 'frz') : null,
+                        jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                        jsx('span', { className: 'hsw-task-state', children: stateWord(t, s) }, 'st')
+                      ]
+                    },
+                    `step-${s.id || s.step_id}`
+                  )
+                })
+              ]
+            },
+            'steps-sec'
+          )
+        : null,
+      deliverables.length
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-section',
+              children: [
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-section-label',
+                    children: [
+                      jsx('span', { children: `${t('overview.deliverables')} · ` }, 'txt'),
+                      jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: deliverables.length,
+                          format: v => String(Math.round(v)),
+                          deltaFormat: d => Math.round(d),
+                          tone: 'muted',
+                          gainTone: 'good',
+                          placement: 'compact',
+                          animateFrom: delivOrigin,
+                          metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:deliv`
+                        },
+                        'cnt'
+                      ),
+                      onOpenFiles
+                        ? jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-link hsw-ws-files-link',
+                              onClick: onOpenFiles,
+                              children: t('overview.openFiles')
+                            },
+                            'files-jmp'
+                          )
+                        : null
+                    ]
+                  },
+                  'lbl'
+                ),
+                jsx(
+                  'div',
+                  {
+                    className: 'hsw-deliv-list',
+                    children: (showAllDeliv ? deliverables : deliverables.slice(0, 12)).map((a, idx) =>
+                      renderArtifactRow(a, idx, 'art')
+                    )
+                  },
+                  'list'
+                ),
+                deliverables.length > 12
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-link',
+                        onClick: () => setShowAllDeliv(v => !v),
+                        children: showAllDeliv ? t('lane.collapse') : t('attachments.showAll', deliverables.length)
+                      },
+                      'more-deliv'
+                    )
+                  : null
+              ]
+            },
+            'deliv-sec'
+          )
+        : null,
+      rawCount > 0
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-evidence-collapse',
+              children: [
+                jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-accordion-btn',
+                    'aria-expanded': showRawEvidence,
+                    onClick: () => setShowRawEvidence(v => !v),
+                    children: [
+                      jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: rawCount,
+                          format: v => t('overview.rawEvidence', Math.round(v)),
+                          deltaFormat: d => Math.round(d),
+                          tone: 'muted',
+                          gainTone: 'info',
+                          placement: 'compact',
+                          animateFrom: rawOrigin,
+                          metricKey: `wsd:${workstream.scope_id || 'root'}:${workstream.id}:raw`,
+                          className: 'hsw-muted'
+                        },
+                        'lbl'
+                      ),
+                      jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                      jsx('span', { className: 'hsw-dim', children: showRawEvidence ? '⌄' : '›' }, 'chv')
+                    ]
+                  },
+                  'tgl'
+                ),
+                showRawEvidence && rawEvidence.length
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-accordion-body',
+                        children: [
+                          jsx(
+                            'div',
+                            {
+                              className: 'hsw-deliv-list',
+                              children: (showAllEv ? rawEvidence : rawEvidence.slice(0, 20)).map((a, idx) =>
+                                renderArtifactRow(a, idx, 'ev')
+                              )
+                            },
+                            'list'
+                          ),
+                          rawEvidence.length > 20
+                            ? jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link',
+                                  onClick: () => setShowAllEv(v => !v),
+                                  children: showAllEv ? t('lane.collapse') : t('attachments.showAll', rawEvidence.length)
+                                },
+                                'more-ev'
+                              )
+                            : null
+                        ]
+                      },
+                      'body'
+                    )
+                  : null
+              ]
+            },
+            'ev-sec'
+          )
+        : null
+    ]
+  })
+}
+
+function wsChipTone(mm) {
+  if (isRetiredMember(mm)) return isCancelledState(memberFinalStepState(mm)) ? 'warn' : 'retired'
+  const s = String((mm && (mm.display_state || mm.state)) || '').toLowerCase()
+  if (s === 'working' || s === 'active') return 'working'
+  if (s === 'review') return 'review'
+  if (s === 'waiting_escalation' || (mm && mm.waiting_on_label)) return 'warn'
+  if (s === 'blocked' || s === 'failed' || s === 'error') return 'bad'
+  if (isParkedState(s)) return 'parked'
+  return 'muted'
+}
+
+const WorkstreamCard = memo(function WorkstreamCard({
+  t,
+  ws,
+  telFor,
+  onSelectWorkstream,
+  onSelectMember,
+  onFilterBoard = null,
+  onFilterMembers = null,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  podPaused = false,
+  onMutate = null
+}) {
+  const [localPaused, setLocalPaused] = useState(null)
+  const [podBusy, setPodBusy] = useState(false)
+  const [whisperOpen, setWhisperOpen] = useState(false)
+  const [whisperDraft, setWhisperDraft] = useState('')
+  const [whisperNote, setWhisperNote] = useState('')
+  const isPodPaused = localPaused !== null ? localPaused : Boolean(podPaused)
+  const podLabel = String(ws.title || ws.id || '').trim()
+  const canSteerPod = Boolean(ctx && typeof ctx.rest === 'function' && podLabel)
+
+  const togglePodPause = async e => {
+    e.stopPropagation()
+    if (!canSteerPod || podBusy) return
+    const nextPaused = !isPodPaused
+    setPodBusy(true)
+    setLocalPaused(nextPaused)
+    try {
+      await ctx.rest('/say', {
+        method: 'POST',
+        body: {
+          viewer,
+          scope_id: scopeId,
+          action: nextPaused ? 'pause_pod' : 'resume_pod',
+          pod_label: podLabel
+        }
+      })
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      setLocalPaused(!nextPaused)
+    } finally {
+      setPodBusy(false)
+    }
+  }
+
+  const sendPodWhisper = async e => {
+    e.preventDefault()
+    e.stopPropagation()
+    const msg = whisperDraft.trim()
+    if (!canSteerPod || !msg || podBusy) return
+    setPodBusy(true)
+    try {
+      await ctx.rest('/say', {
+        method: 'POST',
+        body: {
+          viewer,
+          scope_id: scopeId,
+          action: 'steer_pod',
+          pod_label: podLabel,
+          message: msg
+        }
+      })
+      setWhisperDraft('')
+      setWhisperOpen(false)
+      setWhisperNote(t('v20.podWhisperSent'))
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      setWhisperNote(t('v20.actionFailed'))
+    } finally {
+      setPodBusy(false)
+    }
+  }
+  const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
+  const done = Number(ws.done_only ?? ws.done) || 0
+  const rawTotal = Number(ws.total) || 0
+  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+  const wsDisp = resolveWorkstreamDisplay(ws, done, total, wsCancelled)
+  const pTone = wsDisp.pTone
+  const wsMembers = Array.isArray(ws.members) ? ws.members : []
+  const isLive = wsDisp.isWorking
+  let memCalls = 0
+  let memTok = 0
+  if (telFor) {
+    for (const mm of wsMembers) {
+      const mt = (mm.session && telFor[mm.session]) || null
+      if (!mt) continue
+      memCalls += Number(mt.tool_calls || mt.calls) || 0
+      memTok += Number(mt.tokens || mt.proc) || 0
+    }
+  }
+  const tele = ws.telemetry || {}
+  const calls = Math.max(Number(tele.tool_calls || tele.calls) || 0, memCalls)
+  const tok = Math.max(Number(tele.tokens || tele.proc) || 0, memTok)
+  const callsOrigin = useZeroOrigin(calls)
+  const tokOrigin = useZeroOrigin(tok)
+  const activeAct = ws.active_activity && ws.active_activity.label ? ws.active_activity : null
+  const shownMembers = wsMembers.slice(0, 6)
+  const overflowMembers = Math.max(0, wsMembers.length - 6)
+
+  return jsxs('div', {
+    role: 'button',
+    tabIndex: 0,
+    className: cn('hsw-card hsw-ws-card', isLive && 'is-live'),
+    onClick: () => onSelectWorkstream(ws.id),
+    onKeyDown: e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        onSelectWorkstream(ws.id)
+      }
+    },
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-ws-top',
+          children: [
+            jsx(StateDot, { state: wsDisp.state }, 'dot'),
+            jsx('span', { className: 'hsw-ws-title', children: ws.title }, 'title'),
+            jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
+            wsCancelled > 0
+              ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
+              : null,
+            wsDisp.isWorking && wsDisp.hasIssues
+              ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
+              : null,
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            calls || tok
+              ? jsxs(
+                  'span',
+                  {
+                    className: 'hsw-mono hsw-ws-tele',
+                    children: [
+                      calls
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: calls,
+                              format: v => t('panel.callsCompact', num(Math.round(v))),
+                              deltaFormat: d => num(Math.round(d)),
+                              tone: 'muted',
+                              gainTone: 'tools',
+                              placement: 'compact',
+                              animateFrom: callsOrigin,
+                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:calls`,
+                              title: t('panel.callsTitle')
+                            },
+                            'calls'
+                          )
+                        : null,
+                      calls && tok ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, 'sep') : null,
+                      tok
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: tok,
+                              format: v => t('panel.tokensCompact', num(Math.round(v))),
+                              deltaFormat: d => num(Math.round(d)),
+                              tone: 'muted',
+                              gainTone: 'tokens',
+                              placement: 'compact',
+                              animateFrom: tokOrigin,
+                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:tok`,
+                              title: t('foot.tokensTitle')
+                            },
+                            'tok'
+                          )
+                        : null
+                    ]
+                  },
+                  'tele'
+                )
+              : null,
+            jsxs(
+              'div',
+              {
+                className: 'hsw-prog-wrap',
+                children: [
+                  jsx(
+                    'div',
+                    {
+                      className: 'hsw-prog-track',
+                      children: jsx('div', {
+                        className: cn('hsw-prog-fill', `is-${pTone}`),
+                        style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
+                      })
+                    },
+                    'track'
+                  ),
+                  jsx(
+                    DualAbsorbMetric,
+                    {
+                      primary: done,
+                      secondary: total,
+                      format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                      tone: 'muted',
+                      primaryGainTone: 'activated',
+                      secondaryGainTone: 'info',
+                      placement: 'compact',
+                      metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:done`,
+                      className: 'hsw-mono hsw-muted'
+                    },
+                    'cnt'
+                  ),
+                  jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: '›' }, 'chev')
+                ]
+              },
+              'prog'
+            ),
+            canSteerPod
+              ? jsx(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: cn('hsw-ws-steer-btn', isPodPaused && 'is-paused'),
+                    'aria-disabled': podBusy,
+                    onClick: togglePodPause,
+                    onKeyDown: e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        togglePodPause(e)
+                      }
+                    },
+                    children: isPodPaused ? t('v20.resumePod') : t('v20.pausePod')
+                  },
+                  'pod-pause'
+                )
+              : null,
+            canSteerPod
+              ? jsx(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: cn('hsw-ws-steer-btn', whisperOpen && 'is-on'),
+                    'aria-disabled': podBusy,
+                    onClick: e => {
+                      e.stopPropagation()
+                      setWhisperOpen(v => !v)
+                      setWhisperNote('')
+                    },
+                    onKeyDown: e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.stopPropagation()
+                        e.preventDefault()
+                        setWhisperOpen(v => !v)
+                        setWhisperNote('')
+                      }
+                    },
+                    children: t('v20.whisperPod')
+                  },
+                  'pod-whisp'
+                )
+              : null
+          ]
+        },
+        'top'
+      ),
+      shownMembers.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-ws-members',
+              children: [
+                ...shownMembers.map(mm => {
+                  const chipName = String(mm.name || mm.role || mm.session || 'agent').trim()
+                  const chipTone = wsChipTone(mm)
+                  const waitClean = cleanHandle(mm.waiting_on_label)
+                  return jsxs(
+                    'span',
+                    {
+                      role: mm.session ? 'button' : undefined,
+                      tabIndex: mm.session ? 0 : undefined,
+                      className: cn('hsw-ws-chip', `is-${chipTone}`),
+                      title: waitClean
+                        ? `${chipName} · ${t('overview.waitingOn', waitClean)}`
+                        : `${chipName} · ${stateWord(t, mm)}`,
+                      onClick: e => {
+                        e.stopPropagation()
+                        if (mm.session && onSelectMember) onSelectMember(mm.session)
+                      },
+                      onKeyDown: e => {
+                        if ((e.key === 'Enter' || e.key === ' ') && mm.session && onSelectMember) {
+                          e.stopPropagation()
+                          e.preventDefault()
+                          onSelectMember(mm.session)
+                        }
+                      },
+                      children: [
+                        jsx('span', { className: cn('hsw-ws-chip-dot', `is-${chipTone}`), 'aria-hidden': 'true' }, 'd'),
+                        jsx('span', { children: `@${chipName}` }, 'n')
+                      ]
+                    },
+                    String(mm.session || chipName)
+                  )
+                }),
+                overflowMembers > 0
+                  ? jsx('span', { className: 'hsw-ws-chip-more', children: `+${overflowMembers}` }, 'more')
+                  : null,
+                onFilterBoard
+                  ? jsx(
+                      'span',
+                      {
+                        role: 'button',
+                        tabIndex: 0,
+                        className: 'hsw-ws-jump',
+                        onClick: e => {
+                          e.stopPropagation()
+                          onFilterBoard(ws.id)
+                        },
+                        onKeyDown: e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.stopPropagation()
+                            e.preventDefault()
+                            onFilterBoard(ws.id)
+                          }
+                        },
+                        children: t('overview.filterBoard')
+                      },
+                      'jb'
+                    )
+                  : null,
+                onFilterMembers
+                  ? jsx(
+                      'span',
+                      {
+                        role: 'button',
+                        tabIndex: 0,
+                        className: 'hsw-ws-jump',
+                        onClick: e => {
+                          e.stopPropagation()
+                          onFilterMembers(ws.id)
+                        },
+                        onKeyDown: e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.stopPropagation()
+                            e.preventDefault()
+                            onFilterMembers(ws.id)
+                          }
+                        },
+                        children: t('overview.filterMembers')
+                      },
+                      'jm'
+                    )
+                  : null
+              ]
+            },
+            'members'
+          )
+        : null,
+      whisperOpen
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-pod-whisper-row',
+              onClick: e => e.stopPropagation(),
+              children: [
+                jsx(
+                  'input',
+                  {
+                    type: 'text',
+                    className: 'hsw-pod-whisper-in',
+                    value: whisperDraft,
+                    placeholder: t('v20.whisperPlaceholder'),
+                    onChange: e => setWhisperDraft(e.target.value),
+                    onKeyDown: e => {
+                      if (e.key === 'Enter') sendPodWhisper(e)
+                    }
+                  },
+                  'in'
+                ),
+                jsx(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: 'hsw-ws-steer-btn is-on',
+                    'aria-disabled': podBusy || !whisperDraft.trim(),
+                    onClick: sendPodWhisper,
+                    onKeyDown: e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        sendPodWhisper(e)
+                      }
+                    },
+                    children: t('v20.sendWhisper')
+                  },
+                  'go'
+                )
+              ]
+            },
+            'pod-whisper-form'
+          )
+        : whisperNote
+          ? jsx('div', { className: 'hsw-dim hsw-pod-note', children: whisperNote }, 'pod-note')
+          : null,
+      activeAct
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-ws-whisper',
+              title: activeAct.detail || activeAct.label,
+              children: [
+                jsx(ActivityIcon, { kind: activeAct.kind }, 'ico'),
+                jsx('span', { className: 'hsw-ellipsis', children: activeAct.label }, 'lbl')
+              ]
+            },
+            'whisper'
+          )
+        : ws.description
+          ? jsx('div', { className: 'hsw-ws-desc', children: ws.description }, 'desc')
+          : null
+    ]
+  })
+})
+
+const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectMember }) {
+  const name = String(tm.name || tm.role || 'Coordinator').trim()
+  const actInfo = useMemberLiveActivity(tm)
+  const retired = actInfo.retired
+  const dormant = actInfo.dormant
+  const settled = actInfo.settled
+  const working = actInfo.working
+  const isStandby = actInfo.isStandby
+  const parked = !retired && !settled && !working && isParkedState(tm.display_state || tm.state)
+  const liveAct = actInfo.liveAct
+  const preview = String(tm.last_message_preview || tm.objective || '').trim()
+  const waitClean = cleanHandle(tm.waiting_on_label)
+  const mTel = tel || tm.telemetry || {}
+  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const tokCount = Number(mTel.tokens || mTel.proc) || 0
+  const lastSeq = Number(tm.last_seq) || 0
+  const callsOrigin = useZeroOrigin(callsCount)
+  const tokOrigin = useZeroOrigin(tokCount)
+  const seqOrigin = useZeroOrigin(lastSeq)
+  const badges = Array.isArray(tm.badges) ? tm.badges : []
+  const avatarRole = normalizeAvatarRole(tm.avatar_role, tm.role_profile, name)
+
+  return jsxs('button', {
+    type: 'button',
+    className: cn('hsw-card hsw-team-card', working && 'is-live', isStandby && 'is-standby'),
+    'data-standby': isStandby ? '1' : '0',
+    'data-dormant': dormant ? '1' : '0',
+    'data-settled': settled ? '1' : '0',
+    onClick: () => tm.session && onSelectMember(tm.session),
+    children: [
+      isStandby ? jsx('span', { className: 'hsw-standby-veil', 'aria-hidden': 'true' }, 'veil') : null,
+      jsx(
+        RoleAvatar,
+        {
+          role: avatarRole,
+          memberName: name,
+          size: compact ? 48 : 64,
+          retired,
+          state: tm.display_state || tm.state || '',
+          phase: actInfo.phase,
+          activityKind: actInfo.activityKind,
+          seed: tm.session || name,
+          animated: true,
+          inspectLabel: t('mascot.inspectHint', name),
+          inspectData: {
+            session: tm.session || '',
+            name,
+            member: tm,
+            tel: mTel
+          }
+        },
+        'av'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'hsw-team-info',
+          children: [
+            jsxs(
+              'div',
+              {
+                className: 'hsw-team-top',
+                children: [
+                  jsx('span', { className: 'hsw-team-name', children: name }, 'name'),
+                  tm.state || tm.display_state ? jsx(StateDot, { m: tm }, 'dot') : null,
+                  !isStandby && !retired
+                    ? jsx(
+                        MascotActivityBubble,
+                        {
+                          t,
+                          animState: actInfo.animState,
+                          detail: liveAct ? '' : actInfo.activityDetail,
+                          toolName: liveAct ? '' : actInfo.toolName
+                        },
+                        'bub'
+                      )
+                    : null,
+                  parked && !liveAct && actInfo.waitingOnWorkers.length === 0
+                    ? jsx('span', { className: 'hsw-parked-chip', title: t('members.parkedHint'), children: t('members.parkedBadge') }, 'pk')
+                    : null,
+                  waitClean
+                    ? jsx('span', { className: 'hsw-handoff-chip', children: t('overview.waitingOn', waitClean) }, 'wo')
+                    : null,
+                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                  callsCount > 0
+                    ? jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: callsCount,
+                          format: v => t('panel.callsCompact', num(Math.round(v))),
+                          deltaFormat: d => num(Math.round(d)),
+                          tone: 'muted',
+                          gainTone: 'tools',
+                          placement: 'compact',
+                          animateFrom: callsOrigin,
+                          metricKey: `tm:${tm.session || name}:calls`,
+                          className: 'hsw-mono hsw-dim'
+                        },
+                        'calls'
+                      )
+                    : null,
+                  tokCount > 0
+                    ? jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: tokCount,
+                          format: v => t('panel.tokensCompact', num(Math.round(v))),
+                          deltaFormat: d => num(Math.round(d)),
+                          tone: 'muted',
+                          gainTone: 'tokens',
+                          placement: 'compact',
+                          animateFrom: tokOrigin,
+                          metricKey: `tm:${tm.session || name}:tok`,
+                          className: 'hsw-mono hsw-dim'
+                        },
+                        'tok'
+                      )
+                    : null,
+                  lastSeq > 0
+                    ? jsx(
+                        AbsorbMetric,
+                        {
+                          rawValue: lastSeq,
+                          format: v => `#${Math.round(v)}`,
+                          deltaFormat: d => Math.round(d),
+                          tone: 'dim',
+                          gainTone: 'posts',
+                          placement: 'compact',
+                          animateFrom: seqOrigin,
+                          metricKey: `tm:${tm.session || name}:seq`,
+                          className: 'hsw-mono hsw-dim'
+                        },
+                        'seq'
+                      )
+                    : null
+                ]
+              },
+              'top'
+            ),
+            badges.length > 0 ? jsx(BadgeRow, { badges, max: 2 }, 'bdg') : null,
+            liveAct ? jsx(LiveActivityPill, { activity: liveAct, working: working || actInfo.animState === 'waiting_tool' }, 'act') : null,
+            preview ? jsx('div', { className: 'hsw-team-preview', children: preview }, 'prev') : null
+          ]
+        },
+        'info'
+      )
+    ]
+  })
+})
+
+const isWatchdogEscalation = esc =>
+  Boolean(
+    esc &&
+      (/watchdog\s*pause/i.test(String(esc.summary || '')) ||
+        /watchdog\s*pause/i.test(String(esc.body || '')) ||
+        String(esc.kind || '').toLowerCase() === 'watchdog_pause' ||
+        esc.is_watchdog)
+  )
+
+const isCheckFileEntry = item => {
+  const kind = String((item && item.kind) || '').toLowerCase()
+  const type = String((item && item.type) || '').toLowerCase()
+  const name = String((item && (item.name || item.path)) || '').toLowerCase()
+  if (
+    type === 'evidence' ||
+    kind === 'evidence' ||
+    kind === 'verdict' ||
+    kind === 'check' ||
+    kind === 'test' ||
+    kind === 'log' ||
+    kind === 'stdout' ||
+    kind === 'stderr'
+  ) {
+    return true
+  }
+  return /\.(log)$/i.test(name)
+}
+
+const isNoteFileEntry = item => {
+  if (!item || typeof item !== 'object') return false
+  if (isRasterImageAttachment(item) || isCheckFileEntry(item)) return false
+  const cat = String(item.category || '').toLowerCase().trim()
+  if (cat === 'note' || cat === 'notes' || cat === 'report' || cat === 'summary') return true
+  const fk = String(item.friendly_kind || '').toLowerCase().trim()
+  if (fk === 'note' || fk === 'notes' || fk === 'report' || fk === 'summary') return true
+  const tp = String(item.type || item.kind || '').toLowerCase().trim()
+  const nm = String(item.name || item.path || '').toLowerCase().trim()
+  if (tp === 'note' || tp === 'notes' || tp === 'summary' || tp === 'report') return true
+  if ((nm === 'submit' || nm === 'summary' || nm === 'report') && !isDiffAttachment(item, String(item.text || item.body || ''))) {
+    return true
+  }
+  return false
+}
+
+function normalizeFilesData(data) {
+  const d = data || {}
+  const serverFiles = d.files && typeof d.files === 'object' ? d.files : null
+  const overview = d.overview || {}
+  const claimsSummary = overview.claims_summary || {}
+  const rawPool = []
+  const serverList = serverFiles
+    ? Array.isArray(serverFiles.items)
+      ? serverFiles.items
+      : Array.isArray(serverFiles.all)
+        ? serverFiles.all
+        : null
+    : null
+  if (serverList) {
+    rawPool.push(...serverList)
+  } else {
+    if (Array.isArray(d.artifacts)) rawPool.push(...d.artifacts)
+    if (Array.isArray(claimsSummary.deliverables)) rawPool.push(...claimsSummary.deliverables)
+    for (const m of Array.isArray(d.messages) ? d.messages : []) {
+      if (!m || !Array.isArray(m.attachments)) continue
+      for (const att of m.attachments) {
+        if (!att || typeof att !== 'object') continue
+        rawPool.push({
+          ...att,
+          board_seq: m.board_seq ?? m.seq,
+          producer_label: att.producer_label || m.sender_label || m.sender_name || '',
+          producer_session: att.producer_session || m.sender_session || '',
+          scope_id: att.scope_id || m.scope_id || '',
+          scope_label: att.scope_label || m.scope_label || ''
+        })
+      }
+    }
+  }
+
+  const byKey = new Map()
+  for (const item of rawPool) {
+    if (!item || typeof item !== 'object') continue
+    const attId = item.artifact_id || item.id || ''
+    const sha = String(item.sha256 || '').trim()
+    const nm = String(item.name || item.path || attId || '').trim()
+    if (!nm && !sha && !attId) continue
+    const tp = String(item.type || item.kind || '').toLowerCase()
+    const bodySig = String(item.body || item.cmd || '').trim().slice(0, 120)
+    const key = sha
+      ? `sha:${sha}`
+      : !sha && (tp === 'evidence' || EVIDENCE_SLUG_RE.test(nm)) && bodySig
+        ? `ev:${tp}:${nm}:${bodySig}`
+        : attId
+          ? `id:${attId}`
+          : `nm:${nm}:${item.producer_session || item.producer_label || ''}`
+    const prev = byKey.get(key)
+    byKey.set(key, prev ? { ...prev, ...item } : item)
+  }
+
+  const all = [...byKey.values()].map(item => ({
+    ...item,
+    artifact_id: item.artifact_id || item.id,
+    kind: item.kind || item.type || (isRasterImageAttachment(item) ? 'image' : 'file')
+  }))
+  const images = (serverFiles && Array.isArray(serverFiles.images) ? serverFiles.images : null) || all.filter(isRasterImageAttachment)
+  const checks = (serverFiles && Array.isArray(serverFiles.checks) ? serverFiles.checks : null) || all.filter(it => !isRasterImageAttachment(it) && isCheckFileEntry(it))
+  const notes = (serverFiles && Array.isArray(serverFiles.notes) ? serverFiles.notes : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && isNoteFileEntry(it))
+  const rawDiffs = (serverFiles && Array.isArray(serverFiles.diffs) ? serverFiles.diffs : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && !isNoteFileEntry(it))
+  const diffs = serverFiles && Array.isArray(serverFiles.notes) ? rawDiffs : rawDiffs.filter(it => !isNoteFileEntry(it))
+  const locks = (serverFiles && Array.isArray(serverFiles.locks) ? serverFiles.locks : null) || (claimsSummary.active || d.claims || [])
+  return { all, images, diffs, notes, checks, locks }
+}
+
+function normalizeBlackboardData(data) {
+  const d = data || {}
+  const bb = d.blackboard && typeof d.blackboard === 'object' ? d.blackboard : null
+  const awaiting = d.awaiting || {}
+  const overview = d.overview || {}
+  const closed = Boolean((d.status || {}).closed)
+
+  const rawOpen = bb && Array.isArray(bb.open_decisions)
+    ? bb.open_decisions
+    : closed
+      ? []
+      : [
+          ...(Array.isArray(awaiting.human_escalations) ? awaiting.human_escalations : []),
+          ...(Array.isArray(awaiting.internal_escalations) ? awaiting.internal_escalations : [])
+        ]
+  const rawResolved = bb && Array.isArray(bb.resolved_decisions)
+    ? bb.resolved_decisions
+    : (Array.isArray(awaiting.escalations_resolved) ? awaiting.escalations_resolved.filter(e => e && e.resolved) : [])
+
+  const dedup = list => {
+    const seen = new Set()
+    const out = []
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      const k = String(item.seq ?? item.id ?? item.key ?? JSON.stringify(item))
+      if (seen.has(k)) continue
+      seen.add(k)
+      out.push(item)
+    }
+    return out
+  }
+
+  const anchor = overview.vision_anchor || (d.active_scope || {}).vision_anchor
+  const fallbackFacts = []
+  if (anchor && (anchor.title || anchor.anchor)) {
+    fallbackFacts.push({
+      id: 'vision-anchor',
+      title: anchor.title || anchor.anchor,
+      body: anchor.summary || anchor.body || '',
+      kind: 'contract',
+      owner_label: anchor.owner_label || 'coordinator'
+    })
+  }
+  const fallbackReviews = []
+  for (const m of Array.isArray(d.messages) ? d.messages : []) {
+    if (!m) continue
+    const kind = String(m.kind || '').toLowerCase()
+    if (kind === 'verdict' || kind === 'verdict_pass' || kind === 'verdict_fail') {
+      fallbackReviews.push({
+        seq: m.board_seq ?? m.seq,
+        kind,
+        sender_label: m.sender_label || m.sender_name || '',
+        summary: clipText(m.body || '', 120)
+      })
+    } else if (kind === 'fact' || kind === 'contract') {
+      fallbackFacts.push({
+        seq: m.board_seq ?? m.seq,
+        kind,
+        sender_label: m.sender_label || m.sender_name || '',
+        summary: clipText(m.body || '', 120)
+      })
+    }
+  }
+
+  const rawBbChecks = bb
+    ? Array.isArray(bb.checks)
+      ? bb.checks
+      : bb.checks && Array.isArray(bb.checks.items)
+        ? bb.checks.items
+        : []
+    : []
+  const rawBbReviews = bb && Array.isArray(bb.reviews)
+    ? bb.reviews.map(rv => ({
+        ...rv,
+        kind: rv.kind || 'review',
+        title: rv.title || (rv.artifact_ref ? `Review: ${shortPath(rv.artifact_ref)}` : `Review #${rv.id || ''}`.trim()),
+        summary:
+          rv.summary ||
+          `${rv.state || 'open'} · round ${rv.round || 1}/${rv.max_rounds || 2} · ${Number(rv.votes_count) || 0} votes${rv.blind && rv.state === 'open' ? ' (sealed)' : ''}`
+      }))
+    : []
+
+  const facts = dedup([
+    ...(bb && Array.isArray(bb.facts) ? bb.facts : []),
+    ...(bb && Array.isArray(bb.contracts) ? bb.contracts : []),
+    ...(bb ? [] : fallbackFacts)
+  ])
+  const checks = (() => {
+    const raw = [
+      ...rawBbChecks,
+      ...rawBbReviews,
+      ...(bb
+        ? []
+        : [
+            ...fallbackReviews,
+            ...((d.artifacts || []).filter(isCheckFileEntry).map(a => ({
+              id: a.id || a.artifact_id || a.name,
+              name: a.name,
+              cmd: (a.meta && (a.meta.cmd || a.meta.command)) || '',
+              body: a.body || '',
+              summary: a.summary || '',
+              sender_label: a.producer_label || '',
+              kind: a.type || a.kind || 'check'
+            })))
+          ])
+    ]
+    const seen = new Set()
+    const out = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const disp = humanizeCheckDisplay(item)
+      const semKey =
+        disp.isSlug || String(item.kind || '').toLowerCase() === 'evidence'
+          ? `chk:${String(item.kind || 'check').toLowerCase()}:${disp.title}:${String(item.status || '').toLowerCase()}:${item.exit_code ?? ''}`
+          : String(item.seq ?? item.id ?? item.key ?? JSON.stringify(item))
+      if (seen.has(semKey)) continue
+      seen.add(semKey)
+      out.push(item)
+    }
+    return out
+  })()
+
+  return {
+    open: dedup(rawOpen),
+    resolved: dedup(rawResolved),
+    facts,
+    checks
+  }
+}
+
+function exportSwarmBundle(data, telemetry) {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof document === 'undefined') {
+    return false
+  }
+  const d = data || {}
+  const swarm = d.root_swarm || d.swarm || {}
+  const payload = {
+    version: resolvePluginVersion(d),
+    exported_at: new Date().toISOString(),
+    swarm,
+    active_scope: d.active_scope || null,
+    status: d.status || null,
+    overview: d.overview || null,
+    members: d.members || [],
+    steps: d.steps || [],
+    files: d.files || normalizeFilesData(d),
+    blackboard: d.blackboard || normalizeBlackboardData(d),
+    messages: d.messages || [],
+    telemetry: telemetry || null
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  try {
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `hermes-swarm-${String(swarm.short || 'bundle').replace(/[^a-z0-9_-]+/gi, '-')}.json`
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+  return true
+}
+
+const BlackboardPanel = memo(function BlackboardPanel({
+  t,
+  ctx,
+  data,
+  escHandled = {},
+  escSending = null,
+  escReplySeq = null,
+  escReplyDraft = '',
+  onSetReplySeq,
+  onSetReplyDraft,
+  onSubmitDecision,
+  onSubmitWatchdog,
+  onOpenBoardSeq,
+  onSelectMember,
+  onOpenBoardDecisions
+}) {
+  const bb = useMemo(() => normalizeBlackboardData(data), [data])
+  const totalCount = bb.open.length + bb.resolved.length + bb.facts.length + bb.checks.length
+  const [section, setSection] = useState(() => (bb.open.length ? 'open' : bb.facts.length ? 'facts' : bb.checks.length ? 'checks' : 'resolved'))
+  const [showAll, setShowAll] = useState(false)
+
+  useEffect(() => {
+    const counts = { open: bb.open.length, resolved: bb.resolved.length, facts: bb.facts.length, checks: bb.checks.length }
+    if ((counts[section] || 0) === 0 && totalCount > 0) {
+      const next = ['open', 'facts', 'checks', 'resolved'].find(k => counts[k] > 0)
+      if (next) setSection(next)
+    }
+  }, [bb.open.length, bb.resolved.length, bb.facts.length, bb.checks.length, totalCount, section])
+
+  const openOrigin = useZeroOrigin(bb.open.length)
+
+  if (totalCount === 0) return null
+
+  const items = bb[section] || []
+  const shown = showAll ? items : items.slice(0, 6)
+  const members = data.members || []
+
+  const jumpToSender = row => {
+    if (!onSelectMember || !row) return
+    if (row.sender_session || row.author_session) {
+      onSelectMember(row.sender_session || row.author_session)
+      return
+    }
+    const target = cleanHandle(row.sender_label || row.author_label || row.owner_label || row.producer_label || '').toLowerCase()
+    if (!target) return
+    const hit = members.find(m => cleanHandle(m.name || m.role || '').toLowerCase() === target)
+    if (hit && hit.session) onSelectMember(hit.session)
+  }
+
+  return jsxs('section', {
+    className: 'hsw-card hsw-bb-card',
+    'aria-label': t('blackboard.title'),
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-bb-head',
+          children: [
+            jsx('span', { className: 'hsw-section-label-inline', children: t('blackboard.title') }, 'lbl'),
+            bb.open.length > 0
+              ? jsx(
+                  AbsorbMetric,
+                  {
+                    rawValue: bb.open.length,
+                    format: v => String(Math.round(v)),
+                    deltaFormat: d => Math.round(d),
+                    tone: 'wait',
+                    gainTone: 'attention',
+                    dropTone: 'activated',
+                    bidirectional: true,
+                    placement: 'compact',
+                    animateFrom: openOrigin,
+                    metricKey: scopeMetricKey(data, 'bb-open'),
+                    className: 'hsw-pill'
+                  },
+                  'cnt'
+                )
+              : null,
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            onOpenBoardDecisions
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link',
+                    onClick: onOpenBoardDecisions,
+                    children: t('blackboard.viewAll')
+                  },
+                  'all'
+                )
+              : null
+          ]
+        },
+        'hd'
+      ),
+      jsx(
+        'div',
+        {
+          className: 'hsw-seg hsw-bb-tabs',
+          role: 'tablist',
+          'aria-label': t('blackboard.title'),
+          children: [
+            { id: 'open', label: t('blackboard.tabOpen'), count: bb.open.length },
+            { id: 'resolved', label: t('blackboard.tabResolved'), count: bb.resolved.length },
+            { id: 'facts', label: t('blackboard.tabFacts'), count: bb.facts.length },
+            { id: 'checks', label: t('blackboard.tabChecks'), count: bb.checks.length }
+          ].map(tb => {
+            const isEmpty = tb.count === 0
+            return jsxs(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                'aria-selected': section === tb.id,
+                disabled: isEmpty,
+                'aria-disabled': isEmpty ? 'true' : undefined,
+                className: cn('hsw-seg-btn', section === tb.id && 'is-on', isEmpty && 'is-disabled'),
+                onClick: isEmpty
+                  ? undefined
+                  : () => {
+                      setSection(tb.id)
+                      setShowAll(false)
+                    },
+                children: [
+                  jsx('span', { children: tb.label }, 't'),
+                  tb.count > 0 ? jsx('span', { className: 'hsw-mono hsw-dim', children: ` ${tb.count}` }, 'c') : null
+                ]
+              },
+              tb.id
+            )
+          })
+        },
+        'tabs'
+      ),
+      jsx(
+        'div',
+        {
+          className: 'hsw-bb-sub',
+          children:
+            section === 'open'
+              ? t('blackboard.subOpen')
+              : section === 'resolved'
+                ? t('blackboard.subResolved')
+                : section === 'facts'
+                  ? t('blackboard.subFacts')
+                  : t('blackboard.subChecks')
+        },
+        'sub'
+      ),
+      shown.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-bb-list',
+              children: [
+                ...shown.map((item, idx) => {
+                  const seq = Number(item.seq || item.evidence_ref || item.board_seq || 0)
+                  const handled = seq ? escHandled[seq] : ''
+                  const sending = seq && escSending === seq
+                  const replyOpen = seq && escReplySeq === seq
+                  const who = cleanHandle(item.sender_label || item.author_label || item.owner_label || item.producer_label || item.author || '')
+                  const isCheckRow = section === 'checks'
+                  const checkDisp = isCheckRow ? humanizeCheckDisplay(item, t) : null
+                  const headTitle = isCheckRow ? checkDisp.title : cleanUiText(item.title || item.key || item.name || '')
+                  const rawVal = isCheckRow
+                    ? checkDisp.detail
+                    : item.summary ??
+                      item.statement ??
+                      (item.value !== undefined && item.value !== null
+                        ? typeof item.value === 'object'
+                          ? JSON.stringify(item.value)
+                          : String(item.value)
+                        : null) ??
+                      item.body ??
+                      item.cmd ??
+                      ''
+                  const detailTxt = cleanUiText(rawVal)
+                  const showTitle = Boolean(headTitle && headTitle !== detailTxt)
+                  const body = detailTxt || (showTitle ? '' : headTitle)
+                  const stLower = String(item.status || item.state || '').toLowerCase()
+                  const isVerified = Boolean(item.verified || stLower === 'verified' || stLower === 'passed' || stLower === 'converged')
+                  const isFailed = !isVerified && (stLower === 'failed' || stLower === 'error')
+                  const showActions = section === 'open' && seq > 0 && ctx
+                  return jsxs(
+                    'div',
+                    {
+                      className: 'hsw-bb-row',
+                      children: [
+                        jsxs(
+                          'div',
+                          {
+                            className: 'hsw-bb-row-top',
+                            children: [
+                              seq > 0
+                                ? jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-esc-chip hsw-mono',
+                                      onClick: () => onOpenBoardSeq && onOpenBoardSeq(seq),
+                                      children: `#${seq}`
+                                    },
+                                    'seq'
+                                  )
+                                : null,
+                              item.kind
+                                ? jsx('span', { className: 'hsw-chip', children: friendlyArtifactType(t, item.kind) }, 'kd')
+                                : null,
+                              isVerified
+                                ? jsx('span', { className: 'hsw-chip is-kind-verdict', 'aria-label': 'Verified', children: '✓' }, 'ver')
+                                : null,
+                              isFailed
+                                ? jsx(
+                                    'span',
+                                    {
+                                      className: 'hsw-chip is-kind-fail hsw-mono',
+                                      'aria-label': t('blackboard.checkFailed'),
+                                      children: item.exit_code != null ? `✕ ${item.exit_code}` : '✕'
+                                    },
+                                    'fail'
+                                  )
+                                : null,
+                              who
+                                ? jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-link hsw-mono',
+                                      onClick: () => jumpToSender(item),
+                                      children: `@${who}`
+                                    },
+                                    'who'
+                                  )
+                                : null,
+                              showTitle ? jsx('strong', { className: cn('hsw-bb-title', isCheckRow && 'hsw-mono'), children: headTitle }, 'ttl') : null,
+                              body ? jsx('span', { className: 'hsw-bb-text', children: body }, 'txt') : null
+                            ]
+                          },
+                          'top'
+                        ),
+                        showActions
+                          ? jsxs(
+                              'div',
+                              {
+                                className: 'hsw-esc-actions',
+                                children: [
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
+                                      disabled: Boolean(handled || sending),
+                                      onClick: () => onSubmitDecision(item, t('overview.approveBody', seq), 'approved'),
+                                      children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
+                                    },
+                                    'app'
+                                  ),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn', replyOpen && 'is-open', handled === 'replied' && 'is-done'),
+                                      disabled: Boolean(handled || sending),
+                                      onClick: () => {
+                                        onSetReplySeq(cur => (cur === seq ? null : seq))
+                                        onSetReplyDraft('')
+                                      },
+                                      children: handled === 'replied' ? t('overview.replied') : t('feed.reply')
+                                    },
+                                    'rep'
+                                  ),
+                                  isWatchdogEscalation(item)
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: cn('hsw-esc-btn is-dismiss', handled === 'dismissed' && 'is-done'),
+                                          disabled: Boolean(handled || sending),
+                                          onClick: () => onSubmitWatchdog(item, 'dismiss_watchdog', 'dismissed'),
+                                          children: handled === 'dismissed' ? t('overview.dismissed') : t('overview.dismissWatchdog')
+                                        },
+                                        'wd-dismiss'
+                                      )
+                                    : null,
+                                  isWatchdogEscalation(item)
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: cn('hsw-esc-btn is-cancel', handled === 'cancelled' && 'is-done'),
+                                          disabled: Boolean(handled || sending),
+                                          onClick: () => onSubmitWatchdog(item, 'cancel_scope', 'cancelled'),
+                                          children: handled === 'cancelled' ? t('overview.cancelled') : t('overview.cancelSwarm')
+                                        },
+                                        'wd-cancel'
+                                      )
+                                    : null
+                                ]
+                              },
+                              'acts'
+                            )
+                          : null,
+                        showActions && replyOpen && !handled
+                          ? jsxs(
+                              'div',
+                              {
+                                className: 'hsw-esc-reply-row',
+                                children: [
+                                  jsx(
+                                    'input',
+                                    {
+                                      type: 'text',
+                                      className: 'hsw-say-input',
+                                      value: escReplyDraft,
+                                      placeholder: t('overview.replyPlaceholder', seq),
+                                      'aria-label': t('overview.replyPlaceholder', seq),
+                                      onChange: ev => onSetReplyDraft(ev.target.value),
+                                      onKeyDown: ev => {
+                                        if (ev.key === 'Enter' && escReplyDraft.trim()) {
+                                          ev.preventDefault()
+                                          onSubmitDecision(item, escReplyDraft, 'replied')
+                                        }
+                                      }
+                                    },
+                                    'inp'
+                                  ),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-say-send',
+                                      disabled: Boolean(sending || !escReplyDraft.trim()),
+                                      onClick: () => onSubmitDecision(item, escReplyDraft, 'replied'),
+                                      children: t('say.send')
+                                    },
+                                    'snd'
+                                  )
+                                ]
+                              },
+                              'rrow'
+                            )
+                          : null
+                      ]
+                    },
+                    `bb-${section}-${item.seq || item.id || idx}`
+                  )
+                }),
+                items.length > 6
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'hsw-link',
+                        onClick: () => setShowAll(v => !v),
+                        children: showAll ? t('lane.collapse') : t('attachments.showAll', items.length)
+                      },
+                      'more'
+                    )
+                  : null
+              ]
+            },
+            'list'
+          )
+        : jsx('div', { className: 'hsw-bb-empty hsw-dim', children: t('blackboard.empty') }, 'emp')
+    ]
+  })
+})
+

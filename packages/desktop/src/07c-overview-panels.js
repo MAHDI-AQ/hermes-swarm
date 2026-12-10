@@ -1,0 +1,1302 @@
+const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
+  t,
+  ctx,
+  viewer,
+  scopeId,
+  campaign,
+  onOpenFiles = null,
+  onMutate = null
+}) {
+  const [busyAction, setBusyAction] = useState('')
+  const [briefOpen, setBriefOpen] = useState(null)
+  const [fetchedBrief, setFetchedBrief] = useState(null)
+
+  if (!campaign || typeof campaign !== 'object') return null
+
+  const campId = String(campaign.campaign_id || campaign.id || '')
+  const mode = String(campaign.mode || 'bounded').toLowerCase()
+  const state = String(campaign.state || 'running').toLowerCase()
+  const curEpoch = Math.max(0, Number(campaign.current_epoch) || 0)
+  const maxEpochs = Math.max(curEpoch, Number(campaign.max_epochs) || 0)
+  const epochs = Array.isArray(campaign.epochs) ? campaign.epochs : []
+  const backlog = (campaign.backlog_counts && typeof campaign.backlog_counts === 'object') ? campaign.backlog_counts : {}
+  const budget = (campaign.budget_status && typeof campaign.budget_status === 'object') ? campaign.budget_status : null
+  const budgetState = String((budget && budget.status) || 'ok').toLowerCase()
+  const isPaused = state === 'paused' || budgetState === 'freeze_100'
+  const isConverged = state === 'converged' || state === 'completed' || state === 'done'
+  const defaultBriefOpen = isConverged || isPaused
+  const showBrief = briefOpen !== null ? briefOpen : defaultBriefOpen
+
+  const epochSlots = useMemo(() => {
+    const byNum = new Map()
+    for (const ep of epochs) {
+      if (ep && ep.epoch_num != null) byNum.set(Number(ep.epoch_num), ep)
+    }
+    const count = Math.min(12, Math.max(epochs.length, curEpoch, Math.min(maxEpochs, 6)))
+    const list = []
+    for (let i = 1; i <= count; i++) {
+      const ep = byNum.get(i)
+      const st = ep ? String(ep.status || ep.state || '').toLowerCase() : i < curEpoch ? 'done' : i === curEpoch ? (isPaused ? 'paused' : 'active') : 'pending'
+      list.push({ num: i, st, ep })
+    }
+    return list
+  }, [epochs, curEpoch, maxEpochs, isPaused])
+
+  useEffect(() => {
+    if (!showBrief || !ctx || typeof ctx.rest !== 'function' || !viewer) return undefined
+    let alive = true
+    const qs = new URLSearchParams()
+    qs.set('viewer', viewer)
+    if (scopeId) qs.set('scope_id', scopeId)
+    if (campId) qs.set('campaign_id', campId)
+    ctx
+      .rest(`/brief?${qs.toString()}`)
+      .then(res => {
+        if (alive && res && res.ok !== false) setFetchedBrief(res)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [showBrief, ctx, viewer, scopeId, campId, curEpoch, state])
+
+  const sendControl = async action => {
+    if (!ctx || typeof ctx.rest !== 'function' || busyAction) return
+    setBusyAction(action)
+    try {
+      await ctx.rest('/campaign/control', {
+        method: 'POST',
+        body: { viewer, scope_id: scopeId || '', campaign_id: campId, action }
+      })
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      /* ignore transient error */
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const digestText = cleanUiText(
+    (fetchedBrief && (fetchedBrief.morning_digest || fetchedBrief.digest || fetchedBrief.summary)) ||
+      campaign.morning_digest_preview ||
+      ''
+  )
+  const verifiedEpochs = epochs.filter(ep => ['done', 'verified', 'passed', 'completed'].includes(String((ep && (ep.status || ep.state)) || '').toLowerCase())).length
+  const pctBudget = budget && Number(budget.pct) >= 0 ? Math.min(100, Math.round(Number(budget.pct))) : budgetState === 'freeze_100' ? 100 : budgetState === 'warn_80' ? 80 : 0
+
+  return jsxs('section', {
+    className: cn('hsw-card hsw-campaign-card', isPaused && 'is-paused', isConverged && 'is-converged'),
+    'data-campaign-id': campId || 'campaign',
+    'data-campaign-state': state,
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-campaign-head',
+          children: [
+            jsx('span', { className: 'hsw-section-label-inline', children: t('campaign.title') }, 'lbl'),
+            jsx('span', { className: 'hsw-chip hsw-mono', children: mode }, 'md'),
+            jsx(
+              'span',
+              {
+                className: cn('hsw-chip hsw-mono', isConverged ? 'is-good' : isPaused ? 'is-warn' : 'is-live'),
+                children: isConverged ? t('campaign.converged') : isPaused ? t('campaign.paused') : t('campaign.running')
+              },
+              'st'
+            ),
+            maxEpochs > 0
+              ? jsx('span', { className: 'hsw-mono hsw-dim', children: `E${curEpoch}/${maxEpochs}` }, 'epc')
+              : null,
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            !isConverged && ctx && viewer
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: cn('hsw-esc-btn', isPaused ? 'is-approve' : ''),
+                    'data-campaign-ctrl': isPaused ? 'resume' : 'pause',
+                    disabled: Boolean(busyAction),
+                    onClick: () => sendControl(isPaused ? 'resume' : 'pause'),
+                    children: isPaused ? t('campaign.resume') : t('campaign.pauseAfterEpoch')
+                  },
+                  'ctrl'
+                )
+              : null
+          ]
+        },
+        'hd'
+      ),
+      epochSlots.length
+        ? jsx(
+            'div',
+            {
+              className: 'hsw-epoch-strip',
+              'data-epoch-strip': '1',
+              children: epochSlots.map((slot, idx) => {
+                const isDone = ['done', 'verified', 'passed', 'completed'].includes(slot.st)
+                const isAct = ['active', 'running'].includes(slot.st)
+                const isFail = ['failed', 'error'].includes(slot.st)
+                const glyph = isDone ? '✓' : isAct ? '●' : isFail ? '✕' : '○'
+                const tip = slot.ep && slot.ep.summary ? `E${slot.num}: ${cleanUiText(slot.ep.summary)}` : `Epoch ${slot.num} (${slot.st})`
+                return jsxs(
+                  'span',
+                  {
+                    className: 'hsw-epoch-node-wrap',
+                    children: [
+                      idx > 0 ? jsx('span', { className: 'hsw-epoch-arrow hsw-dim', 'aria-hidden': 'true', children: '→' }, 'ar') : null,
+                      jsx(
+                        'span',
+                        {
+                          className: cn('hsw-epoch-pill hsw-mono', isDone && 'is-done', isAct && 'is-active', isFail && 'is-fail'),
+                          title: tip,
+                          children: `E${slot.num} ${glyph}`
+                        },
+                        'pl'
+                      )
+                    ]
+                  },
+                  String(slot.num)
+                )
+              })
+            },
+            'strip'
+          )
+        : null,
+      budget
+        ? jsxs(
+            'div',
+            {
+              className: cn('hsw-budget-gauge', budgetState === 'freeze_100' && 'is-freeze', budgetState === 'warn_80' && 'is-warn'),
+              'data-budget-status': budgetState,
+              children: [
+                jsx('span', { className: 'hsw-dim', children: t('campaign.budget') }, 'bl'),
+                jsx(
+                  'span',
+                  {
+                    className: 'hsw-budget-track',
+                    children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctBudget}%` } }, 'bf')
+                  },
+                  'bt'
+                ),
+                jsx(
+                  'span',
+                  {
+                    className: 'hsw-mono hsw-dim',
+                    children: budgetState === 'freeze_100' ? t('campaign.budgetFreeze') : budgetState === 'warn_80' ? t('campaign.budgetWarn') : `${pctBudget}%`
+                  },
+                  'bs'
+                )
+              ]
+            },
+            'bdg'
+          )
+        : null,
+      jsxs(
+        'div',
+        {
+          className: 'hsw-brief-card',
+          'data-morning-brief': '1',
+          children: [
+            jsxs(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-group-toggle hsw-brief-tgl',
+                'aria-expanded': showBrief,
+                onClick: () => setBriefOpen(!showBrief),
+                children: [
+                  jsx('span', { className: 'hsw-section-label-inline', children: t('campaign.morningBrief') }, 'lbl'),
+                  jsx('span', { className: 'hsw-mono hsw-dim', children: `${verifiedEpochs}/${Math.max(epochs.length, curEpoch)} ${t('campaign.epochsShort')}` }, 'vc'),
+                  Number(backlog.total || backlog.pending || backlog.done) > 0
+                    ? jsx('span', { className: 'hsw-mono hsw-dim', children: `· ${Number(backlog.done) || 0}/${Number(backlog.total) || (Number(backlog.done) || 0) + (Number(backlog.pending) || 0)} ${t('campaign.backlogShort')}` }, 'bk')
+                    : null,
+                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                  jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showBrief ? '⌄' : '›' }, 'chv')
+                ]
+              },
+              'btgl'
+            ),
+            showBrief
+              ? jsxs(
+                  'div',
+                  {
+                    className: 'hsw-brief-body',
+                    children: [
+                      digestText
+                        ? jsx('div', { className: 'hsw-brief-md', children: jsx(MdText, { text: digestText }) }, 'md')
+                        : jsx('div', { className: 'hsw-muted', children: t('campaign.briefPending') }, 'empty'),
+                      epochs.length > 0
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-brief-ledger',
+                              children: epochs.slice(-5).map(ep =>
+                                jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-brief-row',
+                                    children: [
+                                      jsx('span', { className: 'hsw-mono', children: `E${ep.epoch_num ?? '?'}` }, 'n'),
+                                      jsx('span', { className: 'hsw-chip hsw-mono', children: String(ep.status || ep.state || 'done') }, 's'),
+                                      jsx('span', { className: 'hsw-ellipsis hsw-muted', children: cleanUiText(ep.summary || ep.delta || '') || t('campaign.epochVerified') }, 'd')
+                                    ]
+                                  },
+                                  `ep-${ep.epoch_num}`
+                                )
+                              )
+                            },
+                            'ldg'
+                          )
+                        : null,
+                      onOpenFiles
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-brief-actions',
+                              children: jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-link-btn',
+                                  onClick: () => onOpenFiles(),
+                                  children: t('overview.openFiles')
+                                },
+                                'of'
+                              )
+                            },
+                            'act'
+                          )
+                        : null
+                    ]
+                  },
+                  'bb'
+                )
+              : null
+          ]
+        },
+        'brief'
+      )
+    ]
+  })
+})
+
+const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
+  t,
+  ctx,
+  viewer,
+  scopeId,
+  data,
+  onMutate = null
+}) {
+  const [auditLive, setAuditLive] = useState(null)
+  const [auditBusy, setAuditBusy] = useState(false)
+  const [resolvedMap, setResolvedMap] = useState({})
+  const [resolvingId, setResolvingId] = useState(null)
+
+  const pack = data && data.domain_pack && typeof data.domain_pack === 'object' && data.domain_pack.label ? data.domain_pack : null
+  const auditBase = data && data.audit_chain_status && typeof data.audit_chain_status === 'object' ? data.audit_chain_status : null
+  const audit = auditLive || auditBase
+  const mergeQ = Array.isArray(data && data.merge_queue) ? data.merge_queue : []
+  const raceGroups = Array.isArray(data && data.race_groups) ? data.race_groups : []
+  const approvals = Array.isArray(data && data.pending_approvals) ? data.pending_approvals : []
+
+  if (!pack && !audit && !mergeQ.length && !raceGroups.length && !approvals.length) return null
+
+  const verifyAuditNow = async () => {
+    if (!ctx || typeof ctx.rest !== 'function' || auditBusy) return
+    setAuditBusy(true)
+    try {
+      const qs = new URLSearchParams()
+      if (viewer) qs.set('viewer', viewer)
+      if (scopeId) qs.set('scope_id', scopeId)
+      const res = await ctx.rest(`/audit/verify?${qs.toString()}`)
+      if (res && typeof res === 'object' && res.ok !== false) {
+        setAuditLive({
+          verified: Boolean(res.verified ?? res.valid ?? true),
+          entries: Number(res.entries ?? res.count ?? 0) || 0,
+          anomalies: Number(Array.isArray(res.anomalies) ? res.anomalies.length : res.anomalies || 0) || 0
+        })
+      }
+    } catch {
+      /* isolate transient error */
+    } finally {
+      setAuditBusy(false)
+    }
+  }
+
+  const resolveApproval = async (id, action) => {
+    if (!ctx || typeof ctx.rest !== 'function' || resolvingId === id) return
+    setResolvingId(id)
+    try {
+      await ctx.rest('/approvals/resolve', {
+        method: 'POST',
+        body: { viewer, scope_id: scopeId || '', id, action }
+      })
+      setResolvedMap(prev => ({ ...prev, [id]: action }))
+      if (typeof onMutate === 'function') onMutate()
+    } catch {
+      /* isolate transient error */
+    } finally {
+      setResolvingId(null)
+    }
+  }
+
+  const auditVerified = audit ? Boolean(audit.verified !== false && !(Number(audit.anomalies) > 0)) : true
+  const auditEntries = audit ? Number(audit.entries || 0) : 0
+  const mergeConflicts = mergeQ.filter(item => String((item && item.state) || '').toLowerCase() === 'conflict').length
+
+  return jsxs('div', {
+    className: 'hsw-v19-wrap',
+    children: [
+      pack || audit || mergeQ.length || raceGroups.length
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-v19-strip',
+              children: [
+                pack
+                  ? jsx(
+                      'span',
+                      {
+                        className: 'hsw-chip hsw-v19-pack',
+                        'data-domain-pack': String(pack.id || 'default'),
+                        children: String(pack.label)
+                      },
+                      'pack'
+                    )
+                  : null,
+                audit
+                  ? jsx(
+                      'button',
+                      {
+                        type: 'button',
+                        className: cn('hsw-chip hsw-mono hsw-audit-pill', auditVerified ? 'is-verified' : 'is-anomaly'),
+                        'data-audit-badge': '1',
+                        'data-audit-verified': auditVerified ? '1' : '0',
+                        disabled: auditBusy,
+                        title: t('v19.auditVerifyHint'),
+                        onClick: verifyAuditNow,
+                        children: auditVerified
+                          ? t('v19.chainVerified', auditEntries)
+                          : t('v19.chainAnomaly', Number(audit.anomalies) || 1)
+                      },
+                      'audit'
+                    )
+                  : null,
+                mergeQ.length > 0
+                  ? jsx(
+                      'span',
+                      {
+                        className: cn('hsw-chip hsw-mono', mergeConflicts > 0 ? 'is-warn' : 'is-live'),
+                        'data-merge-queue': '1',
+                        children:
+                          mergeConflicts > 0
+                            ? t('v19.mergeQueueConflicts', mergeQ.length, mergeConflicts)
+                            : t('v19.mergeQueue', mergeQ.length)
+                      },
+                      'mq'
+                    )
+                  : null,
+                raceGroups.length > 0
+                  ? jsx(
+                      'span',
+                      {
+                        className: 'hsw-chip hsw-mono is-live',
+                        'data-race-groups': '1',
+                        children: t('v19.tournament', raceGroups.length)
+                      },
+                      'rg'
+                    )
+                  : null
+              ]
+            },
+            'strip'
+          )
+        : null,
+      approvals.length > 0
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-card hsw-approval-card',
+              'data-approval-queue': '1',
+              children: [
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-approval-head',
+                    children: [
+                      jsx('span', { className: 'hsw-section-label-inline', children: t('v19.approvalQueue') }, 'lbl'),
+                      jsx('span', { className: 'hsw-chip hsw-mono is-warn', children: String(approvals.length) }, 'cnt')
+                    ]
+                  },
+                  'hd'
+                ),
+                jsx(
+                  'div',
+                  {
+                    className: 'hsw-approval-list',
+                    children: approvals.map(item => {
+                      const id = item.id
+                      const handled = resolvedMap[id]
+                      const busy = resolvingId === id
+                      const shaShort = String(item.args_sha256 || '').slice(0, 10)
+                      return jsxs(
+                        'div',
+                        {
+                          className: 'hsw-approval-row',
+                          'data-approval-id': String(id),
+                          children: [
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-approval-info',
+                                children: [
+                                  jsx('span', { className: 'hsw-mono hsw-approval-tool', children: String(item.tool_name || 'action') }, 'tl'),
+                                  Number(item.epoch_num) > 0
+                                    ? jsx('span', { className: 'hsw-chip hsw-mono', children: `E${item.epoch_num}` }, 'ep')
+                                    : null,
+                                  shaShort ? jsx('span', { className: 'hsw-mono hsw-dim', children: shaShort }, 'sh') : null,
+                                  item.reason ? jsx('span', { className: 'hsw-muted hsw-ellipsis', children: cleanUiText(item.reason) }, 'rs') : null
+                                ]
+                              },
+                              'inf'
+                            ),
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-esc-actions',
+                                children: [
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn is-approve', handled === 'approve' && 'is-done'),
+                                      'data-approval-action': 'approve',
+                                      disabled: Boolean(handled || busy),
+                                      onClick: () => resolveApproval(id, 'approve'),
+                                      children: handled === 'approve' ? t('overview.approved') : t('overview.approve')
+                                    },
+                                    'ap'
+                                  ),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: cn('hsw-esc-btn is-cancel', handled === 'reject' && 'is-done'),
+                                      'data-approval-action': 'reject',
+                                      disabled: Boolean(handled || busy),
+                                      onClick: () => resolveApproval(id, 'reject'),
+                                      children: handled === 'reject' ? t('v19.rejected') : t('v19.reject')
+                                    },
+                                    'rj'
+                                  )
+                                ]
+                              },
+                              'act'
+                            )
+                          ]
+                        },
+                        String(id)
+                      )
+                    })
+                  },
+                  'list'
+                )
+              ]
+            },
+            'approvals'
+          )
+        : null
+    ]
+  })
+})
+
+const Overview = memo(function Overview({
+  t,
+  ctx,
+  viewer,
+  scopeId,
+  data,
+  telemetry,
+  activeWorkstreamId,
+  onSelectWorkstream,
+  onSelectScope,
+  onSelectMember,
+  onOpenBoardSeq,
+  onFilterBoard = null,
+  onFilterMembers = null,
+  onOpenFiles = null,
+  onMutate
+}) {
+  const [tasksOpen, setTasksOpen] = useState(false)
+  const [goalExpanded, setGoalExpanded] = useState(false)
+  const [escHandled, setEscHandled] = useState({})
+  const [escReplySeq, setEscReplySeq] = useState(null)
+  const [escReplyDraft, setEscReplyDraft] = useState('')
+  const [escSending, setEscSending] = useState(null)
+  const [ovCompletedOpen, setOvCompletedOpen] = useState(null)
+
+  const overview = data.overview || {}
+  const isClosed = Boolean((data.status || {}).closed)
+  const isReopened = !isClosed && Boolean((data.status || {}).reopened || overview.reopened)
+  const prevClosedOvRef = useRef(isClosed)
+  useEffect(() => {
+    if (prevClosedOvRef.current && !isClosed) setEscHandled({})
+    prevClosedOvRef.current = isClosed
+  }, [isClosed])
+  const awaiting = data.awaiting || {}
+  const needsYou = !isClosed && Boolean(awaiting.needs_you ?? overview.needs_you)
+  const humanEscalations = useMemo(() => {
+    if (isClosed) return []
+    const explicit = Array.isArray(awaiting.human_escalations) ? awaiting.human_escalations : []
+    if (explicit.length) return explicit.slice(-2).reverse()
+    return (awaiting.escalations_resolved || [])
+      .filter(e => e.audience === 'human' && !e.resolved)
+      .slice(-2)
+      .reverse()
+  }, [isClosed, awaiting.human_escalations, awaiting.escalations_resolved])
+  const internalEscalations = useMemo(() => {
+    if (isClosed) return []
+    return Array.isArray(awaiting.internal_escalations) ? awaiting.internal_escalations.slice(-3).reverse() : []
+  }, [isClosed, awaiting.internal_escalations])
+  const workstreams = useMemo(() => deriveWorkstreamsFallback(data), [data])
+  const steps = data.steps || []
+  const claims = (overview.claims_summary && overview.claims_summary.active) || data.claims || []
+  const telFor = useMemo(() => {
+    const map = {}
+    for (const entry of (telemetry || {}).members || []) if (entry && entry.session) map[entry.session] = entry.telemetry || {}
+    return map
+  }, [telemetry])
+
+  const teamPreview = useMemo(() => {
+    if (Array.isArray(overview.team_preview) && overview.team_preview.length) return overview.team_preview
+    const members = data.members || []
+    if (!members.length) return []
+    const preferred = members.filter(m =>
+      ['coordinator', 'lead', 'primary', 'architect'].includes(normalizeAvatarRole(m.avatar_role, m.role_profile, m.name))
+    )
+    return (preferred.length ? preferred : members).slice(0, 3)
+  }, [overview.team_preview, data.members])
+
+  const { uiPrefs } = useContext(PaneContext)
+  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 8) || 8)
+  const totalSwarmMembers = Math.max(teamPreview.length, Array.isArray(data.members) ? data.members.length : 0)
+  const teamGrouped = useMemo(() => {
+    const active = []
+    const settled = []
+    for (const tm of teamPreview) {
+      if (isSettledMember(tm)) settled.push(tm)
+      else active.push(tm)
+    }
+    if (active.length > collapseThreshold) {
+      active.sort((a, b) => {
+        const da = TRIAGE_ORDER[resolveMemberTriageTier(a)] ?? 9
+        const db = TRIAGE_ORDER[resolveMemberTriageTier(b)] ?? 9
+        if (da !== db) return da - db
+        return String(label(a)).localeCompare(String(label(b)))
+      })
+    }
+    return { active, settled }
+  }, [teamPreview, collapseThreshold])
+  const showOvCompleted =
+    ovCompletedOpen !== null
+      ? ovCompletedOpen
+      : teamGrouped.active.length === 0 || totalSwarmMembers <= collapseThreshold
+  const ovTeamDensity = resolveAdaptiveDensity('auto', teamGrouped.active.length || teamPreview.length)
+
+  const summaryProg = overview.summary_progress || {}
+  const scopeCancelled = isSwarmCancelled(data)
+  const rawTotalTasks = Number(summaryProg.total ?? steps.length) || 0
+  const cancelledTasks =
+    Number(
+      summaryProg.cancelled ??
+        summaryProg.skipped ??
+        steps.filter(s => isCancelledState(s.status || s.state)).length
+    ) || 0
+  const doneTasks =
+    Number(
+      summaryProg.done_only ??
+        summaryProg.done ??
+        steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
+    ) || 0
+  const totalTasks =
+    cancelledTasks > 0
+      ? Math.max(rawTotalTasks, doneTasks + cancelledTasks)
+      : Number(summaryProg.active_total ?? rawTotalTasks) || rawTotalTasks
+  const allTasksDone = totalTasks > 0 && doneTasks >= totalTasks && cancelledTasks === 0 && !scopeCancelled && !isReopened
+  const isTasksCancelled = cancelledTasks > 0 || (scopeCancelled && !allTasksDone)
+  const locksOrigin = useZeroOrigin(claims.length)
+
+  const selectedWs = activeWorkstreamId ? workstreams.find(w => w.id === activeWorkstreamId) || null : null
+  if (selectedWs) {
+    return jsx(WorkstreamDetail, {
+      t,
+      ctx,
+      viewer,
+      scopeId,
+      data,
+      workstream: selectedWs,
+      onBack: () => onSelectWorkstream(null),
+      onSelectScope,
+      onFilterBoard,
+      onFilterMembers,
+      onSelectMember,
+      onOpenFiles
+    })
+  }
+
+  const submitWatchdogAction = async (esc, action, statusTag) => {
+    if (!ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
+    setEscSending(esc.seq)
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
+          action,
+          reply_to_seq: esc.seq
+        })
+      })
+      if (out && out.ok) {
+        setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
+        if (onMutate) onMutate()
+      }
+    } finally {
+      setEscSending(null)
+    }
+  }
+
+  const submitEscalationDecision = async (esc, bodyText, statusTag) => {
+    const body = String(bodyText || '').trim()
+    if (!body || !ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
+    setEscSending(esc.seq)
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
+          to: esc.sender_session || esc.sender_label || 'coordinator',
+          action: 'say',
+          wake: true,
+          kind: 'steer',
+          reply_to_seq: esc.seq,
+          body
+        })
+      })
+      if (out && out.ok) {
+        setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
+        if (escReplySeq === esc.seq) {
+          setEscReplySeq(null)
+          setEscReplyDraft('')
+        }
+        if (onMutate) onMutate()
+      }
+    } finally {
+      setEscSending(null)
+    }
+  }
+
+  const anchor = overview.vision_anchor || (data.active_scope || {}).vision_anchor || {}
+  const anchorTitle = typeof anchor === 'object' ? String(anchor.title || anchor.anchor || '').trim() : ''
+  const fallbackGoal = splitGoalFallback(overview.goal)
+  const goalTitle = String(overview.goal_title || fallbackGoal.title || '').trim()
+  const goalSubtitle = String(overview.goal_subtitle !== undefined ? overview.goal_subtitle : fallbackGoal.subtitle || '').trim()
+
+  if (!goalTitle && !workstreams.length && !steps.length && !teamPreview.length && !needsYou) {
+    return jsx(PanelEmpty, {
+      icon: 'compass',
+      title: t('tab.overview'),
+      description: t('overview.empty')
+    })
+  }
+
+  const longSubtitle = goalSubtitle.length > 180
+  const shownSubtitle = longSubtitle && !goalExpanded ? `${goalSubtitle.slice(0, 178).trim()}…` : goalSubtitle
+
+  return jsxs('div', {
+    className: 'hsw-rows hsw-overview',
+    children: [
+      jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
+      jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'gov-v19'),
+      needsYou
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-needs-you',
+              role: 'status',
+              children: [
+                jsx('span', { className: 'hsw-pill hsw-pill-wait', children: '?' }, 'q'),
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-needs-you-body',
+                    children: [
+                      jsx('strong', { children: t('overview.needsYou') }, 'ttl'),
+                      humanEscalations.length
+                        ? jsx(
+                            'div',
+                            {
+                              className: 'hsw-needs-you-list',
+                              children: humanEscalations.map(esc => {
+                                const handled = escHandled[esc.seq]
+                                const sending = escSending === esc.seq
+                                const replyOpen = escReplySeq === esc.seq
+                                return jsxs(
+                                  'div',
+                                  {
+                                    className: 'hsw-esc-card',
+                                    children: [
+                                      jsxs(
+                                        'div',
+                                        {
+                                          className: 'hsw-esc-row',
+                                          children: [
+                                            jsxs(
+                                              'button',
+                                              {
+                                                type: 'button',
+                                                className: 'hsw-esc-chip',
+                                                onClick: () => onOpenBoardSeq(esc.seq),
+                                                children: [
+                                                  jsx('span', { className: 'hsw-mono', children: `#${esc.seq}` }, 'seq'),
+                                                  jsx('span', { children: `@${esc.sender_label || t('common.assistant')}` }, 'snd'),
+                                                  cleanUiText(esc.summary)
+                                                    ? jsx('span', { className: 'hsw-muted', children: `· ${cleanUiText(esc.summary)}` }, 'sum')
+                                                    : null
+                                                ]
+                                              },
+                                              'chip'
+                                            ),
+                                            ctx && viewer
+                                              ? jsxs(
+                                                  'div',
+                                                  {
+                                                    className: 'hsw-esc-actions',
+                                                    children: [
+                                                      jsx(
+                                                        'button',
+                                                        {
+                                                          type: 'button',
+                                                          className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
+                                                          disabled: Boolean(handled || sending),
+                                                          onClick: () =>
+                                                            submitEscalationDecision(esc, t('overview.approveBody', esc.seq), 'approved'),
+                                                          children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
+                                                        },
+                                                        'app'
+                                                      ),
+                                                      jsx(
+                                                        'button',
+                                                        {
+                                                          type: 'button',
+                                                          className: cn('hsw-esc-btn', replyOpen && 'is-open', handled === 'replied' && 'is-done'),
+                                                          disabled: Boolean(handled || sending),
+                                                          onClick: () => {
+                                                            setEscReplySeq(cur => (cur === esc.seq ? null : esc.seq))
+                                                            setEscReplyDraft('')
+                                                          },
+                                                          children: handled === 'replied' ? t('overview.replied') : t('feed.reply')
+                                                        },
+                                                        'rep'
+                                                      ),
+                                                      isWatchdogEscalation(esc)
+                                                        ? jsx(
+                                                            'button',
+                                                            {
+                                                              type: 'button',
+                                                              className: cn('hsw-esc-btn is-dismiss', handled === 'dismissed' && 'is-done'),
+                                                              disabled: Boolean(handled || sending),
+                                                              onClick: () => submitWatchdogAction(esc, 'dismiss_watchdog', 'dismissed'),
+                                                              children: handled === 'dismissed' ? t('overview.dismissed') : t('overview.dismissWatchdog')
+                                                            },
+                                                            'wd-dismiss'
+                                                          )
+                                                        : null,
+                                                      isWatchdogEscalation(esc)
+                                                        ? jsx(
+                                                            'button',
+                                                            {
+                                                              type: 'button',
+                                                              className: cn('hsw-esc-btn is-cancel', handled === 'cancelled' && 'is-done'),
+                                                              disabled: Boolean(handled || sending),
+                                                              onClick: () => submitWatchdogAction(esc, 'cancel_scope', 'cancelled'),
+                                                              children: handled === 'cancelled' ? t('overview.cancelled') : t('overview.cancelSwarm')
+                                                            },
+                                                            'wd-cancel'
+                                                          )
+                                                        : null
+                                                    ]
+                                                  },
+                                                  'acts'
+                                                )
+                                              : null
+                                          ]
+                                        },
+                                        'row'
+                                      ),
+                                      replyOpen && !handled
+                                        ? jsxs(
+                                            'div',
+                                            {
+                                              className: 'hsw-esc-reply-row',
+                                              children: [
+                                                jsx(
+                                                  'input',
+                                                  {
+                                                    type: 'text',
+                                                    className: 'hsw-say-input',
+                                                    value: escReplyDraft,
+                                                    placeholder: t('overview.replyPlaceholder', esc.seq),
+                                                    'aria-label': t('overview.replyPlaceholder', esc.seq),
+                                                    onChange: ev => setEscReplyDraft(ev.target.value),
+                                                    onKeyDown: ev => {
+                                                      if (ev.key === 'Enter' && escReplyDraft.trim()) {
+                                                        ev.preventDefault()
+                                                        submitEscalationDecision(esc, escReplyDraft, 'replied')
+                                                      }
+                                                    }
+                                                  },
+                                                  'inp'
+                                                ),
+                                                jsx(
+                                                  'button',
+                                                  {
+                                                    type: 'button',
+                                                    className: 'hsw-say-send',
+                                                    disabled: Boolean(sending || !escReplyDraft.trim()),
+                                                    onClick: () => submitEscalationDecision(esc, escReplyDraft, 'replied'),
+                                                    children: t('say.send')
+                                                  },
+                                                  'snd'
+                                                )
+                                              ]
+                                            },
+                                            'rrow'
+                                          )
+                                        : null
+                                    ]
+                                  },
+                                  String(esc.seq)
+                                )
+                              })
+                            },
+                            'list'
+                          )
+                        : jsx('span', { className: 'hsw-muted', children: t('overview.needsYouHint') }, 'hint')
+                    ]
+                  },
+                  'body'
+                ),
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-link-btn',
+                    onClick: () => onOpenBoardSeq(humanEscalations[0] ? humanEscalations[0].seq : null),
+                    children: t('overview.viewBoard')
+                  },
+                  'btn'
+                )
+              ]
+            },
+            'needs-you'
+          )
+        : null,
+
+      goalTitle || shownSubtitle
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-card hsw-goal-card',
+              children: [
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-goal-head',
+                    children: [
+                      jsx('span', { className: 'hsw-section-label-inline', children: t('overview.goal') }, 'lbl'),
+                      anchorTitle && anchorTitle.toLowerCase() !== goalTitle.toLowerCase()
+                        ? jsx('span', { className: 'hsw-vision-chip', title: anchorTitle, children: anchorTitle }, 'vis')
+                        : null
+                    ]
+                  },
+                  'head'
+                ),
+                goalTitle ? jsx('div', { className: 'hsw-goal-title', children: goalTitle }, 'title') : null,
+                shownSubtitle
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-goal-sub',
+                        children: [
+                          jsx('span', { children: shownSubtitle }, 'txt'),
+                          longSubtitle
+                            ? jsx(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'hsw-inline-toggle',
+                                  onClick: () => setGoalExpanded(v => !v),
+                                  children: goalExpanded ? t('feed.collapse') : t('feed.showMore')
+                                },
+                                'tgl'
+                              )
+                            : null
+                        ]
+                      },
+                      'sub'
+                    )
+                  : null
+              ]
+            },
+            'goal'
+          )
+        : null,
+
+      data.campaign
+        ? jsx(
+            CampaignTrajectoryStrip,
+            {
+              t,
+              ctx,
+              viewer,
+              scopeId,
+              campaign: data.campaign,
+              onOpenFiles,
+              onMutate
+            },
+            'campaign'
+          )
+        : null,
+
+      internalEscalations.length > 0
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-handoff-strip',
+              children: [
+                jsx('span', { className: 'hsw-section-label-inline', children: t('overview.internalHandoffs') }, 'lbl'),
+                ...internalEscalations.map(esc => {
+                  const target = cleanHandle(esc.waiting_on_label || esc.to_label || 'coordinator')
+                  const sender = cleanHandle(esc.sender_label || '')
+                  const clipped = clipText(esc.summary || '', 52)
+                  const routeText = sender ? `@${sender} → @${target}` : t('overview.waitingOn', target)
+                  const labelText = clipped ? `${routeText}: ${clipped}` : routeText
+                  return jsxs(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-handoff-chip',
+                      title: cleanUiText(esc.summary) || labelText,
+                      onClick: () => onOpenBoardSeq(esc.seq),
+                      children: [
+                        jsx('span', { className: 'hsw-handoff-txt', children: labelText }, 'wo'),
+                        jsx('span', { className: 'hsw-mono hsw-muted', children: `· ${t('feed.postTag', esc.seq)}` }, 'seq')
+                      ]
+                    },
+                    String(esc.seq)
+                  )
+                })
+              ]
+            },
+            'handoffs'
+          )
+        : null,
+
+      rawTotalTasks > 0
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-card hsw-tasks-bar',
+              children: [
+                jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-accordion-btn',
+                    'aria-expanded': tasksOpen,
+                    onClick: () => setTasksOpen(v => !v),
+                    children: [
+                      jsx(
+                        'span',
+                        {
+                          className: cn('hsw-check-ring', allTasksDone ? 'is-done' : isTasksCancelled && 'is-cancelled'),
+                          'aria-hidden': 'true',
+                          children: allTasksDone ? '✓' : isTasksCancelled ? '■' : '·'
+                        },
+                        'ring'
+                      ),
+                      jsx(
+                        DualAbsorbMetric,
+                        {
+                          primary: doneTasks,
+                          secondary: totalTasks,
+                          format: (d, tot) =>
+                            cancelledTasks > 0
+                              ? t('overview.tasksDoneStopped', Math.round(d), Math.round(tot), cancelledTasks)
+                              : t('overview.tasksDone', Math.round(d), Math.round(tot)),
+                          tone: 'neutral',
+                          primaryGainTone: 'activated',
+                          secondaryGainTone: 'info',
+                          placement: 'compact',
+                          metricKey: scopeMetricKey(data, 'ov-tasks'),
+                          className: 'hsw-tasks-summary'
+                        },
+                        'sum'
+                      ),
+                      cancelledTasks === 0 && scopeCancelled && !allTasksDone
+                        ? jsx('span', { className: 'hsw-ws-state is-cancelled', children: t('state.cancelled') }, 'canc')
+                        : null,
+                      claims.length > 0
+                        ? jsx(
+                            AbsorbMetric,
+                            {
+                              rawValue: claims.length,
+                              format: v => t('overview.locksBadge', Math.round(v)),
+                              deltaFormat: d => Math.round(d),
+                              tone: 'neutral',
+                              gainTone: 'attention',
+                              dropTone: 'activated',
+                              bidirectional: true,
+                              placement: 'compact',
+                              animateFrom: locksOrigin,
+                              metricKey: scopeMetricKey(data, 'ov-locks'),
+                              className: 'hsw-chip'
+                            },
+                            'locks'
+                          )
+                        : null,
+                      jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                      jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: tasksOpen ? '⌄' : '›' }, 'chv')
+                    ]
+                  },
+                  'btn'
+                ),
+                tasksOpen
+                  ? jsxs(
+                      'div',
+                      {
+                        className: 'hsw-accordion-body',
+                        children: [
+                          ...steps.map(s => {
+                            const sub = s.sub_progress || null
+                            return jsxs(
+                              'div',
+                              {
+                                className: 'hsw-task-row',
+                                title: s.goal || '',
+                                children: [
+                                  jsx(StateDot, { m: s }, 'dot'),
+                                  jsx('span', { className: 'hsw-task-name', children: s.name || s.role || `#${s.id}` }, 'nm'),
+                                  s.role_profile ? jsx('span', { className: 'hsw-chip', children: friendlyRoleLabel(s.role_profile) }, 'rp') : null,
+                                  s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }, 'att') : null,
+                                  sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }, 'frz') : null,
+                                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                  jsx('span', { className: 'hsw-task-state', children: stateWord(t, s) }, 'st')
+                                ]
+                              },
+                              String(s.id || s.step_id)
+                            )
+                          }),
+                          claims.length > 0
+                            ? jsxs(
+                                'div',
+                                {
+                                  className: 'hsw-locks-strip',
+                                  children: [
+                                    jsx('span', { className: 'hsw-section-label-inline', children: t('overview.locksBadge', claims.length) }, 'lbl'),
+                                    ...claims.map(c => {
+                                      const rawItem = String(c.item || c.path || '')
+                                      const dispItem = c.display_path || shortPath(rawItem)
+                                      return jsxs(
+                                        'span',
+                                        {
+                                          className: 'hsw-lock-pill',
+                                          title: rawItem || dispItem,
+                                          children: [
+                                            jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
+                                            jsx('span', { className: 'hsw-mono', children: dispItem }, 'it'),
+                                            c.holder_label ? jsx('span', { className: 'hsw-muted', children: `@${c.holder_label}` }, 'hl') : null
+                                          ]
+                                        },
+                                        String(c.item || dispItem)
+                                      )
+                                    })
+                                  ]
+                                },
+                                'locks'
+                              )
+                            : null
+                        ]
+                      },
+                      'body'
+                    )
+                  : null
+              ]
+            },
+            'tasks'
+          )
+        : null,
+
+      workstreams.length
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-section',
+              children: [
+                jsx('div', { className: 'hsw-section-label', children: t('overview.threads') }, 'lbl'),
+                jsx(
+                  'div',
+                  {
+                    className: 'hsw-ws-grid',
+                    children: workstreams.map(ws =>
+                      jsx(
+                        WorkstreamCard,
+                        {
+                          t,
+                          ws,
+                          telFor,
+                          onSelectWorkstream,
+                          onSelectMember,
+                          onFilterBoard,
+                          onFilterMembers,
+                          ctx,
+                          viewer,
+                          scopeId,
+                          podPaused:
+                            Array.isArray(data.paused_pods) &&
+                            data.paused_pods.includes(String(ws.title || ws.id || '').trim()),
+                          onMutate
+                        },
+                        String(ws.id)
+                      )
+                    )
+                  },
+                  'grid'
+                )
+              ]
+            },
+            'threads'
+          )
+        : null,
+
+      jsx(
+        BlackboardPanel,
+        {
+          t,
+          ctx,
+          data,
+          escHandled,
+          escSending,
+          escReplySeq,
+          escReplyDraft,
+          onSetReplySeq: setEscReplySeq,
+          onSetReplyDraft: setEscReplyDraft,
+          onSubmitDecision: submitEscalationDecision,
+          onSubmitWatchdog: submitWatchdogAction,
+          onOpenBoardSeq,
+          onSelectMember,
+          onOpenBoardDecisions: () => onOpenBoardSeq(humanEscalations[0] ? humanEscalations[0].seq : null)
+        },
+        'blackboard'
+      ),
+
+      teamPreview.length
+        ? jsxs(
+            'section',
+            {
+              className: 'hsw-section',
+              children: [
+                jsx('div', { className: 'hsw-section-label', children: t('overview.team') }, 'lbl'),
+                totalSwarmMembers <= collapseThreshold || teamGrouped.settled.length === 0
+                  ? jsx(
+                      'div',
+                      {
+                        className: cn('hsw-team-grid', `is-${ovTeamDensity}`),
+                        'data-mc-mode': ovTeamDensity,
+                        children: teamPreview.map(tm =>
+                          ovTeamDensity === 'matrix'
+                            ? jsx(
+                                MemberMatrixCell,
+                                { t, m: tm, tel: telFor[tm.session], active: false, onSelect: mem => mem.session && onSelectMember(mem.session) },
+                                String(tm.session || tm.name || tm.role || 'Coordinator')
+                              )
+                            : jsx(
+                                TeamCard,
+                                { t, tm, tel: telFor[tm.session], compact: ovTeamDensity === 'tiles', onSelectMember },
+                                String(tm.session || tm.name || tm.role || 'Coordinator')
+                              )
+                        )
+                      },
+                      'grid'
+                    )
+                  : [
+                      teamGrouped.active.length
+                        ? jsx(
+                            'div',
+                            {
+                              className: cn('hsw-team-grid', `is-${ovTeamDensity}`),
+                              'data-mc-mode': ovTeamDensity,
+                              children: teamGrouped.active.map(tm =>
+                                ovTeamDensity === 'matrix'
+                                  ? jsx(
+                                      MemberMatrixCell,
+                                      { t, m: tm, tel: telFor[tm.session], active: false, onSelect: mem => mem.session && onSelectMember(mem.session) },
+                                      String(tm.session || tm.name || tm.role || 'Coordinator')
+                                    )
+                                  : jsx(
+                                      TeamCard,
+                                      { t, tm, tel: telFor[tm.session], compact: ovTeamDensity === 'tiles', onSelectMember },
+                                      String(tm.session || tm.name || tm.role || 'Coordinator')
+                                    )
+                              )
+                            },
+                            'grid-act'
+                          )
+                        : null,
+                      jsxs(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-group-toggle',
+                          'data-ov-completed-toggle': '1',
+                          'data-completed-count': String(teamGrouped.settled.length),
+                          'aria-expanded': showOvCompleted,
+                          onClick: () => setOvCompletedOpen(!showOvCompleted),
+                          children: [
+                            jsx('span', { className: 'hsw-section-label-inline', children: t('overview.completedTeam') }, 'lbl'),
+                            jsx('span', { className: 'hsw-mono hsw-dim', children: `(${teamGrouped.settled.length})` }, 'cnt'),
+                            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                            jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: showOvCompleted ? '⌄' : '›' }, 'chv')
+                          ]
+                        },
+                        'ov-comp-tgl'
+                      ),
+                      showOvCompleted
+                        ? jsx(
+                            'div',
+                            {
+                              className: cn('hsw-team-grid', teamGrouped.settled.length >= 9 ? 'is-tiles' : 'is-cards'),
+                              children: teamGrouped.settled.map(tm =>
+                                jsx(
+                                  TeamCard,
+                                  { t, tm, tel: telFor[tm.session], compact: teamGrouped.settled.length >= 9, onSelectMember },
+                                  String(tm.session || tm.name || tm.role || 'Coordinator')
+                                )
+                              )
+                            },
+                            'grid-done'
+                          )
+                        : null
+                    ]
+              ]
+            },
+            'team'
+          )
+        : null
+    ]
+  })
+})
+

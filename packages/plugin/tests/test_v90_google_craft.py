@@ -200,8 +200,6 @@ def test_v90_five_tool_24_param_contract_and_calm_schemas(v9_env):
         "owner",
         "tier",
         "max_members",
-        "include_messages",
-        "steps",
         "requires_verdict",
         "ephemeral",
         "durable",

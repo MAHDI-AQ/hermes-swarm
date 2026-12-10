@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "23.0.0"
+version: "24.0.0"
 description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (time-travel replay & counterfactual fork, flamegraph, pod steering, Artifact Studio, Contract-Net affinity, and opt-in playbooks) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
@@ -50,8 +50,8 @@ config_schema:
   activation_mode:
     type: string
     label: "Activation Mode"
-    description: "How swarm mode arms for a session (dynamic matches explicit launch requests, explicit requires tool/command, slash_only requires /swarm)."
-    choices: [dynamic, explicit, slash_only]
+    description: "How swarm mode arms for a session (dynamic matches explicit launch requests, explicit requires tool/command, slash_only requires /swarm, off disables swarm activation)."
+    choices: [dynamic, explicit, slash_only, "off"]
     default: dynamic
   max_concurrent_children:
     type: integer
@@ -93,7 +93,7 @@ config_schema:
     type: string
     label: "Default Swarm Topology"
     description: "Default orchestration pattern selected when planning a new swarm."
-    choices: [auto, hub_spoke, workstream_pods, pipeline, adversarial, research_council]
+    choices: [auto, hub_spoke, workstream_pods, pipeline, adversarial, research_council, minimal, managed, triad]
     default: auto
   qa_gate_mode:
     type: string
@@ -110,13 +110,13 @@ config_schema:
     type: string
     label: "Mascot Motion"
     description: "Animation level for the live Desktop pixel-art mascot studio."
-    choices: [smooth, minimal, "off"]
+    choices: [smooth, minimal, reduced, full, "off"]
     default: smooth
   default_members_density:
     type: string
     label: "Members Grid Density"
     description: "Default layout mode for the Desktop Mission Control Members view."
-    choices: [auto, cards, matrix]
+    choices: [auto, cards, matrix, compact, expanded]
     default: auto
   collapse_completed_threshold:
     type: integer

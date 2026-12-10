@@ -93,7 +93,7 @@ const FEED_LIMIT = 100
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '23.0.0'
+const PLUGIN_VERSION_FALLBACK = '24.0.0'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -2111,7 +2111,230 @@ export function resolveAvatarAnimState({ state = '', phase = '', activityKind = 
   return 'standby'
 }
 
-// ── Integer Pixel Grid & Horizontal-Run SVG <path> Compiler ─────────────────
+function parseRgbTuple(str, fallback = [96, 196, 255]) {
+  if (Array.isArray(str) && str.length >= 3) return [str[0] | 0, str[1] | 0, str[2] | 0]
+  const m = String(str || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+  if (!m) return fallback
+  return [+m[1], +m[2], +m[3]]
+}
+
+// ── Hue-shifted workstation & surface color constants (from palette_bible.json) ─
+
+const WS = {
+  ink: 'rgb(28,17,44)',
+  softInk: 'rgba(50,32,74,0.62)',
+  deskTop: 'rgb(22,25,40)',
+  deskRim: 'rgb(42,48,74)',
+  deskEdge: 'rgb(13,15,26)',
+  deskMat: 'rgb(30,35,56)',
+  deskMatRim: 'rgb(52,60,92)',
+  bezelDark: 'rgb(26,30,48)',
+  bezelMid: 'rgb(48,56,86)',
+  bezelHi: 'rgb(88,100,142)',
+  bezelRim: 'rgb(122,138,178)',
+  screenVoid: 'rgb(14,18,32)',
+  screenDeep: 'rgb(20,26,46)',
+  keyChassis: 'rgb(32,38,60)',
+  keyChassisHi: 'rgb(58,68,102)',
+  keyCap: 'rgb(76,88,124)',
+  keyCapHi: 'rgb(118,132,174)',
+  keyCapShade: 'rgb(44,52,80)',
+  mouseBody: 'rgb(60,70,102)',
+  mouseShade: 'rgb(38,44,68)',
+  mouseHi: 'rgb(112,126,170)',
+  goldBright: 'rgb(255,218,104)',
+  goldMid: 'rgb(242,182,66)',
+  goldShade: 'rgb(192,132,42)',
+  emerald: 'rgb(64,226,156)',
+  emeraldHi: 'rgb(164,252,214)',
+  emeraldDark: 'rgb(34,154,108)',
+  amber: 'rgb(250,176,56)',
+  amberHi: 'rgb(255,230,148)',
+  coral: 'rgb(246,88,108)',
+  coralDark: 'rgb(168,42,64)',
+  cyanSoft: 'rgb(114,230,255)',
+  cyanDeep: 'rgb(46,136,184)',
+  violetSoft: 'rgb(194,148,255)',
+  violetDeep: 'rgb(112,72,186)',
+  whitePure: 'rgb(255,255,255)',
+  whiteSoft: 'rgb(232,240,255)',
+  ceramicHi: 'rgb(254,254,255)',
+  ceramicMug: 'rgb(244,244,252)',
+  ceramicShade: 'rgb(192,198,224)',
+  coffeeRich: 'rgb(104,60,44)',
+  coffeeCrema: 'rgb(168,112,78)',
+  steamHi: 'rgba(244,250,255,0.82)',
+  steamSoft: 'rgba(210,232,255,0.46)',
+  phoneShell: 'rgb(40,44,70)',
+  phoneRim: 'rgb(96,108,148)',
+  phoneScreen: 'rgb(218,240,255)',
+  phonePink: 'rgb(252,172,214)',
+  phoneMint: 'rgb(142,242,208)',
+  phoneLav: 'rgb(196,174,255)',
+  phoneGlow: 'rgba(182,226,255,0.34)',
+  phoneGlowSoft: 'rgba(222,196,255,0.18)',
+  sweatHi: 'rgb(236,252,255)',
+  sweatMid: 'rgb(116,208,255)',
+  sweatDeep: 'rgb(56,128,214)',
+  loupeRim: 'rgb(172,188,218)',
+  loupeShade: 'rgb(88,100,136)',
+  loupeGlass: 'rgba(142,236,255,0.44)',
+  loupeWood: 'rgb(122,74,56)',
+  cardBgTop: 'rgb(22,20,38)',
+  cardBgMid: 'rgb(17,19,33)',
+  wallShelf: 'rgb(34,36,58)'
+}
+
+// ── State -> Expression / Gaze / Mouth / Blush Table ────────────────────────
+
+const STATE_EXPR = {
+  thinking: { eyes: 'open', gaze: [1, 0], brow: 'curious', mouth: 'curious', blush: 'soft' },
+  writing: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'focused', blush: 'soft' },
+  reading: { eyes: 'open', gaze: [-1, 0], brow: 'curious', mouth: 'focused', blush: 'soft' },
+  searching: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'curious', blush: 'soft' },
+  running: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'cheerful', blush: 'soft' },
+  waiting_tool: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'sipping', blush: 'soft' },
+  coordinating: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'warm' },
+  reviewing: { eyes: 'squint', gaze: [-1, 0], brow: 'skeptical', mouth: 'reviewing', blush: 'soft' },
+  standby: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'soft' },
+  done: { eyes: 'happy', gaze: [0, 0], brow: 'triumphant', mouth: 'triumphant', blush: 'warm' },
+  blocked: { eyes: 'wide', gaze: [0, 0], brow: 'alert', mouth: 'surprised', blush: 'soft' }
+}
+
+// ── 1. Pixel Head, Face, Neck, Ear & Cheek Archetypes (x: 27..49, y: 16..39) ─
+
+// ── Hoisted Pure Static 64x64 Pixel Sprite Tables ───────────────────────────
+const MASCOT_SPRITES = {
+  ch_01: ['oddddo', 'osddso', 'osppso', 'opppso', 'opppso', '.pppp.'],
+  ch_02: ['soo.', 'pdpo', 'pspo', 'pdpo', 'soo.'],
+  ch_03: ['O....O', '.OOOO.'],
+  ch_04: ['O.....OO', '.OOOOO..'],
+  ch_05: ['..OO..', '.O..O.', 'O....O'],
+  ch_06: ['..OOO..', '.O...O.', 'O.....O'],
+  ch_07: ['OOOOOO', 'W1PBTW', '.WBBW.'],
+  ch_08: ['OOOOOOO.', 'WW1PBMWO', '.WWBBW..'],
+  ch_09: ['..OO..', '.OWWO.', 'OW1PWO', 'OWMPWO', 'OWBBWO', '.OWWO.', '..aa..'],
+  ch_10: ['..OOO..', '.OWWWO.', 'OWW1PWO', 'OWWMPWO', 'OWWBBWO', '.OWWWO.', '..aaa..'],
+  ch_11: ['LWWL', 'LTTL', '.LL.'],
+  ch_12: ['L...L', '.LLL.'],
+  ch_13: ['.LL.', 'L..L'],
+  ch_14: ['LL', 'TT'],
+  ch_15: ['.L.', 'LIL', '.L.'],
+  ch_16: ['...L', 'LLL.'],
+  ch_17: ['LLL'],
+  ch_18: ['..OO..', '.OAAO.', 'OAaaAO', 'OajaaO', '.OaaO.', '..OaaO', '...OaO'],
+  ch_19: ['...oooo....', '..ohhhho...', '.OahSSbbo..', 'OajabShbbo.', '.Oaaobhbbo.', '..OO.obbbho', '.....obbbho', '.....obbbho', '.....odbbho', '.....odbbho', '.....odbbbo', '.....oddbbo', '....ooddbbo', '....odddbbo', '....odddbo.', '....oDddbo.', '...ooDdbo..', '...oDDbo...', '...oDdo....', '..ooDo.....', '..ooo......'],
+  ch_20: ['...OO..', '..OaaO.', '.obhbo.', 'obShbo.', 'obbddo.', 'obbddo.', 'obbddo.', 'obbddo.', 'obbddo.', 'odbddo.', 'odbddo.', 'oDbddo.', 'oDbddo.', '.oDddo.', '.oDdo..', '..ooo..'],
+  ch_21: ['.OO.......', 'OajO......', 'OaaOo.....', '.OOobbo...', '...obhbo..', '...obShbo.', '...obbhhbo', '...obbShbo', '...obbbhbo', '...obbbhbo', '...odbbbbo', '...odbbbbo', '...odddbbo', '...oDddbbo', '...oDddbo.', '...oDDdbo.', '..ooDDbo..', '..oDDoo...', '..ooo.....'],
+  ch_22: ['....ooooo...O..', '..oohhhhho.OjO.', '.ohSSbbbhhOjO..', '.ohbbbbbhhjO...', 'obbbbbbddjO....', 'obbbdddddO.....', 'ojbdddddo......', 'jOoooooo.......'],
+  ch_23: ['oo.', 'obo', '.oo'],
+  ch_24: ['.oo', 'obo', 'oo.'],
+  ch_25: ['.ooooo.', 'ohhbddo', 'obbhbdo', 'oddbhho', 'odbhhbo', 'ohhbddo', 'obbhbdo', 'oddbhho', 'odbhhbo', 'ohhbddo', '.OaaaO.', '..OajO.', '.OaooaO', '..obbo.', '...oo..'],
+  ch_26: ['...ooo', '..obbo', '.obdbo', 'obddo.', '.ooDo.', '..obbo', '.obdo.', '..oo..'],
+  ch_27: ['ooo...', 'obbo..', 'obhbo.', '.obhbo', '.odboo', 'obhbo.', '.odbo.', '..oo..'],
+  ch_28: ['....oooo.', '..oohhhho', '.ohSShoo.', '.ohho....', 'obho.....', 'obbo.....', '.oo......'],
+  ch_29: ['obbbbdbbbbbdbbbbbbdbbbbo', 'obbb.dbbbb.dbbbbb.dbbbbo', 'obb..oobb..oobbb..oobbbo'],
+  ch_30: ['obbbhbbbbbbbbbhbbbbbbbbo', 'obbb..bbbbhbb..hbbbbbbbo', 'obb....oo..bb....ooobbbo', 'ob.........o.........obo'],
+  ch_31: ['obbo', 'obbo', 'obdo', 'obdo', '.odo', '.odo', '..oo'],
+  ch_32: ['obho', 'obho', 'obho', 'obbo', 'obbo', 'odbo', '.odo', '..oo'],
+  ch_33: ['obbhbbhbbhbbhbbhbbhbbbbo', 'obb.bb.bb..bb.bb.bb.bbbo', 'ob..o..b....b..o..b..bbo', 'o......o....o.....o...oo'],
+  ch_34: ['obbo', 'obdo', 'obdo', '.obo', '.odo', '..oo'],
+  ch_35: ['obho', 'obho', 'obbo', 'obbo', 'odbo', '.oo.'],
+  ch_36: ['obho', 'obbo', 'odbo', '.oo.'],
+  ch_37: ['obbbhbbbbdbbbhbbbbdbbbbo', 'obbb.bbb.dbbb.bbb.dbbbbo', 'obb..oob..obb..oo..obbbo', 'ob.........o.........obo'],
+  ch_38: ['obbo', 'obbo', 'obdo', 'obdo', 'obdo', '.odo', '.odo', '..oo'],
+  ch_39: ['obho', 'obho', 'obho', 'obbo', 'obbo', 'odbo', 'odbo', '.oo.'],
+  ch_40: ['..OOOOOOOOOOOOO..', '.OUUUUUUUUUUUUUO.', 'OUUvvvvvvvvvvvUUO', '.OOUUUUUUUUUUUOO.', '...OwwOOOOOwwO...', '...OwO.....OwO...', '...OwO.....OwO...', '...OaO.....OaO...'],
+  ch_41: ['O.OwwwwwwwO.O', '.OWwwOawOwwWO', '..OWwaaaawWO.', '...OwwjwwO...', '...OvwwwvO...', '....OwwwO....', '....OvwwO....', '.....OwO.....'],
+  ch_42: ['OvvvvvvvvvvvO', 'OAAAAAAAAAAAO', '.OvvvvvvvvvO.', '......j......', '......j......', '......j......', '......j......', '......j......'],
+  ch_43: ['.OOOOOOOOO.', '.OVVVVVVVO.', 'OWOVVVVVOWO', 'OWOVVVVVOWO', '.OWOVVVOWO.', '.OWOVVVOWO.', '..OOVVVOO..', '..OOVVVOO..'],
+  ch_44: ['.OOOOOOOOOOOOO.', 'OUUUUUUUUUUUUUO', '.OjjjjjjjjjjjO.', '..OOOOOOOOOOO..'],
+  ch_45: ['OaaO.......OaaO', 'OajO.......OajO', 'OaaODDDDDDDOaaO', '.OO..OOOOO..OO.'],
+  ch_46: ['OwwwwwwwO', '.OwwawwO.', '..OwawO..', '...OaO...', '....j....', '....u....', '....j....'],
+  ch_47: ['OUUODDDDDOUUO', 'OUUUDDDDDUUUO', '.OUUODDDDUUO.', '..OUUODDUUO..', '...OOjOOjOO..', '.....uOOu....'],
+  ch_48: ['.fffff.', 'fw....f', 'f.....f', 'f.....f', 'f.....f', '.fffff.'],
+  ch_49: ['.ffffff.', 'fw.....f', 'f......f', 'f......f', 'f......f', '.ffffff.'],
+  ch_50: ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'],
+  ch_51: ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'],
+  ch_52: ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'],
+  ch_53: ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'],
+  ch_54: ['.....O.....', '.O..OgO..O.', 'OgO.OgO.OgO', 'OggOgggOggO', 'OggGgjgGggO', 'OGGGGGGGGGO', '.OOOOOOOOO.'],
+  ch_55: ['...O...', '..OjO..', '.OjJjO.', 'OjjJjjO', '.OjJjO.', '..OjO..', '...O...'],
+  ch_56: ['..O..', '.OjO.', 'OjjjO', '.OjO.', 'O...O'],
+  ch_57: ['O.O.O', 'OjOjO', 'OjjjO', 'OaaaO', '.OOO.'],
+  ch_58: ['OAAAAAO', 'ODjDjDO', 'OAAAAAO'],
+  ch_59: ['......O.......', '...OOOOOOO....', '.OOuuuuuuOO...', 'OuuUuuuuuuuO..', 'OuuuuuuuuuuOO.', '.OOOOOOOOOO...'],
+  ch_60: ['...OO', '..Ojj', '.OjaO', 'OjaO.', 'OO...'],
+  ch_61: ['.OOO.', 'OeeeO', 'OeweO', 'OeeeO', '.OOO.'],
+  ch_62: ['.OO.', 'OaaO', 'OjaO', '.OaO', '..OO'],
+  ch_63: ['.OO.', 'OaaO', 'OajO', 'OaO.', 'OO..'],
+  ch_64: ['.OOO.', 'OjlJO', 'OlllO', 'OjjjO', '.OOO.'],
+  ch_65: ['OOO', 'OjO', '.O.'],
+  ch_66: ['..OO', '.OjO', 'OjjO', '.OjO', 'OO..'],
+  ch_67: ['.OO', 'OAO', '.O.'],
+  ch_68: ['.OOOOO...OOOOO.', 'ODwjjDO.ODwjjDO', 'ODjjjDODODjjjDO', 'ODjjjDO.ODjjjDO', '.OOOOO...OOOOO.'],
+  ch_69: ['.......OO', '......ODAO', '.....R.OO', 'cRRRR....'],
+  ch_70: ['OO..OO', 'OaOOaO', 'OajjaO', 'OAOOAO', 'OO..OO'],
+  ch_71: ['..OOO', '.OAAO', 'OjAO.', '.OO..'],
+  ch_72: ['...OO', '..OjO', '.OjO.', 'OjO..', 'OO...'],
+  ch_73: ['.O.', 'OjO', '.O.'],
+  ch_74: ['.O.', 'OAO', '.O.'],
+  ws_01: ['..oooooo..', '.oHHhshho.', 'oHHhwwhBBo', 'oHHhwwhBBo', 'oBBssssBBo', 'oBBBBBBBBo', 'oBSSSSSSBo', '.oSSSSSSo.', '..oooooo..'],
+  ws_02: ['..ccc..', '.c...c.', 'c..w..c', 'c.www.c', 'c..w..c', '.c...c.', '..ccc..'],
+  ws_03: ['g.....', '.g....', '..g...', '.g....', 'g..ggg'],
+  ws_04: ['rrrrrrrrr', '.rgggggr.', '..rgggr..', '...rgr...', '....r....', '...r.r...', '..r.a.r..', '.r.aaa.r.', 'rrrrrrrrr'],
+  ws_05: ['......aaa..', '.........a.', '...aa.....a', '.....a....a', '.aa...a....', '...a..a....', '....a......', '....a......'],
+  ws_06: ['....www', '..wwccw', 'wwcccw.', '..wcc..', '...w...'],
+  ws_07: ['........w', '.......wg', '......wg.', 'w....wg..', 'wg..wg...', '.wgwg....', '..gg.....'],
+  ws_08: ['.....a.....', '....aAa....', '...aAAAa...', '...aA!Aa...', '..aAA!AAa..', '..aAA!AAa..', '.aAAA!AAAa.', '.aAAAAAAAa.', 'aAAAA!AAAAa', 'aAAAAAAAAAa', 'aaaaaaaaaaa'],
+  ws_09: ['.oooo.', 'oHBBSo', 'oHBBSo', 'oBSSso', '.oooo.'],
+  ws_10: ['.oooo.', 'oSBBHo', 'oSBBHo', 'osSSBo', '.oooo.'],
+  ws_11: ['.oooooooo.', 'oHccccccHo', 'oHCCCCCCCo', 'oHHAAAAAao', 'oHHMMMMMso', 'oHHMMMMMso', 'oHMMMMMMso', '.oSSSSSSo.', '..oooooo..'],
+  ws_12: ['oo', 'oM', 'oS', 'oo'],
+  ws_13: ['oooo', 'oHBc', 'oHBc', 'oSsc', 'oooo'],
+  ws_14: ['oooo', 'cHBo', 'cSso', 'oooo'],
+  ws_15: ['..oo....', '..oHo...', '..oHBo..', '.oHBBSo.', '.oHBBSSo', '..oBSSo.', '...occ..'],
+  ws_16: ['......ooo.', '.....oAAo.', '.....oMwo.', '.....oAAo.', '......ooo.', '....oo....', '..oo......', '.cW.......'],
+  ws_17: ['..oo....', '.oHBo...', 'oHBBBo..', 'oHBBSSo.', '.oBSSco.', '..occo..'],
+  ws_18: ['..ooooo..', '.oRRRRRo.', 'oR..W..Ro', 'oR.W.g.Ro', 'oR..g..Ro', '.oRSSSRo.', '..ooMoo..', '....oMo..', '...oHBo..', '...oHSSo.', '....occ..'],
+  ws_19: ['.ooooooo.', 'oRWWsssRo', 'oSppwwwSo', 'oSllllwSo', 'oSmmwwwSo', 'oSppmmmSo', 'oSllwwwSo', 'oSsssssSo', 'oRBBBBBRo', '.ooooooo.'],
+  ws_20: ['.ooo', 'cHBo', 'cHBo', 'cSso', '.ooo'],
+  ws_21: ['.oooo', 'oHBBc', 'oHBSc', '.oSsc', '..ooo'],
+  ws_22: ['.ooooo.', 'oBAAAoo', 'oBAwAoo', 'oBAAAoo', 'oBAAAoo', 'oBAAAoo', 'oBMMMoo', '.ooooo.'],
+  ws_23: ['.ooooo.', 'ooAAABo', 'ooAwABo', 'ooAAABo', 'ooAAABo', 'ooAAABo', 'ooMMMBa', '.ooooo.'],
+  ws_24: ['.oo..oo.', 'oHBo.oHo', 'oHBo.oHo', 'oHBo.oHo', '.oHBoHBo', '.oHBBBBo', '.oHBBSSo', '..oBSSo.', '..occco.'],
+  ws_25: ['.oooo.', 'oHBBBo', 'oHBBSo', '.oSSco', '..occo'],
+  ws_26: ['.o.o.o.', 'oHBHBBo', 'oHBBBSo', '.oBSSco', '..occo.'],
+  ws_27: ['.o.o.o.', 'oBBHBHo', 'oSBBBHo', 'ocSSBo.', '.occo..'],
+  ws_28: ['...g...', '.g.G.g.', '..GwG..', 'gGw.wGg', '..GwG..', '.g.G.g.', '...g...'],
+  ws_29: ['.w.', 'wGw', '.w.'],
+  ws_30: ['.cccc..', 'cW..cc.', 'c....c.', 'c....c.', '.cccc..', '....cc.', '.....cc', '......c'],
+  ws_31: ['..s....s.', '.sS...sS.', '.SW...SW.', '..SS...SS', '..SW..SW.', '.sS..sS..', '.SS..SS..', '..s...s..'],
+  ws_32: ['.......www', '.....wwAAw', '...wwAAAAw', '.wwAAwwAA.', 'www..wAA..', '....wwA...', '....w.....'],
+  ws_33: ['....aaaa', '....a..a', '....a..a', '....a..a', '..wwa..a', '.waaawwa', '.waa.waa', '..aa..aa'],
+  ws_34: ['..jj', '..j.', '..j.', 'wjj.', 'jjj.', '.j..'],
+  ws_35: ['..g..', '.gwg.', 'gwWwg', '.gwg.', '..g..'],
+  ws_36: ['...y...', '..yWy..', '.yWWWy.', 'yWWWWWg', '.yWWWy.', '..yWy..', '...y...'],
+  ws_37: ['.y.', 'yWy', '.y.'],
+  ws_38: ['.g.', 'gWg', '.g.'],
+  ws_39: ['..oo..', '.oWmo.', 'oWmmdo', 'ommmDo', 'omDDDo', '.oDDo.', '..oo..'],
+  ws_40: ['....o....', '...oAo...', '..oAAAo..', '..oAoAo..', '.oAAoAAo.', '.oAAoAAo.', 'oAAAAAAAo', 'oAAAoAAAo', 'ooooooooo'],
+  sp_01: ['.aOOOa', 'OSSSSO', 'OWWWWO', '.WWWW.', '.WWWW.', '..aa..'],
+  sp_02: ['.aOOa.', 'OSSSSO', 'OWWWWO', 'WWWWWW', '.WWWW.', '..aa..'],
+  sp_03: ['.aOOOa', 'OSSSSO', 'OWWWWO', 'WWWWWW', 'WWWWWW', '.WWWW.', '..aa..'],
+  sp_04: ['.aOOOOO.', 'OSSSSSOO', 'OWWWWWWO', '.WWWWWW.', '.WWWWW..', '..aaa...'],
+  sp_05: ['.aOOOOa.', 'OSSSSSSO', 'OWWWWWWO', 'WWWWWWWO', '.SWWWWS.', '..aaa...'],
+  sp_06: ['.aOOOOa.', 'OSSSSSOO', 'OWWWWWWO', 'WWWWWWWW', 'SWWWWWWS', '.SSSSS..', '..aaa...'],
+  sp_07: ['R T T R', 'T 1 P T', 'T M P M', 'M B B 2', '. B B .'],
+  sp_08: ['R T T R', 'T 1 P T', 'M P M 2', '. B B .'],
+  sp_09: ['. R T T R .', 'T 1 1 P T T', 'M M P M M M', '. B B B 2 .'],
+  sp_10: ['. R T T R .', 'T 1 1 P T T', 'T 1 1 P M M', 'M 3 B B 2 M', '. B B B B .'],
+  sp_11: ['. R T T R .', 'T 1 1 P T T', 'T 1 1 P M M', 'M M B B 2 M', '. B B B B .'],
+  sp_12: ['. R T T R .', 'T 1 1 P T T', 'M 1 1 P M M', '. B B B 2 .'],
+  sp_13: ['......ooooooooooooooo......', '....oohhhhhhhhhhhhhhhoo....', '...ohhhbbbbbbbbbbbbbhhho...', '..ohbbSSShhSSSSShhSSSbbho..', '..obbhbbbSSbbbbbSSbbbhhbo..', '.obbbbbbbbbbbbbbbbbbbbbbbo.', '.obbbbbbbbbbbbbbbbbbbbbbbo.', '.odbbbbbbbbbbbbbbbbbbbbddo.'],
+  sp_14: ['O.OwwwwwwwO.O', 'OUIwOaaaOwIUO', 'OUUOwOaOwOUUO', '.OUwOaaaOwUO.', '..OUOaaaOUO..', '...OOaaaOO...', '....OaaaO....', '....OaaaO....', '.....OaO.....']
+}
+// ── Unified 64x64 Integer Pixel Grid & Horizontal-Run SVG <path> Compiler ───
 
 export function createPixelGrid(w = PX_SIZE, h = PX_SIZE) {
   return { w, h, buf: new Array(w * h).fill(null) }
@@ -2127,20 +2350,35 @@ export function setPx(g, x, y, col) {
 }
 
 export function fillRect(g, x0, y0, w, h, col) {
-  if (!col) return
-  for (let y = y0; y < y0 + h; y++) {
-    for (let x = x0; x < x0 + w; x++) setPx(g, x, y, col)
+  if (!col || w <= 0 || h <= 0) return
+  const xs = Math.max(0, x0 | 0)
+  const ys = Math.max(0, y0 | 0)
+  const xe = Math.min(g.w, (x0 | 0) + (w | 0))
+  const ye = Math.min(g.h, (y0 | 0) + (h | 0))
+  for (let y = ys; y < ye; y++) {
+    const off = y * g.w
+    for (let x = xs; x < xe; x++) g.buf[off + x] = col
   }
 }
 
+const hline = (g, x, y, w, col) => fillRect(g, x, y, w, 1, col)
+const vline = (g, x, y, h, col) => fillRect(g, x, y, 1, h, col)
+
 export function drawSprite(g, x0, y0, rows, charMap) {
+  const bx = x0 | 0
+  const by = y0 | 0
   for (let ry = 0; ry < rows.length; ry++) {
+    const yy = by + ry
+    if (yy < 0 || yy >= g.h) continue
     const row = rows[ry]
+    const off = yy * g.w
     for (let rx = 0; rx < row.length; rx++) {
       const ch = row[rx]
       if (ch === '.' || ch === ' ') continue
       const col = charMap[ch]
-      if (col) setPx(g, x0 + rx, y0 + ry, col)
+      if (!col) continue
+      const xx = bx + rx
+      if (xx >= 0 && xx < g.w) g.buf[off + xx] = col
     }
   }
 }
@@ -2188,24 +2426,6 @@ const makeLayer = drawFn => {
   return compileGridToPaths(g)
 }
 
-// ── State -> Expression / Gaze / Mouth / Blush Table ────────────────────────
-
-const STATE_EXPR = {
-  thinking: { eyes: 'open', gaze: [1, 0], brow: 'curious', mouth: 'curious', blush: 'soft' },
-  writing: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'focused', blush: 'soft' },
-  reading: { eyes: 'open', gaze: [-1, 0], brow: 'curious', mouth: 'focused', blush: 'soft' },
-  searching: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'curious', blush: 'soft' },
-  running: { eyes: 'open', gaze: [-1, 0], brow: 'focused', mouth: 'cheerful', blush: 'soft' },
-  waiting_tool: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'sipping', blush: 'soft' },
-  coordinating: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'warm' },
-  reviewing: { eyes: 'squint', gaze: [-1, 0], brow: 'skeptical', mouth: 'reviewing', blush: 'soft' },
-  standby: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'soft' },
-  done: { eyes: 'happy', gaze: [0, 0], brow: 'triumphant', mouth: 'triumphant', blush: 'warm' },
-  blocked: { eyes: 'wide', gaze: [0, 0], brow: 'alert', mouth: 'surprised', blush: 'soft' }
-}
-
-// ── 1. Pixel Head, Face, Neck, Ear & Cheek Archetypes (x: 27..49, y: 16..39) ─
-
 function paintHeadBase(g, persona, pal, expr) {
   const sk = persona.skin
   const isSharp = persona.faceStyle === 'cool_sharp'
@@ -2219,34 +2439,11 @@ function paintHeadBase(g, persona, pal, expr) {
     s: sk.softShade,
     d: sk.deepContour
   }
-  drawSprite(
-    g,
-    35,
-    35,
-    [
-      'oddddo',
-      'osddso',
-      'osppso',
-      'opppso',
-      'opppso',
-      '.pppp.'
-    ],
-    neckMap
+  drawSprite(g, 35, 35, MASCOT_SPRITES.ch_01, neckMap
   )
 
   // Right ear (smooth 3/4 portrait ear x: 46..49, y: 24..28, ZERO spaces!)
-  drawSprite(
-    g,
-    46,
-    24,
-    [
-      'soo.',
-      'pdpo',
-      'pspo',
-      'pdpo',
-      'soo.'
-    ],
-    neckMap
+  drawSprite(g, 46, 24, MASCOT_SPRITES.ch_02, neckMap
   )
 
   // Sculpted VA-11 HALL-A / Coffee Talk smooth 3/4 anime face contour!
@@ -2332,60 +2529,16 @@ function paintEyesOpenFrame(g, persona) {
   }
   // Left Eye (monitor side, 3/4 foreshortened x: 29..34, y: 22..28)
   const leftFrame = isSharp
-    ? [
-        '.aOOOa',
-        'OSSSSO',
-        'OWWWWO',
-        '.WWWW.',
-        '.WWWW.',
-        '..aa..'
-      ]
+    ? MASCOT_SPRITES.sp_01
     : isGentle
-    ? [
-        '.aOOa.',
-        'OSSSSO',
-        'OWWWWO',
-        'WWWWWW',
-        '.WWWW.',
-        '..aa..'
-      ]
-    : [
-        '.aOOOa',
-        'OSSSSO',
-        'OWWWWO',
-        'WWWWWW',
-        'WWWWWW',
-        '.WWWW.',
-        '..aa..'
-      ]
+    ? MASCOT_SPRITES.sp_02
+    : MASCOT_SPRITES.sp_03
   // Right Eye (viewer side, lush 7x7 or 7x6 x: 38..45, y: 22..28)
   const rightFrame = isSharp
-    ? [
-        '.aOOOOO.',
-        'OSSSSSOO',
-        'OWWWWWWO',
-        '.WWWWWW.',
-        '.WWWWW..',
-        '..aaa...'
-      ]
+    ? MASCOT_SPRITES.sp_04
     : isGentle
-    ? [
-        '.aOOOOa.',
-        'OSSSSSSO',
-        'OWWWWWWO',
-        'WWWWWWWO',
-        '.SWWWWS.',
-        '..aaa...'
-      ]
-    : [
-        '.aOOOOa.',
-        'OSSSSSOO',
-        'OWWWWWWO',
-        'WWWWWWWW',
-        'SWWWWWWS',
-        '.SSSSS..',
-        '..aaa...'
-      ]
+    ? MASCOT_SPRITES.sp_05
+    : MASCOT_SPRITES.sp_06
   const y0 = isSharp || isGentle ? 23 : 22
   drawSprite(g, 29, y0, leftFrame, em)
   drawSprite(g, 38, y0, rightFrame, em)
@@ -2408,49 +2561,16 @@ function paintIrisGroup(g, persona, pal, gaze = [0, 0]) {
   }
   // Balanced luminous 4px left iris (1x1 crisp catchlight + 1x1 warm lower twinkle -> symmetric jewel color!)
   const leftIris = isTall
-    ? [
-        'R T T R',
-        'T 1 P T',
-        'T M P M',
-        'M B B 2',
-        '. B B .'
-      ]
-    : [
-        'R T T R',
-        'T 1 P T',
-        'M P M 2',
-        '. B B .'
-      ]
+    ? MASCOT_SPRITES.sp_07
+    : MASCOT_SPRITES.sp_08
   // Lush 6px viewer-side jewel iris (clean interior, 2x2 glossy catchlight + lower pastel crescent!)
   const rightIris = isSharp
-    ? [
-        '. R T T R .',
-        'T 1 1 P T T',
-        'M M P M M M',
-        '. B B B 2 .'
-      ]
+    ? MASCOT_SPRITES.sp_09
     : isWink
-    ? [
-        '. R T T R .',
-        'T 1 1 P T T',
-        'T 1 1 P M M',
-        'M 3 B B 2 M',
-        '. B B B B .'
-      ]
+    ? MASCOT_SPRITES.sp_10
     : isTall
-    ? [
-        '. R T T R .',
-        'T 1 1 P T T',
-        'T 1 1 P M M',
-        'M M B B 2 M',
-        '. B B B B .'
-      ]
-    : [
-        '. R T T R .',
-        'T 1 1 P T T',
-        'M 1 1 P M M',
-        '. B B B 2 .'
-      ]
+    ? MASCOT_SPRITES.sp_11
+    : MASCOT_SPRITES.sp_12
   const y0 = isTall ? 23 : 24
   drawSprite(g, 30 + gx, y0 + gy, leftIris.map(r => r.replace(/ /g, '')), im)
   drawSprite(g, 39 + gx, y0 + gy, rightIris.map(r => r.replace(/ /g, '')), im)
@@ -2462,8 +2582,8 @@ function paintEyesBlink(g, persona) {
   // Clean skin veil over eye boxes + serene curved closed eyelash arc!
   fillRect(g, 29, 22, 6, 7, sk.base)
   fillRect(g, 38, 22, 8, 7, sk.base)
-  drawSprite(g, 29, 26, ['O....O', '.OOOO.'], bm)
-  drawSprite(g, 38, 26, ['O.....OO', '.OOOOO..'], bm)
+  drawSprite(g, 29, 26, MASCOT_SPRITES.ch_03, bm)
+  drawSprite(g, 38, 26, MASCOT_SPRITES.ch_04, bm)
 }
 
 function paintEyesHappy(g, persona, pal, isDone) {
@@ -2472,8 +2592,8 @@ function paintEyesHappy(g, persona, pal, isDone) {
   fillRect(g, 29, 22, 6, 7, sk.base)
   fillRect(g, 38, 22, 8, 7, sk.base)
   // Joyful ^_^ curved smiling crescent pixel eyes!
-  drawSprite(g, 29, 24, ['..OO..', '.O..O.', 'O....O'], hm)
-  drawSprite(g, 38, 24, ['..OOO..', '.O...O.', 'O.....O'], hm)
+  drawSprite(g, 29, 24, MASCOT_SPRITES.ch_05, hm)
+  drawSprite(g, 38, 24, MASCOT_SPRITES.ch_06, hm)
   if (isDone) {
     setPx(g, 46, 23, WORKSTATION_SURFACE.goldBright)
     setPx(g, 45, 22, pal.jewelHi)
@@ -2494,8 +2614,8 @@ function paintEyesSquint(g, persona, pal) {
   fillRect(g, 29, 22, 6, 7, sk.base)
   fillRect(g, 38, 22, 8, 7, sk.base)
   // Sleek analytical narrowed half-lids with bright focused jewel glint!
-  drawSprite(g, 29, 24, ['OOOOOO', 'W1PBTW', '.WBBW.'], sm)
-  drawSprite(g, 38, 24, ['OOOOOOO.', 'WW1PBMWO', '.WWBBW..'], sm)
+  drawSprite(g, 29, 24, MASCOT_SPRITES.ch_07, sm)
+  drawSprite(g, 38, 24, MASCOT_SPRITES.ch_08, sm)
 }
 
 function paintEyesWide(g, persona, pal) {
@@ -2513,35 +2633,9 @@ function paintEyesWide(g, persona, pal) {
   fillRect(g, 29, 22, 6, 7, sk.base)
   fillRect(g, 38, 22, 8, 7, sk.base)
   // Expressive rounded panicked anime ovals (soft corners, zero square sockets!)
-  drawSprite(
-    g,
-    29,
-    21,
-    [
-      '..OO..',
-      '.OWWO.',
-      'OW1PWO',
-      'OWMPWO',
-      'OWBBWO',
-      '.OWWO.',
-      '..aa..'
-    ],
-    wm
+  drawSprite(g, 29, 21, MASCOT_SPRITES.ch_09, wm
   )
-  drawSprite(
-    g,
-    38,
-    21,
-    [
-      '..OOO..',
-      '.OWWWO.',
-      'OWW1PWO',
-      'OWWMPWO',
-      'OWWBBWO',
-      '.OWWWO.',
-      '..aaa..'
-    ],
-    wm
+  drawSprite(g, 38, 21, MASCOT_SPRITES.ch_10, wm
   )
 }
 
@@ -2583,26 +2677,26 @@ function paintMouth(g, mouthKind) {
   switch (mouthKind) {
     case 'triumphant':
       // Compact beaming cute anime smile with subtle tooth highlight & warm rosy tongue!
-      drawSprite(g, 35, 31, ['LWWL', 'LTTL', '.LL.'], m)
+      drawSprite(g, 35, 31, MASCOT_SPRITES.ch_11, m)
       break
     case 'cheerful':
-      drawSprite(g, 34, 31, ['L...L', '.LLL.'], m)
+      drawSprite(g, 34, 31, MASCOT_SPRITES.ch_12, m)
       break
     case 'curious':
-      drawSprite(g, 35, 31, ['.LL.', 'L..L'], m)
+      drawSprite(g, 35, 31, MASCOT_SPRITES.ch_13, m)
       break
     case 'sipping':
-      drawSprite(g, 36, 31, ['LL', 'TT'], m)
+      drawSprite(g, 36, 31, MASCOT_SPRITES.ch_14, m)
       break
     case 'surprised':
-      drawSprite(g, 35, 31, ['.L.', 'LIL', '.L.'], m)
+      drawSprite(g, 35, 31, MASCOT_SPRITES.ch_15, m)
       break
     case 'reviewing':
-      drawSprite(g, 35, 31, ['...L', 'LLL.'], m)
+      drawSprite(g, 35, 31, MASCOT_SPRITES.ch_16, m)
       break
     case 'focused':
     default:
-      drawSprite(g, 35, 31, ['LLL'], m)
+      drawSprite(g, 35, 31, MASCOT_SPRITES.ch_17, m)
       break
   }
 }
@@ -2666,126 +2760,25 @@ function paintHairBack(g, persona, pal) {
         setPx(g, x, y, y > 40 ? hm.D : x > 49 ? hm.h : hm.b)
       }
     }
-    drawSprite(
-      g,
-      47,
-      11,
-      [
-        '..OO..',
-        '.OAAO.',
-        'OAaaAO',
-        'OajaaO',
-        '.OaaO.',
-        '..OaaO',
-        '...OaO'
-      ],
-      hm
+    drawSprite(g, 47, 11, MASCOT_SPRITES.ch_18, hm
     )
   } else if (st === 'high_ponytail') {
     // Dramatic high sweeping pixel ponytail arcing down right (x: 49..61, y: 12..47)!
-    drawSprite(
-      g,
-      47,
-      11,
-      [
-        '...oooo....',
-        '..ohhhho...',
-        '.OahSSbbo..',
-        'OajabShbbo.',
-        '.Oaaobhbbo.',
-        '..OO.obbbho',
-        '.....obbbho',
-        '.....obbbho',
-        '.....odbbho',
-        '.....odbbho',
-        '.....odbbbo',
-        '.....oddbbo',
-        '....ooddbbo',
-        '....odddbbo',
-        '....odddbo.',
-        '....oDddbo.',
-        '...ooDdbo..',
-        '...oDDbo...',
-        '...oDdo....',
-        '..ooDo.....',
-        '..ooo......'
-      ],
-      hm
+    drawSprite(g, 47, 11, MASCOT_SPRITES.ch_19, hm
     )
   } else if (st === 'twin_tails') {
     // Left twin-tail (x: 21..27, y: 17..48) + Right bouncy twin-tail (x: 49..60, y: 16..48) + glowing ties!
-    drawSprite(
-      g,
-      21,
-      16,
-      [
-        '...OO..',
-        '..OaaO.',
-        '.obhbo.',
-        'obShbo.',
-        'obbddo.',
-        'obbddo.',
-        'obbddo.',
-        'obbddo.',
-        'obbddo.',
-        'odbddo.',
-        'odbddo.',
-        'oDbddo.',
-        'oDbddo.',
-        '.oDddo.',
-        '.oDdo..',
-        '..ooo..'
-      ],
-      hm
+    drawSprite(g, 21, 16, MASCOT_SPRITES.ch_20, hm
     )
-    drawSprite(
-      g,
-      49,
-      15,
-      [
-        '.OO.......',
-        'OajO......',
-        'OaaOo.....',
-        '.OOobbo...',
-        '...obhbo..',
-        '...obShbo.',
-        '...obbhhbo',
-        '...obbShbo',
-        '...obbbhbo',
-        '...obbbhbo',
-        '...odbbbbo',
-        '...odbbbbo',
-        '...odddbbo',
-        '...oDddbbo',
-        '...oDddbo.',
-        '...oDDdbo.',
-        '..ooDDbo..',
-        '..oDDoo...',
-        '..ooo.....'
-      ],
-      hm
+    drawSprite(g, 49, 15, MASCOT_SPRITES.ch_21, hm
     )
   } else if (st === 'studio_bun') {
     // Plump high messy studio bun at top-right (x: 41..54, y: 4..15) pierced by gleaming stylus!
-    drawSprite(
-      g,
-      40,
-      4,
-      [
-        '....ooooo...O..',
-        '..oohhhhho.OjO.',
-        '.ohSSbbbhhOjO..',
-        '.ohbbbbbhhjO...',
-        'obbbbbbddjO....',
-        'obbbdddddO.....',
-        'ojbdddddo......',
-        'jOoooooo.......'
-      ],
-      hm
+    drawSprite(g, 40, 4, MASCOT_SPRITES.ch_22, hm
     )
     // Soft nape hair wisps
-    drawSprite(g, 24, 33, ['oo.', 'obo', '.oo'], hm)
-    drawSprite(g, 49, 33, ['.oo', 'obo', 'oo.'], hm)
+    drawSprite(g, 24, 33, MASCOT_SPRITES.ch_23, hm)
+    drawSprite(g, 49, 33, MASCOT_SPRITES.ch_24, hm)
   } else if (st === 'side_braid') {
     // Soft back hair + diagonal woven pixel braid resting down right shoulder (x: 46..54, y: 29..50)!
     for (let y = 26; y <= 42; y++) {
@@ -2794,62 +2787,13 @@ function paintHairBack(g, persona, pal) {
       for (let x = 26; x <= 50; x++) setPx(g, x, y, hm.d)
     }
     // Clean 2x2 interlocking woven pixel braid resting down right shoulder (x: 46..53, y: 29..46)!
-    drawSprite(
-      g,
-      46,
-      29,
-      [
-        '.ooooo.',
-        'ohhbddo',
-        'obbhbdo',
-        'oddbhhO'.replace('O', 'o'),
-        'odbhhbo',
-        'ohhbddo',
-        'obbhbdo',
-        'oddbhhO'.replace('O', 'o'),
-        'odbhhbo',
-        'ohhbddo',
-        '.OaaaO.',
-        '..OajO.',
-        '.OaooaO',
-        '..obbo.',
-        '...oo..'
-      ],
-      hm
+    drawSprite(g, 46, 29, MASCOT_SPRITES.ch_25, hm
     )
   } else if (st === 'wolf_cut') {
     // Shaggy fluffy wolf-cut with outward-flicking pixel tips around shoulders!
-    drawSprite(
-      g,
-      22,
-      29,
-      [
-        '...ooo',
-        '..obbo',
-        '.obdbo',
-        'obddo.',
-        '.ooDo.',
-        '..obbo',
-        '.obdo.',
-        '..oo..'
-      ],
-      hm
+    drawSprite(g, 22, 29, MASCOT_SPRITES.ch_26, hm
     )
-    drawSprite(
-      g,
-      49,
-      29,
-      [
-        'ooo...',
-        'obbo..',
-        'obhbo.',
-        '.obhbo',
-        '.odboo',
-        'obhbo.',
-        '.odbo.',
-        '..oo..'
-      ],
-      hm
+    drawSprite(g, 49, 29, MASCOT_SPRITES.ch_27, hm
     )
     for (let y = 33; y <= 44; y++) {
       fillRect(g, 26, y, 25, 1, hm.D)
@@ -2880,20 +2824,7 @@ function paintHairBack(g, persona, pal) {
     }
   } else if (st === 'pixie_ahoge') {
     // Signature bouncy curved pixel ahoge cowlick rising cleanly into y: 4..11!
-    drawSprite(
-      g,
-      36,
-      4,
-      [
-        '....oooo.',
-        '..oohhhho',
-        '.ohSShoo.',
-        '.ohho....',
-        'obho.....',
-        'obbo.....',
-        '.oo......'
-      ],
-      hm
+    drawSprite(g, 36, 4, MASCOT_SPRITES.ch_28, hm
     )
   }
 }
@@ -2908,31 +2839,13 @@ function paintHairFront(g, persona, pal) {
 
   // Lush rounded crown dome + broken anime double-chevron pixel angel-ring shine!
   // x: 25..51, y: 10..17
-  const crownRows = [
-    '......ooooooooooooooo......',
-    '....oohhhhhhhhhhhhhhhoo....',
-    '...ohhhbbbbbbbbbbbbbhhho...',
-    '..ohbbSSShhSSSSShhSSSbbho..',
-    '..obbhbbbSSbbbbbSSbbbhhbo..',
-    '.obbbbbbbbbbbbbbbbbbbbbbbo.',
-    '.obbbbbbbbbbbbbbbbbbbbbbbo.',
-    '.odbbbbbbbbbbbbbbbbbbbbddo.'
-  ]
+  const crownRows = MASCOT_SPRITES.sp_13
   drawSprite(g, 25, 10, crownRows, hm)
 
   // Hair-style specific curved pixel bangs (organic staggered 2-3px locks, NEVER sawtooth!)
   if (st === 'hime_cut') {
     // Silky blunt princess fringe + squared cheek-hugging hime locks!
-    drawSprite(
-      g,
-      26,
-      17,
-      [
-        'obbbbdbbbbbdbbbbbbdbbbbo',
-        'obbb.dbbbb.dbbbbb.dbbbbo',
-        'obb..oobb..oobbb..oobbbo'
-      ],
-      hm
+    drawSprite(g, 26, 17, MASCOT_SPRITES.ch_29, hm
     )
     // Left & right crisp squared hime cheek locks
     for (let y = 18; y <= 36; y++) {
@@ -2950,57 +2863,27 @@ function paintHairFront(g, persona, pal) {
     fillRect(g, 46, 36, 5, 1, hm.o)
   } else if (st === 'wavy_bob' || st === 'shoulder_waves') {
     // Airy side-swept anime part bangs + graceful curved cheek locks
-    drawSprite(
-      g,
-      26,
-      17,
-      [
-        'obbbhbbbbbbbbbhbbbbbbbbo',
-        'obbb..bbbbhbb..hbbbbbbbo',
-        'obb....oo..bb....ooobbbo',
-        'ob.........o.........obo'
-      ],
-      hm
+    drawSprite(g, 26, 17, MASCOT_SPRITES.ch_30, hm
     )
-    drawSprite(g, 25, 20, ['obbo', 'obbo', 'obdo', 'obdo', '.odo', '.odo', '..oo'], hm)
-    drawSprite(g, 46, 20, ['obho', 'obho', 'obho', 'obbo', 'obbo', 'odbo', '.odo', '..oo'], hm)
+    drawSprite(g, 25, 20, MASCOT_SPRITES.ch_31, hm)
+    drawSprite(g, 46, 20, MASCOT_SPRITES.ch_32, hm)
   } else if (st === 'wolf_cut' || st === 'pixie_ahoge') {
     // Dynamic wispy feathered bangs framing brows
-    drawSprite(
-      g,
-      26,
-      17,
-      [
-        'obbhbbhbbhbbhbbhbbhbbbbo',
-        'obb.bb.bb..bb.bb.bb.bbbo',
-        'ob..o..b....b..o..b..bbo',
-        'o......o....o.....o...oo'
-      ],
-      hm
+    drawSprite(g, 26, 17, MASCOT_SPRITES.ch_33, hm
     )
     if (st === 'wolf_cut') {
-      drawSprite(g, 25, 20, ['obbo', 'obdo', 'obdo', '.obo', '.odo', '..oo'], hm)
-      drawSprite(g, 46, 20, ['obho', 'obho', 'obbo', 'obbo', 'odbo', '.oo.'], hm)
+      drawSprite(g, 25, 20, MASCOT_SPRITES.ch_34, hm)
+      drawSprite(g, 46, 20, MASCOT_SPRITES.ch_35, hm)
     } else {
-      drawSprite(g, 46, 20, ['obho', 'obbo', 'odbo', '.oo.'], hm)
+      drawSprite(g, 46, 20, MASCOT_SPRITES.ch_36, hm)
     }
   } else {
     // Classic lush curved studio-anime locks + center delicate wisp (twin_tails, high_ponytail, studio_bun, side_braid, half_up_ribbon)
-    drawSprite(
-      g,
-      26,
-      17,
-      [
-        'obbbhbbbbdbbbhbbbbdbbbbo',
-        'obbb.bbb.dbbb.bbb.dbbbbo',
-        'obb..oob..obb..oo..obbbo',
-        'ob.........o.........obo'
-      ],
-      hm
+    drawSprite(g, 26, 17, MASCOT_SPRITES.ch_37, hm
     )
     // Soft cheek-framing sidelocks curving inward gently near chin
-    drawSprite(g, 25, 20, ['obbo', 'obbo', 'obdo', 'obdo', 'obdo', '.odo', '.odo', '..oo'], hm)
-    drawSprite(g, 46, 20, ['obho', 'obho', 'obho', 'obbo', 'obbo', 'odbo', 'odbo', '.oo.'], hm)
+    drawSprite(g, 25, 20, MASCOT_SPRITES.ch_38, hm)
+    drawSprite(g, 46, 20, MASCOT_SPRITES.ch_39, hm)
   }
 }
 
@@ -3045,17 +2928,7 @@ function paintWardrobe(g, persona, pal) {
       g,
       32,
       38,
-      [
-        'O.OwwwwwwwO.O',
-        'OUIwOaaaOwIUO',
-        'OUUOwOaOwOUUO',
-        '.OUwOaaaOwUO.',
-        '..OUOaaaOUO..',
-        '...OOaaaOO...',
-        '....OaaaO....',
-        '....OaaaO....',
-        '.....OaO.....'
-      ].map(r => r.replace(/I/g, 'U')),
+      MASCOT_SPRITES.sp_14.map(r => r.replace(/I/g, 'U')),
       wm
     )
     // Gold lapel badge
@@ -3063,21 +2936,7 @@ function paintWardrobe(g, persona, pal) {
     setPx(g, 46, 43, pal.jewel)
   } else if (wType === 'cyber_hoodie') {
     fillBase(pal.outfit, pal.outfitLo)
-    drawSprite(
-      g,
-      30,
-      37,
-      [
-        '..OOOOOOOOOOOOO..',
-        '.OUUUUUUUUUUUUUO.',
-        'OUUvvvvvvvvvvvUUO',
-        '.OOUUUUUUUUUUUOO.',
-        '...OwwOOOOOwwO...',
-        '...OwO.....OwO...',
-        '...OwO.....OwO...',
-        '...OaO.....OaO...'
-      ],
-      wm
+    drawSprite(g, 30, 37, MASCOT_SPRITES.ch_40, wm
     )
     // Neon cyber shoulder piping
     for (let y = 41; y <= 48; y++) {
@@ -3086,21 +2945,7 @@ function paintWardrobe(g, persona, pal) {
     }
   } else if (wType === 'cozy_cardigan') {
     fillBase(pal.outfit, pal.outfitLo)
-    drawSprite(
-      g,
-      32,
-      38,
-      [
-        'O.OwwwwwwwO.O',
-        '.OWwwOawOwwWO',
-        '..OWwaaaawWO.',
-        '...OwwjwwO...',
-        '...OvwwwvO...',
-        '....OwwwO....',
-        '....OvwwO....',
-        '.....OwO.....'
-      ],
-      wm
+    drawSprite(g, 32, 38, MASCOT_SPRITES.ch_41, wm
     )
   } else if (wType === 'street_bomber') {
     fillBase(pal.outfit, pal.outfitDeep)
@@ -3109,39 +2954,11 @@ function paintWardrobe(g, persona, pal) {
       fillRect(g, 27, y, 5, 1, pal.outfitDeep)
       fillRect(g, 46, y, 5, 1, pal.outfitDeep)
     }
-    drawSprite(
-      g,
-      32,
-      38,
-      [
-        'OvvvvvvvvvvvO',
-        'OAAAAAAAAAAA0'.replace('0', 'O'),
-        '.OvvvvvvvvvO.',
-        '......j......',
-        '......j......',
-        '......j......',
-        '......j......',
-        '......j......'
-      ],
-      wm
+    drawSprite(g, 32, 38, MASCOT_SPRITES.ch_42, wm
     )
   } else if (wType === 'lab_turtleneck') {
     fillBase(WORKSTATION_SURFACE.shirtWhite, WORKSTATION_SURFACE.shirtShade)
-    drawSprite(
-      g,
-      33,
-      37,
-      [
-        '.OOOOOOOOO.',
-        '.OVVVVVVVO.',
-        'OWOVVVVVOWO',
-        'OWOVVVVVOWO',
-        '.OWOVVVOWO.',
-        '.OWOVVVOWO.',
-        '..OOVVVOO..',
-        '..OOVVVOO..'
-      ],
-      wm
+    drawSprite(g, 33, 37, MASCOT_SPRITES.ch_43, wm
     )
     // Chest pocket + colored pen
     fillRect(g, 44, 44, 4, 3, WORKSTATION_SURFACE.shirtShade)
@@ -3149,17 +2966,7 @@ function paintWardrobe(g, persona, pal) {
     setPx(g, 45, 44, pal.accent)
   } else if (wType === 'knit_beret_sweater') {
     fillBase(pal.outfit, pal.outfitLo)
-    drawSprite(
-      g,
-      31,
-      38,
-      [
-        '.OOOOOOOOOOOOO.',
-        'OUUUUUUUUUUUUUO',
-        '.OjjjjjjjjjjjO.',
-        '..OOOOOOOOOOO..'
-      ],
-      wm
+    drawSprite(g, 31, 38, MASCOT_SPRITES.ch_44, wm
     )
     // Cute knit dash texture
     for (let x = 30; x <= 47; x += 3) {
@@ -3187,17 +2994,7 @@ function paintWardrobe(g, persona, pal) {
     fillRect(g, 35, 38, 7, 2, persona.skin.softShade)
     fillRect(g, 34, 45, 10, 2, pal.accent)
     // Chunky studio headphones resting around neck!
-    drawSprite(
-      g,
-      31,
-      39,
-      [
-        'OaaO.......OaaO',
-        'OajO.......OajO',
-        'OaaODDDDDDDOaaO',
-        '.OO..OOOOO..OO.'
-      ],
-      wm
+    drawSprite(g, 31, 39, MASCOT_SPRITES.ch_45, wm
     )
   } else if (wType === 'rolled_vest_shirt') {
     fillBase(WORKSTATION_SURFACE.shirtWhite, WORKSTATION_SURFACE.shirtShade)
@@ -3206,37 +3003,12 @@ function paintWardrobe(g, persona, pal) {
       setPx(g, 32, y, CORE_INK.masterInk)
       setPx(g, 45, y, CORE_INK.masterInk)
     }
-    drawSprite(
-      g,
-      34,
-      38,
-      [
-        'OwwwwwwwO',
-        '.OwwawwO.',
-        '..Owawo..'.replace('o', 'O'),
-        '...OaO...',
-        '....j....',
-        '....u....',
-        '....j....'
-      ],
-      wm
+    drawSprite(g, 34, 38, MASCOT_SPRITES.ch_46, wm
     )
   } else {
     // tactical_trench
     fillBase(pal.outfit, pal.outfitLo)
-    drawSprite(
-      g,
-      30,
-      38,
-      [
-        'OUUODDDDDOUUO',
-        'OUUUDDDDDUUUO',
-        '.OUUODDDDUUO.',
-        '..OUUODDUUO..',
-        '...OOjOOjOO..',
-        '.....uOOu....'
-      ],
-      wm
+    drawSprite(g, 30, 38, MASCOT_SPRITES.ch_47, wm
     )
     // Shoulder epaulette tabs
     fillRect(g, 28, 40, 3, 1, pal.jewel)
@@ -3280,13 +3052,13 @@ function paintAccessory(g, persona, pal) {
     // Slim 1px perimeter frames + crisp 1px opaque specular corner glint!
     const gm = { f: fr, g: am.g, w: am.w, A: am.A }
     if (shape === 'round' || shape === 'scholar') {
-      drawSprite(g, 28, 22, ['.fffff.', 'fw....f', 'f.....f', 'f.....f', 'f.....f', '.fffff.'], gm)
-      drawSprite(g, 37, 22, ['.ffffff.', 'fw.....f', 'f......f', 'f......f', 'f......f', '.ffffff.'], gm)
+      drawSprite(g, 28, 22, MASCOT_SPRITES.ch_48, gm)
+      drawSprite(g, 37, 22, MASCOT_SPRITES.ch_49, gm)
       fillRect(g, 35, 24, 2, 1, fr)
       if (shape === 'scholar') fillRect(g, 44, 13, 2, 2, am.j)
     } else if (shape === 'cat') {
-      drawSprite(g, 28, 22, ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'], gm)
-      drawSprite(g, 37, 22, ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'], gm)
+      drawSprite(g, 28, 22, MASCOT_SPRITES.ch_50, gm)
+      drawSprite(g, 37, 22, MASCOT_SPRITES.ch_51, gm)
       fillRect(g, 35, 23, 2, 1, fr)
     } else if (shape === 'half') {
       fillRect(g, 28, 22, 7, 1, am.O)
@@ -3298,8 +3070,8 @@ function paintAccessory(g, persona, pal) {
       fillRect(g, 38, 28, 6, 1, am.A)
     } else {
       // thin / rect / hud
-      drawSprite(g, 28, 22, ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'], gm)
-      drawSprite(g, 37, 22, ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'], gm)
+      drawSprite(g, 28, 22, MASCOT_SPRITES.ch_52, gm)
+      drawSprite(g, 37, 22, MASCOT_SPRITES.ch_53, gm)
       fillRect(g, 35, 24, 2, 1, fr)
       if (shape === 'hud') fillRect(g, 39, 21, 3, 1, am.g)
     }
@@ -3307,103 +3079,67 @@ function paintAccessory(g, persona, pal) {
 
   switch (acc) {
     case 'crown':
-      drawSprite(
-        g,
-        32,
-        4,
-        [
-          '.....O.....',
-          '.O..OgO..O.',
-          'OgO.OgO.OgO',
-          'OggOgggOggO',
-          'OggGgjgGggO',
-          'OGGGGGGGGGO',
-          '.OOOOOOOOO.'
-        ],
-        am
+      drawSprite(g, 32, 4, MASCOT_SPRITES.ch_54, am
       )
       break
     case 'star_halo':
-      drawSprite(g, 35, 3, ['...O...', '..OjO..', '.OjJjO.', 'OjjJjjO', '.OjJjO.', '..OjO..', '...O...'], am)
+      drawSprite(g, 35, 3, MASCOT_SPRITES.ch_55, am)
       fillRect(g, 30, 9, 5, 1, am.g)
       fillRect(g, 42, 9, 5, 1, am.g)
       break
     case 'captain_star':
-      drawSprite(g, 41, 11, ['..O..', '.OjO.', 'OjjjO', '.OjO.', 'O...O'], am)
+      drawSprite(g, 41, 11, MASCOT_SPRITES.ch_56, am)
       break
     case 'thin_glasses':
       drawGlasses('thin')
       break
     case 'chess_pin':
-      drawSprite(g, 41, 9, ['O.O.O', 'OjOjO', 'OjjjO', 'OaaaO', '.OOO.'], am)
+      drawSprite(g, 41, 9, MASCOT_SPRITES.ch_57, am)
       break
     case 'dual_clips':
       fillRect(g, 41, 14, 5, 2, am.a)
       fillRect(g, 42, 17, 4, 2, am.j)
       break
     case 'code_clip':
-      drawSprite(g, 40, 13, ['OAAAAAO', 'ODjDjDO', 'OAAAAAO'], am)
+      drawSprite(g, 40, 13, MASCOT_SPRITES.ch_58, am)
       break
     case 'beret_stylus':
       // Deep berry-contrast artist beret tilted cleanly across left crown so sakura bun shines on right!
-      drawSprite(
-        g,
-        24,
-        6,
-        [
-          '......O.......',
-          '...OOOOOOO....',
-          '.OOuuuuuuOO...',
-          'OuuUuuuuuuuO..',
-          'OuuuuuuuuuuOO.',
-          '.OOOOOOOOOO...'
-        ],
-        { ...am, u: pal.outfit, U: pal.outfitHi }
+      drawSprite(g, 24, 6, MASCOT_SPRITES.ch_59, { ...am, u: pal.outfit, U: pal.outfitHi }
       )
       break
     case 'quill_pin':
       // Tucked neatly into right side-hair (never sticking high like a broken antenna!)
-      drawSprite(g, 43, 12, ['...OO', '..Ojj', '.OjaO', 'OjaO.', 'OO...'], am)
+      drawSprite(g, 43, 12, MASCOT_SPRITES.ch_60, am)
       break
     case 'check_glasses':
       drawGlasses('half')
-      drawSprite(g, 43, 12, ['.OOO.', 'OeeeO', 'OeweO', 'OeeeO', '.OOO.'], am)
+      drawSprite(g, 43, 12, MASCOT_SPRITES.ch_61, am)
       break
     case 'rect_glasses':
       drawGlasses('rect')
       break
     case 'cyber_horns':
-      drawSprite(g, 28, 6, ['.OO.', 'OaaO', 'OjaO', '.OaO', '..OO'], am)
-      drawSprite(g, 44, 6, ['.OO.', 'OaaO', 'OajO', 'OaO.', 'OO..'], am)
+      drawSprite(g, 28, 6, MASCOT_SPRITES.ch_62, am)
+      drawSprite(g, 44, 6, MASCOT_SPRITES.ch_63, am)
       break
     case 'loupe_clip':
-      drawSprite(g, 40, 13, ['.OOO.', 'OjlJO', 'OlllO', 'OjjjO', '.OOO.'], am)
+      drawSprite(g, 40, 13, MASCOT_SPRITES.ch_64, am)
       fillRect(g, 45, 15, 3, 1, am.R)
       break
     case 'visor_shield':
       // Crisp opaque neon visor trim + shield emblem (zero semi-transparent forehead smudge!)
       fillRect(g, 29, 14, 17, 1, am.A)
       fillRect(g, 30, 15, 3, 1, am.c)
-      drawSprite(g, 44, 13, ['OOO', 'OjO', '.O.'], am)
+      drawSprite(g, 44, 13, MASCOT_SPRITES.ch_65, am)
       break
     case 'bolt_pins':
-      drawSprite(g, 41, 11, ['..OO', '.OjO', 'OjjO', '.OjO', 'OO..'], am)
-      drawSprite(g, 28, 12, ['.OO', 'OAO', '.O.'], am)
+      drawSprite(g, 41, 11, MASCOT_SPRITES.ch_66, am)
+      drawSprite(g, 28, 12, MASCOT_SPRITES.ch_67, am)
       break
     case 'aviator_goggles':
     case 'foundry_goggles':
-      drawSprite(
-        g,
-        28,
-        10,
-        [
-          '.OOOOO...OOOOO.',
-          'ODwjjDO.ODwjjDO',
-          'ODjjjDODODjjjDO',
-          'ODjjjDO.ODjjjDO',
-          '.OOOOO...OOOOO.'
-        ],
-        am
+      drawSprite(g, 28, 10, MASCOT_SPRITES.ch_68, am
       )
       break
     case 'scholar_glasses':
@@ -3413,27 +3149,27 @@ function paintAccessory(g, persona, pal) {
       drawGlasses('round')
       break
     case 'comms_ear':
-      drawSprite(g, 40, 25, ['.......OO', '......ODAO', '.....R.OO', 'cRRRR....'], am)
+      drawSprite(g, 40, 25, MASCOT_SPRITES.ch_69, am)
       break
     case 'hud_glasses':
       drawGlasses('hud')
       break
     case 'satin_bow':
-      drawSprite(g, 41, 11, ['OO..OO', 'OaOOaO', 'OajjaO', 'OAOOAO', 'OO..OO'], am)
+      drawSprite(g, 41, 11, MASCOT_SPRITES.ch_70, am)
       break
     case 'leaf_pin':
-      drawSprite(g, 41, 13, ['..OOO', '.OAAO', 'OjAO.', '.OO..'], am)
+      drawSprite(g, 41, 13, MASCOT_SPRITES.ch_71, am)
       break
     case 'pen_accent':
       // Sleek stylist fountain-pen tucked cleanly into right crown hair!
-      drawSprite(g, 42, 13, ['...OO', '..OjO', '.OjO.', 'OjO..', 'OO...'], am)
+      drawSprite(g, 42, 13, MASCOT_SPRITES.ch_72, am)
       break
     case 'cat_glasses':
       drawGlasses('cat')
       break
     case 'prism_rings':
-      drawSprite(g, 42, 11, ['.O.', 'OjO', '.O.'], am)
-      drawSprite(g, 29, 12, ['.O.', 'OAO', '.O.'], am)
+      drawSprite(g, 42, 11, MASCOT_SPRITES.ch_73, am)
+      drawSprite(g, 29, 12, MASCOT_SPRITES.ch_74, am)
       break
     default:
       break
@@ -3490,187 +3226,6 @@ export function buildCharacterLayers({ persona, pal, animState = 'standby', idle
     accessory: makeLayer(g => paintAccessory(g, p, palette)),
     faceLight: makeLayer(g => paintFaceLight(g, palette))
   }
-}
-
-// ── 64x64 Crisp Pixel-Art Workstation, Props, 11 States & WAAPI Rig ─────────
-const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi } = (() => {
-  const MascotCore = {
-    normalizeAvatarRole,
-    getMemberPersona,
-    getPersonaMeta,
-    getAvatarPalette,
-    resolveAvatarAnimState,
-    resolveIdleVariant,
-    buildCharacterLayers
-  }
-/**
- * Hermes Swarm — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
- * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
- *
- * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
- * Zero Bezier curves · Zero #hex · 100% rgb()/rgba() · Zero plugin_validate_desktop hazards.
- */
-
-
-
-// ── Shared integer pixel grid + horizontal-run SVG path compiler ────────────
-
-function createGrid64() {
-  return Array.from({ length: PX_SIZE }, () => new Array(PX_SIZE).fill(null))
-}
-
-function px(grid, x, y, color) {
-  const xi = x | 0
-  const yi = y | 0
-  if (!color || xi < 0 || yi < 0 || xi >= PX_SIZE || yi >= PX_SIZE) return
-  grid[yi][xi] = color
-}
-
-function rect(grid, x, y, w, h, color) {
-  if (!color || w <= 0 || h <= 0) return
-  const x0 = Math.max(0, x | 0)
-  const y0 = Math.max(0, y | 0)
-  const x1 = Math.min(PX_SIZE, (x | 0) + (w | 0))
-  const y1 = Math.min(PX_SIZE, (y | 0) + (h | 0))
-  for (let yy = y0; yy < y1; yy++) {
-    const row = grid[yy]
-    for (let xx = x0; xx < x1; xx++) row[xx] = color
-  }
-}
-
-function hline(grid, x, y, w, color) {
-  rect(grid, x, y, w, 1, color)
-}
-
-function vline(grid, x, y, h, color) {
-  rect(grid, x, y, 1, h, color)
-}
-
-function stamp(grid, x0, y0, rows, cmap) {
-  for (let dy = 0; dy < rows.length; dy++) {
-    const line = rows[dy]
-    const yy = (y0 | 0) + dy
-    if (yy < 0 || yy >= PX_SIZE) continue
-    for (let dx = 0; dx < line.length; dx++) {
-      const ch = line[dx]
-      if (ch === '.' || ch === ' ') continue
-      const col = cmap[ch]
-      if (!col) continue
-      const xx = (x0 | 0) + dx
-      if (xx >= 0 && xx < PX_SIZE) grid[yy][xx] = col
-    }
-  }
-}
-
-function compileGridToPaths(grid) {
-  const byColor = new Map()
-  for (let y = 0; y < PX_SIZE; y++) {
-    const row = grid[y]
-    for (let x = 0; x < PX_SIZE; ) {
-      const col = row[x]
-      if (!col) {
-        x++
-        continue
-      }
-      let end = x + 1
-      while (end < PX_SIZE && row[end] === col) end++
-      const w = end - x
-      const seg = `M${x} ${y}h${w}v1h-${w}z`
-      const prev = byColor.get(col)
-      if (prev) prev.push(seg)
-      else byColor.set(col, [seg])
-      x = end
-    }
-  }
-  const out = []
-  for (const [fill, segs] of byColor.entries()) {
-    out.push({ d: segs.join(''), fill })
-  }
-  return out
-}
-
-// ── Hue-shifted workstation & surface color constants (from palette_bible.json) ─
-
-const WS = {
-  ink: 'rgb(28,17,44)',
-  softInk: 'rgba(50,32,74,0.62)',
-  deskTop: 'rgb(22,25,40)',
-  deskRim: 'rgb(42,48,74)',
-  deskEdge: 'rgb(13,15,26)',
-  deskMat: 'rgb(30,35,56)',
-  deskMatRim: 'rgb(52,60,92)',
-  bezelDark: 'rgb(26,30,48)',
-  bezelMid: 'rgb(48,56,86)',
-  bezelHi: 'rgb(88,100,142)',
-  bezelRim: 'rgb(122,138,178)',
-  screenVoid: 'rgb(14,18,32)',
-  screenDeep: 'rgb(20,26,46)',
-  keyChassis: 'rgb(32,38,60)',
-  keyChassisHi: 'rgb(58,68,102)',
-  keyCap: 'rgb(76,88,124)',
-  keyCapHi: 'rgb(118,132,174)',
-  keyCapShade: 'rgb(44,52,80)',
-  mouseBody: 'rgb(60,70,102)',
-  mouseShade: 'rgb(38,44,68)',
-  mouseHi: 'rgb(112,126,170)',
-  goldBright: 'rgb(255,218,104)',
-  goldMid: 'rgb(242,182,66)',
-  goldShade: 'rgb(192,132,42)',
-  emerald: 'rgb(64,226,156)',
-  emeraldHi: 'rgb(164,252,214)',
-  emeraldDark: 'rgb(34,154,108)',
-  amber: 'rgb(250,176,56)',
-  amberHi: 'rgb(255,230,148)',
-  coral: 'rgb(246,88,108)',
-  coralDark: 'rgb(168,42,64)',
-  cyanSoft: 'rgb(114,230,255)',
-  cyanDeep: 'rgb(46,136,184)',
-  violetSoft: 'rgb(194,148,255)',
-  violetDeep: 'rgb(112,72,186)',
-  whitePure: 'rgb(255,255,255)',
-  whiteSoft: 'rgb(232,240,255)',
-  ceramicHi: 'rgb(254,254,255)',
-  ceramicMug: 'rgb(244,244,252)',
-  ceramicShade: 'rgb(192,198,224)',
-  coffeeRich: 'rgb(104,60,44)',
-  coffeeCrema: 'rgb(168,112,78)',
-  steamHi: 'rgba(244,250,255,0.82)',
-  steamSoft: 'rgba(210,232,255,0.46)',
-  phoneShell: 'rgb(40,44,70)',
-  phoneRim: 'rgb(96,108,148)',
-  phoneScreen: 'rgb(218,240,255)',
-  phonePink: 'rgb(252,172,214)',
-  phoneMint: 'rgb(142,242,208)',
-  phoneLav: 'rgb(196,174,255)',
-  phoneGlow: 'rgba(182,226,255,0.34)',
-  phoneGlowSoft: 'rgba(222,196,255,0.18)',
-  sweatHi: 'rgb(236,252,255)',
-  sweatMid: 'rgb(116,208,255)',
-  sweatDeep: 'rgb(56,128,214)',
-  loupeRim: 'rgb(172,188,218)',
-  loupeShade: 'rgb(88,100,136)',
-  loupeGlass: 'rgba(142,236,255,0.44)',
-  loupeWood: 'rgb(122,74,56)',
-  cardBgTop: 'rgb(22,20,38)',
-  cardBgMid: 'rgb(17,19,33)',
-  wallShelf: 'rgb(34,36,58)'
-}
-
-function parseRgbTuple(str, fallback = [96, 196, 255]) {
-  if (Array.isArray(str) && str.length >= 3) return [str[0] | 0, str[1] | 0, str[2] | 0]
-  const m = String(str || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
-  if (!m) return fallback
-  return [+m[1], +m[2], +m[3]]
-}
-
-function rgb(t, a) {
-  return a != null
-    ? `rgba(${Math.round(t[0])},${Math.round(t[1])},${Math.round(t[2])},${a})`
-    : `rgb(${Math.round(t[0])},${Math.round(t[1])},${Math.round(t[2])})`
-}
-
-function mix(a, b, k) {
-  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
 }
 
 function extractColorRamps(persona, pal) {
@@ -3730,14 +3285,14 @@ function extractColorRamps(persona, pal) {
 // ── 1. Backdrop & Ambient Studio Lighting ───────────────────────────────────
 
 function buildBackdropPaths(accent, animState) {
-  const g = createGrid64()
+  const g = createPixelGrid64()
   // Crisp twilight studio room backdrop (top wall -> lower horizon)
-  rect(g, 0, 0, 64, 24, WS.cardBgTop)
-  rect(g, 0, 24, 64, 23, WS.cardBgMid)
+  fillRect(g, 0, 0, 64, 24, WS.cardBgTop)
+  fillRect(g, 0, 24, 64, 23, WS.cardBgMid)
   // Subtle ambient role-tinted back-wall light strip & soft pixel bokeh bands
   const tintTop = animState === 'blocked' ? 'rgba(246,88,108,0.14)' : accent.glow16
   const tintRim = animState === 'blocked' ? 'rgba(250,176,56,0.28)' : accent.glow28
-  rect(g, 0, 0, 64, 6, tintTop)
+  fillRect(g, 0, 0, 64, 6, tintTop)
   hline(g, 2, 11, 60, WS.wallShelf)
   hline(g, 2, 12, 60, tintRim)
   // Subtle decorative studio pixel pegs / acoustic panel ticks on right wall
@@ -3750,14 +3305,14 @@ function buildBackdropPaths(accent, animState) {
 // ── 2. Desk, Large 3/4 OLED Monitor Shell & Ergonomic Mouse ─────────────────
 
 function buildDeskAndMonitorShellPaths(accent, animState) {
-  const g = createGrid64()
+  const g = createPixelGrid64()
 
   // Desk surface (y: 47..63) + stitched desk mat (x: 5..62, y: 49..62)
   hline(g, 0, 47, 64, WS.deskRim)
-  rect(g, 0, 48, 64, 15, WS.deskTop)
+  fillRect(g, 0, 48, 64, 15, WS.deskTop)
   hline(g, 0, 63, 64, WS.deskEdge)
   // Desk mat with subtle 1px highlight stitch
-  rect(g, 5, 49, 57, 13, WS.deskMat)
+  fillRect(g, 5, 49, 57, 13, WS.deskMat)
   hline(g, 6, 49, 55, WS.deskMatRim)
   vline(g, 5, 50, 11, WS.deskMatRim)
   // Monitor bounce reflection along desk top rim under screen
@@ -3766,23 +3321,23 @@ function buildDeskAndMonitorShellPaths(accent, animState) {
   hline(g, 4, 48, 19, animState === 'blocked' ? 'rgba(246,88,108,0.22)' : accent.glow16)
 
   // Monitor stand (x: 6..18, y: 42..47)
-  rect(g, 10, 42, 5, 4, WS.bezelDark)
+  fillRect(g, 10, 42, 5, 4, WS.bezelDark)
   vline(g, 14, 42, 4, WS.bezelMid)
   vline(g, 10, 42, 4, WS.ink)
-  rect(g, 6, 46, 13, 2, WS.bezelMid)
+  fillRect(g, 6, 46, 13, 2, WS.bezelMid)
   hline(g, 7, 46, 11, WS.bezelHi)
   hline(g, 6, 47, 13, WS.ink)
-  px(g, 6, 46, WS.ink)
-  px(g, 18, 46, WS.ink)
+  setPx(g, 6, 46, WS.ink)
+  setPx(g, 18, 46, WS.ink)
 
   // Large Left 3/4 OLED Monitor Bezel (x: 2..23, y: 14..42)
   // Outer sel-out rounded corners
-  rect(g, 3, 14, 19, 1, WS.ink)
-  rect(g, 3, 42, 19, 1, WS.ink)
+  fillRect(g, 3, 14, 19, 1, WS.ink)
+  fillRect(g, 3, 42, 19, 1, WS.ink)
   vline(g, 2, 15, 27, WS.ink)
   vline(g, 23, 15, 27, WS.ink)
   // Bezel body + angled 3/4 right depth panel (x: 21..22)
-  rect(g, 3, 15, 20, 27, WS.bezelDark)
+  fillRect(g, 3, 15, 20, 27, WS.bezelDark)
   hline(g, 3, 15, 19, WS.bezelMid)
   vline(g, 3, 15, 26, WS.bezelMid)
   vline(g, 21, 15, 26, WS.bezelHi)
@@ -3790,11 +3345,11 @@ function buildDeskAndMonitorShellPaths(accent, animState) {
   hline(g, 3, 40, 19, WS.bezelMid)
   hline(g, 3, 41, 19, WS.bezelDark)
   // Bright top-right bezel specular catchlight
-  px(g, 21, 15, WS.bezelRim)
-  px(g, 21, 16, WS.bezelRim)
-  px(g, 20, 15, WS.bezelHi)
+  setPx(g, 21, 15, WS.bezelRim)
+  setPx(g, 21, 16, WS.bezelRim)
+  setPx(g, 20, 15, WS.bezelHi)
   // Inner screen recess (x: 4..20, y: 16..39 -> 17x24 OLED glass!)
-  rect(g, 4, 16, 17, 24, WS.screenVoid)
+  fillRect(g, 4, 16, 17, 24, WS.screenVoid)
   // Tiny power status LED on bottom bezel (x: 19..20, y: 41)
   const ledCol =
     animState === 'blocked'
@@ -3804,21 +3359,11 @@ function buildDeskAndMonitorShellPaths(accent, animState) {
         : animState === 'standby'
           ? WS.violetSoft
           : WS.emerald
-  px(g, 19, 41, ledCol)
-  px(g, 20, 41, animState === 'standby' ? WS.bezelMid : WS.emeraldHi)
+  setPx(g, 19, 41, ledCol)
+  setPx(g, 20, 41, animState === 'standby' ? WS.bezelMid : WS.emeraldHi)
 
   // Ergonomic Pixel Mouse (x: 52..61, y: 52..60)
-  stamp(g, 52, 52, [
-    '..oooooo..',
-    '.oHHhshho.',
-    'oHHhwwhBBo',
-    'oHHhwwhBBo',
-    'oBBssssBBo',
-    'oBBBBBBBBo',
-    'oBSSSSSSBo',
-    '.oSSSSSSo.',
-    '..oooooo..'
-  ], {
+  drawSprite(g, 52, 52, MASCOT_SPRITES.ws_01, {
     o: WS.ink,
     H: WS.mouseHi,
     h: WS.bezelRim,
@@ -3834,7 +3379,7 @@ function buildDeskAndMonitorShellPaths(accent, animState) {
 // ── 3. Large Mechanical Pixel Keyboard (x: 8..50, y: 49..62) ────────────────
 
 function buildKeyboardPaths(accent, animState) {
-  const g = createGrid64()
+  const g = createPixelGrid64()
   const isBlocked = animState === 'blocked'
   const isStandby = animState === 'standby'
   const keyAccent = isBlocked ? WS.amber : isStandby ? accent.mid : accent.bright
@@ -3844,11 +3389,11 @@ function buildKeyboardPaths(accent, animState) {
 
   // Angled sculpted aluminum keyboard frame (x: 8..50, y: 49..61)
   hline(g, 9, 49, 41, WS.ink)
-  rect(g, 8, 50, 43, 11, WS.ink)
-  rect(g, 9, 50, 41, 10, WS.keyChassis)
+  fillRect(g, 8, 50, 43, 11, WS.ink)
+  fillRect(g, 9, 50, 41, 10, WS.keyChassis)
   hline(g, 9, 50, 41, WS.keyChassisHi)
   // Inner keycap well shadow
-  rect(g, 10, 51, 39, 8, WS.deskEdge)
+  fillRect(g, 10, 51, 39, 8, WS.deskEdge)
 
   // Helper to paint a crisp sculpted 2px-tall pixel keycap
   const drawKey = (x, y, w, hiCol = WS.keyCapHi, bodyCol = WS.keyCap) => {
@@ -3893,19 +3438,19 @@ function buildKeyboardPaths(accent, animState) {
 // ── 4. All 11 Authentic 17x24 OLED Pixel Monitor Scenes (x:4..20, y:16..39) ─
 
 function buildMonitorScenePaths(animState, accent, jewel) {
-  const base = createGrid64()
-  const anim = createGrid64()
+  const base = createPixelGrid64()
+  const anim = createPixelGrid64()
 
   // Subtle top glass reflection diagonal in base screen
   hline(base, 4, 16, 17, WS.screenDeep)
-  px(base, 5, 16, 'rgba(255,255,255,0.12)')
-  px(base, 6, 16, 'rgba(255,255,255,0.08)')
+  setPx(base, 5, 16, 'rgba(255,255,255,0.12)')
+  setPx(base, 6, 16, 'rgba(255,255,255,0.08)')
 
   if (animState === 'writing') {
     // IDE title dots
-    px(base, 5, 17, WS.coral)
-    px(base, 7, 17, WS.amber)
-    px(base, 9, 17, WS.emerald)
+    setPx(base, 5, 17, WS.coral)
+    setPx(base, 7, 17, WS.amber)
+    setPx(base, 9, 17, WS.emerald)
     hline(base, 4, 18, 17, 'rgba(114,230,255,0.16)')
     // Syntax-colored scrolling code blocks
     hline(base, 5, 20, 4, WS.violetSoft)
@@ -3924,212 +3469,153 @@ function buildMonitorScenePaths(animState, accent, jewel) {
     hline(base, 7, 34, 8, accent.bright)
     hline(base, 5, 36, 5, WS.whiteSoft)
     // Animated live cursor + active line highlight in anim layer
-    rect(anim, 4, 35, 17, 3, accent.glow28)
-    rect(anim, 11, 36, 2, 2, WS.whitePure)
+    fillRect(anim, 4, 35, 17, 3, accent.glow28)
+    fillRect(anim, 11, 36, 2, 2, WS.whitePure)
     hline(anim, 7, 24, 9, 'rgba(255,255,255,0.18)')
   } else if (animState === 'reading') {
     // Document header + crisp readable paragraphs
-    rect(base, 5, 17, 10, 2, accent.bright)
+    fillRect(base, 5, 17, 10, 2, accent.bright)
     hline(base, 5, 20, 14, WS.whiteSoft)
     hline(base, 5, 22, 12, 'rgba(232,240,255,0.62)')
     hline(base, 5, 24, 14, WS.whiteSoft)
-    rect(base, 5, 26, 2, 5, accent.bright) // Quote bar
+    fillRect(base, 5, 26, 2, 5, accent.bright) // Quote bar
     hline(base, 8, 27, 10, WS.cyanSoft)
     hline(base, 8, 29, 8, WS.cyanSoft)
     hline(base, 5, 33, 13, 'rgba(232,240,255,0.68)')
     hline(base, 5, 35, 11, 'rgba(232,240,255,0.52)')
     hline(base, 5, 37, 14, WS.whiteSoft)
     // Animated horizontal reading highlight bar scanning smoothly down
-    rect(anim, 4, 21, 17, 3, 'rgba(114,230,255,0.34)')
+    fillRect(anim, 4, 21, 17, 3, 'rgba(114,230,255,0.34)')
     hline(anim, 4, 22, 17, 'rgba(255,255,255,0.28)')
   } else if (animState === 'searching') {
     // Search input pill at top + match hits
-    rect(base, 5, 17, 15, 3, WS.bezelDark)
+    fillRect(base, 5, 17, 15, 3, WS.bezelDark)
     hline(base, 6, 18, 9, WS.cyanSoft)
-    px(base, 18, 18, accent.hi)
+    setPx(base, 18, 18, accent.hi)
     hline(base, 5, 22, 13, 'rgba(232,240,255,0.45)')
-    rect(base, 9, 22, 4, 1, WS.goldBright)
+    fillRect(base, 9, 22, 4, 1, WS.goldBright)
     hline(base, 5, 25, 14, 'rgba(232,240,255,0.45)')
-    rect(base, 6, 25, 5, 1, WS.cyanSoft)
+    fillRect(base, 6, 25, 5, 1, WS.cyanSoft)
     hline(base, 5, 28, 12, 'rgba(232,240,255,0.45)')
-    rect(base, 11, 28, 4, 1, WS.goldBright)
+    fillRect(base, 11, 28, 4, 1, WS.goldBright)
     hline(base, 5, 31, 14, 'rgba(232,240,255,0.38)')
     hline(base, 5, 34, 10, 'rgba(232,240,255,0.38)')
     // Animated glowing radar reticle + scan sweep
-    stamp(anim, 7, 23, [
-      '..ccc..',
-      '.c...c.',
-      'c..w..c',
-      'c.www.c',
-      'c..w..c',
-      '.c...c.',
-      '..ccc..'
-    ], { c: WS.cyanSoft, w: WS.whitePure })
+    drawSprite(anim, 7, 23, MASCOT_SPRITES.ws_02, { c: WS.cyanSoft, w: WS.whitePure })
     hline(anim, 4, 26, 17, 'rgba(114,230,255,0.32)')
   } else if (animState === 'running') {
     // Live emerald terminal >_ prompt + output + progress bar
-    stamp(base, 5, 17, [
-      'g.....',
-      '.g....',
-      '..g...',
-      '.g....',
-      'g..ggg'
-    ], { g: WS.emerald })
+    drawSprite(base, 5, 17, MASCOT_SPRITES.ws_03, { g: WS.emerald })
     hline(base, 12, 19, 7, WS.whiteSoft)
     hline(base, 5, 23, 12, 'rgba(64,226,156,0.52)')
     hline(base, 5, 25, 14, WS.cyanSoft)
     // Progress bar trough at y=36..37
-    rect(base, 5, 36, 15, 2, WS.bezelDark)
-    rect(base, 5, 36, 10, 2, WS.emerald)
+    fillRect(base, 5, 36, 15, 2, WS.bezelDark)
+    fillRect(base, 5, 36, 10, 2, WS.emerald)
     // Animated 5-bar live equalizer / build waveform (y: 28..34)
-    rect(anim, 6, 30, 2, 5, WS.emerald)
-    rect(anim, 9, 28, 2, 7, WS.emeraldHi)
-    rect(anim, 12, 31, 2, 4, WS.cyanSoft)
-    rect(anim, 15, 27, 2, 8, WS.emerald)
-    rect(anim, 18, 29, 2, 6, WS.emeraldHi)
-    rect(anim, 15, 36, 3, 2, WS.emeraldHi)
+    fillRect(anim, 6, 30, 2, 5, WS.emerald)
+    fillRect(anim, 9, 28, 2, 7, WS.emeraldHi)
+    fillRect(anim, 12, 31, 2, 4, WS.cyanSoft)
+    fillRect(anim, 15, 27, 2, 8, WS.emerald)
+    fillRect(anim, 18, 29, 2, 6, WS.emeraldHi)
+    fillRect(anim, 15, 36, 3, 2, WS.emeraldHi)
   } else if (animState === 'thinking') {
     // Deep neural constellation nodes connected by dotted lines
-    px(base, 8, 21, WS.violetSoft)
-    px(base, 10, 23, 'rgba(194,148,255,0.5)')
-    px(base, 12, 25, 'rgba(194,148,255,0.5)')
-    px(base, 15, 22, accent.bright)
-    px(base, 14, 24, 'rgba(114,230,255,0.5)')
-    px(base, 11, 29, 'rgba(194,148,255,0.5)')
-    px(base, 9, 31, 'rgba(194,148,255,0.5)')
-    px(base, 15, 30, 'rgba(114,230,255,0.5)')
+    setPx(base, 8, 21, WS.violetSoft)
+    setPx(base, 10, 23, 'rgba(194,148,255,0.5)')
+    setPx(base, 12, 25, 'rgba(194,148,255,0.5)')
+    setPx(base, 15, 22, accent.bright)
+    setPx(base, 14, 24, 'rgba(114,230,255,0.5)')
+    setPx(base, 11, 29, 'rgba(194,148,255,0.5)')
+    setPx(base, 9, 31, 'rgba(194,148,255,0.5)')
+    setPx(base, 15, 30, 'rgba(114,230,255,0.5)')
     // Nodes
-    rect(base, 6, 19, 3, 3, WS.violetDeep)
-    px(base, 7, 20, WS.violetSoft)
-    rect(base, 15, 20, 3, 3, accent.mid)
-    px(base, 16, 21, accent.hi)
-    rect(base, 7, 32, 3, 3, accent.mid)
-    px(base, 8, 33, WS.cyanSoft)
-    rect(base, 15, 32, 3, 3, WS.violetDeep)
-    px(base, 16, 33, WS.violetSoft)
+    fillRect(base, 6, 19, 3, 3, WS.violetDeep)
+    setPx(base, 7, 20, WS.violetSoft)
+    fillRect(base, 15, 20, 3, 3, accent.mid)
+    setPx(base, 16, 21, accent.hi)
+    fillRect(base, 7, 32, 3, 3, accent.mid)
+    setPx(base, 8, 33, WS.cyanSoft)
+    fillRect(base, 15, 32, 3, 3, WS.violetDeep)
+    setPx(base, 16, 33, WS.violetSoft)
     // Animated central glowing neural core + orbit sparks
-    rect(anim, 11, 26, 3, 3, accent.bright)
-    px(anim, 12, 27, WS.whitePure)
-    px(anim, 12, 24, WS.goldBright)
-    px(anim, 12, 30, WS.goldBright)
-    px(anim, 9, 27, WS.cyanSoft)
-    px(anim, 15, 27, WS.cyanSoft)
+    fillRect(anim, 11, 26, 3, 3, accent.bright)
+    setPx(anim, 12, 27, WS.whitePure)
+    setPx(anim, 12, 24, WS.goldBright)
+    setPx(anim, 12, 30, WS.goldBright)
+    setPx(anim, 9, 27, WS.cyanSoft)
+    setPx(anim, 15, 27, WS.cyanSoft)
   } else if (animState === 'waiting_tool') {
     // Calm pixel hourglass + orbital ring
-    stamp(base, 8, 21, [
-      'rrrrrrrrr',
-      '.rgggggr.',
-      '..rgggr..',
-      '...rgr...',
-      '....r....',
-      '...r.r...',
-      '..r.a.r..',
-      '.r.aaa.r.',
-      'rrrrrrrrr'
-    ], { r: WS.bezelRim, g: WS.cyanSoft, a: WS.amber })
+    drawSprite(base, 8, 21, MASCOT_SPRITES.ws_04, { r: WS.bezelRim, g: WS.cyanSoft, a: WS.amber })
     // Animated falling sand + orbital dots
-    px(anim, 12, 25, WS.amberHi)
-    px(anim, 12, 26, WS.amber)
-    px(anim, 7, 19, accent.hi)
-    px(anim, 17, 19, accent.bright)
-    px(anim, 17, 33, accent.hi)
-    px(anim, 7, 33, accent.bright)
+    setPx(anim, 12, 25, WS.amberHi)
+    setPx(anim, 12, 26, WS.amber)
+    setPx(anim, 7, 19, accent.hi)
+    setPx(anim, 17, 19, accent.bright)
+    setPx(anim, 17, 33, accent.hi)
+    setPx(anim, 7, 33, accent.bright)
     hline(anim, 7, 35, 11, accent.glow44)
   } else if (animState === 'coordinating') {
     // Broadcast radar waves + network hub dots
-    rect(base, 5, 34, 3, 3, accent.bright)
-    px(base, 6, 35, WS.whitePure)
+    fillRect(base, 5, 34, 3, 3, accent.bright)
+    setPx(base, 6, 35, WS.whitePure)
     // Concentric broadcast arcs
-    stamp(base, 6, 22, [
-      '......aaa..',
-      '.........a.',
-      '...aa.....a',
-      '.....a....a',
-      '.aa...a....',
-      '...a..a....',
-      '....a......',
-      '....a......'
-    ], { a: accent.glow62 })
+    drawSprite(base, 6, 22, MASCOT_SPRITES.ws_05, { a: accent.glow62 })
     // Outgoing glowing pixel paper-plane pulse on monitor
-    stamp(anim, 11, 18, [
-      '....www',
-      '..wwccw',
-      'wwcccw.',
-      '..wcc..',
-      '...w...'
-    ], { w: WS.whitePure, c: accent.bright })
-    px(anim, 16, 34, WS.emerald)
-    px(anim, 18, 30, WS.goldBright)
+    drawSprite(anim, 11, 18, MASCOT_SPRITES.ws_06, { w: WS.whitePure, c: accent.bright })
+    setPx(anim, 16, 34, WS.emerald)
+    setPx(anim, 18, 30, WS.goldBright)
   } else if (animState === 'reviewing') {
     // 4 clean inspector checklist rows
     for (let i = 0; i < 4; i++) {
       const y = 18 + i * 5
-      rect(base, 5, y, 3, 3, WS.bezelMid)
-      px(base, 6, y + 1, WS.screenVoid)
+      fillRect(base, 5, y, 3, 3, WS.bezelMid)
+      setPx(base, 6, y + 1, WS.screenVoid)
       hline(base, 10, y + 1, 9, i === 3 ? 'rgba(232,240,255,0.45)' : WS.whiteSoft)
     }
     // Animated emerald check ticks lighting up!
     for (let i = 0; i < 3; i++) {
       const y = 18 + i * 5
-      rect(anim, 5, y, 3, 3, WS.emeraldDark)
-      px(anim, 5, y + 1, WS.emeraldHi)
-      px(anim, 6, y + 2, WS.emeraldHi)
-      px(anim, 7, y, WS.emeraldHi)
+      fillRect(anim, 5, y, 3, 3, WS.emeraldDark)
+      setPx(anim, 5, y + 1, WS.emeraldHi)
+      setPx(anim, 6, y + 2, WS.emeraldHi)
+      setPx(anim, 7, y, WS.emeraldHi)
     }
     hline(anim, 4, 34, 17, 'rgba(64,226,156,0.34)')
   } else if (animState === 'done') {
     // Radiant celebratory emerald checkmark badge + gold stars
-    rect(base, 6, 20, 13, 13, 'rgba(34,154,108,0.28)')
+    fillRect(base, 6, 20, 13, 13, 'rgba(34,154,108,0.28)')
     hline(base, 7, 20, 11, WS.emerald)
     hline(base, 7, 32, 11, WS.emerald)
     vline(base, 6, 21, 11, WS.emerald)
     vline(base, 18, 21, 11, WS.emerald)
-    stamp(base, 8, 23, [
-      '........w',
-      '.......wg',
-      '......wg.',
-      'w....wg..',
-      'wg..wg...',
-      '.wgwg....',
-      '..gg.....'
-    ], { w: WS.whitePure, g: WS.emeraldHi })
+    drawSprite(base, 8, 23, MASCOT_SPRITES.ws_07, { w: WS.whitePure, g: WS.emeraldHi })
     // Animated golden sparkles around screen badge
-    px(anim, 6, 17, WS.goldBright)
-    px(anim, 18, 17, WS.goldBright)
-    px(anim, 6, 36, WS.goldMid)
-    px(anim, 18, 36, WS.goldBright)
+    setPx(anim, 6, 17, WS.goldBright)
+    setPx(anim, 18, 17, WS.goldBright)
+    setPx(anim, 6, 36, WS.goldMid)
+    setPx(anim, 18, 36, WS.goldBright)
     hline(anim, 9, 36, 7, WS.emerald)
   } else if (animState === 'blocked') {
     // Crimson alert monitor + bold amber warning triangle
-    rect(base, 4, 16, 17, 24, 'rgba(168,42,64,0.28)')
-    stamp(base, 7, 21, [
-      '.....a.....',
-      '....aAa....',
-      '...aAAAa...',
-      '...aA!Aa...',
-      '..aAA!AAa..',
-      '..aAA!AAa..',
-      '.aAAA!AAAa.',
-      '.aAAAAAAAa.',
-      'aAAAA!AAAAa',
-      'aAAAAAAAAAa',
-      'aaaaaaaaaaa'
-    ], { a: WS.coral, A: WS.amber, '!': WS.ink })
+    fillRect(base, 4, 16, 17, 24, 'rgba(168,42,64,0.28)')
+    drawSprite(base, 7, 21, MASCOT_SPRITES.ws_08, { a: WS.coral, A: WS.amber, '!': WS.ink })
     // Animated alert scanlines
     hline(anim, 4, 18, 17, 'rgba(246,88,108,0.45)')
     hline(anim, 4, 36, 17, 'rgba(250,176,56,0.45)')
   } else {
     // Standby: cozy low-brightness serene aurora screensaver (ZERO $0!)
-    rect(base, 4, 24, 17, 4, 'rgba(92,84,158,0.24)')
-    rect(base, 4, 28, 17, 5, accent.glow16)
+    fillRect(base, 4, 24, 17, 4, 'rgba(92,84,158,0.24)')
+    fillRect(base, 4, 28, 17, 5, accent.glow16)
     hline(base, 5, 26, 12, 'rgba(148,136,226,0.34)')
     hline(base, 7, 29, 13, accent.glow28)
     hline(base, 4, 33, 11, 'rgba(114,230,255,0.20)')
     // Tiny serene twinkling pixel stars
-    px(anim, 7, 19, 'rgba(255,250,236,0.72)')
-    px(anim, 16, 21, jewel.hi)
-    px(anim, 12, 18, 'rgba(210,232,255,0.52)')
-    px(anim, 18, 35, 'rgba(255,250,236,0.48)')
+    setPx(anim, 7, 19, 'rgba(255,250,236,0.72)')
+    setPx(anim, 16, 21, jewel.hi)
+    setPx(anim, 12, 18, 'rgba(210,232,255,0.52)')
+    setPx(anim, 18, 35, 'rgba(255,250,236,0.48)')
   }
 
   return {
@@ -4141,8 +3627,8 @@ function buildMonitorScenePaths(animState, accent, jewel) {
 // ── 5. Screen Glow & Directional Face Bounce Light ──────────────────────────
 
 function buildScreenLightPaths(animState, idleVariant, accent) {
-  const glow = createGrid64()
-  const face = createGrid64()
+  const glow = createPixelGrid64()
+  const face = createPixelGrid64()
 
   const gMain =
     animState === 'blocked'
@@ -4160,18 +3646,18 @@ function buildScreenLightPaths(animState, idleVariant, accent) {
         : accent.glow16
 
   // Monitor ambient spill cone rightward toward face & desk
-  rect(glow, 4, 16, 17, 24, gEdge)
+  fillRect(glow, 4, 16, 17, 24, gEdge)
   vline(glow, 22, 16, 24, gMain)
   vline(glow, 23, 17, 22, gMain)
   vline(glow, 24, 18, 20, gEdge)
   vline(glow, 25, 20, 16, gEdge)
   // Soft screen reflection sheen across desk mat & keyboard left side
-  rect(glow, 8, 49, 14, 3, gEdge)
+  fillRect(glow, 8, 49, 14, 3, gEdge)
 
   // Pass 2 P0-3: ZERO harsh x=28..29 vertical bar across left eye/bangs!
   // Let pixel_mascot.mjs handle subtle lower-jaw rim light; only emit warm upward pastel phone glow on chin!
   if (animState === 'standby' && idleVariant === 'phone') {
-    rect(face, 32, 32, 8, 3, WS.phoneGlow)
+    fillRect(face, 32, 32, 8, 3, WS.phoneGlow)
     hline(face, 33, 31, 6, WS.phoneGlowSoft)
     hline(face, 34, 35, 5, WS.phoneGlow)
   }
@@ -4194,33 +3680,27 @@ function paintForearm(g, x0, y0, x1, y1, outfit) {
   }
   // 1px dark sel-out outer silhouette
   for (const [cx, cy] of pts) {
-    rect(g, cx - 2, cy - 2, 5, 5, WS.ink)
+    fillRect(g, cx - 2, cy - 2, 5, 5, WS.ink)
   }
   // Sleeve base + upper highlight + lower shade
   for (const [cx, cy] of pts) {
-    rect(g, cx - 1, cy - 1, 3, 3, outfit.sleeve)
+    fillRect(g, cx - 1, cy - 1, 3, 3, outfit.sleeve)
     hline(g, cx - 1, cy - 1, 3, outfit.hi)
     hline(g, cx - 1, cy + 1, 3, outfit.shade)
   }
   // Crisp cuff band right at the wrist
   const [wx, wy] = pts[pts.length - 1]
-  rect(g, wx - 1, wy - 1, 3, 3, outfit.cuff)
+  fillRect(g, wx - 1, wy - 1, 3, 3, outfit.cuff)
   if (pts.length > 2) {
     const [px1, py1] = pts[pts.length - 2]
-    px(g, px1, py1, outfit.cuff)
+    setPx(g, px1, py1, outfit.cuff)
   }
 }
 
 function paintHand(g, x, y, skin, side = 'left') {
   // Crisp grounded 6x5 pixel hand with hue-shifted skin sel-out
   if (side === 'left') {
-    stamp(g, x, y, [
-      '.oooo.',
-      'oHBBSo',
-      'oHBBSo',
-      'oBSSso',
-      '.oooo.'
-    ], {
+    drawSprite(g, x, y, MASCOT_SPRITES.ws_09, {
       o: skin.selOut,
       H: skin.hi,
       B: skin.base,
@@ -4228,13 +3708,7 @@ function paintHand(g, x, y, skin, side = 'left') {
       s: skin.deep
     })
   } else {
-    stamp(g, x, y, [
-      '.oooo.',
-      'oSBBHo',
-      'oSBBHo',
-      'osSSBo',
-      '.oooo.'
-    ], {
+    drawSprite(g, x, y, MASCOT_SPRITES.ws_10, {
       o: skin.selOut,
       H: skin.hi,
       B: skin.base,
@@ -4251,17 +3725,7 @@ function paintCeramicMug(g, x, y, accent, skin, outfit, twoHanded = false) {
     paintForearm(g, 28, 46, x, y + 6, outfit)
   }
   // Cozy VA-11 HALL-A / Coffee Talk ceramic pixel mug (10x9) with glossy shine & role stripe
-  stamp(g, x, y, [
-    '.oooooooo.',
-    'oHccccccHo',
-    'oHCCCCCCCo',
-    'oHHAAAAAao',
-    'oHHMMMMMso',
-    'oHHMMMMMso',
-    'oHMMMMMMso',
-    '.oSSSSSSo.',
-    '..oooooo..'
-  ], {
+  drawSprite(g, x, y, MASCOT_SPRITES.ws_11, {
     o: WS.ink,
     H: WS.ceramicHi,
     c: WS.coffeeCrema,
@@ -4273,37 +3737,21 @@ function paintCeramicMug(g, x, y, accent, skin, outfit, twoHanded = false) {
     s: WS.bezelRim
   })
   // Rounded C-handle on left side of mug
-  stamp(g, x - 2, y + 2, [
-    'oo',
-    'oM',
-    'oS',
-    'oo'
-  ], { o: WS.ink, M: WS.ceramicMug, S: WS.ceramicShade })
+  drawSprite(g, x - 2, y + 2, MASCOT_SPRITES.ws_12, { o: WS.ink, M: WS.ceramicMug, S: WS.ceramicShade })
   // Right fingers wrapping warm ceramic side
-  stamp(g, x + 7, y + 3, [
-    'oooo',
-    'oHBc',
-    'oHBc',
-    'oSsc',
-    'oooo'
-  ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+  drawSprite(g, x + 7, y + 3, MASCOT_SPRITES.ws_13, { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
   if (twoHanded) {
     // Cozy second hand cradling mug base from left
-    stamp(g, x - 1, y + 5, [
-      'oooo',
-      'cHBo',
-      'cSso',
-      'oooo'
-    ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+    drawSprite(g, x - 1, y + 5, MASCOT_SPRITES.ws_14, { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
   }
 }
 
 function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel) {
-  const gPoseA = createGrid64()
-  const gPoseB = createGrid64()
-  const gAction = createGrid64()
-  const gSparks = createGrid64()
-  const gHeadphones = createGrid64()
+  const gPoseA = createPixelGrid64()
+  const gPoseB = createPixelGrid64()
+  const gAction = createPixelGrid64()
+  const gSparks = createPixelGrid64()
+  const gHeadphones = createPixelGrid64()
 
   // Pose A: Left forearm -> striking down (19..24, 52..56), Right forearm -> hovering high (36..41, 49..53)
   paintForearm(gPoseA, 28, 46, 24, 52, outfit)
@@ -4319,12 +3767,12 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
 
   // Key sparks bursting cleanly ABOVE active keycaps (1px clear of fingertips!) during writing!
   if (animState === 'writing') {
-    px(gSparks, 17, 49, accent.hi)
-    px(gSparks, 19, 47, WS.whitePure)
-    px(gSparks, 16, 51, accent.bright)
-    px(gSparks, 33, 48, jewel.hi)
-    px(gSparks, 35, 47, WS.whitePure)
-    px(gSparks, 32, 50, accent.bright)
+    setPx(gSparks, 17, 49, accent.hi)
+    setPx(gSparks, 19, 47, WS.whitePure)
+    setPx(gSparks, 16, 51, accent.bright)
+    setPx(gSparks, 33, 48, jewel.hi)
+    setPx(gSparks, 35, 47, WS.whitePure)
+    setPx(gSparks, 32, 50, accent.bright)
     // Pressed-key LED flash underneath keys
     hline(gSparks, 18, 56, 5, accent.glow62)
     hline(gSparks, 34, 56, 5, accent.glow62)
@@ -4334,15 +3782,7 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
   if (animState === 'thinking') {
     // Unmistakable side-profile pondering hand-on-chin + continuous raised forearm!
     paintForearm(gAction, 28, 46, 32, 39, outfit)
-    stamp(gAction, 31, 32, [
-      '..oo....',
-      '..oHo...',
-      '..oHBo..',
-      '.oHBBSo.',
-      '.oHBBSSo',
-      '..oBSSo.',
-      '...occ..'
-    ], {
+    drawSprite(gAction, 31, 32, MASCOT_SPRITES.ws_15, {
       o: skin.selOut,
       H: skin.hi,
       B: skin.base,
@@ -4377,16 +3817,7 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
     paintHand(gAction, 21, 49, skin, 'left')
   } else if (animState === 'coordinating') {
     // Glowing comms headset ear-mic at R_EAR (47..50, 23..28) + boom mic curving to cheek!
-    stamp(gHeadphones, 41, 22, [
-      '......ooo.',
-      '.....oAAo.',
-      '.....oMwo.',
-      '.....oAAo.',
-      '......ooo.',
-      '....oo....',
-      '..oo......',
-      '.cW.......'
-    ], {
+    drawSprite(gHeadphones, 41, 22, MASCOT_SPRITES.ws_16, {
       o: WS.ink,
       M: WS.bezelMid,
       A: accent.bright,
@@ -4396,14 +3827,7 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
     })
     // Warm expressive gesturing left hand + continuous raised forearm!
     paintForearm(gAction, 28, 46, 25, 42, outfit)
-    stamp(gAction, 20, 36, [
-      '..oo....',
-      '.oHBo...',
-      'oHBBBo..',
-      'oHBBSSo.',
-      '.oBSSco.',
-      '..occo..'
-    ], {
+    drawSprite(gAction, 20, 36, MASCOT_SPRITES.ws_17, {
       o: skin.selOut,
       H: skin.hi,
       B: skin.base,
@@ -4415,19 +3839,7 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
   } else if (animState === 'reviewing') {
     // Sharp detective/inspector pose: grounded left forearm holding crisp pixel magnifying loupe!
     paintForearm(gAction, 28, 46, 25, 44, outfit)
-    stamp(gAction, 19, 33, [
-      '..ooooo..',
-      '.oRRRRRo.',
-      'oR..W..Ro',
-      'oR.W.g.Ro',
-      'oR..g..Ro',
-      '.oRSSSRo.',
-      '..ooMoo..',
-      '....oMo..',
-      '...oHBo..',
-      '...oHSSo.',
-      '....occ..'
-    ], {
+    drawSprite(gAction, 19, 33, MASCOT_SPRITES.ws_18, {
       o: WS.ink,
       R: WS.loupeRim,
       S: WS.loupeShade,
@@ -4442,24 +3854,13 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
     paintForearm(gAction, 48, 46, 46, 50, outfit)
     paintHand(gAction, 41, 49, skin, 'right')
     hline(gAction, 37, 50, 5, WS.goldBright)
-    px(gAction, 36, 50, WS.whitePure)
+    setPx(gAction, 36, 50, WS.whitePure)
   } else if (animState === 'standby') {
     if (idleVariant === 'phone') {
       // Grounded cuffed arms cradling enlarged glowing pastel pixel smartphone (5x7 luminous screen!)
       paintForearm(gAction, 28, 46, 26, 46, outfit)
       paintForearm(gAction, 48, 46, 38, 46, outfit)
-      stamp(gAction, 27, 37, [
-        '.ooooooo.',
-        'oRWWsssRo',
-        'oSppwwwSo',
-        'oSllllwSo',
-        'oSmmwwwSo',
-        'oSppmmmSo',
-        'oSllwwwSo',
-        'oSsssssSo',
-        'oRBBBBBRo',
-        '.ooooooo.'
-      ], {
+      drawSprite(gAction, 27, 37, MASCOT_SPRITES.ws_19, {
         o: WS.ink,
         R: WS.phoneRim,
         W: WS.whitePure,
@@ -4472,20 +3873,8 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
         B: WS.bezelDark
       })
       // Left palm cradling phone + right thumb visibly scrolling!
-      stamp(gAction, 24, 43, [
-        '.ooo',
-        'cHBo',
-        'cHBo',
-        'cSso',
-        '.ooo'
-      ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
-      stamp(gAction, 34, 43, [
-        '.oooo',
-        'oHBBc',
-        'oHBSc',
-        '.oSsc',
-        '..ooo'
-      ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+      drawSprite(gAction, 24, 43, MASCOT_SPRITES.ws_20, { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
+      drawSprite(gAction, 34, 43, MASCOT_SPRITES.ws_21, { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, s: skin.deep, c: outfit.cuff })
     } else if (idleVariant === 'music') {
       // Chunky glowing studio pixel headphones with full crisp 1px dark-plum sel-out around headband & BOTH earcups!
       hline(gHeadphones, 30, 7, 17, WS.ink)
@@ -4494,36 +3883,18 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
       hline(gHeadphones, 31, 8, 15, WS.bezelHi)
       hline(gHeadphones, 35, 8, 7, WS.bezelRim)
       hline(gHeadphones, 29, 9, 19, WS.ink)
-      rect(gHeadphones, 26, 9, 4, 4, WS.ink)
-      rect(gHeadphones, 27, 10, 2, 3, WS.bezelMid)
-      rect(gHeadphones, 47, 9, 4, 4, WS.ink)
-      rect(gHeadphones, 48, 10, 2, 3, WS.bezelMid)
-      rect(gHeadphones, 25, 13, 3, 8, WS.ink)
+      fillRect(gHeadphones, 26, 9, 4, 4, WS.ink)
+      fillRect(gHeadphones, 27, 10, 2, 3, WS.bezelMid)
+      fillRect(gHeadphones, 47, 9, 4, 4, WS.ink)
+      fillRect(gHeadphones, 48, 10, 2, 3, WS.bezelMid)
+      fillRect(gHeadphones, 25, 13, 3, 8, WS.ink)
       vline(gHeadphones, 26, 13, 8, WS.bezelHi)
-      rect(gHeadphones, 48, 13, 3, 8, WS.ink)
+      fillRect(gHeadphones, 48, 13, 3, 8, WS.ink)
       vline(gHeadphones, 49, 13, 8, WS.bezelHi)
       // Left glowing earcup with crisp dark-plum sel-out (x:23..29, y:20..29)
-      stamp(gHeadphones, 23, 20, [
-        '.ooooo.',
-        'oBAAAoo',
-        'oBAwAoo',
-        'oBAAAoo',
-        'oBAAAoo',
-        'oBAAAoo',
-        'oBMMMoo',
-        '.ooooo.'
-      ], { o: WS.ink, B: WS.bezelDark, M: WS.bezelMid, A: accent.bright, w: WS.whitePure })
+      drawSprite(gHeadphones, 23, 20, MASCOT_SPRITES.ws_22, { o: WS.ink, B: WS.bezelDark, M: WS.bezelMid, A: accent.bright, w: WS.whitePure })
       // Right glowing earcup with crisp dark-plum sel-out (x:47..53, y:20..29)
-      stamp(gHeadphones, 47, 20, [
-        '.ooooo.',
-        'ooAAABo',
-        'ooAwABo',
-        'ooAAABo',
-        'ooAAABo',
-        'ooAAABo',
-        'ooMMMBa',
-        '.ooooo.'
-      ], { o: WS.ink, B: WS.bezelDark, M: WS.bezelMid, A: accent.bright, w: WS.whitePure, a: WS.ink })
+      drawSprite(gHeadphones, 47, 20, MASCOT_SPRITES.ws_23, { o: WS.ink, B: WS.bezelDark, M: WS.bezelMid, A: accent.bright, w: WS.whitePure, a: WS.ink })
       // Cozy grounded rhythmic forearms tapping on desk
       paintForearm(gAction, 28, 46, 25, 50, outfit)
       paintHand(gAction, 21, 49, skin, 'left')
@@ -4536,17 +3907,7 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
   } else if (animState === 'done') {
     // Grounded celebratory right forearm + crisp V-sign / peace hand (clear V-gap!)
     paintForearm(gAction, 48, 46, 52, 40, outfit)
-    stamp(gAction, 48, 29, [
-      '.oo..oo.',
-      'oHBo.oHo',
-      'oHBo.oHo',
-      'oHBo.oHo',
-      '.oHBoHBo',
-      '.oHBBBBo',
-      '.oHBBSSo',
-      '..oBSSo.',
-      '..occco.'
-    ], {
+    drawSprite(gAction, 48, 29, MASCOT_SPRITES.ws_24, {
       o: skin.selOut,
       H: skin.hi,
       B: skin.base,
@@ -4555,13 +3916,7 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
     })
     // Grounded left mini fist-pump!
     paintForearm(gAction, 28, 46, 26, 44, outfit)
-    stamp(gAction, 22, 40, [
-      '.oooo.',
-      'oHBBBo',
-      'oHBBSo',
-      '.oSSco',
-      '..occo'
-    ], {
+    drawSprite(gAction, 22, 40, MASCOT_SPRITES.ws_25, {
       o: skin.selOut,
       H: skin.hi,
       B: skin.base,
@@ -4571,21 +3926,9 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
   } else if (animState === 'blocked') {
     // Grounded startled forearms raised cleanly off keyboard!
     paintForearm(gAction, 28, 46, 25, 45, outfit)
-    stamp(gAction, 21, 41, [
-      '.o.o.o.',
-      'oHBHBBo',
-      'oHBBBSo',
-      '.oBSSco',
-      '..occo.'
-    ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, c: outfit.cuff })
+    drawSprite(gAction, 21, 41, MASCOT_SPRITES.ws_26, { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, c: outfit.cuff })
     paintForearm(gAction, 48, 46, 50, 45, outfit)
-    stamp(gAction, 47, 41, [
-      '.o.o.o.',
-      'oBBHBHo',
-      'oSBBBHo',
-      'ocSSBo.',
-      '.occo..'
-    ], { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, c: outfit.cuff })
+    drawSprite(gAction, 47, 41, MASCOT_SPRITES.ws_27, { o: skin.selOut, H: skin.hi, B: skin.base, S: skin.shade, c: outfit.cuff })
   }
 
   return {
@@ -4600,165 +3943,71 @@ function buildHandsAndProps(animState, idleVariant, skin, outfit, accent, jewel)
 // ── 7. Foreground Pixel FX Overlays (Sparks, Steam, Notes, Paper Plane, Stars, Sweat-Drop) ─
 
 function buildFxLayers(animState, idleVariant, accent, jewel) {
-  const gSparkle = createGrid64()
-  const gAlert = createGrid64()
-  const gCheck = createGrid64()
-  const gSteam = createGrid64()
-  const gPackets = createGrid64()
-  const gNotes = createGrid64()
-  const gRadar = createGrid64()
+  const gSparkle = createPixelGrid64()
+  const gAlert = createPixelGrid64()
+  const gCheck = createPixelGrid64()
+  const gSteam = createPixelGrid64()
+  const gPackets = createPixelGrid64()
+  const gNotes = createPixelGrid64()
+  const gRadar = createPixelGrid64()
 
   if (animState === 'thinking') {
     // Crisp 7x7 rotating pixel cog/gear + rising thought sparks (x: 50..60, y: 5..20)
-    stamp(gSparkle, 53, 7, [
-      '...g...',
-      '.g.G.g.',
-      '..GwG..',
-      'gGw.wGg',
-      '..GwG..',
-      '.g.G.g.',
-      '...g...'
-    ], { g: accent.bright, G: WS.goldBright, w: WS.whitePure })
+    drawSprite(gSparkle, 53, 7, MASCOT_SPRITES.ws_28, { g: accent.bright, G: WS.goldBright, w: WS.whitePure })
     // Thought bubble trail dots
-    rect(gSparkle, 51, 16, 2, 2, accent.hi)
-    px(gSparkle, 49, 19, WS.whitePure)
+    fillRect(gSparkle, 51, 16, 2, 2, accent.hi)
+    setPx(gSparkle, 49, 19, WS.whitePure)
     // Secondary mini 4-point star sparkle
-    stamp(gSparkle, 47, 5, [
-      '.w.',
-      'wGw',
-      '.w.'
-    ], { w: WS.whitePure, G: jewel.hi })
+    drawSprite(gSparkle, 47, 5, MASCOT_SPRITES.ws_29, { w: WS.whitePure, G: jewel.hi })
   }
 
   if (animState === 'searching') {
     // Floating crisp cyan pixel magnifying glass badge (x: 53..61, y: 6..14)
-    stamp(gRadar, 53, 6, [
-      '.cccc..',
-      'cW..cc.',
-      'c....c.',
-      'c....c.',
-      '.cccc..',
-      '....cc.',
-      '.....cc',
-      '......c'
-    ], { c: WS.cyanSoft, W: WS.whitePure })
+    drawSprite(gRadar, 53, 6, MASCOT_SPRITES.ws_30, { c: WS.cyanSoft, W: WS.whitePure })
   }
 
   if (animState === 'waiting_tool' || (animState === 'standby' && idleVariant === 'coffee')) {
     // Cozy brighter curling warm-white pixel steam wisps rising cleanly above ceramic mug (x: 28..36, y: 29..39)!
-    stamp(gSteam, 28, 29, [
-      '..s....s.',
-      '.sS...sS.',
-      '.SW...SW.',
-      '..SS...SS',
-      '..SW..SW.',
-      '.sS..sS..',
-      '.SS..SS..',
-      '..s...s..'
-    ], { W: WS.whitePure, S: WS.steamHi, s: WS.steamSoft })
+    drawSprite(gSteam, 28, 29, MASCOT_SPRITES.ws_31, { W: WS.whitePure, S: WS.steamHi, s: WS.steamSoft })
   }
 
   if (animState === 'coordinating') {
     // Launching pixel paper-plane + glowing dotted flight trail (x: 49..62, y: 4..16)!
-    stamp(gPackets, 52, 4, [
-      '.......www',
-      '.....wwAAw',
-      '...wwAAAAw',
-      '.wwAAwwAA.',
-      'www..wAA..',
-      '....wwA...',
-      '....w.....'
-    ], { w: WS.whitePure, A: accent.bright })
+    drawSprite(gPackets, 52, 4, MASCOT_SPRITES.ws_32, { w: WS.whitePure, A: accent.bright })
     // Dotted launch trail
-    px(gPackets, 50, 12, accent.hi)
-    px(gPackets, 48, 14, accent.glow62)
-    px(gPackets, 53, 13, jewel.hi)
+    setPx(gPackets, 50, 12, accent.hi)
+    setPx(gPackets, 48, 14, accent.glow62)
+    setPx(gPackets, 53, 13, jewel.hi)
   }
 
   if (animState === 'standby' && idleVariant === 'music') {
     // Crisp floating pixel musical notes ♪ & ♫ (x: 52..62, y: 4..18 & x: 18..24, y: 5..12)!
-    stamp(gNotes, 53, 5, [
-      '....aaaa',
-      '....a..a',
-      '....a..a',
-      '....a..a',
-      '..wwa..a',
-      '.waaawwa',
-      '.waa.waa',
-      '..aa..aa'
-    ], { a: accent.bright, w: WS.whitePure })
-    stamp(gNotes, 19, 6, [
-      '..jj',
-      '..j.',
-      '..j.',
-      'wjj.',
-      'jjj.',
-      '.j..'
-    ], { j: jewel.bright, w: WS.whitePure })
+    drawSprite(gNotes, 53, 5, MASCOT_SPRITES.ws_33, { a: accent.bright, w: WS.whitePure })
+    drawSprite(gNotes, 19, 6, MASCOT_SPRITES.ws_34, { j: jewel.bright, w: WS.whitePure })
   }
 
   if (animState === 'reviewing') {
     // Crisp emerald verification sparkle near loupe/monitor
-    stamp(gCheck, 54, 7, [
-      '..g..',
-      '.gwg.',
-      'gwWwg',
-      '.gwg.',
-      '..g..'
-    ], { g: WS.emerald, w: WS.emeraldHi, W: WS.whitePure })
+    drawSprite(gCheck, 54, 7, MASCOT_SPRITES.ws_35, { g: WS.emerald, w: WS.emeraldHi, W: WS.whitePure })
   }
 
   if (animState === 'done') {
     // Celebratory floating golden 4-point pixel stars + emerald check badge!
-    stamp(gCheck, 53, 4, [
-      '...y...',
-      '..yWy..',
-      '.yWWWy.',
-      'yWWWWWg',
-      '.yWWWy.',
-      '..yWy..',
-      '...y...'
-    ], { y: WS.goldBright, W: WS.whitePure, g: WS.goldMid })
-    stamp(gCheck, 24, 5, [
-      '.y.',
-      'yWy',
-      '.y.'
-    ], { y: WS.goldBright, W: WS.whitePure })
-    stamp(gCheck, 57, 15, [
-      '.g.',
-      'gWg',
-      '.g.'
-    ], { g: WS.emerald, W: WS.whitePure })
-    px(gCheck, 50, 11, WS.goldBright)
+    drawSprite(gCheck, 53, 4, MASCOT_SPRITES.ws_36, { y: WS.goldBright, W: WS.whitePure, g: WS.goldMid })
+    drawSprite(gCheck, 24, 5, MASCOT_SPRITES.ws_37, { y: WS.goldBright, W: WS.whitePure })
+    drawSprite(gCheck, 57, 15, MASCOT_SPRITES.ws_38, { g: WS.emerald, W: WS.whitePure })
+    setPx(gCheck, 50, 11, WS.goldBright)
   }
 
   if (animState === 'blocked') {
     // Crisp 1px dark-plum sel-out blue anime sweat-drop shifted cleanly off hair edge (x:50..55, y:16..23)!
-    stamp(gAlert, 50, 16, [
-      '..oo..',
-      '.oWmo.',
-      'oWmmdo',
-      'ommmDo',
-      'omDDDo',
-      '.oDDo.',
-      '..oo..'
-    ], { o: WS.ink, W: WS.sweatHi, m: WS.sweatMid, d: WS.sweatDeep, D: WS.sweatDeep })
+    drawSprite(gAlert, 50, 16, MASCOT_SPRITES.ws_39, { o: WS.ink, W: WS.sweatHi, m: WS.sweatMid, d: WS.sweatDeep, D: WS.sweatDeep })
     // Sharp bold 9x9 amber '!' warning triangle (x: 53..61, y: 4..12)
-    stamp(gAlert, 53, 4, [
-      '....o....',
-      '...oAo...',
-      '..oAAAo..',
-      '..oAoAo..',
-      '.oAAoAAo.',
-      '.oAAoAAo.',
-      'oAAAAAAAo',
-      'oAAAoAAAo',
-      'ooooooooo'
-    ], { o: WS.ink, A: WS.amber })
+    drawSprite(gAlert, 53, 4, MASCOT_SPRITES.ws_40, { o: WS.ink, A: WS.amber })
     // Crisp crimson top/corner alert accent pixels
-    px(gAlert, 57, 3, WS.coral)
-    px(gAlert, 52, 12, WS.coral)
-    px(gAlert, 62, 12, WS.coral)
+    setPx(gAlert, 57, 3, WS.coral)
+    setPx(gAlert, 52, 12, WS.coral)
+    setPx(gAlert, 62, 12, WS.coral)
   }
 
   return {
@@ -4774,7 +4023,7 @@ function buildFxLayers(animState, idleVariant, accent, jewel) {
 
 // ── Unified Workstation Layer Builder ───────────────────────────────────────
 
-function buildWorkstationLayers({
+export function buildWorkstationLayers({
   animState = 'writing',
   idleVariant = 'coffee',
   persona = null,
@@ -4812,7 +4061,6 @@ function buildWorkstationLayers({
     fx
   }
 }
-
 // ── Full 64x64 SVG Composition (React jsx/jsxs + Standalone HTML String) ────
 
 function renderPathListJsx(jsx, paths, keyPrefix) {
@@ -4821,38 +4069,19 @@ function renderPathListJsx(jsx, paths, keyPrefix) {
 }
 
 function resolvePersonaAndPalette(role, memberName, sessionId, palOverride) {
-  const normRole =
-    typeof MascotCore.normalizeAvatarRole === 'function'
-      ? MascotCore.normalizeAvatarRole(role)
-      : String(role || 'coder').toLowerCase()
-  const persona =
-    typeof MascotCore.getMemberPersona === 'function'
-      ? MascotCore.getMemberPersona(normRole, memberName || '', sessionId || '')
-      : typeof MascotCore.getPersonaMeta === 'function'
-        ? MascotCore.getPersonaMeta(normRole)
-        : { role: normRole }
-  const pal =
-    palOverride ||
-    (typeof MascotCore.getAvatarPalette === 'function'
-      ? MascotCore.getAvatarPalette(normRole, persona)
-      : { bg: 'rgba(52,214,255,0.16)', bd: 'rgba(52,214,255,0.42)', fg: 'rgb(52,214,255)' })
+  const normRole = normalizeAvatarRole(role)
+  const persona = getMemberPersona(normRole, memberName || '', sessionId || '')
+  const pal = palOverride || getAvatarPalette(normRole, persona)
   return { normRole, persona, pal }
 }
 
 function normalizeAnimAndIdle(animState, idleVariant, seed) {
-  const st =
-    typeof MascotCore.resolveAvatarAnimState === 'function'
-      ? MascotCore.resolveAvatarAnimState({ activityKind: animState, state: animState })
-      : String(animState || 'writing').toLowerCase()
-  const iv =
-    idleVariant ||
-    (typeof MascotCore.resolveIdleVariant === 'function'
-      ? MascotCore.resolveIdleVariant(seed || 'hermes')
-      : 'coffee')
+  const st = resolveAvatarAnimState({ activityKind: animState, state: animState })
+  const iv = idleVariant || resolveIdleVariant(seed || 'hermes')
   return { st, iv }
 }
 
-function createReactPixelMascot({ jsx, jsxs, memo }) {
+export function createReactPixelMascot({ jsx, jsxs, memo }) {
   return memo(function PixelMascotGlyph({
     role = 'coder',
     memberName = '',
@@ -4866,15 +4095,12 @@ function createReactPixelMascot({ jsx, jsxs, memo }) {
     pal: palOverride = null
   }) {
     const resolved = personaOverride
-      ? { normRole: personaOverride.role || MascotCore.normalizeAvatarRole(role), persona: personaOverride, pal: palOverride || MascotCore.getAvatarPalette(role, personaOverride) }
+      ? { normRole: personaOverride.role || normalizeAvatarRole(role), persona: personaOverride, pal: palOverride || getAvatarPalette(role, personaOverride) }
       : resolvePersonaAndPalette(role, memberName, sessionId, palOverride)
     const { normRole, persona, pal } = resolved
     const lod = size >= 120 ? 'studio' : size >= 36 ? 'card' : 'micro'
     const { st, iv } = normalizeAnimAndIdle(animState, idleVariant, seed || sessionId || memberName || normRole)
-    const ch =
-      typeof MascotCore.buildCharacterLayers === 'function'
-        ? MascotCore.buildCharacterLayers({ persona, pal, animState: st, idleVariant: iv })
-        : {}
+    const ch = buildCharacterLayers({ persona, pal, animState: st, idleVariant: iv })
     const ws = buildWorkstationLayers({ animState: st, idleVariant: iv, persona, pal })
     const isTyping = st === 'writing'
     const faceLightPaths = ch.faceLight && ch.faceLight.length ? [...ch.faceLight, ...ws.faceLight] : ws.faceLight
@@ -5003,33 +4229,26 @@ function createReactPixelMascot({ jsx, jsxs, memo }) {
   })
 }
 
-// ── 8. Full GPU-Only Integer-Snapped WAAPI Choreography Engine ──────────────
+export const createReactMascotGlyph = ({ jsx, jsxs, memo }) => createReactPixelMascot({ jsx, jsxs, memo })
 
-function hashSeed(str) {
-  const s = String(str || 'hermes')
-  let h = 2166136261
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i)
-    h = Math.imul(h, 16777619)
-  }
-  return h >>> 0
-}
+// ── GPU-Only Integer-Snapped WAAPI Choreography, Observers & RoleAvatar ─────
 
-function safeAnim(el, frames, opts) {
+const safeAnimate = (el, keyframes, opts) => {
   if (!el || typeof el.animate !== 'function') return null
   try {
-    return el.animate(frames, opts)
+    return el.animate(keyframes, opts)
   } catch {
     return null
   }
 }
 
-function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'coffee', seed = '', size = 48, includeBlink = true } = {}) {
+export function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'coffee', seed = '', size = 48, includeBlink = true } = {}) {
   if (!svg || typeof svg.querySelector !== 'function') return []
   const anims = []
   const push = a => {
     if (a) anims.push(a)
   }
+  const loopAnim = (el, frames, duration, delay) => push(safeAnimate(el, frames, { duration, iterations: Infinity, delay }))
   const layer = name => svg.querySelector(`[data-ms-layer="${name}"]`)
   const body = layer('body-rig')
   const head = layer('head-rig')
@@ -5058,618 +4277,153 @@ function attachPixelMascotWaapi(svg, { animState = 'writing', idleVariant = 'cof
   const addNaturalBlink = (periodMs = 4400) => {
     if (!includeBlink) return
     const d = -(h % periodMs)
-    push(
-      safeAnim(
-        eyesOpen,
-        [
-          { opacity: 1, offset: 0, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 0.92, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 0.96, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 1 }
-        ],
-        { duration: periodMs, iterations: Infinity, delay: d }
-      )
-    )
-    push(
-      safeAnim(
-        eyesBlink,
-        [
-          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 0.92, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 0.96, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 1 }
-        ],
-        { duration: periodMs, iterations: Infinity, delay: d }
-      )
-    )
+    loopAnim(eyesOpen, [{ opacity: 1, offset: 0, easing: 'steps(1, end)' }, { opacity: 0, offset: 0.92, easing: 'steps(1, end)' }, { opacity: 1, offset: 0.96, easing: 'steps(1, end)' }, { opacity: 1, offset: 1 }], periodMs, d)
+    loopAnim(eyesBlink, [{ opacity: 0, offset: 0, easing: 'steps(1, end)' }, { opacity: 1, offset: 0.92, easing: 'steps(1, end)' }, { opacity: 0, offset: 0.96, easing: 'steps(1, end)' }, { opacity: 0, offset: 1 }], periodMs, d)
   }
 
   if (animState === 'writing') {
     const dStep = -(h % 320)
     const dGroove = -(h % 640)
     // Snappy 2-frame alternating pixel typing hands!
-    push(
-      safeAnim(
-        poseA,
-        [
-          { opacity: 1, offset: 0, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 0.5, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 1 }
-        ],
-        { duration: 320, iterations: Infinity, delay: dStep }
-      )
-    )
-    push(
-      safeAnim(
-        poseB,
-        [
-          { opacity: 0, offset: 0, easing: 'steps(1, end)' },
-          { opacity: 1, offset: 0.5, easing: 'steps(1, end)' },
-          { opacity: 0, offset: 1 }
-        ],
-        { duration: 320, iterations: Infinity, delay: dStep }
-      )
-    )
+    loopAnim(poseA, [{ opacity: 1, offset: 0, easing: 'steps(1, end)' }, { opacity: 0, offset: 0.5, easing: 'steps(1, end)' }, { opacity: 1, offset: 1 }], 320, dStep)
+    loopAnim(poseB, [{ opacity: 0, offset: 0, easing: 'steps(1, end)' }, { opacity: 1, offset: 0.5, easing: 'steps(1, end)' }, { opacity: 0, offset: 1 }], 320, dStep)
     if (allowMicro) {
-      push(
-        safeAnim(
-          body,
-          [
-            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' },
-            { transform: 'translate3d(0, 0.5px, 0)', offset: 0.25, easing: 'steps(1, end)' },
-            { transform: 'translate3d(0, 0, 0)', offset: 0.5, easing: 'steps(1, end)' },
-            { transform: 'translate3d(0, 0.5px, 0)', offset: 0.75, easing: 'steps(1, end)' },
-            { transform: 'translate3d(0, 0, 0)', offset: 1 }
-          ],
-          { duration: 640, iterations: Infinity, delay: dGroove }
-        )
-      )
-      push(
-        safeAnim(
-          hairBack,
-          [
-            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'translate3d(0.4px, 0.6px, 0)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'translate3d(0, 0, 0)', offset: 1 }
-          ],
-          { duration: 640, iterations: Infinity, delay: dGroove - 90 }
-        )
-      )
-      push(
-        safeAnim(
-          iris,
-          [
-            { transform: 'translate3d(-0.8px, 0, 0)', offset: 0, easing: 'steps(1, end)' },
-            { transform: 'translate3d(-0.8px, 0.6px, 0)', offset: 0.68, easing: 'steps(1, end)' },
-            { transform: 'translate3d(-0.8px, 0, 0)', offset: 1 }
-          ],
-          { duration: 1920, iterations: Infinity, delay: -(h % 1920) }
-        )
-      )
+      loopAnim(body, [{ transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' }, { transform: 'translate3d(0, 0.5px, 0)', offset: 0.25, easing: 'steps(1, end)' }, { transform: 'translate3d(0, 0, 0)', offset: 0.5, easing: 'steps(1, end)' }, { transform: 'translate3d(0, 0.5px, 0)', offset: 0.75, easing: 'steps(1, end)' }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 640, dGroove)
+      loopAnim(hairBack, [{ transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' }, { transform: 'translate3d(0.4px, 0.6px, 0)', offset: 0.5, easing: 'ease-in-out' }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 640, dGroove - 90)
+      loopAnim(iris, [{ transform: 'translate3d(-0.8px, 0, 0)', offset: 0, easing: 'steps(1, end)' }, { transform: 'translate3d(-0.8px, 0.6px, 0)', offset: 0.68, easing: 'steps(1, end)' }, { transform: 'translate3d(-0.8px, 0, 0)', offset: 1 }], 1920, -(h % 1920))
     }
-    push(
-      safeAnim(
-        keySparks,
-        [
-          { opacity: 0.95, transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' },
-          { opacity: 0.35, transform: 'translate3d(0, -1px, 0)', offset: 0.5, easing: 'steps(1, end)' },
-          { opacity: 0.95, transform: 'translate3d(0, 0, 0)', offset: 1 }
-        ],
-        { duration: 320, iterations: Infinity, delay: dStep }
-      )
-    )
-    push(
-      safeAnim(
-        screenAnim,
-        [
-          { opacity: 1, transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' },
-          { opacity: 0.55, transform: 'translate3d(0, -2px, 0)', offset: 0.33, easing: 'steps(1, end)' },
-          { opacity: 1, transform: 'translate3d(0, -4px, 0)', offset: 0.66, easing: 'steps(1, end)' },
-          { opacity: 1, transform: 'translate3d(0, 0, 0)', offset: 1 }
-        ],
-        { duration: 960, iterations: Infinity, delay: -(h % 960) }
-      )
-    )
-    push(
-      safeAnim(
-        screenGlow,
-        [{ opacity: 0.78 }, { opacity: 1 }, { opacity: 0.82 }, { opacity: 0.98 }, { opacity: 0.78 }],
-        { duration: 1120, iterations: Infinity, delay: -(h % 1120) }
-      )
-    )
+    loopAnim(keySparks, [{ opacity: 0.95, transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' }, { opacity: 0.35, transform: 'translate3d(0, -1px, 0)', offset: 0.5, easing: 'steps(1, end)' }, { opacity: 0.95, transform: 'translate3d(0, 0, 0)', offset: 1 }], 320, dStep)
+    loopAnim(screenAnim, [{ opacity: 1, transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'steps(1, end)' }, { opacity: 0.55, transform: 'translate3d(0, -2px, 0)', offset: 0.33, easing: 'steps(1, end)' }, { opacity: 1, transform: 'translate3d(0, -4px, 0)', offset: 0.66, easing: 'steps(1, end)' }, { opacity: 1, transform: 'translate3d(0, 0, 0)', offset: 1 }], 960, -(h % 960))
+    loopAnim(screenGlow, [{ opacity: 0.78 }, { opacity: 1 }, { opacity: 0.82 }, { opacity: 0.98 }, { opacity: 0.78 }], 1120, -(h % 1120))
     addNaturalBlink(4800)
   } else if (animState === 'thinking') {
     const dT = -(h % 2200)
     if (allowMicro) {
-      push(
-        safeAnim(
-          body,
-          [
-            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'translate3d(0.4px, -0.5px, 0)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'translate3d(0, 0, 0)', offset: 1 }
-          ],
-          { duration: 2200, iterations: Infinity, delay: dT }
-        )
-      )
-      push(
-        safeAnim(
-          head,
-          [
-            { transform: 'rotate(0deg)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'rotate(3deg)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'rotate(0deg)', offset: 1 }
-          ],
-          { duration: 2200, iterations: Infinity, delay: dT }
-        )
-      )
-      push(
-        safeAnim(
-          iris,
-          [
-            { transform: 'translate3d(0.4px, -0.18px, 0)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'translate3d(0.75px, -0.25px, 0)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'translate3d(0.4px, -0.18px, 0)', offset: 1 }
-          ],
-          { duration: 2200, iterations: Infinity, delay: dT }
-        )
-      )
+      loopAnim(body, [{ transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' }, { transform: 'translate3d(0.4px, -0.5px, 0)', offset: 0.5, easing: 'ease-in-out' }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 2200, dT)
+      loopAnim(head, [{ transform: 'rotate(0deg)', offset: 0, easing: 'ease-in-out' }, { transform: 'rotate(3deg)', offset: 0.5, easing: 'ease-in-out' }, { transform: 'rotate(0deg)', offset: 1 }], 2200, dT)
+      loopAnim(iris, [{ transform: 'translate3d(0.4px, -0.18px, 0)', offset: 0, easing: 'ease-in-out' }, { transform: 'translate3d(0.75px, -0.25px, 0)', offset: 0.5, easing: 'ease-in-out' }, { transform: 'translate3d(0.4px, -0.18px, 0)', offset: 1 }], 2200, dT)
     }
-    push(
-      safeAnim(
-        fxSparkle,
-        [
-          { opacity: 0.55, transform: 'translate3d(0, 0.5px, 0) rotate(0deg)', offset: 0 },
-          { opacity: 1, transform: 'translate3d(0, -1px, 0) rotate(180deg)', offset: 0.5 },
-          { opacity: 0.55, transform: 'translate3d(0, 0.5px, 0) rotate(360deg)', offset: 1 }
-        ],
-        { duration: 4200, iterations: Infinity, delay: -(h % 4200) }
-      )
-    )
-    push(
-      safeAnim(
-        screenAnim,
-        [{ opacity: 0.45 }, { opacity: 1 }, { opacity: 0.45 }],
-        { duration: 1800, iterations: Infinity, delay: -(h % 1800) }
-      )
-    )
+    loopAnim(fxSparkle, [{ opacity: 0.55, transform: 'translate3d(0, 0.5px, 0) rotate(0deg)', offset: 0 }, { opacity: 1, transform: 'translate3d(0, -1px, 0) rotate(180deg)', offset: 0.5 }, { opacity: 0.55, transform: 'translate3d(0, 0.5px, 0) rotate(360deg)', offset: 1 }], 4200, -(h % 4200))
+    loopAnim(screenAnim, [{ opacity: 0.45 }, { opacity: 1 }, { opacity: 0.45 }], 1800, -(h % 1800))
     addNaturalBlink(4200)
   } else if (animState === 'reading' || animState === 'searching') {
     const isSearch = animState === 'searching'
     const dur = isSearch ? 1300 : 1700
     const d = -(h % dur)
     if (allowMicro) {
-      push(
-        safeAnim(
-          body,
-          [
-            { transform: 'translate3d(-0.6px, 0.4px, 0)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'translate3d(-1px, 0.7px, 0)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'translate3d(-0.6px, 0.4px, 0)', offset: 1 }
-          ],
-          { duration: dur * 2, iterations: Infinity, delay: d }
-        )
-      )
-      push(
-        safeAnim(
-          iris,
-          isSearch
+      loopAnim(body, [{ transform: 'translate3d(-0.6px, 0.4px, 0)', offset: 0, easing: 'ease-in-out' }, { transform: 'translate3d(-1px, 0.7px, 0)', offset: 0.5, easing: 'ease-in-out' }, { transform: 'translate3d(-0.6px, 0.4px, 0)', offset: 1 }], dur * 2, d)
+      loopAnim(iris, isSearch
             ? [
                 { transform: 'translate3d(-1.1px, -0.3px, 0)', offset: 0, easing: 'steps(1, end)' },
                 { transform: 'translate3d(-0.2px, 0.3px, 0)', offset: 0.35, easing: 'steps(1, end)' },
                 { transform: 'translate3d(-1.1px, 0.4px, 0)', offset: 0.7, easing: 'steps(1, end)' },
                 { transform: 'translate3d(-1.1px, -0.3px, 0)', offset: 1 }
-              ]
+             ]
             : [
                 { transform: 'translate3d(-1.1px, 0, 0)', offset: 0, easing: 'linear' },
                 { transform: 'translate3d(-0.1px, 0, 0)', offset: 0.82, easing: 'steps(1, end)' },
                 { transform: 'translate3d(-1.1px, 0, 0)', offset: 1 }
-              ],
-          { duration: dur, iterations: Infinity, delay: d }
-        )
-      )
+             ], dur, d)
     }
-    push(
-      safeAnim(
-        screenAnim,
-        isSearch
+    loopAnim(screenAnim, isSearch
           ? [
               { transform: 'translate3d(-2px, -3px, 0)', opacity: 0.85 },
               { transform: 'translate3d(2px, 3px, 0)', opacity: 1 },
               { transform: 'translate3d(-2px, -3px, 0)', opacity: 0.85 }
-            ]
+           ]
           : [
               { transform: 'translate3d(0, -3px, 0)', opacity: 0.85 },
               { transform: 'translate3d(0, 9px, 0)', opacity: 0.95 },
               { transform: 'translate3d(0, -3px, 0)', opacity: 0.85 }
-            ],
-        { duration: dur * 1.4, iterations: Infinity, delay: d }
-      )
-    )
+           ], dur * 1.4, d)
     if (fxRadar) {
-      push(
-        safeAnim(
-          fxRadar,
-          [
-            { opacity: 0.55, transform: 'translate3d(0, 0, 0)' },
-            { opacity: 1, transform: 'translate3d(-1px, -1px, 0)' },
-            { opacity: 0.55, transform: 'translate3d(0, 0, 0)' }
-          ],
-          { duration: 1300, iterations: Infinity, delay: d }
-        )
-      )
+      loopAnim(fxRadar, [{ opacity: 0.55, transform: 'translate3d(0, 0, 0)' }, { opacity: 1, transform: 'translate3d(-1px, -1px, 0)' }, { opacity: 0.55, transform: 'translate3d(0, 0, 0)' }], 1300, d)
     }
     addNaturalBlink(4500)
   } else if (animState === 'running') {
     const d = -(h % 1200)
     if (allowMicro) {
-      push(
-        safeAnim(
-          head,
-          [
-            { transform: 'translate3d(0, 0, 0)', offset: 0 },
-            { transform: 'translate3d(0, 0.8px, 0)', offset: 0.18 },
-            { transform: 'translate3d(0, 0, 0)', offset: 0.36 },
-            { transform: 'translate3d(0, 0, 0)', offset: 1 }
-          ],
-          { duration: 1800, iterations: Infinity, delay: -(h % 1800) }
-        )
-      )
+      loopAnim(head, [{ transform: 'translate3d(0, 0, 0)', offset: 0 }, { transform: 'translate3d(0, 0.8px, 0)', offset: 0.18 }, { transform: 'translate3d(0, 0, 0)', offset: 0.36 }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 1800, -(h % 1800))
     }
-    push(
-      safeAnim(
-        screenAnim,
-        [
-          { opacity: 0.65, transform: 'translate3d(0, 1px, 0)' },
-          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-          { opacity: 0.72, transform: 'translate3d(0, 0.5px, 0)' },
-          { opacity: 1, transform: 'translate3d(0, -0.5px, 0)' },
-          { opacity: 0.65, transform: 'translate3d(0, 1px, 0)' }
-        ],
-        { duration: 1100, iterations: Infinity, delay: d }
-      )
-    )
-    push(
-      safeAnim(
-        faceLight,
-        [{ opacity: 0.55 }, { opacity: 1 }, { opacity: 0.55 }],
-        { duration: 1100, iterations: Infinity, delay: d }
-      )
-    )
+    loopAnim(screenAnim, [{ opacity: 0.65, transform: 'translate3d(0, 1px, 0)' }, { opacity: 1, transform: 'translate3d(0, 0, 0)' }, { opacity: 0.72, transform: 'translate3d(0, 0.5px, 0)' }, { opacity: 1, transform: 'translate3d(0, -0.5px, 0)' }, { opacity: 0.65, transform: 'translate3d(0, 1px, 0)' }], 1100, d)
+    loopAnim(faceLight, [{ opacity: 0.55 }, { opacity: 1 }, { opacity: 0.55 }], 1100, d)
     addNaturalBlink(4600)
   } else if (animState === 'waiting_tool') {
     const dS = -(h % 2600)
     if (allowMicro) {
-      push(
-        safeAnim(
-          body,
-          [
-            { transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' },
-            { transform: 'translate3d(0, -0.5px, 0)', offset: 0.5, easing: 'ease-in-out' },
-            { transform: 'translate3d(0, 0, 0)', offset: 1 }
-          ],
-          { duration: 3200, iterations: Infinity, delay: -(h % 3200) }
-        )
-      )
-      push(
-        safeAnim(
-          poseAction,
-          [
-            { transform: 'translate3d(0, 0, 0)', offset: 0 },
-            { transform: 'translate3d(0, -1.5px, 0)', offset: 0.42 },
-            { transform: 'translate3d(0, -1.5px, 0)', offset: 0.56 },
-            { transform: 'translate3d(0, 0, 0)', offset: 0.72 },
-            { transform: 'translate3d(0, 0, 0)', offset: 1 }
-          ],
-          { duration: 5200, iterations: Infinity, delay: -(h % 5200) }
-        )
-      )
+      loopAnim(body, [{ transform: 'translate3d(0, 0, 0)', offset: 0, easing: 'ease-in-out' }, { transform: 'translate3d(0, -0.5px, 0)', offset: 0.5, easing: 'ease-in-out' }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 3200, -(h % 3200))
+      loopAnim(poseAction, [{ transform: 'translate3d(0, 0, 0)', offset: 0 }, { transform: 'translate3d(0, -1.5px, 0)', offset: 0.42 }, { transform: 'translate3d(0, -1.5px, 0)', offset: 0.56 }, { transform: 'translate3d(0, 0, 0)', offset: 0.72 }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 5200, -(h % 5200))
     }
-    push(
-      safeAnim(
-        fxSteam,
-        [
-          { opacity: 0.2, transform: 'translate3d(0, 1.5px, 0)' },
-          { opacity: 0.92, transform: 'translate3d(0.5px, -0.5px, 0)' },
-          { opacity: 0.15, transform: 'translate3d(-0.5px, -2.5px, 0)' }
-        ],
-        { duration: 2600, iterations: Infinity, delay: dS }
-      )
-    )
-    push(
-      safeAnim(
-        screenAnim,
-        [{ opacity: 0.4 }, { opacity: 1 }, { opacity: 0.4 }],
-        { duration: 1800, iterations: Infinity, delay: dS }
-      )
-    )
+    loopAnim(fxSteam, [{ opacity: 0.2, transform: 'translate3d(0, 1.5px, 0)' }, { opacity: 0.92, transform: 'translate3d(0.5px, -0.5px, 0)' }, { opacity: 0.15, transform: 'translate3d(-0.5px, -2.5px, 0)' }], 2600, dS)
+    loopAnim(screenAnim, [{ opacity: 0.4 }, { opacity: 1 }, { opacity: 0.4 }], 1800, dS)
     addNaturalBlink(3800)
   } else if (animState === 'coordinating') {
     const dP = -(h % 1500)
     if (allowMicro) {
-      push(
-        safeAnim(
-          poseAction,
-          [
-            { transform: 'translate3d(0, 0, 0)' },
-            { transform: 'translate3d(0, -1px, 0)' },
-            { transform: 'translate3d(0, 0, 0)' }
-          ],
-          { duration: 920, iterations: Infinity, delay: -(h % 920) }
-        )
-      )
-      push(
-        safeAnim(
-          head,
-          [{ transform: 'rotate(-1deg)' }, { transform: 'rotate(2deg)' }, { transform: 'rotate(-1deg)' }],
-          { duration: 1840, iterations: Infinity, delay: -(h % 1840) }
-        )
-      )
+      loopAnim(poseAction, [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -1px, 0)' }, { transform: 'translate3d(0, 0, 0)' }], 920, -(h % 920))
+      loopAnim(head, [{ transform: 'rotate(-1deg)' }, { transform: 'rotate(2deg)' }, { transform: 'rotate(-1deg)' }], 1840, -(h % 1840))
     }
-    push(
-      safeAnim(
-        fxPackets,
-        [
-          { opacity: 0.2, transform: 'translate3d(-2px, 2px, 0)' },
-          { opacity: 1, transform: 'translate3d(0.5px, -0.5px, 0)' },
-          { opacity: 0, transform: 'translate3d(3px, -3px, 0)' }
-        ],
-        { duration: 1500, iterations: Infinity, delay: dP }
-      )
-    )
-    push(
-      safeAnim(
-        screenAnim,
-        [{ opacity: 0.5 }, { opacity: 1 }, { opacity: 0.5 }],
-        { duration: 1500, iterations: Infinity, delay: dP }
-      )
-    )
+    loopAnim(fxPackets, [{ opacity: 0.2, transform: 'translate3d(-2px, 2px, 0)' }, { opacity: 1, transform: 'translate3d(0.5px, -0.5px, 0)' }, { opacity: 0, transform: 'translate3d(3px, -3px, 0)' }], 1500, dP)
+    loopAnim(screenAnim, [{ opacity: 0.5 }, { opacity: 1 }, { opacity: 0.5 }], 1500, dP)
     addNaturalBlink(4200)
   } else if (animState === 'reviewing') {
     const dR = -(h % 2400)
     if (allowMicro) {
-      push(
-        safeAnim(
-          body,
-          [
-            { transform: 'translate3d(-0.5px, 0, 0)' },
-            { transform: 'translate3d(-0.9px, 0.5px, 0)' },
-            { transform: 'translate3d(-0.5px, 0, 0)' }
-          ],
-          { duration: 2400, iterations: Infinity, delay: dR }
-        )
-      )
-      push(
-        safeAnim(
-          poseAction,
-          [
-            { transform: 'translate3d(0, 0, 0)' },
-            { transform: 'translate3d(-0.8px, -0.8px, 0)' },
-            { transform: 'translate3d(0, 0, 0)' }
-          ],
-          { duration: 2400, iterations: Infinity, delay: dR }
-        )
-      )
+      loopAnim(body, [{ transform: 'translate3d(-0.5px, 0, 0)' }, { transform: 'translate3d(-0.9px, 0.5px, 0)' }, { transform: 'translate3d(-0.5px, 0, 0)' }], 2400, dR)
+      loopAnim(poseAction, [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(-0.8px, -0.8px, 0)' }, { transform: 'translate3d(0, 0, 0)' }], 2400, dR)
     }
-    push(
-      safeAnim(
-        screenAnim,
-        [{ opacity: 0.45 }, { opacity: 1 }, { opacity: 0.85 }, { opacity: 1 }, { opacity: 0.45 }],
-        { duration: 2400, iterations: Infinity, delay: dR }
-      )
-    )
-    push(
-      safeAnim(
-        fxCheck,
-        [{ opacity: 0.35, transform: 'scale(0.88)' }, { opacity: 1, transform: 'scale(1.08)' }, { opacity: 0.35, transform: 'scale(0.88)' }],
-        { duration: 2400, iterations: Infinity, delay: dR }
-      )
-    )
+    loopAnim(screenAnim, [{ opacity: 0.45 }, { opacity: 1 }, { opacity: 0.85 }, { opacity: 1 }, { opacity: 0.45 }], 2400, dR)
+    loopAnim(fxCheck, [{ opacity: 0.35, transform: 'scale(0.88)' }, { opacity: 1, transform: 'scale(1.08)' }, { opacity: 0.35, transform: 'scale(0.88)' }], 2400, dR)
   } else if (animState === 'standby') {
     if (idleVariant === 'music') {
       // Cozy rhythmic music head-bob + floating ♪ notes!
       const dBeat = -(h % 1160)
       if (allowMicro) {
-        push(
-          safeAnim(
-            head,
-            [
-              { transform: 'translate3d(0, 0, 0) rotate(-2deg)', offset: 0, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, 0.8px, 0) rotate(2deg)', offset: 0.5, easing: 'ease-in-out' },
-              { transform: 'translate3d(0, 0, 0) rotate(-2deg)', offset: 1 }
-            ],
-            { duration: 1160, iterations: Infinity, delay: dBeat }
-          )
-        )
-        push(
-          safeAnim(
-            hairBack,
-            [
-              { transform: 'rotate(-1.5deg)' },
-              { transform: 'rotate(2deg)' },
-              { transform: 'rotate(-1.5deg)' }
-            ],
-            { duration: 1160, iterations: Infinity, delay: dBeat - 90 }
-          )
-        )
+        loopAnim(head, [{ transform: 'translate3d(0, 0, 0) rotate(-2deg)', offset: 0, easing: 'ease-in-out' }, { transform: 'translate3d(0, 0.8px, 0) rotate(2deg)', offset: 0.5, easing: 'ease-in-out' }, { transform: 'translate3d(0, 0, 0) rotate(-2deg)', offset: 1 }], 1160, dBeat)
+        loopAnim(hairBack, [{ transform: 'rotate(-1.5deg)' }, { transform: 'rotate(2deg)' }, { transform: 'rotate(-1.5deg)' }], 1160, dBeat - 90)
       }
-      push(
-        safeAnim(
-          fxNotes,
-          [
-            { opacity: 0.35, transform: 'translate3d(0, 1.5px, 0)' },
-            { opacity: 1, transform: 'translate3d(0.6px, -1px, 0)' },
-            { opacity: 0.35, transform: 'translate3d(-0.6px, -2.5px, 0)' }
-          ],
-          { duration: 2320, iterations: Infinity, delay: dBeat }
-        )
-      )
+      loopAnim(fxNotes, [{ opacity: 0.35, transform: 'translate3d(0, 1.5px, 0)' }, { opacity: 1, transform: 'translate3d(0.6px, -1px, 0)' }, { opacity: 0.35, transform: 'translate3d(-0.6px, -2.5px, 0)' }], 2320, dBeat)
       addNaturalBlink(4400)
     } else if (idleVariant === 'phone') {
       // Relaxed phone browsing: gentle breathing + subtle thumb scroll + warm pastel face-light pulse!
       const dPh = -(h % 2100)
       if (allowMicro) {
-        push(
-          safeAnim(
-            body,
-            [{ transform: 'translate3d(0.4px, 0, 0)' }, { transform: 'translate3d(0.4px, -0.5px, 0)' }, { transform: 'translate3d(0.4px, 0, 0)' }],
-            { duration: 3600, iterations: Infinity, delay: -(h % 3600) }
-          )
-        )
-        push(
-          safeAnim(
-            iris,
-            [
-              { transform: 'translate3d(-0.3px, 1px, 0)' },
-              { transform: 'translate3d(0.2px, 1px, 0)' },
-              { transform: 'translate3d(-0.3px, 1px, 0)' }
-            ],
-            { duration: 2100, iterations: Infinity, delay: dPh }
-          )
-        )
-        push(
-          safeAnim(
-            poseAction,
-            [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -0.5px, 0)' }, { transform: 'translate3d(0, 0, 0)' }],
-            { duration: 2100, iterations: Infinity, delay: dPh }
-          )
-        )
+        loopAnim(body, [{ transform: 'translate3d(0.4px, 0, 0)' }, { transform: 'translate3d(0.4px, -0.5px, 0)' }, { transform: 'translate3d(0.4px, 0, 0)' }], 3600, -(h % 3600))
+        loopAnim(iris, [{ transform: 'translate3d(-0.3px, 1px, 0)' }, { transform: 'translate3d(0.2px, 1px, 0)' }, { transform: 'translate3d(-0.3px, 1px, 0)' }], 2100, dPh)
+        loopAnim(poseAction, [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -0.5px, 0)' }, { transform: 'translate3d(0, 0, 0)' }], 2100, dPh)
       }
-      push(
-        safeAnim(
-          faceLight,
-          [{ opacity: 0.55 }, { opacity: 1 }, { opacity: 0.55 }],
-          { duration: 2100, iterations: Infinity, delay: dPh }
-        )
-      )
+      loopAnim(faceLight, [{ opacity: 0.55 }, { opacity: 1 }, { opacity: 0.55 }], 2100, dPh)
       addNaturalBlink(4200)
     } else {
       // Default Standby 'coffee': cozy breathing, periodic warm sip, curling steam wisps, peaceful blink!
       const dB = -(h % 3800)
       if (allowMicro) {
-        push(
-          safeAnim(
-            body,
-            [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -0.6px, 0)' }, { transform: 'translate3d(0, 0, 0)' }],
-            { duration: 3800, iterations: Infinity, delay: dB }
-          )
-        )
-        push(
-          safeAnim(
-            poseAction,
-            [
-              { transform: 'translate3d(0, 0, 0)', offset: 0 },
-              { transform: 'translate3d(0, -1.6px, 0)', offset: 0.45 },
-              { transform: 'translate3d(0, -1.6px, 0)', offset: 0.58 },
-              { transform: 'translate3d(0, 0, 0)', offset: 0.74 },
-              { transform: 'translate3d(0, 0, 0)', offset: 1 }
-            ],
-            { duration: 5600, iterations: Infinity, delay: -(h % 5600) }
-          )
-        )
+        loopAnim(body, [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -0.6px, 0)' }, { transform: 'translate3d(0, 0, 0)' }], 3800, dB)
+        loopAnim(poseAction, [{ transform: 'translate3d(0, 0, 0)', offset: 0 }, { transform: 'translate3d(0, -1.6px, 0)', offset: 0.45 }, { transform: 'translate3d(0, -1.6px, 0)', offset: 0.58 }, { transform: 'translate3d(0, 0, 0)', offset: 0.74 }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 5600, -(h % 5600))
       }
-      push(
-        safeAnim(
-          fxSteam,
-          [
-            { opacity: 0.18, transform: 'translate3d(0, 1.5px, 0)' },
-            { opacity: 0.88, transform: 'translate3d(0.6px, -0.5px, 0)' },
-            { opacity: 0.14, transform: 'translate3d(-0.5px, -2.5px, 0)' }
-          ],
-          { duration: 2800, iterations: Infinity, delay: -(h % 2800) }
-        )
-      )
+      loopAnim(fxSteam, [{ opacity: 0.18, transform: 'translate3d(0, 1.5px, 0)' }, { opacity: 0.88, transform: 'translate3d(0.6px, -0.5px, 0)' }, { opacity: 0.14, transform: 'translate3d(-0.5px, -2.5px, 0)' }], 2800, -(h % 2800))
       addNaturalBlink(4800)
     }
-    push(
-      safeAnim(
-        screenAnim,
-        [{ opacity: 0.35 }, { opacity: 0.85 }, { opacity: 0.35 }],
-        { duration: 3600, iterations: Infinity, delay: -(h % 3600) }
-      )
-    )
+    loopAnim(screenAnim, [{ opacity: 0.35 }, { opacity: 0.85 }, { opacity: 0.35 }], 3600, -(h % 3600))
   } else if (animState === 'done') {
     // Celebratory V-sign bounce + sparkling golden pixel stars!
     const dD = -(h % 2200)
     if (allowMicro) {
-      push(
-        safeAnim(
-          body,
-          [
-            { transform: 'translate3d(0, 0, 0)' },
-            { transform: 'translate3d(0, -1px, 0)' },
-            { transform: 'translate3d(0, 0, 0)' }
-          ],
-          { duration: 2200, iterations: Infinity, delay: dD }
-        )
-      )
-      push(
-        safeAnim(
-          poseAction,
-          [
-            { transform: 'translate3d(0, 0, 0)' },
-            { transform: 'translate3d(0, -1.2px, 0)' },
-            { transform: 'translate3d(0, 0, 0)' }
-          ],
-          { duration: 2200, iterations: Infinity, delay: dD }
-        )
-      )
+      loopAnim(body, [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -1px, 0)' }, { transform: 'translate3d(0, 0, 0)' }], 2200, dD)
+      loopAnim(poseAction, [{ transform: 'translate3d(0, 0, 0)' }, { transform: 'translate3d(0, -1.2px, 0)' }, { transform: 'translate3d(0, 0, 0)' }], 2200, dD)
     }
-    push(
-      safeAnim(
-        fxCheck,
-        [
-          { opacity: 0.55, transform: 'scale(0.92)' },
-          { opacity: 1, transform: 'scale(1.08)' },
-          { opacity: 0.55, transform: 'scale(0.92)' }
-        ],
-        { duration: 2000, iterations: Infinity, delay: dD }
-      )
-    )
+    loopAnim(fxCheck, [{ opacity: 0.55, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1.08)' }, { opacity: 0.55, transform: 'scale(0.92)' }], 2000, dD)
   } else if (animState === 'blocked') {
     const dA = -(h % 1400)
     if (allowMicro) {
-      push(
-        safeAnim(
-          body,
-          [
-            { transform: 'translate3d(0, 0, 0)', offset: 0 },
-            { transform: 'translate3d(-0.8px, 0, 0)', offset: 0.06 },
-            { transform: 'translate3d(0.8px, 0, 0)', offset: 0.12 },
-            { transform: 'translate3d(0, 0, 0)', offset: 0.18 },
-            { transform: 'translate3d(0, 0, 0)', offset: 1 }
-          ],
-          { duration: 2200, iterations: Infinity, delay: -(h % 2200) }
-        )
-      )
+      loopAnim(body, [{ transform: 'translate3d(0, 0, 0)', offset: 0 }, { transform: 'translate3d(-0.8px, 0, 0)', offset: 0.06 }, { transform: 'translate3d(0.8px, 0, 0)', offset: 0.12 }, { transform: 'translate3d(0, 0, 0)', offset: 0.18 }, { transform: 'translate3d(0, 0, 0)', offset: 1 }], 2200, -(h % 2200))
     }
-    push(
-      safeAnim(
-        fxAlert,
-        [
-          { opacity: 0.55, transform: 'translate3d(0, 0, 0)' },
-          { opacity: 1, transform: 'translate3d(0, 0.8px, 0)' },
-          { opacity: 0.55, transform: 'translate3d(0, 0, 0)' }
-        ],
-        { duration: 1400, iterations: Infinity, delay: dA }
-      )
-    )
-    push(
-      safeAnim(
-        screenAnim,
-        [{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }],
-        { duration: 1100, iterations: Infinity, delay: dA }
-      )
-    )
+    loopAnim(fxAlert, [{ opacity: 0.55, transform: 'translate3d(0, 0, 0)' }, { opacity: 1, transform: 'translate3d(0, 0.8px, 0)' }, { opacity: 0.55, transform: 'translate3d(0, 0, 0)' }], 1400, dA)
+    loopAnim(screenAnim, [{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }], 1100, dA)
   }
 
   return anims
 }
-  return { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
-})()
-
-export { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
-export const createReactMascotGlyph = ({ jsx, jsxs, memo }) => createReactPixelMascot({ jsx, jsxs, memo })
 
 const isRetiredMember = m => {
   if (!m) return false
@@ -5716,15 +4470,6 @@ const splitGoalFallback = goalText => {
 // ── shared animated 64x64 true crispEdges pixel-art Hermes mascots ──────────
 
 const RoleAvatarGlyph = createReactPixelMascot({ jsx, jsxs, memo })
-
-const safeAnimate = (el, keyframes, opts) => {
-  if (!el || typeof el.animate !== 'function') return null
-  try {
-    return el.animate(keyframes, opts)
-  } catch {
-    return null
-  }
-}
 
 export function collectMascotWaapiAnims(svg, opts = {}) {
   return attachPixelMascotWaapi(svg, opts)
@@ -6117,7 +4862,6 @@ export const RoleAvatar = memo(function RoleAvatar({
     ]
   })
 })
-
 // ── lightweight safe markdown renderer ────────────────────────────────────
 
 function renderInlineMd(text, keyPrefix = 'in') {
@@ -22133,7 +20877,7 @@ const CSS = `
 .hsw-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 
-.hsw-band{display:flex;align-items:center;gap:8px;width:100%;min-width:0;max-width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;text-align:left;cursor:pointer;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,color .1s ease,border-color .1s ease}
+.hsw-band{display:flex;align-items:center;gap:8px;width:100%;min-width:0;max-width:100%;height:26px;padding:0 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ui-text-tertiary);font-size:.72rem;line-height:1;text-align:start;cursor:pointer;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,color .1s ease,border-color .1s ease}
 .hsw-band:hover{background:var(--ui-row-hover-background);color:var(--ui-text-secondary)}
 .hsw-band:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-band[data-state="open"]{background:var(--ui-bg-elevated);border-color:var(--ui-stroke-tertiary);color:var(--ui-text-primary)}
@@ -22143,14 +20887,13 @@ const CSS = `
 .hsw-band-tele{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:visible;flex:0 1 auto}
 .hsw-band-m{font-size:.64rem;color:var(--ui-text-tertiary);white-space:nowrap;flex:none}
 .hsw-band-offline{color:var(--ui-yellow,#d9a441)}
-.hsw-band-caret{margin-left:auto;color:var(--ui-text-quaternary);font-size:.8rem}
+.hsw-band-caret{margin-inline-start:auto;color:var(--ui-text-quaternary);font-size:.8rem}
 .hsw-fx-btn,.hsw-head-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;height:18px;padding:0 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;font-weight:650;letter-spacing:.02em;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
 .hsw-fx-btn:hover,.hsw-head-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-fx-btn.is-on{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 42%,transparent);background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 12%,transparent)}
 .hsw-fx-btn:focus-visible,.hsw-head-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .hsw-fx-layer{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;pointer-events:none;overflow:visible;z-index:2147483000}
 .hsw-fx-layer:popover-open{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;overflow:visible}
-.hsw-fx-ring{position:fixed;left:0;top:0;border-radius:999px;border:1.5px solid transparent;background:transparent;pointer-events:none;z-index:2147483000;will-change:transform,opacity}
 .hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .35rem;border-radius:999px;background:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-size:.62rem;font-weight:700;line-height:1}
 .hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-weight:700}
 
@@ -22159,10 +20902,10 @@ const CSS = `
 .hsw-resize:hover{background:linear-gradient(to bottom,var(--ui-accent) 0 1px,transparent 1px)}
 
 .hsw-head-wrap{display:flex;flex-direction:column;border-radius:11px 11px 0 0;background:color-mix(in srgb,var(--ui-bg-elevated) 70%,#0b0b0c);border-bottom:1px solid var(--ui-stroke-tertiary);overflow:visible;min-width:0}
-.hsw-head{display:flex;align-items:center;gap:8px;min-height:36px;min-width:0;padding:6px 10px 2px 14px}
+.hsw-head{display:flex;align-items:center;gap:8px;min-height:36px;min-width:0;padding-block:6px 2px;padding-inline:14px 10px}
 .hsw-head-title{font-size:.84rem;font-weight:650;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-head-scope{flex:0 1 auto;max-width:160px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 7px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);font-size:.64rem;color:var(--ui-text-secondary)}
-.hsw-live-badge{display:inline-flex;align-items:center;gap:5px;flex:none;font-size:.7rem;font-weight:550;color:var(--ui-text-tertiary);margin-right:4px}
+.hsw-live-badge{display:inline-flex;align-items:center;gap:5px;flex:none;font-size:.7rem;font-weight:550;color:var(--ui-text-tertiary);margin-inline-end:4px}
 .hsw-live-dot{width:6px;height:6px;border-radius:50%;background:var(--ui-text-quaternary)}
 .hsw-live-badge.is-live{color:var(--ui-text-secondary)}
 .hsw-live-badge.is-live .hsw-live-dot{background:var(--ui-green,rgb(31,138,101));box-shadow:0 0 6px color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,transparent)}
@@ -22202,7 +20945,7 @@ const CSS = `
 .hsw-section-label{font-size:.72rem;font-weight:600;color:var(--ui-text-primary);padding:2px 2px 0}
 .hsw-section-label-inline{font-size:.62rem;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--ui-text-quaternary)}
 
-.hsw-card{min-width:0;max-width:100%;border:1px solid var(--ui-stroke-tertiary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-secondary) 72%,rgba(11,11,12,.55));padding:10px 12px;text-align:left;color:var(--ui-text-primary)}
+.hsw-card{min-width:0;max-width:100%;border:1px solid var(--ui-stroke-tertiary);border-radius:10px;background:color-mix(in srgb,var(--ui-bg-secondary) 72%,rgba(11,11,12,.55));padding:10px 12px;text-align:start;color:var(--ui-text-primary)}
 .hsw-needs-you{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent);border-radius:10px;background:color-mix(in srgb,var(--ui-yellow,#d9a441) 10%,transparent);font-size:.74rem;color:var(--ui-text-primary)}
 .hsw-needs-you-body{display:flex;flex-direction:column;gap:4px;flex:1;min-width:0}
 .hsw-needs-you-list{display:flex;flex-wrap:wrap;gap:6px}
@@ -22216,11 +20959,11 @@ const CSS = `
 .hsw-vision-chip{padding:1px 7px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:.62rem;color:var(--ui-text-tertiary);max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-goal-title{font-size:.82rem;font-weight:650;line-height:1.35;color:var(--ui-text-primary)}
 .hsw-goal-sub{font-size:.74rem;line-height:1.45;color:var(--ui-text-tertiary)}
-.hsw-inline-toggle{border:0;background:transparent;color:var(--ui-accent);font-size:.7rem;cursor:pointer;padding:0 0 0 6px}
+.hsw-inline-toggle{border:0;background:transparent;color:var(--ui-accent);font-size:.7rem;cursor:pointer;padding:0;padding-inline-start:6px}
 
 .hsw-tasks-bar{padding:0;overflow:visible;overflow-anchor:none}
 .hsw-tasks-bar>.hsw-accordion-btn{border-radius:10px}
-.hsw-accordion-btn{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border:0;background:transparent;color:var(--ui-text-primary);font-size:.76rem;text-align:left;cursor:pointer}
+.hsw-accordion-btn{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;border:0;background:transparent;color:var(--ui-text-primary);font-size:.76rem;text-align:start;cursor:pointer}
 .hsw-accordion-btn:hover{background:var(--ui-row-hover-background)}
 .hsw-check-ring{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.66rem;font-weight:700;flex:none}
 .hsw-check-ring.is-done{background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 20%,transparent);color:var(--ui-green,rgb(31,138,101))}
@@ -22236,7 +20979,7 @@ const CSS = `
 .hsw-lock-pill>*{flex:none}
 .hsw-lock-pill>.hsw-mono{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.hsw-ws-card{display:flex;flex-direction:column;gap:5px;width:100%;min-width:0;max-width:100%;text-align:left;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .12s ease,border-color .12s ease}
+.hsw-ws-card{display:flex;flex-direction:column;gap:5px;width:100%;min-width:0;max-width:100%;text-align:start;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .12s ease,border-color .12s ease}
 .hsw-ws-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-ws-card.is-live{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 36%,var(--ui-stroke-tertiary))}
 .hsw-ws-top{display:flex;align-items:center;flex-wrap:wrap;row-gap:4px;gap:8px;width:100%;min-width:0;overflow:visible}
@@ -22250,7 +20993,7 @@ const CSS = `
 .hsw-ws-state.is-bad{color:var(--ui-red,rgb(207,45,86))}
 .hsw-stopped-pill{font-size:.64rem;color:var(--ui-yellow,#d9a441);flex:none}
 .hsw-ws-tele{font-size:.66rem;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums;flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px}
-.hsw-ws-members{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding-left:15px}
+.hsw-ws-members{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding-inline-start:15px}
 .hsw-ws-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.64rem;line-height:1.35;color:var(--ui-text-secondary);cursor:pointer;transition:border-color .12s ease,background-color .12s ease}
 .hsw-ws-chip:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-ws-chip.is-working{color:var(--ui-green,rgb(31,138,101));border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 38%,transparent);background:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 9%,transparent)}
@@ -22266,8 +21009,8 @@ const CSS = `
 .hsw-ws-chip-dot.is-bad{background:var(--ui-red,rgb(207,45,86))}
 .hsw-ws-chip-dot.is-parked{border:1px solid color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 60%,var(--ui-text-quaternary));background:transparent;box-sizing:border-box}
 .hsw-ws-chip-more{font-size:.62rem;color:var(--ui-text-quaternary);padding:0 3px}
-.hsw-ws-whisper{display:flex;align-items:center;gap:5px;padding-left:15px;font-size:.69rem;color:var(--ui-text-secondary);min-width:0}
-.hsw-ws-desc{font-size:.72rem;line-height:1.4;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:15px}
+.hsw-ws-whisper{display:flex;align-items:center;gap:5px;padding-inline-start:15px;font-size:.69rem;color:var(--ui-text-secondary);min-width:0}
+.hsw-ws-desc{font-size:.72rem;line-height:1.4;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-inline-start:15px}
 .hsw-prog-wrap{display:inline-flex;align-items:center;gap:8px;flex:none;max-width:100%;min-width:0}
 .hsw-prog-track{width:46px;height:4px;border-radius:999px;background:var(--ui-bg-quaternary);overflow:hidden}
 .hsw-prog-fill{width:100%;height:100%;border-radius:999px;background:var(--ui-text-tertiary);transform-origin:left center;transition:transform .25s ease}
@@ -22358,7 +21101,7 @@ const CSS = `
 .hsw-matrix-av-ring.is-live,.hsw-matrix-av-ring.is-good{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 62%,transparent)}
 .hsw-matrix-av-ring.is-warn{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 68%,transparent)}
 .hsw-matrix-av-ring.is-bad{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 72%,transparent)}
-.hsw-matrix-dot{position:absolute;right:-2px;bottom:-2px}
+.hsw-matrix-dot{position:absolute;inset-inline-end:-2px;bottom:-2px}
 .hsw-matrix-name{font-size:10px;line-height:1.15;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-pod-sec{display:flex;flex-direction:column;gap:5px;min-width:0}
 .hsw-pod-head{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--ui-bg-tertiary) 60%,transparent)}
@@ -22408,7 +21151,7 @@ const CSS = `
 .hsw-diff-split{display:flex;flex-direction:column;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;overflow:auto;background:var(--ui-bg-secondary);font-family:var(--ui-font-mono,monospace);font-size:11.5px;line-height:1.45}
 .hsw-diff-split-row{display:grid;grid-template-columns:1fr;min-width:0}
 @media (min-width:720px){.hsw-diff-split-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
-.hsw-diff-split-cell{padding:1px 8px;white-space:pre-wrap;word-break:break-word;border-right:1px solid var(--ui-stroke-tertiary)}
+.hsw-diff-split-cell{padding:1px 8px;white-space:pre-wrap;word-break:break-word;border-inline-end:1px solid var(--ui-stroke-tertiary)}
 .hsw-diff-split-cell.is-empty{opacity:.45}
 .hsw-diff-split-meta{padding:2px 8px;background:var(--ui-bg-tertiary)}
 .hsw-cmp-wrap{display:flex;flex-direction:column;gap:8px;width:100%;min-width:0}
@@ -22430,7 +21173,7 @@ const CSS = `
 .hsw-fork-form{display:flex;align-items:center;gap:6px;flex:1 1 180px;min-width:0}
 .hsw-flame-wrap{display:flex;flex-direction:column;gap:6px;padding:10px;min-width:0;overflow:auto;height:100%}
 .hsw-flame-empty{padding:20px;text-align:center;font-size:12px}
-.hsw-flame-row{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);text-align:left;cursor:pointer;min-width:0}
+.hsw-flame-row{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);text-align:start;cursor:pointer;min-width:0}
 .hsw-flame-row.is-critical{border-color:color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,var(--ui-stroke-tertiary))}
 .hsw-flame-meta{display:flex;align-items:center;gap:6px;min-width:0}
 .hsw-flame-name{font-size:12px;font-weight:600;color:var(--ui-text-primary);flex:1 1 auto;min-width:0}
@@ -22456,10 +21199,10 @@ const CSS = `
 .hsw-search input{background:transparent;border:0;color:var(--ui-text-primary);font-size:.74rem;outline:none}
 .hsw-filter-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.55);color:var(--ui-text-secondary);font-size:.9rem;cursor:pointer;flex:none}
 .hsw-filter-btn:hover,.hsw-filter-btn.is-on{background:var(--ui-bg-tertiary);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
-.hsw-filter-dot{position:absolute;top:5px;right:5px;width:5px;height:5px;border-radius:50%;background:var(--ui-accent)}
+.hsw-filter-dot{position:absolute;top:5px;inset-inline-end:5px;width:5px;height:5px;border-radius:50%;background:var(--ui-accent)}
 .hsw-filter-bar{display:flex;flex-direction:column;gap:6px;padding:6px 14px 8px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.35)}
 .hsw-filter-group{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
-.hsw-filter-label{font-size:.64rem;text-transform:uppercase;letter-spacing:.05em;color:var(--ui-text-quaternary);margin-right:4px}
+.hsw-filter-label{font-size:.64rem;text-transform:uppercase;letter-spacing:.05em;color:var(--ui-text-quaternary);margin-inline-end:4px}
 .hsw-filter-pill{padding:2px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:var(--ui-bg-tertiary);color:var(--ui-text-secondary);font-size:.68rem;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease,opacity .12s ease}
 .hsw-filter-pill:hover:not(:disabled){background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-filter-pill.is-on{background:var(--ui-accent);border-color:var(--ui-accent);color:var(--ui-bg-base,#0b0b0c);font-weight:600}
@@ -22499,14 +21242,14 @@ const CSS = `
 .hsw-md-bold{font-weight:650;color:var(--ui-text-primary)}
 .hsw-md-code{font-family:var(--dt-font-mono,monospace);font-size:.69rem;padding:1px 5px;border-radius:4px;background:var(--ui-bg-quaternary);border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-primary)}
 .hsw-md-pre{margin:2px 0;padding:6px 8px;border-radius:6px;background:rgba(11,11,12,.55);border:1px solid var(--ui-stroke-tertiary);font-family:var(--dt-font-mono,monospace);font-size:.69rem;max-width:100%;overflow-x:auto;color:var(--ui-text-secondary)}
-.hsw-md-list{margin:2px 0;padding-left:16px;display:flex;flex-direction:column;gap:2px}
+.hsw-md-list{margin:2px 0;padding-inline-start:16px;display:flex;flex-direction:column;gap:2px}
 .hsw-md-mention{color:var(--ui-text-primary);font-weight:550}
 .hsw-md-seq{font-family:var(--dt-font-mono,monospace);font-size:.69rem;color:var(--ui-text-secondary)}
 
 .hsw-group-head{display:flex;align-items:center;gap:6px;padding:2px 2px 4px}
-.hsw-group-toggle{display:flex;align-items:center;gap:6px;width:100%;padding:4px 2px;border:0;background:transparent;cursor:pointer;text-align:left}
+.hsw-group-toggle{display:flex;align-items:center;gap:6px;width:100%;padding:4px 2px;border:0;background:transparent;cursor:pointer;text-align:start}
 .hsw-group-toggle:hover .hsw-section-label-inline{color:var(--ui-text-secondary)}
-.hsw-member-card{position:relative;display:flex;align-items:flex-start;gap:10px;width:100%;min-width:0;max-width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:left;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,border-color .1s ease}
+.hsw-member-card{position:relative;display:flex;align-items:flex-start;gap:10px;width:100%;min-width:0;max-width:100%;padding:9px 10px;border:1px solid transparent;border-radius:10px;background:transparent;text-align:start;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .1s ease,border-color .1s ease}
 .hsw-member-card:hover,.hsw-member-card.is-selected{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-tertiary)}
 .hsw-member-card.is-retired{opacity:.78}
 .hsw-member-body{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;overflow:visible}
@@ -22535,10 +21278,10 @@ const CSS = `
 .hsw-retire-btn:hover:not(:disabled){border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 45%,transparent);color:var(--ui-red,rgb(207,45,86));background:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 10%,transparent)}
 .hsw-retire-btn:disabled{opacity:.45;cursor:default}
 .hsw-lane-bar{display:flex;align-items:center;gap:8px;padding:4px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.22);flex:none}
-.hsw-lane-tab-cnt{margin-left:5px;font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-tertiary)}
+.hsw-lane-tab-cnt{margin-inline-start:5px;font-family:var(--dt-font-mono,monospace);font-size:.62rem;color:var(--ui-text-tertiary)}
 .hsw-lane-toggles{display:inline-flex;align-items:center;gap:4px}
 .hsw-drawer-tasks{display:flex;flex-direction:column;gap:5px;padding:5px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.2)}
-.hsw-drawer-tasks-toggle{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%;border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
+.hsw-drawer-tasks-toggle{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%;border:0;background:transparent;padding:0;cursor:pointer;text-align:start}
 .hsw-drawer-tasks-list{display:flex;flex-wrap:wrap;gap:5px}
 .hsw-task-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.66rem;color:var(--ui-text-secondary)}
 .hsw-drawer-claims{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 12px;border-bottom:1px solid var(--ui-stroke-tertiary);flex:none}
@@ -22556,12 +21299,12 @@ const CSS = `
 .hsw-lane-body{display:flex;min-height:0;flex:1;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;padding:10px 14px 48px}
 .hsw-lane-sentinel{height:1px;width:100%;flex:none;pointer-events:none}
 .hsw-lane-loading{padding:18px 12px;text-align:center;font-size:.73rem;color:var(--ui-text-tertiary)}
-.hsw-lane-footer{position:absolute;right:14px;bottom:10px;left:auto;z-index:8;display:flex;justify-content:flex-end;align-items:center;padding:0;border:0;background:transparent;pointer-events:none}
+.hsw-lane-footer{position:absolute;inset-inline-end:14px;bottom:10px;inset-inline-start:auto;z-index:8;display:flex;justify-content:flex-end;align-items:center;padding:0;border:0;background:transparent;pointer-events:none}
 .hsw-jump-latest{pointer-events:auto;height:26px;padding:0 11px;border:1px solid color-mix(in srgb,var(--ui-accent) 42%,var(--ui-stroke-secondary));border-radius:999px;background:color-mix(in srgb,var(--ui-bg-elevated) 92%,rgb(11,11,12));color:var(--ui-text-primary);font-size:.67rem;font-weight:600;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 4px 14px rgba(0,0,0,.42);transition:border-color .14s ease,color .14s ease,transform .14s ease}
 .hsw-jump-latest:hover{border-color:var(--ui-accent);color:var(--ui-accent);transform:translateY(-1px)}
-.hsw-commentary{display:flex;flex-direction:column;min-width:0;max-width:100%;border-left:2px solid var(--ui-stroke-tertiary);padding-left:8px;opacity:.78;transition:opacity .15s ease,border-color .15s ease}
-.hsw-commentary:hover,.hsw-commentary.is-open{opacity:1;border-left-color:var(--ui-stroke-secondary)}
-.hsw-commentary-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.7rem;text-align:left;cursor:pointer}
+.hsw-commentary{display:flex;flex-direction:column;min-width:0;max-width:100%;border-inline-start:2px solid var(--ui-stroke-tertiary);padding-inline-start:8px;opacity:.78;transition:opacity .15s ease,border-color .15s ease}
+.hsw-commentary:hover,.hsw-commentary.is-open{opacity:1;border-inline-start-color:var(--ui-stroke-secondary)}
+.hsw-commentary-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.7rem;text-align:start;cursor:pointer}
 .hsw-commentary-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-commentary-tag{flex:none;padding:0 5px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.45);font-size:.59rem;font-weight:600;color:var(--ui-text-tertiary);text-transform:uppercase;letter-spacing:.03em}
 .hsw-commentary-preview{flex:1 1 80px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-quaternary);font-size:.69rem}
@@ -22591,7 +21334,7 @@ const CSS = `
 .hsw-member-card.is-compact{padding:6px 8px;gap:7px}
 .hsw-esc-card{display:flex;flex-direction:column;gap:5px;min-width:0;max-width:100%;padding:5px 7px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.35)}
 .hsw-esc-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
-.hsw-esc-actions{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;flex:0 1 auto;margin-left:auto}
+.hsw-esc-actions{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;flex:0 1 auto;margin-inline-start:auto}
 .hsw-esc-btn{height:21px;padding:0 8px;border:1px solid var(--ui-stroke-secondary);border-radius:5px;background:var(--ui-bg-tertiary);color:var(--ui-text-primary);font-size:.65rem;font-weight:600;cursor:pointer}
 .hsw-esc-btn.is-approve:hover:not(:disabled){border-color:rgba(34,197,94,.6);color:rgb(74,222,128)}
 .hsw-esc-btn.is-dismiss:hover:not(:disabled){border-color:rgba(245,158,11,.6);color:rgb(251,191,36)}
@@ -22607,7 +21350,7 @@ const CSS = `
 .hsw-diff-line.is-meta{color:var(--ui-text-tertiary)}
 .hsw-attach-strip-wrap{display:flex;flex-direction:column;gap:6px;margin-top:6px;min-width:0;max-width:100%}
 .hsw-attach-strip{display:flex;align-items:stretch;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%}
-.hsw-attach-thumb{display:flex;flex-direction:column;width:112px;max-width:100%;flex:0 1 auto;padding:3px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.52);cursor:pointer;text-align:left;min-width:0}
+.hsw-attach-thumb{display:flex;flex-direction:column;width:112px;max-width:100%;flex:0 1 auto;padding:3px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:rgba(11,11,12,.52);cursor:pointer;text-align:start;min-width:0}
 .hsw-attach-thumb:hover{border-color:var(--ui-accent)}
 .hsw-attach-frame{width:100%;aspect-ratio:16/10;border-radius:4px;overflow:hidden;background:rgba(255,255,255,.04);display:flex;align-items:center;justify-content:center}
 .hsw-attach-img{width:100%;height:100%;object-fit:cover;display:block}
@@ -22634,10 +21377,10 @@ const CSS = `
 
 .hsw-elapsed{flex:none;font-family:var(--dt-font-mono,monospace);font-variant-numeric:tabular-nums;font-size:.66rem;color:var(--ui-text-tertiary)}
 .hsw-act-elapsed{opacity:.9}
-.hsw-thinking-block{display:flex;flex-direction:column;min-width:0;max-width:100%;border-left:2px solid var(--ui-stroke-secondary);padding-left:8px;opacity:.67;transition:opacity .15s ease,border-color .15s ease}
+.hsw-thinking-block{display:flex;flex-direction:column;min-width:0;max-width:100%;border-inline-start:2px solid var(--ui-stroke-secondary);padding-inline-start:8px;opacity:.67;transition:opacity .15s ease,border-color .15s ease}
 .hsw-thinking-block:hover,.hsw-thinking-block.is-open,.hsw-thinking-block.is-streaming{opacity:1}
-.hsw-thinking-block.is-streaming{border-left-color:var(--ui-accent)}
-.hsw-thinking-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;width:100%;min-width:0;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
+.hsw-thinking-block.is-streaming{border-inline-start-color:var(--ui-accent)}
+.hsw-thinking-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;width:100%;min-width:0;padding:3px 4px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:start;cursor:pointer}
 .hsw-thinking-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-thinking-ico{font-size:.7rem;color:var(--ui-accent);flex:none}
 .hsw-thinking-title{font-weight:600;flex:0 1 auto;min-width:0}
@@ -22650,7 +21393,7 @@ const CSS = `
 .hsw-tool-card{display:flex;flex-direction:column;min-width:0;max-width:100%;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:rgba(11,11,12,.42);overflow:hidden;content-visibility:auto;contain-intrinsic-size:auto 32px;transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
 .hsw-tool-card.is-running{border-color:color-mix(in srgb,var(--ui-accent) 45%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--ui-accent) 5%,rgba(11,11,12,.55))}
 .hsw-tool-card.is-err{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 40%,var(--ui-stroke-tertiary))}
-.hsw-tool-card-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:5px 8px;border:0;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:left;cursor:pointer}
+.hsw-tool-card-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:5px 8px;border:0;background:transparent;color:var(--ui-text-secondary);font-size:.71rem;text-align:start;cursor:pointer}
 .hsw-tool-card-head:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-tool-spin{flex:none;color:var(--ui-accent)}
 .hsw-tool-status{flex:none;font-size:.68rem;font-weight:700}
@@ -22672,7 +21415,7 @@ const CSS = `
 .hsw-tool-pre.is-err{border-color:color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 35%,var(--ui-stroke-tertiary))}
 
 .hsw-turn-sys{display:flex;flex-direction:column;gap:4px}
-.hsw-turn-sys-head{display:flex;align-items:center;gap:6px;width:100%;padding:3px 6px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.69rem;text-align:left;cursor:pointer}
+.hsw-turn-sys-head{display:flex;align-items:center;gap:6px;width:100%;padding:3px 6px;border:0;border-radius:6px;background:transparent;color:var(--ui-text-tertiary);font-size:.69rem;text-align:start;cursor:pointer}
 .hsw-turn-sys-head:hover{background:var(--ui-row-hover-background)}
 .hsw-turn-user{display:flex;flex-direction:column;gap:4px;padding:7px 10px;border-radius:9px;background:color-mix(in srgb,var(--ui-accent) 9%,var(--ui-bg-tertiary));border:1px solid color-mix(in srgb,var(--ui-accent) 24%,var(--ui-stroke-tertiary));transition:opacity .18s cubic-bezier(.22,1,.36,1),transform .18s cubic-bezier(.22,1,.36,1)}
 .hsw-turn-user-meta{display:flex;align-items:center;gap:6px;font-size:.65rem}
@@ -22686,12 +21429,12 @@ const CSS = `
 .hsw-copy-fallback{border:0;background:transparent;color:var(--ui-text-tertiary);font-size:.68rem;cursor:pointer;padding:0 4px;border-radius:4px}
 .hsw-copy-fallback:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-dither-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ui-accent);animation:hsw-pulse 1.2s ease-in-out infinite;vertical-align:middle}
-.hsw-dither-dot.is-inline{margin-left:5px}
+.hsw-dither-dot.is-inline{margin-inline-start:5px}
 
 .hsw-item-caret{flex:none;opacity:.5}
 .hsw-deliv-list{display:flex;flex-direction:column;gap:4px}
 .hsw-deliv-row{display:flex;flex-direction:column;gap:4px}
-.hsw-ws-files-link{margin-left:auto}
+.hsw-ws-files-link{margin-inline-start:auto}
 
 .hsw-freeze-badge{padding:1px 6px;border-radius:4px;background:var(--ui-yellow,#d9a441);color:#0b0b0c;font-size:.6rem;font-weight:700;text-transform:uppercase}
 
@@ -22705,7 +21448,7 @@ const CSS = `
 .hsw-scrub-btn:disabled{opacity:.35;cursor:default}
 .hsw-scrub-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 
-.hsw-scrubber-track{position:relative;flex:1;min-width:0;height:20px;display:flex;align-items:center;cursor:pointer;touch-action:none;overflow:hidden}
+.hsw-scrubber-track{position:relative;flex:1;min-width:0;height:20px;display:flex;align-items:center;cursor:pointer;touch-action:none;overflow:hidden;direction:ltr}
 .hsw-scrubber-track.is-disabled{opacity:.45;cursor:default}
 .hsw-scrubber-track:focus-visible{outline:2px solid var(--ui-accent);border-radius:4px}
 .hsw-scrubber-rail{width:100%;height:3px;border-radius:999px;background:var(--ui-bg-quaternary)}
@@ -22722,7 +21465,7 @@ const CSS = `
 
 .hsw-graph-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;overflow:visible}
 .hsw-graph-stats{font-size:.68rem;color:var(--ui-text-tertiary)}
-.hsw-graph-controls{display:inline-flex;align-items:center;gap:6px;margin-left:auto}
+.hsw-graph-controls{display:inline-flex;align-items:center;gap:6px;margin-inline-start:auto}
 .hsw-seg{display:inline-flex;align-items:center;padding:2px;border-radius:7px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary)}
 .hsw-seg-btn{height:20px;padding:0 9px;border:0;border-radius:5px;background:transparent;color:var(--ui-text-tertiary);font-size:.66rem;font-weight:550;cursor:pointer;transition:color .12s ease,background-color .12s ease,opacity .12s ease}
 .hsw-seg-btn:hover:not(:disabled){color:var(--ui-text-secondary)}
@@ -22756,7 +21499,7 @@ const CSS = `
 .hsw-hex-fo{overflow:visible}
 
 .hsw-hive-compact{justify-content:flex-start;align-items:stretch;gap:7px;overflow-y:auto;overscroll-behavior:contain;padding:22px 1px 4px}
-.hsw-hive-hero{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-secondary);color:var(--ui-text-primary);text-align:left;cursor:pointer;flex:none}
+.hsw-hive-hero{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-secondary);color:var(--ui-text-primary);text-align:start;cursor:pointer;flex:none}
 .hsw-hive-hero:hover:not(:disabled){background:var(--ui-row-hover-background)}
 .hsw-hive-hero:disabled{cursor:default}
 .hsw-hive-hero.is-done{border-color:color-mix(in srgb,var(--ui-green) 55%,var(--ui-stroke-secondary))}
@@ -22776,11 +21519,11 @@ const CSS = `
 .hsw-hive-cell.is-sent{border-color:var(--ui-blue,var(--ui-accent))}
 .hsw-hive-cell.is-selected{background:color-mix(in srgb,var(--ui-bg-tertiary) 92%,var(--ui-bg-elevated));border-width:1.5px}
 .hsw-hive-cell.is-dimmed{opacity:.42}
-.hsw-hive-cell-head{display:flex;align-items:flex-start;justify-content:space-between;gap:5px;border:0;background:transparent;padding:0;color:inherit;text-align:left;cursor:pointer;width:100%}
+.hsw-hive-cell-head{display:flex;align-items:flex-start;justify-content:space-between;gap:5px;border:0;background:transparent;padding:0;color:inherit;text-align:start;cursor:pointer;width:100%}
 .hsw-hive-cell-title{font-size:10.5px;line-height:1.22;font-weight:650;color:var(--ui-text-primary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .hsw-hive-cell-count{font-size:10px;font-family:var(--dt-font-mono,monospace);color:var(--ui-text-tertiary);flex:none}
 .hsw-hive-cell-members{display:flex;flex-wrap:wrap;gap:4px}
-.hsw-hive-cell-member{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 6px 2px 3px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:rgba(11,11,12,.45);color:var(--ui-text-secondary);font-size:10px;cursor:pointer}
+.hsw-hive-cell-member{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding-block:2px;padding-inline:3px 6px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:rgba(11,11,12,.45);color:var(--ui-text-secondary);font-size:10px;cursor:pointer}
 .hsw-hive-cell-member:hover:not(:disabled){background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary)}
 .hsw-hive-cell-member:disabled{cursor:default}
 .hsw-hive-cell-member.is-retired{opacity:.45}
@@ -22798,13 +21541,13 @@ const CSS = `
 .hsw-mflow-lanes{display:flex;flex-direction:column;gap:6px}
 .hsw-mflow-lane{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:9px;background:rgba(11,11,12,.38)}
 .hsw-mflow-lane.is-selected{border-color:var(--ui-accent);background:var(--ui-bg-secondary)}
-.hsw-mflow-lane-head{border:0;background:transparent;padding:0;text-align:left;font-size:.68rem;font-weight:650;color:var(--ui-text-secondary);cursor:pointer}
+.hsw-mflow-lane-head{border:0;background:transparent;padding:0;text-align:start;font-size:.68rem;font-weight:650;color:var(--ui-text-secondary);cursor:pointer}
 .hsw-mflow-lane-head:hover{color:var(--ui-text-primary)}
 .hsw-mflow-lane-nodes{display:flex;flex-wrap:wrap;gap:5px}
-.hsw-mflow-pill{width:auto;height:auto;min-height:30px;padding:2px 8px 2px 5px;font-size:10px}
+.hsw-mflow-pill{width:auto;height:auto;min-height:30px;padding-block:2px;padding-inline:5px 8px;font-size:10px}
 .hsw-mflow-cnt{font-size:.6rem}
 
-.hsw-graph-inspector{position:absolute;left:8px;bottom:8px;z-index:20;pointer-events:none;display:flex;flex-direction:column;gap:3px;max-width:calc(100% - 16px);padding:6px 9px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:color-mix(in srgb,var(--ui-bg-elevated) 94%,#0b0b0c);box-shadow:0 8px 22px rgba(0,0,0,.48)}
+.hsw-graph-inspector{position:absolute;inset-inline-start:8px;bottom:8px;z-index:20;pointer-events:none;display:flex;flex-direction:column;gap:3px;max-width:calc(100% - 16px);padding:6px 9px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:color-mix(in srgb,var(--ui-bg-elevated) 94%,#0b0b0c);box-shadow:0 8px 22px rgba(0,0,0,.48)}
 .hsw-graph-inspector.is-above-callout{bottom:38px}
 .hsw-inspector-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.68rem}
 .hsw-inspector-name{font-weight:650;color:var(--ui-text-primary)}
@@ -22826,12 +21569,12 @@ const CSS = `
 .hsw-hex-member.is-working .hsw-hex-mname{color:var(--ui-text-primary);font-weight:600}
 .hsw-hex-member.is-hot{background:color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 18%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--ui-blue,var(--ui-accent)) 60%,transparent)}
 .hsw-hex-av-wrap{position:relative;display:inline-flex}
-.hsw-hex-dot{position:absolute;top:-2px;right:-3px;width:6px;height:6px;border-radius:50%;border:1px solid var(--ui-bg-elevated);background:var(--ui-text-quaternary);box-sizing:border-box}
+.hsw-hex-dot{position:absolute;top:-2px;inset-inline-end:-3px;width:6px;height:6px;border-radius:50%;border:1px solid var(--ui-bg-elevated);background:var(--ui-text-quaternary);box-sizing:border-box}
 .hsw-hex-dot.is-working{background:var(--ui-green);animation:hsw-pulse 2s ease-in-out infinite}
 .hsw-hex-dot.is-parked{border-width:1.5px;border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,var(--ui-text-quaternary));background:var(--ui-bg-elevated)}
 .hsw-hex-dot.is-wait{background:var(--ui-yellow,#d9a441)}
 .hsw-hex-dot.is-retired{background:var(--ui-text-quaternary)}
-.hsw-hex-wake{position:absolute;bottom:-3px;right:-5px;padding:0 3px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:7px;line-height:1.25;font-family:var(--dt-font-mono,monospace);color:var(--ui-text-secondary)}
+.hsw-hex-wake{position:absolute;bottom:-3px;inset-inline-end:-5px;padding:0 3px;border-radius:999px;background:var(--ui-bg-tertiary);border:1px solid var(--ui-stroke-tertiary);font-size:7px;line-height:1.25;font-family:var(--dt-font-mono,monospace);color:var(--ui-text-secondary)}
 .hsw-hex-mname{font-size:8.2px;line-height:1.1;max-width:46px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary)}
 .hsw-hex-more{padding:1px 5px;border-radius:999px;background:var(--ui-bg-tertiary);font-size:8.5px;color:var(--ui-text-tertiary)}
 
@@ -22873,7 +21616,7 @@ const CSS = `
 .hsw-edge-badge.is-hot .hsw-edge-badge-bg{stroke:var(--ui-blue,var(--ui-accent))}
 .hsw-edge-badge-txt{fill:var(--ui-text-secondary);font-size:8px;font-family:var(--dt-font-mono,monospace);font-weight:600}
 
-.hsw-event-callout{display:flex;align-items:center;gap:7px;width:100%;height:26px;padding:0 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.66rem;text-align:left;cursor:pointer;flex:none;margin-top:4px}
+.hsw-event-callout{display:flex;align-items:center;gap:7px;width:100%;height:26px;padding:0 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:var(--ui-bg-secondary);color:var(--ui-text-secondary);font-size:.66rem;text-align:start;cursor:pointer;flex:none;margin-top:4px}
 .hsw-event-callout:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-event-callout.is-empty{cursor:default;color:var(--ui-text-quaternary)}
 .hsw-callout-seq{color:var(--ui-text-tertiary);flex:none}
@@ -22888,7 +21631,7 @@ const CSS = `
 .hsw-graph-cluster-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:5px 9px;border:1px solid color-mix(in srgb,var(--ui-accent) 40%,var(--ui-stroke-tertiary));border-radius:8px;background:var(--ui-bg-secondary);flex:none}
 .hsw-cluster-bar-title{font-size:.71rem;font-weight:650;color:var(--ui-text-primary)}
 .hsw-cluster-bar-members{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px}
-.hsw-cluster-bar-btn{margin-left:auto;border:0;background:transparent;color:var(--ui-accent);font-size:.67rem;font-weight:600;cursor:pointer;padding:0}
+.hsw-cluster-bar-btn{margin-inline-start:auto;border:0;background:transparent;color:var(--ui-accent);font-size:.67rem;font-weight:600;cursor:pointer;padding:0}
 .hsw-cluster-bar-btn:hover{text-decoration:underline}
 .hsw-cluster-bar-close{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border:0;border-radius:4px;background:transparent;color:var(--ui-text-tertiary);font-size:.66rem;cursor:pointer}
 .hsw-cluster-bar-close:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
@@ -22901,11 +21644,11 @@ const CSS = `
 .hsw-leg-dash{display:inline-block;width:14px;height:0;border-top:2px dashed var(--ui-yellow,#d9a441)}
 
 .hsw-foot{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;min-height:24px;padding:4px 14px;border-radius:0 0 11px 11px;border-top:1px solid var(--ui-stroke-tertiary);font-size:.64rem;color:var(--ui-text-quaternary);background:rgba(11,11,12,.35);overflow:visible}
-.hsw-foot-right{margin-left:auto}
+.hsw-foot-right{margin-inline-start:auto}
 .hsw-stat-wrap,.hsw-absorb{position:relative;display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;border-radius:4px;padding:0 2px;z-index:2;overflow:visible}
 .hsw-pill.hsw-absorb{padding:0 .35rem;border-radius:999px}
 .hsw-chip.hsw-absorb{padding:1px 6px;border-radius:4px}
-.hsw-hex-wake.hsw-absorb{position:absolute;bottom:-3px;right:-5px;padding:0 3px;border-radius:999px}
+.hsw-hex-wake.hsw-absorb{position:absolute;bottom:-3px;inset-inline-end:-5px;padding:0 3px;border-radius:999px}
 .hsw-stat-wrap.is-zero{opacity:.65}
 .hsw-absorb.is-impact-a,.hsw-absorb.is-impact-b{z-index:12}
 .hsw-stat-val,.hsw-absorb-val{display:inline-block;transform-origin:center center;border-radius:4px;padding:0 3px;margin:0 -3px;transition:color .18s ease,text-shadow .18s ease}
@@ -22979,8 +21722,8 @@ const CSS = `
   .hsw-ws-title{flex:1 1 110px;min-width:0}
   .hsw-ws-top>.hsw-spacer{display:none}
   .hsw-ws-tele{font-size:.64rem}
-  .hsw-prog-wrap{margin-left:auto;gap:6px}
-  .hsw-ws-members,.hsw-ws-whisper,.hsw-ws-desc{padding-left:0}
+  .hsw-prog-wrap{margin-inline-start:auto;gap:6px}
+  .hsw-ws-members,.hsw-ws-whisper,.hsw-ws-desc{padding-inline-start:0}
   .hsw-team-card{align-items:flex-start;gap:8px;padding:9px 10px}
   .hsw-team-top{flex-wrap:wrap;row-gap:3px}
   .hsw-team-top>.hsw-spacer{display:none}
@@ -23023,7 +21766,7 @@ const CSS = `
 .hsw-tl-list{display:flex;flex-direction:column;gap:6px}
 .hsw-tl-row{display:flex;align-items:center;gap:10px;min-width:0;padding:4px 6px;border-radius:7px;border:1px solid var(--ui-stroke-tertiary);background:rgba(11,11,12,.34)}
 .hsw-tl-row.is-dimmed{opacity:.36}
-.hsw-tl-actor{display:flex;align-items:center;gap:7px;flex:0 0 132px;min-width:0;border:0;background:transparent;padding:0;text-align:left;cursor:pointer;color:var(--ui-text-primary)}
+.hsw-tl-actor{display:flex;align-items:center;gap:7px;flex:0 0 132px;min-width:0;border:0;background:transparent;padding:0;text-align:start;cursor:pointer;color:var(--ui-text-primary)}
 .hsw-tl-actor:disabled{cursor:default}
 .hsw-tl-actor-meta{display:flex;flex-direction:column;min-width:0;gap:1px}
 .hsw-tl-name{font-size:.69rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -23045,7 +21788,7 @@ const CSS = `
 .hsw-palette-input-wrap{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--ui-stroke-tertiary)}
 .hsw-palette-input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--ui-text-primary);font:inherit;font-size:.82rem}
 .hsw-palette-list{display:flex;flex-direction:column;gap:2px;padding:6px;overflow-y:auto;overscroll-behavior:contain;max-height:300px}
-.hsw-palette-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border:0;border-radius:7px;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:.75rem;text-align:left;cursor:pointer}
+.hsw-palette-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border:0;border-radius:7px;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:.75rem;text-align:start;cursor:pointer}
 .hsw-palette-item.is-active,.hsw-palette-item:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-palette-sec{font-size:.63rem;text-transform:uppercase;letter-spacing:.04em;color:var(--ui-text-tertiary);min-width:64px;flex:none}
 .hsw-palette-lbl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550}
@@ -23060,7 +21803,7 @@ const CSS = `
 }
 
 @container hsw-panel (max-width: 540px){
-  .hsw-head{padding:6px 8px 2px 10px;gap:6px}
+  .hsw-head{padding-block:6px 2px;padding-inline:10px 8px;gap:6px}
   .hsw-tabs{gap:10px;padding:0 10px}
   .hsw-breadcrumbs{padding:3px 10px}
   .hsw-rows{padding:22px 10px 10px;gap:8px}
@@ -23068,8 +21811,8 @@ const CSS = `
   .hsw-ws-filter-bar{padding:4px 10px 6px}
   .hsw-feed-body{padding:8px 10px 10px}
   .hsw-needs-you{flex-wrap:wrap;gap:8px;padding:8px 10px}
-  .hsw-needs-you .hsw-link-btn{margin-left:auto}
-  .hsw-ws-members,.hsw-ws-whisper,.hsw-ws-desc{padding-left:0}
+  .hsw-needs-you .hsw-link-btn{margin-inline-start:auto}
+  .hsw-ws-members,.hsw-ws-whisper,.hsw-ws-desc{padding-inline-start:0}
   .hsw-handoff-txt{max-width:200px}
   .hsw-board-card{gap:8px;padding:7px 8px}
   .hsw-graph{padding:6px 8px 6px}
@@ -23077,7 +21820,7 @@ const CSS = `
   .hsw-event-callout{height:auto;min-height:26px;padding:4px 8px}
   .hsw-callout-text{white-space:normal;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical}
   .hsw-foot{padding:5px 10px;gap:4px 6px;min-height:24px}
-  .hsw-foot-right{margin-left:0}
+  .hsw-foot-right{margin-inline-start:0}
 }
 
 @container hsw-panel (max-width: 380px){
@@ -23093,18 +21836,18 @@ const CSS = `
 @container hsw-panel (max-width: 460px){
   .hsw-graph-scrubber{flex-wrap:wrap;gap:5px 8px}
   .hsw-scrub-btns{order:0}
-  .hsw-live-btn{order:1;margin-left:auto}
+  .hsw-live-btn{order:1;margin-inline-start:auto}
   .hsw-scrubber-track{order:2;flex:1 1 100%;width:100%}
   .hsw-graph-bar{gap:5px 8px}
-  .hsw-graph-controls{margin-left:0;flex-wrap:wrap;width:100%;justify-content:space-between}
+  .hsw-graph-controls{margin-inline-start:0;flex-wrap:wrap;width:100%;justify-content:space-between}
   .hsw-event-callout{flex-wrap:wrap;height:auto;min-height:26px;padding:5px 8px;gap:4px 6px}
   .hsw-callout-text{flex:1 1 100%;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
   .hsw-graph-inspector.is-above-callout{bottom:48px}
 }
 
 @container hsw-panel (max-width: 340px){
-  .hsw-head{gap:4px;padding:5px 6px 2px 8px}
-  .hsw-live-badge{margin-right:0}
+  .hsw-head{gap:4px;padding-block:5px 2px;padding-inline:8px 6px}
+  .hsw-live-badge{margin-inline-end:0}
   .hsw-tabs{flex-wrap:wrap;gap:0 8px;padding:0 10px}
   .hsw-tab{height:26px;font-size:.7rem}
   .hsw-hive-compact-grid{grid-template-columns:minmax(0,1fr)}
@@ -23115,9 +21858,9 @@ const CSS = `
   .hsw-drawer-head>.hsw-back-btn{order:0}
   .hsw-drawer-head>.hsw-avatar{order:1}
   .hsw-drawer-ident{order:2;flex:1 1 130px;min-width:0}
-  .hsw-drawer-actions{order:3;margin-left:auto}
+  .hsw-drawer-actions{order:3;margin-inline-start:auto}
   .hsw-drawer-head>.hsw-spacer{display:none}
-  .hsw-drawer-meta{order:4;flex:1 1 100%;padding-left:0;justify-content:flex-start}
+  .hsw-drawer-meta{order:4;flex:1 1 100%;padding-inline-start:0;justify-content:flex-start}
 }
 
 @container hsw-drawer (max-width: 680px){
@@ -23138,7 +21881,7 @@ const CSS = `
   .hsw-team-grid.is-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;overflow:visible}
 .hsw-team-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;overflow:visible}
   .hsw-members-split{flex-direction:row;overflow:hidden}
-  .hsw-members-split>.hsw-members-master{flex:0 0 clamp(290px,36%,380px);border-right:1px solid var(--ui-stroke-tertiary);min-width:0;min-height:0;overflow:hidden}
+  .hsw-members-split>.hsw-members-master{flex:0 0 clamp(290px,36%,380px);border-inline-end:1px solid var(--ui-stroke-tertiary);min-width:0;min-height:0;overflow:hidden}
   .hsw-members-split>.hsw-members-detail{display:flex;flex:1;min-width:0;min-height:0;overflow:hidden}
 }
 
@@ -23215,6 +21958,9 @@ const CSS = `
 .hsw-recover-btn{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid rgba(245,158,11,.55);background:rgba(245,158,11,.2);color:rgb(254,243,199);font-size:.64rem;font-weight:600;cursor:pointer}
 .hsw-recover-btn:hover{background:rgba(245,158,11,.34)}
 @media (prefers-reduced-motion: reduce){ .hsw-prog-fill{transition:none} .hsw-band,.hsw-ws-card,.hsw-ws-chip,.hsw-team-card,.hsw-member-card,.hsw-tab,.hsw-stat-wrap,.hsw-absorb-val,.hsw-thinking-block,.hsw-board-card,.hsw-handoff-chip,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user,.hsw-standby-veil,.hsw-avatar.is-inspectable,.hsw-jump-latest{transition:none;transform:none} .hsw-dot-pulse,.hsw-hex-dot.is-working,.hsw-ws-chip-dot.is-working,.hsw-eq-bar,.hsw-stat-delta,.hsw-absorb-chip,.hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val,.hsw-think-shimmer,.hsw-dither-dot,.hsw-hex-link.is-pulse,.hsw-edge.is-hot,.hsw-hex-pulse-ring,.hsw-av-bubble-dots>span{animation:none!important} }
+
+/* RTL bidi-isolation: keep diffs, file paths, terminal commands, code & SHA/seq chips crisp LTR */
+.hsw-diff-wrap,.hsw-diff-block,.hsw-diff-split,.hsw-file-chip,.hsw-file-name,.hsw-file-thumb-name,.hsw-lock-pill>.hsw-mono,.hsw-tool-pre,.hsw-tool-preview,.hsw-attach-pre:not(.is-note),.hsw-md-code,.hsw-md-pre,.hsw-md-seq,.hsw-callout-seq,.hsw-wt-pill,.hsw-approval-tool,.hsw-audit-pill{direction:ltr;unicode-bidi:isolate}
 `
 
 const STYLE_ID = 'hermes-swarm-surface'

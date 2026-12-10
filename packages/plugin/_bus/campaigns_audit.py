@@ -1,0 +1,647 @@
+"""Swarm bus submodule: campaigns_audit."""
+from __future__ import annotations
+
+import hashlib, json, os, sqlite3, uuid
+from typing import Any
+
+from ._ref import bus_ref as _b
+
+def _budget_snapshot(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str, max_members_override: int | None = None) -> dict[str, Any]:
+    root, scope = _b.scope_get(conn, root_swarm_id), _b.scope_get(conn, scope_id)
+    tree_live = int(conn.execute("SELECT COUNT(*) AS n FROM roster r JOIN scopes s ON r.scope_id=s.scope_id WHERE s.root_swarm_id=? AND r.state NOT IN ('retired', 'dormant')", (root_swarm_id,)).fetchone()["n"])
+    scope_live = int(conn.execute("SELECT COUNT(*) AS n FROM roster WHERE scope_id=? AND state NOT IN ('retired', 'dormant')", (scope_id,)).fetchone()["n"])
+    pending = int(conn.execute("SELECT COUNT(*) AS n FROM steps WHERE scope_id=? AND status='pending'", (scope_id,)).fetchone()["n"])
+    is_tier_c = bool(root and (str(root.get("tier") or "").upper() == "C"
+                               or conn.execute("SELECT 1 FROM scopes WHERE root_swarm_id=? AND parent_scope_id IS NOT NULL LIMIT 1", (root_swarm_id,)).fetchone()))
+    if max_members_override is not None:
+        ov = int(max_members_override)
+        default_cap = 0 if ov <= 0 else max(4, ov)
+    elif _b._TREE_CAP_CONFIGURED:
+        default_cap = _b.TREE_CAP
+    elif _b.SWARM_MAX_MEMBERS <= 0:
+        default_cap = 0
+    else:
+        default_cap = max(_b.SWARM_MAX_MEMBERS, 32) if (is_tier_c and _b.SWARM_MAX_MEMBERS >= 8) else _b.SWARM_MAX_MEMBERS
+    tree_cap = int(root["max_members"] or 0) if (root and int(root["max_members"] or 0) > 0) else default_cap
+    scope_cap = int(scope["max_members"] or 0) if (scope and int(scope["max_members"] or 0) > 0) else tree_cap
+    ok = (tree_cap <= 0 or tree_live < tree_cap) and (scope_cap <= 0 or scope_live < scope_cap)
+    free = 999999 if tree_cap <= 0 else max(0, tree_cap - tree_live)
+    return {
+        "ok": ok, "allowed": ok, "root_swarm_id": root_swarm_id, "scope_id": scope_id,
+        "tree_live": tree_live, "tree_cap": tree_cap,
+        "scope_live": scope_live, "scope_cap": scope_cap, "pending": pending,
+        "free": free, "unlimited": tree_cap <= 0,
+        "children_max": _b.CHILDREN_MAX, "spawn_depth": _b.DEPTH_LIMIT,
+    }
+
+def budget_check(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str) -> dict[str, Any]:
+    """Atomic tree-wide and scope-local live member cap check under BEGIN IMMEDIATE."""
+    return _b._run_immediate(conn, lambda: _budget_snapshot(conn, root_swarm_id, scope_id))
+
+def worktree_register(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    wt_path: str,
+    *,
+    step_id: int | None = None,
+    lane_key: str = "",
+    branch_name: str = "",
+    base_sha: str = "",
+    status: str = "active",
+) -> dict[str, Any]:
+    """Register or update a worktree lifecycle row in the worktrees tracking table."""
+    if not (scope_id and wt_path):
+        raise ValueError("scope_id and wt_path are required")
+    def _op() -> dict[str, Any]:
+        now = _b._now()
+        cur = conn.execute(
+            "INSERT INTO worktrees(scope_id, step_id, lane_key, wt_path, branch_name, base_sha, status, created_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (scope_id, int(step_id) if step_id else None, str(lane_key or "")[:128], str(wt_path), str(branch_name or "")[:200], str(base_sha or "")[:128], str(status or "active")[:32], now),
+        )
+        row = conn.execute("SELECT * FROM worktrees WHERE id=?", (int(cur.lastrowid or 0),)).fetchone()
+        return dict(row) if row else {}
+    return _b._run_immediate(conn, _op)
+
+def worktree_mark_cleaned(conn: sqlite3.Connection, scope_id: str, wt_path: str = "", *, wt_id: int = 0, status: str = "cleaned") -> int:
+    """Mark tracked worktree row(s) as cleaned/removed."""
+    if not scope_id:
+        return 0
+    def _op() -> int:
+        now = _b._now()
+        if wt_id > 0:
+            return int(conn.execute("UPDATE worktrees SET status=?, cleaned_ts=? WHERE scope_id=? AND id=?", (status, now, scope_id, int(wt_id))).rowcount or 0)
+        if wt_path:
+            return int(conn.execute("UPDATE worktrees SET status=?, cleaned_ts=? WHERE scope_id=? AND wt_path=?", (status, now, scope_id, str(wt_path))).rowcount or 0)
+        return int(conn.execute("UPDATE worktrees SET status=?, cleaned_ts=? WHERE scope_id=? AND cleaned_ts IS NULL", (status, now, scope_id)).rowcount or 0)
+    return int(_b._run_immediate(conn, _op))
+
+def worktree_list(conn: sqlite3.Connection, scope_id: str, *, status: str = "") -> list[dict[str, Any]]:
+    """List worktree tracking rows for scope_id."""
+    if not scope_id:
+        return []
+    if status:
+        rows = conn.execute("SELECT * FROM worktrees WHERE scope_id=? AND status=? ORDER BY id ASC", (scope_id, status)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM worktrees WHERE scope_id=? ORDER BY id ASC", (scope_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+def _format_campaign(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(r)
+    d["target_metric"] = _b._parse_meta(d.get("target_metric_json"))
+    inv = _b._decode_json_val(d.get("invariants_json"))
+    d["invariants"] = inv if isinstance(inv, list) else []
+    return d
+
+def _format_epoch(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(r)
+    fc = _b._decode_json_val(d.get("files_changed_json"))
+    ls = _b._decode_json_val(d.get("lessons_json"))
+    d["files_changed"] = fc if isinstance(fc, list) else []
+    d["lessons"] = ls if isinstance(ls, list) else []
+    return d
+
+def _format_backlog_item(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(r)
+    fh = _b._decode_json_val(d.get("files_hint_json"))
+    d["files_hint"] = fh if isinstance(fh, list) else []
+    d["meta"] = _b._parse_meta(d.get("meta_json"))
+    return d
+
+def campaign_open(
+    conn: sqlite3.Connection,
+    *,
+    campaign_id: str = "",
+    scope_id: str = "",
+    root_swarm_id: str = "",
+    owner_session: str = "",
+    goal: str = "",
+    mode: str = "bounded",
+    target_metric: Any = None,
+    max_epochs: int = 10,
+    max_wall_seconds: float = 0.0,
+    max_cost_usd: float = 0.0,
+    base_branch: str = "",
+    campaign_branch: str = "",
+    invariants: list[str] | None = None,
+) -> dict[str, Any]:
+    cid = (campaign_id or f"camp-{uuid.uuid4().hex[:10]}").strip()[:96]
+    eff_mode = str(mode or "bounded").strip().lower()
+    if eff_mode not in ("bounded", "metric", "overnight"):
+        eff_mode = "bounded"
+    clean_goal = str(goal or "").strip()
+    inv_list = [str(x).strip() for x in (invariants or []) if str(x or "").strip()]
+    sig = hashlib.sha256(f"{cid}|{clean_goal}|{'|'.join(inv_list)}".encode("utf-8")).hexdigest()[:16]
+    tm_json = _b._to_json(target_metric if isinstance(target_metric, dict) else ({"expr": str(target_metric)} if target_metric else {}), "{}")
+    c_branch = (campaign_branch or f"swarm/{cid}").strip()[:128]
+    now = _b._now()
+
+    def _op() -> dict[str, Any]:
+        conn.execute(
+            "INSERT INTO campaigns(campaign_id, scope_id, root_swarm_id, owner_session, goal, mode, target_metric_json,"
+            " max_epochs, max_wall_seconds, max_cost_usd, base_branch, campaign_branch, state, invariants_json,"
+            " signature_hash, current_epoch, total_cost_usd, created_ts, updated_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, 0.0, ?, ?)"
+            " ON CONFLICT(campaign_id) DO UPDATE SET updated_ts=excluded.updated_ts",
+            (cid, str(scope_id or ""), str(root_swarm_id or scope_id or ""), str(owner_session or ""), clean_goal, eff_mode,
+             tm_json, max(1, int(max_epochs or 10)), max(0.0, float(max_wall_seconds or 0.0)), max(0.0, float(max_cost_usd or 0.0)),
+             str(base_branch or ""), c_branch, json.dumps(inv_list, ensure_ascii=False), sig, now, now),
+        )
+        row = conn.execute("SELECT * FROM campaigns WHERE campaign_id=?", (cid,)).fetchone()
+        assert row is not None
+        out = _format_campaign(row)
+        out["ok"] = True
+        return out
+
+    return _b._run_immediate(conn, _op)
+
+def campaign_get(conn: sqlite3.Connection, campaign_id: str) -> dict[str, Any] | None:
+    if not campaign_id:
+        return None
+    row = conn.execute("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
+    return _format_campaign(row) if row is not None else None
+
+def campaign_for_scope(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
+    if not scope_id:
+        return None
+    row = conn.execute(
+        "SELECT * FROM campaigns WHERE scope_id=? OR root_swarm_id=? ORDER BY updated_ts DESC, created_ts DESC LIMIT 1",
+        (scope_id, scope_id),
+    ).fetchone()
+    return _format_campaign(row) if row is not None else None
+
+def campaign_pending_summary(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
+    """Return {campaign_id, current_epoch, pending_backlog_count, next_action} for scope_id."""
+    camp = campaign_for_scope(conn, scope_id)
+    if camp is None:
+        return {"campaign_id": "", "current_epoch": 0, "pending_backlog_count": 0, "next_action": ""}
+    cid = str(camp["campaign_id"])
+    cur_ep = int(camp.get("current_epoch") or 0)
+    max_ep = int(camp.get("max_epochs") or 0)
+    cnt_row = conn.execute(
+        "SELECT COUNT(*) AS n FROM backlog_items WHERE campaign_id=? AND status='pending'",
+        (cid,),
+    ).fetchone()
+    pending_cnt = int(cnt_row["n"] or 0) if cnt_row is not None else 0
+    can_advance = str(camp.get("state") or "") == "active" and (max_ep <= 0 or cur_ep < max_ep)
+    next_act = "hive_scope(action='campaign_next_epoch')" if (pending_cnt > 0 and can_advance) else ""
+    return {
+        "campaign_id": cid,
+        "current_epoch": cur_ep,
+        "pending_backlog_count": pending_cnt,
+        "next_action": next_act,
+    }
+
+def campaign_list(conn: sqlite3.Connection, *, scope_id: str = "", state: str = "", limit: int = 50) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM campaigns WHERE 1=1"
+    params: list[Any] = []
+    if scope_id:
+        sql += " AND (scope_id=? OR root_swarm_id=?)"
+        params.extend([scope_id, scope_id])
+    if state:
+        sql += " AND state=?"
+        params.append(state.strip().lower())
+    sql += " ORDER BY updated_ts DESC LIMIT ?"
+    params.append(max(1, min(int(limit or 50), 200)))
+    return [_format_campaign(r) for r in conn.execute(sql, params).fetchall()]
+
+def campaign_update(conn: sqlite3.Connection, campaign_id: str, **fields: Any) -> dict[str, Any]:
+    allowed = {
+        "scope_id", "root_swarm_id", "owner_session", "goal", "mode", "state",
+        "max_epochs", "max_wall_seconds", "max_cost_usd", "base_branch", "campaign_branch",
+        "current_epoch", "total_cost_usd", "capsule_text", "morning_digest", "ended_ts",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not campaign_id:
+        return {"ok": False, "error": "campaign_id is required"}
+
+    def _op() -> dict[str, Any]:
+        if campaign_get(conn, campaign_id) is None:
+            return {"ok": False, "error": f"campaign {campaign_id!r} not found"}
+        updates["updated_ts"] = _b._now()
+        if updates.get("state") in ("completed", "converged", "cancelled") and "ended_ts" not in updates:
+            updates["ended_ts"] = _b._now()
+        cols = ", ".join(f"{k}=?" for k in updates)
+        conn.execute(f"UPDATE campaigns SET {cols} WHERE campaign_id=?", (*updates.values(), campaign_id))
+        out = campaign_get(conn, campaign_id)
+        assert out is not None
+        out["ok"] = True
+        return out
+
+    return _b._run_immediate(conn, _op)
+
+def epoch_start(
+    conn: sqlite3.Connection,
+    campaign_id: str,
+    *,
+    scope_id: str = "",
+    coordinator_session: str = "",
+    branch_name: str = "",
+    base_sha: str = "",
+) -> dict[str, Any]:
+    def _op() -> dict[str, Any]:
+        camp = campaign_get(conn, campaign_id)
+        if camp is None:
+            return {"ok": False, "error": f"campaign {campaign_id!r} not found"}
+        mx = conn.execute("SELECT COALESCE(MAX(epoch_num), 0) AS n FROM epochs WHERE campaign_id=?", (campaign_id,)).fetchone()
+        ep_num = max(int(camp.get("current_epoch") or 0), int(mx["n"] or 0) if mx else 0) + 1
+        now = _b._now()
+        eff_scope = str(scope_id or camp.get("scope_id") or "")
+        conn.execute(
+            "INSERT INTO epochs(campaign_id, epoch_num, scope_id, coordinator_session, branch_name, base_sha, state, started_ts)"
+            " VALUES(?, ?, ?, ?, ?, ?, 'active', ?)",
+            (campaign_id, ep_num, eff_scope, str(coordinator_session or ""), str(branch_name or camp.get("campaign_branch") or ""), str(base_sha or ""), now),
+        )
+        conn.execute(
+            "UPDATE campaigns SET current_epoch=?, scope_id=CASE WHEN ?='' THEN scope_id ELSE ? END, state='active', updated_ts=? WHERE campaign_id=?",
+            (ep_num, eff_scope, eff_scope, now, campaign_id),
+        )
+        ep_row = conn.execute("SELECT * FROM epochs WHERE campaign_id=? AND epoch_num=?", (campaign_id, ep_num)).fetchone()
+        assert ep_row is not None
+        return {"ok": True, "campaign_id": campaign_id, "epoch_num": ep_num, "epoch": _format_epoch(ep_row)}
+
+    return _b._run_immediate(conn, _op)
+
+def epoch_close(
+    conn: sqlite3.Connection,
+    campaign_id: str,
+    epoch_num: int = 0,
+    *,
+    state: str = "passed",
+    outcome: str = "",
+    metric_value: float | None = None,
+    cost_usd: float = 0.0,
+    wall_seconds: float = 0.0,
+    files_changed: list[str] | None = None,
+    error_signature: str = "",
+    lessons: list[str] | None = None,
+    summary: str = "",
+    end_sha: str = "",
+) -> dict[str, Any]:
+    def _op() -> dict[str, Any]:
+        camp = campaign_get(conn, campaign_id)
+        if camp is None:
+            return {"ok": False, "error": f"campaign {campaign_id!r} not found"}
+        ep_n = int(epoch_num or camp.get("current_epoch") or 0)
+        if ep_n <= 0:
+            r = conn.execute("SELECT epoch_num FROM epochs WHERE campaign_id=? ORDER BY epoch_num DESC LIMIT 1", (campaign_id,)).fetchone()
+            ep_n = int(r["epoch_num"]) if r else 0
+        ep_row = conn.execute("SELECT * FROM epochs WHERE campaign_id=? AND epoch_num=?", (campaign_id, ep_n)).fetchone()
+        if ep_row is None:
+            return {"ok": False, "error": f"epoch {ep_n} not found in {campaign_id!r}"}
+        prev_m = conn.execute(
+            "SELECT metric_value FROM epochs WHERE campaign_id=? AND epoch_num<? AND metric_value IS NOT NULL ORDER BY epoch_num DESC LIMIT 1",
+            (campaign_id, ep_n),
+        ).fetchone()
+        m_val = float(metric_value) if metric_value is not None else None
+        m_delta = (m_val - float(prev_m["metric_value"])) if (m_val is not None and prev_m is not None and prev_m["metric_value"] is not None) else None
+        now = _b._now()
+        ep_cost = max(0.0, float(cost_usd or 0.0))
+        wall = max(0.0, float(wall_seconds or (now - float(ep_row["started_ts"] or now))))
+        fc_list = sorted(dict.fromkeys(str(x).strip() for x in (files_changed or []) if str(x or "").strip()))
+        ls_list = [str(x).strip()[:240] for x in (lessons or []) if str(x or "").strip()]
+        conn.execute(
+            "UPDATE epochs SET state=?, outcome=?, metric_value=?, metric_delta=?, cost_usd=?, wall_seconds=?,"
+            " files_changed_json=?, error_signature=?, lessons_json=?, summary=?, end_sha=?, ended_ts=?"
+            " WHERE campaign_id=? AND epoch_num=?",
+            (
+                str(state or "passed").strip().lower(), str(outcome or state or "passed").strip()[:128],
+                m_val, m_delta, ep_cost, wall, json.dumps(fc_list, ensure_ascii=False),
+                str(error_signature or "").strip()[:240], json.dumps(ls_list, ensure_ascii=False),
+                str(summary or "").strip()[:2000], str(end_sha or "").strip()[:64], now, campaign_id, ep_n,
+            ),
+        )
+        new_total = float(camp.get("total_cost_usd") or 0.0) + ep_cost
+        conn.execute("UPDATE campaigns SET total_cost_usd=?, updated_ts=? WHERE campaign_id=?", (new_total, now, campaign_id))
+        updated_ep = conn.execute("SELECT * FROM epochs WHERE campaign_id=? AND epoch_num=?", (campaign_id, ep_n)).fetchone()
+        assert updated_ep is not None
+        capsule = build_epoch_capsule(conn, campaign_id)
+        conn.execute("UPDATE campaigns SET capsule_text=?, updated_ts=? WHERE campaign_id=?", (capsule, now, campaign_id))
+        breakers = check_epoch_breakers(conn, campaign_id)
+        return {"ok": True, "epoch": _format_epoch(updated_ep), "capsule": capsule, "breakers": breakers}
+
+    return _b._run_immediate(conn, _op)
+
+def backlog_add(
+    conn: sqlite3.Connection,
+    campaign_id: str,
+    title: str,
+    *,
+    description: str = "",
+    priority: int = 50,
+    source: str = "initial",
+    epoch_num: int = 0,
+    files_hint: list[str] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    clean_title = str(title or "").strip()[:240]
+    if not (campaign_id and clean_title):
+        return {"ok": False, "error": "campaign_id and title are required"}
+    sig = hashlib.sha256(clean_title.lower().encode("utf-8")).hexdigest()[:16]
+    fh_json = json.dumps([str(x).strip() for x in (files_hint or []) if str(x or "").strip()], ensure_ascii=False)
+    m_json = _b._to_json(meta or {}, "{}")
+    now = _b._now()
+
+    def _op() -> dict[str, Any]:
+        dup = conn.execute(
+            "SELECT * FROM backlog_items WHERE campaign_id=? AND signature_hash=? AND status IN ('pending', 'active', 'done', 'rejected', 'wontfix') LIMIT 1",
+            (campaign_id, sig),
+        ).fetchone()
+        if dup is not None:
+            return {"ok": True, "deduplicated": True, "item": _format_backlog_item(dup)}
+        bid = int(conn.execute(
+            "INSERT INTO backlog_items(campaign_id, title, description, priority, status, source, epoch_num, files_hint_json, signature_hash, meta_json, created_ts, updated_ts)"
+            " VALUES(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
+            (campaign_id, clean_title, str(description or "").strip()[:2000], int(priority or 50), str(source or "initial"),
+             int(epoch_num or 0), fh_json, sig, m_json, now, now),
+        ).lastrowid or 0)
+        row = conn.execute("SELECT * FROM backlog_items WHERE id=?", (bid,)).fetchone()
+        assert row is not None
+        return {"ok": True, "deduplicated": False, "item": _format_backlog_item(row)}
+
+    return _b._run_immediate(conn, _op)
+
+def backlog_list(conn: sqlite3.Connection, campaign_id: str, *, status: str = "", limit: int = 100) -> list[dict[str, Any]]:
+    if not campaign_id:
+        return []
+    sql = "SELECT * FROM backlog_items WHERE campaign_id=?"
+    params: list[Any] = [campaign_id]
+    if status:
+        sql += " AND status=?"
+        params.append(status.strip().lower())
+    sql += " ORDER BY priority ASC, id ASC LIMIT ?"
+    params.append(max(1, min(int(limit or 100), 300)))
+    return [_format_backlog_item(r) for r in conn.execute(sql, params).fetchall()]
+
+def backlog_update(
+    conn: sqlite3.Connection,
+    item_id: int = 0,
+    *,
+    backlog_item_id: int | None = None,
+    status: str = "",
+    priority: int | None = None,
+    epoch_num: int | None = None,
+    meta_patch: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    target_id = int(backlog_item_id if backlog_item_id is not None else item_id)
+    def _op() -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM backlog_items WHERE id=?", (target_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"backlog item #{target_id} not found"}
+        st = (status or str(row["status"])).strip().lower()
+        prio = int(priority) if priority is not None else int(row["priority"])
+        ep = int(epoch_num) if epoch_num is not None else int(row["epoch_num"] or 0)
+        meta = _b._parse_meta(row["meta_json"])
+        if isinstance(meta_patch, dict):
+            meta.update(meta_patch)
+        conn.execute(
+            "UPDATE backlog_items SET status=?, priority=?, epoch_num=?, meta_json=?, updated_ts=? WHERE id=?",
+            (st, prio, ep, json.dumps(meta, ensure_ascii=False), _b._now(), target_id),
+        )
+        out = conn.execute("SELECT * FROM backlog_items WHERE id=?", (target_id,)).fetchone()
+        assert out is not None
+        return {"ok": True, "item": _format_backlog_item(out)}
+
+    return _b._run_immediate(conn, _op)
+
+def build_epoch_capsule(conn: sqlite3.Connection, campaign_id: str, *, max_bytes: int = 6144) -> str:
+    """Compile <=6 KB Institutional Memory Capsule for fresh epoch coordinator rotation."""
+    camp = campaign_get(conn, campaign_id)
+    if camp is None:
+        return ""
+    lines: list[str] = [
+        f"# Campaign `{campaign_id}` ({camp['mode']} · Epoch {int(camp.get('current_epoch') or 0)}/{int(camp.get('max_epochs') or 0)})",
+        f"**Goal:** {camp['goal'][:400]}",
+    ]
+    if camp.get("invariants"):
+        lines.append("**Non-Negotiables:** " + "; ".join(str(x)[:120] for x in camp["invariants"][:6]))
+    epochs = [
+        _format_epoch(r)
+        for r in conn.execute("SELECT * FROM epochs WHERE campaign_id=? ORDER BY epoch_num DESC LIMIT 6", (campaign_id,)).fetchall()
+    ]
+    if epochs:
+        lines.append("\n## Recent Epochs")
+        for ep in reversed(epochs):
+            mv = f"{ep['metric_value']:.4g}" if ep["metric_value"] is not None else "-"
+            md = f"{ep['metric_delta']:+.4g}" if ep["metric_delta"] is not None else "-"
+            lines.append(f"- E{ep['epoch_num']} [{ep['state']}] metric={mv} (Δ{md}) cost=${ep['cost_usd']:.2f}: {ep['summary'][:140]}")
+        lessons = []
+        for ep in epochs:
+            for l in ep["lessons"]:
+                if l not in lessons:
+                    lessons.append(l)
+        if lessons:
+            lines.append("\n## Verified Invariants & Lessons")
+            lines.extend(f"- {l[:160]}" for l in lessons[:8])
+    pending = backlog_list(conn, campaign_id, status="pending", limit=8)
+    if pending:
+        lines.append("\n## Next Backlog Slices")
+        for b in pending:
+            lines.append(f"- #{b['id']} (p={b['priority']}): {b['title'][:120]}")
+    text = "\n".join(lines)
+    raw = text.encode("utf-8")
+    if len(raw) > max_bytes:
+        text = raw[: max(64, max_bytes - 4)].decode("utf-8", errors="ignore").rstrip() + "\n..."
+    return text
+
+def check_epoch_breakers(conn: sqlite3.Connection, campaign_id: str, *, epsilon: float = 0.005) -> dict[str, Any]:
+    """Evaluate 4 deterministic overnight circuit breakers: oscillation, diminishing returns, 2x failure streak, and caps."""
+    camp = campaign_get(conn, campaign_id)
+    if camp is None:
+        return {"tripped": False, "breakers": [], "reason": "campaign_not_found", "recommended_state": "active", "campaign_id": campaign_id}
+    closed = [
+        _format_epoch(r)
+        for r in conn.execute(
+            "SELECT * FROM epochs WHERE campaign_id=? AND state!='active' ORDER BY epoch_num ASC",
+            (campaign_id,),
+        ).fetchall()
+    ]
+    breakers: list[str] = []
+    rec_state = "active"
+
+    # 1. Oscillation / ping-pong A -> B -> A
+    if len(closed) >= 3:
+        e_prev2, e_prev1, e_cur = closed[-3], closed[-2], closed[-1]
+        sig2 = (tuple(e_prev2["files_changed"]), e_prev2.get("error_signature") or "")
+        sig1 = (tuple(e_prev1["files_changed"]), e_prev1.get("error_signature") or "")
+        sig0 = (tuple(e_cur["files_changed"]), e_cur.get("error_signature") or "")
+        non_empty = bool(sig0[0] or sig0[1])
+        if non_empty and sig0 == sig2 and sig0 != sig1:
+            breakers.append("oscillation")
+            rec_state = "paused"
+        elif e_cur["metric_value"] is not None and e_prev1["metric_value"] is not None and e_prev2["metric_value"] is not None:
+            d1 = float(e_prev1["metric_value"]) - float(e_prev2["metric_value"])
+            d0 = float(e_cur["metric_value"]) - float(e_prev1["metric_value"])
+            if d1 * d0 < 0 and abs(float(e_cur["metric_value"]) - float(e_prev2["metric_value"])) < epsilon and sig0[0] and sig0[0] == sig2[0]:
+                breakers.append("oscillation")
+                rec_state = "paused"
+
+    # 2. Diminishing returns (< epsilon over 3 consecutive closed epochs)
+    if len(closed) >= 3:
+        tail3 = closed[-3:]
+        if all(ep["metric_delta"] is not None and abs(float(ep["metric_delta"])) < float(epsilon) for ep in tail3):
+            breakers.append("diminishing_returns")
+            if rec_state == "active":
+                rec_state = "converged"
+
+    # 3. 2 consecutive failed epochs
+    if len(closed) >= 2 and all(ep["state"] in ("failed", "error") for ep in closed[-2:]):
+        breakers.append("consecutive_failures")
+        rec_state = "paused"
+
+    # 4. Budget / Epoch / Wall cap
+    max_cost = float(camp.get("max_cost_usd") or 0.0)
+    if max_cost > 0 and float(camp.get("total_cost_usd") or 0.0) >= max_cost:
+        breakers.append("cost_cap")
+        rec_state = "paused"
+    max_ep = int(camp.get("max_epochs") or 0)
+    if max_ep > 0 and int(camp.get("current_epoch") or 0) >= max_ep:
+        breakers.append("epoch_cap")
+        if rec_state == "active":
+            rec_state = "completed"
+    max_wall = float(camp.get("max_wall_seconds") or 0.0)
+    if max_wall > 0 and (_b._now() - float(camp.get("created_ts") or _b._now())) >= max_wall:
+        breakers.append("wall_cap")
+        if rec_state == "active":
+            rec_state = "paused"
+
+    return {
+        "tripped": bool(breakers),
+        "breakers": breakers,
+        "reason": ", ".join(breakers) if breakers else "",
+        "recommended_state": rec_state,
+        "campaign_id": campaign_id,
+    }
+
+def record_usage_and_check_budget(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    cost_usd: float = 0.0,
+    uncached_tokens: int = 0,
+    wall_seconds: float = 0.0,
+    files_changed: int = 0,
+    loc_churn: int = 0,
+    tool_errors: int = 0,
+    limits: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Accumulate 5D blast-radius budget usage on scope_id and return ok | warn_80 | freeze_100."""
+    if not scope_id:
+        return {"ok": False, "status": "ok", "error": "scope_id is required"}
+
+    dim_map = {
+        "cost_usd": "max_cost_usd",
+        "uncached_tokens": "max_uncached_tokens",
+        "wall_seconds": "max_wall_seconds",
+        "files_changed": "max_files_changed",
+        "loc_churn": "max_loc_churn",
+        "tool_errors": "max_tool_errors",
+    }
+
+    def _eval(usage: dict[str, Any], eff_lim: dict[str, Any]) -> tuple[str, list[str], list[str]]:
+        warned: list[str] = []
+        exceeded: list[str] = []
+        for ukey, lkey in dim_map.items():
+            lim_val = float(eff_lim.get(lkey) or eff_lim.get(ukey) or 0.0)
+            if lim_val <= 0:
+                continue
+            cur_val = float(usage.get(ukey) or 0.0)
+            if cur_val >= lim_val:
+                exceeded.append(ukey)
+            elif cur_val >= 0.8 * lim_val:
+                warned.append(ukey)
+        status = "freeze_100" if exceeded else ("warn_80" if warned else "ok")
+        return status, warned, exceeded
+
+    # NC-5: Zero-delta read-only fast path (ZERO BEGIN IMMEDIATE writes!)
+    has_delta = (
+        max(0.0, float(cost_usd or 0.0)) > 0.0
+        or max(0, int(uncached_tokens or 0)) > 0
+        or max(0.0, float(wall_seconds or 0.0)) > 0.0
+        or max(0, int(files_changed or 0)) > 0
+        or max(0, int(loc_churn or 0)) > 0
+        or max(0, int(tool_errors or 0)) > 0
+        or (isinstance(limits, dict) and bool(limits))
+    )
+    if not has_delta:
+        sc_ro = _b.scope_get(conn, scope_id)
+        if sc_ro is None:
+            return {"ok": False, "status": "ok", "error": f"no such scope {scope_id!r}"}
+        bud = _b._parse_meta(sc_ro.get("budget_json"))
+        usage = bud.get("usage") if isinstance(bud.get("usage"), dict) else {}
+        eff_lim = bud.get("limits") if isinstance(bud.get("limits"), dict) else {}
+        status, warned, exceeded = _eval(usage, eff_lim)
+        return {"ok": True, "scope_id": scope_id, "status": status, "usage": usage, "limits": eff_lim, "warned": warned, "exceeded": exceeded}
+
+    def _op() -> dict[str, Any]:
+        sc = _b.scope_get(conn, scope_id)
+        if sc is None:
+            return {"ok": False, "status": "ok", "error": f"no such scope {scope_id!r}"}
+        bud = _b._parse_meta(sc.get("budget_json"))
+        usage = bud.get("usage") if isinstance(bud.get("usage"), dict) else {}
+        eff_lim = bud.get("limits") if isinstance(bud.get("limits"), dict) else {}
+        if isinstance(limits, dict):
+            for k, v in limits.items():
+                if v is not None:
+                    eff_lim[str(k)] = float(v)
+        usage["cost_usd"] = float(usage.get("cost_usd") or 0.0) + max(0.0, float(cost_usd or 0.0))
+        usage["uncached_tokens"] = int(usage.get("uncached_tokens") or 0) + max(0, int(uncached_tokens or 0))
+        usage["wall_seconds"] = float(usage.get("wall_seconds") or 0.0) + max(0.0, float(wall_seconds or 0.0))
+        usage["files_changed"] = int(usage.get("files_changed") or 0) + max(0, int(files_changed or 0))
+        usage["loc_churn"] = int(usage.get("loc_churn") or 0) + max(0, int(loc_churn or 0))
+        usage["tool_errors"] = int(usage.get("tool_errors") or 0) + max(0, int(tool_errors or 0))
+
+        status, warned, exceeded = _eval(usage, eff_lim)
+        new_bud = {"usage": usage, "limits": eff_lim, "status": status, "updated_ts": _b._now()}
+        conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (json.dumps(new_bud, ensure_ascii=False), scope_id))
+        return {"ok": True, "scope_id": scope_id, "status": status, "usage": usage, "limits": eff_lim, "warned": warned, "exceeded": exceeded}
+
+    return _b._run_immediate(conn, _op)
+
+def event_append(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    event_type: str,
+    *,
+    epoch_num: int = 0,
+    actor: str = "",
+    payload: Any = None,
+    ts: float | None = None,
+) -> int:
+    """Append an immutable event row to the events ledger and return its monotonic seq."""
+    if not event_type:
+        raise ValueError("event_type is required")
+    eff_ts = float(ts) if ts is not None else _b._now()
+    p_json = _b._to_json(payload if payload is not None else {}, "{}")
+    return int(_b._run_immediate(conn, lambda: int(
+        conn.execute(
+            "INSERT INTO events(ts, scope_id, epoch_num, event_type, actor, payload_json) VALUES(?, ?, ?, ?, ?, ?)",
+            (eff_ts, str(scope_id or ""), int(epoch_num or 0), str(event_type)[:128], str(actor or "")[:128], p_json),
+        ).lastrowid or 0
+    )))
+
+def events_since(
+    conn: sqlite3.Connection,
+    scope_id: str = "",
+    since_seq: int = 0,
+    *,
+    event_type: str = "",
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Read immutable events monotonically after since_seq."""
+    sql = "SELECT * FROM events WHERE seq>?"
+    params: list[Any] = [max(0, int(since_seq or 0))]
+    if scope_id:
+        sql += " AND scope_id=?"
+        params.append(scope_id)
+    if event_type:
+        sql += " AND event_type=?"
+        params.append(event_type)
+    sql += " ORDER BY seq ASC LIMIT ?"
+    params.append(max(1, min(int(limit or 200), 1000)))
+    out: list[dict[str, Any]] = []
+    for r in conn.execute(sql, params).fetchall():
+        d = dict(r)
+        d["payload"] = _b._parse_meta(d.get("payload_json"))
+        out.append(d)
+    return out
