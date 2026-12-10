@@ -117,6 +117,14 @@ class RoleProfile:
     def read_only_by_default(self) -> bool:
         return bool(self.can_judge or not self.allow_write_by_default)
 
+    @property
+    def subject_to_oracle_guard(self) -> bool:
+        return bool(self.allow_write_by_default and not self.can_manage and not self.can_judge)
+
+    @property
+    def can_write_scratch(self) -> bool:
+        return bool((not self.can_manage) and (self.allow_scratch_write or self.can_judge or self.allow_write_by_default))
+
     # Backward-compatible attribute aliases for v7 callers
     @property
     def allow_write(self) -> bool:
@@ -719,6 +727,13 @@ ROLE_ALIASES: dict[str, str] = {
     "child": "coder",
     "subagent": "coder",
     "sub-agent": "coder",
+    "refactor": "coder",
+    "frontend": "coder",
+    "backend": "coder",
+    "fullstack": "coder",
+    "mobile": "coder",
+    "systems": "coder",
+    "sub-coder": "coder",
     "ui": "designer",
     "ux": "designer",
     "visual": "designer",

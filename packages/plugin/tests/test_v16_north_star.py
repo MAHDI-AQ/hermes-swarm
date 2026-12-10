@@ -666,7 +666,7 @@ def test_v16_board_state_caps_work_packet_and_skill_lockstep(v16_env):
         blind_pkt = loop_driver.compile_work_packet(conn, scope_id, int(st_blind))
     finally:
         bus.close_pooled(db_file)
-    assert "Do NOT call tool_search or tool_describe" in normal_pkt and "test_cmd" in normal_pkt and "src/main.py" in normal_pkt
+    assert "Do NOT call tool_search or tool_describe" not in normal_pkt and "test_cmd" in normal_pkt and "src/main.py" in normal_pkt
     assert "Scratch directory:" in blind_pkt and "src/main.py" not in blind_pkt
 
     # SKILL.md doc-drift & 16.0.0 lockstep hygiene

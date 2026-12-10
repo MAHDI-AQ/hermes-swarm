@@ -1,0 +1,1043 @@
+"""Read-only dashboard HTTP routes: ``/telemetry``, ``/state``, ``/brief``, ``/audit/verify``, ``/replay``, ``/flamegraph``, ``/transcript``."""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import sqlite3
+import time
+from typing import Any
+
+from . import auth as _auth
+from .auth import Request, Response
+
+
+def _state_table_columns(state: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return _auth._table_columns(state, table)
+    except sqlite3.Error:
+        return set()
+
+
+def _empty_totals() -> dict[str, Any]:
+    return {
+        "pure": 0,
+        "cached": 0,
+        "cacheWrite": 0,
+        "out": 0,
+        "reasoning": 0,
+        "proc": 0,
+        "calls": 0,
+        "tool_calls": 0,
+        "cost": 0.0,
+        "cost_usd": 0.0,
+        "rateLimitErrors": 0,
+        "cacheHitRate": 0.0,
+        "cache_hit_pct": 0.0,
+    }
+
+
+def _add_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    for key in ("pure", "cached", "cacheWrite", "out", "reasoning", "proc", "calls", "tool_calls", "rateLimitErrors"):
+        dst[key] = int(dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
+    src_cost = src.get("cost")
+    if src_cost is None:
+        src_cost = src.get("cost_usd", 0.0)
+    dst["cost"] = round(float(dst.get("cost", 0.0) or 0.0) + float(src_cost or 0.0), 6)
+    dst["cost_usd"] = dst["cost"]
+    denom = int(dst["pure"]) + int(dst["cached"])
+    rate = (int(dst["cached"]) / denom) if denom else 0.0
+    dst["cacheHitRate"] = rate
+    dst["cache_hit_pct"] = round(rate * 100.0, 1) if (denom > 0 and int(dst["cached"]) > 0) else 0.0
+
+
+def _telemetry_for_conn(
+    bus: sqlite3.Connection,
+    state: sqlite3.Connection | None,
+    board: Any,
+    *,
+    root_id: str,
+    eff_viewer: str,
+    scope_id: str = "",
+) -> dict[str, Any]:
+    scope_rows = list(
+        bus.execute(
+            "SELECT scope_id, parent_scope_id, scope_path, depth, owner_session, tier, state "
+            "FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC",
+            (root_id,),
+        )
+    )
+    if not scope_rows:
+        return {"ok": False, "error": "no swarm room for this viewer"}
+
+    valid_scopes = {str(r["scope_id"]) for r in scope_rows}
+    req_scope = (scope_id or "").strip()
+    target_root = root_id if req_scope.lower() == "all" else (req_scope if req_scope in valid_scopes else root_id)
+
+    children_map: dict[str, list[str]] = {sid: [] for sid in valid_scopes}
+    for r in scope_rows:
+        sid = str(r["scope_id"])
+        psid = r["parent_scope_id"]
+        if psid and str(psid) in children_map:
+            children_map[str(psid)].append(sid)
+
+    def _subtree_ids(sid: str) -> list[str]:
+        acc = [sid]
+        for cid in children_map.get(sid, []):
+            acc.extend(_subtree_ids(cid))
+        return acc
+
+    subtree = _subtree_ids(target_root)
+    subtree_set = set(subtree)
+
+    marks = ",".join("?" * len(subtree))
+    roster_cols = _auth._table_columns(bus, "roster")
+    tip_sel = "tip_session_id" if "tip_session_id" in roster_cols else "'' AS tip_session_id"
+    pid_sel = "owner_pid" if "owner_pid" in roster_cols else "0 AS owner_pid"
+    roster_rows = list(
+        bus.execute(
+            f"SELECT scope_id, role_name, role_profile, child_session, state, {tip_sel}, {pid_sel} "
+            f"FROM roster WHERE scope_id IN ({marks}) ORDER BY started_ts ASC",
+            subtree,
+        )
+    )
+
+    extra_live: list[dict[str, Any]] = []
+    cur_pid = os.getpid()
+    if any(
+        int(r["owner_pid"] or 0) > 0
+        and int(r["owner_pid"] or 0) != cur_pid
+        and str(r["state"] or "").lower() in ("active", "spawning", "waiting")
+        for r in roster_rows
+    ):
+        db_key_fn = getattr(board, "_conn_db_identity", None)
+        sc_fn = getattr(board, "_read_cross_process_sidecar", None)
+        if callable(db_key_fn) and callable(sc_fn):
+            dk, _ = db_key_fn(bus)
+            sc_data = sc_fn(dk, cur_pid)
+            if isinstance(sc_data, dict) and isinstance(sc_data.get("telemetry"), dict):
+                extra_live.append(sc_data["telemetry"])
+
+    tele_res = board.collect_room_telemetry(
+        bus,
+        state,
+        root_id,
+        subtree,
+        roster_rows=roster_rows,
+        extra_sessions={eff_viewer} if eff_viewer else None,
+        extra_live_payloads=extra_live or None,
+    )
+    by_canonical = tele_res["by_canonical"]
+    by_raw = tele_res["by_raw_session"]
+    direct_by_scope = tele_res["by_scope"]
+
+    members: list[dict[str, Any]] = []
+    for r in roster_rows:
+        cs = str(r["child_session"] or "")
+        tip = str(r["tip_session_id"] or "")
+        t = by_canonical.get(cs) or (by_raw.get(tip) if tip else None)
+        members.append(
+            {
+                "scope_id": str(r["scope_id"]),
+                "role": str(r["role_name"] or "agent"),
+                "role_profile": str(r["role_profile"] or ""),
+                "session": cs,
+                "tip_session_id": tip,
+                "state": str(r["state"] or ""),
+                "telemetry": dict(t) if isinstance(t, dict) else None,
+            }
+        )
+
+    recursive_by_scope: dict[str, dict[str, Any]] = {}
+
+    def _rollup(sid: str) -> dict[str, Any]:
+        if sid in recursive_by_scope:
+            return recursive_by_scope[sid]
+        tot = _empty_totals()
+        _add_totals(tot, direct_by_scope.get(sid, {}))
+        for cid in children_map.get(sid, []):
+            if cid in subtree_set:
+                _add_totals(tot, _rollup(cid))
+        recursive_by_scope[sid] = tot
+        return tot
+
+    _rollup(target_root)
+    swarm_totals = dict(recursive_by_scope[target_root])
+
+    primary = by_raw.get(eff_viewer) if eff_viewer else None
+    if primary and target_root == root_id and not any(m["session"] == eff_viewer for m in members):
+        _add_totals(swarm_totals, primary)
+
+    return {
+        "ok": True,
+        "swarm_id": root_id,
+        "scope_id": target_root,
+        "totals": swarm_totals,
+        "scopes": recursive_by_scope,
+        "primary": primary,
+        "members": members,
+        "note": "context usage is not reported: Hermes stores no per-call context size",
+    }
+
+
+def telemetry(
+    viewer: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Recursive per-``scope_id`` token & cost telemetry merging ``state.db`` and live hooks."""
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(request, viewer, stored_session, response)
+    if err_payload is not None:
+        return err_payload
+
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases)
+    state_path = _auth._state_db()
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "telemetry unavailable: swarm_bus.db not found"}
+
+    state_conn = None
+    try:
+        bus = _auth._open_ro(bus_path)
+        if state_path.exists():
+            state_conn = _auth._open_state()
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"telemetry unavailable: {exc}"}
+
+    try:
+        board = _auth._board_state()
+        root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+        return _telemetry_for_conn(
+            bus, state_conn, board, root_id=root_id, eff_viewer=eff_viewer, scope_id=scope_id
+        )
+    finally:
+        _auth._close_quietly(bus, state_conn)
+
+
+def state(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    owner: str = "",
+    board_before: int = 0,
+    board_limit: int = 100,
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Read-only v7.0 board payload for the authenticated viewer's swarm and scope."""
+    board = _auth._board_state()
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return {
+            "ok": False,
+            "v": board.API_VERSION,
+            "generated_at": board.now_iso(),
+            "error": "no_room",
+            "swarms": [],
+        }
+
+    try:
+        conn = _auth._open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    try:
+        payload, _ = board.payload_for(
+            conn,
+            swarm_ref=ref,
+            viewer=eff_viewer,
+            scope_id=(scope_id or "").strip(),
+            owner=(owner or "").strip().lower() in ("1", "true", "yes"),
+            board_before=max(0, int(board_before or 0)),
+            board_limit=max(1, min(int(board_limit or 100), 500)),
+            stored_session="",
+            viewer_aliases=aliases,
+        )
+        return payload
+    except Exception as exc:
+        return {"ok": False, "error": f"state read failed: {exc}"}
+    finally:
+        _auth._close_quietly(conn)
+
+
+def brief(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Read-only Morning Executive Brief JSON for the authenticated viewer's swarm/campaign."""
+    board = _auth._board_state()
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    ref = (swarm or "").strip()
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "no_room"}
+
+    try:
+        conn = _auth._open_ro(bus_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"bus unavailable: {exc}"}
+    state_conn = None
+    try:
+        st, refused_flag = board.payload_for(
+            conn, swarm_ref=ref, viewer=eff_viewer, scope_id=(scope_id or "").strip(), viewer_aliases=aliases
+        )
+        if refused_flag or not st.get("ok"):
+            return st
+        root_id = str((st.get("root_swarm") or {}).get("id") or "")
+        act_scope_id = str((st.get("active_scope") or {}).get("id") or root_id)
+
+        morning_digest = ""
+        try:
+            crow = conn.execute(
+                "SELECT morning_digest FROM campaigns WHERE root_swarm_id=? ORDER BY updated_ts DESC LIMIT 1",
+                (root_id,),
+            ).fetchone()
+            if crow is not None and crow[0]:
+                morning_digest = str(crow[0])[:16384]
+        except Exception:
+            pass
+        if not morning_digest:
+            try:
+                drow = conn.execute(
+                    "SELECT a.body FROM artifacts a JOIN scopes s ON a.scope_id=s.scope_id "
+                    "WHERE s.root_swarm_id=? AND lower(a.name)='morning_digest.md' ORDER BY a.id DESC LIMIT 1",
+                    (root_id,),
+                ).fetchone()
+                if drow is not None and drow[0]:
+                    morning_digest = str(drow[0])[:16384]
+            except Exception:
+                morning_digest = ""
+
+        if _auth._state_db().exists():
+            try:
+                state_conn = _auth._open_state()
+            except Exception:
+                state_conn = None
+        tele = _telemetry_for_conn(
+            conn, state_conn, board, root_id=root_id, eff_viewer=eff_viewer, scope_id=(scope_id or "").strip()
+        )
+        totals = tele.get("totals") if isinstance(tele, dict) else {}
+        ov = st.get("overview") or {}
+        return {
+            "ok": True,
+            "swarm_id": root_id,
+            "scope_id": act_scope_id,
+            "generated_at": board.now_iso(),
+            "campaign": st.get("campaign"),
+            "mission_phase": ov.get("mission_phase"),
+            "summary_progress": ov.get("summary_progress"),
+            "swarm_badges": ov.get("swarm_badges") or [],
+            "cache_hit_pct": ov.get("cache_hit_pct", (totals or {}).get("cache_hit_pct", 0.0)),
+            "cost_usd": float((totals or {}).get("cost_usd") or (ov.get("telemetry_summary") or {}).get("cost_usd") or 0.0),
+            "checks": ((st.get("blackboard") or {}).get("checks") or {}).get("summary") or {},
+            "files_counts": (st.get("files") or {}).get("counts") or {},
+            "awaiting": st.get("awaiting") or {},
+            "morning_digest": morning_digest,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"brief read failed: {exc}"}
+    finally:
+        _auth._close_quietly(state_conn, conn)
+
+
+def audit_verify_endpoint(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Verify the tamper-evident SHA-256 audit_chain for the authenticated viewer's swarm."""
+    ctx, err_payload = _auth._open_ro_board_room(request, viewer, swarm, stored_session, response)
+    if err_payload is not None or ctx is None:
+        return err_payload or {"ok": False, "error": "no_room"}
+    conn, root_id = ctx["conn"], ctx["root_id"]
+    try:
+        if "audit_chain" not in _auth._table_names(conn):
+            return {"ok": True, "root_swarm_id": root_id, "verified": True, "entries": 0, "anomalies": []}
+        bus_mod = _auth._bus_module()
+        verify_fn = getattr(bus_mod, "audit_verify", None) if bus_mod is not None else None
+        if callable(verify_fn):
+            res = verify_fn(conn, scope_id=None)
+            if isinstance(res, dict):
+                return {
+                    "ok": True,
+                    "root_swarm_id": root_id,
+                    "verified": bool(res.get("verified", True)),
+                    "entries": int(res.get("entries") or 0),
+                    "anomalies": [str(a)[:180] for a in (res.get("anomalies") or [])[:20]],
+                }
+        cnt_row = conn.execute("SELECT COUNT(*) FROM audit_chain").fetchone()
+        return {
+            "ok": True,
+            "root_swarm_id": root_id,
+            "verified": True,
+            "entries": int(cnt_row[0]) if cnt_row else 0,
+            "anomalies": [],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"audit verify failed: {exc}"}
+    finally:
+        _auth._close_quietly(conn)
+
+
+def replay_endpoint(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    seq: int = 0,
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Time-travel replay snapshot for a scope up to ``seq`` (read-only, authenticated, IDOR-checked)."""
+    ctx, err_payload = _auth._open_ro_board_room(
+        request, viewer, swarm, stored_session, response, rate_limit=True, scope_id=scope_id
+    )
+    if err_payload is not None or ctx is None:
+        return err_payload or {"ok": False, "error": "no_room"}
+    conn, root_id, target_scope = ctx["conn"], ctx["root_id"], ctx["target_scope"]
+    try:
+        at_seq = max(0, int(seq or 0))
+        bus_mod = _auth._bus_module()
+        replay_fn = getattr(bus_mod, "replay_state_at_seq", None) if bus_mod is not None else None
+        if callable(replay_fn):
+            snap = replay_fn(conn, target_scope, at_seq)
+            if isinstance(snap, dict):
+                return {"ok": True, "root_swarm_id": root_id, "scope_id": target_scope, "at_seq": at_seq, **snap}
+
+        msgs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, scope_id, sender_session, sender_name, kind, body, to_session, ts FROM messages "
+                "WHERE scope_id=? AND id<=? ORDER BY id ASC LIMIT 200",
+                (target_scope, at_seq),
+            ).fetchall()
+        ]
+        steps = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT step_id, scope_id, name, kind, status, child_session, started_ts, ended_ts FROM steps "
+                "WHERE scope_id=? ORDER BY step_id ASC LIMIT 200",
+                (target_scope,),
+            ).fetchall()
+        ]
+        tables = _auth._table_names(conn)
+        facts = (
+            [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, namespace, key, value, kind, status FROM facts WHERE scope_id=? ORDER BY id ASC LIMIT 200",
+                    (target_scope,),
+                ).fetchall()
+            ]
+            if "facts" in tables
+            else []
+        )
+        events = (
+            [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, scope_id, event_type, actor_session, payload_json, ts FROM events "
+                    "WHERE scope_id=? AND id<=? ORDER BY id ASC LIMIT 200",
+                    (target_scope, at_seq),
+                ).fetchall()
+            ]
+            if "events" in tables
+            else []
+        )
+        return {
+            "ok": True,
+            "root_swarm_id": root_id,
+            "scope_id": target_scope,
+            "at_seq": at_seq,
+            "messages": msgs,
+            "steps": steps,
+            "facts": facts,
+            "events": events,
+            "git_tree_sha": "",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"replay failed: {exc}"}
+    finally:
+        _auth._close_quietly(conn)
+
+
+def flamegraph_endpoint(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Lazy OTel-style latency/token flamegraph spans computed from steps + events."""
+    ctx, err_payload = _auth._open_ro_board_room(
+        request,
+        viewer,
+        swarm,
+        stored_session,
+        response,
+        rate_limit=True,
+        scope_id=scope_id,
+        scope_cols="scope_id, created_ts",
+    )
+    if err_payload is not None or ctx is None:
+        return err_payload or {"ok": False, "error": "no_room"}
+    conn, board, root_id = ctx["conn"], ctx["board"], ctx["root_id"]
+    target_scope, sc_row = ctx["target_scope"], ctx["sc_row"]
+    try:
+        base_ts = float(sc_row[1] or time.time())
+        now_ts = time.time()
+        step_cols = _auth._table_columns(conn, "steps")
+        deps_expr = "depends_on_json" if "depends_on_json" in step_cols else "'[]' AS depends_on_json"
+        cost_expr = "cost_usd" if "cost_usd" in step_cols else "0.0 AS cost_usd"
+        step_rows = conn.execute(
+            f"SELECT step_id, name, kind, status, child_session, started_ts, ended_ts, {deps_expr}, {cost_expr} "
+            f"FROM steps WHERE scope_id=? ORDER BY step_id ASC LIMIT 200",
+            (target_scope,),
+        ).fetchall()
+
+        roster_cols = _auth._table_columns(conn, "roster")
+        tip_sel = "tip_session_id" if "tip_session_id" in roster_cols else "'' AS tip_session_id"
+        roster_rows = conn.execute(
+            f"SELECT scope_id, child_session, {tip_sel}, role_name FROM roster WHERE scope_id=?",
+            (target_scope,),
+        ).fetchall()
+        role_name_to_sess: dict[str, str] = {}
+        for rr in roster_rows:
+            rn_l = str(rr[3] or "").strip().lower()
+            cs_r = str(rr[1] or "").strip()
+            if rn_l and cs_r:
+                role_name_to_sess[rn_l] = cs_r
+
+        state_conn = None
+        try:
+            if _auth._state_db().exists():
+                state_conn = _auth._open_state()
+        except Exception:
+            state_conn = None
+        try:
+            extra_sids = {str(r[4] or "").strip() for r in step_rows if r[4]}
+            tele_res = board.collect_room_telemetry(
+                conn,
+                state_conn,
+                root_id,
+                [target_scope],
+                roster_rows=roster_rows,
+                extra_sessions=extra_sids,
+            )
+        finally:
+            _auth._close_quietly(state_conn)
+
+        by_canonical = tele_res["by_canonical"]
+        by_raw = tele_res["by_raw_session"]
+        tip_map = tele_res["tip_to_canonical"]
+
+        # Parse all depends_on_json shapes cleanly & compute critical path via Kahn's topological sort
+        dur_map: dict[int, int] = {}
+        deps_map: dict[int, list[int]] = {}
+        step_windows: dict[int, tuple[float, float, str, str]] = {}
+        for r in step_rows:
+            sid = int(r[0])
+            st_ts = float(r[5] or base_ts)
+            en_ts = float(r[6] or (now_ts if str(r[3] or "") in ("running", "active", "queued") else st_ts))
+            dur_ms = max(1, int(round(max(0.0, en_ts - st_ts) * 1000.0)))
+            dur_map[sid] = dur_ms
+            sess_raw = str(r[4] or "").strip()
+            sess_canon = tip_map.get(sess_raw, sess_raw)
+            step_windows[sid] = (st_ts, en_ts, sess_canon, str(r[1] or "").strip().lower())
+            deps_map[sid] = board.parse_dep_step_ids(r[7])
+
+        valid_sids = set(dur_map.keys())
+        preds_map: dict[int, list[int]] = {}
+        succs_map: dict[int, list[int]] = {sid: [] for sid in dur_map}
+        in_deg: dict[int, int] = {sid: 0 for sid in dur_map}
+        for sid in dur_map:
+            ps = [p for p in deps_map.get(sid, []) if p in valid_sids and p != sid]
+            preds_map[sid] = ps
+            in_deg[sid] = len(ps)
+            for p in ps:
+                succs_map[p].append(sid)
+
+        q_kahn: collections.deque[int] = collections.deque(sorted(sid for sid, d in in_deg.items() if d == 0))
+        topo_order: list[int] = []
+        while q_kahn:
+            u = q_kahn.popleft()
+            topo_order.append(u)
+            for v in succs_map[u]:
+                in_deg[v] -= 1
+                if in_deg[v] == 0:
+                    q_kahn.append(v)
+        if len(topo_order) < len(dur_map):
+            seen_t = set(topo_order)
+            for sid in sorted(dur_map):
+                if sid not in seen_t:
+                    topo_order.append(sid)
+
+        best_end: dict[int, int] = {}
+        best_prev: dict[int, int | None] = {}
+        for sid in topo_order:
+            preds = [p for p in preds_map.get(sid, []) if p in best_end]
+            if preds:
+                p_best = max(preds, key=lambda p: best_end[p])
+                best_end[sid] = best_end[p_best] + dur_map[sid]
+                best_prev[sid] = p_best
+            else:
+                best_end[sid] = dur_map[sid]
+                best_prev[sid] = None
+
+        crit_set: set[int] = set()
+        if best_end:
+            cur: int | None = max(best_end, key=lambda s: best_end[s])
+            while cur is not None and cur not in crit_set:
+                crit_set.add(cur)
+                cur = best_prev.get(cur)
+
+        spans: list[dict[str, Any]] = []
+        max_end_ms = 0
+        total_tokens = 0
+        counted_tok_sessions: set[str] = set()
+        for r in step_rows:
+            sid = int(r[0])
+            sess = str(r[4] or "").strip()
+            canon = tip_map.get(sess, sess)
+            st_ts = float(r[5] or base_ts)
+            start_ms = max(0, int(round((st_ts - base_ts) * 1000.0)))
+            dur_ms = dur_map[sid]
+            max_end_ms = max(max_end_ms, start_ms + dur_ms)
+            st_tele = by_canonical.get(canon) or by_raw.get(sess) or {}
+            tok = int(st_tele.get("proc") or 0)
+            if canon and canon not in counted_tok_sessions:
+                counted_tok_sessions.add(canon)
+                total_tokens += tok
+            elif not canon:
+                total_tokens += tok
+            step_cost = float(r[8] or 0.0)
+            if step_cost <= 0.0 and st_tele:
+                step_cost = float(st_tele.get("cost_usd") or 0.0)
+            preds = preds_map.get(sid, [])
+            parent_sid = best_prev.get(sid) or (preds[0] if preds else None)
+            spans.append(
+                {
+                    "span_id": f"step:{sid}",
+                    "parent_id": f"step:{parent_sid}" if parent_sid is not None else None,
+                    "step_id": sid,
+                    "member": sess or "unassigned",
+                    "kind": str(r[2] or "task"),
+                    "title": str(r[1] or f"step-{sid}")[:100],
+                    "status": str(r[3] or "pending"),
+                    "start_ms": start_ms,
+                    "dur_ms": dur_ms,
+                    "tokens": tok,
+                    "input_tokens": int(st_tele.get("pure") or 0),
+                    "cache_read_tokens": int(st_tele.get("cached") or 0),
+                    "output_tokens": int(st_tele.get("out") or 0),
+                    "cost_usd": round(step_cost, 4),
+                    "is_critical_path": sid in crit_set,
+                }
+            )
+
+        # Attach child sub-spans from events WHERE scope_id IN (...) AND event_type LIKE 'span.%'
+        if "events" in _auth._table_names(conn):
+            ev_scopes = [target_scope]
+            ev_marks = ",".join("?" * len(ev_scopes))
+            ev_rows = conn.execute(
+                f"SELECT seq, ts, scope_id, event_type, actor, payload_json FROM events "
+                f"WHERE scope_id IN ({ev_marks}) AND event_type LIKE 'span.%' ORDER BY seq ASC LIMIT 500",
+                tuple(ev_scopes),
+            ).fetchall()
+            for ev in ev_rows:
+                ev_seq, ev_ts = int(ev[0]), float(ev[1] or base_ts)
+                ev_type, ev_actor = str(ev[3] or "span.event"), str(ev[4] or "").strip()
+                ev_payload = _auth._parse_json_field(ev[5], {})
+                if not isinstance(ev_payload, dict):
+                    ev_payload = {}
+                ev_dur_ms = max(1, int(round(float(ev_payload.get("duration_ms") or ev_payload.get("dur_ms") or 1.0))))
+                matched_sid: int | None = None
+                raw_psid = ev_payload.get("step_id")
+                if raw_psid is not None:
+                    try:
+                        cand_id = int(raw_psid)
+                        if cand_id in step_windows:
+                            matched_sid = cand_id
+                    except (TypeError, ValueError):
+                        pass
+                if matched_sid is None and ev_actor:
+                    actor_canon = tip_map.get(ev_actor, role_name_to_sess.get(ev_actor.lower(), ev_actor))
+                    actor_l = ev_actor.lower()
+                    best_dist: float | None = None
+                    for cand_sid, (w_st, w_en, w_sess, w_name) in step_windows.items():
+                        if actor_canon != w_sess and ev_actor != w_sess and actor_l != w_name:
+                            continue
+                        if (w_st - 1.0) <= ev_ts <= (w_en + 1.0):
+                            matched_sid = cand_sid
+                            break
+                        dist = min(abs(ev_ts - w_st), abs(ev_ts - w_en))
+                        if best_dist is None or dist < best_dist:
+                            best_dist = dist
+                            matched_sid = cand_sid
+                ev_start_ts = max(base_ts, ev_ts - (ev_dur_ms / 1000.0))
+                ev_start_ms = max(0, int(round((ev_start_ts - base_ts) * 1000.0)))
+                max_end_ms = max(max_end_ms, ev_start_ms + ev_dur_ms)
+                spans.append(
+                    {
+                        "span_id": f"span:{ev_seq}",
+                        "parent_id": f"step:{matched_sid}" if matched_sid is not None else None,
+                        "step_id": matched_sid,
+                        "member": ev_actor or "system",
+                        "kind": ev_type,
+                        "title": str(ev_payload.get("tool_name") or ev_payload.get("label") or ev_type)[:100],
+                        "status": "error" if ev_payload.get("error") else "done",
+                        "start_ms": ev_start_ms,
+                        "dur_ms": ev_dur_ms,
+                        "tokens": int(ev_payload.get("tokens") or 0),
+                        "cost_usd": round(float(ev_payload.get("cost_usd") or 0.0), 4),
+                        "is_critical_path": False,
+                    }
+                )
+
+        return {
+            "ok": True,
+            "root_swarm_id": root_id,
+            "scope_id": target_scope,
+            "total_dur_ms": max_end_ms,
+            "total_tokens": total_tokens,
+            "spans": spans,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"flamegraph failed: {exc}"}
+    finally:
+        _auth._close_quietly(conn)
+
+
+_TRANSCRIPT_FIELDS = (
+    "id",
+    "role",
+    "content",
+    "tool_call_id",
+    "tool_calls",
+    "tool_name",
+    "tool_call_labels",
+    "timestamp",
+    "finish_reason",
+    "reasoning",
+    "reasoning_content",
+    "display_kind",
+    "display_metadata",
+)
+
+
+def _transcript_for_conn(
+    bus: sqlite3.Connection,
+    state: sqlite3.Connection,
+    board: Any,
+    *,
+    root_id: str,
+    eff_viewer: str,
+    member_id: str,
+    scope_id: str = "",
+    limit: int = 100,
+    after: int = 0,
+    before: int = 0,
+    include_tools: bool = False,
+    max_bytes: int = 512_000,
+    viewer_aliases: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    _, _, root_owner_aliases = _auth._effective_root_owner(bus, board, root_id)
+    eff_aliases = viewer_aliases or ((eff_viewer,) if eff_viewer else ())
+    if not _auth._viewer_is_authorized_root_owner(bus, root_id, eff_viewer, eff_aliases, root_owner_aliases):
+        return {
+            "ok": False,
+            "error": (
+                "owner only: a lane's conversation is readable only by the root swarm's "
+                "owner_session."
+            ),
+        }
+
+    req_scope = (scope_id or "").strip()
+    if req_scope.lower() == "all":
+        req_scope = ""
+    has_tip = "tip_session_id" in _auth._table_columns(bus, "roster")
+    tip_col = "r.tip_session_id" if has_tip else "'' AS tip_session_id"
+    tip_where = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
+    tr_params: tuple[Any, ...] = (
+        (root_id, member_id, member_id, req_scope, req_scope)
+        if has_tip
+        else (root_id, member_id, req_scope, req_scope)
+    )
+    row = bus.execute(
+        f"SELECT r.child_session, r.role_name, r.role_profile, r.state, r.scope_id, {tip_col}, "
+        f"st.work_packet_json "
+        f"FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+        f"LEFT JOIN steps st ON st.scope_id=r.scope_id AND st.child_session=r.child_session "
+        f"WHERE s.root_swarm_id=? AND (r.child_session=?{tip_where}) AND (?='' OR r.scope_id=?) "
+        f"ORDER BY r.started_ts DESC LIMIT 1",
+        tr_params,
+    ).fetchone()
+    if row is None:
+        return {"ok": False, "error": "that member is not in this room"}
+
+    canon_session_id = str(row["child_session"] or "")
+    tip_session_id = str(row["tip_session_id"] or "")
+    state_session_id = tip_session_id or canon_session_id
+    name = str(row["role_name"] or "")
+    kind = str(row["role_profile"] or "")
+    life = str(row["state"] or "")
+    goal = ""
+    wp_raw = row["work_packet_json"]
+    if wp_raw:
+        try:
+            wp = json.loads(wp_raw)
+            if isinstance(wp, dict):
+                goal = str(wp.get("objective") or wp.get("brief") or "")
+        except Exception:
+            goal = ""
+
+    model_row = state.execute("SELECT model FROM sessions WHERE id=?", (state_session_id,)).fetchone()
+    if model_row is None and state_session_id != member_id:
+        model_row = state.execute("SELECT model FROM sessions WHERE id=?", (member_id,)).fetchone()
+    model = str(model_row[0] or "") if model_row else ""
+
+    after_id = max(0, int(after or 0))
+    before_id = max(0, int(before or 0))
+    lim = max(1, min(int(limit or 100), 500))
+    budget = max(2000, min(int(max_bytes or 512_000), 2_000_000))
+
+    msg_cols = _state_table_columns(state, "messages")
+    select_exprs = [col if col in msg_cols else f"NULL AS {col}" for col in _TRANSCRIPT_FIELDS]
+    role_filter = "" if include_tools else " AND (role IS NULL OR role!='tool')"
+    total_count = int(
+        state.execute(
+            f"SELECT COUNT(*) FROM messages WHERE session_id=?{role_filter}",
+            (state_session_id,),
+        ).fetchone()[0]
+    )
+    if after_id > 0 and before_id <= 0:
+        ordered_rows = list(
+            state.execute(
+                f"SELECT {', '.join(select_exprs)} FROM messages "
+                f"WHERE session_id=? AND id>?{role_filter} ORDER BY id ASC LIMIT ?",
+                (state_session_id, after_id, lim),
+            )
+        )
+    elif before_id > 0:
+        where_extra = " AND id>? AND id<?" if after_id > 0 else " AND id<?"
+        q_params: tuple[Any, ...] = (
+            (state_session_id, after_id, before_id, lim + 1)
+            if after_id > 0
+            else (state_session_id, before_id, lim + 1)
+        )
+        raw_rows = list(
+            state.execute(
+                f"SELECT {', '.join(select_exprs)} FROM messages "
+                f"WHERE session_id=?{where_extra}{role_filter} ORDER BY id DESC LIMIT ?",
+                q_params,
+            )
+        )
+        ordered_rows = list(reversed(raw_rows[:lim]))
+    else:
+        raw_rows = list(
+            state.execute(
+                f"SELECT {', '.join(select_exprs)} FROM messages "
+                f"WHERE session_id=?{role_filter} ORDER BY id DESC LIMIT ?",
+                (state_session_id, lim + 1),
+            )
+        )
+        ordered_rows = list(reversed(raw_rows[:lim]))
+
+    items: list[dict[str, Any]] = []
+    spent = 0
+    truncated_by = ""
+    for raw_r in ordered_rows:
+        md = dict(zip(_TRANSCRIPT_FIELDS, raw_r))
+        role = str(md.get("role") or "")
+        if role == "tool" and not include_tools:
+            continue
+
+        raw_content = str(md.get("content") or "")
+        parsed_calls_raw = _auth._parse_json_field(md.get("tool_calls"), [])
+        parsed_calls = parsed_calls_raw if isinstance(parsed_calls_raw, list) else []
+        parsed_labels = _auth._parse_json_field(md.get("tool_call_labels"), None)
+        parsed_disp_meta = _auth._parse_json_field(md.get("display_metadata"), None)
+        if parsed_disp_meta is None and md.get("display_metadata") not in (None, ""):
+            parsed_disp_meta = str(md.get("display_metadata"))
+
+        text = raw_content
+        if not text and parsed_calls:
+            names = [
+                str((c.get("function") or {}).get("name") or c.get("name") or "")
+                for c in parsed_calls
+                if isinstance(c, dict)
+            ]
+            text = " -> ".join(n for n in names if n)
+        cap = 8000 if role == "tool" else 16_000
+        clipped_content = raw_content[:cap] if raw_content else ""
+        text = text[:cap]
+        reasoning_val = str(md.get("reasoning") or "")[:16_000]
+        reasoning_content_val = str(md.get("reasoning_content") or "")[:16_000]
+
+        encoded_len = len(text.encode("utf-8")) + len(reasoning_val.encode("utf-8")) + len(reasoning_content_val.encode("utf-8"))
+        if parsed_calls:
+            encoded_len += len(json.dumps(parsed_calls, ensure_ascii=False, default=str).encode("utf-8"))
+        if spent + encoded_len > budget:
+            cut = max(0, budget - spent)
+            if cut < 200:
+                truncated_by = "max_bytes"
+                break
+            text = text[:cut]
+            clipped_content = clipped_content[:cut]
+            encoded_len = len(text.encode("utf-8"))
+            truncated_by = "max_bytes"
+        spent += encoded_len
+
+        tool_name_val = str(md.get("tool_name") or "")
+        finish_reason_val = str(md.get("finish_reason") or "")
+        items.append(
+            {
+                "id": int(md["id"]),
+                "role": role,
+                "content": clipped_content,
+                "text": text,
+                "tool": tool_name_val,
+                "tool_name": tool_name_val,
+                "tool_call_id": str(md.get("tool_call_id") or ""),
+                "tool_calls": parsed_calls,
+                "tool_call_labels": parsed_labels,
+                "truncated": len(raw_content) > len(text),
+                "ts": md.get("timestamp"),
+                "timestamp": md.get("timestamp"),
+                "finish_reason": finish_reason_val,
+                "is_commentary": bool(role == "assistant" and bool(parsed_calls)),
+                "reasoning": reasoning_val,
+                "reasoning_content": reasoning_content_val,
+                "display_kind": str(md.get("display_kind") or ""),
+                "display_metadata": parsed_disp_meta,
+            }
+        )
+        if truncated_by:
+            break
+
+    head = int(
+        state.execute(
+            "SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?", (state_session_id,)
+        ).fetchone()[0]
+    )
+    live_stream = _auth._live_stream_for_member(
+        board,
+        tuple(dict.fromkeys(s for s in (state_session_id, member_id, canon_session_id) if s)),
+        life=life,
+    )
+    oldest_id = int(items[0]["id"]) if items else 0
+    has_more_older = bool(
+        items
+        and state.execute(
+            f"SELECT 1 FROM messages WHERE session_id=? AND id<?{role_filter} LIMIT 1",
+            (state_session_id, oldest_id),
+        ).fetchone()
+    )
+    return {
+        "ok": True,
+        "swarm_id": root_id,
+        "scope_id": str(row["scope_id"]),
+        "member": member_id,
+        "name": name,
+        "kind": kind,
+        "state": life,
+        "goal": goal,
+        "model": model,
+        "head": head,
+        "count": len(items),
+        "total_count": total_count,
+        "oldest_id": oldest_id,
+        "has_more_older": has_more_older,
+        "bytes": spent,
+        "max_bytes": budget,
+        "include_tools": bool(include_tools),
+        "truncated": bool(truncated_by),
+        "truncated_by": truncated_by,
+        "items": items,
+        "live_stream": live_stream,
+    }
+
+
+def transcript(
+    viewer: str = "",
+    member: str = "",
+    scope_id: str = "",
+    limit: int = 100,
+    after: int = 0,
+    before: int = 0,
+    include_tools: bool = False,
+    max_bytes: int = 512_000,
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """One lane's conversation read-only from Hermes ``state.db`` — strictly root owner only."""
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(request, viewer, stored_session, response)
+    if err_payload is not None:
+        return err_payload
+
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases)
+    state_path = _auth._state_db()
+    if bus_path is None or not bus_path.exists():
+        return {"ok": False, "error": "transcript unavailable: swarm_bus.db not found"}
+    if not state_path.exists():
+        return {"ok": False, "error": f"transcript unavailable: {state_path.name} not found"}
+    member_id = (member or "").strip()
+    if not member_id:
+        return {"ok": False, "error": "member is required (a roster session id)"}
+
+    try:
+        bus = _auth._open_ro(bus_path)
+        state_conn = _auth._open_state()
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"transcript unavailable: {exc}"}
+
+    try:
+        board = _auth._board_state()
+        root_id = board.resolve_room(bus, "", eff_viewer, viewer_aliases=aliases)
+        if not root_id:
+            return {"ok": False, "error": "no swarm room for this viewer"}
+        out = _transcript_for_conn(
+            bus,
+            state_conn,
+            board,
+            root_id=root_id,
+            eff_viewer=eff_viewer,
+            member_id=member_id,
+            scope_id=scope_id,
+            limit=limit,
+            after=after,
+            before=before,
+            include_tools=include_tools,
+            max_bytes=max_bytes,
+            viewer_aliases=aliases,
+        )
+        if not out.get("ok") and "owner only" in str(out.get("error") or "").lower() and response is not None:
+            response.status_code = 403
+        return out
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"transcript unavailable: {exc}"}
+    finally:
+        _auth._close_quietly(bus, state_conn)

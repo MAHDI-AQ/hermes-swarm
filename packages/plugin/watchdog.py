@@ -31,6 +31,8 @@ STALE_ESC_S = 60.0
 IDLE_ABANDONMENT_S = 86400.0
 HEARTBEAT_DEFAULT_S = 120.0
 HEARTBEAT_LONG_TOOL_S = 300.0
+WAL_MAINT_INTERVAL_S = 60.0
+WAL_PASSIVE_THRESHOLD_BYTES = 16 * 1024 * 1024
 NUDGE_BACKOFF_1_TO_2_S = 30.0
 NUDGE_BACKOFF_2_TO_ESC_S = 60.0
 MAX_NUDGES_PER_TARGET = 2
@@ -71,6 +73,7 @@ _CTX: Any = None
 _POLL_S = POLL_DEFAULT_S
 _BUDGETS: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
 _FROZEN_NOTIFIED: collections.OrderedDict[tuple[str, int, int], float] = collections.OrderedDict()
+_LAST_WAL_CHECK_TS: dict[str, float] = {}
 _STATS: dict[str, Any] = {
     "sweeps": 0,
     "actions": 0,
@@ -309,6 +312,36 @@ def _has_live_stream_activity(sid: str, now_ts: float, *, ctx: Any = None) -> bo
     eh = _event_hub()
     if eh is None:
         return False
+    _ACTIVE_PHASES = ("thinking", "generating", "streaming", "tool", "tools", "tool_running", "awaiting_tool")
+    hb_def = _stall_threshold("heartbeat_default_s", "HEARTBEAT_DEFAULT_S", ctx)
+    hb_long = _stall_threshold("heartbeat_long_tool_s", "HEARTBEAT_LONG_TOOL_S", ctx)
+
+    # Check unbounded active-turn liveness table FIRST so >128 concurrent agents never suffer LRU eviction stalls.
+    meta_fn = getattr(eh, "stream_active_turn_meta", None)
+    if not callable(meta_fn):
+        store = getattr(eh, "LIVE_MEMBER_STREAM", None)
+        meta_fn = getattr(store, "active_turn_meta", None) if store is not None else None
+    if callable(meta_fn):
+        with contextlib.suppress(Exception):
+            meta = meta_fn(sid)
+            if isinstance(meta, dict):
+                phase = str(meta.get("phase") or "").strip().lower()
+                has_tools = bool(meta.get("has_active_tools"))
+                if phase in _ACTIVE_PHASES or has_tools:
+                    upd = float(meta.get("updated_ts") or meta.get("turn_started_ts") or 0.0)
+                    if upd > 0.0:
+                        tool_name = str(meta.get("active_tool_name") or "").strip().lower()
+                        is_long = tool_name in _LONG_RUNNING_TOOLS
+                        if not is_long:
+                            tool_names = meta.get("active_tool_names") or ()
+                            is_long = any(
+                                str(t or "").strip().lower() in _LONG_RUNNING_TOOLS
+                                for t in tool_names
+                            )
+                        limit = hb_long if is_long else hb_def
+                        if (now_ts - upd) < limit:
+                            return True
+
     snap_fn = getattr(eh, "stream_snapshot", None)
     if not callable(snap_fn):
         return False
@@ -319,7 +352,7 @@ def _has_live_stream_activity(sid: str, now_ts: float, *, ctx: Any = None) -> bo
         phase = str(snap.get("phase") or "").strip().lower()
         active_tools = snap.get("active_tools")
         has_tools = isinstance(active_tools, dict) and bool(active_tools)
-        if phase not in ("thinking", "generating", "streaming", "tool", "tools") and not has_tools:
+        if phase not in _ACTIVE_PHASES and not has_tools:
             return False
         upd = float(snap.get("updated_ts") or snap.get("turn_started_ts") or 0.0)
         if upd <= 0.0:
@@ -332,10 +365,8 @@ def _has_live_stream_activity(sid: str, now_ts: float, *, ctx: Any = None) -> bo
                 for t in active_tools.values()
                 if isinstance(t, dict)
             )
-        hb_def = _stall_threshold("heartbeat_default_s", "HEARTBEAT_DEFAULT_S", ctx)
-        hb_long = _stall_threshold("heartbeat_long_tool_s", "HEARTBEAT_LONG_TOOL_S", ctx)
         limit = hb_long if is_long else hb_def
-        return 0.0 <= (now_ts - upd) < limit
+        return (now_ts - upd) < limit
     return False
 
 
@@ -1434,6 +1465,70 @@ def _run_scope(
     return actions
 
 
+def _conn_main_db_file(conn: sqlite3.Connection) -> str:
+    try:
+        for _seq, name, filename in conn.execute("PRAGMA database_list").fetchall():
+            if str(name) == "main":
+                return str(filename or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def maybe_passive_wal_checkpoint(
+    conn: sqlite3.Connection,
+    *,
+    now: float | None = None,
+    threshold_bytes: int | None = None,
+    interval_s: float | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Every 60s per DB, run non-blocking PRAGMA wal_checkpoint(PASSIVE) if companion -wal exceeds 16 MiB."""
+    eff_now = float(now) if now is not None else time.time()
+    eff_thresh = WAL_PASSIVE_THRESHOLD_BYTES if threshold_bytes is None else max(0, int(threshold_bytes))
+    eff_interval = WAL_MAINT_INTERVAL_S if interval_s is None else max(0.0, float(interval_s))
+    db_file = _conn_main_db_file(conn)
+    if not db_file or db_file in (":memory:", "file::memory:") or db_file.startswith("file:"):
+        return {"ok": True, "checkpointed": False, "reason": "in_memory"}
+    db_key = os.path.normcase(os.path.abspath(db_file))
+    with _STATE_LOCK:
+        if not force:
+            last_ts = _LAST_WAL_CHECK_TS.get(db_key, 0.0)
+            if last_ts > 0.0 and (eff_now - last_ts) < eff_interval:
+                return {"ok": True, "checkpointed": False, "reason": "throttled", "db_path": db_file}
+        _LAST_WAL_CHECK_TS[db_key] = eff_now
+    wal_path = db_file + "-wal"
+    try:
+        wal_size = os.path.getsize(wal_path) if os.path.isfile(wal_path) else 0
+    except OSError:
+        wal_size = 0
+    if wal_size <= eff_thresh:
+        return {
+            "ok": True,
+            "checkpointed": False,
+            "reason": "below_threshold",
+            "wal_bytes": wal_size,
+            "threshold_bytes": eff_thresh,
+            "db_path": db_file,
+        }
+    try:
+        row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        busy, log_frames, ckpt_frames = (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
+        return {
+            "ok": True,
+            "checkpointed": True,
+            "mode": "PASSIVE",
+            "wal_bytes": wal_size,
+            "busy": busy,
+            "log_frames": log_frames,
+            "checkpointed_frames": ckpt_frames,
+            "db_path": db_file,
+        }
+    except Exception as exc:
+        _log.debug("watchdog passive WAL checkpoint failed (%s): %s", db_file, exc)
+        return {"ok": False, "checkpointed": False, "error": str(exc), "db_path": db_file}
+
+
 def run_once(
     conn: sqlite3.Connection,
     *,
@@ -1461,6 +1556,22 @@ def run_once(
             sweep_fn(conn)
         except Exception as exc:
             _log.debug("watchdog sweep_expired_claims skipped: %s", exc)
+
+    try:
+        maybe_passive_wal_checkpoint(conn, now=now_ts)
+    except Exception as exc:
+        _log.debug("watchdog passive WAL maintenance skipped: %s", exc)
+
+    ret_fn = getattr(b, "retention_pass", None)
+    if callable(ret_fn):
+        db_file = _conn_main_db_file(conn)
+        if db_file and db_file not in (":memory:", "file::memory:") and not db_file.startswith("file:"):
+            try:
+                root_fn = getattr(b, "swarm_bus_root", None)
+                eff_root = root_fn(db_file) if callable(root_fn) else None
+                ret_fn(conn, max_budget_ms=50.0, bus_root=eff_root)
+            except Exception as exc:
+                _log.debug("watchdog retention_pass skipped: %s", exc)
 
     open_scopes = [
         dict(r)
@@ -1514,6 +1625,17 @@ def _sweep_once_from_disk(
             targets.append(cand)
     else:
         seen_targets: set[str] = set()
+        # The default (base) bus DB is the pre-partition legacy root: only an explicit
+        # override may sweep it, never lineage leftovers from old single-DB runs.
+        env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+        default_norm = ""
+        if not env_ov:
+            db_fn = getattr(b, "db_path", None)
+            if callable(db_fn):
+                try:
+                    default_norm = os.path.normcase(os.path.abspath(str(db_fn())))
+                except Exception:
+                    default_norm = ""
         lineage_fn = getattr(b, "lineage_active_roots", None)
         if callable(lineage_fn):
             try:
@@ -1522,22 +1644,28 @@ def _sweep_once_from_disk(
                     if not p or not os.path.isfile(p):
                         continue
                     norm_p = os.path.normcase(os.path.abspath(p))
+                    if default_norm and norm_p == default_norm:
+                        continue
                     if norm_p not in seen_targets and b.has_open_scopes(p):
                         seen_targets.add(norm_p)
                         targets.append(p)
             except Exception as exc:
                 _log.debug("watchdog lineage_active_roots failed: %s", exc)
-        # Preserve explicit override / test-monkeypatched single-DB sweeps while ignoring stale legacy swarm_bus.db.
-        env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
-        db_fn = getattr(b, "db_path", None)
-        is_patched = callable(db_fn) and getattr(db_fn, "__module__", "") != getattr(b, "__name__", "")
-        ov_cand = env_ov or (str(db_fn()) if is_patched else "")
-        if ov_cand and os.path.isfile(ov_cand) and b.has_open_scopes(ov_cand):
-            norm_ov = os.path.normcase(os.path.abspath(ov_cand))
+        if env_ov and os.path.isfile(env_ov) and b.has_open_scopes(env_ov):
+            norm_ov = os.path.normcase(os.path.abspath(env_ov))
             if norm_ov not in seen_targets:
                 seen_targets.add(norm_ov)
-                targets.append(ov_cand)
+                targets.append(env_ov)
     if not targets:
+        ret_fn = getattr(b, "retention_pass", None)
+        root_fn = getattr(b, "swarm_bus_root", None)
+        if callable(ret_fn) and callable(root_fn):
+            try:
+                eff_root = Path(root_fn(db_path if db_path is not None else None))
+                if eff_root.is_dir():
+                    ret_fn(None, max_budget_ms=50.0, bus_root=eff_root)
+            except Exception as exc:
+                _log.debug("watchdog idle retention_pass skipped: %s", exc)
         return None
     if not _SWEEP_LOCK.acquire(blocking=False):
         return None
@@ -1656,6 +1784,7 @@ def reset_state_for_tests() -> None:
         _POLL_S = POLL_DEFAULT_S
         _BUDGETS.clear()
         _FROZEN_NOTIFIED.clear()
+        _LAST_WAL_CHECK_TS.clear()
         _STATS["sweeps"] = 0
         _STATS["actions"] = 0
         _STATS["last_sweep_ts"] = 0.0

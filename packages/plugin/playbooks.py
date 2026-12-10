@@ -1,6 +1,7 @@
 """Opt-in, isolated Reflexion Playbook SQLite store (<HERMES_HOME>/plugin-data/swarm-bus/playbooks.db)."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -8,6 +9,11 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    from . import path_utils as _path_utils
+except ImportError:  # pragma: no cover
+    _path_utils = None  # type: ignore[assignment]
 
 _UNSAFE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("url", re.compile(r"https?://", re.IGNORECASE)),
@@ -17,8 +23,26 @@ _UNSAFE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def resolve_playbooks_db_path(bus_root: str | os.PathLike[str] | None = None) -> Path:
+    """Resolve canonical <bus_root>/playbooks.db, collapsing partition paths to the shared bus root."""
+    if bus_root is not None and str(bus_root).strip():
+        p = Path(os.fspath(bus_root)).expanduser()
+        if p.name == "playbooks.db":
+            return p
+        if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            p = p.parent
+        if p.parent.name == "sessions":
+            p = p.parent.parent
+        return p / "playbooks.db"
+    if _path_utils is not None and callable(getattr(_path_utils, "swarm_bus_root", None)):
+        return Path(_path_utils.swarm_bus_root()) / "playbooks.db"
+    return default_playbooks_db_path()
+
+
 def default_playbooks_db_path() -> Path:
     """Resolve isolated playbooks.db under <HERMES_HOME>/plugin-data/swarm-bus/playbooks.db."""
+    if _path_utils is not None and callable(getattr(_path_utils, "swarm_bus_root", None)):
+        return Path(_path_utils.swarm_bus_root()) / "playbooks.db"
     hh = os.environ.get("HERMES_HOME")
     if hh:
         base = Path(hh)
@@ -52,13 +76,28 @@ def ensure_playbooks_schema(conn: sqlite3.Connection) -> None:
 
 
 def _connect_pb(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
-    target = Path(db_path) if db_path is not None else default_playbooks_db_path()
+    target = Path(db_path) if db_path is not None else resolve_playbooks_db_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
     ensure_playbooks_schema(conn)
     return conn
+
+
+def _unwrap_legacy_tuple_guidance(raw: str) -> tuple[bool, str]:
+    """Detect and unwrap legacy tuple-stringified guidance rows like \"(True, '...')\"."""
+    s = str(raw or "").strip()
+    if len(s) >= 8 and s.startswith("(") and s.endswith(")") and (s.startswith("(True,") or s.startswith("(False,")):
+        try:
+            parsed = ast.literal_eval(s)
+            if isinstance(parsed, tuple) and len(parsed) == 2 and isinstance(parsed[0], bool) and isinstance(parsed[1], str):
+                return True, parsed[1].strip()
+        except Exception:
+            pass
+    return False, s
 
 
 def sanitize_playbook_guidance(text: str) -> tuple[bool, str]:
@@ -83,6 +122,9 @@ def _format_rule(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     except Exception:
         tags = []
     d["stack_tags"] = [str(t).strip().lower() for t in tags if str(t or "").strip()]
+    changed_g, unwrapped_g = _unwrap_legacy_tuple_guidance(str(d.get("guidance") or ""))
+    if changed_g:
+        d["guidance"] = unwrapped_g
     return d
 
 
@@ -173,7 +215,7 @@ def select_active_rules(
     max_tokens: int = 120,
 ) -> list[dict[str, Any]]:
     """Select up to max_rules (<=3) sanitized active playbook rules within max_tokens (<=120)."""
-    target_path = Path(db_path) if db_path is not None else default_playbooks_db_path()
+    target_path = Path(db_path) if db_path is not None else resolve_playbooks_db_path()
     if not target_path.exists():
         return []
     dom = str(domain or "").strip().lower()
@@ -193,6 +235,26 @@ def select_active_rules(
             rows = conn.execute(
                 "SELECT * FROM playbook_rules WHERE status='active' ORDER BY confidence DESC, success_runs DESC, rule_id DESC LIMIT 40"
             ).fetchall()
+        healed = False
+        now = time.time()
+        for r in rows:
+            raw_g = str(r["guidance"] or "")
+            changed_g, unwrapped_g = _unwrap_legacy_tuple_guidance(raw_g)
+            if changed_g:
+                ok_fix, clean_fix = sanitize_playbook_guidance(unwrapped_g)
+                if ok_fix:
+                    conn.execute(
+                        "UPDATE playbook_rules SET guidance=?, updated_ts=? WHERE rule_id=?",
+                        (clean_fix, now, int(r["rule_id"])),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE playbook_rules SET status='demoted', updated_ts=? WHERE rule_id=?",
+                        (now, int(r["rule_id"])),
+                    )
+                healed = True
+        if healed:
+            conn.commit()
     finally:
         conn.close()
 
@@ -254,7 +316,7 @@ def record_rule_outcome(
 
 def playbook_stats(db_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Return aggregate counts for playbooks.db without creating an empty DB unless missing is ok."""
-    target = Path(db_path) if db_path is not None else default_playbooks_db_path()
+    target = Path(db_path) if db_path is not None else resolve_playbooks_db_path()
     if not target.exists():
         return {"ok": True, "db_path": str(target), "total_rules": 0, "active_rules": 0, "quarantined_rules": 0, "demoted_rules": 0}
     conn = _connect_pb(target)

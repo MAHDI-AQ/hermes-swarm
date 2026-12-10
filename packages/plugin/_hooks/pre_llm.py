@@ -1,0 +1,714 @@
+"""Pre/post-LLM hooks, stale notice guarding, system prompt section, and DelegationProvider."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+import re
+import time
+from collections.abc import Mapping
+from typing import Any
+
+from .facade import import_plugin_module as _import_plugin_module
+
+_event_hub = _import_plugin_module(__package__, "event_hub")
+_policies = _import_plugin_module(__package__, "policies")
+_rs = _import_plugin_module(__package__, "runtime_state")
+from .opt_in import (
+    _classify_opt_out_message, _extract_message_text, _is_explicit_swarm_opt_in_message,
+    _is_slash_or_skill_opt_in_message, _is_synthetic_user_frame, _maybe_title_composer_paste_session,
+    _rearm_put, _rearm_take, logger,
+)
+
+
+_SWARM_HTML_NOTICE_RE = re.compile(r"^<!--\s*swarm\s+([^>]+?)\s*-->", re.IGNORECASE)
+_SWARM_NOTICE_KV_RE = re.compile(r"^\[swarm-notice\s+([^\]]+)\]", re.IGNORECASE)
+_SYSTEM_NOTE_SWARM_RE = re.compile(r"^\[System\s+note:\s*swarm\s+([^\]]+)\]", re.IGNORECASE)
+_ESC_NOTICE_RE = re.compile(r"^\[Escalation\s+step=(\d+)\s+#(\d+)\]", re.IGNORECASE)
+_SENDER_NOTICE_RE = re.compile(r"^\[[A-Za-z0-9_.:@-]{1,40}\s+#(\d+)\]")
+_SCOPE_READY_RE = re.compile(r"^\[Scope\s+Ready\]", re.IGNORECASE)
+
+
+def _mark_steer_seen_ram(session_id: str, msg_id: int) -> bool:
+    key = (session_id, int(msg_id))
+    now = time.monotonic()
+    with _rs._SEEN_STEER_LOCK:
+        if key in _rs._SEEN_STEERS:
+            return False
+        _rs._SEEN_STEERS[key] = now
+        _rs._SEEN_STEERS.move_to_end(key)
+        while len(_rs._SEEN_STEERS) > _rs._SEEN_STEER_CAP:
+            _rs._SEEN_STEERS.popitem(last=False)
+        return True
+
+
+def _parse_swarm_notice_details(user_message: Any) -> tuple[str, int, int, bool, bool] | None:
+    text = _rs._coerce_text(user_message, 2000).lstrip()
+    if not text:
+        return None
+    m_kv = _SYSTEM_NOTE_SWARM_RE.match(text) or _SWARM_HTML_NOTICE_RE.match(text) or _SWARM_NOTICE_KV_RE.match(text)
+    if m_kv:
+        kv_str = m_kv.group(1)
+        scope_id = ""
+        msg_id = 0
+        step_id = 0
+        is_final = False
+        for tok in kv_str.split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip().rstrip(",;)")
+            if k == "scope":
+                scope_id = v
+            elif k in ("msg_id", "id") and v.isdigit():
+                msg_id = int(v)
+            elif k in ("step", "step_ready") and v.isdigit():
+                step_id = int(v)
+            elif k == "final" and v.lower() in ("1", "true", "yes"):
+                is_final = True
+        return scope_id, msg_id, step_id, True, is_final
+    if not text.startswith("["):
+        return None
+    m_esc = _ESC_NOTICE_RE.match(text)
+    if m_esc:
+        return "", int(m_esc.group(2)), int(m_esc.group(1)), False, False
+    m_snd = _SENDER_NOTICE_RE.match(text)
+    if m_snd:
+        return "", int(m_snd.group(1)), 0, False, False
+    if _SCOPE_READY_RE.match(text):
+        return "", 0, 0, False, False
+    return None
+
+
+def _parse_swarm_notice(user_message: Any) -> tuple[str, int, int, bool] | None:
+    details = _parse_swarm_notice_details(user_message)
+    return details[:4] if details is not None else None
+
+
+def _has_final_notice_delivered(session_id: str, scope_id: str, msg_id: int) -> bool:
+    if not session_id or not scope_id or msg_id <= 0:
+        return False
+    canon_hint = _rs._tip_alias_get(session_id) or session_id
+    with _rs._SEEN_STEER_LOCK:
+        return any(
+            (sid, scope_id, int(msg_id)) in _rs._FINAL_NOTICES_DELIVERED
+            for sid in dict.fromkeys((session_id, canon_hint))
+            if sid
+        )
+
+
+def _mark_final_notice_delivered(session_id: str, scope_id: str, msg_id: int) -> None:
+    if not session_id or not scope_id or msg_id <= 0:
+        return
+    canon_hint = _rs._tip_alias_get(session_id) or session_id
+    now = time.monotonic()
+    with _rs._SEEN_STEER_LOCK:
+        for sid in dict.fromkeys((session_id, canon_hint)):
+            if not sid:
+                continue
+            key = (sid, scope_id, int(msg_id))
+            _rs._FINAL_NOTICES_DELIVERED[key] = now
+            _rs._FINAL_NOTICES_DELIVERED.move_to_end(key)
+        while len(_rs._FINAL_NOTICES_DELIVERED) > _rs._SEEN_STEER_CAP:
+            _rs._FINAL_NOTICES_DELIVERED.popitem(last=False)
+
+
+def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) -> str | None:
+    details = _parse_swarm_notice_details(user_message)
+    if details is None:
+        return None
+    notice_scope, msg_id, step_id, is_structured, is_final = details
+    raw_text = _rs._coerce_text(user_message, 2000).lstrip()
+    rest_text = _SYSTEM_NOTE_SWARM_RE.sub("", raw_text, count=1).lstrip()
+    rest_text = _SWARM_HTML_NOTICE_RE.sub("", rest_text, count=1).lstrip()
+    rest_text = _SWARM_NOTICE_KV_RE.sub("", rest_text, count=1).lstrip()
+    is_step_ready_notice = bool(re.search(r"\bstep_ready=\d+", raw_text[:240], re.IGNORECASE))
+    is_escalation_notice = bool(
+        re.search(r"\bkind=escalation\b", raw_text[:240], re.IGNORECASE)
+        or _ESC_NOTICE_RE.match(rest_text)
+        or rest_text.lower().startswith("[escalation ")
+    )
+    try:
+        eff_scope = notice_scope or (_rs._resolve_scope_for_session(conn, session_id, prefer_owned=True) or "")
+        if not eff_scope:
+            return None
+        sc = _rs._scope_get(conn, eff_scope)
+        is_closed = bool(sc is not None and (str(sc.get("state") or "open") == "closed" or sc.get("closed_ts")))
+        if is_closed and not is_final:
+            return "Stale swarm notice ignored (scope closed or already resolved)."
+        if is_closed and is_final and msg_id <= 0:
+            return "Stale swarm notice ignored (scope closed or already resolved)."
+
+        canon_hint = _rs._tip_alias_get(session_id) or session_id
+        owner_last_read = 0
+        if msg_id > 0:
+            try:
+                c_row = conn.execute(
+                    "SELECT COALESCE(MAX(last_read), 0) AS lr FROM cursors WHERE scope_id=? AND child_session IN (?, ?)",
+                    (eff_scope, session_id, canon_hint),
+                ).fetchone()
+                owner_last_read = int((c_row["lr"] if isinstance(c_row, Mapping) or hasattr(c_row, "keys") else c_row[0]) or 0) if c_row is not None else 0
+            except Exception:
+                owner_last_read = 0
+
+            msg_row = None
+            try:
+                msg_row = conn.execute("SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND id=? LIMIT 1", (eff_scope, msg_id)).fetchone()
+                if msg_row is None:
+                    msg_row = conn.execute("SELECT id, resolved_ts, kind, resolved_by FROM messages WHERE scope_id=? AND board_seq=? ORDER BY id DESC LIMIT 1", (eff_scope, msg_id)).fetchone()
+            except Exception:
+                try:
+                    msg_row = conn.execute("SELECT id, resolved_ts, '' AS kind, '' AS resolved_by FROM messages WHERE scope_id=? AND id=? LIMIT 1", (eff_scope, msg_id)).fetchone()
+                except Exception:
+                    msg_row = None
+            db_msg_id = msg_id
+            if msg_row is not None:
+                is_map = isinstance(msg_row, Mapping) or hasattr(msg_row, "keys")
+                db_msg_id = int((msg_row["id"] if is_map else msg_row[0]) or 0) or msg_id
+                resolved_ts = msg_row["resolved_ts"] if is_map else msg_row[1]
+                msg_kind = str((msg_row["kind"] if is_map else msg_row[2]) or "").strip().lower()
+                resolved_by = str((msg_row["resolved_by"] if is_map else msg_row[3]) or "").strip()
+                if resolved_ts is not None and float(resolved_ts or 0.0) > 0.0:
+                    if is_final or is_escalation_notice or msg_kind != "need_decision":
+                        return "Stale swarm notice ignored (scope closed or already resolved)."
+                    if resolved_by and resolved_by in (session_id, canon_hint):
+                        return "Stale swarm notice ignored (scope closed or already resolved)."
+                    if db_msg_id > 0 and owner_last_read >= db_msg_id:
+                        return "Stale swarm notice ignored (scope closed or already resolved)."
+            if is_closed and is_final:
+                if (db_msg_id > 0 and owner_last_read >= db_msg_id) or _has_final_notice_delivered(session_id, eff_scope, db_msg_id):
+                    return "Stale swarm notice ignored (scope closed or already resolved)."
+
+        if step_id > 0 and is_step_ready_notice:
+            sr_row = conn.execute("SELECT status FROM steps WHERE scope_id=? AND step_id=? LIMIT 1", (eff_scope, step_id)).fetchone()
+            if sr_row is not None:
+                st_status = str((sr_row["status"] if isinstance(sr_row, Mapping) or hasattr(sr_row, "keys") else sr_row[0]) or "").strip().lower()
+                if st_status in ("done", "cancelled", "failed"):
+                    return "Stale swarm notice ignored (scope closed or already resolved)."
+
+        if step_id > 0 and is_escalation_notice:
+            st_row = conn.execute("SELECT escalation_json FROM steps WHERE scope_id=? AND step_id=? LIMIT 1", (eff_scope, step_id)).fetchone()
+            if st_row is not None:
+                raw_esc = st_row["escalation_json"] if isinstance(st_row, Mapping) or hasattr(st_row, "keys") else st_row[0]
+                if raw_esc:
+                    try:
+                        esc = json.loads(raw_esc) if isinstance(raw_esc, str) else raw_esc
+                        if isinstance(esc, Mapping) and str(esc.get("state") or "") == "resolved":
+                            return "Stale swarm notice ignored (scope closed or already resolved)."
+                    except Exception:
+                        pass
+    except Exception as exc:
+        logger.debug("stale notice check fail-open: %s", exc)
+    return None
+
+
+def _on_pre_llm_call(
+    *,
+    session_id: str = "",
+    platform: str = "",
+    **kwargs: Any,
+) -> dict[str, str] | None:
+    """KV-cache safe turn-start hook with O(1) RAM cold-session short-circuit."""
+    if not session_id:
+        return None
+    try:
+        rearmed = _rearm_take(session_id)
+        role_hint = _rs._role_hint_take(session_id)
+        is_subagent = str(platform or "").strip().lower() == "subagent"
+        user_msg = kwargs.get("user_message")
+        has_notice = _parse_swarm_notice(user_msg) is not None
+        if is_subagent or "user_message" in kwargs:
+            _rs._record_live_llm_session(session_id)
+
+        # CS-2: O(1) RAM cold-session short-circuit before scanning hist[-120:] or stat'ing config.yaml
+        if (
+            not is_subagent
+            and not rearmed
+            and not role_hint
+            and not has_notice
+            and _rs._is_known_cold_session(session_id)
+            and not _rs._is_opted_in_ram(session_id)
+            and not _rs._is_discovery_locked(session_id)
+            and not _rs._is_opted_out_ram(session_id)
+            and not _rs._is_turn_status_only(session_id)
+        ):
+            u_txt = _extract_message_text(user_msg, 2048).lower()
+            if "swarm" not in u_txt and "subagent" not in u_txt and "solo" not in u_txt and "team" not in u_txt:
+                return None
+
+        explicit_opt_in = False
+        if not is_subagent and "user_message" in kwargs and not has_notice:
+            hist = kwargs.get("conversation_history")
+            if isinstance(hist, (list, tuple)) and not (_rs._is_opted_in_ram(session_id) or _rs._is_opted_out_ram(session_id)):
+                for msg in hist[-120:]:
+                    if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
+                        h_txt = msg.get("content")
+                        if _is_synthetic_user_frame(h_txt):
+                            continue
+                        h_hard_out, _ = _classify_opt_out_message(h_txt)
+                        if h_hard_out:
+                            _rs.mark_swarm_opt_out(session_id)
+                        elif _is_explicit_swarm_opt_in_message(h_txt):
+                            _rs.mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(h_txt), user_armed=True)
+                            explicit_opt_in = True
+
+            hard_opt_out, status_only = _classify_opt_out_message(user_msg)
+            if hard_opt_out:
+                _rs.mark_swarm_opt_out(session_id)
+                _rs._mark_turn_status_only(session_id, status_only)
+                explicit_opt_in = False
+                role_hint = ""
+            elif status_only:
+                _rs._mark_turn_status_only(session_id, True)
+                explicit_opt_in = False
+            else:
+                _rs._mark_turn_status_only(session_id, False)
+                if _is_explicit_swarm_opt_in_message(user_msg):
+                    was_armed = _rs._is_user_armed(session_id)
+                    _rs.mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(user_msg), user_armed=True)
+                    explicit_opt_in = True
+                    if not was_armed:
+                        with _rs._OPT_IN_LOCK:
+                            sticky_frozen_off = _rs._STICKY_PROMPT_MODE.get(session_id) is False
+                        if sticky_frozen_off:
+                            # Mid-session opt-in after a cold Turn 1: _system_prompt_section is frozen to ""
+                            # for KV-cache safety, so deliver the arming hint immediately on this turn.
+                            role_hint = f"{role_hint}\n\n{_rs._SWARM_ARMED_HINT}" if role_hint else _rs._SWARM_ARMED_HINT
+                        else:
+                            # Fresh Turn-1 opt-in: _system_prompt_section injects _ROOT_PROMPT_PREFIX cleanly
+                            # on this turn; keep pre_llm_call KV-cache silent and queue the one-shot hint.
+                            _rs._role_hint_put(session_id, _rs._SWARM_ARMED_HINT)
+                    _maybe_title_composer_paste_session(session_id, user_msg)
+
+        if not (
+            rearmed
+            or role_hint
+            or has_notice
+            or explicit_opt_in
+            or _rs._is_opted_in_ram(session_id)
+            or _rs._is_discovery_locked(session_id)
+        ):
+            if _rs._resolve_swarm_coords(session_id) is None:
+                db_key = _rs._resolve_hook_db_path(session_id) or ""
+                _rs._mark_known_cold_session(session_id, _rs._db_file_sig(db_key), db_key)
+                return None
+
+        # Only refresh config on active/armed sessions
+        _rs._maybe_refresh_config()
+
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is None:
+            parts = [p for p in (role_hint, rearmed) if p]
+            return {"context": "\n\n".join(parts)[: _rs.REARM_MAX_CHARS * 2]} if parts else None
+        try:
+            stale_reason = _stale_notice_block_reason(conn, session_id, user_msg)
+            if stale_reason:
+                _rs._clear_live_activity(session_id, reason="stale_notice")
+                return {"action": "block", "message": stale_reason}
+            if has_notice:
+                notice_details = _parse_swarm_notice_details(user_msg)
+                if notice_details and notice_details[4] and notice_details[1] > 0:
+                    eff_sc = notice_details[0] or (_rs._resolve_scope_for_session(conn, session_id, prefer_owned=True) or "")
+                    if eff_sc:
+                        _mark_final_notice_delivered(session_id, eff_sc, notice_details[1])
+
+            if not is_subagent:
+                try:
+                    owned = conn.execute("SELECT DISTINCT root_swarm_id FROM scopes WHERE owner_session=? AND state='open'", (session_id,)).fetchall()
+                    if owned:
+                        ld = _rs._loop_driver()
+                        rem_fn = getattr(ld, "remember_scope_owner", None) if ld is not None else None
+                        replay_fn = getattr(ld, "replay_pending_wakes", None) if ld is not None else None
+                        for r in owned:
+                            root_id = str(r[0] if not isinstance(r, Mapping) and not hasattr(r, "keys") else r["root_swarm_id"])
+                            if callable(rem_fn):
+                                rem_fn(root_id)
+                            if callable(replay_fn):
+                                now_m = time.monotonic()
+                                with _rs._REPLAY_LOCK:
+                                    last_try = float(_rs._REPLAY_COOLDOWN.get(root_id, 0.0))
+                                    in_cooldown = last_try > 0.0 and (now_m - last_try) < _rs._REPLAY_COOLDOWN_SECONDS
+                                if not in_cooldown:
+                                    has_pending = (
+                                        conn.execute(
+                                            "SELECT 1 FROM roster r JOIN scopes s ON r.scope_id=s.scope_id "
+                                            "WHERE s.root_swarm_id=? AND s.state='open' AND r.state IN ('waiting','idle','sleeping') AND r.pending_wake=1 LIMIT 1",
+                                            (root_id,),
+                                        ).fetchone() is not None
+                                    )
+                                    if has_pending:
+                                        with _rs._REPLAY_LOCK:
+                                            _rs._REPLAY_COOLDOWN[root_id] = now_m
+                                        try:
+                                            params = inspect.signature(replay_fn).parameters
+                                        except Exception:
+                                            params = {}
+                                        if "ctx" in params:
+                                            replay_fn(conn, root_id, ctx=_rs.get_plugin_ctx())
+                                        else:
+                                            replay_fn(conn, root_id)
+                except Exception as exc:
+                    logger.debug("pre_llm_call root owner rebind/replay skipped: %s", exc)
+
+            scope_id = _rs._resolve_scope_for_session(conn, session_id)
+            scope = _rs._scope_get(conn, scope_id) if scope_id else None
+            if scope_id and scope:
+                root_id = str(scope.get("root_swarm_id") or scope_id)
+                if str(scope.get("state") or "") == "open" and not scope.get("closed_ts") and _rs._is_explicit_swarm_scope(conn, scope):
+                    _rs._session_coords_set(session_id, root_id, scope_id)
+                    _rs._record_session_key_binding(session_id, str(kwargs.get("session_key") or ""))
+                    _rs._mark_recent_swarm_session(session_id)
+                    if not is_subagent:
+                        _rs.mark_swarm_opt_in(session_id, user_armed=True)
+                    _rs._set_live_activity(session_id, kind="thinking", label="Thinking…", tool="", root_swarm_id=root_id, scope_id=scope_id)
+                    try:
+                        ld_rt = _rs._loop_driver()
+                        if not bool(getattr(ld_rt, "_SHUTTING_DOWN", False)):
+                            wd = _rs._watchdog()
+                            ensure_fn = getattr(wd, "ensure_started", None) if wd is not None else None
+                            if callable(ensure_fn):
+                                ensure_fn(_rs.get_plugin_ctx())
+                    except Exception:
+                        pass
+
+            steer_line = ""
+            if scope_id and not (scope and (str(scope.get("state") or "open") == "closed" or scope.get("closed_ts"))):
+                member = _rs._roster_row(conn, scope_id, session_id)
+                canon_sid = str((member or {}).get("child_session") or session_id)
+                if member is not None:
+                    root_id = str((scope or {}).get("root_swarm_id") or scope_id)
+                    _rs._session_coords_set(canon_sid, root_id, scope_id)
+                    if session_id != canon_sid:
+                        _rs._session_coords_set(session_id, root_id, scope_id)
+                    _rs._record_session_key_binding(canon_sid, str(kwargs.get("session_key") or ""))
+                row = conn.execute(
+                    "SELECT id, sender_name, sender_session, body FROM messages "
+                    "WHERE scope_id=? AND kind='steer' AND to_session IN (?, ?) "
+                    "AND (steer_delivered_ts IS NULL OR steer_delivered_ts=0) ORDER BY id ASC LIMIT 1",
+                    (scope_id, canon_sid, session_id),
+                ).fetchone()
+                if row is not None:
+                    msg_id = int(row["id"])
+                    if _mark_steer_seen_ram(canon_sid, msg_id):
+                        sender = _rs._flat(row["sender_name"] or _rs._short_id(str(row["sender_session"] or "")), 80)
+                        order = _rs._flat(row["body"], 1600)
+                        steer_line = f'{_rs.DATA_PREFIX} Update from {sender}: "{order}"'
+
+            dyn_reminder = ""
+            if not is_subagent:
+                with _rs._OPT_IN_LOCK:
+                    sticky_val = _rs._STICKY_PROMPT_MODE.get(session_id)
+                    prev_dyn = _rs._DYN_REMINDER_SENT.get(session_id)
+                if (
+                    scope_id and scope and str(scope.get("state") or "") == "open"
+                    and not scope.get("closed_ts") and not _rs.is_scope_suspended(scope)
+                    and _rs._is_explicit_swarm_scope(conn, scope)
+                ):
+                    if sticky_val is False and prev_dyn != "open":
+                        with _rs._OPT_IN_LOCK:
+                            _rs._DYN_REMINDER_SENT[session_id] = "open"
+                        dyn_reminder = _rs._DYNAMIC_SWARM_REMINDER
+                else:
+                    notice_det = _parse_swarm_notice_details(user_msg) if has_notice else None
+                    is_final_wake = bool(notice_det and notice_det[4])
+                    if is_final_wake and prev_dyn != "closed":
+                        with _rs._OPT_IN_LOCK:
+                            _rs._DYN_REMINDER_SENT[session_id] = "closed"
+                        dyn_reminder = _rs._DYNAMIC_POST_CLOSE_REMINDER
+
+            ctx_parts = [p for p in (role_hint, rearmed, dyn_reminder, steer_line[: _rs.REARM_MAX_CHARS] if steer_line else "") if p]
+            if ctx_parts:
+                combined = "\n\n".join(ctx_parts)
+                return {"context": combined[: max(256, _rs.REARM_MAX_CHARS * 2)]}
+            return None
+        finally:
+            _rs._close_conn(conn, force_close=must_close)
+    except Exception as exc:
+        _rs._log_hook_warning("hermes-swarm pre_llm_call error (fail-open): %s", exc)
+        return None
+
+
+def _on_post_compaction(
+    *,
+    session_id: str = "",
+    old_session_id: str = "",
+    kind: Any = None,
+    reason: Any = None,
+    before_tokens: Any = None,
+    after_tokens: Any = None,
+    messages_removed: Any = None,
+    **_: Any,
+) -> None:
+    try:
+        targets = [sid for sid in (session_id, old_session_id) if sid]
+        if not targets:
+            return None
+        conn, must_close = _rs._open_hook_conn(session_id)
+        if conn is None and old_session_id:
+            conn, must_close = _rs._open_hook_conn(old_session_id)
+        if conn is None:
+            return None
+        try:
+            bus_m = _rs._bus_mod()
+            if old_session_id and session_id and old_session_id != session_id:
+                tip_fn = getattr(bus_m, "roster_update_tip", None)
+                if callable(tip_fn):
+                    try:
+                        tip_fn(conn, old_session_id, session_id, bump_compaction=True)
+                    except Exception:
+                        pass
+                _rs._tip_alias_set(session_id, _rs._tip_alias_get(old_session_id) or old_session_id)
+                if _rs._is_opted_in_ram(old_session_id):
+                    _rs.mark_swarm_opt_in(session_id, slash_or_skill=_rs._is_slash_or_skill_opted_in(old_session_id), user_armed=True)
+                with _rs._OPT_IN_LOCK:
+                    if old_session_id in _rs._STICKY_PROMPT_MODE and session_id not in _rs._STICKY_PROMPT_MODE:
+                        _rs._STICKY_PROMPT_MODE[session_id] = _rs._STICKY_PROMPT_MODE[old_session_id]
+                        _rs._STICKY_PROMPT_MODE.move_to_end(session_id)
+                        while len(_rs._STICKY_PROMPT_MODE) > _rs._TELEMETRY_CAP:
+                            _rs._STICKY_PROMPT_MODE.popitem(last=False)
+
+            for sid in dict.fromkeys(targets):
+                scope_id = _rs._resolve_scope_for_session(conn, sid, prefer_owned=True)
+                if not scope_id:
+                    continue
+                member = _rs._roster_row(conn, scope_id, sid)
+                if member and member.get("child_session"):
+                    _rs._tip_alias_set(sid, str(member["child_session"]))
+                scope = _rs._scope_get(conn, scope_id)
+                if not scope:
+                    continue
+                root_id = str(scope.get("root_swarm_id") or scope_id)
+                _rs._session_coords_set(sid, root_id, scope_id)
+                if old_session_id and session_id and old_session_id != session_id:
+                    lin_reg = getattr(bus_m, "lineage_register", None)
+                    if callable(lin_reg):
+                        override = _rs._explicit_db_override()
+                        base_db = override or str(_rs._db_path())
+                        root_owner = str(scope.get("owner_session") or old_session_id).strip()
+                        lin_res = getattr(bus_m, "lineage_resolve", None)
+                        if callable(lin_res):
+                            for q_sid, q_sc in ((old_session_id, root_id), ("", root_id)):
+                                try:
+                                    prev_route = lin_res(q_sid, scope_id=q_sc, base_db_path=base_db)
+                                    if prev_route and prev_route.get("root_owner_session"):
+                                        root_owner = str(prev_route["root_owner_session"]).strip()
+                                        break
+                                except Exception:
+                                    pass
+                        try:
+                            lin_reg(
+                                session_id,
+                                root_owner,
+                                root_id,
+                                scope_id,
+                                tip_session_id=session_id,
+                                db_path=override or None,
+                                base_db_path=base_db,
+                            )
+                        except Exception:
+                            pass
+                if str(scope.get("state") or "") == "closed":
+                    continue
+                if not _rs._is_explicit_swarm_scope(conn, scope):
+                    continue
+                parts: list[str] = [f"swarm ({scope.get('state', 'open')})"]
+                anchor_raw = scope.get("vision_anchor_json") or "{}"
+                try:
+                    anchor = json.loads(anchor_raw) if isinstance(anchor_raw, str) else (anchor_raw or {})
+                except Exception:
+                    anchor = {}
+                goal = _rs._flat(anchor.get("goal") or anchor.get("objective") or "", 640)
+                if goal:
+                    parts.append(f"goal: {goal}")
+
+                plan_raw = scope.get("plan_json") or "{}"
+                try:
+                    plan = json.loads(plan_raw) if isinstance(plan_raw, str) else (plan_raw or {})
+                except Exception:
+                    plan = {}
+                if plan:
+                    parts.append(f"plan: {_rs._flat(json.dumps(plan, separators=(',', ':')), 880)}")
+
+                step_rows = conn.execute(
+                    "SELECT name, status FROM steps "
+                    "WHERE scope_id=? AND status IN ('active','waiting','pending') ORDER BY step_id ASC LIMIT 24",
+                    (scope_id,),
+                ).fetchall()
+                if step_rows:
+                    step_txt = ", ".join(
+                        f"{_rs._flat(r['name'], 96)} ({r['status']})"
+                        for r in step_rows
+                    )
+                    parts.append(f"tasks: {step_txt}")
+
+                claim_rows = conn.execute(
+                    "SELECT item, holder_session FROM claims WHERE scope_id=? AND expires_ts>? LIMIT 20",
+                    (scope_id, time.time()),
+                ).fetchall()
+                if claim_rows:
+                    c_txt = ", ".join(
+                        f"{_rs._flat(r['item'], 128)}@{_rs._short_id(str(r['holder_session']), 6)}"
+                        for r in claim_rows
+                    )
+                    parts.append(f"claims: {c_txt}")
+
+                digest = f"{_rs.DATA_PREFIX} Context summary after compaction: " + " · ".join(parts)
+                _rearm_put(sid, _rs._flat(digest, _rs.REARM_MAX_CHARS))
+        finally:
+            _rs._close_conn(conn, force_close=must_close)
+    except Exception as exc:
+        _rs._log_hook_warning("hermes-swarm post_compaction failed: %s", exc)
+
+
+def _on_post_llm_call(*, session_id: str = "", **_: Any) -> None:
+    try:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        canon = _rs._tip_alias_get(sid) or sid
+        coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
+        if coords is not None or canon in _rs.LIVE_ACTIVITY or sid in _rs.LIVE_ACTIVITY:
+            _rs.touch_live_activity(
+                canon, activity_kind="waiting_tool", kind="thinking", label="Executing turn…",
+                detail="Executing tool calls", tool="", root_swarm_id=coords[0] if coords else "",
+                scope_id=coords[1] if coords else "", keep_since_ts=False, min_interval_s=0.0,
+            )
+    except Exception as exc:
+        logger.debug("post_llm_call live activity update skipped: %s", exc)
+
+
+def _on_interim_message(*, session_id: str = "", text: Any = "", already_streamed: bool = False, **_: Any) -> None:
+    try:
+        sid = str(session_id or "").strip()
+        raw_txt = str(text or "").strip()
+        if not sid or not raw_txt:
+            return
+        coords = _rs._resolve_swarm_coords(sid)
+        if not coords:
+            return
+        root_id, scope_id = coords
+        canon = _rs._tip_alias_get(sid) or sid
+        short = _rs._flat(raw_txt, 80) or "Responding…"
+        _rs._set_live_activity(canon, kind="commentary", label=short, detail=_rs._flat(raw_txt, 120), tool="", root_swarm_id=root_id, scope_id=scope_id)
+        if not already_streamed:
+            _event_hub.stream_set_text(canon, raw_txt, root_swarm_id=root_id, scope_id=scope_id, append=False)
+    except Exception as exc:
+        logger.debug("on_interim_message skipped: %s", exc)
+
+
+_ROOT_PROMPT_PREFIX = (
+    "You are the Vision-Only Primary for this session: own the user's goal, architecture, and final delivery, "
+    "NEVER write code, patch files, run builds/servers/tests/browsers, or call `delegate_task` solo while a swarm "
+    "is open (normal tools resume after `hive_scope(action='close')` or suspend).\n"
+    "Spawn `@coordinator` via `hive_spawn(name='coordinator', role='coordinator', brief=...)` (with helper roles "
+    "like `lead`, `planner`, and `secretary` when helpful), end your turn to wait for `@coordinator`'s updates, "
+    "keep replies free of internal IDs/tags, and on completion inspect reported proof read-only or push any fixes "
+    "back to `@coordinator` with `hive_post(to='coordinator', ...)` (which reopens `@coordinator` automatically).\n"
+    "Never store swarm rules in global persistent memory or edit bundled swarm skills. "
+    f"{_rs._AUTHORITY_ORDER}"
+)
+
+
+def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
+    """Sticky-per-session prompt section: empty for subagents/non-swarm; frozen after Turn 1 for KV-cache safety."""
+    if not isinstance(session_info, Mapping):
+        return ""
+    if str(session_info.get("platform") or "").strip().lower() == "subagent":
+        return ""
+    sid = str(session_info.get("session_id") or "").strip()
+    if not sid:
+        return ""
+    with _rs._OPT_IN_LOCK:
+        sticky = _rs._STICKY_PROMPT_MODE.get(sid)
+    if sticky is not None:
+        return _ROOT_PROMPT_PREFIX if sticky else ""
+
+    opted_ram = _rs._is_opted_in_ram(sid)
+    result_flag = False
+    if opted_ram:
+        result_flag = True
+    else:
+        db_file = _rs._resolve_hook_db_path(sid)
+        if db_file and (not _rs._db_missing_for_default_open(db_file) or not _rs._is_default_open()):
+            conn, must_close = _rs._open_hook_conn(sid)
+            if conn is not None:
+                try:
+                    scope_id = _rs._resolve_scope_for_session(conn, sid, prefer_owned=True)
+                    if scope_id:
+                        scope = _rs._scope_get(conn, scope_id)
+                        result_flag = bool(scope and _rs._is_explicit_swarm_scope(conn, scope))
+                except Exception:
+                    result_flag = False
+                finally:
+                    _rs._close_conn(conn, force_close=must_close)
+
+    with _rs._OPT_IN_LOCK:
+        _rs._STICKY_PROMPT_MODE[sid] = result_flag
+        _rs._STICKY_PROMPT_MODE.move_to_end(sid)
+        while len(_rs._STICKY_PROMPT_MODE) > _rs._TELEMETRY_CAP:
+            _rs._STICKY_PROMPT_MODE.popitem(last=False)
+    return _ROOT_PROMPT_PREFIX if result_flag else ""
+
+
+def _register_delegation_provider(ctx: Any) -> None:
+    try:
+        from agent.delegation_provider import DelegationProvider, ROUTE_KEYS
+    except ImportError:
+        return
+    if not hasattr(ctx, "register_delegation_provider"):
+        return
+
+    class _SwarmDelegationProvider(DelegationProvider):
+        @property
+        def name(self) -> str:
+            return "hermes-swarm"
+
+        @property
+        def display_name(self) -> str:
+            return "Hermes Swarm"
+
+        @property
+        def summary(self) -> str:
+            return "Per-role model, provider, reasoning_effort, and service_tier from swarm_model_tiers."
+
+        def task_parameters(self, config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+            return {
+                "role_profile": {
+                    "type": "string",
+                    "description": (
+                        "Swarm role profile (coordinator, lead, briefer, architect, strategist, "
+                        "librarian, researcher, coder, debugger, security, perf, devops, "
+                        "designer, documenter, editor, synthesizer, auditor, verifier, breaker, "
+                        "critic, refinery, planner, secretary, chore, analyst, or domain alias)."
+                    ),
+                }
+            }
+
+        def route_task(self, task: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+            base = {k: v for k, v in config.items() if k in ROUTE_KEYS and k != "service_tier"}
+            role = str(task.get("role_profile") or task.get("role") or "").strip().lower()
+            settings = self.settings(config)
+            backend_tiers = settings.get("tiers") if isinstance(settings.get("tiers"), Mapping) else settings
+            with _rs._CONFIG_LOCK:
+                plugin_tiers = dict(_rs._MODEL_TIERS)
+            tiers: dict[str, Any] = {**plugin_tiers, **(dict(backend_tiers) if isinstance(backend_tiers, Mapping) else {})}
+            picked: Mapping[str, Any] | None = None
+            if role and isinstance(tiers.get(role), Mapping):
+                picked = tiers[role]
+            elif role:
+                prof = _policies.resolve_role_profile(role)
+                tier_key = getattr(prof, "default_model_tier", "") if prof is not None else ""
+                if tier_key and isinstance(tiers.get(tier_key), Mapping):
+                    picked = tiers[tier_key]
+            if isinstance(picked, Mapping):
+                for k, v in picked.items():
+                    if k in ROUTE_KEYS and v is not None:
+                        base[k] = v
+            return base
+
+    try:
+        ctx.register_delegation_provider(_SwarmDelegationProvider())
+    except Exception as exc:
+        logger.debug("hermes-swarm DelegationProvider registration skipped: %s", exc)

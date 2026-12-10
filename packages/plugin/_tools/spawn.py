@@ -1,0 +1,971 @@
+"""Swarm tools submodule: spawn."""
+from __future__ import annotations
+
+import contextlib, json, os, re, time
+from typing import Any
+
+from ._ref import tools_ref as _t
+
+def _concise_dispatch_objective(raw: str, *, limit: int = 160) -> str:
+    """Return a clean single-line summary of the first non-empty line in a spawn brief."""
+    for raw_ln in str(raw or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("```") or set(ln) <= set("-=*_"):
+            continue
+        ln = re.sub(r"^(?:#+\s*|[-*+]\s+|\d+\.\s+|>\s+)+", "", ln).strip()
+        ln = " ".join(ln.split())
+        if ln:
+            if len(ln) <= limit:
+                return ln
+            cut = ln[: max(1, limit - 1)].rsplit(" ", 1)[0].strip()
+            if not cut or len(cut) < limit // 2:
+                cut = ln[: max(1, limit - 1)].rstrip()
+            return f"{cut}…"
+    return "Active lane"
+
+def _record_spawn_dispatch_msg(
+    conn: Any,
+    scope_id: str,
+    *,
+    sender_session: str,
+    lane_name: str,
+    role_profile: str,
+    objective: str,
+    child_session: str = "",
+    step_id: int = 0,
+) -> None:
+    """Record a 1-line dispatch notice on the board when a teammate launches (zero duplicate wake)."""
+    try:
+        target_sess: str | None = None
+        cs = str(child_session or "").strip()
+        if not cs and step_id > 0:
+            st_row = conn.execute(
+                "SELECT child_session FROM steps WHERE scope_id = ? AND step_id = ?",
+                (scope_id, int(step_id)),
+            ).fetchone()
+            if st_row and st_row["child_session"]:
+                cs = str(st_row["child_session"]).strip()
+        if not cs:
+            m_hit = _t._bus.resolve_member(conn, scope_id, lane_name)
+            if isinstance(m_hit, dict) and m_hit.get("child_session"):
+                cs = str(m_hit["child_session"]).strip()
+        if cs and _t._bus.member_row(conn, scope_id, cs) is not None:
+            target_sess = cs
+        sender_label = (_t._caller_name(conn, scope_id, sender_session) or "primary").lstrip("@") or "primary"
+        concise_obj = _concise_dispatch_objective(objective, limit=160)
+        dispatch_body = f"Assigned @{lane_name} ({role_profile}) — {concise_obj}"
+        wake_kw = {"wake_target": False} if _t._BUS_CAPS.has(_t._bus.post_msg, "wake_target") else {}
+        _t._bus.post_msg(
+            conn,
+            scope_id,
+            sender_session or "owner",
+            sender_label,
+            "info",
+            dispatch_body,
+            to_session=target_sess,
+            parse_mentions=False,
+            **wake_kw,
+        )
+        _t._driver.signal_board_event()
+    except Exception:
+        pass
+
+_SPAWN_BATCH_SHARED_KEYS = (
+    "scope_id",
+    "parent_scope_id",
+    "workstream",
+    "model_tier",
+    "ephemeral",
+    "acceptance_cmd",
+    "evidence_cmd",
+    "tier",
+    "domain",
+)
+
+_COORDINATOR_FIRST_MSG = (
+    "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "— Primary stays Vision-Only and never spawns specialists directly."
+)
+
+def _hive_spawn_batch(
+    args: dict[str, Any],
+    raw_items: list[Any],
+    *,
+    session_id: str = "",
+    task_id: str = "",
+    **kwargs: Any,
+) -> str:
+    """Launch a whole wave in one hive_spawn call: {ok, spawned, skipped_existing, errors}."""
+    entries: list[tuple[int, dict[str, Any], Any]] = []
+    errors: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            errors.append({"index": idx, "error": "each worker must be an object {name, role, brief}"})
+            continue
+        it = dict(item)
+        role_raw = _t._text(it.get("role") if it.get("role") is not None else it.get("role_profile"), "role").strip()
+        brief_raw = _t._text(it.get("brief") or it.get("objective") or it.get("goal"), "brief", limit=65536).strip()
+        nm = _t._text(it.get("name"), "name", limit=128).strip()
+        if not role_raw or not brief_raw:
+            errors.append(
+                {
+                    "index": idx,
+                    **({"name": nm} if nm else {}),
+                    "error": "each worker needs role and brief (and a short unique name)",
+                    "error_code": "missing_param",
+                }
+            )
+            continue
+        try:
+            prof = _t._driver.get_role_profile(role_raw, strict=True)
+        except ValueError as exc:
+            errors.append({"index": idx, **({"name": nm} if nm else {}), "error": str(exc), "error_code": "invalid_param"})
+            continue
+        if not nm:
+            it["name"] = prof.name
+        entries.append((idx, it, prof))
+    if not entries:
+        return _t._fail(
+            "workers must contain at least one valid {name, role, brief} entry",
+            errors=errors,
+            next="Pass workers=[{name:'api', role:'coder', brief:'...', paths:['src/api/']}, ...].",
+        )
+    seen_names: set[str] = set()
+    for idx, it, _ in entries:
+        low_nm = str(it.get("name") or "").strip().lstrip("@").lower()
+        if low_nm in seen_names:
+            return _t._fail(
+                f"duplicate teammate name {it.get('name')!r} in workers; names must be unique",
+                error_code="invalid_param",
+                index=idx,
+            )
+        seen_names.add(low_nm)
+
+    gate_msg, gate_code = _t._batch_primary_gate(args, session_id, [p for _, _, p in entries])
+    if gate_msg:
+        return _t._fail(gate_msg, error_code=gate_code or "coordinator_required", **({"errors": errors} if errors else {}))
+
+    ordered_entries, cycle_names = _t._order_batch_by_deps(entries)
+    if cycle_names:
+        cyc_disp = ", ".join(f"@{c}" for c in cycle_names[:8])
+        return _t._fail(
+            f"depends_on cycle detected involving {cyc_disp}",
+            error_code="invalid_param",
+            cycle=cycle_names,
+            next="Break circular depends_on references between workers and retry.",
+        )
+
+    shared: dict[str, Any] = {
+        k: args[k] for k in _SPAWN_BATCH_SHARED_KEYS if args.get(k) is not None and args.get(k) != ""
+    }
+    spawned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    batch_scope = str(shared.get("scope_id") or "")
+    extra_fields: dict[str, Any] = {}
+    for idx, it, prof in ordered_entries:
+        sub_args = {**shared, **{k: v for k, v in it.items() if k not in ("workers", "team")}}
+        try:
+            res = json.loads(hive_spawn(sub_args, session_id=session_id, task_id=task_id, **kwargs))
+        except Exception as exc:
+            res = {"ok": False, "error": f"internal error: {exc}"}
+        name_out = str(res.get("name") or it.get("name") or prof.name)
+        if res.get("ok"):
+            res_scope = str(res.get("scope_id") or "")
+            if res_scope and not shared.get("scope_id") and not shared.get("parent_scope_id"):
+                shared["scope_id"] = res_scope
+            batch_scope = batch_scope or res_scope
+            if res.get("auto_opened_scope"):
+                extra_fields["auto_opened_scope"] = True
+                if res.get("orchestration_guidance"):
+                    extra_fields["orchestration_guidance"] = res["orchestration_guidance"]
+            row = {
+                "name": name_out,
+                "role": str(res.get("role") or prof.name),
+                "step_id": int(res.get("step_id") or 0),
+                "status": str(res.get("status") or ""),
+            }
+            if res.get("waiting_on"):
+                row["waiting_on"] = res["waiting_on"]
+            (skipped if res.get("deduped") else spawned).append(row)
+        else:
+            errors.append(
+                {
+                    "index": idx,
+                    "name": name_out,
+                    "error": str(res.get("error") or "spawn failed"),
+                    **({"error_code": res["error_code"]} if res.get("error_code") else {}),
+                }
+            )
+    ok = bool(spawned or skipped)
+    payload: dict[str, Any] = {
+        "ok": ok,
+        **({"scope_id": batch_scope} if batch_scope else {}),
+        "spawned": spawned,
+        "skipped_existing": skipped,
+        "errors": errors,
+        **extra_fields,
+    }
+    if ok:
+        payload["next"] = (
+            "Fix the failed entries and resend only those workers."
+            if errors
+            else "End your turn cleanly to let teammates work; you will wake when updates arrive."
+        )
+        return json.dumps(payload)
+    first_err = errors[0] if errors else {}
+    return _t._fail(
+        f"no teammates launched: {first_err.get('error') or 'all workers failed'}",
+        **{k: v for k, v in payload.items() if k != "ok"},
+        **({"error_code": first_err["error_code"]} if first_err.get("error_code") else {}),
+    )
+
+def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args = _t._unwrap_args(args)
+    raw_workers = args.get("workers") if args.get("workers") is not None else args.get("team")
+    if isinstance(raw_workers, str) and raw_workers.strip().startswith("["):
+        with contextlib.suppress(Exception):
+            raw_workers = json.loads(raw_workers)
+    if isinstance(raw_workers, dict):
+        raw_workers = [raw_workers]
+    if isinstance(raw_workers, (list, tuple)) and raw_workers:
+        return _hive_spawn_batch(args, list(raw_workers), session_id=session_id, task_id=task_id, **kwargs)
+    raw_role_pre = args.get("role") if args.get("role") is not None else args.get("role_profile")
+    role_pre = _t._text(raw_role_pre, "role").strip()
+    with _t._open_tool_ctx(args, session_id, create_for_owner=False, require_scope=False, allow_missing_conn=True, kwargs=kwargs) as tctx:
+        if tctx.error:
+            return tctx.error
+        try:
+            if tctx.conn is None:
+                if _t._text(args.get("scope_id"), "scope_id").strip() or _t._text(args.get("parent_scope_id"), "parent_scope_id").strip():
+                    return _t._fail("Not authorized to access the requested scope.")
+                _t._check_opt_in_before_open(session_id, args)
+                if not role_pre:
+                    return _t._fail("role is required", next="Pass role='coordinator'|'coder'|'verifier'|'breaker'|'researcher'|...")
+                pre_profile = _t._driver.get_role_profile(role_pre, strict=True)
+                if not _t._driver.is_coordinator_role(pre_profile.name):
+                    return _t._fail(_COORDINATOR_FIRST_MSG, error_code="coordinator_required")
+                if not tctx.reopen_for_owner(session_id):
+                    return _t._fail("Not authorized to access the requested scope.")
+            return _hive_spawn_body(tctx, session_id=session_id, task_id=task_id, **kwargs)
+        except ValueError as exc:
+            return _t._fail(str(exc))
+        except Exception as exc:
+            _t.logger.warning("hive_spawn failed: %s", exc)
+            return _t._fail(f"internal error: {exc}")
+
+def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args, conn, db_file = tctx.args, tctx.conn, tctx.db_file
+    ctx = kwargs.get("ctx") or _t.get_ctx()
+    raw_role = args.get("role") if args.get("role") is not None else args.get("role_profile")
+    role_raw = _t._text(raw_role, "role").strip()
+    if not role_raw:
+        return _t._fail("role is required", next="Pass role='coordinator'|'coder'|'verifier'|'breaker'|'researcher'|...")
+    profile = _t._driver.get_role_profile(role_raw, strict=True)
+    scope_id = _t._resolve_scope_id(conn, args, session_id, prefer_owned=True)
+    auto_opened_scope = False
+    if not scope_id:
+        if not _t._text(args.get("parent_scope_id"), "parent_scope_id").strip() and not _t._driver.is_coordinator_role(profile.name):
+            return _t._fail(
+                "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+                "— Primary stays Vision-Only and never spawns specialists directly."
+            )
+        goal_fallback = _t._text(args.get("goal") or args.get("brief") or args.get("objective"), "brief", limit=65536).strip()
+        open_args: dict[str, Any] = {
+            "goal": goal_fallback or "Team coordination scope",
+            "constraints": _t._text(args.get("constraints"), "constraints", limit=65536).strip(),
+            "acceptance": _t._text(args.get("acceptance"), "acceptance", limit=65536).strip(),
+        }
+        if args.get("workstream"):
+            open_args["workstream"] = args["workstream"]
+        if args.get("tier"):
+            open_args["tier"] = args["tier"]
+        if args.get("domain"):
+            open_args["domain"] = args["domain"]
+        for extra_k in ("brief", "objective", "paths", "allowed_paths", *_t._WS_ROOT_KEYS):
+            if args.get(extra_k):
+                open_args[extra_k] = args[extra_k]
+        opened = _t._open_scope_impl(
+            conn,
+            open_args,
+            session_id=session_id,
+            ctx=ctx,
+            auto_reuse_existing=True,
+        )
+        scope_id = str(opened.get("scope_id") or "")
+        if not scope_id:
+            return _t._fail("failed to auto-open coordination scope")
+        auto_opened_scope = not bool(opened.get("reused_existing"))
+
+    raw_brief = (
+        args.get("brief")
+        if args.get("brief") is not None
+        else (args.get("objective") if args.get("objective") is not None else args.get("goal"))
+    )
+    objective = _t._text(raw_brief, "brief", limit=65536).strip()
+    if not objective:
+        return _t._fail("brief is required", next="Pass a complete, self-contained assignment brief.")
+
+    step_id = _t._int(args.get("step_id"), 0, low=0)
+    paths_raw = args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")
+    allowed_paths = _t._str_list(paths_raw)
+    acceptance_cmd = _t._text(args.get("acceptance_cmd") or args.get("evidence_cmd"), "acceptance_cmd", limit=2000).strip()
+    raw_deps = args.get("depends_on")
+    depends_on: list[int] = []
+    if raw_deps is not None:
+        if isinstance(raw_deps, str):
+            s_dep = raw_deps.strip()
+            if s_dep.startswith("[") and s_dep.endswith("]"):
+                try:
+                    parsed_dep = json.loads(s_dep)
+                    dep_items = list(parsed_dep) if isinstance(parsed_dep, list) else [x.strip() for x in s_dep.split(",") if x.strip()]
+                except Exception:
+                    dep_items = [x.strip() for x in s_dep.split(",") if x.strip()]
+            else:
+                dep_items = [x.strip() for x in s_dep.split(",") if x.strip()]
+        elif isinstance(raw_deps, (list, tuple)):
+            dep_items = list(raw_deps)
+        else:
+            raise ValueError(f"depends_on must be a list of step IDs or @names, got {type(raw_deps).__name__}")
+        for d_item in dep_items:
+            if isinstance(d_item, bool):
+                continue
+            resolved_dep = _t._resolve_step_id_ref(conn, scope_id, d_item)
+            if resolved_dep <= 0:
+                return _t._fail(f"depends_on target {d_item!r} not found", next="Pass @name of a previously spawned teammate.")
+            if resolved_dep not in depends_on:
+                depends_on.append(resolved_dep)
+    lane_name = _t._text(args.get("name"), "name", limit=128).strip() or profile.name
+    model_tier = _t._text(args.get("model_tier"), "model_tier", limit=32).strip()
+    ephemeral = bool(_t._parse_bool(args.get("ephemeral"), False))
+    read_only: bool | None = _t._parse_bool(args.get("read_only"), None)
+    workstream = _t._text(args.get("workstream"), "workstream", limit=128).strip()
+    race_group = _t._text(args.get("race_group"), "race_group", limit=128).strip()
+    max_attempts_arg = _t._int(args.get("max_attempts"), 0, low=0)
+    contract_schema_arg = _t._parse_json_dict_arg(args.get("contract_schema"))
+    required_fields_arg = _t._str_list(args.get("required_fields"))
+    if race_group and read_only is None and profile.name in ("librarian", "briefer", "verifier"):
+        read_only = True
+
+    eff = _t._driver.resolve_effective_write_policy(profile, allowed_paths=allowed_paths, read_only=read_only)
+    if race_group and eff.can_write:
+        return _t._fail("race_group is only allowed for read-only steps (set read_only=true or use a read-only role)")
+    review_paths = list(eff.review_paths) if not eff.can_write else []
+    scope_row = _t._bus.scope_get(conn, scope_id) or {}
+    scope_lp = _t._driver._json_loads(scope_row.get("loop_spec_json"), {})
+    if not isinstance(scope_lp, dict):
+        scope_lp = {}
+    lp_proj = str(scope_lp.get("project_root") or "").strip()
+    lp_cwd = str(scope_lp.get("cwd") or "").strip()
+    if not (lp_proj and lp_cwd):
+        va_sp = _t._driver._json_loads(scope_row.get("vision_anchor_json"), {})
+        scope_goal = str(va_sp.get("goal") or "").strip() if isinstance(va_sp, dict) else ""
+        existing_ws = lp_proj or lp_cwd or next(
+            (str(scope_lp.get(k) or "").strip() for k in _t._WS_ROOT_KEYS if str(scope_lp.get(k) or "").strip()),
+            "",
+        )
+        if not existing_ws:
+            existing_ws = _t._extract_explicit_workspace_root(
+                args,
+                texts=(args.get("goal"), objective, scope_goal),
+                paths=allowed_paths,
+            )
+        if existing_ws:
+            lp_changed = False
+            if not lp_proj:
+                scope_lp["project_root"] = existing_ws
+                lp_proj = existing_ws
+                lp_changed = True
+            if not lp_cwd:
+                scope_lp["cwd"] = existing_ws
+                lp_cwd = existing_ws
+                lp_changed = True
+            if lp_changed:
+                try:
+                    lp_dump = json.dumps(scope_lp)
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                            (lp_dump, scope_id),
+                        ),
+                    )
+                    scope_row["loop_spec_json"] = lp_dump
+                except Exception:
+                    pass
+    part_owner_sp = _t._partition_owner_for_scope(conn, scope_row)
+    scratch_dir = _t._driver._lane_scratch_dir(
+        scope_id,
+        lane_name,
+        root_owner_session=part_owner_sp,
+        db_path=str(db_file or _t._conn_db_file(conn)),
+    )
+    spawn_allowed_paths = list(allowed_paths) if eff.can_write else []
+    if eff.can_write and spawn_allowed_paths and scratch_dir and scratch_dir not in spawn_allowed_paths:
+        spawn_allowed_paths.append(scratch_dir)
+
+    sc_state = str(scope_row.get("state") or "").strip().lower()
+    if sc_state in ("closed", "cancelled"):
+        can_reopen = sc_state == "closed" and str(scope_row.get("closed_by") or "").strip().lower() != "cancelled"
+        hint = (
+            " Call hive_scope(action='reopen', reason=...) or hive_post(to='@coordinator', ...) first."
+            if can_reopen
+            else ""
+        )
+        return _t._fail(f"Scope {scope_id} is {sc_state}; cannot spawn new teammates.{hint}")
+
+    root_id = str(scope_row.get("root_swarm_id") or scope_id)
+    root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope_row
+    root_owner = str((root_scope or scope_row).get("owner_session") or "")
+    scope_owner = str(scope_row.get("owner_session") or "")
+    canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+    if canon_caller and canon_caller not in {root_owner, scope_owner}:
+        caller_m = _t._bus.member_row(conn, scope_id, canon_caller) or _t._bus.roster_find_in_tree(conn, root_id, canon_caller)
+        if caller_m is not None:
+            c_role = str(caller_m.get("role_profile") or "").strip().lower()
+            if not _t._driver.is_coordinator_role(c_role):
+                return _t._fail(
+                    f"Only @coordinator or @lead may spawn teammates (your role is {c_role or 'worker'!r}). "
+                    "Post spawn requests to @coordinator via hive_post.",
+                    error_code="unauthorized",
+                )
+    if (
+        session_id
+        and root_owner
+        and canon_caller == root_owner
+        and not scope_row.get("parent_scope_id")
+        and not _t._driver.is_coordinator_role(profile.name)
+    ):
+        coord_row = _t._latest_scope_coordinator(conn, scope_id, exclude_session=root_owner)
+        if coord_row is None:
+            return _t._fail(
+                "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+                "— Primary stays Vision-Only and never spawns specialists directly."
+            )
+        cname = str(coord_row["role_name"] or "coordinator")
+        return _t._fail(
+            f"@{cname} is leading this swarm. Primary stays Vision-Only — route tasks to @{cname} "
+            f"via hive_post(to='@{cname}', message=...) instead of spawning specialists directly."
+        )
+    _t._driver.remember_scope_owner(root_id)
+
+    created_here = step_id == 0
+    if not created_here:
+        if depends_on and _t._has_dag_cycle(conn, scope_id, int(step_id), depends_on):
+            return _t._fail(
+                "Circular depends_on detected; use declarative 'edges' with max_loops for cycles.",
+                error_code="dag_cycle",
+            )
+        existing_step = _t._driver._step_fetch(conn, scope_id, step_id)
+        if not existing_step:
+            return _t._fail(f"No matching task found for @{lane_name}; pick a distinct teammate name.")
+        ex_status = str(existing_step.get("status") or "").strip().lower()
+        ex_role = str(existing_step.get("role_profile") or "").strip().lower()
+        ex_cs = str(existing_step.get("child_session") or "").strip()
+        ex_m = _t._bus.member_row(conn, scope_id, ex_cs) if ex_cs else None
+        ex_state = str((ex_m or {}).get("state") or "").strip().lower()
+        ex_live = bool(ex_cs and ex_m is not None and ex_state != "retired")
+        ex_lane_lbl = str((ex_m or {}).get("role_name") or existing_step.get("lane_key") or existing_step.get("name") or "").strip().lower()
+        role_compat = not ex_role or (
+            _t._driver.is_coordinator_role(ex_role) == _t._driver.is_coordinator_role(profile.name)
+            and _t._driver.resolve_role_profile(ex_role).can_judge == profile.can_judge
+        )
+        if (
+            ex_status == "done"
+            and ex_live
+            and not ex_cs.startswith("spawning:")
+            and ex_lane_lbl == lane_name.lower()
+            and role_compat
+            and callable(getattr(_t._bus, "step_reassign_warm", None))
+        ):
+            return _t._launch_warm_reassignment(
+                conn,
+                scope_id=scope_id,
+                root_id=root_id,
+                lane_name=lane_name,
+                profile=profile,
+                objective=objective,
+                spawn_allowed_paths=spawn_allowed_paths,
+                eff=eff,
+                scratch_dir=scratch_dir,
+                lp_proj=lp_proj,
+                lp_cwd=lp_cwd,
+                acceptance_cmd=acceptance_cmd,
+                model_tier=model_tier,
+                ephemeral=ephemeral,
+                read_only=read_only,
+                workstream=workstream,
+                review_paths=review_paths,
+                depends_on=depends_on,
+                caller_session=canon_caller or session_id or root_owner or "owner",
+                ctx=ctx,
+                auto_opened_scope=auto_opened_scope,
+            )
+        if ex_status in ("done", "skipped"):
+            return _t._fail(
+                f"Task @{lane_name} has already finished ({ex_status}); choose a distinct teammate name for new work."
+            )
+        if ex_status == "active":
+            return _t._fail(
+                f"@{lane_name} is already active"
+                + (f" (assigned to @{ex_m.get('role_name') or ex_cs})" if ex_m or ex_cs else "")
+                + "; message them via hive_post or pick a distinct name."
+            )
+        if ex_role and _t._driver.is_coordinator_role(ex_role) != _t._driver.is_coordinator_role(profile.name):
+            return _t._fail(
+                f"@{lane_name} already exists with role {ex_role!r}, incompatible with {profile.name!r}; "
+                "choose a distinct name."
+            )
+        if ex_status == "waiting" and ex_role and ex_role != profile.name.lower():
+            return _t._fail(
+                f"@{lane_name} is paused with role {ex_role!r}, incompatible with {profile.name!r}; "
+                "choose a distinct name."
+            )
+        active_conflict = conn.execute(
+            "SELECT step_id FROM steps "
+            "WHERE scope_id = ? AND step_id != ? AND LOWER(lane_key) = LOWER(?) AND status = 'active' LIMIT 1",
+            (scope_id, int(step_id), lane_name),
+        ).fetchone()
+        if active_conflict is not None:
+            return _t._fail(
+                f"@{lane_name} is already active in this swarm; message them via hive_post or choose a distinct name."
+            )
+        if ex_live and (
+            str(ex_m.get("role_name") or "").strip().lower() not in ("", lane_name.lower())
+            or str(ex_m.get("role_profile") or ex_role or "").strip().lower() not in ("", profile.name.lower())
+        ):
+            return _t._fail(
+                f"@{lane_name} is already assigned to @{ex_m.get('role_name') or ex_cs}; "
+                "choose a distinct name."
+            )
+    adopted_step = False
+    if created_here and not race_group:
+        find_open = getattr(_t._bus, "find_existing_open_step_for_lane", None)
+        existing_open: dict[str, Any] | None = None
+        if callable(find_open):
+            with contextlib.suppress(Exception):
+                existing_open = find_open(conn, scope_id, lane_name)
+        if existing_open:
+            ex_open_st = str(existing_open.get("status") or "").strip().lower()
+            ex_open_role = str(existing_open.get("role_profile") or "").strip().lower()
+            ex_open_id = int(existing_open.get("step_id") or 0)
+            ex_open_cs = str(existing_open.get("child_session") or "").strip()
+            ex_open_pkt = _t._driver._json_loads(existing_open.get("work_packet_json"), {})
+            if ex_open_role and ex_open_role != profile.name.lower():
+                return _t._fail(
+                    f"@{lane_name} already has open task #{ex_open_id} with role {ex_open_role!r}; choose a distinct name.",
+                    error_code="conflict",
+                    step_id=ex_open_id,
+                )
+            if (
+                ex_open_st == "pending"
+                and not ex_open_cs
+                and not (isinstance(ex_open_pkt, dict) and ex_open_pkt.get("auto_spawn_on_ready"))
+            ):
+                # C1: Adopt unassigned planned/split pending step and launch it!
+                step_id = ex_open_id
+                created_here = False
+                adopted_step = True
+            else:
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "deduped": True,
+                        "scope_id": scope_id,
+                        "step_id": ex_open_id,
+                        "name": lane_name,
+                        "role": ex_open_role or profile.name,
+                        "status": {"active": "already_active", "pending": "queued"}.get(ex_open_st, ex_open_st or "open"),
+                        "launched": ex_open_st == "active",
+                        "next": (
+                            f"@{lane_name} already has open task #{ex_open_id} ({ex_open_st}); "
+                            f"add work via hive_post(to='@{lane_name}', message=...) instead of spawning again."
+                        ),
+                    }
+                )
+        if created_here:
+            adopt_cand = _t._find_adoptable_pending_step(
+                conn,
+                scope_id,
+                lane_name,
+                allowed_paths,
+                profile.name,
+                project_root=lp_proj or lp_cwd,
+            )
+            if adopt_cand is not None:
+                step_id = int(adopt_cand["step_id"])
+                created_here = False
+                adopted_step = True
+    raw_iso_sp = _t._text(args.get("isolation_mode") or args.get("isolation"), "isolation_mode", limit=32).strip().lower()
+    want_fresh = bool(
+        _t._parse_bool(
+            args.get("fresh") if args.get("fresh") is not None else args.get("force_fresh"),
+            False,
+        )
+    )
+    lane_lookup = lane_name.lstrip("@").strip() or lane_name
+    if created_here and not race_group:
+        row_wm = conn.execute(
+            "SELECT * FROM roster WHERE scope_id = ? AND state != 'retired' "
+            "AND (LOWER(TRIM(COALESCE(role_name, ''))) = LOWER(?) OR child_session = ?) "
+            "ORDER BY started_ts DESC LIMIT 1",
+            (scope_id, lane_lookup, lane_name),
+        ).fetchone()
+        if row_wm is not None:
+            wm_cs = str(row_wm["child_session"] or "").strip()
+            wm_state = str(row_wm["state"] or "").strip().lower()
+            wm_role = str(row_wm["role_profile"] or "").strip().lower()
+            if (
+                wm_cs
+                and not wm_cs.startswith("spawning:")
+                and wm_state not in ("retired", "spawning")
+                and callable(getattr(_t._bus, "step_reassign_warm", None))
+            ):
+                if wm_role and (
+                    _t._driver.is_coordinator_role(wm_role) != _t._driver.is_coordinator_role(profile.name)
+                    or _t._driver.resolve_role_profile(wm_role).can_judge != profile.can_judge
+                ):
+                    return _t._fail(
+                        f"@{lane_name} already exists with role {wm_role!r}, incompatible with {profile.name!r}; "
+                        "choose a distinct name.",
+                        error_code="conflict",
+                    )
+                return _t._launch_warm_reassignment(
+                    conn,
+                    scope_id=scope_id,
+                    root_id=root_id,
+                    lane_name=lane_lookup,
+                    profile=profile,
+                    objective=objective,
+                    spawn_allowed_paths=spawn_allowed_paths,
+                    eff=eff,
+                    scratch_dir=scratch_dir,
+                    lp_proj=lp_proj,
+                    lp_cwd=lp_cwd,
+                    acceptance_cmd=acceptance_cmd,
+                    model_tier=model_tier,
+                    ephemeral=ephemeral,
+                    read_only=read_only,
+                    workstream=workstream,
+                    review_paths=review_paths,
+                    depends_on=depends_on,
+                    caller_session=canon_caller or session_id or root_owner or "owner",
+                    ctx=ctx,
+                    auto_opened_scope=auto_opened_scope,
+                    isolation_mode=raw_iso_sp,
+                )
+        elif not want_fresh and callable(getattr(_t._bus, "step_reassign_warm", None)):
+            row_ret = conn.execute(
+                "SELECT * FROM roster WHERE scope_id = ? AND state = 'retired' "
+                "AND (LOWER(TRIM(COALESCE(role_name, ''))) = LOWER(?) OR child_session = ?) "
+                "ORDER BY started_ts DESC LIMIT 1",
+                (scope_id, lane_lookup, lane_name),
+            ).fetchone()
+            if row_ret is not None:
+                ret_d = dict(row_ret)
+                ret_cs = str(ret_d.get("child_session") or "").strip()
+                ret_tip = str(ret_d.get("tip_session_id") or "").strip()
+                ret_role = str(ret_d.get("role_profile") or "").strip().lower()
+                has_live_sess = bool(
+                    (ret_tip and not ret_tip.startswith("spawning:"))
+                    or (ret_cs and not ret_cs.startswith("spawning:"))
+                )
+                role_compat_ret = (not ret_role) or (
+                    _t._driver.is_coordinator_role(ret_role) == _t._driver.is_coordinator_role(profile.name)
+                    and _t._driver.resolve_role_profile(ret_role).can_judge == profile.can_judge
+                )
+                if has_live_sess and role_compat_ret and ret_cs and not ret_cs.startswith("spawning:"):
+                    revive_fn = getattr(_t._bus, "roster_revive", None)
+                    revived_ok = False
+                    if callable(revive_fn):
+                        rev_kw: dict[str, Any] = {}
+                        rev_params = _t._bus_fn_params(revive_fn)
+                        if "reason" in rev_params:
+                            rev_kw["reason"] = "hive_spawn_revive"
+                        if "by_session" in rev_params:
+                            rev_kw["by_session"] = canon_caller or session_id or root_owner or "owner"
+                        rev_res = revive_fn(conn, scope_id, ret_cs, **rev_kw)
+                        revived_ok = bool(rev_res.get("ok")) if isinstance(rev_res, dict) else bool(rev_res)
+                    else:
+                        def _revive_fallback_tx() -> int:
+                            cur = conn.execute(
+                                "UPDATE roster SET state = 'waiting', stopped_ts = NULL, pending_wake = 0, last_seen_ts = ? "
+                                "WHERE scope_id = ? AND child_session = ? AND state = 'retired'",
+                                (time.time(), scope_id, ret_cs),
+                            )
+                            return int(cur.rowcount or 0)
+
+                        revived_ok = bool(_t._driver._db_write(conn, _revive_fallback_tx))
+                    if revived_ok:
+                        if hasattr(_t._driver, "clear_intentional_cancel"):
+                            for clr_sid in dict.fromkeys(x for x in (ret_cs, ret_tip) if x):
+                                with contextlib.suppress(Exception):
+                                    _t._driver.clear_intentional_cancel(clr_sid, scope_id=scope_id)
+                        return _t._launch_warm_reassignment(
+                            conn,
+                            scope_id=scope_id,
+                            root_id=root_id,
+                            lane_name=str(ret_d.get("role_name") or lane_lookup).strip() or lane_lookup,
+                            profile=profile,
+                            objective=objective,
+                            spawn_allowed_paths=spawn_allowed_paths,
+                            eff=eff,
+                            scratch_dir=scratch_dir,
+                            lp_proj=lp_proj,
+                            lp_cwd=lp_cwd,
+                            acceptance_cmd=acceptance_cmd,
+                            model_tier=model_tier,
+                            ephemeral=ephemeral,
+                            read_only=read_only,
+                            workstream=workstream,
+                            review_paths=review_paths,
+                            depends_on=depends_on,
+                            caller_session=canon_caller or session_id or root_owner or "owner",
+                            ctx=ctx,
+                            auto_opened_scope=auto_opened_scope,
+                            revived=True,
+                            isolation_mode=raw_iso_sp,
+                        )
+    wt_info: dict[str, Any] = {}
+    allow_dep_install = bool(_t._parse_bool(args.get("allow_dep_install"), False))
+    if (created_here or adopted_step) and eff.can_write and not _t._driver.is_coordinator_role(profile.name):
+        raw_iso = _t._text(args.get("isolation_mode") or args.get("isolation"), "isolation_mode", limit=32).strip().lower()
+        iso_mode = raw_iso
+        if not iso_mode and profile.name in ("ops", "devops", "verifier", "auditor"):
+            iso_mode = "shared_claims"
+        if not iso_mode:
+            iso_mode = _t._read_isolation_mode()
+        wt_proj = str(lp_proj or lp_cwd or "").strip()
+        if iso_mode in ("worktree", "auto") and wt_proj and hasattr(_t._driver, "provision_worker_worktree"):
+            with contextlib.suppress(Exception):
+                prov_kw: dict[str, Any] = {}
+                if allow_dep_install and _t._BUS_CAPS.has(_t._driver.provision_worker_worktree, "allow_dep_install"):
+                    prov_kw["allow_dep_install"] = True
+                cand_wt = _t._driver.provision_worker_worktree(wt_proj, _t._bus_root_for_conn(conn), scope_id, lane_name, **prov_kw)
+                if isinstance(cand_wt, dict) and cand_wt.get("mode") == "worktree" and cand_wt.get("worktree_path"):
+                    wt_info = cand_wt
+    if created_here:
+        if profile.can_judge:
+            req_verdict = False
+        elif "requires_verdict" in args and args["requires_verdict"] is not None:
+            req_verdict = bool(args["requires_verdict"])
+        else:
+            req_verdict = False
+        step_id = _t._driver._create_step(
+            conn,
+            scope_id,
+            name=lane_name,
+            role_profile=profile.name,
+            objective=objective,
+            allowed_paths=spawn_allowed_paths,
+            acceptance_cmd=acceptance_cmd,
+            depends_on=depends_on,
+            requires_verdict=req_verdict,
+            lane_key=lane_name,
+            race_group=race_group,
+            extra_packet={
+                "model_tier": model_tier,
+                "ephemeral": ephemeral,
+                "scratch_dir": scratch_dir,
+                **({"project_root": lp_proj} if lp_proj else {}),
+                **({"cwd": lp_cwd} if lp_cwd else {}),
+                **({"read_only": read_only} if read_only is not None else {}),
+                **({"workstream": workstream} if workstream else {}),
+                **({"race_group": race_group} if race_group else {}),
+                **({"review_paths": review_paths} if review_paths else {}),
+                **({"contract_schema": contract_schema_arg} if contract_schema_arg else {}),
+                **({"required_fields": required_fields_arg} if required_fields_arg else {}),
+                **({"worktree_path": wt_info["worktree_path"], "branch_name": wt_info["branch_name"], "base_sha": wt_info.get("base_sha", "")} if wt_info else {}),
+                **({"allow_dep_install": True} if allow_dep_install else {}),
+            },
+        )
+        if max_attempts_arg > 0:
+            with contextlib.suppress(Exception):
+                _t._driver._db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET max_attempts = ? WHERE scope_id = ? AND step_id = ?",
+                        (max_attempts_arg, scope_id, int(step_id)),
+                    ),
+                )
+    elif adopted_step and step_id > 0:
+        def _adopt_step_tx() -> None:
+            sets = ["name = ?", "lane_key = ?", "role_profile = ?"]
+            params_ad: list[Any] = [lane_name, lane_name, profile.name]
+            if acceptance_cmd:
+                sets.append("evidence_cmd = ?")
+                params_ad.append(acceptance_cmd)
+            if depends_on:
+                sets.append("depends_on_json = ?")
+                params_ad.append(json.dumps(depends_on))
+            if max_attempts_arg > 0:
+                sets.append("max_attempts = ?")
+                params_ad.append(max_attempts_arg)
+            params_ad.extend([scope_id, int(step_id)])
+            conn.execute(
+                f"UPDATE steps SET {', '.join(sets)} WHERE scope_id = ? AND step_id = ?",
+                tuple(params_ad),
+            )
+
+        _t._driver._db_write(conn, _adopt_step_tx)
+
+    spawn_overrides: dict[str, Any] = {
+        "role_profile": profile.name,
+        "lane_key": lane_name,
+        "ephemeral": ephemeral,
+        "caller_session": session_id,
+        **({"queue_if_unmet": True} if (created_here or adopted_step) else {"explicit_step_id": True}),
+    }
+    if spawn_allowed_paths:
+        spawn_overrides["allowed_paths"] = spawn_allowed_paths
+    if model_tier:
+        spawn_overrides["model_tier"] = model_tier
+    if read_only is not None:
+        spawn_overrides["read_only"] = read_only
+    if workstream:
+        spawn_overrides["workstream"] = workstream
+    if race_group:
+        spawn_overrides["race_group"] = race_group
+    if wt_info:
+        spawn_overrides["worktree_path"] = wt_info["worktree_path"]
+    if not created_here and (objective or adopted_step):
+        retry_pkt: dict[str, Any] = {}
+        if objective:
+            retry_pkt["objective"] = objective
+        if spawn_allowed_paths:
+            retry_pkt["allowed_paths"] = spawn_allowed_paths
+        if workstream:
+            retry_pkt["workstream"] = workstream
+        if model_tier:
+            retry_pkt["model_tier"] = model_tier
+        if scratch_dir:
+            retry_pkt["scratch_dir"] = scratch_dir
+        if read_only is not None:
+            retry_pkt["read_only"] = read_only
+        if review_paths:
+            retry_pkt["review_paths"] = review_paths
+        if contract_schema_arg:
+            retry_pkt["contract_schema"] = contract_schema_arg
+        if required_fields_arg:
+            retry_pkt["required_fields"] = required_fields_arg
+        if wt_info:
+            retry_pkt["worktree_path"] = wt_info["worktree_path"]
+            retry_pkt["branch_name"] = wt_info["branch_name"]
+            retry_pkt["base_sha"] = wt_info.get("base_sha", "")
+        if retry_pkt:
+            with contextlib.suppress(Exception):
+                _t._driver._update_step_packet(conn, scope_id, int(step_id), retry_pkt)
+    # B4: Auto-transfer matching claims held by spawning coordinator/owner to step:{step_id} before spawn_step.
+    if eff.can_write and not _t._driver.is_coordinator_role(profile.name) and spawn_allowed_paths and step_id > 0:
+        _t._auto_transfer_caller_claims(
+            conn,
+            scope_id,
+            [x for x in (canon_caller, session_id, scope_owner, root_owner) if x],
+            f"step:{step_id}",
+            spawn_allowed_paths,
+            scratch_dir=scratch_dir,
+            project_root=lp_proj or lp_cwd,
+        )
+    res = _t._driver.spawn_step(ctx, conn, scope_id, step_id, **spawn_overrides)
+    if isinstance(res, dict) and res.get("ok"):
+        wt_cs = str(res.get("child_session") or "").strip()
+        if wt_cs and step_id > 0 and eff.can_write and spawn_allowed_paths:
+            _t._auto_transfer_caller_claims(
+                conn,
+                scope_id,
+                [f"step:{step_id}", *(x for x in (canon_caller, session_id) if x)],
+                wt_cs,
+                spawn_allowed_paths,
+                scratch_dir=scratch_dir,
+                project_root=lp_proj or lp_cwd,
+            )
+        if wt_info:
+            try:
+                wt_cs = str(res.get("child_session") or "").strip()
+                if wt_cs:
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE roster SET worktree_path = ? WHERE scope_id = ? AND child_session = ?",
+                            (wt_info["worktree_path"], scope_id, wt_cs),
+                        ),
+                    )
+                else:
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE roster SET worktree_path = ? WHERE scope_id = ? AND LOWER(TRIM(COALESCE(role_name, ''))) = LOWER(?) AND state != 'retired'",
+                            (wt_info["worktree_path"], scope_id, lane_name),
+                        ),
+                    )
+            except Exception as wt_exc:
+                _t.logger.warning("Failed to persist roster.worktree_path for %s/%s: %s", scope_id, lane_name, wt_exc)
+        _t._resolve_watchdog_pause_if_owner(conn, scope_id, scope_row, session_id)
+        sup_fn = getattr(_t._bus, "step_supersede_lane_failures", None)
+        if callable(sup_fn) and step_id > 0:
+            with contextlib.suppress(Exception):
+                sup_fn(conn, scope_id, lane_name, int(step_id), child_session=str(res.get("child_session") or ""))
+        is_queued = bool(res.get("queued"))
+        if bool(res.get("launched")) and not is_queued and not bool(res.get("reused")):
+            _record_spawn_dispatch_msg(
+                conn,
+                str(res.get("scope_id") or scope_id),
+                sender_session=canon_caller or session_id or root_owner or "owner",
+                lane_name=str(res.get("lane_key") or lane_name),
+                role_profile=str(res.get("role_profile") or profile.name),
+                objective=objective,
+                child_session=str(res.get("child_session") or ""),
+                step_id=int(res.get("step_id") or step_id),
+            )
+        slim: dict[str, Any] = {
+            "ok": True,
+            "scope_id": res.get("scope_id") or scope_id,
+            "step_id": int(res.get("step_id") or step_id),
+            "name": str(res.get("lane_key") or lane_name),
+            "role": str(res.get("role_profile") or profile.name),
+            "status": "queued" if is_queued else ("reused" if res.get("reused") else ("launched" if res.get("launched") else "planned")),
+            "launched": bool(res.get("launched")),
+            "next": "End your turn cleanly to let teammates work; you will wake when updates arrive.",
+        }
+        if is_queued:
+            slim["queued"] = True
+            if res.get("waiting_on"):
+                slim["waiting_on"] = res["waiting_on"]
+        if race_group:
+            slim["race_group"] = race_group
+        if wt_info:
+            slim["worktree_path"] = wt_info["worktree_path"]
+            slim["branch_name"] = wt_info["branch_name"]
+        if res.get("reused"):
+            slim["reused"] = True
+        if auto_opened_scope:
+            slim["auto_opened_scope"] = True
+            slim["orchestration_guidance"] = _t._DYNAMIC_ORCHESTRATION_GUIDANCE
+        if adopted_step:
+            slim["adopted_step"] = True
+        return json.dumps(slim)
+    if (
+        created_here
+        and isinstance(res, dict)
+        and not res.get("ok")
+        and not res.get("deferred_to_parent")
+    ):
+        try:
+            cur = _t._driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "DELETE FROM steps WHERE scope_id = ? AND step_id = ? "
+                    "AND status = 'pending' AND (child_session IS NULL OR child_session = '')",
+                    (scope_id, int(step_id)),
+                ),
+            )
+            if cur.rowcount:
+                res["cleaned_up_step"] = True
+        except Exception:
+            pass
+    if isinstance(res, dict):
+        err_payload = dict(res)
+        err_payload.pop("launch_spec", None)
+        if auto_opened_scope:
+            err_payload["auto_opened_scope"] = True
+        return json.dumps(err_payload)
+    return json.dumps(res)

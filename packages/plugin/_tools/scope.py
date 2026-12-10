@@ -1,0 +1,962 @@
+"""Swarm tools submodule: scope."""
+from __future__ import annotations
+
+import contextlib, json, os, re, time, uuid
+from pathlib import Path
+from typing import Any
+
+from ._ref import tools_ref as _t
+
+def _current_session_key() -> str:
+    try:
+        from gateway.session_context import get_session_env
+
+        val = str(get_session_env("HERMES_SESSION_KEY") or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return str(os.environ.get("HERMES_SESSION_KEY") or "").strip()
+
+_DYNAMIC_ORCHESTRATION_GUIDANCE = (
+    "Vision-Only Primary active: launch @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "and stay strictly at user vision, steering @coordinator, and judging proof — leave coding, builds, tests, "
+    "and browsers to the swarm (including on completion; push gaps back via hive_post(to='coordinator', ...), which reopens automatically). "
+    "@coordinator may delegate Coordinator Helpers (lead nested sub-swarms via parent_scope_id, planner, secretary) on large builds. "
+    "Roles are role= parameter values (not tool names); run one hive_spawn per tool call. "
+    "Live hive_* schemas and runtime rules take precedence over older notes."
+)
+
+def _targets_coordinator_or_all(conn: Any, scope_id: str | None, explicit_to: str, body: str) -> bool:
+    """Return True when post targets @coordinator, a scope coordinator/lead handle, or @all."""
+    coord_names: set[str] = {"coordinator", "all", "*"}
+    if conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            for r in conn.execute(
+                "SELECT role_name FROM roster WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead')",
+                (scope_id,),
+            ).fetchall():
+                rn = str(r["role_name"] or "").strip().lstrip("@").lower()
+                if rn:
+                    coord_names.add(rn)
+    exp_clean = str(explicit_to or "").strip().lstrip("@").lower()
+    if exp_clean:
+        return exp_clean in coord_names
+    for tok in re.findall(r"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9_-]*)", str(body or "")):
+        if tok.lower() in coord_names:
+            return True
+    return False
+
+def _open_scope_impl(
+    conn: Any,
+    args: dict[str, Any],
+    *,
+    session_id: str = "",
+    ctx: Any = None,
+    auto_reuse_existing: bool = False,
+) -> dict[str, Any]:
+    """Open a coordination scope cleanly (shared between hive_scope(open) and hive_spawn auto-open)."""
+    sess = str(session_id or "").strip()
+    if not sess:
+        raise ValueError("Not authorized to access the requested scope.")
+    tier = (_t._text(args.get("tier"), "tier").strip().upper() or "B")
+    if tier not in ("A", "B", "C"):
+        raise ValueError("tier must be A, B, or C")
+    parent_scope_id = _t._text(args.get("parent_scope_id"), "parent_scope_id").strip() or None
+    explicit_scope_id = _t._text(args.get("scope_id"), "scope_id").strip()
+    if parent_scope_id:
+        if not _t._is_session_authorized_for_scope(conn, parent_scope_id, sess):
+            raise ValueError("Not authorized to access the requested scope.")
+        parent_scope = _t._bus.scope_get(conn, parent_scope_id)
+        if not parent_scope:
+            raise ValueError("Not authorized to access the requested scope.")
+        root_swarm_id = str(parent_scope.get("root_swarm_id") or parent_scope_id)
+        canon_par = _t._canonical_session(conn, parent_scope_id, sess)
+        par_member = _t._bus.member_row(conn, parent_scope_id, canon_par) if canon_par else None
+        if (
+            par_member is None
+            and parent_scope.get("parent_scope_id")
+            and canon_par
+            and canon_par == str(parent_scope.get("owner_session") or "")
+        ):
+            par_member = _t._bus.roster_find_in_tree(conn, root_swarm_id, canon_par)
+        par_state = str((par_member or {}).get("state") or "").strip().lower()
+        par_role = str((par_member or {}).get("role_profile") or "").strip().lower()
+        if par_member is None or par_state == "retired" or not _t._driver.is_coordinator_role(par_role):
+            raise ValueError("Only @coordinator or @lead may open nested sub-swarms.")
+        parent_root_owner = _t._partition_owner_for_scope(conn, parent_scope) or str(parent_scope.get("owner_session") or "")
+        if explicit_scope_id:
+            conflict = _t._check_scope_id_lineage_conflict(
+                explicit_scope_id,
+                expected_root_owner=parent_root_owner or sess,
+                expected_root_swarm_id=root_swarm_id,
+            )
+            if conflict:
+                raise ValueError(conflict)
+    else:
+        pkg = _t._plugin_module()
+        gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
+        if callable(gate_fn):
+            allowed, gate_reason = gate_fn(sess, args)
+            if not allowed:
+                raise ValueError(
+                    gate_reason
+                    or "Swarm launch blocked: user did not invoke /swarm or explicitly request a swarm."
+                )
+        if explicit_scope_id:
+            conflict = _t._check_scope_id_lineage_conflict(explicit_scope_id, expected_root_owner=sess)
+            if conflict:
+                raise ValueError(conflict)
+        root_swarm_id = explicit_scope_id or f"sw-{uuid.uuid4().hex[:10]}"
+
+    vision_anchor = {
+        "goal": _t._text(args.get("goal"), "goal", limit=65536).strip(),
+        "constraints": _t._text(args.get("constraints"), "constraints", limit=65536).strip(),
+        "acceptance": _t._text(args.get("acceptance"), "acceptance", limit=65536).strip(),
+    }
+    max_members = _t._int(args.get("max_members"), 0, low=0)
+    tree_cap = _t._int(args.get("tree_cap"), 0, low=0)
+    record_globs = _t._str_list(args.get("record_globs"))
+    parent_step_id = _t._int(args.get("parent_step_id"), 0, low=0) or None
+    workstream = _t._text(args.get("workstream"), "workstream", limit=80).strip()
+    owner_ref = _t._text(args.get("owner"), "owner", limit=120).strip()
+    # Root opens ALWAYS bind owner_session to the caller so foreign owner= values cannot hijack lineage.
+    owner_session = sess
+    if owner_ref and parent_scope_id:
+        m_own = _t._bus.resolve_member(conn, parent_scope_id, owner_ref)
+        owner_session = str((m_own or {}).get("child_session") or owner_ref)
+
+    explicit_domain = _t._text(args.get("domain"), "domain", limit=32).strip().lower() or "auto"
+    eff_domain = _t._infer_domain_profile(
+        vision_anchor["goal"], vision_anchor["constraints"], vision_anchor["acceptance"], explicit_domain, ctx
+    )
+    loop_spec: dict[str, Any] = {"tier": tier, "domain_profile": eff_domain}
+    if workstream:
+        loop_spec["workstream"] = workstream
+    if tree_cap > 0:
+        loop_spec["tree_cap"] = tree_cap
+    if record_globs:
+        loop_spec["record_globs"] = record_globs
+    if not parent_scope_id:
+        loop_spec["opt_in"] = True
+    route_key = _current_session_key()
+    if route_key:
+        loop_spec["owner_route_key"] = route_key
+    raw_open_paths: list[str] = []
+    with contextlib.suppress(Exception):
+        raw_open_paths = _t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths"))
+    inferred_root = _t._extract_explicit_workspace_root(
+        args,
+        texts=(
+            vision_anchor["goal"],
+            _t._text(args.get("brief"), "brief", limit=65536).strip(),
+            _t._text(args.get("objective"), "objective", limit=65536).strip(),
+            vision_anchor["constraints"],
+            vision_anchor["acceptance"],
+        ),
+        paths=raw_open_paths,
+    )
+    if not inferred_root and parent_scope_id:
+        p_lp = _t._driver._json_loads((locals().get("parent_scope") or {}).get("loop_spec_json"), {})
+        if isinstance(p_lp, dict):
+            for wk in ("project_root", "cwd", *_t._WS_ROOT_KEYS):
+                val = str(p_lp.get(wk) or "").strip()
+                if val and val not in ("/", "\\"):
+                    inferred_root = val
+                    break
+    if inferred_root:
+        loop_spec.setdefault("project_root", inferred_root)
+        loop_spec.setdefault("cwd", inferred_root)
+
+    open_kwargs: dict[str, Any] = {
+        "root_swarm_id": root_swarm_id,
+        "parent_scope_id": parent_scope_id,
+        "parent_step_id": parent_step_id,
+        "owner_session": owner_session,
+        "tier": tier,
+        "vision_anchor": vision_anchor,
+        "plan_json": {},
+        "loop_spec": loop_spec,
+        "max_members": max_members,
+    }
+    explicit_scope_id = _t._text(args.get("scope_id"), "scope_id").strip()
+    if explicit_scope_id:
+        existing_sc = _t._bus.scope_get(conn, explicit_scope_id)
+        if existing_sc is not None and not _t._is_session_authorized_for_scope(conn, explicit_scope_id, sess):
+            raise ValueError("Not authorized to access the requested scope.")
+    open_params = _t._bus_fn_params(_t._bus.scope_open)
+    if explicit_scope_id and "scope_id" in open_params:
+        open_kwargs["scope_id"] = explicit_scope_id
+    if "domain_profile" in open_params:
+        open_kwargs["domain_profile"] = eff_domain
+    if "tree_cap" in open_params and tree_cap > 0:
+        open_kwargs["tree_cap"] = tree_cap
+
+    req_pack_id = _t._text(args.get("domain_pack"), "domain_pack", limit=64).strip()
+    detected_pack: dict[str, Any] = {}
+    if _t._domain_packs is not None:
+        if req_pack_id and callable(getattr(_t._domain_packs, "get_domain_pack", None)):
+            detected_pack = dict(_t._domain_packs.get_domain_pack(req_pack_id) or {})
+        if not detected_pack and callable(getattr(_t._domain_packs, "auto_detect_domain_pack", None)):
+            detected_pack = dict(
+                _t._domain_packs.auto_detect_domain_pack(
+                    vision_anchor.get("goal", ""),
+                    domain_hint=(req_pack_id or eff_domain or None),
+                )
+                or {}
+            )
+    resolved_pack_id = req_pack_id or str(detected_pack.get("id") or detected_pack.get("pack_id") or "").strip()
+    raw_oracle = args.get("oracle_manifest")
+    if isinstance(raw_oracle, dict):
+        oracle_manifest_obj = raw_oracle
+    elif isinstance(detected_pack.get("oracle_manifest"), dict):
+        oracle_manifest_obj = dict(detected_pack["oracle_manifest"])
+    else:
+        oracle_manifest_obj = {}
+
+    if auto_reuse_existing and not parent_scope_id and not explicit_scope_id and owner_session:
+        with _t._session_open_lock(owner_session):
+            get_or_open = getattr(_t._bus, "scope_get_or_open_root", None)
+            if callable(get_or_open):
+                g_params = _t._bus_fn_params(get_or_open)
+                filtered_kw = {k: v for k, v in open_kwargs.items() if k in g_params}
+                raw_res = get_or_open(conn, **filtered_kw)
+                if isinstance(raw_res, tuple):
+                    scope_row_d, created_root = raw_res
+                    scope = dict(scope_row_d or {})
+                    if not created_root:
+                        scope["reused_existing"] = True
+                else:
+                    scope = raw_res if isinstance(raw_res, dict) else {"scope": raw_res}
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM scopes WHERE owner_session = ? AND parent_scope_id IS NULL "
+                    "AND state = 'open' AND closed_ts IS NULL ORDER BY created_ts DESC LIMIT 1",
+                    (owner_session,),
+                ).fetchone()
+                if existing is not None:
+                    scope = dict(existing)
+                    scope["reused_existing"] = True
+                else:
+                    scope = _t._bus.scope_open(conn, **open_kwargs)
+    else:
+        scope = _t._bus.scope_open(conn, **open_kwargs)
+    actual_sid = str((scope or {}).get("scope_id") or "")
+    if actual_sid and (resolved_pack_id or oracle_manifest_obj):
+        with contextlib.suppress(Exception):
+            sc_cols = {r[1] for r in conn.execute("PRAGMA table_info(scopes)").fetchall()}
+            updates_sc: list[str] = []
+            params_sc: list[Any] = []
+            if resolved_pack_id and "domain_pack" in sc_cols and not (scope or {}).get("domain_pack"):
+                updates_sc.append("domain_pack = ?")
+                params_sc.append(resolved_pack_id)
+                if isinstance(scope, dict):
+                    scope["domain_pack"] = resolved_pack_id
+            if oracle_manifest_obj and "oracle_manifest_json" in sc_cols:
+                updates_sc.append("oracle_manifest_json = ?")
+                params_sc.append(json.dumps(oracle_manifest_obj))
+                if isinstance(scope, dict):
+                    scope["oracle_manifest_json"] = json.dumps(oracle_manifest_obj)
+            if updates_sc:
+                params_sc.append(actual_sid)
+                _t._driver._db_write(
+                    conn,
+                    lambda: conn.execute(
+                        f"UPDATE scopes SET {', '.join(updates_sc)} WHERE scope_id = ?",
+                        tuple(params_sc),
+                    ),
+                )
+    actual_root = str((scope or {}).get("root_swarm_id") or (scope or {}).get("scope_id") or root_swarm_id)
+    _t._driver.remember_scope_owner(actual_root)
+    if ctx is not None:
+        _t._ensure_watchdog_started(ctx)
+    return scope if isinstance(scope, dict) else {"scope": scope}
+
+def generate_morning_digest(store: Any, campaign_id: str, *, conn: Any = None, ctx: Any = None) -> dict[str, Any]:
+    """Compile a concise morning_digest.md artifact and post a display card via ctx.post_card when available."""
+    c = conn or getattr(store, "conn", None) or (store if hasattr(store, "execute") else None)
+    close_c = False
+    if c is None and isinstance(store, (str, Path)):
+        c = _t._bus.connect(str(store))
+        close_c = True
+    if c is None:
+        return {"ok": False, "error": "no store connection for morning digest"}
+    try:
+        camp_get = getattr(_t._bus, "campaign_get", None)
+        camp = camp_get(c, campaign_id) if callable(camp_get) else None
+        if not isinstance(camp, dict):
+            return {"ok": False, "error": f"campaign {campaign_id!r} not found"}
+        scope_id = str(camp.get("scope_id") or camp.get("root_swarm_id") or "").strip()
+        cap_fn = getattr(_t._bus, "build_epoch_capsule", None)
+        capsule = cap_fn(c, campaign_id) if callable(cap_fn) else ""
+        bl_fn = getattr(_t._bus, "backlog_list", None)
+        backlog = bl_fn(c, campaign_id) if callable(bl_fn) else []
+        bl_done = sum(1 for b in (backlog or []) if isinstance(b, dict) and str(b.get("status") or "").lower() == "done")
+        bl_open = sum(1 for b in (backlog or []) if isinstance(b, dict) and str(b.get("status") or "").lower() in ("pending", "active", "open"))
+        raw_max_ep = camp.get("max_epochs")
+        if raw_max_ep is None:
+            max_ep_lbl = "1"
+        else:
+            try:
+                max_ep_i = int(raw_max_ep)
+            except (TypeError, ValueError):
+                max_ep_i = 1
+            max_ep_lbl = "unlimited" if max_ep_i == 0 else str(max_ep_i)
+        md_lines = [
+            f"# Morning Executive Brief — {camp.get('goal') or campaign_id}",
+            f"- **Campaign:** `{campaign_id}` | **Mode:** `{camp.get('mode', 'bounded')}` | **State:** `{camp.get('state', 'open')}`",
+            f"- **Epochs:** {int(camp.get('current_epoch') or 0)} / {max_ep_lbl} | **Backlog:** {bl_done} done, {bl_open} open",
+        ]
+        if capsule:
+            md_lines.extend(["", "## Institutional Memory Capsule", str(capsule)[:4000]])
+        digest_md = "\n".join(md_lines)
+        art_id = 0
+        if scope_id:
+            with contextlib.suppress(Exception):
+                art = _t._bus.artifact_add(
+                    c,
+                    scope_id,
+                    str(camp.get("owner_session") or "coordinator"),
+                    "morning_digest.md",
+                    type_value="report",
+                    body=digest_md,
+                    meta={"campaign_id": campaign_id},
+                )
+                art_id = int((art or {}).get("id") or 0)
+        card_posted = False
+        if ctx is not None and callable(getattr(ctx, "post_card", None)):
+            with contextlib.suppress(Exception):
+                ctx.post_card(
+                    title=f"Morning Brief — {str(camp.get('goal') or campaign_id)[:60]}",
+                    body=digest_md,
+                    metadata={"campaign_id": campaign_id, "artifact_id": art_id},
+                )
+                card_posted = True
+        return {
+            "ok": True,
+            "campaign_id": campaign_id,
+            "scope_id": scope_id,
+            "artifact_id": art_id,
+            "card_posted": card_posted,
+            "digest": digest_md,
+        }
+    finally:
+        if close_c and c is not None:
+            with contextlib.suppress(Exception):
+                c.close()
+
+def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args_u = _t._unwrap_args(args)
+    action = _t._text(args_u.get("action"), "action").strip().lower()
+    if action == "list":
+        action = "status"
+    is_root_open = action in ("open", "campaign_open") and not _t._text(args_u.get("parent_scope_id"), "parent_scope_id").strip()
+    if action == "open" and is_root_open:
+        try:
+            _t._check_opt_in_before_open(session_id, args_u)
+            conflict = _t._check_scope_id_lineage_conflict(
+                _t._text(args_u.get("scope_id"), "scope_id").strip(),
+                expected_root_owner=str(session_id or "").strip(),
+            )
+            if conflict:
+                return _t._fail(conflict, error_code="scope_id_conflict")
+        except ValueError as exc:
+            return _t._fail(str(exc))
+    missing_msg = (
+        "Not authorized to access the requested scope."
+        if action == "open"
+        else "no active scope for this session (call hive_scope(action='open') first)"
+    )
+    with _t._open_tool_ctx(
+        args_u,
+        session_id,
+        create_for_owner=is_root_open,
+        require_scope=False,
+        missing_scope_msg=missing_msg,
+        kwargs=kwargs,
+    ) as tctx:
+        if tctx.error:
+            return tctx.error
+        try:
+            return _hive_scope_body(tctx, action, session_id=session_id, task_id=task_id, **kwargs)
+        except ValueError as exc:
+            msg_e = str(exc)
+            if "nested sub-swarms" in msg_e.lower():
+                return _t._fail(msg_e, error_code="unauthorized", hint="Only @coordinator or @lead may open nested sub-swarms.")
+            return _t._fail(msg_e)
+        except Exception as exc:
+            _t.logger.warning("hive_scope failed: %s", exc)
+            return _t._fail(f"internal error: {exc}")
+
+def _hive_scope_body(tctx: _ToolCtx, action: str, *, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args, conn, db_file, ctx = tctx.args, tctx.conn, tctx.db_file, tctx.ctx
+    if action == "open":
+        ctx = kwargs.get("ctx") or _t.get_ctx()
+        scope = _open_scope_impl(
+            conn,
+            args,
+            session_id=session_id,
+            ctx=ctx,
+            auto_reuse_existing=not bool(_t._parse_bool(args.get("force_new"), False)),
+        )
+        va = _t._driver._json_loads(scope.get("vision_anchor_json"), {})
+        lp = _t._driver._json_loads(scope.get("loop_spec_json"), {})
+        goal_str = str((va.get("goal") if isinstance(va, dict) else "") or "")
+        is_child_open = bool(scope.get("parent_scope_id"))
+        open_next = (
+            "Spawn domain specialists with hive_spawn(name, role, brief, paths)."
+            if is_child_open
+            else "Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...)."
+        )
+        return _t._ok(
+            scope_id=scope.get("scope_id"),
+            state=scope.get("state") or "open",
+            domain=scope.get("domain_profile") or lp.get("domain_profile") or "auto",
+            **({"domain_pack": scope["domain_pack"]} if scope.get("domain_pack") else {}),
+            goal=goal_str,
+            **({"parent_scope_id": scope["parent_scope_id"]} if scope.get("parent_scope_id") else {}),
+            **({"reused_existing": True} if scope.get("reused_existing") else {"orchestration_guidance": _DYNAMIC_ORCHESTRATION_GUIDANCE}),
+            next=open_next,
+        )
+
+    if action in (
+        "campaign_open",
+        "campaign_status",
+        "campaign_next_epoch",
+        "campaign_pause",
+        "campaign_resume",
+        "backlog_add",
+        "backlog_list",
+    ):
+        ctx = kwargs.get("ctx") or _t.get_ctx()
+        camp_id = _t._text(args.get("campaign_id") or args.get("scope_id"), "campaign_id", limit=128).strip()
+        if action == "campaign_open":
+            open_fn = getattr(_t._bus, "campaign_open", None)
+            if not callable(open_fn):
+                return _t._fail("campaign engine unavailable in bus", error_code="unsupported")
+            goal_txt = _t._text(args.get("goal"), "goal", limit=16000).strip() or "Continuous autonomous campaign"
+            mode = _t._text(args.get("mode"), "mode", limit=32).strip().lower() or "bounded"
+            default_ep = 10
+            rc_now = _t._runtime_cfg()
+            if "default_epoch_cap" in rc_now:
+                raw_def_ep = rc_now.get("default_epoch_cap")
+                with contextlib.suppress(Exception):
+                    if _t._path_utils is not None and callable(getattr(_t._path_utils, "clamp_nonneg_int", None)):
+                        default_ep = _t._path_utils.clamp_nonneg_int(raw_def_ep, 10, allow_zero_unlimited=True)
+                    elif raw_def_ep is not None and not isinstance(raw_def_ep, bool):
+                        default_ep = max(0, int(raw_def_ep))
+            max_ep = default_ep if args.get("max_epochs") is None else _t._int(args.get("max_epochs"), default_ep, low=0)
+            max_cost = float(args.get("max_cost_usd") or 0.0)
+            target_metric = args.get("target_metric") if isinstance(args.get("target_metric"), dict) else None
+            sc_id = _t._resolve_scope_id(conn, args, session_id, prefer_owned=True) or ""
+            if not sc_id:
+                sc_obj = _open_scope_impl(conn, {"goal": goal_txt, "domain": args.get("domain") or "auto"}, session_id=session_id, ctx=ctx, auto_reuse_existing=True)
+                sc_id = str(sc_obj.get("scope_id") or "")
+            camp_res = open_fn(
+                conn,
+                scope_id=sc_id,
+                goal=goal_txt,
+                mode=mode,
+                max_epochs=max_ep,
+                max_cost_usd=max_cost,
+                target_metric=target_metric,
+                owner_session=session_id or "owner",
+            )
+            bl_fn = getattr(_t._bus, "backlog_add", None)
+            added_bl = []
+            if callable(bl_fn):
+                cid = str((camp_res or {}).get("campaign_id") or camp_id or sc_id)
+                for item in _t._str_list(args.get("backlog_items")):
+                    added_bl.append(bl_fn(conn, cid, item))
+            ep_fn = getattr(_t._bus, "epoch_start", None)
+            if callable(ep_fn):
+                with contextlib.suppress(Exception):
+                    ep_fn(conn, str((camp_res or {}).get("campaign_id") or camp_id or sc_id))
+            _t._driver.signal_board_event()
+            return _t._ok(action="campaign_open", scope_id=sc_id, campaign=camp_res, backlog_added=len(added_bl))
+
+        cget_fn = getattr(_t._bus, "campaign_get", None)
+        clist_fn = getattr(_t._bus, "campaign_list", None)
+        sc_id = _t._resolve_scope_id(conn, args, session_id, prefer_owned=True) or ""
+        if not camp_id and callable(clist_fn):
+            camps = clist_fn(conn, scope_id=sc_id) if sc_id else clist_fn(conn)
+            if camps:
+                camp_id = str(camps[0].get("campaign_id") or "")
+        if action == "campaign_status":
+            camp = cget_fn(conn, camp_id) if (callable(cget_fn) and camp_id) else None
+            brk_fn = getattr(_t._bus, "check_epoch_breakers", None)
+            brk = brk_fn(conn, camp_id) if (callable(brk_fn) and camp_id) else None
+            bl_fn = getattr(_t._bus, "backlog_list", None)
+            bl = bl_fn(conn, camp_id) if (callable(bl_fn) and camp_id) else []
+            return _t._ok(action="campaign_status", campaign_id=camp_id, scope_id=sc_id, campaign=camp, breakers=brk, backlog=bl)
+        if not camp_id:
+            return _t._fail("campaign_id is required (no active campaign found)")
+        if action == "campaign_next_epoch":
+            ep_close = getattr(_t._bus, "epoch_close", None)
+            ep_start = getattr(_t._bus, "epoch_start", None)
+            brk_fn = getattr(_t._bus, "check_epoch_breakers", None)
+            if callable(ep_close):
+                with contextlib.suppress(Exception):
+                    ep_close(conn, camp_id, summary=_t._text(args.get("summary"), "summary", limit=8000).strip())
+            brk = brk_fn(conn, camp_id) if callable(brk_fn) else {}
+            if isinstance(brk, dict) and brk.get("tripped"):
+                upd_fn = getattr(_t._bus, "campaign_update", None)
+                if callable(upd_fn):
+                    upd_fn(conn, camp_id, state="paused", pause_reason=str(brk.get("reason") or "breaker_tripped"))
+                dig = generate_morning_digest(conn, camp_id, conn=conn, ctx=ctx)
+                return _t._ok(action="campaign_next_epoch", campaign_id=camp_id, paused=True, breakers=brk, digest=dig)
+            next_ep = ep_start(conn, camp_id) if callable(ep_start) else None
+            _t._driver.signal_board_event()
+            return _t._ok(action="campaign_next_epoch", campaign_id=camp_id, epoch=next_ep)
+        if action in ("campaign_pause", "campaign_resume"):
+            upd_fn = getattr(_t._bus, "campaign_update", None)
+            if not callable(upd_fn):
+                return _t._fail("campaign_update unavailable")
+            new_state = "paused" if action == "campaign_pause" else "active"
+            res_u = upd_fn(conn, camp_id, state=new_state)
+            dig = generate_morning_digest(conn, camp_id, conn=conn, ctx=ctx) if new_state == "paused" else None
+            _t._driver.signal_board_event()
+            return _t._ok(action=action, campaign_id=camp_id, state=new_state, campaign=res_u, **({"digest": dig} if dig else {}))
+        if action == "backlog_add":
+            bl_fn = getattr(_t._bus, "backlog_add", None)
+            if not callable(bl_fn):
+                return _t._fail("backlog_add unavailable")
+            items = _t._str_list(args.get("backlog_items"))
+            if not items and args.get("summary"):
+                items = [_t._text(args.get("summary"), "summary", limit=4000).strip()]
+            added = [bl_fn(conn, camp_id, it) for it in items if it]
+            return _t._ok(action="backlog_add", campaign_id=camp_id, added=added, count=len(added))
+        if action == "backlog_list":
+            bl_fn = getattr(_t._bus, "backlog_list", None)
+            items = bl_fn(conn, camp_id) if callable(bl_fn) else []
+            return _t._ok(action="backlog_list", campaign_id=camp_id, items=items, count=len(items or []))
+
+    scope_id = _t._resolve_scope_id(conn, args, session_id, prefer_owned=True)
+    if not scope_id and action == "reopen" and session_id:
+        scope_id = _t._resolve_reopenable_root_scope_id(conn, session_id)
+    if not scope_id:
+        return _t._fail("no active scope for this session (call hive_scope(action='open') first)")
+
+    if action in ("suspend", "resume"):
+        scope = _t._bus.scope_get(conn, scope_id)
+        if not scope:
+            return _t._fail(f"scope {scope_id!r} not found")
+        st_cur = str(scope.get("state") or "open").strip().lower()
+        if st_cur in ("closed", "cancelled"):
+            return _t._fail(f"scope {scope_id!r} is {st_cur}; cannot {action}")
+        canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+        if session_id:
+            is_priv, _ = _t._is_task_owner_or_coord(conn, scope_id, scope, canon_caller)
+            if not is_priv:
+                return _t._fail(f"Only the swarm owner or @coordinator may {action} this swarm.", error_code="unauthorized")
+        is_susp = action == "suspend"
+        lp = _t._driver._json_loads(scope.get("loop_spec_json"), {})
+        if not isinstance(lp, dict):
+            lp = {}
+        lp["suspended"] = is_susp
+        lp["primary_unlocked"] = is_susp
+        lp["suspended_ts" if is_susp else "resumed_ts"] = time.time()
+        reason = _t._text(args.get("reason") or args.get("summary"), "reason", limit=2000).strip()
+        if reason:
+            lp["suspend_reason" if is_susp else "resume_reason"] = reason
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                (json.dumps(lp, ensure_ascii=False), scope_id),
+            ),
+        )
+        mute_fn = getattr(_t._bus, "scope_set_watchdog_muted", None)
+        if callable(mute_fn):
+            with contextlib.suppress(Exception):
+                mute_fn(conn, scope_id, is_susp)
+        pkg = _t._plugin_module()
+        susp_hook = getattr(pkg, "set_scope_suspended", None) if pkg is not None else None
+        if callable(susp_hook):
+            with contextlib.suppress(Exception):
+                susp_hook(scope_id, is_susp)
+        _t._driver.signal_board_event()
+        return _t._ok(
+            scope_id=scope_id,
+            action=action,
+            suspended=is_susp,
+            primary_unlocked=is_susp,
+            state=st_cur,
+        )
+
+    if action == "audit_verify":
+        av_fn = getattr(_t._bus, "audit_verify", None)
+        if not callable(av_fn):
+            return _t._fail("audit_verify unavailable in bus")
+        av_res = av_fn(conn, scope_id=scope_id)
+        av_d = {k: v for k, v in av_res.items() if k not in ("action", "scope_id")} if isinstance(av_res, dict) else {"result": av_res}
+        return _t._ok(action="audit_verify", scope_id=scope_id, **av_d)
+
+    if action == "approvals_list":
+        pa_list = getattr(_t._bus, "pending_action_list", None)
+        if not callable(pa_list):
+            return _t._fail("pending_action_list unavailable in bus")
+        st_flt = _t._text(args.get("status"), "status", limit=32).strip()
+        items = pa_list(conn, scope_id, status=st_flt)
+        return _t._ok(action="approvals_list", scope_id=scope_id, approvals=list(items or []), count=len(items or []))
+
+    if action == "approval_resolve":
+        pa_res_fn = getattr(_t._bus, "pending_action_resolve", None)
+        if not callable(pa_res_fn):
+            return _t._fail("pending_action_resolve unavailable in bus")
+        approval_id = _t._int(args.get("approval_id"), 0, low=0)
+        if approval_id <= 0:
+            return _t._fail("approval_id is required for action='approval_resolve'")
+        scope_row = _t._bus.scope_get(conn, scope_id) or {}
+        root_id = str(scope_row.get("root_swarm_id") or scope_id)
+        root_scope = (_t._bus.scope_get(conn, root_id) or scope_row) if root_id != scope_id else scope_row
+        root_owner = str(root_scope.get("owner_session") or scope_row.get("owner_session") or "").strip()
+        canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+        canon_root_caller = _t._canonical_session(conn, root_id, session_id) if (session_id and root_id != scope_id) else canon_caller
+        if session_id:
+            cm = _t._bus.member_row(conn, scope_id, canon_caller) or (
+                _t._bus.member_row(conn, root_id, canon_root_caller) if root_id != scope_id else None
+            )
+            is_root_owner = bool(
+                root_owner
+                and (
+                    canon_caller == root_owner
+                    or canon_root_caller == root_owner
+                    or session_id == root_owner
+                )
+            )
+            if cm is not None and not is_root_owner:
+                return _t._fail(
+                    "only the human scope owner may resolve Tier-3 pending approvals (coordinators cannot self-approve)",
+                    error_code="unauthorized",
+                )
+            if not is_root_owner:
+                return _t._fail(
+                    "only the human scope owner may resolve Tier-3 pending approvals (coordinators cannot self-approve)",
+                    error_code="unauthorized",
+                )
+        dec_raw = _t._text(args.get("status") or args.get("decision") or args.get("outcome"), "status", limit=32).strip().lower()
+        dec_map = {"approve": "approved", "approved": "approved", "reject": "rejected", "rejected": "rejected", "deny": "rejected", "denied": "rejected"}
+        target_st = dec_map.get(dec_raw, "approved" if not dec_raw else "")
+        if not target_st:
+            return _t._fail("status must be 'approved' or 'rejected' for action='approval_resolve'")
+        reason = _t._text(args.get("summary") or args.get("reason"), "summary", limit=2000).strip()
+        r_res = pa_res_fn(conn, approval_id, status=target_st, actor_session=canon_caller or session_id or "owner", reason=reason)
+        if isinstance(r_res, dict) and not r_res.get("ok", True):
+            return _t._fail(str(r_res.get("error") or "approval_resolve failed"), scope_id=scope_id)
+        _t._driver.signal_board_event()
+        r_d = {k: v for k, v in r_res.items() if k not in ("action", "scope_id", "approval_id")} if isinstance(r_res, dict) else {"result": r_res}
+        return _t._ok(action="approval_resolve", scope_id=scope_id, approval_id=approval_id, **r_d)
+
+    if action == "fork":
+        fk_fn = getattr(_t._bus, "fork_scope_from_seq", None)
+        if not callable(fk_fn):
+            return _t._fail("fork_scope_from_seq unavailable in bus")
+        scope_row = _t._bus.scope_get(conn, scope_id) or {}
+        canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+        if session_id:
+            cm = _t._bus.member_row(conn, scope_id, canon_caller)
+            c_role = str((cm or {}).get("role_profile") or "").strip().lower()
+            is_auth = bool(
+                canon_caller == str(scope_row.get("owner_session") or "")
+                or session_id == str(scope_row.get("owner_session") or "")
+                or _t._driver.is_coordinator_role(c_role)
+            )
+            if not is_auth:
+                return _t._fail("only the scope owner or coordinator may fork a scope", error_code="unauthorized")
+        from_seq = _t._int(args.get("from_seq"), 0, low=0)
+        if from_seq <= 0:
+            row_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE scope_id = ?", (scope_id,)).fetchone()
+            from_seq = int((row_seq[0] if row_seq else 0) or 0)
+        steer_note = _t._text(args.get("steer_note") or args.get("summary"), "steer_note", limit=4000).strip() or None
+        override_goal = _t._text(args.get("goal"), "goal", limit=8000).strip() or None
+        fk_res = fk_fn(conn, scope_id, from_seq, override_goal=override_goal, steer_note=steer_note)
+        if isinstance(fk_res, dict) and not fk_res.get("ok", True):
+            return _t._fail(str(fk_res.get("error") or "fork failed"), scope_id=scope_id)
+        _t._driver.signal_board_event()
+        fk_d = {k: v for k, v in fk_res.items() if k not in ("action", "source_scope_id")} if isinstance(fk_res, dict) else {"result": fk_res}
+        return _t._ok(action="fork", source_scope_id=scope_id, from_seq=from_seq, **fk_d)
+
+    if action == "integrate":
+        scope_row = _t._bus.scope_get(conn, scope_id) or {}
+        canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+        if session_id:
+            cm = _t._bus.member_row(conn, scope_id, canon_caller)
+            c_role = str((cm or {}).get("role_profile") or "").strip().lower()
+            is_auth = bool(
+                canon_caller == str(scope_row.get("owner_session") or "")
+                or session_id == str(scope_row.get("owner_session") or "")
+                or _t._driver.is_coordinator_role(c_role)
+            )
+            if not is_auth:
+                return _t._fail("only the scope owner or coordinator may integrate worktrees", error_code="unauthorized")
+        int_fn = getattr(_t._driver, "integrate_scope_worktrees", None)
+        if not callable(int_fn):
+            return _t._fail("integrate_scope_worktrees unavailable")
+        int_res = int_fn(conn, scope_id, bus_root=_t._bus_root_for_conn(conn), project_root=_t._scope_project_root(conn, scope_id) or os.getcwd())
+        _t._driver.signal_board_event()
+        int_d = {k: v for k, v in int_res.items() if k not in ("action", "scope_id")} if isinstance(int_res, dict) else {"result": int_res}
+        return _t._ok(action="integrate", scope_id=scope_id, **int_d)
+
+    if action in ("retire", "cancel"):
+        return _t._scope_action_retire_cancel(tctx, action, scope_id, session_id=session_id, **kwargs)
+
+    if action == "status":
+        scope = _t._bus.scope_get(conn, scope_id)
+        if not scope:
+            return _t._fail(f"scope {scope_id!r} not found")
+        root_id = str(scope.get("root_swarm_id") or scope_id)
+        budget = _t._bus.budget_check(conn, root_id, scope_id)
+        steps_total = int((conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id = ?", (scope_id,)).fetchone() or [0])[0] or 0)
+        members_total = int((conn.execute("SELECT COUNT(*) FROM roster WHERE scope_id = ?", (scope_id,)).fetchone() or [0])[0] or 0)
+        compact_explicit = _t._parse_bool(args.get("compact"), None)
+        auto_compacted = False
+        if compact_explicit is None:
+            compact = (members_total > 12) or (steps_total > 20)
+            auto_compacted = compact
+        else:
+            compact = bool(compact_explicit)
+        limit_explicit = args.get("limit") is not None
+        status_limit = _t._int(args.get("limit"), 0, low=0) if limit_explicit else 50
+        step_sql = (
+            "SELECT step_id, name, role_profile, status, attempt, max_attempts, lane_key, child_session "
+            "FROM steps WHERE scope_id = ? ORDER BY step_id ASC"
+        )
+        step_rows = (
+            conn.execute(f"{step_sql} LIMIT ?", (scope_id, status_limit)).fetchall()
+            if (not compact and status_limit > 0)
+            else conn.execute(step_sql, (scope_id,)).fetchall()
+        )
+        counts = {"pending": 0, "active": 0, "waiting": 0, "done": 0, "failed": 0, "blocked": 0, "skipped": 0, "cancelled": 0}
+        steps_out = []
+        for r in step_rows:
+            st = str(r["status"] or "pending")
+            if st in counts:
+                counts[st] += 1
+            if not compact:
+                steps_out.append({
+                    "step_id": int(r["step_id"]),
+                    "name": r["name"],
+                    "role": r["role_profile"],
+                    "status": st,
+                    "attempt": int(r["attempt"] or 0),
+                    "max_attempts": int(r["max_attempts"] or 3),
+                })
+        member_sql = (
+            "SELECT role_name, role_profile, state, child_session, tip_session_id, subagent_id, owner_pid, last_seen_ts, started_ts "
+            "FROM roster WHERE scope_id = ? ORDER BY started_ts DESC"
+        )
+        member_rows = (
+            conn.execute(f"{member_sql} LIMIT ?", (scope_id, status_limit)).fetchall()
+            if (not compact and status_limit > 0)
+            else conn.execute(member_sql, (scope_id,)).fetchall()
+        )
+        member_counts = {"active": 0, "spawning": 0, "waiting": 0, "error": 0, "retired": 0}
+        session_labels: dict[str, str] = {}
+        root_sc = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
+        root_owner = str((root_sc or scope).get("owner_session") or "")
+        scope_owner = str(scope.get("owner_session") or "")
+        if root_owner:
+            session_labels[root_owner] = "primary"
+        if scope_owner and scope_owner != root_owner:
+            session_labels[scope_owner] = "coordinator"
+        members = []
+        now = time.time()
+        cur_pid = os.getpid()
+        pid_alive_fn = getattr(_t._bus, "_pid_is_alive", None)
+        orphaned_count = 0
+        for r in member_rows:
+            mst = str(r["state"] or "")
+            if mst in member_counts:
+                member_counts[mst] += 1
+            rn = str(r["role_name"] or "")
+            cs = str(r["child_session"] or "")
+            tip = str(r["tip_session_id"] or "")
+            sub_id = str(r["subagent_id"] or "")
+            if rn and cs:
+                session_labels[cs] = rn
+            if rn and tip:
+                session_labels[tip] = rn
+            is_live_rt = False
+            if cs and hasattr(_t._driver, "_is_live_in_runtime"):
+                with contextlib.suppress(Exception):
+                    is_live_rt, _ = _t._driver._is_live_in_runtime(scope_id, cs, sub_id)
+            opid = int(r["owner_pid"] or 0)
+            pid_dead = bool(
+                opid > 0
+                and opid != cur_pid
+                and callable(pid_alive_fn)
+                and not pid_alive_fn(opid)
+            )
+            last_seen = float(r["last_seen_ts"] if r["last_seen_ts"] is not None else (r["started_ts"] or 0.0))
+            if mst in ("retired", "dormant"):
+                rt_liveness = "parked"
+                is_orphan = False
+            elif pid_dead and mst in ("active", "spawning"):
+                rt_liveness = "orphaned_pid"
+                is_orphan = True
+            elif is_live_rt:
+                rt_liveness = "live"
+                is_orphan = False
+            elif mst in ("active", "spawning") and last_seen > 0.0 and (now - last_seen) > 45.0:
+                rt_liveness = "stale"
+                is_orphan = True
+            else:
+                rt_liveness = "parked"
+                is_orphan = False
+            if is_orphan:
+                orphaned_count += 1
+            if not compact:
+                members.append({
+                    "name": rn,
+                    "role": r["role_profile"],
+                    "state": mst,
+                    "runtime_liveness": rt_liveness,
+                    "orphaned": is_orphan,
+                })
+        # D1: never report an empty claim list while claim rows exist. Live leases sort first;
+        # expired ones stay visible (live=false) instead of silently vanishing from status.
+        claim_rows = conn.execute(
+            "SELECT item, holder_session, lease_gen, expires_ts, ts FROM claims "
+            "WHERE scope_id = ? ORDER BY CASE WHEN expires_ts > ? THEN 0 ELSE 1 END, ts DESC",
+            (scope_id, now),
+        ).fetchall()
+        claims = [] if compact else [
+            {
+                "item": r["item"],
+                "holder": session_labels.get(str(r["holder_session"] or ""), (r["holder_session"] or "")[-8:]),
+                "expires_in": max(0, int(r["expires_ts"] - now)),
+                "live": bool(float(r["expires_ts"] or 0) > now),
+            }
+            for r in claim_rows
+        ]
+        child_scopes = [
+            {"scope_id": r["scope_id"], "state": r["state"]}
+            for r in conn.execute(
+                "SELECT scope_id, state FROM scopes WHERE parent_scope_id = ? ORDER BY created_ts ASC",
+                (scope_id,),
+            ).fetchall()
+        ]
+        raw_head = _t._bus.head_seq(conn, scope_id) if hasattr(_t._bus, "head_seq") else 0
+        va_raw = _t._driver._json_loads(scope.get("vision_anchor_json"), {})
+        lp_raw = _t._driver._json_loads(scope.get("loop_spec_json"), {})
+        goal_str = str(va_raw.get("goal") or "") if isinstance(va_raw, dict) else str(va_raw or "")
+        verdict_rows = conn.execute(
+            "SELECT id, step_id, producer_session, body, meta_json FROM artifacts "
+            "WHERE scope_id = ? AND type = 'verdict' ORDER BY id DESC LIMIT 100",
+            (scope_id,),
+        ).fetchall()
+        structured_verdicts: list[dict[str, Any]] = []
+        if not compact:
+            for vr in verdict_rows:
+                vm = _t._driver._json_loads(vr["meta_json"], {})
+                prod_s = str(vr["producer_session"] or "")
+                sv_entry: dict[str, Any] = {
+                    "artifact_id": int(vr["id"]),
+                    "step_id": int(vr["step_id"] or 0),
+                    "judge": session_labels.get(prod_s, prod_s[-8:] if len(prod_s) > 8 else prod_s),
+                    "verdict": str(vm.get("verdict") or ""),
+                }
+                for fk in ("verdict_data", "checks", "structured_output", "artifacts_produced"):
+                    if vm.get(fk):
+                        sv_entry[fk] = vm[fk]
+                structured_verdicts.append(sv_entry)
+
+        payload: dict[str, Any] = {
+            "scope_id": scope_id,
+            "root_swarm_id": root_id,
+            "parent_scope_id": scope.get("parent_scope_id"),
+            "depth": int(scope.get("depth") or 0),
+            "state": scope.get("state") or "open",
+            "suspended": bool(isinstance(lp_raw, dict) and lp_raw.get("suspended")),
+            "head_seq": _t._driver._root_board_head(conn, root_id, scope_id, raw_head),
+            "goal_preview": _t._driver._clip(goal_str, 320),
+            **({"vision_anchor": va_raw} if _t._parse_bool(args.get("include_vision"), False) else {}),
+            "budget": budget,
+            "counts": counts,
+            "steps_total": steps_total,
+            "member_counts": member_counts,
+            "members_total": members_total,
+            "orphaned": orphaned_count > 0,
+            "orphaned_count": orphaned_count,
+            "child_scopes": child_scopes,
+        }
+        if compact:
+            payload["compact"] = True
+            if auto_compacted:
+                payload["auto_compacted"] = True
+                payload["next"] = "Auto-compacted large scope (>12 members or >20 steps); pass compact=False for full lists."
+            payload["claims_count"] = len(claim_rows)
+            payload["verdicts_count"] = len(verdict_rows)
+        else:
+            payload["steps"] = steps_out
+            payload["members"] = members
+            payload["claims"] = claims
+            if status_limit > 0 and (steps_total > len(steps_out) or members_total > len(members)):
+                payload["truncated"] = True
+                payload["limit"] = status_limit
+            if structured_verdicts:
+                payload["structured_verdicts"] = structured_verdicts
+        inc_ch_raw = args.get("include_claim_history")
+        inc_ch = _t._parse_bool(inc_ch_raw, None)
+        if (inc_ch is True) or (inc_ch is None and not compact):
+            ch_fn = getattr(_t._bus, "claim_history_list", None)
+            if callable(ch_fn):
+                with contextlib.suppress(Exception):
+                    ch_rows = list(ch_fn(conn, scope_id, limit=50 if inc_ch is True else 15) or [])
+                    if ch_rows or inc_ch is True:
+                        payload["claim_history"] = ch_rows
+        if _t._parse_bool(args.get("include_messages"), False):
+            msg_lim = min(status_limit, 200) if (limit_explicit and status_limit > 0) else 50
+            try:
+                msgs = conn.execute(
+                    "SELECT id, COALESCE(NULLIF(board_seq, 0), id) AS bseq, "
+                    "sender_session, sender_name, to_session, kind, channel, body FROM messages "
+                    "WHERE scope_id = ? ORDER BY id DESC LIMIT ?",
+                    (scope_id, msg_lim),
+                ).fetchall()
+            except Exception:
+                msgs = conn.execute(
+                    "SELECT id, id AS bseq, sender_session, sender_name, to_session, kind, channel, body "
+                    "FROM messages WHERE scope_id = ? ORDER BY id DESC LIMIT ?",
+                    (scope_id, msg_lim),
+                ).fetchall()
+
+            def _lbl(sess: str, raw_name: str = "") -> str:
+                if sess and sess in session_labels:
+                    return session_labels[sess]
+                rn = (raw_name or "").strip()
+                if rn and (not sess or rn != sess[-8:]):
+                    return rn
+                return sess[-8:] if sess else rn
+
+            payload["messages"] = [
+                {
+                    "seq": int(m["bseq"]),
+                    "id": int(m["bseq"]),
+                    "db_id": int(m["id"]),
+                    "board_seq": int(m["bseq"]),
+                    "from": _lbl(str(m["sender_session"] or ""), str(m["sender_name"] or "")),
+                    **({"to": _lbl(str(m["to_session"] or ""))} if m["to_session"] else {}),
+                    "kind": m["kind"],
+                    "channel": m["channel"],
+                    "preview": _t._driver._clip(str(m["body"] or ""), 320),
+                }
+                for m in reversed(msgs)
+            ]
+        cp_sum_fn = getattr(_t._bus, "campaign_pending_summary", None)
+        if callable(cp_sum_fn):
+            with contextlib.suppress(Exception):
+                cp_sum = cp_sum_fn(conn, scope_id)
+                if isinstance(cp_sum, dict) and int(cp_sum.get("pending_backlog_count") or 0) > 0:
+                    payload["campaign_pending_backlog"] = cp_sum
+                    payload["next_action"] = str(cp_sum.get("next_action") or "hive_scope(action='campaign_next_epoch')")
+        return _t._ok(**payload)
+
+    if action == "close":
+        return _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
+
+    if action == "reopen":
+        return _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
+
+    return _t._fail("action must be one of: open, status, suspend, resume, retire, cancel, close, reopen")

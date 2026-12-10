@@ -1,0 +1,578 @@
+"""Swarm bus submodule: scope_ops."""
+from __future__ import annotations
+
+import hashlib, json, os, sqlite3, uuid
+from typing import Any
+
+from ._ref import bus_ref as _b
+
+def _compile_scope_digest(scope: dict[str, Any], steps: list[dict[str, Any]], summary: str, verified: bool) -> str:
+    work_steps = [
+        s for s in steps
+        if str(s.get("role_profile") or "").strip().lower() != "coordinator"
+        and str(s.get("name") or "").strip().lower() != "coordinator"
+    ] or list(steps)
+    done_n = sum(1 for s in work_steps if s["status"] == "done")
+    fail_n = sum(1 for s in work_steps if s["status"] in ("failed", "blocked"))
+    skip_n = sum(1 for s in work_steps if s["status"] == "skipped")
+    denom = max(done_n, len(work_steps) - skip_n) if skip_n < len(work_steps) else len(work_steps)
+    head = f"Completed {done_n}/{denom} tasks ({'verified' if verified else 'unverified'})"
+    head += (f", {fail_n} incomplete" if fail_n else "") + (f", {skip_n} skipped" if skip_n else "")
+    parts = [head] + ([summary.strip()] if summary.strip() else [])
+    for s in work_steps:
+        if len("\n".join(parts)) >= _b.SCOPE_DIGEST_MAX_CHARS:
+            break
+        parts.append(f"- {s.get('name') or s['step_id']} ({s['status']})")
+    text = "\n".join(parts)
+    return text if len(text) <= _b.SCOPE_DIGEST_MAX_CHARS else (text[: _b.SCOPE_DIGEST_MAX_CHARS - 3].rstrip() + "...")
+
+def _scope_descendants_bottom_up(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen = {scope_id}
+    def _walk(pid: str) -> None:
+        children = conn.execute(
+            "SELECT * FROM scopes WHERE parent_scope_id=? ORDER BY created_ts ASC",
+            (pid,),
+        ).fetchall()
+        for ch in children:
+            cid = str(ch["scope_id"])
+            if cid in seen:
+                continue
+            seen.add(cid)
+            _walk(cid)
+            out.append(dict(ch))
+    _walk(scope_id)
+    return out
+
+def scope_reopen(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    *,
+    reopened_by: str = "",
+    reason: str = "",
+    include_children: bool = False,
+) -> dict[str, Any]:
+    """Atomically reopen a non-cancelled closed scope, reactivate dormant members (preserving retired), and sync lineage."""
+    if not scope_id:
+        return {"ok": False, "error": "scope_not_found"}
+
+    def _latest_coord_row(target_sid: str) -> dict[str, Any] | None:
+        rows = conn.execute(
+            "SELECT * FROM roster WHERE scope_id=? AND state != 'retired' ORDER BY (state IN ('active','waiting','dormant')) DESC, started_ts DESC, rowid DESC",
+            (target_sid,),
+        ).fetchall()
+        coord_best: dict[str, Any] | None = None
+        lead_best: dict[str, Any] | None = None
+        for r in rows:
+            rp = _b._policies.resolve_role_profile(str(r["role_profile"] or "")).name
+            if rp == "coordinator" and coord_best is None:
+                coord_best = dict(r)
+                break
+            if rp == "lead" and lead_best is None:
+                lead_best = dict(r)
+        return coord_best or lead_best
+
+    def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None:
+            return {"ok": False, "error": "scope_not_found"}
+        coord = _latest_coord_row(scope_id)
+        coord_name = str(coord.get("role_name") or "") if coord else ""
+        coord_sess = str(coord.get("child_session") or "") if coord else ""
+        st = str(scope.get("state") or "open").strip().lower()
+        closed_by = str(scope.get("closed_by") or "").strip()
+        if st == "open" and not scope.get("closed_ts"):
+            return {
+                "ok": True,
+                "already_open": True,
+                "scope_id": scope_id,
+                "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+                "coordinator_name": coord_name,
+                "coordinator_session": coord_sess,
+                "reopened_children": [],
+            }
+        if st != "closed" or closed_by.lower() == "cancelled":
+            return {
+                "ok": False,
+                "error": "cannot_reopen_cancelled_or_invalid",
+                "state": scope.get("state"),
+                "closed_by": closed_by,
+            }
+        now = _b._now()
+        conn.execute(
+            "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0 WHERE scope_id=?",
+            (scope_id,),
+        )
+        # Transition dormant members -> waiting while strictly preserving explicitly retired members!
+        conn.execute(
+            "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND state='dormant'",
+            (now, scope_id),
+        )
+        if coord is not None and coord_sess and str(coord.get("state") or "") != "retired":
+            conn.execute(
+                "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (now, scope_id, coord_sess),
+            )
+            st_row = conn.execute(
+                "SELECT step_id FROM steps WHERE scope_id=? AND (child_session=? OR (?!='' AND lower(name)=lower(?))) ORDER BY step_id DESC LIMIT 1",
+                (scope_id, coord_sess, coord_name, coord_name),
+            ).fetchone()
+            if st_row is not None:
+                conn.execute(
+                    "UPDATE steps SET status='active', ended_ts=NULL WHERE scope_id=? AND step_id=?",
+                    (scope_id, int(st_row["step_id"])),
+                )
+        reopened_children: list[str] = []
+        if include_children:
+            for desc in _scope_descendants_bottom_up(conn, scope_id):
+                d_sid = str(desc.get("scope_id") or "").strip()
+                d_st = str(desc.get("state") or "").strip().lower()
+                d_cb = str(desc.get("closed_by") or "").strip().lower()
+                if not d_sid or d_sid == scope_id or d_st != "closed" or d_cb == "cancelled":
+                    continue
+                conn.execute(
+                    "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0 WHERE scope_id=?",
+                    (d_sid,),
+                )
+                conn.execute(
+                    "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND state='dormant'",
+                    (now, d_sid),
+                )
+                d_coord = _latest_coord_row(d_sid)
+                if d_coord and d_coord.get("child_session") and str(d_coord.get("state") or "") != "retired":
+                    conn.execute(
+                        "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=? AND state!='retired'",
+                        (now, d_sid, str(d_coord["child_session"])),
+                    )
+                reopened_children.append(d_sid)
+        return {
+            "ok": True,
+            "reopened": True,
+            "scope_id": scope_id,
+            "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+            "coordinator_name": coord_name,
+            "coordinator_session": coord_sess,
+            "reopened_children": reopened_children,
+        }
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("reopened"):
+        _b._set_closing_mark(conn, scope_id, False)
+        r_id = str(res.get("root_swarm_id") or scope_id)
+        updated_sc = _b.scope_get(conn, scope_id)
+        if updated_sc is not None:
+            _b._partition_sync_scope(conn, updated_sc, state="open")
+        coord_sess = str(res.get("coordinator_session") or "").strip()
+        if coord_sess:
+            _b._partition_sync_member(conn, scope_id, _b.member_row(conn, scope_id, coord_sess))
+        pctx = _b._partition_context_for_conn(conn)
+        base_db = pctx[1] if pctx is not None else None
+        root_own = _b._scope_root_owner(conn, scope_id)
+        _b.lineage_update_root_state(r_id, "open", root_owner_session=root_own, base_db_path=base_db)
+        _b._publish_scope_event(
+            conn,
+            "scope.reopened",
+            root_swarm_id=r_id,
+            scope_id=scope_id,
+            root_owner_session=root_own,
+            payload={
+                "scope_id": scope_id,
+                "reopened_by": str(reopened_by or "")[:128],
+                "reason": str(reason or "")[:400],
+                "coordinator": str(res.get("coordinator_name") or ""),
+            },
+        )
+    return res
+
+def scope_active_unsubmitted_with_work(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
+    """Return non-coordinator active steps whose step_id produced non-evidence deliverables/artifacts not yet submitted."""
+    if not scope_id or conn is None:
+        return []
+    active_steps = conn.execute(
+        "SELECT * FROM steps WHERE scope_id=? AND status='active' ORDER BY step_id ASC",
+        (scope_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in active_steps:
+        st = dict(r)
+        if str(st.get("status") or "").lower() in ("skipped", "cancelled"):
+            continue
+        rp = str(st.get("role_profile") or "coder").strip().lower()
+        if _b._policies.is_coordinator_role(rp) or _b._policies.resolve_role_profile(rp).can_manage:
+            continue
+        step_id = int(st["step_id"])
+        cs = str(st.get("child_session") or "").strip()
+        m = _b.member_row(conn, scope_id, cs) if cs else None
+        art_rows = conn.execute(
+            "SELECT id, name, type, step_id, created_ts FROM artifacts"
+            " WHERE scope_id=? AND step_id=? AND type NOT IN ('evidence', 'scope_digest')"
+            " ORDER BY id DESC LIMIT 20",
+            (scope_id, step_id),
+        ).fetchall()
+        if not art_rows:
+            continue
+        out.append({
+            "step_id": step_id,
+            "name": str(st.get("name") or ""),
+            "lane_key": str(st.get("lane_key") or ""),
+            "role_profile": rp,
+            "child_session": cs,
+            "member_name": str((m or {}).get("role_name") or st.get("lane_key") or st.get("name") or ""),
+            "artifact_count": len(art_rows),
+            "artifacts": [
+                {"id": int(a["id"]), "name": str(a["name"] or ""), "type": str(a["type"] or ""), "step_id": int(a["step_id"] or 0)}
+                for a in art_rows[:10]
+            ],
+        })
+    return out
+
+def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet: Any = None,
+                         depends_on: list[int] | None = None, require_multi_mutator: bool = True) -> int | None:
+    """Atomically claim and create the single refinery-integrate step under BEGIN IMMEDIATE."""
+    def _op() -> int | None:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None or scope.get("state") != "open":
+            return None
+        steps = _b.step_list(conn, scope_id)
+        if (any(s["status"] in ("pending", "active", "waiting", "failed", "blocked") for s in steps)
+            or any(str(s.get("role_profile") or "").lower() == "refinery" for s in steps)
+            or any(not _b.gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps)):
+            return None
+        mut_rows = conn.execute(
+            "SELECT DISTINCT a.step_id, s.role_profile FROM artifacts a JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
+            " WHERE a.scope_id=? AND a.type='delta'", (scope_id,),
+        ).fetchall()
+        mut_cnt = sum(1 for r in mut_rows if _b._policies.resolve_role_profile(str(r["role_profile"] or "")).needs_refinery)
+        if mut_cnt == 0 or (require_multi_mutator and mut_cnt < 2 and not conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id=? AND trim(worktree_path)!='' LIMIT 1", (scope_id,)).fetchone()):
+            return None
+        cur = conn.execute(
+            "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"
+            " work_packet_json, requires_verdict, evidence_cmd, git_base_sha, lane_key) VALUES(?, 'refinery-integrate', 'refinery', 'lane', 'pending', 1, 2, ?, ?, 0, '', '', 'refinery')",
+            (scope_id, json.dumps([int(x) for x in (depends_on or [])]), _b._to_json(work_packet, "{}")))
+        return int(cur.lastrowid or 0)
+    return _b._run_immediate(conn, _op)
+
+def scope_claim_digest(conn: sqlite3.Connection, scope_id: str) -> bool:
+    """Atomically claim digest readiness once per terminal wave under BEGIN IMMEDIATE without altering scopes.state."""
+    def _op() -> bool:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None or scope.get("state") != "open" or scope.get("closed_ts"):
+            return False
+        steps = _b.step_list(conn, scope_id)
+        if any(s["status"] in ("pending", "active", "waiting", "failed", "blocked") for s in steps) or any(
+                s["status"] != "skipped" and not _b.gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps):
+            return False
+        wave_sig = [[int(s["step_id"]), str(s.get("status") or ""), int(s.get("attempt") or 1)] for s in steps]
+        fp = hashlib.sha256(json.dumps(wave_sig, separators=(",", ":")).encode("utf-8")).hexdigest()
+        target_scope = str(scope.get("parent_scope_id") or scope_id)
+        dig_name = f"scope_digest:{scope_id}"
+        dig_producer = str(scope.get("owner_session") or scope_id)
+        now = _b._now()
+        row = conn.execute(
+            "SELECT id, meta_json FROM artifacts"
+            " WHERE scope_id=? AND step_id=0 AND attempt=1 AND name=? AND type='scope_digest'"
+            " ORDER BY version DESC, id DESC LIMIT 1",
+            (target_scope, dig_name),
+        ).fetchone()
+        if row is not None:
+            meta = _b._parse_meta(row["meta_json"])
+            if str(meta.get("wave_fingerprint") or "") == fp:
+                return False
+            meta["wave_fingerprint"] = fp
+            meta["wave_steps"] = wave_sig
+            meta["claimed_ts"] = now
+            conn.execute(
+                "UPDATE artifacts SET meta_json=?, created_ts=? WHERE id=?",
+                (json.dumps(meta, ensure_ascii=False), now, int(row["id"])),
+            )
+            return True
+        digest_preview = _compile_scope_digest(scope, steps, str(scope.get("summary") or ""), True)
+        meta_s = json.dumps({"wave_fingerprint": fp, "wave_steps": wave_sig, "claimed_ts": now}, ensure_ascii=False)
+        conflict = conn.execute(
+            "SELECT id FROM artifacts WHERE scope_id=? AND producer_session=? AND step_id=0 AND name=? AND attempt=1 LIMIT 1",
+            (target_scope, dig_producer, dig_name),
+        ).fetchone()
+        if conflict is not None:
+            conn.execute(
+                "UPDATE artifacts SET type='scope_digest', body=?, meta_json=?, created_ts=? WHERE id=?",
+                (digest_preview, meta_s, now, int(conflict["id"])),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO artifacts(scope_id, step_id, attempt, name, type, body, meta_json, git_tree_sha, producer_session, created_ts)"
+                " VALUES(?, 0, 1, ?, 'scope_digest', ?, ?, '', ?, ?)",
+                (target_scope, dig_name, digest_preview, meta_s, dig_producer, now),
+            )
+        return True
+    return bool(_b._run_immediate(conn, _op))
+
+def scope_rollup_to_parent(conn: sqlite3.Connection, child_scope_id: str, *, summary: str = "", verified: bool = True) -> dict[str, Any]:
+    """Roll up child scope completion/summary into parent scope's step & newly ready downstream DAG steps."""
+    if not child_scope_id:
+        return {"rolled_up": False, "parent_scope_id": None, "parent_step_id": 0, "newly_ready_steps": []}
+    def _op() -> dict[str, Any]:
+        child = _b.scope_get(conn, child_scope_id)
+        if child is None or not child.get("parent_scope_id"):
+            return {
+                "rolled_up": False,
+                "parent_scope_id": None,
+                "parent_step_id": int(child.get("parent_step_id") or 0) if child else 0,
+                "newly_ready_steps": [],
+            }
+        parent_scope_id = str(child["parent_scope_id"])
+        parent_step_id = int(child.get("parent_step_id") or 0)
+        parent = _b.scope_get(conn, parent_scope_id)
+        if parent is None:
+            return {"rolled_up": False, "parent_scope_id": parent_scope_id, "parent_step_id": parent_step_id, "newly_ready_steps": []}
+        before_steps = _b.step_list(conn, parent_scope_id)
+        before_map = {int(s["step_id"]): str(s["status"]) for s in before_steps}
+        ready_before = {int(s["step_id"]) for s in before_steps if s["status"] == "pending" and _b._deps_satisfied(s, before_map)}
+        child_steps = _b.step_list(conn, child_scope_id)
+        sum_txt = (summary or "").strip() or str(child.get("summary") or "").strip()
+        digest = _compile_scope_digest(child, child_steps, sum_txt, bool(verified))
+        producer = str(child.get("owner_session") or child_scope_id)
+        dig_name = f"scope_digest:{child_scope_id}"
+        dig_meta: dict[str, Any] = {"child_scope_id": child_scope_id, "verified": bool(verified), "rolled_up": True}
+        prev_dig = conn.execute(
+            "SELECT meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=1 AND name=? AND type='scope_digest'"
+            " ORDER BY COALESCE(version, 1) DESC, id DESC LIMIT 1",
+            (parent_scope_id, parent_step_id, dig_name),
+        ).fetchone()
+        if prev_dig is not None:
+            prev_meta = _b._parse_meta(prev_dig["meta_json"])
+            for k in ("wave_fingerprint", "wave_steps", "claimed_ts"):
+                if k in prev_meta:
+                    dig_meta[k] = prev_meta[k]
+        _b.artifact_add(
+            conn,
+            parent_scope_id,
+            producer,
+            dig_name,
+            type_value="scope_digest",
+            body=digest,
+            meta=dig_meta,
+            step_id=parent_step_id,
+            attempt=1,
+        )
+        if parent_step_id > 0:
+            pstep = _b.step_get(conn, parent_scope_id, parent_step_id)
+            if pstep is not None and pstep["status"] in ("pending", "active", "waiting"):
+                p_att = max(1, int(pstep.get("attempt") or 1))
+                now = _b._now()
+                if verified:
+                    d_prod = str(pstep.get("child_session") or producer or "rollup")
+                    _b.artifact_add(
+                        conn,
+                        parent_scope_id,
+                        d_prod,
+                        f"rollup:{child_scope_id}",
+                        type_value="delta",
+                        body=digest[:_b.MAX_ARTIFACT_BODY],
+                        meta={"status": "done", "child_scope_id": child_scope_id, "verified": True},
+                        step_id=parent_step_id,
+                        attempt=p_att,
+                    )
+                    need_v = bool(int(pstep.get("requires_verdict") or 0))
+                    new_st = "waiting" if (need_v and not _b._has_valid_verdict(conn, parent_scope_id, pstep, p_att)) else "done"
+                    if new_st == "done":
+                        conn.execute("UPDATE steps SET status='done', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND step_id=?", (now, parent_scope_id, parent_step_id))
+                    else:
+                        conn.execute("UPDATE steps SET status='waiting' WHERE scope_id=? AND step_id=?", (parent_scope_id, parent_step_id))
+                else:
+                    conn.execute("UPDATE steps SET status='failed', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND step_id=?", (now, parent_scope_id, parent_step_id))
+        after_steps = _b.step_list(conn, parent_scope_id)
+        after_map = {int(s["step_id"]): str(s["status"]) for s in after_steps}
+        newly_ready = [int(s["step_id"]) for s in after_steps if s["status"] == "pending" and int(s["step_id"]) not in ready_before and _b._deps_satisfied(s, after_map)]
+        return {
+            "rolled_up": True,
+            "parent_scope_id": parent_scope_id,
+            "parent_step_id": parent_step_id,
+            "newly_ready_steps": newly_ready,
+            "root_swarm_id": str(parent.get("root_swarm_id") or parent_scope_id),
+        }
+    res = _b._run_immediate(conn, _op)
+    if res.get("rolled_up"):
+        _b._publish_scope_event(
+            conn,
+            "scope.rollup",
+            root_swarm_id=str(res.get("root_swarm_id") or res.get("parent_scope_id") or child_scope_id),
+            scope_id=str(res.get("parent_scope_id") or child_scope_id),
+            payload={"child_scope_id": child_scope_id, "parent_step_id": res["parent_step_id"], "newly_ready_count": len(res["newly_ready_steps"])},
+        )
+    res.pop("root_swarm_id", None)
+    return res
+
+def replay_state_at_seq(conn: sqlite3.Connection, scope_id: str, at_seq: int) -> dict[str, Any]:
+    """Reconstruct messages, steps, facts, events, and git_tree_sha up to seq <= at_seq."""
+    sc = _b.scope_get(conn, scope_id)
+    if sc is None:
+        return {"ok": False, "error": f"no such scope {scope_id!r}"}
+    seq_cap = max(0, int(at_seq or 0))
+    ev_rows = [
+        {**dict(r), "payload": _b._parse_meta(r["payload_json"])}
+        for r in conn.execute("SELECT * FROM events WHERE scope_id=? AND seq<=? ORDER BY seq ASC", (scope_id, seq_cap)).fetchall()
+    ]
+    msg_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM messages WHERE scope_id=? AND COALESCE(NULLIF(board_seq, 0), id)<=? ORDER BY id ASC",
+            (scope_id, seq_cap),
+        ).fetchall()
+    ]
+    ts_candidates = [float(r["ts"] or 0.0) for r in ev_rows if r.get("ts")] + [float(r["ts"] or 0.0) for r in msg_rows if r.get("ts")]
+    cutoff_ts = max(ts_candidates) if ts_candidates else float(sc.get("created_ts") or _b._now())
+
+    step_rows: list[dict[str, Any]] = []
+    for r in conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall():
+        d = dict(r)
+        st_ts = float(d.get("started_ts") or 0.0)
+        if st_ts and st_ts > cutoff_ts:
+            continue
+        if d.get("ended_ts") and float(d["ended_ts"]) > cutoff_ts:
+            d["status"] = "active"
+            d["ended_ts"] = None
+        step_rows.append(d)
+
+    fact_rows: list[dict[str, Any]] = []
+    seen_fkeys: set[str] = set()
+    for r in conn.execute(
+        "SELECT * FROM facts WHERE scope_id=? AND created_ts<=? AND status IN ('active', 'verified', 'superseded') ORDER BY id DESC",
+        (scope_id, cutoff_ts),
+    ).fetchall():
+        fk = str(r["key"] or "").strip().lower()
+        if fk in seen_fkeys:
+            continue
+        seen_fkeys.add(fk)
+        fact_rows.append(_b._format_fact(r))
+    fact_rows.reverse()
+
+    art_row = conn.execute(
+        "SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND created_ts<=? AND git_tree_sha!='' ORDER BY id DESC LIMIT 1",
+        (scope_id, cutoff_ts),
+    ).fetchone()
+    git_sha = str(art_row["git_tree_sha"]) if art_row is not None else ""
+    if not git_sha:
+        for s in reversed(step_rows):
+            if str(s.get("git_base_sha") or "").strip():
+                git_sha = str(s["git_base_sha"]).strip()
+                break
+
+    return {
+        "ok": True,
+        "scope_id": scope_id,
+        "at_seq": seq_cap,
+        "cutoff_ts": cutoff_ts,
+        "git_tree_sha": git_sha,
+        "messages": msg_rows,
+        "steps": step_rows,
+        "facts": fact_rows,
+        "events": ev_rows,
+    }
+
+def fork_scope_from_seq(
+    conn: sqlite3.Connection,
+    source_scope_id: str,
+    at_seq: int,
+    override_goal: str | None = None,
+    steer_note: str | None = None,
+    *,
+    new_scope_id: str = "",
+    owner_session: str = "",
+) -> dict[str, Any]:
+    """Create a counterfactual scope seeded with historical facts & git_base_sha up to at_seq + optional steer."""
+    src = _b.scope_get(conn, source_scope_id)
+    if src is None:
+        return {"ok": False, "error": f"no such scope {source_scope_id!r}"}
+    snap = replay_state_at_seq(conn, source_scope_id, at_seq)
+    if not snap.get("ok"):
+        return snap
+    fork_id = (new_scope_id or f"sw-{uuid.uuid4().hex[:10]}").strip()[:64]
+    src_va = _b._parse_meta(src.get("vision_anchor_json"))
+    src_lp = _b._parse_meta(src.get("loop_spec_json"))
+    eff_goal = (override_goal or "").strip() or str(src_va.get("goal") or "")
+    new_va = dict(src_va)
+    new_va["goal"] = eff_goal
+    new_va["forked_from"] = {"scope_id": source_scope_id, "at_seq": int(at_seq), "git_base_sha": snap.get("git_tree_sha") or ""}
+    new_lp = dict(src_lp)
+    new_lp["forked_from_scope"] = source_scope_id
+    new_lp["forked_at_seq"] = int(at_seq)
+    if snap.get("git_tree_sha"):
+        new_lp["git_base_sha"] = snap["git_tree_sha"]
+    eff_owner = str(owner_session or src.get("owner_session") or "")
+    created = _b.scope_open(
+        conn,
+        scope_id=fork_id,
+        root_swarm_id=fork_id,
+        owner_session=eff_owner,
+        tier=str(src.get("tier") or "B"),
+        vision_anchor=new_va,
+        loop_spec=new_lp,
+        max_members=int(src.get("max_members") or 0),
+        domain_profile=str(src.get("domain_profile") or "auto"),
+    )
+    copied_facts = 0
+    for f in snap.get("facts") or []:
+        try:
+            _b.fact_put(
+                conn,
+                fork_id,
+                str(f["key"]),
+                f["value"],
+                kind=str(f.get("kind") or "env"),
+                namespace=str(f.get("namespace") or "workspace"),
+                confidence=float(f.get("confidence") or 0.8),
+                author_session=eff_owner,
+                evidence_ref=f"fork:{source_scope_id}@{at_seq}",
+            )
+            copied_facts += 1
+        except Exception:
+            pass
+    if steer_note and str(steer_note).strip():
+        _b.post_msg(conn, fork_id, eff_owner or "owner", "owner", "steer", str(steer_note).strip(), parse_mentions=False)
+    _b.event_append(conn, fork_id, "scope.forked", actor=eff_owner, payload={"source_scope_id": source_scope_id, "at_seq": int(at_seq), "git_base_sha": snap.get("git_tree_sha") or ""})
+    return {
+        "ok": True,
+        "scope_id": fork_id,
+        "source_scope_id": source_scope_id,
+        "at_seq": int(at_seq),
+        "git_base_sha": snap.get("git_tree_sha") or "",
+        "copied_facts": copied_facts,
+        "scope": created,
+    }
+
+def pod_list_paused(conn: sqlite3.Connection, scope_id: str) -> list[str]:
+    sc = _b.scope_get(conn, scope_id)
+    if sc is None:
+        return []
+    raw = _b._decode_json_val(sc.get("paused_pods_json"))
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if str(x or "").strip()]
+
+def pod_is_paused(conn: sqlite3.Connection, scope_id: str, pod_label: str) -> bool:
+    lbl = str(pod_label or "").strip().lower()
+    if not lbl:
+        return False
+    return any(p.lower() == lbl for p in pod_list_paused(conn, scope_id))
+
+def pod_set_paused(conn: sqlite3.Connection, scope_id: str, pod_label: str, paused: bool = True) -> dict[str, Any]:
+    lbl = str(pod_label or "").strip()[:128]
+    if not (scope_id and lbl):
+        return {"ok": False, "error": "scope_id and pod_label are required"}
+
+    def _op() -> dict[str, Any]:
+        if _b.scope_get(conn, scope_id) is None:
+            return {"ok": False, "error": f"no such scope {scope_id!r}"}
+        cur = pod_list_paused(conn, scope_id)
+        low = lbl.lower()
+        filtered = [p for p in cur if p.lower() != low]
+        if paused:
+            filtered.append(lbl)
+        conn.execute("UPDATE scopes SET paused_pods_json=? WHERE scope_id=?", (json.dumps(filtered, ensure_ascii=False), scope_id))
+        return {"ok": True, "scope_id": scope_id, "pod_label": lbl, "paused": bool(paused), "paused_pods": filtered}
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("ok"):
+        _b.event_append(conn, scope_id, "pod.paused" if paused else "pod.resumed", payload={"pod_label": lbl, "paused": bool(paused)})
+    return res

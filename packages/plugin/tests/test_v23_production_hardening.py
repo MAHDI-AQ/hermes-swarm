@@ -600,17 +600,18 @@ def test_v23_artifact_by_name_inbox_filters_and_contracts(v23_env):
     sl = json.loads(tools.hive_artifact({"action": "slice", "name": "audit-notes", "start_line": 2, "end_line": 3}, session_id=pri))
     assert sl["ok"] is True and "line2" in sl["text"] and "line4" not in sl["text"]
     ann = json.loads(tools.hive_artifact({"action": "annotate", "name": "audit-notes", "body": "L2 verified", "line_start": 2}, session_id=pri))
-    assert ann["ok"] is True
+    assert ann["ok"] is True and ann["anchor"]
 
     # hive_inbox filters: kinds, from_member, before_seq, max_chars, compact
-    p1 = json.loads(tools.hive_post({"to": "all", "kind": "status", "message": "alpha note " + ("x" * 120)}, session_id=pri))
-    p2 = json.loads(tools.hive_post({"to": "all", "kind": "handoff", "message": "beta handoff"}, session_id=crit_sid))
-    p3 = json.loads(tools.hive_post({"to": "all", "kind": "status", "message": "gamma note"}, session_id=pri))
+    p1 = json.loads(tools.hive_post({"to": "all", "kind": "info", "message": "alpha note " + ("x" * 120)}, session_id=pri))
+    p2 = json.loads(tools.hive_post({"to": "coordinator", "kind": "steer", "message": "beta handoff"}, session_id=crit_sid))
+    p3 = json.loads(tools.hive_post({"to": "all", "kind": "info", "message": "gamma note"}, session_id=pri))
     assert p1["ok"] and p2["ok"] and p3["ok"]
 
-    ibx_k = json.loads(tools.hive_inbox({"kinds": ["handoff"], "from_member": "crit-v23", "compact": True, "max_chars": 80}, session_id=pri))
+    ibx_k = json.loads(tools.hive_inbox({"kinds": ["steer"], "from_member": "crit-v23", "compact": True, "max_chars": 80}, session_id=coord_sid))
     assert ibx_k["ok"] is True
-    assert all(m["kind"] == "handoff" for m in ibx_k["messages"])
+    assert len(ibx_k["messages"]) >= 1
+    assert all(m["kind"] == "steer" for m in ibx_k["messages"])
     ibx_before = json.loads(tools.hive_inbox({"before_seq": p3["board_seq"]}, session_id=pri))
     assert ibx_before["ok"] is True and all(int(m["seq"]) < int(p3["board_seq"]) for m in ibx_before["messages"])
 

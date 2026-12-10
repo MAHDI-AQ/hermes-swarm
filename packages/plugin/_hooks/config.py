@@ -1,0 +1,287 @@
+"""Configuration loading, YAML override refresh, and uncapped runtime limits for hermes-swarm."""
+
+from __future__ import annotations
+
+import inspect
+import os
+import time
+from collections.abc import Mapping
+from typing import Any
+
+from .state import (
+    _ACTIVATION_MODES, _CLAIMS_ENFORCE_MODES, _CONFIG_LOCK, _DEFAULT_TOPOLOGIES, _ISOLATION_MODES,
+    _MASCOT_MOTIONS, _MEMBERS_DENSITIES, _MODEL_TIERS, _QA_GATE_MODES, _RUNTIME_CONFIG,
+    _RUNTIME_CONFIG_DEFAULTS, _TIER3_OVERNIGHT_POLICIES, _bus_mod, _hermes_home_dir, _loop_driver,
+    _path_utils, _policies, _rt, get_plugin_ctx, logger,
+)
+
+def _get_activation_mode() -> str:
+    with _CONFIG_LOCK:
+        mode = str(_rt.activation_mode or "dynamic").strip().lower()
+    return mode if mode in _ACTIVATION_MODES else "dynamic"
+
+
+def get_runtime_config(*, refresh: bool = False) -> dict[str, Any]:
+    """Return a copy of the active plugin runtime settings (optionally refreshing lazily)."""
+    if refresh:
+        _maybe_refresh_config(force=True)
+    with _CONFIG_LOCK:
+        return dict(_RUNTIME_CONFIG)
+
+
+def _read_yaml_plugin_overrides() -> dict[str, Any]:
+    """Read optional plugins.hermes-swarm(.config) overrides from HERMES_HOME/config.yaml."""
+    cfg_path = _hermes_home_dir() / "config.yaml"
+    try:
+        if not cfg_path.is_file():
+            return {}
+        raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return {}
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(raw) or {}
+    except Exception:
+        return {}
+    if not isinstance(data, Mapping):
+        return {}
+    plugins = data.get("plugins")
+    if isinstance(plugins, Mapping):
+        entry = plugins.get("hermes-swarm")
+        if isinstance(entry, Mapping):
+            sub = entry.get("config")
+            if isinstance(sub, Mapping):
+                return dict(sub)
+            return {k: v for k, v in entry.items() if k != "enabled"}
+    return {}
+
+
+def _coerce_int_clamped(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        if isinstance(val, bool) or val is None:
+            return default
+        parsed = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except Exception:
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _coerce_float_clamped(val: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        if isinstance(val, bool) or val is None:
+            return default
+        parsed = float(str(val).strip()) if isinstance(val, str) else float(val)
+    except Exception:
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _coerce_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return default
+
+
+def _maybe_refresh_config(*, force: bool = False) -> None:
+    """Lazily refresh plugin settings on hive_scope(open) or active turn start when config.yaml changes."""
+    ctx = get_plugin_ctx()
+    if ctx is None:
+        return
+    now = time.monotonic()
+    if not force:
+        with _CONFIG_LOCK:
+            if (now - _rt.config_last_refresh_ts) < 2.0:
+                return
+    cfg_path = _hermes_home_dir() / "config.yaml"
+    cur_mtime: float | None = None
+    try:
+        if cfg_path.is_file():
+            cur_mtime = cfg_path.stat().st_mtime
+    except Exception:
+        cur_mtime = None
+    with _CONFIG_LOCK:
+        mtime_changed = cur_mtime is not None and cur_mtime != _rt.config_yaml_mtime
+        if not force and not mtime_changed and (now - _rt.config_last_refresh_ts) < 2.0:
+            return
+        _rt.config_last_refresh_ts = now
+        if cur_mtime is not None:
+            _rt.config_yaml_mtime = cur_mtime
+    _apply_config(ctx)
+
+
+def _apply_config(ctx: Any) -> None:
+    yaml_cfg = _read_yaml_plugin_overrides()
+
+    def _cfg_get(key: str, default: Any = None) -> Any:
+        sentinel = object()
+        val = sentinel
+        try:
+            val = ctx.get_config(key, sentinel)
+        except Exception:
+            val = sentinel
+        if val is not sentinel and val is not None:
+            return val
+        if key in yaml_cfg and yaml_cfg[key] is not None:
+            return yaml_cfg[key]
+        return default
+
+    children_raw = None
+    depth_raw = None
+    source = "fallback"
+    direct_children = _cfg_get("max_concurrent_children", None)
+    if direct_children is not None and not isinstance(direct_children, bool):
+        children_raw = direct_children
+        source = "config"
+    direct_depth = _cfg_get("max_spawn_depth", None)
+    if direct_depth is not None and not isinstance(direct_depth, bool):
+        depth_raw = direct_depth
+        source = "config"
+
+    for key in ("delegation", "delegation.max_concurrent_children"):
+        try:
+            val = ctx.get_config(key, None)
+        except Exception:
+            val = None
+        if isinstance(val, Mapping):
+            if children_raw is None and val.get("max_concurrent_children") is not None:
+                children_raw = val.get("max_concurrent_children")
+            if depth_raw is None and val.get("max_spawn_depth") is not None:
+                depth_raw = val.get("max_spawn_depth")
+            if val.get("max_concurrent_children") is not None or val.get("max_spawn_depth") is not None:
+                source = "config"
+        elif isinstance(val, int) and not isinstance(val, bool) and val >= 0 and "max_concurrent" in key and children_raw is None:
+            children_raw = val
+            source = "config"
+
+    raw_enforce = str(_cfg_get("claims_enforce", "auto") or "auto").strip().lower()
+    eff_claims_enforce = raw_enforce if raw_enforce in _CLAIMS_ENFORCE_MODES else "auto"
+    raw_tiers = _cfg_get("swarm_model_tiers", {})
+    eff_tiers = dict(raw_tiers) if isinstance(raw_tiers, Mapping) else {}
+
+    raw_mode = None
+    for mode_key in ("activation_mode", "opt_in_mode"):
+        cand = _cfg_get(mode_key, None)
+        if isinstance(cand, str) and cand.strip().lower() in _ACTIVATION_MODES:
+            raw_mode = cand.strip().lower()
+            break
+    eff_mode = raw_mode or "dynamic"
+
+    eff_children = _path_utils.clamp_nonneg_int(children_raw, 16, allow_zero_unlimited=True, max_val=None)
+    eff_tree_cap = _path_utils.clamp_nonneg_int(_cfg_get("tree_cap", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_member_cap = _path_utils.clamp_nonneg_int(_cfg_get("swarm_max_members", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_spawn_depth = _path_utils.clamp_nonneg_int(depth_raw, 0, allow_zero_unlimited=True, max_val=None)
+    eff_wakes = _path_utils.clamp_nonneg_int(_cfg_get("max_wakes_per_member", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_bounces = _path_utils.clamp_nonneg_int(_cfg_get("max_pair_bounces", 6), 6, allow_zero_unlimited=True, max_val=None)
+    eff_retention = _path_utils.clamp_nonneg_int(_cfg_get("retention_days", 14), 14, allow_zero_unlimited=True, max_val=None)
+
+    raw_topo = str(_cfg_get("default_topology", "auto") or "auto").strip().lower()
+    eff_topo = raw_topo if raw_topo in _DEFAULT_TOPOLOGIES else "auto"
+    raw_qa = str(_cfg_get("qa_gate_mode", "strict") or "strict").strip().lower()
+    eff_qa = raw_qa if raw_qa in _QA_GATE_MODES else "strict"
+    eff_vis_qa = _coerce_bool(_cfg_get("require_visual_qa", True), True)
+    raw_motion = str(_cfg_get("mascot_motion", "smooth") or "smooth").strip().lower()
+    eff_motion = raw_motion if raw_motion in _MASCOT_MOTIONS else "smooth"
+    raw_density = str(_cfg_get("default_members_density", "auto") or "auto").strip().lower()
+    eff_density = raw_density if raw_density in _MEMBERS_DENSITIES else "auto"
+    eff_collapse = _path_utils.clamp_nonneg_int(_cfg_get("collapse_completed_threshold", 12), 12, allow_zero_unlimited=True, max_val=None)
+    eff_cost_cap = _path_utils.clamp_nonneg_float(_cfg_get("max_cost_usd_default", 0.0), 0.0, allow_zero_unlimited=True, max_val=None)
+    eff_epoch_cap = _path_utils.clamp_nonneg_int(_cfg_get("default_epoch_cap", 10), 10, allow_zero_unlimited=True, max_val=None)
+    eff_auto_route = _coerce_bool(_cfg_get("auto_model_routing", False), False)
+    eff_notify = _coerce_bool(_cfg_get("notify_on_complete", True), True)
+    raw_iso = str(_cfg_get("isolation_mode", "auto") or "auto").strip().lower()
+    eff_iso = raw_iso if raw_iso in _ISOLATION_MODES else "auto"
+    raw_t3 = str(_cfg_get("tier3_overnight_policy", "queue") or "queue").strip().lower()
+    eff_t3 = raw_t3 if raw_t3 in _TIER3_OVERNIGHT_POLICIES else "queue"
+    eff_oracle = _coerce_bool(_cfg_get("oracle_anti_tamper", True), True)
+    eff_playbooks = _coerce_bool(_cfg_get("playbooks_opt_in", False), False)
+    eff_flame = _coerce_bool(_cfg_get("enable_flamegraph_spans", True), True)
+    eff_morph = _coerce_bool(_cfg_get("dynamic_topology_morph", True), True)
+    raw_rec = _cfg_get("record_globs", "")
+    eff_record_globs = str(raw_rec or "").strip() if not isinstance(raw_rec, (list, tuple)) else ",".join(str(x).strip() for x in raw_rec if str(x).strip())
+
+    with _CONFIG_LOCK:
+        _rt.claims_enforce_override = eff_claims_enforce if eff_claims_enforce in ("off", "warn", "refuse") else None
+        _MODEL_TIERS.clear()
+        _MODEL_TIERS.update(eff_tiers)
+        _rt.activation_mode = eff_mode
+        _RUNTIME_CONFIG.update(
+            {
+                "activation_mode": eff_mode,
+                "claims_enforce": eff_claims_enforce,
+                "retention_days": eff_retention,
+                "max_concurrent_children": eff_children,
+                "tree_cap": eff_tree_cap,
+                "swarm_max_members": eff_member_cap,
+                "max_spawn_depth": eff_spawn_depth,
+                "max_wakes_per_member": eff_wakes,
+                "max_pair_bounces": eff_bounces,
+                "default_topology": eff_topo,
+                "qa_gate_mode": eff_qa,
+                "require_visual_qa": eff_vis_qa,
+                "mascot_motion": eff_motion,
+                "default_members_density": eff_density,
+                "collapse_completed_threshold": eff_collapse,
+                "max_cost_usd_default": eff_cost_cap,
+                "default_epoch_cap": eff_epoch_cap,
+                "auto_model_routing": eff_auto_route,
+                "swarm_model_tiers": dict(eff_tiers),
+                "notify_on_complete": eff_notify,
+                "isolation_mode": eff_iso,
+                "tier3_overnight_policy": eff_t3,
+                "oracle_anti_tamper": eff_oracle,
+                "playbooks_opt_in": eff_playbooks,
+                "enable_flamegraph_spans": eff_flame,
+                "dynamic_topology_morph": eff_morph,
+                "record_globs": eff_record_globs,
+            }
+        )
+        _rt.config_last_refresh_ts = time.monotonic()
+
+    bus_m = _bus_mod()
+    try:
+        if hasattr(bus_m, "set_limits"):
+            lim_kw: dict[str, Any] = {
+                "children_max": eff_children,
+                "spawn_depth": eff_spawn_depth,
+                "source": source,
+            }
+            try:
+                sig = inspect.signature(bus_m.set_limits)
+                if "tree_cap" in sig.parameters:
+                    lim_kw["tree_cap"] = eff_tree_cap
+                if "member_cap" in sig.parameters:
+                    lim_kw["member_cap"] = eff_member_cap
+            except Exception:
+                lim_kw["tree_cap"] = eff_tree_cap
+                lim_kw["member_cap"] = eff_member_cap
+            bus_m.set_limits(**lim_kw)
+        if hasattr(bus_m, "set_claim_enforcement"):
+            if _rt.claims_enforce_override:
+                bus_m.set_claim_enforcement(_rt.claims_enforce_override)
+            elif eff_claims_enforce == "auto":
+                try:
+                    bus_m.set_claim_enforcement(None)
+                except Exception:
+                    pass
+        if hasattr(bus_m, "set_retention_days"):
+            bus_m.set_retention_days(eff_retention)
+        if hasattr(bus_m, "set_member_cap"):
+            bus_m.set_member_cap(eff_member_cap)
+        if hasattr(_policies, "set_record_globs"):
+            _policies.set_record_globs(eff_record_globs)
+        ld = _loop_driver()
+        if ld is not None:
+            set_wake_fn = getattr(ld, "set_wake_limits", None)
+            if callable(set_wake_fn):
+                set_wake_fn(max_wakes_per_member=eff_wakes, max_pair_bounces=eff_bounces)
+    except Exception as exc:
+        logger.debug("hermes-swarm config apply partial: %s", exc)

@@ -1,0 +1,962 @@
+"""Swarm tools submodule: submit."""
+from __future__ import annotations
+
+import contextlib, json, os, re, time
+from pathlib import Path
+from typing import Any
+
+from ._ref import tools_ref as _t
+
+def _validate_citation_oracle_claims(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+    args: dict[str, Any],
+) -> str | None:
+    """Enforce citation oracle claims when scopes.oracle_manifest_json sets oracle_type='citations'."""
+    manifest = _t._driver._json_loads(scope_row.get("oracle_manifest_json"), {})
+    if not isinstance(manifest, dict):
+        return None
+    if str(manifest.get("oracle_type") or "").strip().lower() != "citations":
+        return None
+    claims = args.get("claims")
+    if not isinstance(claims, list) or not claims:
+        return "Citation oracle requires non-empty claims=[{text, source}] on hive_submit(outcome='done')."
+    art_rows = conn.execute(
+        "SELECT id, name FROM artifacts WHERE scope_id = ?",
+        (scope_id,),
+    ).fetchall()
+    valid_art_ids = {str(r["id"]) for r in art_rows}
+    valid_art_names = {str(r["name"] or "").strip().lower() for r in art_rows if str(r["name"] or "").strip()}
+    proj_root = _t._scope_project_root(conn, scope_id)
+    for idx, cl in enumerate(claims):
+        if not isinstance(cl, dict):
+            return f"Citation oracle claim #{idx + 1} must be an object with text and source."
+        text_v = str(cl.get("text") or "").strip()
+        src_v = str(cl.get("source") or cl.get("artifact_id") or cl.get("uri") or cl.get("url") or "").strip()
+        if not text_v or not src_v:
+            return f"Citation oracle claim #{idx + 1} requires non-empty text and source."
+        src_low = src_v.lower()
+        if src_low.startswith(("http://", "https://")):
+            continue
+        if src_low.startswith("file://"):
+            fpath = Path(src_v[7:].lstrip("/")) if os.name == "nt" and len(src_v) > 9 and src_v[8] == ":" else Path(src_v[7:])
+            if fpath.exists():
+                continue
+            return f"Citation oracle claim #{idx + 1} references missing file URI {src_v!r}."
+        if src_low.startswith("artifact:"):
+            aid = src_v.split(":", 1)[1].strip()
+            if aid in valid_art_ids or aid.lower() in valid_art_names:
+                continue
+            return f"Citation oracle claim #{idx + 1} references nonexistent artifact handle {src_v!r}."
+        if src_v in valid_art_ids or src_low in valid_art_names:
+            continue
+        cand = Path(src_v)
+        if not cand.is_absolute() and proj_root:
+            cand = Path(proj_root) / cand
+        if cand.exists():
+            continue
+        return f"Citation oracle claim #{idx + 1} references unverified/nonexistent source {src_v!r}."
+    return None
+
+def _wake_coordinator_on_leaf_submit(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+    canon_caller: str,
+    caller_role: str,
+    caller_label: str,
+    step_id: int,
+    summary: str,
+    ctx: Any,
+) -> dict[str, Any] | None:
+    """Coalesce-wake an active @coordinator/@lead (never the root user session) when a leaf submits."""
+    if _t._driver.is_coordinator_role(caller_role):
+        return None
+    if not scope_row or scope_row.get("state") == "closed" or scope_row.get("closed_ts"):
+        return None
+    coord = _t._latest_scope_coordinator(conn, scope_id)
+    if coord is not None:
+        dest_sess = str(coord["child_session"] or "")
+        dest_name = str(coord["role_name"] or "coordinator")
+        audience = "coordinator"
+    elif scope_row.get("parent_scope_id"):
+        root_id = str(scope_row.get("root_swarm_id") or scope_id)
+        root_sc = _t._bus.scope_get(conn, root_id) or {}
+        root_own = str(root_sc.get("owner_session") or "")
+        dest_sess = str(scope_row.get("owner_session") or "")
+        if not dest_sess or dest_sess == root_own:
+            return None
+        dest_name = "coordinator"
+        audience = "coordinator"
+    else:
+        return None
+    if not dest_sess or (canon_caller and dest_sess == canon_caller):
+        return None
+    root_id = str(scope_row.get("root_swarm_id") or scope_id)
+    notice = f"@{dest_name} @{caller_label} submitted work: {_t._driver._clip(summary, 1000)}"
+    alloc_ticket = getattr(_t._driver, "allocate_wake_ticket", None)
+    wake_ticket = 0
+    if callable(alloc_ticket):
+        with contextlib.suppress(Exception):
+            wake_ticket = int(alloc_ticket())
+    try:
+        return _t._driver.notify_owner_or_wake(
+            conn,
+            root_id,
+            scope_id,
+            dest_sess,
+            notice,
+            ctx=ctx,
+            audience=audience,
+            ticket=wake_ticket,
+            step_id=0,
+            by_session=canon_caller,
+        )
+    except Exception:
+        return None
+
+_BLIND_VISION_RE = re.compile(
+    r"\b(?:"
+    r"no\s+vision(?:\s+tool|\s+access)?|"
+    r"no\s+vision_analyze|"
+    r"without\s+vision(?:\s+inspection)?|"
+    r"vision\s+(?:is\s+)?unavailable|"
+    r"lacking\s+vision|"
+    r"blind\s+(?:pass|verdict)|"
+    r"(?:cannot|can['’]?t|unable\s+to|could\s+not|couldn['’]?t|did\s+not|didn['’]?t|haven['’]?t|not\s+able\s+to)\s+"
+    r"(?:view|see|inspect|read|open|analyze)\s+(?:the\s+|any\s+)?(?:screenshot|screenshots|image|images|visual|visuals|png|ui\s+frame)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+def _summary_admits_blind_vision(summary: str) -> bool:
+    return bool(summary and _BLIND_VISION_RE.search(summary))
+
+def _scope_has_visual_artifacts(conn: Any, scope_id: str, *, stored_atts: list[dict[str, Any]] | None = None) -> bool:
+    for att in stored_atts or ():
+        if isinstance(att, dict) and str(att.get("kind") or "").lower() in ("screenshot", "image", "visual_diff"):
+            return True
+    if conn is None or not scope_id:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM artifacts WHERE scope_id = ? "
+            "AND (LOWER(type) IN ('screenshot', 'image', 'visual_diff') OR LOWER(mime_type) LIKE 'image/%') "
+            "LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+def _validate_contract_requirements(
+    args: dict[str, Any],
+    packet: dict[str, Any] | None = None,
+    *,
+    structured_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate declarative required_fields / contract_schema; return list of human-readable error strings."""
+    pkt = packet if isinstance(packet, dict) else {}
+    req_fields: list[str] = []
+    for src in (pkt.get("required_fields"), args.get("required_fields")):
+        for f in _t._str_list(src):
+            if f not in req_fields:
+                req_fields.append(f)
+    schema = _t._parse_json_dict_arg(args.get("contract_schema")) or _t._parse_json_dict_arg(pkt.get("contract_schema"))
+    if isinstance(schema.get("required"), list):
+        for f in schema["required"]:
+            fs = str(f or "").strip()
+            if fs and fs not in req_fields:
+                req_fields.append(fs)
+    merged: dict[str, Any] = {}
+    if isinstance(structured_payload, dict):
+        merged.update(structured_payload)
+    for k in ("verdict_data", "structured_output"):
+        d_val = _t._parse_json_dict_arg(args.get(k))
+        if d_val:
+            merged.update(d_val)
+    for k in ("checks", "artifacts_produced", "files", "files_changed", "evidence", "evidence_refs", "attachments", "summary", "verdict", "outcome", "status"):
+        if k in args and args[k] is not None and args[k] != "":
+            merged.setdefault(k, args[k])
+    errors: list[str] = []
+    for rf in req_fields:
+        val = merged.get(rf)
+        if val is None or val == "" or val == [] or val == {}:
+            errors.append(f"missing required field {rf!r}")
+    props_raw = schema.get("properties")
+    props = props_raw if isinstance(props_raw, dict) else {}
+    for pname, pspec in props.items():
+        if pname not in merged or merged[pname] is None or not isinstance(pspec, dict):
+            continue
+        ptype = str(pspec.get("type") or "").strip().lower()
+        if ptype in _t._CONTRACT_TYPE_CHECKS:
+            v = merged[pname]
+            if ptype == "integer" and isinstance(v, bool):
+                errors.append(f"field {pname!r} must be integer")
+            elif ptype == "number" and isinstance(v, bool):
+                errors.append(f"field {pname!r} must be number")
+            elif not isinstance(v, _t._CONTRACT_TYPE_CHECKS[ptype]):
+                errors.append(f"field {pname!r} must be {ptype}")
+    return errors
+
+def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    with _t._open_tool_ctx(
+        args,
+        session_id,
+        require_scope=True,
+        missing_scope_msg="no active scope for this session",
+        missing_scope_next="Respond directly to the user or launch a team with hive_spawn first.",
+        kwargs=kwargs,
+    ) as tctx:
+        if tctx.error:
+            return tctx.error
+        args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
+        try:
+            return _hive_submit_body(tctx, session_id=session_id, task_id=task_id, **kwargs)
+        except ValueError as exc:
+            return _t._fail(str(exc))
+        except Exception as exc:
+            _t.logger.warning("hive_submit failed: %s", exc)
+            return _t._fail(f"internal error: {exc}")
+
+def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
+
+    raw_outcome = _t._text(args.get("outcome"), "outcome").strip().lower()
+    raw_status = _t._text(args.get("status"), "status").strip().lower() or raw_outcome
+    raw_verdict = _t._text(args.get("verdict"), "verdict").strip().upper()
+    raw_target = args.get("target") if args.get("target") is not None else args.get("target_step_id")
+    target_refs: list[str] = []
+    if raw_target is not None:
+        if isinstance(raw_target, (list, tuple)):
+            target_refs.extend(str(x).strip() for x in raw_target if str(x or "").strip())
+        else:
+            s_rt = str(raw_target).strip()
+            if s_rt:
+                target_refs.extend(part.strip() for part in s_rt.split(",") if part.strip())
+    for extra_t in _t._str_list(args.get("targets")):
+        for part in extra_t.split(","):
+            p_clean = part.strip()
+            if p_clean and p_clean not in target_refs:
+                target_refs.append(p_clean)
+    explicit_targets: list[int] = []
+    for t_ref in target_refs:
+        resolved_t = _t._resolve_step_id_ref(conn, scope_id, t_ref)
+        if resolved_t <= 0:
+            return _t._fail(
+                f"target {t_ref!r} not found in scope {scope_id!r}",
+                next="Pass a live or completed @name target from this swarm.",
+            )
+        if resolved_t not in explicit_targets:
+            explicit_targets.append(resolved_t)
+    explicit_target = explicit_targets[0] if explicit_targets else 0
+
+    canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
+    caller_member = _t._bus.member_row(conn, scope_id, canon_caller) if canon_caller else None
+    caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
+    caller_prof = _t._driver.resolve_role_profile(caller_role) if caller_role else None
+    caller_is_coord = _t._driver.is_coordinator_role(caller_role)
+    caller_is_judge = bool(caller_prof and caller_prof.can_judge)
+
+    step_id = _t._resolve_step_id_ref(conn, scope_id, args.get("step_id"))
+    step = _t._driver._step_fetch(conn, scope_id, step_id) if step_id else _t._active_step_for_session(conn, scope_id, session_id)
+    if not step and caller_is_judge and canon_caller:
+        own_j_row = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? AND child_session = ? "
+            "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'waiting' THEN 1 WHEN 'pending' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, step_id DESC LIMIT 1",
+            (scope_id, canon_caller),
+        ).fetchone()
+        if own_j_row is not None:
+            step = dict(own_j_row)
+    judge_without_own_step = False
+    if (
+        not step
+        and explicit_target > 0
+        and (bool(raw_verdict) or raw_status in ("pass", "passed", "fail", "failed", "needs_info"))
+    ):
+        step = _t._driver._step_fetch(conn, scope_id, explicit_target)
+        if step is not None and caller_is_judge:
+            judge_without_own_step = True
+    if not step:
+        return _t._fail(f"no matching step found in scope {scope_id!r}")
+    step_id = int(step["step_id"])
+
+    scope_row = _t._bus.scope_get(conn, scope_id) or {}
+    step_owner = str(step.get("child_session") or "")
+    step_role = str(step.get("role_profile") or "").strip().lower()
+    step_prof = _t._driver.resolve_role_profile(step_role)
+    step_is_coord = _t._driver.is_coordinator_role(step_role)
+    if session_id and step_owner and canon_caller != step_owner and not judge_without_own_step:
+        is_owner_coord = caller_is_coord or canon_caller == str(scope_row.get("owner_session") or "")
+        step_label = str(step.get("lane_key") or step.get("name") or step_role or step_owner)
+        if is_owner_coord and not step_is_coord:
+            return _t._fail(
+                f"@{step_label} owns that task; use hive_post to ask @{step_label} to submit their own work."
+            )
+        if not is_owner_coord:
+            if caller_is_judge:
+                if explicit_targets:
+                    return _t._fail(
+                        f"Your verifier lane has no active step for this session; ask @coordinator to activate your lane before judging @{step_label}.",
+                        error_code="invalid_param",
+                    )
+                return _t._fail(
+                    f"Pass target='@{step_label}' with outcome='pass'|'fail'|'needs_info' to review @{step_label}'s work."
+                )
+            return _t._fail(
+                f"Cannot submit work owned by @{step_label}; submit only your own work."
+            )
+
+    summary = _t._text(
+        args.get("summary")
+        if args.get("summary") is not None
+        else (args.get("message") if args.get("message") is not None else (args.get("body") or args.get("text"))),
+        "summary",
+        limit=16000,
+    ).strip()
+    if not summary:
+        return _t._fail("summary is required", next="Pass summary describing what you did, tested, or encountered.")
+    files_raw = args.get("files") if args.get("files") is not None else args.get("files_changed")
+    evidence_raw = args.get("evidence") if args.get("evidence") is not None else args.get("evidence_refs")
+    files_changed = _t._str_list(files_raw)
+    evidence_refs = _t._str_list(evidence_raw)
+    verdict_data = _t._parse_json_dict_arg(args.get("verdict_data"))
+    checks_list = _t._parse_json_list_arg(args.get("checks"))
+    artifacts_produced = _t._str_list(args.get("artifacts_produced"))
+    structured_output = _t._parse_json_dict_arg(args.get("structured_output"))
+    structured_bundle: dict[str, Any] = {}
+    if verdict_data:
+        structured_bundle["verdict_data"] = verdict_data
+    if checks_list:
+        structured_bundle["checks"] = checks_list
+    if artifacts_produced:
+        structured_bundle["artifacts_produced"] = artifacts_produced
+    if structured_output:
+        structured_bundle["structured_output"] = structured_output
+    ctx = kwargs.get("ctx") or _t.get_ctx()
+    submit_attempt_hint = max(1, int(step.get("attempt") or 1))
+    stored_atts = _t._ingest_attachments(
+        conn,
+        scope_row,
+        scope_id,
+        args.get("attachments"),
+        producer_session=canon_caller or step_owner or "worker",
+        step_id=step_id,
+        attempt=submit_attempt_hint,
+        ctx=ctx,
+    )
+    if stored_atts and not evidence_refs:
+        evidence_refs = [str(a.get("path") or a.get("uri") or a.get("name") or "") for a in stored_atts if a.get("path") or a.get("uri") or a.get("name")]
+
+    is_judge_role = bool(step_prof.can_judge or caller_is_judge)
+    coerced_pass_note = ""
+    if not is_judge_role and explicit_target <= 0 and not raw_verdict and raw_status in ("pass", "passed"):
+        raw_status = "done"
+        coerced_pass_note = "Coerced outcome='pass' to 'done' for non-reviewer submission."
+    is_verifier = (
+        is_judge_role
+        or bool(raw_verdict)
+        or raw_status in ("pass", "passed", "needs_info")
+        or (explicit_target > 0 and raw_status in ("fail", "failed"))
+    )
+
+    if is_verifier:
+        if is_judge_role and not raw_verdict and raw_status not in ("pass", "passed", "fail", "failed", "needs_info"):
+            return _t._fail(
+                "Verifier/auditor hive_submit requires outcome='pass', 'fail', or 'needs_info'."
+            )
+        if raw_verdict:
+            verdict_val = raw_verdict
+        elif raw_status == "needs_info":
+            verdict_val = "NEEDS_INFO"
+        elif raw_status in ("pass", "passed", "done", "ok"):
+            verdict_val = "PASS"
+        else:
+            verdict_val = "FAIL"
+        if verdict_val not in ("PASS", "FAIL", "NEEDS_INFO"):
+            return _t._fail("verdict must be PASS, FAIL, or NEEDS_INFO")
+        packet = _t._driver._json_loads(step.get("work_packet_json"), {})
+        if verdict_val != "NEEDS_INFO":
+            contract_errs = _validate_contract_requirements(args, packet, structured_payload=structured_bundle)
+            if contract_errs:
+                return _t._fail(
+                    "Submission does not satisfy declarative step contract: " + "; ".join(contract_errs),
+                    error_code="contract_incomplete",
+                    missing=contract_errs,
+                    scope_id=scope_id,
+                    step_id=step_id,
+                    next="Include the required structured fields (verdict_data/checks/structured_output/artifacts_produced) and resubmit.",
+                )
+        if explicit_target <= 0:
+            explicit_target = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
+        if explicit_target > 0:
+            target_step_id = explicit_target
+            standalone = False
+        else:
+            target_step_id = step_id
+            standalone = is_judge_role
+        target_step = _t._driver._step_fetch(conn, scope_id, target_step_id) or step
+        target_attempt = int(packet.get("verify_of_attempt") or target_step.get("attempt") or 1)
+        judge = canon_caller or session_id or str(step.get("child_session") or "verifier")
+
+        if verdict_val == "PASS":
+            eff_judge_role = (caller_role or step_role or "").strip().lower()
+            tgt_lbl_low = str(target_step.get("lane_key") or target_step.get("name") or "").strip().lower()
+            own_lbl_low = str(step.get("lane_key") or step.get("name") or "").strip().lower()
+            is_visual_reviewer = (
+                eff_judge_role in ("critic", "verifier")
+                or (
+                    is_judge_role
+                    and any(tok in (tgt_lbl_low + " " + own_lbl_low) for tok in ("ui", "visual", "critic", "design"))
+                )
+            )
+            if (
+                is_visual_reviewer
+                and _summary_admits_blind_vision(summary)
+                and _scope_has_visual_artifacts(conn, scope_id, stored_atts=stored_atts)
+            ):
+                return _t._fail(
+                    "Cannot submit verdict='PASS' without inspecting existing UI screenshot/image artifacts.",
+                    error_code="blind_visual_verdict",
+                    scope_id=scope_id,
+                    step_id=step_id,
+                    next="Inspect the screenshot artifacts with vision_analyze first, or submit outcome='needs_info' / 'blocked'.",
+                )
+            if eff_judge_role in ("verifier", "breaker", "critic") and _t._read_qa_gate_mode(ctx) != "advisory":
+                has_indep_ev = bool(evidence_refs or stored_atts)
+                if not has_indep_ev:
+                    sess_cands = [x for x in (canon_caller, session_id) if x]
+                    if sess_cands:
+                        ph = ",".join("?" for _ in sess_cands)
+                        art_hit = conn.execute(
+                            f"SELECT 1 FROM artifacts WHERE scope_id = ? AND producer_session IN ({ph}) "
+                            "AND type IN ('evidence', 'report', 'log', 'diff', 'screenshot', 'image') LIMIT 1",
+                            (scope_id, *sess_cands),
+                        ).fetchone()
+                        if art_hit is not None:
+                            has_indep_ev = True
+                        if not has_indep_ev:
+                            with contextlib.suppress(Exception):
+                                ev_hit = conn.execute(
+                                    f"SELECT 1 FROM evidence_runs WHERE scope_id = ? AND session_id IN ({ph}) LIMIT 1",
+                                    (scope_id, *sess_cands),
+                                ).fetchone()
+                                if ev_hit is not None:
+                                    has_indep_ev = True
+                if not has_indep_ev:
+                    return _t._fail(
+                        "Sycophancy guard: verifier/breaker/critic cannot submit verdict='PASS' with 0 independent verification evidence or tool-run records.",
+                        error_code="sycophancy_guard",
+                        scope_id=scope_id,
+                        step_id=step_id,
+                        next="Run verification commands or attach evidence/artifacts before submitting PASS (or set qa_gate_mode='advisory').",
+                    )
+
+        if verdict_val == "NEEDS_INFO":
+            _t._driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE steps SET status = 'waiting' WHERE scope_id = ? AND step_id = ?",
+                    (scope_id, int(step_id)),
+                ),
+            )
+            coord_row = _t._latest_scope_coordinator(conn, scope_id)
+            to_coord = str(coord_row["child_session"]) if coord_row is not None else (str(scope_row.get("owner_session") or "") or None)
+            target_label = str(target_step.get("lane_key") or target_step.get("name") or _t._caller_name(conn, scope_id, session_id))
+            ni_audience = "coordinator" if scope_row.get("parent_scope_id") or coord_row is not None else "primary"
+            ni_body = f"Needs more info (@{target_label}): {summary}"[:2000]
+            msg_id, bseq = 0, 0
+            esc_open_fn = getattr(_t._bus, "escalation_open", None)
+            esc_opened = False
+            if callable(esc_open_fn):
+                try:
+                    esc_res = esc_open_fn(
+                        conn,
+                        scope_id,
+                        step_id=int(step_id),
+                        asked_by=canon_caller or judge,
+                        question=ni_body,
+                        tried=summary[:1000],
+                        audience=ni_audience,
+                        to_session=to_coord,
+                    )
+                    if isinstance(esc_res, dict) and int(esc_res.get("message_id") or 0) > 0:
+                        msg_id = int(esc_res.get("message_id") or 0)
+                        bseq = int(esc_res.get("board_seq") or 0)
+                        esc_opened = True
+                except Exception as exc:
+                    _t.logger.debug("NEEDS_INFO escalation_open failed (%s): %s", scope_id, exc)
+            if not esc_opened:
+                msg_ref = _t._bus.post_msg(
+                    conn,
+                    scope_id,
+                    sender_session=canon_caller or judge,
+                    sender_name=_t._caller_name(conn, scope_id, session_id),
+                    kind="need_decision",
+                    body=ni_body,
+                    to_session=to_coord,
+                    audience=ni_audience,
+                )
+                msg_id, bseq = _t._driver._unpack_msg_ref(msg_ref)
+            _wake_coordinator_on_leaf_submit(
+                conn,
+                scope_id,
+                scope_row,
+                canon_caller,
+                caller_role,
+                _t._caller_name(conn, scope_id, session_id),
+                step_id,
+                f"Needs more info (@{target_label}): {summary}",
+                ctx,
+            )
+            _t._driver.signal_board_event()
+            return _t._ok(
+                scope_id=scope_id,
+                step_id=step_id,
+                target_step_id=target_step_id,
+                verdict="NEEDS_INFO",
+                message_id=msg_id,
+                board_seq=bseq,
+                **({"attachments": stored_atts} if stored_atts else {}),
+                next="End your turn now to wait for the answer.",
+            )
+
+        vr_kwargs: dict[str, Any] = {}
+        if _t._BUS_CAPS.has(_t._bus.verdict_record, "standalone"):
+            vr_kwargs["standalone"] = standalone
+        all_targets = explicit_targets if explicit_targets else [target_step_id]
+        vres: dict[str, Any] | Any = None
+        sup_fn = getattr(_t._bus, "step_supersede_lane_failures", None)
+        if len(all_targets) > 1:
+            resolved_rows: list[tuple[int, dict[str, Any], int]] = []
+            for tid_i in all_targets:
+                t_row = _t._driver._step_fetch(conn, scope_id, tid_i) or (target_step if tid_i == target_step_id else None)
+                if t_row is None:
+                    return _t._fail(f"no matching target step {tid_i} in scope {scope_id!r}")
+                t_att = int(packet.get("verify_of_attempt") or t_row.get("attempt") or 1)
+                t_role = str(t_row.get("role_profile") or "").strip().lower()
+                t_sa = bool(standalone and _t._driver.resolve_role_profile(t_role).can_judge) if t_role else False
+                if judge == str(scope_row.get("owner_session") or "") or (not t_sa and judge == str(t_row.get("child_session") or "")):
+                    raise ValueError("judge cannot be step author or scope owner_session")
+                resolved_rows.append((int(tid_i), t_row, t_att))
+            targets_tag = ", ".join(
+                f"@{str((t_row.get('lane_key') or t_row.get('name') or tid_i)).lstrip('@')} (#{tid_i})"
+                for tid_i, t_row, _ in resolved_rows
+            )
+            first_tid, first_row, first_att = resolved_rows[0]
+            coalesced_summary = f"{summary}\n[Verified targets: {targets_tag}]"
+            try:
+                cur_v = _t._bus.verdict_record(
+                    conn,
+                    scope_id,
+                    first_tid,
+                    first_att,
+                    judge,
+                    verdict_val,
+                    coalesced_summary,
+                    evidence_refs,
+                    **vr_kwargs,
+                )
+            except ValueError as exc:
+                msg_e = str(exc)
+                if "cannot judge" in msg_e.lower():
+                    return _t._fail(
+                        f"Your role '{caller_role or step_role}' cannot issue verdicts; "
+                        "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
+                    )
+                raise
+            if isinstance(cur_v, dict) and cur_v.get("ok") is False:
+                return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
+            vres = cur_v
+            for tid_i, t_row, t_att in resolved_rows[1:]:
+                _t._bus.artifact_add(
+                    conn,
+                    scope_id,
+                    judge,
+                    "verdict",
+                    type_value="verdict",
+                    body=(f"{verdict_val}: {summary}")[: int(getattr(_t._bus, "MAX_ARTIFACT_BODY", 16000) or 16000)],
+                    meta={
+                        "verdict": verdict_val,
+                        "evidence_refs": list(evidence_refs or []),
+                        "coalesced_targets": [t[0] for t in resolved_rows],
+                    },
+                    step_id=int(tid_i),
+                    attempt=int(t_att),
+                )
+                if verdict_val == "PASS" and str(t_row.get("status") or "") in ("active", "waiting"):
+                    _t._driver._db_write(
+                        conn,
+                        lambda _tid=int(tid_i): conn.execute(
+                            "UPDATE steps SET status = 'done', ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
+                            (time.time(), scope_id, _tid),
+                        ),
+                    )
+                elif verdict_val == "FAIL" and str(t_row.get("status") or "") in ("done", "waiting"):
+                    _t._driver._db_write(
+                        conn,
+                        lambda _tid=int(tid_i): conn.execute(
+                            "UPDATE steps SET status = 'failed', ended_ts = COALESCE(ended_ts, ?) WHERE scope_id = ? AND step_id = ?",
+                            (time.time(), scope_id, _tid),
+                        ),
+                    )
+            if verdict_val == "PASS" and callable(sup_fn):
+                for tid_i, t_row, _ in resolved_rows:
+                    if tid_i > 0:
+                        t_lane = str((t_row or {}).get("lane_key") or (t_row or {}).get("name") or "")
+                        t_cs = str((t_row or {}).get("child_session") or "")
+                        if t_lane or t_cs:
+                            with contextlib.suppress(Exception):
+                                sup_fn(conn, scope_id, t_lane, int(tid_i), child_session=t_cs)
+        else:
+            for tid_i in all_targets:
+                t_row = _t._driver._step_fetch(conn, scope_id, tid_i) or target_step
+                t_att = int(packet.get("verify_of_attempt") or (t_row or {}).get("attempt") or 1)
+                if step_id != tid_i and int(packet.get("verify_of_step") or 0) != tid_i:
+                    with contextlib.suppress(Exception):
+                        _t._driver._update_step_packet(
+                            conn,
+                            scope_id,
+                            step_id,
+                            {"verify_of_step": int(tid_i), "target_step_id": int(tid_i), "verify_of_attempt": int(t_att)},
+                        )
+                try:
+                    cur_v = _t._bus.verdict_record(
+                        conn,
+                        scope_id,
+                        tid_i,
+                        t_att,
+                        judge,
+                        verdict_val,
+                        summary,
+                        evidence_refs,
+                        **vr_kwargs,
+                    )
+                except ValueError as exc:
+                    msg_e = str(exc)
+                    if "cannot judge" in msg_e.lower():
+                        return _t._fail(
+                            f"Your role '{caller_role or step_role}' cannot issue verdicts; "
+                            "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
+                        )
+                    raise
+                if isinstance(cur_v, dict) and cur_v.get("ok") is False:
+                    return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
+                vres = cur_v
+                if verdict_val == "PASS" and callable(sup_fn) and tid_i > 0:
+                    t_lane = str((t_row or {}).get("lane_key") or (t_row or {}).get("name") or "")
+                    t_cs = str((t_row or {}).get("child_session") or "")
+                    if t_lane or t_cs:
+                        with contextlib.suppress(Exception):
+                            sup_fn(conn, scope_id, t_lane, int(tid_i), child_session=t_cs)
+
+        if structured_bundle:
+            with contextlib.suppress(Exception):
+                v_art_row = conn.execute(
+                    "SELECT id, meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND type = 'verdict' ORDER BY id DESC LIMIT 1",
+                    (scope_id, int(target_step_id)),
+                ).fetchone()
+                if v_art_row is not None:
+                    v_meta = _t._driver._json_loads(v_art_row["meta_json"], {})
+                    if isinstance(v_meta, dict):
+                        v_meta.update(structured_bundle)
+                        _t._driver._db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE artifacts SET meta_json = ? WHERE id = ?",
+                                (json.dumps(v_meta, ensure_ascii=False), int(v_art_row["id"])),
+                            ),
+                        )
+
+        # Mark judge step itself done directly without writing a delta artifact
+        # (never mark the target builder's step done if judge has no own step row)
+        if not judge_without_own_step and (standalone or step_id != target_step_id):
+            mark_fn = getattr(_t._bus, "step_mark_done", None)
+            if callable(mark_fn):
+                mark_fn(conn, scope_id, step_id)
+            else:
+                _t._driver._db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET status = 'done', ended_ts = COALESCE(ended_ts, ?) "
+                        "WHERE scope_id = ? AND step_id = ?",
+                        (time.time(), scope_id, int(step_id)),
+                    ),
+                )
+        comp_res: dict[str, Any] | None = None
+        if standalone:
+            with contextlib.suppress(Exception):
+                comp_res = _t._driver.on_step_completed(ctx, conn, scope_id, step_id)
+        if not (isinstance(comp_res, dict) and comp_res.get("action") == "scope_digest_ready"):
+            _wake_coordinator_on_leaf_submit(
+                conn,
+                scope_id,
+                scope_row,
+                canon_caller,
+                caller_role,
+                _t._caller_name(conn, scope_id, session_id),
+                step_id,
+                f"[{verdict_val}] {summary}",
+                ctx,
+            )
+        return _t._ok(
+            scope_id=scope_id,
+            step_id=step_id,
+            target_step_id=target_step_id,
+            verdict=verdict_val,
+            **structured_bundle,
+            **({"attachments": stored_atts} if stored_atts else {}),
+            next="End your turn cleanly now unless another task is active.",
+        )
+
+    status_map = {"completed": "done", "complete": "done", "ok": "done", "success": "done"}
+    status_norm = status_map.get(raw_status, raw_status or "done")
+    if status_norm not in ("done", "fail", "failed", "blocked"):
+        return _t._fail("outcome must be one of: done, pass, fail, blocked, needs_info")
+    if status_norm == "fail":
+        status_norm = "failed"
+
+    producer = _t._canonical_session(conn, scope_id, session_id) or str(step.get("child_session") or "worker")
+    base_attempt = max(1, int(step.get("attempt") or 1))
+    attempt_cur = base_attempt
+
+    cwd = ""
+    if ctx is not None and hasattr(ctx, "session_cwd"):
+        try:
+            cwd = str(ctx.session_cwd() or "")
+        except Exception:
+            cwd = ""
+    tree_sha = _t._git_tree_sha(cwd)
+    submit_tree_sha = tree_sha
+    step_pkt = _t._driver._json_loads(step.get("work_packet_json"), {})
+    if status_norm == "done":
+        contract_errs = _validate_contract_requirements(args, step_pkt, structured_payload=structured_bundle)
+        if contract_errs:
+            return _t._fail(
+                "Submission does not satisfy declarative step contract: " + "; ".join(contract_errs),
+                error_code="contract_incomplete",
+                missing=contract_errs,
+                scope_id=scope_id,
+                step_id=step_id,
+                next="Include the required structured fields (structured_output/verdict_data/checks/artifacts_produced) and resubmit.",
+            )
+        cit_err = _validate_citation_oracle_claims(conn, scope_id, scope_row, args)
+        if cit_err:
+            return _t._fail(
+                cit_err,
+                error_code="citation_oracle_failed",
+                scope_id=scope_id,
+                step_id=step_id,
+                next="Attach valid claims=[{text, source}] anchored to existing artifacts, files, or URLs.",
+            )
+    step_eff = _t._driver.resolve_effective_write_policy(
+        step_prof,
+        allowed_paths=step_pkt.get("allowed_paths"),
+        read_only=step_pkt.get("read_only"),
+    )
+    need_cmd = str(step.get("evidence_cmd") or "").strip()
+    if (
+        status_norm == "done"
+        and not step_is_coord
+        and not is_judge_role
+        and step_eff.can_write
+        and not caller_is_coord
+    ):
+        ev_rows = conn.execute(
+            "SELECT git_tree_sha, meta_json FROM artifacts "
+            "WHERE scope_id = ? AND step_id = ? AND attempt = ? AND type = 'evidence' ORDER BY id DESC",
+            (scope_id, step_id, attempt_cur),
+        ).fetchall()
+        _non_code_roles = frozenset(
+            {"briefer", "synthesizer", "documenter", "researcher", "auditor", "secretary", "editor", "librarian", "planner", "strategist", "analyst"}
+        )
+        needs_ev_check = bool(ev_rows or need_cmd or (step_prof.requires_evidence_by_default and files_changed))
+        if needs_ev_check and step_prof.name in _non_code_roles:
+            if not need_cmd and not step_prof.requires_evidence_by_default:
+                # Non-code roles without an explicit acceptance_cmd must not be blocked by brownfield repo baseline exits.
+                needs_ev_check = False
+            elif stored_atts or evidence_refs:
+                needs_ev_check = False
+            else:
+                art_ok = conn.execute(
+                    "SELECT 1 FROM artifacts WHERE scope_id = ? AND step_id = ? AND type != 'evidence' LIMIT 1",
+                    (scope_id, step_id),
+                ).fetchone()
+                if art_ok is not None:
+                    needs_ev_check = False
+        if needs_ev_check:
+            has_valid_ev = False
+            for er in ev_rows:
+                meta = _t._driver._json_loads(er["meta_json"], {})
+                if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
+                    continue
+                ev_sha = str(er["git_tree_sha"] or "").strip()
+                if tree_sha:
+                    # Require exact SHA match when session cwd is live (or when no explicit evidence SHA was recorded)
+                    if (cwd or not ev_sha) and ev_sha != tree_sha:
+                        continue
+                if need_cmd and not _t._cmd_satisfies_compat(need_cmd, str(meta.get("command") or "")):
+                    continue
+                if not cwd and ev_sha:
+                    submit_tree_sha = ev_sha
+                has_valid_ev = True
+                break
+            if not has_valid_ev:
+                ev_problems: list[str] = []
+                for er in ev_rows[:5]:
+                    meta = _t._driver._json_loads(er["meta_json"], {})
+                    cmd_s = str(meta.get("command") or "").strip()[:160]
+                    if meta.get("stale") or meta.get("valid") is False:
+                        by_file = str(
+                            meta.get("invalidated_by_file")
+                            or meta.get("invalidated_by_path")
+                            or meta.get("invalidated_by")
+                            or ""
+                        ).strip()
+                        ev_problems.append(
+                            f"evidence {cmd_s or '(check)'} went stale after a later edit"
+                            + (f" to {by_file}" if by_file else "")
+                        )
+                    elif int(meta.get("returncode", -1)) != 0:
+                        ev_problems.append(f"evidence {cmd_s or '(check)'} exited {meta.get('returncode')}")
+                    elif need_cmd and not _t._cmd_satisfies_compat(need_cmd, cmd_s):
+                        ev_problems.append(f"evidence {cmd_s or '(check)'} does not match required {need_cmd!r}")
+                    elif tree_sha:
+                        ev_problems.append(f"evidence {cmd_s or '(check)'} ran on an older working tree")
+                if not ev_rows:
+                    ev_problems.append("no passing verification run recorded for this attempt")
+                return _t._fail(
+                    f"Run verification checks ({step.get('evidence_cmd') or 'tests/checks'}) after your latest edits "
+                    "before calling hive_submit(outcome='done').",
+                    reason="; ".join(ev_problems)[:600],
+                    next="Re-run the verification command now (exit 0), then call hive_submit again.",
+                )
+
+    submit_kwargs: dict[str, Any] = {}
+    if _t._BUS_CAPS.has(_t._bus.step_submit, "attempt_override"):
+        submit_kwargs["attempt_override"] = attempt_cur
+    sres = _t._bus.step_submit(
+        conn,
+        scope_id,
+        step_id,
+        producer,
+        status_norm,
+        summary,
+        files_changed,
+        evidence_refs,
+        submit_tree_sha,
+        **submit_kwargs,
+    )
+    if isinstance(sres, dict) and sres.get("ok") is False:
+        return json.dumps({**sres, "scope_id": scope_id, "step_id": step_id})
+    if status_norm == "done" and structured_bundle:
+        with contextlib.suppress(Exception):
+            _t._bus.artifact_add(
+                conn,
+                scope_id,
+                producer,
+                f"structured-output-{step_id}",
+                type_value="report",
+                body=json.dumps(structured_bundle, ensure_ascii=False)[:16000],
+                meta={"kind": "structured_output", **structured_bundle},
+                step_id=step_id,
+                attempt=attempt_cur,
+            )
+    if status_norm == "done" and isinstance(sres, dict):
+        gate = sres.get("gate")
+        if (
+            isinstance(gate, dict)
+            and gate.get("evidence_ok") is False
+            and not step_is_coord
+            and not is_judge_role
+            and step_eff.can_write
+            and not caller_is_coord
+        ):
+            return _t._fail(
+                str(gate.get("reason") or "missing valid exit=0 evidence"),
+                scope_id=scope_id,
+                step_id=step_id,
+                next="Run verification checks after your latest edits and retry hive_submit.",
+            )
+
+    if status_norm == "done":
+        rel_member_fn = getattr(_t._bus, "claim_release_for_member", None)
+        caller_lbl = _t._caller_name(conn, scope_id, session_id)
+        if callable(rel_member_fn):
+            with contextlib.suppress(Exception):
+                rel_member_fn(
+                    conn,
+                    scope_id,
+                    caller_lbl or str(step.get("lane_key") or ""),
+                    session_id=canon_caller or session_id,
+                )
+            if step_owner and step_owner not in {canon_caller, session_id}:
+                with contextlib.suppress(Exception):
+                    rel_member_fn(conn, scope_id, str(step.get("lane_key") or ""), session_id=step_owner)
+            with contextlib.suppress(Exception):
+                rel_member_fn(conn, scope_id, f"step:{step_id}", session_id=f"step:{step_id}")
+        elif hasattr(_t._bus, "claim_release_all"):
+            for sid_rel in {x for x in (canon_caller, session_id, step_owner, f"step:{step_id}") if x}:
+                with contextlib.suppress(Exception):
+                    _t._bus.claim_release_all(conn, scope_id, sid_rel)
+
+    merge_q_res: dict[str, Any] | None = None
+    handback_files: list[dict[str, Any]] = []
+    if status_norm == "done":
+        wt_member = _t._bus.member_row(conn, scope_id, canon_caller or session_id) if (canon_caller or session_id) else None
+        wt_path = str((wt_member or {}).get("worktree_path") or step_pkt.get("worktree_path") or "").strip()
+        wt_branch = str(step_pkt.get("branch_name") or "").strip()
+        proj_root_wt = str(step_pkt.get("project_root") or _t._scope_project_root(conn, scope_id) or "").strip()
+        if wt_path and hasattr(_t._driver, "collect_worktree_handback_files"):
+            with contextlib.suppress(Exception):
+                handback_files = _t._driver.collect_worktree_handback_files(
+                    conn,
+                    scope_id,
+                    step_id,
+                    str(step.get("lane_key") or step.get("name") or caller_lbl or f"step-{step_id}"),
+                    wt_path,
+                    float(step.get("started_ts") or 0.0),
+                    project_root=proj_root_wt,
+                )
+        if wt_path and wt_branch and hasattr(_t._driver, "enqueue_and_rebase_worktree"):
+            if proj_root_wt:
+                try:
+                    merge_q_res = _t._driver.enqueue_and_rebase_worktree(
+                        conn,
+                        scope_id,
+                        step_id,
+                        str(step.get("lane_key") or step.get("name") or caller_lbl or f"step-{step_id}"),
+                        wt_branch,
+                        wt_path,
+                        proj_root_wt,
+                        _t._bus_root_for_conn(conn),
+                        base_sha=str(step_pkt.get("base_sha") or ""),
+                    )
+                except Exception as mq_exc:
+                    _t.logger.warning("enqueue_and_rebase_worktree failed: %s", mq_exc)
+
+    _t._driver.signal_board_event()
+    _wake_coordinator_on_leaf_submit(
+        conn,
+        scope_id,
+        scope_row,
+        canon_caller,
+        caller_role,
+        _t._caller_name(conn, scope_id, session_id),
+        step_id,
+        f"{status_norm}: {summary}",
+        ctx,
+    )
+    final_status = sres.get("status", status_norm) if isinstance(sres, dict) else status_norm
+    return _t._ok(
+        scope_id=scope_id,
+        step_id=step_id,
+        status=final_status,
+        **({"note": coerced_pass_note} if coerced_pass_note else {}),
+        **({"attachments": stored_atts} if stored_atts else {}),
+        **({"handback_files": handback_files} if handback_files else {}),
+        **({"merge_queue": merge_q_res} if merge_q_res else {}),
+        **({"conflict": True, "conflict_files": list(merge_q_res.get("conflict_files") or [])} if (merge_q_res and merge_q_res.get("conflict")) else {}),
+        next="End your turn now to wait for review or follow-up updates.",
+    )

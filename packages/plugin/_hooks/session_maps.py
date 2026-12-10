@@ -1,0 +1,489 @@
+"""In-RAM opt-in, discovery, cold-session, role-hint, and turn-mutation tracking maps."""
+
+from __future__ import annotations
+
+import time
+import json
+import os
+from collections.abc import Mapping
+from collections import OrderedDict
+
+from . import db_conn as _db_conn
+from .state import (
+    _ACTIVE_TURN_EPOCH, _ACTIVE_TURN_START_TS, _COLD_FAST_LOCK, _DYN_REMINDER_SENT, _KNOWN_COLD_SESSIONS,
+    _LIVE_LLM_SESSIONS, _NON_SWARM_LOCK, _NON_SWARM_SEEN, _NON_SWARM_TTL_SECONDS, _NUDGED_TURNS,
+    _NUDGED_TURNS_LOCK, _NUDGED_TURNS_TTL_SECONDS, _OPT_IN_LOCK, _OPT_OUT_SESSIONS, _REARM, _REARM_LOCK,
+    _RECENT_SWARM_CAP, _RECENT_SWARM_LOCK, _RECENT_SWARM_SESSIONS, _RECENT_SWARM_TTL_SECONDS,
+    _ROLE_HINT_LOCK, _ROLE_HINT_QUEUE, _SEEN_STEERS, _SEEN_STEER_LOCK, _SESSION_COORDS,
+    _SESSION_COORDS_LOCK, _SLASH_OPT_IN_SESSIONS, _STICKY_PROMPT_MODE, _SUSPENDED_SCOPES,
+    _SWARM_DISCOVERY_SESSIONS, _SWARM_OPT_IN_SESSIONS, _TELEMETRY_CAP, _TOOL_CALL_COUNTED,
+    _TOOL_CALL_ERR_COUNTED, _TOOL_CALL_INNER, _TOOL_CALL_LOCK, _TURN_MUTATING_CWD, _TURN_MUTATING_TERMINAL,
+    _TURN_MUT_LOCK, _TURN_STATUS_ONLY_SESSIONS, _tip_alias_get, REARM_CAP, REARM_MAX_CHARS,
+    _SESSION_ROLE_PROFILES, _TERMINAL_CAP, _TERMINAL_TTL_SECONDS, _TIP_ALIAS_LOCK, _TIP_ALIAS_MAP,
+)
+
+def _clear_seen_steers(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _SEEN_STEER_LOCK:
+        for k in [k for k in _SEEN_STEERS if k[0] in sids]:
+            _SEEN_STEERS.pop(k, None)
+
+
+def _clear_rearm(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _REARM_LOCK:
+        for sid in sids:
+            _REARM.pop(sid, None)
+
+def _clear_non_swarm_seen(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _NON_SWARM_LOCK:
+        for k in [k for k in _NON_SWARM_SEEN if k[1] in sids]:
+            _NON_SWARM_SEEN.pop(k, None)
+    with _COLD_FAST_LOCK:
+        for sid in sids:
+            _KNOWN_COLD_SESSIONS.pop(sid, None)
+
+
+def _mark_known_cold_session(session_id: str, db_sig: tuple[int, int], db_key: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _COLD_FAST_LOCK:
+        _KNOWN_COLD_SESSIONS[sid] = (now, db_sig, db_key)
+        _KNOWN_COLD_SESSIONS.move_to_end(sid)
+        while len(_KNOWN_COLD_SESSIONS) > _TELEMETRY_CAP:
+            _KNOWN_COLD_SESSIONS.popitem(last=False)
+
+
+def _is_non_swarm_seen(session_id: str) -> bool:
+    """O(1) RAM check (with DB mtime validation) for recently confirmed non-swarm sessions; zero DB opens."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    now = time.monotonic()
+    matched: list[tuple[str, float, tuple[int, int]]] = []
+    with _NON_SWARM_LOCK:
+        for (k_db, k_sid), (neg_ts, neg_sig) in _NON_SWARM_SEEN.items():
+            if k_sid == sid:
+                matched.append((k_db, neg_ts, neg_sig))
+    if not matched:
+        return False
+    for k_db, neg_ts, neg_sig in matched:
+        if (now - neg_ts) < _NON_SWARM_TTL_SECONDS:
+            if not k_db or _db_conn._db_file_sig(k_db) == neg_sig:
+                return True
+    return False
+
+
+def _is_in_ram_swarm_maps(session_id: str) -> bool:
+    """True if session_id is tracked in RAM swarm session coordinate or tip-alias maps."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _SESSION_COORDS_LOCK:
+        if sid in _SESSION_COORDS:
+            return True
+    with _TIP_ALIAS_LOCK:
+        if sid in _TIP_ALIAS_MAP:
+            return True
+    tip_to_canon = globals().get("_TIP_TO_CANON")
+    if isinstance(tip_to_canon, Mapping) and sid in tip_to_canon:
+        return True
+    return False
+
+def _is_known_cold_session(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _COLD_FAST_LOCK:
+        item = _KNOWN_COLD_SESSIONS.get(sid)
+    if item is None:
+        return False
+    _, cached_sig, cached_db_key = item
+    # If a test monkeypatched _db_path or _open, verify DB signature matches cached cold state.
+    if _db_conn._explicit_db_override() or not _db_conn._is_default_open():
+        cur_db = _db_conn._resolve_hook_db_path(sid) or ""
+        if cur_db != cached_db_key or _db_conn._db_file_sig(cur_db) != cached_sig:
+            return False
+    elif cached_db_key:
+        if _db_conn._db_file_sig(cached_db_key) != cached_sig:
+            return False
+    return True
+
+def _mark_recent_swarm_session(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _RECENT_SWARM_LOCK:
+        _RECENT_SWARM_SESSIONS[sid] = now
+        _RECENT_SWARM_SESSIONS.move_to_end(sid)
+        while len(_RECENT_SWARM_SESSIONS) > _RECENT_SWARM_CAP:
+            _RECENT_SWARM_SESSIONS.popitem(last=False)
+
+
+def _has_recent_swarm_session(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    now = time.monotonic()
+    with _RECENT_SWARM_LOCK:
+        ts = _RECENT_SWARM_SESSIONS.get(sid)
+        if ts is None:
+            return False
+        if (now - ts) > _RECENT_SWARM_TTL_SECONDS:
+            _RECENT_SWARM_SESSIONS.pop(sid, None)
+            return False
+        return True
+
+
+def _bound_opt_in_set(cache: OrderedDict[str, float], sid: str, now: float) -> None:
+    cache[sid] = now
+    cache.move_to_end(sid)
+    while len(cache) > _TELEMETRY_CAP:
+        cache.popitem(last=False)
+
+
+def mark_swarm_opt_in(session_id: str, *, slash_or_skill: bool = False, user_armed: bool = True) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _OPT_IN_LOCK:
+        if user_armed or slash_or_skill:
+            _bound_opt_in_set(_SWARM_OPT_IN_SESSIONS, sid, now)
+        if slash_or_skill:
+            _bound_opt_in_set(_SLASH_OPT_IN_SESSIONS, sid, now)
+        _OPT_OUT_SESSIONS.pop(sid, None)
+        _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
+    _clear_non_swarm_seen(sid)
+
+
+def mark_swarm_discovery(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _OPT_IN_LOCK:
+        _bound_opt_in_set(_SWARM_DISCOVERY_SESSIONS, sid, time.monotonic())
+    _clear_non_swarm_seen(sid)
+
+
+def _clear_swarm_discovery(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _OPT_IN_LOCK:
+        _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
+
+
+def _is_discovery_locked(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        if sid in _OPT_OUT_SESSIONS or sid in _TURN_STATUS_ONLY_SESSIONS:
+            return False
+        return sid in _SWARM_DISCOVERY_SESSIONS
+
+
+def _is_user_armed(session_id: str) -> bool:
+    """True when the USER armed swarm mode (slash command OR explicit plain-text opt-in).
+
+    Reading the `swarm` skill sets discovery, not arming: a documentation read must never
+    rewrite a session's tool policy. Discovery alone is advisory.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        if sid in _OPT_OUT_SESSIONS or sid in _TURN_STATUS_ONLY_SESSIONS:
+            return False
+        return sid in _SWARM_OPT_IN_SESSIONS or sid in _SLASH_OPT_IN_SESSIONS
+
+
+def mark_swarm_opt_out(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _OPT_IN_LOCK:
+        _bound_opt_in_set(_OPT_OUT_SESSIONS, sid, now)
+        _SWARM_OPT_IN_SESSIONS.pop(sid, None)
+        _SLASH_OPT_IN_SESSIONS.pop(sid, None)
+        _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
+        _DYN_REMINDER_SENT.pop(sid, None)
+    _clear_non_swarm_seen(sid)
+
+
+def _mark_turn_status_only(session_id: str, active: bool) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _OPT_IN_LOCK:
+        if active:
+            _bound_opt_in_set(_TURN_STATUS_ONLY_SESSIONS, sid, time.monotonic())
+        else:
+            _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
+
+
+def _clear_opt_in(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _OPT_IN_LOCK:
+        for sid in sids:
+            _SWARM_OPT_IN_SESSIONS.pop(sid, None)
+            _SLASH_OPT_IN_SESSIONS.pop(sid, None)
+            _SWARM_DISCOVERY_SESSIONS.pop(sid, None)
+            _OPT_OUT_SESSIONS.pop(sid, None)
+            _TURN_STATUS_ONLY_SESSIONS.pop(sid, None)
+            _STICKY_PROMPT_MODE.pop(sid, None)
+            _DYN_REMINDER_SENT.pop(sid, None)
+            _LIVE_LLM_SESSIONS.pop(sid, None)
+    with _ROLE_HINT_LOCK:
+        for sid in sids:
+            _ROLE_HINT_QUEUE.pop(sid, None)
+    with _SESSION_COORDS_LOCK:
+        for sid in sids:
+            _SESSION_ROLE_PROFILES.pop(sid, None)
+    _clear_non_swarm_seen(*sids)
+
+
+def set_scope_suspended(scope_id: str, suspended: bool) -> None:
+    sc = str(scope_id or "").strip()
+    if not sc:
+        return
+    with _OPT_IN_LOCK:
+        if suspended:
+            _SUSPENDED_SCOPES[sc] = True
+        else:
+            _SUSPENDED_SCOPES.pop(sc, None)
+
+
+def is_scope_suspended(scope: Mapping[str, Any] | None) -> bool:
+    if not scope:
+        return False
+    sc_id = str(scope.get("scope_id") or "").strip()
+    if sc_id:
+        with _OPT_IN_LOCK:
+            if _SUSPENDED_SCOPES.get(sc_id):
+                return True
+    st = str(scope.get("state") or "").strip().lower()
+    if st == "suspended":
+        return True
+    raw_spec = scope.get("loop_spec_json")
+    try:
+        spec = json.loads(raw_spec) if isinstance(raw_spec, str) and raw_spec.strip() else (raw_spec if isinstance(raw_spec, Mapping) else {})
+    except Exception:
+        spec = {}
+    if isinstance(spec, Mapping) and (bool(spec.get("suspended")) or bool(spec.get("primary_unlocked"))):
+        return True
+    return False
+
+
+def _is_opted_in_ram(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _SWARM_OPT_IN_SESSIONS
+
+
+def _is_slash_or_skill_opted_in(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _SLASH_OPT_IN_SESSIONS
+
+
+def _is_opted_out_ram(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _OPT_OUT_SESSIONS
+
+
+def _is_turn_status_only(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        return sid in _TURN_STATUS_ONLY_SESSIONS
+
+
+def _role_hint_put(session_id: str, text: str) -> None:
+    sid = str(session_id or "").strip()
+    msg = str(text or "").strip()
+    if not sid or not msg:
+        return
+    with _ROLE_HINT_LOCK:
+        prev = str(_ROLE_HINT_QUEUE.get(sid, "") or "").strip()
+        if prev:
+            if msg in prev:
+                combined = prev
+            else:
+                combined = f"{prev}\n{msg}"
+        else:
+            combined = msg
+        _ROLE_HINT_QUEUE[sid] = combined[:REARM_MAX_CHARS]
+        _ROLE_HINT_QUEUE.move_to_end(sid)
+        while len(_ROLE_HINT_QUEUE) > REARM_CAP:
+            _ROLE_HINT_QUEUE.popitem(last=False)
+
+
+def _role_hint_take(session_id: str) -> str:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    with _ROLE_HINT_LOCK:
+        return str(_ROLE_HINT_QUEUE.pop(sid, "") or "")
+
+
+def _dedupe_tcid_once(cache: OrderedDict[tuple[str, str], float], session_id: str, tool_call_id: str) -> bool:
+    if not tool_call_id:
+        return True
+    canon = _tip_alias_get(session_id) or session_id
+    key = (canon, str(tool_call_id))
+    now = time.monotonic()
+    with _TOOL_CALL_LOCK:
+        prev = cache.get(key)
+        if prev is not None and (now - prev) < _TERMINAL_TTL_SECONDS:
+            return False
+        cache[key] = now
+        cache.move_to_end(key)
+        while len(cache) > _TERMINAL_CAP:
+            cache.popitem(last=False)
+    return True
+
+
+def _mark_tool_call_counted(session_id: str, tool_call_id: str) -> bool:
+    return _dedupe_tcid_once(_TOOL_CALL_COUNTED, session_id, tool_call_id)
+
+
+def _mark_tool_error_counted(session_id: str, tool_call_id: str) -> bool:
+    return _dedupe_tcid_once(_TOOL_CALL_ERR_COUNTED, session_id, tool_call_id)
+
+
+def _remember_tool_call_inner(session_id: str, tool_call_id: str, inner_name: str) -> None:
+    if not session_id or not tool_call_id or not inner_name:
+        return
+    canon = _tip_alias_get(session_id) or session_id
+    key = (canon, str(tool_call_id))
+    with _TOOL_CALL_LOCK:
+        _TOOL_CALL_INNER[key] = str(inner_name)
+        _TOOL_CALL_INNER.move_to_end(key)
+        while len(_TOOL_CALL_INNER) > _TERMINAL_CAP:
+            _TOOL_CALL_INNER.popitem(last=False)
+
+
+def _take_tool_call_inner(session_id: str, tool_call_id: str) -> str:
+    if not session_id or not tool_call_id:
+        return ""
+    canon = _tip_alias_get(session_id) or session_id
+    with _TOOL_CALL_LOCK:
+        val = _TOOL_CALL_INNER.pop((canon, str(tool_call_id)), "")
+        if not val and canon != session_id:
+            val = _TOOL_CALL_INNER.pop((session_id, str(tool_call_id)), "")
+        return val
+
+
+def _record_live_llm_session(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _OPT_IN_LOCK:
+        _LIVE_LLM_SESSIONS[sid] = now
+        _LIVE_LLM_SESSIONS.move_to_end(sid)
+        while len(_LIVE_LLM_SESSIONS) > _TELEMETRY_CAP:
+            _LIVE_LLM_SESSIONS.popitem(last=False)
+
+
+def _turn_mut_mark(session_id: str, cwd: str = "") -> None:
+    if not session_id:
+        return
+    with _TURN_MUT_LOCK:
+        if len(_TURN_MUTATING_TERMINAL) >= _TELEMETRY_CAP:
+            _TURN_MUTATING_TERMINAL.clear()
+            _TURN_MUTATING_CWD.clear()
+        _TURN_MUTATING_TERMINAL.add(session_id)
+        if cwd:
+            _TURN_MUTATING_CWD[session_id] = cwd
+
+
+def _turn_mut_clear(*session_ids: str) -> None:
+    with _TURN_MUT_LOCK:
+        for sid in session_ids:
+            if sid:
+                _TURN_MUTATING_TERMINAL.discard(sid)
+                _TURN_MUTATING_CWD.pop(sid, None)
+                _ACTIVE_TURN_EPOCH.pop(sid, None)
+                _ACTIVE_TURN_START_TS.pop(sid, None)
+
+
+def _turn_epoch_pin(session_id: str, wake_count: Any = 0, last_turn_end_ts: Any = 0.0) -> None:
+    if not session_id:
+        return
+    with _TURN_MUT_LOCK:
+        if len(_ACTIVE_TURN_EPOCH) >= _TELEMETRY_CAP:
+            _ACTIVE_TURN_EPOCH.clear()
+            _ACTIVE_TURN_START_TS.clear()
+        _ACTIVE_TURN_EPOCH[session_id] = max(1, int(wake_count or 0) + 1)
+        _ACTIVE_TURN_START_TS[session_id] = float(last_turn_end_ts or 0.0)
+
+
+def _turn_epoch_pinned(session_id: str) -> tuple[int | None, float | None]:
+    if not session_id:
+        return None, None
+    with _TURN_MUT_LOCK:
+        return _ACTIVE_TURN_EPOCH.get(session_id), _ACTIVE_TURN_START_TS.get(session_id)
+
+
+def _turn_mut_has(*session_ids: str) -> bool:
+    with _TURN_MUT_LOCK:
+        return any(bool(sid and sid in _TURN_MUTATING_TERMINAL) for sid in session_ids)
+
+
+def _turn_mut_cwd(*session_ids: str) -> str:
+    with _TURN_MUT_LOCK:
+        for sid in session_ids:
+            if sid:
+                val = _TURN_MUTATING_CWD.get(sid, "")
+                if val and os.path.isdir(val):
+                    return val
+    return ""
+
+
+def _nudged_turn_check_and_mark(canon_sid: str, turn_key: str) -> bool:
+    """Return True if already nudged this turn; otherwise mark and return False (LRU-bounded)."""
+    key = (str(canon_sid or ""), str(turn_key or ""))
+    now = time.monotonic()
+    with _NUDGED_TURNS_LOCK:
+        prev = _NUDGED_TURNS.get(key)
+        if prev is not None and (now - prev) < _NUDGED_TURNS_TTL_SECONDS:
+            _NUDGED_TURNS.move_to_end(key)
+            return True
+        _NUDGED_TURNS[key] = now
+        _NUDGED_TURNS.move_to_end(key)
+        while len(_NUDGED_TURNS) > _TELEMETRY_CAP:
+            _NUDGED_TURNS.popitem(last=False)
+    return False
+
+
+def _nudged_turn_clear(*session_ids: str) -> None:
+    sids = {str(s).strip() for s in session_ids if str(s or "").strip()}
+    if not sids:
+        return
+    with _NUDGED_TURNS_LOCK:
+        for k in [k for k in _NUDGED_TURNS if k[0] in sids]:
+            _NUDGED_TURNS.pop(k, None)

@@ -1,0 +1,969 @@
+"""Work packet compiler, step dependency engine, domain/playbook injection & claims."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from .state import (
+    WORK_PACKET_MAX_CHARS,
+    _bus,
+    _db_for_scope_or_conn,
+    _db_write,
+    _json_loads,
+    _norm_path,
+    _partition_owner_for_conn,
+    _path_utils,
+    _playbooks,
+    _publish_lifecycle_event,
+    _runtime_cfg_flag,
+    get_role_profile,
+    is_coordinator_role,
+    logger,
+    resolve_effective_write_policy,
+)
+
+
+def _step_fetch(conn: Any, scope_id: str, step_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM steps WHERE scope_id = ? AND step_id = ?",
+        (scope_id, int(step_id)),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _steps_in_scope(conn: Any, scope_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM steps WHERE scope_id = ? ORDER BY step_id ASC",
+        (scope_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _reopen_closing_scope(conn: Any, scope_id: str) -> None:
+    """Reopen a 'closing' (not permanently closed) scope for Wave 2+ steps."""
+    _db_write(
+        conn,
+        lambda: conn.execute(
+            "UPDATE scopes SET state = 'open' WHERE scope_id = ? AND state = 'closing' AND closed_ts IS NULL",
+            (scope_id,),
+        ),
+    )
+
+
+def _normalize_depends_on_compat(depends_on: Any) -> Any:
+    """Normalize depends_on into a list of ints or dynamic DAG predicate dict."""
+    fn = getattr(_bus, "_normalize_depends_on", None)
+    if callable(fn):
+        try:
+            return fn(depends_on)
+        except Exception:
+            pass
+    if not depends_on:
+        return []
+    if isinstance(depends_on, (list, tuple)):
+        return [int(d) for d in depends_on if d is not None]
+    if isinstance(depends_on, dict):
+        return dict(depends_on)
+    return []
+
+
+def _dep_step_ids(expr: Any) -> list[int]:
+    """Extract unique referenced step IDs from either list or dynamic DAG predicate expressions."""
+    seen: list[int] = []
+    seen_set: set[int] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, bool) or node is None:
+            return
+        if isinstance(node, (int, str)):
+            try:
+                val = int(node)
+            except (TypeError, ValueError):
+                return
+            if val not in seen_set:
+                seen_set.add(val)
+                seen.append(val)
+        elif isinstance(node, (list, tuple, set)):
+            for item in node:
+                _walk(item)
+        elif isinstance(node, dict):
+            for k in ("all", "any", "on_fail"):
+                if k in node:
+                    _walk(node[k])
+            if isinstance(node.get("quorum"), dict):
+                _walk(node["quorum"].get("of"))
+
+    _walk(expr)
+    return seen
+
+
+def _load_depends_on_expr(raw: Any) -> Any:
+    """Decode depends_on_json cleanly whether encoded as list, dynamic DAG predicate dict, or scalar."""
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, (dict, list, int)) else []
+    except Exception:
+        return []
+
+
+def _deps_satisfied_compat(step_or_expr: Any, smap: dict[int, str]) -> bool:
+    """Evaluate list or dynamic DAG predicate dependency satisfaction against step statuses."""
+    deps_fn = getattr(_bus, "_deps_satisfied", None)
+    if isinstance(step_or_expr, dict) and "depends_on_json" in step_or_expr and callable(deps_fn):
+        try:
+            return bool(deps_fn(step_or_expr, smap))
+        except Exception:
+            pass
+    expr = (
+        _load_depends_on_expr(step_or_expr.get("depends_on_json"))
+        if isinstance(step_or_expr, dict) and "depends_on_json" in step_or_expr
+        else step_or_expr
+    )
+    eval_fn = getattr(_bus, "_eval_dep_expr", None)
+    if callable(eval_fn):
+        try:
+            return bool(eval_fn(expr, smap))
+        except Exception:
+            pass
+    if isinstance(expr, (int, str)) and not isinstance(expr, bool):
+        try:
+            return smap.get(int(expr)) in ("done", "skipped")
+        except (TypeError, ValueError):
+            return False
+    if isinstance(expr, list):
+        return all(_deps_satisfied_compat(item, smap) for item in expr)
+    if isinstance(expr, dict):
+        if "all" in expr:
+            items = expr["all"] if isinstance(expr["all"], list) else [expr["all"]]
+            if not all(_deps_satisfied_compat(item, smap) for item in items):
+                return False
+        if "any" in expr:
+            items = expr["any"] if isinstance(expr["any"], list) else [expr["any"]]
+            if items and not any(_deps_satisfied_compat(item, smap) for item in items):
+                return False
+        if "quorum" in expr:
+            q = expr["quorum"] if isinstance(expr["quorum"], dict) else {}
+            req_k = max(0, int(q.get("k", 1)))
+            of_items = q.get("of", [])
+            if not isinstance(of_items, list):
+                of_items = [of_items]
+            if req_k > 0 and sum(1 for item in of_items if _deps_satisfied_compat(item, smap)) < req_k:
+                return False
+        if "on_fail" in expr:
+            fail_items = expr["on_fail"] if isinstance(expr["on_fail"], list) else [expr["on_fail"]]
+            if fail_items and not any(
+                smap.get(d) in ("failed", "blocked") for d in _dep_step_ids(fail_items)
+            ):
+                return False
+        return True
+    return False
+
+
+def _create_step(
+    conn: Any,
+    scope_id: str,
+    *,
+    name: str,
+    role_profile: str,
+    objective: str,
+    allowed_paths: list[str] | tuple[str, ...] = (),
+    out_of_scope: str = "",
+    acceptance_cmd: str = "",
+    depends_on: Any = (),
+    requires_verdict: bool = False,
+    max_attempts: int | None = None,
+    lane_key: str = "",
+    race_group: str = "",
+    extra_packet: dict[str, Any] | None = None,
+) -> int:
+    """Create a step via ``bus.step_create`` (signature-adapted) or direct SQL fallback."""
+    _reopen_closing_scope(conn, scope_id)
+    profile = get_role_profile(role_profile)
+    attempts = int(max_attempts if max_attempts is not None else profile.max_attempts)
+    lane = (lane_key or name or profile.name).strip()
+    rg = (race_group or "").strip()
+    packet = {
+        "objective": objective.strip(),
+        "allowed_paths": [str(p) for p in allowed_paths if p],
+        "out_of_scope": out_of_scope.strip(),
+        "acceptance_cmd": acceptance_cmd.strip(),
+        "lane_key": lane,
+    }
+    if rg:
+        packet["race_group"] = rg
+    if extra_packet:
+        packet.update(extra_packet)
+    deps = _normalize_depends_on_compat(depends_on)
+
+    fn = getattr(_bus, "step_create", None)
+    if callable(fn):
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            candidates = {
+                "name": name or lane,
+                "role_profile": profile.name,
+                "kind": profile.name,
+                "max_attempts": attempts,
+                "depends_on": deps,
+                "depends_on_json": json.dumps(deps),
+                "work_packet": packet,
+                "work_packet_json": json.dumps(packet),
+                "requires_verdict": 1 if requires_verdict else 0,
+                "evidence_cmd": acceptance_cmd.strip(),
+                "lane_key": lane,
+                **({"race_group": rg} if rg else {}),
+            }
+            kwargs = {k: v for k, v in candidates.items() if has_varkw or k in params}
+            # Avoid passing both depends_on and depends_on_json unless accepted
+            if "depends_on" in kwargs and "depends_on_json" in kwargs and not has_varkw:
+                kwargs.pop("depends_on_json", None)
+            if "work_packet" in kwargs and "work_packet_json" in kwargs and not has_varkw:
+                kwargs.pop("work_packet_json", None)
+            res = fn(conn, scope_id, **kwargs)
+            if isinstance(res, int):
+                return res
+            if isinstance(res, dict) and "step_id" in res:
+                return int(res["step_id"])
+        except Exception as exc:
+            logger.debug("bus.step_create adapter fallback: %s", exc)
+
+    def _insert_fallback() -> int:
+        cur = conn.execute(
+            """
+            INSERT INTO steps (
+                scope_id, name, role_profile, kind, status, attempt, max_attempts,
+                depends_on_json, work_packet_json, requires_verdict, evidence_cmd, lane_key
+            ) VALUES (?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope_id,
+                name or lane,
+                profile.name,
+                profile.name,
+                attempts,
+                json.dumps(deps),
+                json.dumps(packet),
+                1 if requires_verdict else 0,
+                acceptance_cmd.strip(),
+                lane,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    return int(_db_write(conn, _insert_fallback))
+
+
+def _update_step_packet(conn: Any, scope_id: str, step_id: int, patch: dict[str, Any]) -> None:
+    def _op() -> None:
+        row = _step_fetch(conn, scope_id, step_id)
+        if not row:
+            return
+        packet = _json_loads(row.get("work_packet_json"), {})
+        packet.update(patch)
+        conn.execute(
+            "UPDATE steps SET work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+            (json.dumps(packet), scope_id, int(step_id)),
+        )
+
+    _db_write(conn, _op)
+
+
+def should_morph_step_to_subgraph(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    *,
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Recommend topology morph when a step fails >=2 verifications or exceeds 70% budget."""
+    if not _runtime_cfg_flag(ctx, "dynamic_topology_morph", True):
+        return {"morph": False, "reason": "disabled"}
+    step = _step_fetch(conn, scope_id, int(step_id))
+    if not step:
+        return {"morph": False, "reason": "step_not_found"}
+    scope = _bus.scope_get(conn, scope_id) or {}
+    root_id = str(scope.get("root_swarm_id") or scope_id)
+    lane_key = str(step.get("lane_key") or step.get("name") or f"step-{step_id}")
+
+    fail_verdicts = conn.execute(
+        "SELECT COUNT(*) FROM artifacts WHERE scope_id = ? AND step_id = ? AND type = 'verdict' AND UPPER(meta_json) LIKE '%FAIL%'",
+        (scope_id, int(step_id)),
+    ).fetchone()[0]
+    fail_count = max(int(fail_verdicts or 0), max(0, int(step.get("attempt") or 1) - 1))
+
+    budget_ratio = 0.0
+    with contextlib.suppress(Exception):
+        b = _bus.budget_check(conn, root_id, scope_id) or {}
+        cap = float(b.get("max_cost_usd") or b.get("cap_usd") or b.get("token_cap") or 0.0)
+        spent = float(b.get("cost_usd") or b.get("spent_usd") or b.get("tokens_used") or 0.0)
+        if cap > 0:
+            budget_ratio = spent / cap
+
+    if fail_count >= 2 or budget_ratio >= 0.70:
+        reason = "repeated_verification_failures" if fail_count >= 2 else "budget_threshold_70pct"
+        payload = {
+            "step_id": int(step_id),
+            "lane_key": lane_key,
+            "reason": reason,
+            "fail_count": fail_count,
+            "budget_ratio": round(budget_ratio, 3),
+            "recommendation": "[scout -> 2x race_group -> critic] or @lead pod promotion",
+        }
+        with contextlib.suppress(Exception):
+            _publish_lifecycle_event("topology.morph_recommended", root_id, scope_id, lane_key, payload)
+        return {"morph": True, **payload}
+    return {"morph": False, "fail_count": fail_count, "budget_ratio": round(budget_ratio, 3)}
+
+
+def _clip(text: str, limit: int) -> str:
+    s = (text or "").strip()
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _hermes_home_root() -> str:
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if env_home:
+        return env_home
+    try:
+        from hermes_constants import get_hermes_home
+
+        hh = str(get_hermes_home() or "").strip()
+        if hh:
+            return hh
+    except Exception:
+        pass
+    return str(_path_utils.hermes_home())
+
+
+def _lane_scratch_dir(
+    scope_id: str,
+    lane_key: str,
+    *,
+    root_owner_session: str = "",
+    db_path: str | None = None,
+) -> str:
+    """Return an isolated per-lane scratch directory (per-owner partitioned when owner is known)."""
+    own = str(root_owner_session or "").strip()
+    if own:
+        scratch_fn = getattr(_bus, "scratch_root_for_owner", None)
+        if callable(scratch_fn):
+            with contextlib.suppress(Exception):
+                return str(scratch_fn(own, scope_id, lane_key, base_db_path=db_path)).replace("\\", "/")
+
+    def _slug(val: str, fallback: str) -> str:
+        cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (val or "").strip())
+        return cleaned.strip("_-") or fallback
+
+    sc_slug = _slug(scope_id, "scope")
+    ln_slug = _slug(lane_key, "lane")
+    return os.path.join(_hermes_home_root(), "cache", "scratch", sc_slug, ln_slug).replace("\\", "/")
+
+
+def _compact_packet_facts(conn: Any, scope_id: str, *, limit: int = 12) -> list[str]:
+    """Return up to `limit` newest distinct active hive_memory facts as compact strings."""
+    if conn is None or not scope_id:
+        return []
+    out: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    try:
+        rows = conn.execute(
+            "SELECT namespace, key, value_json FROM facts "
+            "WHERE scope_id = ? AND status IN ('active', 'verified') ORDER BY id DESC LIMIT ?",
+            (scope_id, max(limit * 3, 24)),
+        ).fetchall()
+    except Exception:
+        return []
+    for r in rows:
+        ns = str(r["namespace"] or "workspace").strip() or "workspace"
+        k = str(r["key"] or "").strip()
+        if not k:
+            continue
+        dedup_k = (ns.lower(), k.lower())
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        raw_vj = r["value_json"]
+        parsed: Any = None
+        if isinstance(raw_vj, str):
+            with contextlib.suppress(Exception):
+                parsed = json.loads(raw_vj)
+        else:
+            parsed = raw_vj
+        if isinstance(parsed, str):
+            val_txt = parsed
+        elif parsed is not None:
+            val_txt = json.dumps(parsed, ensure_ascii=False)
+        else:
+            val_txt = str(raw_vj or "")
+        val_txt = " ".join(val_txt.split())
+        if len(val_txt) > 140:
+            val_txt = val_txt[:137] + "..."
+        out.append(f"- [{ns}] {k}: {val_txt}" if val_txt else f"- [{ns}] {k}")
+        if len(out) >= limit:
+            break
+    return out
+
+
+_SKIP_TREE_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+})
+
+
+def _infer_packet_workspace_root(
+    scope: dict[str, Any],
+    packet: dict[str, Any],
+    allowed_paths: list[Any],
+    review_paths: list[Any],
+) -> str:
+    """Best-effort safe workspace root directory for a compact boot file index."""
+    lp = _json_loads(scope.get("loop_spec_json"), {})
+    if not isinstance(lp, dict):
+        lp = {}
+    candidates: list[str] = []
+    for src in (packet, lp):
+        if isinstance(src, dict):
+            for key in ("worktree_path", "project_root", "cwd", "workspace_root", "repo_root"):
+                val = str(src.get(key) or "").strip()
+                if val:
+                    candidates.append(val)
+    for raw_p in (*(allowed_paths or ()), *(review_paths or ())):
+        p_str = str(raw_p or "").strip()
+        if not p_str or any(ch in p_str for ch in "*?[]"):
+            continue
+        if p_str.startswith("(workspace"):
+            continue
+        candidates.append(p_str if os.path.isdir(p_str) else os.path.dirname(p_str))
+
+    blocked_roots = {
+        os.path.normcase(os.path.realpath(os.path.expanduser("~"))),
+        os.path.normcase(os.path.realpath(_hermes_home_root())),
+        os.path.normcase(os.path.realpath(os.path.sep)),
+    }
+    hermes_norm = os.path.normcase(os.path.realpath(_hermes_home_root()))
+    for raw_dir in candidates:
+        if not raw_dir:
+            continue
+        try:
+            res = os.path.realpath(os.path.abspath(os.path.expanduser(raw_dir)))
+        except Exception:
+            continue
+        if not os.path.isdir(res):
+            continue
+        res_norm = os.path.normcase(res)
+        if res_norm in blocked_roots or res_norm.startswith(hermes_norm + os.sep):
+            continue
+        if len(res.strip("\\/").split(os.sep)) < 2:
+            continue
+        return res
+    return ""
+
+
+def _compact_workspace_tree(
+    scope: dict[str, Any],
+    packet: dict[str, Any],
+    allowed_paths: list[Any],
+    review_paths: list[Any],
+    *,
+    is_blinded: bool = False,
+    limit: int = 12,
+    max_depth: int = 2,
+) -> list[str]:
+    """Return up to `limit` compact workspace-relative files (skipped when is_blinded=True)."""
+    if is_blinded or limit <= 0:
+        return []
+    ws_root = _infer_packet_workspace_root(scope, packet, allowed_paths, review_paths)
+    if not ws_root:
+        return []
+    entries: list[str] = []
+    try:
+        base_depth = ws_root.rstrip("\\/").count(os.sep)
+        for root, dirs, files in os.walk(ws_root):
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in _SKIP_TREE_DIRS and not d.startswith(".git") and not d.endswith(".egg-info")
+            )
+            cur_depth = root.rstrip("\\/").count(os.sep) - base_depth
+            if cur_depth >= max_depth:
+                dirs[:] = []
+            rel_dir = os.path.relpath(root, ws_root)
+            for fname in sorted(files):
+                if fname.endswith((".pyc", ".pyo")):
+                    continue
+                rel = fname if rel_dir == "." else os.path.join(rel_dir, fname)
+                entries.append(rel.replace("\\", "/"))
+                if len(entries) >= limit:
+                    return entries
+    except Exception:
+        return entries
+    return entries
+
+
+def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
+    """Compile a self-contained, calm opening context for a coordinator or specialist."""
+    step_dict = _step_fetch(conn, scope_id, step) if isinstance(step, int) else dict(step)
+    if step_dict is None:
+        raise ValueError(f"step {step} not found in scope {scope_id}")
+
+    scope = _bus.scope_get(conn, scope_id) or {}
+    vision = _json_loads(scope.get("vision_anchor_json"), {})
+    packet = _json_loads(step_dict.get("work_packet_json"), {})
+
+    step_id = int(step_dict.get("step_id") or 0)
+    role_profile = str(step_dict.get("role_profile") or "coder")
+    profile = get_role_profile(role_profile)
+    lane_key = str(step_dict.get("lane_key") or packet.get("lane_key") or step_dict.get("name") or profile.name)
+    workstream = str(packet.get("workstream") or "").strip()
+
+    goal = str(vision.get("goal") or "").strip()
+    constraints = str(vision.get("constraints") or "").strip()
+    acceptance = str(vision.get("acceptance") or "").strip()
+    objective = str(packet.get("objective") or packet.get("brief") or step_dict.get("name") or "").strip()
+    part_owner = _partition_owner_for_conn(conn, scope, scope_id)
+    cur_db_file = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or scope_id))
+    scratch_dir = str(
+        packet.get("scratch_dir")
+        or _lane_scratch_dir(scope_id, lane_key, root_owner_session=part_owner, db_path=cur_db_file)
+    ).strip()
+
+    eff = resolve_effective_write_policy(
+        profile,
+        allowed_paths=packet.get("allowed_paths"),
+        read_only=packet.get("read_only"),
+    )
+    if eff.can_write:
+        allowed_paths = list(eff.write_paths) or ["(workspace files)"]
+        review_paths: list[Any] = list(packet.get("review_paths") or [])
+    else:
+        review_paths = list(packet.get("review_paths") or eff.review_paths)
+        allowed_paths = []
+    is_blinded = bool(getattr(profile, "blinded_review", False) or profile.name == "breaker" or packet.get("is_blinded"))
+    out_of_scope = str(packet.get("out_of_scope") or "").strip()
+    acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
+    failure_delta = "" if is_blinded else str(packet.get("failure_delta") or packet.get("last_failure") or "").strip()
+
+    if is_blinded and objective:
+        # Strip persuasive maker commentary so blinded breakers verify purely from spec, diff, and checks
+        objective_lines = []
+        for ln in objective.splitlines():
+            low_ln = ln.strip().lower()
+            if low_ln.startswith(("maker summary:", "builder claims:", "author rationale:", "why it works:")):
+                break
+            objective_lines.append(ln)
+        objective = "\n".join(objective_lines).strip()
+
+    # Context pointers from prior explorers in this scope (latest 10, chronological ASC), skipped for blinded review
+    context_ptrs: list[str] = []
+    if not is_blinded:
+        ctx_rows = list(
+            conn.execute(
+                "SELECT name, body, meta_json FROM artifacts "
+                "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT 10",
+                (scope_id,),
+            ).fetchall()
+        )
+        parent_scope_id = str(scope.get("parent_scope_id") or "").strip()
+        if parent_scope_id and len(ctx_rows) < 10:
+            need = 10 - len(ctx_rows)
+            ctx_rows.extend(
+                conn.execute(
+                    "SELECT name, body, meta_json FROM artifacts "
+                    "WHERE scope_id = ? AND type = 'context_pack' ORDER BY id DESC LIMIT ?",
+                    (parent_scope_id, need),
+                ).fetchall()
+            )
+        for r in reversed(ctx_rows):
+            rd = dict(r)
+            meta = _json_loads(rd.get("meta_json"), {})
+            paths = meta.get("paths") or meta.get("files") or ""
+            snippet = _clip(str(rd.get("body") or ""), 4000)
+            ptr = f"{rd.get('name', 'notes')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
+            context_ptrs.append(ptr)
+
+    is_non_code = str(
+        scope.get("domain_profile")
+        or packet.get("domain_profile")
+        or _json_loads(scope.get("loop_spec_json"), {}).get("domain_profile")
+        or ""
+    ).strip().lower() in ("research", "planning", "design", "writing", "ops")
+    ro_shell_line = (
+        "- Read-only assignment: do NOT write or modify files, redirect shell output, or launch background '&' commands.\n"
+        if not eff.can_write
+        else ""
+    )
+
+    worker_comm_tip = (
+        "- Prefer patch for targeted edits to existing files; post blockers via hive_post if anything stalls.\n"
+        if eff.can_write
+        else "- Post blockers via hive_post if anything stalls.\n"
+    )
+
+    is_child_lead = is_coordinator_role(profile.name) and bool(scope.get("parent_scope_id"))
+    if is_child_lead:
+        header = (
+            f"You are @{lane_key} ({profile.name}) coordinating this sub-swarm. "
+            "Report ONLY to your parent @coordinator (never to Primary or the user directly); "
+            "specialists collaborate with you on this sub-swarm's board."
+        )
+        impl_noun = "work files" if is_non_code else "application implementation files"
+        guidance = (
+            "How your sub-swarm works:\n"
+            "- Split domain work across focused specialists via hive_spawn(name, role, brief, paths, workstream) "
+            "with disjoint paths (or hive_task for structured sub-tasks) so two writers never edit the same file.\n"
+            "- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call "
+            "(one hive_spawn per tool call; avoid batching multiple entries inside a single tool_call).\n"
+            f"- Keep your focus on domain integration, contracts, and unblocking specialists — leave {impl_noun} to specialists.\n"
+            "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
+            "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
+            "- Have a separate verifier, breaker, or hive_review inspect completed work (PASS) before wrapping up; "
+            "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
+            "- Shut down any temporary background servers or browsers, retire finished specialists via hive_scope(action='retire', target='@name'), "
+            "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
+            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...)."
+        )
+    elif is_coordinator_role(profile.name):
+        header = (
+            f"You are @{lane_key} ({profile.name}) coordinating this team. "
+            "Primary handles vision and alignment with the user; specialists and helpers collaborate with you on the shared board."
+        )
+        impl_noun = "work files" if is_non_code else "application implementation files"
+        guidance = (
+            "How your team works:\n"
+            "- Split independent work across focused single-role specialists via hive_spawn(name, role, brief, paths, workstream) "
+            "with disjoint paths (or hive_task for dependencies) so two writers never edit the same file. Pass complete, self-contained briefs.\n"
+            "- Launch fast: keep any initial contract or spec concise (about 4 KB at most; delegate deep architecture to an "
+            "`architect` or `planner`) and start the whole first wave in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call "
+            "(one hive_spawn per tool call; avoid batching multiple entries inside a single tool_call).\n"
+            "- On large or multi-domain builds, delegate with Coordinator Helpers to keep context crisp: launch `planner` for specs/DAGs, "
+            "`secretary` for board/artifact digests, or nested domain `lead` sub-swarms via hive_scope(action='open', parent_scope_id=..., parent_step_id=...) -> hive_spawn(scope_id=child_id, role='lead', ...).\n"
+            f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to specialists.\n"
+            "- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach screenshots, logs, or diffs via attachments=[...].\n"
+            "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
+            "or submits finished work.\n"
+            "- Independent QA is required before closing writer deliverables: have a separate verifier/breaker/critic record PASS (or converge a hive_review), "
+            "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
+            "- Shut down any temporary background servers or browsers started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
+            "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
+            "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...)."
+        )
+    elif profile.can_judge:
+        target_hint = str(packet.get("verify_of_lane") or packet.get("target") or "").strip().lstrip("@")
+        target_part = f", target='@{target_hint}'" if target_hint else ""
+        header = f"You are @{lane_key} ({profile.name})."
+        blind_note = (
+            "- Blinded review: rely strictly on the specification, deliverables/diff, and live checks (run adversarial edge cases yourself without trusting peer summaries).\n"
+            if is_blinded
+            else "- Inspect the deliverables independently without editing owned work files and run relevant verification checks.\n"
+        )
+        scratch_line = (
+            ro_shell_line
+            if not eff.can_write
+            else f"- Use {scratch_dir} for any temporary scripts or screenshots, "
+        )
+        guidance = (
+            "How to finish:\n"
+            + blind_note
+            + scratch_line
+            + ("submit your findings via " if not eff.can_write else "and submit your findings via ")
+            + f"hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...], attachments=[...]).\n"
+            "- If you hit a blocker or need missing context, ask via hive_post(to='coordinator', decision=True, message=...).\n"
+            "- Ending your turn waits for updates until someone addresses you."
+        )
+    elif profile.name in ("briefer", "researcher", "librarian", "analyst", "synthesizer", "strategist", "planner"):
+        header = f"You are @{lane_key} ({profile.name})."
+        files_part = ", files=[...]" if eff.can_write else ""
+        guidance = (
+            "How to finish:\n"
+            + ("- Write findings or notes only inside your owned paths.\n" if eff.can_write else ro_shell_line)
+            + f"- Check hive_memory(action='query') first, record verified facts with hive_memory(action='put', key=..., value=...), and submit a concise summary{(' and modified file paths' if eff.can_write else '')} via hive_submit(outcome='done', summary=...{files_part}).\n"
+            + worker_comm_tip
+            + "- If you need a decision, ask via hive_post(to='coordinator', decision=True, message=...).\n"
+            "- Ending your turn pauses your session until needed."
+        )
+    else:
+        header = f"You are @{lane_key} ({profile.name})."
+        ev_part = ", evidence=[...]" if (acceptance_cmd or profile.requires_evidence_by_default) else ""
+        check_step = "run verification checks after your edits, " if (acceptance_cmd or profile.requires_evidence_by_default) else ""
+        temp_noun = "notes or assets" if is_non_code else "logs or test scripts"
+        guidance = (
+            "How to finish:\n"
+            + (
+                f"- Stay inside your owned paths (use {scratch_dir} for any temporary {temp_noun}), "
+                if eff.can_write
+                else ro_shell_line
+            )
+            + f"{check_step}and call hive_submit(outcome='done'|'fail'|'blocked', summary=..., files=[...]{ev_part}).\n"
+            + worker_comm_tip
+            + "- Read shared commands/contracts with hive_memory(action='query'), message teammates with hive_post(to='@name', message=...), or set decision=True if blocked.\n"
+            "- Ending your turn pauses your session until someone addresses you."
+        )
+
+    lines: list[str] = [header]
+    if workstream:
+        lines.append(f"Workstream: {workstream}")
+    if goal and goal != objective:
+        lines.append(f"Goal:\n{goal}")
+    if objective:
+        lines.append(f"Assignment:\n{objective}")
+    if constraints:
+        lines.append(f"Constraints:\n{constraints}")
+    if acceptance:
+        lines.append(f"Acceptance:\n{acceptance}")
+    if eff.can_write:
+        lines.append(f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}")
+    else:
+        if review_paths:
+            lines.append(f"Review scope (read-only): {', '.join(str(p) for p in review_paths[:16])}")
+        else:
+            lines.append("Write permissions: read-only (do not modify files)")
+    if scratch_dir:
+        lines.append(f"Scratch directory: {scratch_dir}")
+    if out_of_scope:
+        lines.append(f"Out of scope: {out_of_scope}")
+    if acceptance_cmd:
+        lines.append(f"Checks: {acceptance_cmd}")
+    if failure_delta:
+        lines.append(f"Prior feedback:\n{failure_delta}")
+    if context_ptrs:
+        lines.append("Shared notes:\n" + "\n".join(f"- {ptr}" for ptr in context_ptrs))
+    fact_lines = _compact_packet_facts(conn, scope_id, limit=12)
+    if fact_lines:
+        lines.append("Active hive_memory facts:\n" + "\n".join(fact_lines))
+    if not is_blinded and _runtime_cfg_flag(None, "playbooks_opt_in", False) and _playbooks is not None:
+        with contextlib.suppress(Exception):
+            res_pb = getattr(_playbooks, "resolve_playbooks_db_path", None)
+            bus_root_fn = getattr(_bus, "swarm_bus_root", None) or getattr(_bus, "bus_root", None)
+            b_root_val: Any = None
+            if callable(bus_root_fn):
+                try:
+                    b_root_val = bus_root_fn(cur_db_file) if cur_db_file else bus_root_fn()
+                except TypeError:
+                    b_root_val = bus_root_fn()
+            if callable(res_pb):
+                pb_db = str(res_pb(b_root_val))
+            elif b_root_val is not None:
+                pb_db = str(Path(b_root_val) / "playbooks.db")
+            elif callable(getattr(_playbooks, "default_playbooks_db_path", None)):
+                pb_db = str(_playbooks.default_playbooks_db_path())
+            else:
+                pb_db = ""
+            dom_pb = str(scope.get("domain_pack") or scope.get("domain_profile") or "general").strip()
+            sel_fn = getattr(_playbooks, "select_active_rules", None)
+            san_fn = getattr(_playbooks, "sanitize_playbook_guidance", None)
+            if pb_db and callable(sel_fn):
+                rules = list(sel_fn(pb_db, dom_pb, stack_tags=None, max_rules=3, max_tokens=120) or [])
+                pb_bullets: list[str] = []
+                for r_pb in rules[:3]:
+                    g_txt = str((r_pb.get("guidance") if isinstance(r_pb, dict) else r_pb) or "").strip()
+                    if callable(san_fn):
+                        san_res = san_fn(g_txt)
+                        if isinstance(san_res, tuple) and len(san_res) >= 2:
+                            g_txt = str(san_res[1] or "").strip() if bool(san_res[0]) else ""
+                        else:
+                            g_txt = str(san_res or "").strip()
+                    if g_txt:
+                        pb_bullets.append(f"- {g_txt[:150]}")
+                if pb_bullets:
+                    lines.append("Opt-in playbook tips:\n" + "\n".join(pb_bullets))
+    # v21.0.0 role-specific speed & ergonomics guidance
+    wt_pkt = str(packet.get("worktree_path") or "").strip()
+    if eff.can_write and wt_pkt:
+        lines.append("- Worktree writer: hive_submit auto-commits & enqueues your worktree branch cleanly (no manual git commit ceremony required).")
+    if profile.name in ("verifier", "critic", "auditor"):
+        lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")
+    if profile.name in ("auditor", "researcher"):
+        lines.append("- Read-only project tree: write reports/CSVs/scripts to your Scratch directory and publish via hive_artifact(action='publish', path=...) or hive_submit(attachments=[...]).")
+    if profile.name in ("synthesizer", "briefer", "documenter"):
+        lines.append("- Editing docs: Use patch (not write_file) on existing files unless read in full.")
+    tree_entries = _compact_workspace_tree(
+        scope, packet, allowed_paths, review_paths, is_blinded=is_blinded, limit=12, max_depth=2
+    )
+    if tree_entries:
+        lines.append("Workspace files:\n" + ", ".join(tree_entries))
+    lines.append(
+        "Tool hygiene: Use patch on existing files unless read in full, "
+        "and stop background processes with process_manage(action='kill')."
+    )
+    lines.append(guidance)
+    if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
+        lines.append(
+            "Coordinator scaling & lifecycle rules:\n"
+            "- Use 3-Tier QA (Tier 1 targeted author check -> hive_scope(action='integrate') -> Tier 2 single integrated verifier/critic gate), pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.\n"
+            "- On Wave 1, record host runtime paths (Python/Node/Playwright) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns creating venvs.\n"
+            "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
+            "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
+            "(@planner / @lead via parent_scope_id / @secretary) rather than serializing all rounds alone.\n"
+            "- Reuse warm teammates on follow-up rounds with hive_spawn(name='existing', role=..., brief=...) "
+            "instead of spawning throwaway clones.\n"
+            "- Retire finished teammates in one batch via hive_scope(action='retire', target='all_settled') (or targets=[...])."
+        )
+    elif profile.can_judge or profile.name in ("verifier", "critic", "breaker", "auditor"):
+        lines.append(
+            "Verification & inspection discipline:\n"
+            "- Cross-implementation & non-preset checks: test fresh user-constructed edge cases and cross-module parity directly instead of trusting preset fixtures alone.\n"
+            "- Whenever screenshot or image artifacts exist (type='screenshot' or image/*), inspect them with vision_analyze before judging; never submit a blind PASS without visual inspection."
+        )
+
+    text = "\n\n".join(lines)
+    return text if len(text) <= WORK_PACKET_MAX_CHARS else _clip(text, WORK_PACKET_MAX_CHARS)
+
+
+def _claim_prefix_for(pattern: str) -> str:
+    """Extract the concrete normalized path prefix before the first wildcard.
+
+    Returns '' when the pattern has no concrete prefix (e.g. '*.py', '**', '.').
+    """
+    raw = (pattern or "").strip()
+    if not raw:
+        return ""
+    cut = len(raw)
+    for ch in "*?[":
+        idx = raw.find(ch)
+        if idx != -1 and idx < cut:
+            cut = idx
+    prefix = raw[:cut]
+    if cut < len(raw):
+        # Trim partial filename segment before wildcard if slash exists, else no prefix
+        last_sep = max(prefix.rfind("/"), prefix.rfind("\\"))
+        if last_sep == -1:
+            return ""
+        prefix = prefix[:last_sep]
+    prefix = prefix.rstrip("/\\")
+    if not prefix or prefix in (".", ".."):
+        return ""
+    # Guard Windows bare drive letter like "C:"
+    if len(prefix) == 2 and prefix[1] == ":":
+        return ""
+    return _norm_path(prefix)
+
+
+def _release_holder_claims(conn: Any, scope_id: str, holder: str) -> int:
+    """Release all claims held by a session or step pre-holder via bus.claim_release_all."""
+    if not holder:
+        return 0
+    fn = getattr(_bus, "claim_release_all", None)
+    if callable(fn):
+        try:
+            return int(fn(conn, scope_id, holder))
+        except Exception as exc:
+            logger.debug("bus.claim_release_all fallback: %s", exc)
+    return int(
+        _db_write(
+            conn,
+            lambda: int(
+                conn.execute(
+                    "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+                    (scope_id, holder),
+                ).rowcount
+                or 0
+            ),
+        )
+        or 0
+    )
+
+
+def _prebind_member_claims(
+    conn: Any,
+    scope_id: str,
+    holder: str,
+    allowed_paths: list[str],
+    *,
+    caller_session: str = "",
+    owner_session: str = "",
+) -> tuple[list[str], list[str]]:
+    """Bind non-overlapping path prefixes; atomically transfer caller/owner pre-held claims."""
+    concrete = list(dict.fromkeys(p for p in (_claim_prefix_for(str(x)) for x in allowed_paths) if p))
+    if not concrete:
+        return [], []
+    transfer_holders = {str(x).strip() for x in (caller_session, owner_session) if str(x or "").strip()} - {str(holder or "").strip()}
+    if not transfer_holders and conn is not None:
+        with contextlib.suppress(Exception):
+            sc = _bus.scope_get(conn, scope_id) or {}
+            sc_own = str(sc.get("owner_session") or "").strip()
+            if sc_own and sc_own != str(holder or "").strip():
+                transfer_holders.add(sc_own)
+
+    conflicts = _bus.claim_conflicts_prefix(conn, scope_id, holder, concrete)
+    bound: list[str] = []
+    if conflicts:
+        real_conflicts = [c for c in conflicts if str(c.get("holder_session") or "") not in transfer_holders]
+        if real_conflicts:
+            notes = [f"{c.get('item')} (held by {c.get('holder_session')})" for c in real_conflicts[:4]]
+            return [], notes
+        by_src: dict[str, list[str]] = {}
+        for c in conflicts:
+            src_h = str(c.get("holder_session") or "").strip()
+            c_item = str(c.get("item") or "").strip()
+            if src_h and c_item:
+                by_src.setdefault(src_h, []).append(c_item)
+        xfer_fn = getattr(_bus, "claim_transfer", None)
+        for src_h, items in by_src.items():
+            uniq_items = list(dict.fromkeys(items))
+            transferred_ok = False
+            if callable(xfer_fn):
+                with contextlib.suppress(Exception):
+                    xres = xfer_fn(conn, scope_id, src_h, holder, paths=uniq_items)
+                    if isinstance(xres, dict):
+                        transferred_ok = bool(xres.get("ok"))
+                        for t_rec in xres.get("transferred") or []:
+                            t_it = str((t_rec.get("item") if isinstance(t_rec, dict) else t_rec) or "")
+                            if t_it:
+                                bound.append(t_it)
+                    elif isinstance(xres, int) and xres > 0:
+                        transferred_ok = True
+                        bound.extend(uniq_items)
+            if not transferred_ok:
+                now_ts = time.time()
+                def _xfer_sql(_src: str = src_h, _items: list[str] = uniq_items) -> None:
+                    for it in _items:
+                        conn.execute(
+                            "UPDATE claims SET holder_session = ?, heartbeat_ts = ?, ts = ? "
+                            "WHERE scope_id = ? AND holder_session = ? AND item = ?",
+                            (holder, now_ts, now_ts, scope_id, _src, it),
+                        )
+                with contextlib.suppress(Exception):
+                    _db_write(conn, _xfer_sql)
+                    bound.extend(uniq_items)
+        rem_conflicts = _bus.claim_conflicts_prefix(conn, scope_id, holder, concrete)
+        if rem_conflicts:
+            notes = [f"{c.get('item')} (held by {c.get('holder_session')})" for c in rem_conflicts[:4]]
+            return bound, notes
+
+    for item in concrete:
+        res = _bus.claim_upsert(conn, scope_id, item, holder, ttl=600)
+        if res.get("ok", True):
+            if item not in bound:
+                bound.append(item)
+        else:
+            notes = [f"{item} (held by {res.get('held_by') or res.get('holder_session')})"]
+            return bound, notes
+    return bound, []
+
+
+def _release_prebound_claims(conn: Any, scope_id: str, pre_holder: str, bound_claims: list[str]) -> int:
+    """Release temporary step:<id> claims if a launch failed before child_session bound."""
+    if not bound_claims or not pre_holder.startswith("step:"):
+        return 0
+    return _release_holder_claims(conn, scope_id, pre_holder)

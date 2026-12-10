@@ -1,0 +1,849 @@
+// ── the band (collapsed composer strip) ────────────────────────────────────
+
+function Band({ t, data, telemetry, expanded, onToggle, offline }) {
+  const counts = data.tree_counts || data.counts || {}
+  const active = Number(counts.active) || 0
+  const total = Number(counts.members) || 0
+  const unread = Number((data.viewer || {}).unread) || 0
+  const swarmInfo = data.root_swarm || data.swarm || {}
+  const short = swarmInfo.short || ''
+  const closed = Boolean((data.status || {}).closed)
+  const scopeCancelled = isSwarmCancelled(data)
+  const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
+  const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
+  const totals = (telemetry || {}).totals || {}
+  const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
+  const callsVal = Number(totals.tool_calls || totals.calls) || 0
+  const tokVal = Number(totals.proc) || 0
+  const cachePct = Math.round((Number(totals.cacheHitRate) || 0) * 100)
+  const unreadOrigin = useZeroOrigin(unread)
+  const awaitOrigin = useZeroOrigin(awaiting)
+  const bandKey = swarmInfo.scope_id || short || 'room'
+  const showTele = !closed && (headSeq > 0 || callsVal > 0 || tokVal > 0 || cachePct > 0)
+
+  return jsxs('button', {
+    type: 'button',
+    className: 'hsw-band',
+    'aria-expanded': expanded,
+    'aria-controls': `hsw-panel-${short}`,
+    'aria-label': t('band.label', short, active, total),
+    onClick: onToggle,
+    'data-state': expanded ? 'open' : 'closed',
+    children: [
+      jsx(
+        StatusDot,
+        {
+          tone: closed ? (scopeCancelled ? 'warn' : 'muted') : needsYou ? 'warn' : active > 0 ? 'good' : 'muted',
+          className: 'hsw-band-dot',
+          'aria-hidden': 'true'
+        },
+        'dot'
+      ),
+      jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'title'),
+      jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
+      closed
+        ? jsx(
+            'span',
+            {
+              className: cn('hsw-band-count', scopeCancelled && 'is-cancelled'),
+              children: scopeCancelled ? t('band.cancelled') : t('band.closed')
+            },
+            'count'
+          )
+        : jsx(
+            DualAbsorbMetric,
+            {
+              primary: active,
+              secondary: total,
+              format: (a, b) => {
+                const ra = Math.round(a)
+                const rb = Math.round(b)
+                return ra > 0 ? t('band.active', ra, rb) : t('band.idle', rb)
+              },
+              tone: 'muted',
+              primaryGainTone: 'activated',
+              primaryDropTone: 'standby',
+              secondaryGainTone: 'activated',
+              secondaryDropTone: 'retiring',
+              bidirectional: true,
+              animate: !expanded,
+              placement: 'above',
+              metricKey: `band:${bandKey}:counts`,
+              className: 'hsw-band-count'
+            },
+            'count'
+          ),
+      showTele
+        ? jsxs(
+            'span',
+            {
+              className: 'hsw-band-tele',
+              children: [
+                tokVal > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: tokVal,
+                        format: v => t('panel.tokensCompact', num(Math.round(v))),
+                        deltaFormat: d => num(Math.round(d)),
+                        tone: 'neutral',
+                        gainTone: 'tokens',
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:tok`,
+                        title: t('foot.tokensTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-tok'
+                      },
+                      'btok'
+                    )
+                  : null,
+                callsVal > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: callsVal,
+                        format: v => t('panel.callsCompact', num(Math.round(v))),
+                        deltaFormat: d => num(Math.round(d)),
+                        tone: 'neutral',
+                        gainTone: 'tools',
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:calls`,
+                        title: t('panel.callsTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-calls'
+                      },
+                      'bcalls'
+                    )
+                  : null,
+                headSeq > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: headSeq,
+                        format: v => `#${Math.round(v)}`,
+                        deltaFormat: d => String(Math.round(d)),
+                        tone: 'neutral',
+                        gainTone: 'posts',
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:seq`,
+                        title: t('foot.postsTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-posts'
+                      },
+                      'bseq'
+                    )
+                  : null,
+                cachePct > 0
+                  ? jsx(
+                      AbsorbMetric,
+                      {
+                        rawValue: cachePct,
+                        format: v => `${Math.round(v)}%`,
+                        deltaFormat: d => `${Math.round(d)}%`,
+                        tone: 'neutral',
+                        gainTone: 'good',
+                        dropTone: 'warn',
+                        bidirectional: true,
+                        animate: !expanded,
+                        placement: 'above',
+                        metricKey: `band:${bandKey}:cache`,
+                        title: t('foot.cacheTitle'),
+                        className: 'hsw-mono hsw-band-m hsw-band-m-cache'
+                      },
+                      'bcache'
+                    )
+                  : null
+              ]
+            },
+            'tele'
+          )
+        : null,
+      needsYou
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-pill hsw-pill-wait',
+              title: t('overview.needsYou'),
+              children: `? ${t('overview.needsYouBadge')}`
+            },
+            'needs'
+          )
+        : null,
+      unread > 0
+        ? jsx(
+            AbsorbMetric,
+            {
+              rawValue: unread,
+              format: v => String(Math.round(v)),
+              deltaFormat: d => String(Math.round(d)),
+              tone: 'info',
+              gainTone: 'posts',
+              animate: !expanded,
+              placement: 'above',
+              animateFrom: unreadOrigin,
+              metricKey: `band:${bandKey}:unread`,
+              title: t('band.unread', unread),
+              className: 'hsw-pill'
+            },
+            'unread'
+          )
+        : null,
+      !needsYou && awaiting > 0
+        ? jsx(
+            AbsorbMetric,
+            {
+              rawValue: awaiting,
+              format: v => `⏳ ${Math.round(v)}`,
+              deltaFormat: d => String(Math.round(d)),
+              tone: 'warn',
+              gainTone: 'attention',
+              animate: !expanded,
+              placement: 'above',
+              animateFrom: awaitOrigin,
+              metricKey: `band:${bandKey}:await`,
+              title: t('await', awaiting),
+              className: 'hsw-pill hsw-pill-wait'
+            },
+            'await'
+          )
+        : null,
+      offline ? jsx('span', { className: 'hsw-band-offline', children: t('band.offline') }, 'offline') : null,
+      jsx('span', { className: 'hsw-band-caret', 'aria-hidden': 'true', children: expanded ? '⌄' : '⌃' }, 'caret')
+    ]
+  })
+}
+
+// ── panel chrome & scope selector ──────────────────────────────────────────
+
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null }) {
+  const counts = data.counts || {}
+  const headerCounts = data.tree_counts || counts
+  const closed = Boolean((data.status || {}).closed)
+  const scopeCancelled = isSwarmCancelled(data)
+  const overview = data.overview || {}
+  const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? overview.needs_you)
+  const swarmInfo = data.root_swarm || data.swarm || {}
+  const activeScope = data.active_scope || {}
+  const goalTitle = overview.goal_title || splitGoalFallback(overview.goal).title
+  const panelHeading = goalTitle || `${t('panel.title')} ${swarmInfo.short || ''}`.trim()
+  const activeMembers = Number(headerCounts.active) || 0
+  const fxMode = useFxMode()
+  const isLite = fxMode === 'lite'
+
+  const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
+  const membersCnt = Number(counts.members) || (data.members || []).length || 0
+  const filesCnt = useMemo(() => {
+    const f = data.files
+    if (f && Number.isFinite(Number((f.counts || {}).all))) return Number(f.counts.all)
+    if (f && Array.isArray(f.items)) return f.items.length
+    if (f && Array.isArray(f.all)) return f.all.length
+    return normalizeFilesData(data).all.length
+  }, [data])
+  const boardOrigin = useZeroOrigin(boardCnt)
+  const membersOrigin = useZeroOrigin(membersCnt)
+  const filesOrigin = useZeroOrigin(filesCnt)
+
+  const tabCount = name => {
+    if (name === 'board') return boardCnt
+    if (name === 'members') return membersCnt
+    if (name === 'files') return filesCnt
+    return 0
+  }
+
+  return jsxs('header', {
+    className: 'hsw-head-wrap',
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-head',
+          children: [
+            jsx('span', { className: 'hsw-head-title', title: overview.goal || panelHeading, children: panelHeading }, 'title'),
+            activeScope.scope_id && activeScope.scope_id !== 'all' && activeScope.label
+              ? jsx('span', { className: 'hsw-head-scope', children: activeScope.label }, 'scope')
+              : null,
+            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+            jsxs(
+              'span',
+              {
+                className: cn(
+                  'hsw-live-badge',
+                  closed ? (scopeCancelled ? 'is-cancelled' : 'is-closed') : activeMembers > 0 ? 'is-live' : 'is-idle'
+                ),
+                children: [
+                  jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
+                  jsx(
+                    'span',
+                    {
+                      className: 'hsw-live-label',
+                      children: closed ? (scopeCancelled ? t('band.cancelled') : t('band.closed')) : t('panel.live')
+                    },
+                    'lbl'
+                  )
+                ]
+              },
+              'live'
+            ),
+            onOpenPalette
+              ? jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-head-btn hsw-head-tool-btn',
+                    onClick: onOpenPalette,
+                    title: t('panel.paletteHint'),
+                    'aria-label': t('panel.paletteHint'),
+                    children: [
+                      jsx('span', { className: 'hsw-head-tool-lbl', children: t('panel.paletteBtn') }, 'lbl'),
+                      jsx('kbd', { className: 'hsw-kbd', children: '⌘K' }, 'kbd')
+                    ]
+                  },
+                  'palette'
+                )
+              : null,
+            onExportBundle
+              ? jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-head-btn hsw-head-tool-btn hsw-export-btn',
+                    onClick: onExportBundle,
+                    title: t('panel.exportHint'),
+                    'aria-label': t('panel.exportHint'),
+                    children: t('panel.exportBtn')
+                  },
+                  'export'
+                )
+              : null,
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-fx-btn', !isLite && 'is-on'),
+                onClick: () => setFxMode(isLite ? 'full' : 'lite'),
+                'aria-pressed': !isLite,
+                title: t('panel.fxTitle'),
+                'aria-label': t('panel.fxTitle'),
+                children: t(isLite ? 'panel.fxLite' : 'panel.fxFull')
+              },
+              'fx'
+            ),
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-icon-btn',
+                onClick: onClose,
+                'aria-label': t('panel.close'),
+                title: t('panel.close'),
+                children: '✕'
+              },
+              'close'
+            )
+          ]
+        },
+        'top'
+      ),
+      jsx(
+        'div',
+        {
+          className: 'hsw-tabs',
+          role: 'tablist',
+          'aria-label': t('panel.tabs'),
+          children: TABS.map(name => {
+            const cnt = tabCount(name)
+            const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
+            const dpVocab = (data && data.domain_pack && data.domain_pack.ui_vocabulary && typeof data.domain_pack.ui_vocabulary === 'object') ? data.domain_pack.ui_vocabulary : null
+            const tabLabel = (dpVocab && typeof dpVocab[name] === 'string' && dpVocab[name].trim()) ? dpVocab[name].trim() : t(`tab.${name}`)
+            return jsx(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                'aria-selected': tab === name,
+                className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
+                onClick: () => onTab(name),
+                children: [
+                  jsx('span', { children: tabLabel }, 'lbl'),
+                  name === 'overview' && needsYou
+                    ? jsx('span', { className: 'hsw-tab-alert', children: '!' }, 'alert')
+                    : cnt > 0
+                      ? jsx(
+                          AbsorbMetric,
+                          {
+                            rawValue: cnt,
+                            format: v => num(Math.round(v)),
+                            deltaFormat: d => num(Math.round(d)),
+                            tone: 'muted',
+                            gainTone: name === 'members' ? 'activated' : name === 'board' ? 'posts' : 'info',
+                            placement: 'above',
+                            animateFrom: origin,
+                            metricKey: scopeMetricKey(data, `tab-${name}`),
+                            className: 'hsw-tab-n'
+                          },
+                          'cnt'
+                        )
+                      : null
+                ]
+              },
+              name
+            )
+          })
+        },
+        'tabs'
+      )
+    ]
+  })
+})
+
+function Breadcrumbs({ t, data, onSelectScope }) {
+  const activeScope = data.active_scope || {}
+  const tree = data.scopes_tree || []
+  if (tree.length <= 1) return null
+
+  const treeCounts = data.tree_counts || data.counts || {}
+  const isAll = activeScope.scope_id === 'all'
+  const allTotal = Number(treeCounts.members ?? tree.reduce((acc, s) => acc + (Number(s.member_count) || 0), 0)) || 0
+
+  return jsxs('nav', {
+    className: 'hsw-breadcrumbs',
+    'aria-label': t('scope.breadcrumbs'),
+    children: [
+      jsxs(
+        'button',
+        {
+          type: 'button',
+          className: cn('hsw-crumb', isAll && 'is-active'),
+          'aria-current': isAll ? 'page' : undefined,
+          onClick: () => onSelectScope('all'),
+          children: [
+            jsx('span', { className: 'hsw-crumb-lbl', children: t('scope.all') }, 'lbl'),
+            jsx(
+              AbsorbMetric,
+              {
+                rawValue: allTotal,
+                format: v => `(${Math.round(v)})`,
+                deltaFormat: d => Math.round(d),
+                tone: 'muted',
+                gainTone: 'activated',
+                dropTone: 'retiring',
+                bidirectional: true,
+                placement: 'compact',
+                metricKey: `${((data.root_swarm || data.swarm || {}).scope_id || 'room')}:crumb-all`,
+                className: 'hsw-crumb-count'
+              },
+              'cnt'
+            )
+          ]
+        },
+        'all-btn'
+      ),
+      jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '|' }, 'sep-all'),
+      ...tree.map((s, idx) => {
+        const isCurrent = activeScope.scope_id === s.scope_id
+        const showIter = Number(s.max_attempts) > 1 || Number(s.attempt) > 1 || Number(s.depth) > 0
+        const sActive = Number(s.active_count) || 0
+        const sTotal = Number(s.member_count) || 0
+        return jsxs(
+          'span',
+          {
+            className: 'hsw-crumb-group',
+            children: [
+              idx > 0 ? jsx('span', { className: 'hsw-crumb-sep', 'aria-hidden': 'true', children: '▸' }, 'sep') : null,
+              jsxs(
+                'button',
+                {
+                  type: 'button',
+                  className: cn('hsw-crumb', isCurrent && 'is-active'),
+                  'aria-current': isCurrent ? 'page' : undefined,
+                  onClick: () => onSelectScope(s.scope_id),
+                  children: [
+                    jsx('span', { className: 'hsw-crumb-lbl', children: s.label || s.scope_id }, 'lbl'),
+                    jsx(
+                      DualAbsorbMetric,
+                      {
+                        primary: sActive,
+                        secondary: sTotal,
+                        format: (a, b) => (Math.round(a) > 0 ? `(${Math.round(a)}/${Math.round(b)})` : `(${Math.round(b)})`),
+                        tone: 'muted',
+                        primaryGainTone: 'activated',
+                        primaryDropTone: 'standby',
+                        secondaryGainTone: 'activated',
+                        secondaryDropTone: 'retiring',
+                        bidirectional: true,
+                        placement: 'compact',
+                        metricKey: `crumb:${s.scope_id}`,
+                        className: 'hsw-crumb-count'
+                      },
+                      'cnt'
+                    ),
+                    showIter
+                      ? jsx(
+                          'span',
+                          {
+                            className: 'hsw-crumb-iter',
+                            children: t('scope.tryCount', Number(s.attempt) || 1, Number(s.max_attempts) || 1)
+                          },
+                          'iter'
+                        )
+                      : null
+                  ]
+                },
+                'btn'
+              )
+            ]
+          },
+          s.scope_id
+        )
+      })
+    ]
+  })
+}
+
+const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 }) {
+  const status = data.status || {}
+  const totals = (telemetry || {}).totals || {}
+  const counts = data.tree_counts || data.counts || {}
+  const activeAgents = Number(counts.active) || 0
+  const totalAgents = Number(counts.members) || 0
+  const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
+  const callsVal = Number(totals.tool_calls || totals.calls) || 0
+  const tokVal = Number(totals.proc) || 0
+  const costVal = Number(totals.cost_usd ?? totals.cost) || 0
+  const hasCost = Boolean(money(costVal))
+  const costZeroOrigin = useZeroOrigin(quantizeCents(costVal))
+  const cachePct = Math.round((Number(totals.cacheHitRate) || 0) * 100)
+  const scopeCancelled = isSwarmCancelled(data)
+  const rawRunSt = String(status.run_status || 'empty').toLowerCase()
+  const runSt =
+    scopeCancelled && ['closed', 'done', 'idle', 'empty', ''].includes(rawRunSt)
+      ? 'cancelled'
+      : !status.closed && (rawRunSt === 'closed' || (Boolean(status.reopened) && rawRunSt === 'done'))
+        ? activeAgents > 0
+          ? 'running'
+          : 'idle'
+        : status.run_status || 'empty'
+
+  return jsxs('footer', {
+    className: 'hsw-foot',
+    children: [
+      jsx(
+        DualAbsorbMetric,
+        {
+          primary: activeAgents,
+          secondary: totalAgents,
+          format: (a, b) => t('panel.counts', Math.round(a), Math.round(b)),
+          tone: 'neutral',
+          primaryGainTone: 'activated',
+          primaryDropTone: 'standby',
+          secondaryGainTone: 'activated',
+          secondaryDropTone: 'retiring',
+          bidirectional: true,
+          placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-counts'),
+          title: t('panel.countsTitle')
+        },
+        'counts'
+      ),
+      jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-seq'),
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: headSeq,
+          tone: 'neutral',
+          gainTone: 'posts',
+          format: v => t('foot.posts', Math.round(v)),
+          deltaFormat: d => num(Math.round(d)),
+          placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-posts'),
+          title: t('foot.postsTitle'),
+          className: !headSeq ? 'is-zero' : ''
+        },
+        'posts'
+      ),
+      jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-calls'),
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: callsVal,
+          tone: 'neutral',
+          gainTone: 'tools',
+          format: v => t('panel.calls', num(Math.round(v))),
+          deltaFormat: d => num(Math.round(d)),
+          placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-calls'),
+          title: t('panel.callsTitle'),
+          className: !callsVal ? 'is-zero' : ''
+        },
+        'calls'
+      ),
+      jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-tok'),
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: tokVal,
+          tone: 'neutral',
+          gainTone: 'tokens',
+          format: v => t('foot.tokens', num(Math.round(v))),
+          deltaFormat: d => num(Math.round(d)),
+          placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-tok'),
+          title: t('foot.tokensTitle'),
+          className: !tokVal ? 'is-zero' : ''
+        },
+        'tok'
+      ),
+      hasCost ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: '·' }, 'sep-cost') : null,
+      hasCost
+        ? jsx(
+            AbsorbMetric,
+            {
+              rawValue: costVal,
+              quantize: quantizeCents,
+              tone: 'warn',
+              gainTone: 'tokens',
+              format: c => money(c / 100) || '$0.00',
+              deltaFormat: c => (c >= 1 ? `$${(c / 100).toFixed(2)}` : ''),
+              animateFrom: costZeroOrigin,
+              placement: 'above',
+              metricKey: scopeMetricKey(data, 'foot-cost'),
+              title: t('foot.costTitle')
+            },
+            'cost'
+          )
+        : null,
+      jsx(
+        AbsorbMetric,
+        {
+          rawValue: cachePct,
+          tone: 'neutral',
+          gainTone: 'good',
+          dropTone: 'warn',
+          bidirectional: true,
+          format: v => t('foot.cache', Math.round(v)),
+          deltaFormat: d => `${Math.round(d)}%`,
+          placement: 'above',
+          metricKey: scopeMetricKey(data, 'foot-cache'),
+          title: t('foot.cacheTitle'),
+          className: cn('hsw-foot-right hsw-foot-cache', !cachePct && 'is-zero')
+        },
+        'cache'
+      ),
+      jsx(
+        StatusPulse,
+        {
+          runSt,
+          label: statusLabel(t, runSt),
+          title: t('foot.statusTitle')
+        },
+        'status'
+      ),
+      now > 0
+        ? jsxs(
+            'span',
+            {
+              className: 'hsw-foot-now-wrap',
+              children: [
+                jsx('span', { className: 'hsw-sep hsw-foot-sep-now', 'aria-hidden': 'true', children: ' · ' }, 'sep-now'),
+                jsx('span', { className: 'hsw-foot-updated', children: t('foot.updated', now) }, 'updated')
+              ]
+            },
+            'now'
+          )
+        : jsx(FootUpdated, { t, lastSyncMs }, 'now')
+    ]
+  })
+})
+
+// ── overview ──────────────────────────────────────────────────────────────
+
+function deriveWorkstreamsFallback(data) {
+  const overview = data.overview || {}
+  if (Array.isArray(overview.workstreams) && overview.workstreams.length) {
+    return overview.workstreams
+  }
+  const threads = overview.threads || []
+  if (threads.length && threads.length <= 6) {
+    return threads.map(th => ({
+      id: String(th.id || th.title),
+      title: String(th.title || th.id || ''),
+      description: th.owner ? `@${th.owner}` : '',
+      state: th.state || 'queued',
+      done: Number(th.done) || (th.state === 'done' ? 1 : 0),
+      total: Number(th.total) || 1,
+      scope_id: th.scope_id || '',
+      is_child_scope: Boolean(th.scope_id && th.scope_id !== (data.root_swarm || {}).id && th.total != null),
+      step_ids: []
+    }))
+  }
+  const steps = data.steps || []
+  if (!steps.length) return []
+  const done = steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
+  const cancelled = steps.filter(s => isCancelledState(s.status || s.state)).length
+  const blocked = steps.some(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase()))
+  const active = steps.some(s => isWorkingState(s.status || s.state))
+  const allStopped = !active && !blocked && cancelled > 0 && done + cancelled >= steps.length
+  return [
+    {
+      id: 'all-work',
+      title: 'Swarm workstream',
+      description:
+        cancelled > 0
+          ? `${done} of ${steps.length} done · ${cancelled} stopped`
+          : `${done} of ${steps.length} steps completed`,
+      state: active ? 'active' : blocked ? 'blocked' : allStopped ? 'cancelled' : done === steps.length ? 'done' : 'queued',
+      has_issues: blocked,
+      issue_count: blocked ? steps.filter(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase())).length : 0,
+      done,
+      cancelled,
+      total: steps.length,
+      scope_id: (data.active_scope || {}).scope_id || '',
+      is_child_scope: false,
+      step_ids: steps.map(s => s.id)
+    }
+  ]
+}
+
+function progressTone(state, done, total, cancelled = 0) {
+  const s = String(state || '').toLowerCase()
+  if (s === 'active' || s === 'working') return 'active'
+  if (s === 'review') return 'review'
+  if (s === 'blocked' || s === 'failed' || s === 'error') return 'bad'
+  if (isCancelledState(s)) return 'cancelled'
+  if (s === 'done' || (total > 0 && done >= total && cancelled <= 0)) return 'good'
+  if (s === 'waiting_escalation') return 'warn'
+  return 'muted'
+}
+
+function resolveWorkstreamDisplay(ws, done = 0, total = 0, cancelled = 0) {
+  const rawMembers = Array.isArray(ws && ws.members) ? ws.members : []
+  const workingMember = rawMembers.some(mm => !isRetiredMember(mm) && isWorkingState(mm.display_state || mm.state))
+  const rawState = String((ws && ws.state) || '').toLowerCase()
+  const effCancelled = Math.max(Number(cancelled) || 0, Number(ws && (ws.cancelled ?? ws.skipped)) || 0)
+  const isWorking = workingMember || rawState === 'active' || rawState === 'working'
+  const isCancelled =
+    !isWorking &&
+    (isCancelledState(rawState) ||
+      (effCancelled > 0 && done < total && rawState !== 'blocked' && rawState !== 'failed' && rawState !== 'error' && rawState !== 'review'))
+  const state = isWorking ? 'active' : isCancelled ? 'cancelled' : rawState || 'queued'
+  const rawIssues = Number(ws && ws.issue_count) || 0
+  const memberErr = rawMembers.some(mm => {
+    const ms = String((mm && (mm.display_state || mm.state)) || '').toLowerCase()
+    return ms === 'blocked' || ms === 'failed' || ms === 'error'
+  })
+  const staleIssue = rawState === 'blocked' || rawState === 'failed' || rawState === 'error'
+  const hasIssues = Boolean((ws && ws.has_issues) || rawIssues > 0 || (isWorking && (staleIssue || memberErr)))
+  const issueCount = rawIssues || (hasIssues ? 1 : 0)
+  return {
+    state,
+    isWorking,
+    isCancelled,
+    hasIssues,
+    issueCount,
+    pTone: progressTone(state, done, total, effCancelled)
+  }
+}
+
+function buildWorkstreamFilterIndex(data) {
+  const list = deriveWorkstreamsFallback(data)
+  const byId = new Map()
+  const allMembers = (data && data.members) || []
+  const byWsItem = list.map(ws => {
+    const id = String(ws.id)
+    const sessions = new Set()
+    for (const s of ws.member_sessions || []) if (s) sessions.add(String(s))
+    for (const mm of ws.members || []) if (mm && mm.session) sessions.add(String(mm.session))
+    for (const m of allMembers) {
+      if (!m || !m.session) continue
+      const mWs = m.workstream_id ? String(m.workstream_id) : ''
+      const mList = Array.isArray(m.workstream_ids) ? m.workstream_ids.map(String) : []
+      if (mWs === id || mList.includes(id) || (ws.is_child_scope && ws.scope_id && m.scope_id === ws.scope_id)) {
+        sessions.add(String(m.session))
+      }
+    }
+    const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
+    const done = Number(ws.done_only ?? ws.done) || 0
+    const rawTotal = Number(ws.total) || 0
+    const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
+    const entry = {
+      id,
+      title: String(ws.title || id),
+      scope_id: ws.scope_id || '',
+      is_child_scope: Boolean(ws.is_child_scope),
+      sessions,
+      disp: resolveWorkstreamDisplay(ws, done, total, wsCancelled)
+    }
+    byId.set(id, entry)
+    return entry
+  })
+  return { list: byWsItem, byId }
+}
+
+function matchesWorkstreamFilter(item, filterId, memberBySession, wsIndex, { isBoard = false } = {}) {
+  if (!filterId || filterId === 'all' || !item) return true
+  if (item.workstream_id && String(item.workstream_id) === filterId) return true
+  if (Array.isArray(item.workstream_ids) && item.workstream_ids.some(x => String(x) === filterId)) return true
+  const ws = wsIndex && wsIndex.byId ? wsIndex.byId.get(filterId) : null
+  if (!ws) return true
+  if (!isBoard) {
+    if (item.session && ws.sessions.has(String(item.session))) return true
+    if (ws.is_child_scope && ws.scope_id && item.scope_id === ws.scope_id) return true
+    return false
+  }
+  const ss = item.sender_session ? String(item.sender_session) : ''
+  const ts = item.to_session ? String(item.to_session) : ''
+  if (ss && ws.sessions.has(ss)) return true
+  if (ts && ws.sessions.has(ts)) return true
+  if (ws.is_child_scope && ws.scope_id && item.scope_id === ws.scope_id) return true
+  if (memberBySession) {
+    const sm = ss ? memberBySession.get(ss) : null
+    const tm = ts ? memberBySession.get(ts) : null
+    if (sm && matchesWorkstreamFilter(sm, filterId, null, wsIndex)) return true
+    if (tm && matchesWorkstreamFilter(tm, filterId, null, wsIndex)) return true
+  }
+  return false
+}
+
+const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, value, onChange }) {
+  if (!wsIndex || !Array.isArray(wsIndex.list) || !wsIndex.list.length || typeof onChange !== 'function') return null
+  const activeId = value && wsIndex.byId.has(value) ? value : 'all'
+  return jsxs('div', {
+    className: 'hsw-ws-filter-bar',
+    role: 'group',
+    'aria-label': t('overview.threads'),
+    children: [
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: cn('hsw-filter-pill hsw-ws-filter-pill', activeId === 'all' && 'is-on'),
+          'aria-pressed': activeId === 'all',
+          'data-ws-filter': 'all',
+          onClick: () => onChange('all'),
+          children: t('feed.all')
+        },
+        'all'
+      ),
+      ...wsIndex.list.map(ws => {
+        const isOn = activeId === ws.id
+        return jsxs(
+          'button',
+          {
+            type: 'button',
+            className: cn('hsw-filter-pill hsw-ws-filter-pill', isOn && 'is-on'),
+            'aria-pressed': isOn,
+            'data-ws-filter': ws.id,
+            title: ws.title,
+            onClick: () => onChange(isOn ? 'all' : ws.id),
+            children: [
+              jsx(StateDot, { state: ws.disp.state }, 'dot'),
+              jsx('span', { className: 'hsw-ws-filter-txt', children: ws.title }, 'txt')
+            ]
+          },
+          ws.id
+        )
+      })
+    ]
+  })
+})
+

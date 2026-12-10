@@ -33,12 +33,12 @@ _ATTACHMENTS_PROP = {
 }
 
 _STRUCTURED_VERDICT_PROPS = {
-    "verdict_data": {"type": "object", "description": "Structured verdict ({target, status, falsifier, gaps})."},
-    "checks": {"type": "array", "items": {"type": "object"}, "description": "Check runs [{cmd, exit_code, output_summary}]."},
+    "verdict_data": {"type": "object", "description": "Verdict ({target, status, falsifier, gaps})."},
+    "checks": {"type": "array", "items": {"type": "object"}, "description": "Checks [{cmd, exit_code, output_summary}]."},
     "artifacts_produced": {"type": "array", "items": {"type": "string"}, "description": "Produced artifact refs."},
-    "structured_output": {"type": "object", "description": "Output matching contract_schema."},
-    "contract_schema": {"type": "object", "description": "Optional output contract schema."},
-    "required_fields": {"type": "array", "items": {"type": "string"}, "description": "Required output fields."},
+    "structured_output": {"type": "object", "description": "Output for contract_schema."},
+    "contract_schema": {"type": "object", "description": "Output contract schema."},
+    "required_fields": {"type": "array", "items": {"type": "string"}, "description": "Required fields."},
 }
 
 
@@ -51,15 +51,16 @@ HIVE_SUBMIT = {
             "outcome": {
                 "type": "string",
                 "enum": ["done", "pass", "fail", "blocked", "needs_info"],
-                "description": "Builders: done/blocked; reviewers: pass/fail/needs_info.",
+                "description": "Builders: done/blocked; judges: pass/fail/needs_info.",
             },
+            "step_id": {"type": "integer", "minimum": 1},
             "summary": {"type": "string", "description": "Results or blocker."},
-            "target": {"type": "string", "description": "Reviewers: target @name(s)."},
+            "target": {"type": "string", "description": "Judges: target @name(s)."},
             "targets": {"type": "array", "items": {"type": "string"}},
             "files": {"type": "array", "items": {"type": "string"}, "description": "Modified paths."},
             "evidence": {"type": "array", "items": {"type": "string"}, "description": "Check commands and results."},
             "attachments": _ATTACHMENTS_PROP,
-            "claims": {"type": "array", "items": {"type": "object"}, "description": "Cited claims [{text, source}]."},
+            "claims": {"type": "array", "items": {"type": "object"}, "description": "Claims [{text, source}]."},
             **_STRUCTURED_VERDICT_PROPS,
         },
         "required": [],
@@ -69,14 +70,15 @@ HIVE_SUBMIT = {
 HIVE_POST = {
     "name": "hive_post",
     "description": (
-        "Post a message, question, decision, or attachment (@name wakes teammate; @all broadcasts). "
+        "Post a message, question, decision, or attachment (@name wakes teammate; @parent reaches parent coordinator; @all broadcasts). "
         "Use hive_submit for final task completion."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "to": {"type": "string", "description": "Recipient ('@api', 'coordinator', 'all', or 'human')."},
+            "to": {"type": "string", "description": "Recipient ('@api', 'coordinator', '@parent', 'all', or 'human')."},
             "message": {"type": "string"},
+            "kind": {"type": "string", "enum": ["info", "need_decision", "verdict", "steer"]},
             "attachments": _ATTACHMENTS_PROP,
             "reply_to": {"type": "integer", "minimum": 1},
             "thread_id": {"type": "string"},
@@ -109,8 +111,9 @@ HIVE_INBOX = {
                 "description": "Filter kinds (info, steer, verdict, need_decision).",
             },
             "from_member": {"type": "string", "description": "Filter sender @name or session."},
-            "max_chars": {"type": "integer", "minimum": 200, "description": "Response char budget (default 16000)."},
-            "compact": {"type": "boolean", "description": "Omit large raw bodies when preview/pointer suffices."},
+            "max_chars": {"type": "integer", "minimum": 200, "description": "Response char budget (default 8000)."},
+            "compact": {"type": "boolean", "description": "Compact previews/clipping (default true; false for full bodies)."},
+            "advance": {"type": "boolean", "description": "Advance read cursor (default true)."},
         },
         "required": [],
     },
@@ -162,6 +165,7 @@ HIVE_ARTIFACT = {
                 "type": "string",
                 "enum": ["publish", "list", "fetch", "get", "slice", "annotate"],
             },
+            "scope_id": {"type": "string", "description": "Optional scope within the same swarm tree for list/fetch/slice."},
             "kind": {
                 "type": "string",
                 "enum": ["diff", "screenshot", "image", "visual_diff", "report", "table", "log", "file", "data"],
@@ -174,6 +178,9 @@ HIVE_ARTIFACT = {
             "artifact_id": {"type": "integer", "minimum": 1},
             "start_line": {"type": "integer", "minimum": 1},
             "end_line": {"type": "integer", "minimum": 1},
+            "line_start": {"type": "integer", "minimum": 1},
+            "line_end": {"type": "integer", "minimum": 1},
+            "annotations_limit": {"type": "integer", "minimum": 0, "description": "Max annotations on fetch (default 20)."},
             "severity": {"type": "string", "enum": ["blocker", "nit"]},
             "anchor": {"type": "string"},
             "body": {"type": "string"},
@@ -196,6 +203,8 @@ _STEP_ITEM_PROPS = {
     "required_fields": {"type": "array", "items": {"type": "string"}},
 }
 
+_STEP_ITEM_SCHEMA = {"type": "object", "properties": _STEP_ITEM_PROPS, "required": ["name", "objective"]}
+
 HIVE_TASK = {
     "name": "hive_task",
     "description": "Inspect DAG, claim/plan/split/cancel/reparent/skip/requeue tasks, manage leases, or checkpoint.",
@@ -211,12 +220,18 @@ HIVE_TASK = {
             },
             "filter": {"type": "string", "enum": ["ready", "mine", "all"]},
             "task": {"type": "string", "description": "Task @name or step ID."},
+            "step_id": {"type": "integer", "minimum": 1},
             "role": {"type": "string"},
             "paths": {"type": "array", "items": {"type": "string"}},
             "subtasks": {
                 "type": "array",
-                "items": {"type": "object", "properties": _STEP_ITEM_PROPS, "required": ["name", "objective"]},
+                "items": _STEP_ITEM_SCHEMA,
                 "description": "Steps/subtasks for 'split' or 'plan_steps'.",
+            },
+            "steps": {
+                "type": "array",
+                "items": _STEP_ITEM_SCHEMA,
+                "description": "Alias for subtasks on 'plan_steps' or 'split'.",
             },
             "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisites for 'reparent'."},
             "reason": {"type": "string"},
@@ -283,13 +298,20 @@ HIVE_SCOPE = {
             "steer_note": {"type": "string"},
             "targets": {"type": "array", "items": {"type": "string"}},
             "force": {"type": "boolean"},
-            "compact": {"type": "boolean", "description": "Summary counts only on 'status'."},
+            "compact": {"type": "boolean", "description": "Summary counts only on 'status' (auto when >12 members or >20 steps)."},
+            "limit": {"type": "integer", "minimum": 0, "description": "Max steps/members on 'status' (default 50; 0=unbounded)."},
+            "include_vision": {"type": "boolean"},
+            "include_messages": {"type": "boolean"},
+            "include_children": {"type": "boolean", "description": "Also reopen closed child pods on 'reopen'."},
             "include_claim_history": {"type": "boolean", "description": "Include lease audit trail on 'status'."},
             "record_globs": {"description": "Project-relative record-write globs on 'open'."},
             "tree_cap": {"type": "integer", "minimum": 0, "description": "Live tree member cap (0 = unlimited)."},
             "domain": {"type": "string", "enum": ["auto", "software", "research", "planning", "design", "writing", "ops"]},
             "domain_pack": {"type": "string"},
             "approval_id": {"type": "integer", "minimum": 1},
+            "status": {"type": "string", "enum": ["approved", "rejected", "pending"]},
+            "reason": {"type": "string"},
+            "campaign_id": {"type": "string"},
             "goal": {"type": "string"},
             "constraints": {"type": "string"},
             "summary": {"type": "string"},
@@ -316,7 +338,7 @@ _ROLES_ENUM = [
 
 _WORKER_ITEM_PROPS = {
     "name": {"type": "string"},
-    "role": {"type": "string"},
+    "role": {"type": "string", "enum": _ROLES_ENUM},
     "brief": {"type": "string"},
     "paths": {"type": "array", "items": {"type": "string"}},
     "workstream": {"type": "string"},
@@ -328,6 +350,8 @@ _WORKER_ITEM_PROPS = {
     "max_attempts": {"type": "integer", "minimum": 1},
     "contract_schema": {"type": "object"},
     "isolation": {"type": "string", "enum": ["auto", "worktree", "shared_claims"]},
+    "fresh": {"type": "boolean"},
+    "allow_dep_install": {"type": "boolean"},
     "required_fields": {"type": "array", "items": {"type": "string"}},
 }
 
@@ -353,6 +377,8 @@ HIVE_SPAWN = {
             "max_attempts": {"type": "integer", "minimum": 1},
             "contract_schema": {"type": "object"},
             "isolation": {"type": "string", "enum": ["auto", "worktree", "shared_claims"]},
+            "fresh": {"type": "boolean", "description": "Spawn fresh session instead of warm-reviving a retired lane."},
+            "allow_dep_install": {"type": "boolean", "description": "Skip shared dep junctioning so lane can install packages."},
             "required_fields": {"type": "array", "items": {"type": "string"}},
             "race_group": {"type": "string"},
             "workers": {

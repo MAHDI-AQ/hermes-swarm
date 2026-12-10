@@ -1,0 +1,1016 @@
+"""Worker step spawner (spawn_step) coordinating worktree, packet & runner launch."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import time
+import uuid
+from typing import Any
+
+from .state import (
+    SubagentLaunchRequest,
+    SubagentLifecycleError,
+    _ROOT_OWNERS,
+    _ROOT_OWNERS_LOCK,
+    _bus,
+    _db_for_scope_or_conn,
+    _db_write,
+    _event_owner_for_scope,
+    _json_loads,
+    _partition_owner_for_conn,
+    _path_utils,
+    _policies,
+    _publish_lifecycle_event,
+    disallowed_parent_mcp_toolsets,
+    get_role_profile,
+    is_coordinator_role,
+    logger,
+    resolve_child_toolsets,
+    resolve_effective_write_policy,
+    signal_board_event,
+)
+from .stream_callbacks import _attach_child_stream_callbacks
+from .hermes_bridge import (
+    _build_child_kwargs,
+    _get_active_subagent_parent,
+    _is_real_ai_agent,
+    _lazy_hermes_attr,
+    _parent_enabled_toolsets,
+    _promote_direct_hive_tools,
+    _resolve_live_parent_agent,
+    _resolve_model_tier_spec,
+    _resolve_reasoning_effort,
+    _subagent_lifecycle_attr,
+    _suppress_post_tool_call_hook,
+    _with_parent_disabled_toolsets,
+    bind_scope_owner,
+    remember_scope_owner,
+)
+from .work_packet import (
+    _dep_step_ids,
+    _deps_satisfied_compat,
+    _lane_scratch_dir,
+    _load_depends_on_expr,
+    _prebind_member_claims,
+    _release_prebound_claims,
+    _reopen_closing_scope,
+    _step_fetch,
+    _update_step_packet,
+    compile_work_packet,
+)
+from .worktrees_git import _remove_single_worktree, provision_worker_worktree
+from .cancel_steer import _ensure_watchdog_started
+from .child_turn import _submit_persistent_child_turn
+
+
+def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: Any) -> dict:
+    """Validate budget & dependencies, pre-bind claims, compile packet, and launch step."""
+    scope = _bus.scope_get(conn, scope_id)
+    if not scope:
+        return {"ok": False, "error": f"scope {scope_id!r} not found"}
+    if scope.get("state") == "closed" or scope.get("closed_ts"):
+        return {"ok": False, "error": f"scope {scope_id!r} is closed"}
+    if scope.get("state") == "closing":
+        _reopen_closing_scope(conn, scope_id)
+
+    step = _step_fetch(conn, scope_id, step_id)
+    if not step:
+        return {"ok": False, "error": f"step {step_id} not found in scope {scope_id!r}"}
+
+    packet_pre = _json_loads(step.get("work_packet_json"), {})
+    orig_step_role = str(step.get("role_profile") or "").strip().lower()
+    req_role_name = str(overrides.get("role_profile") or step.get("role_profile") or "coder")
+    profile = get_role_profile(req_role_name)
+    req_lane_key = str(
+        overrides.get("lane_key")
+        or step.get("lane_key")
+        or packet_pre.get("lane_key")
+        or step.get("name")
+        or profile.name
+    )
+
+    prev_cs = str(step.get("child_session") or "").strip()
+    prev_m = _bus.member_row(conn, scope_id, prev_cs) if prev_cs else None
+    st_status = str(step.get("status") or "").strip().lower()
+
+    if st_status in ("done", "skipped"):
+        return {
+            "ok": False,
+            "error": f"Task @{req_lane_key} has already finished ({st_status}); pick a distinct name for follow-up work.",
+        }
+    if (
+        st_status == "active"
+        and (
+            overrides.get("explicit_step_id")
+            or (prev_cs and prev_m is not None and str(prev_m.get("state") or "") != "retired")
+        )
+    ):
+        holder_lbl = (prev_m.get("role_name") or prev_cs) if prev_m else (prev_cs or "active teammate")
+        return {
+            "ok": False,
+            "error": (
+                f"@{req_lane_key} is already active (assigned to @{holder_lbl}); "
+                "message them via hive_post or pick a distinct name."
+            ),
+        }
+    if orig_step_role and is_coordinator_role(orig_step_role) != is_coordinator_role(profile.name):
+        return {
+            "ok": False,
+            "error": (
+                f"@{req_lane_key} already exists with role {orig_step_role!r}, incompatible with {profile.name!r}; "
+                "choose a distinct name."
+            ),
+        }
+    if st_status == "waiting" and overrides.get("explicit_step_id") and orig_step_role and orig_step_role != profile.name.lower():
+        return {
+            "ok": False,
+            "error": (
+                f"@{req_lane_key} is paused with role {orig_step_role!r}, incompatible with {profile.name!r}; "
+                "choose a distinct name."
+            ),
+        }
+    active_lane_conflict = conn.execute(
+        "SELECT step_id, child_session FROM steps "
+        "WHERE scope_id = ? AND step_id != ? AND LOWER(lane_key) = LOWER(?) AND status = 'active' "
+        "LIMIT 1",
+        (scope_id, int(step_id), req_lane_key),
+    ).fetchone()
+    if active_lane_conflict is not None:
+        return {
+            "ok": False,
+            "error": f"@{req_lane_key} is already active in this team; message them via hive_post or choose a distinct name.",
+        }
+    if (
+        overrides.get("explicit_step_id")
+        and prev_cs
+        and prev_m is not None
+        and str(prev_m.get("state") or "") != "retired"
+        and (
+            str(prev_m.get("role_name") or "").strip().lower() not in ("", req_lane_key.lower())
+            or str(prev_m.get("role_profile") or orig_step_role or "").strip().lower() not in ("", profile.name.lower())
+        )
+    ):
+        return {
+            "ok": False,
+            "error": (
+                f"@{req_lane_key} is already assigned to @{prev_m.get('role_name') or prev_cs}; "
+                "choose a distinct name."
+            ),
+        }
+
+    # Clear stale prior assignee before Find-or-Spawn/claim binding (fixes retired/pending/failed step respawn)
+    if prev_cs:
+        if prev_m is None or str(prev_m.get("state") or "") == "retired" or st_status in ("pending", "failed", "blocked"):
+            clear_fn = getattr(_bus, "step_clear_assignee", None)
+            if callable(clear_fn):
+                clear_fn(conn, scope_id, int(step_id))
+            else:
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET child_session = NULL, subagent_id = NULL WHERE scope_id = ? AND step_id = ?",
+                        (scope_id, int(step_id)),
+                    ),
+                )
+            step = _step_fetch(conn, scope_id, step_id) or step
+            prev_cs = ""
+            prev_m = None
+
+    # Dependency check (list[int] or v10 dynamic DAG predicates via bus._deps_satisfied)
+    deps = _load_depends_on_expr(step.get("depends_on_json"))
+    dep_ids = _dep_step_ids(deps)
+    if dep_ids:
+        placeholders = ",".join("?" for _ in dep_ids)
+        dep_rows = conn.execute(
+            f"SELECT step_id, name, lane_key, status FROM steps WHERE scope_id = ? AND step_id IN ({placeholders})",
+            (scope_id, *dep_ids),
+        ).fetchall()
+        by_id = {int(r["step_id"]): str(r["status"] or "").lower() for r in dep_rows}
+        name_by_id = {
+            int(r["step_id"]): str(r["lane_key"] or r["name"] or r["step_id"])
+            for r in dep_rows
+        }
+        if not _deps_satisfied_compat(step, by_id):
+            unmet = [d for d in dep_ids if by_id.get(d) not in ("done", "skipped")] or dep_ids
+            waiting_on = [f"@{name_by_id[d]}" if d in name_by_id else str(d) for d in unmet]
+            if overrides.get("queue_if_unmet"):
+                pkt_q = _json_loads(step.get("work_packet_json"), {})
+                q_updates: dict[str, Any] = {}
+                if not pkt_q.get("auto_spawn_on_ready"):
+                    q_updates["auto_spawn_on_ready"] = True
+                raw_q_paths = overrides.get("allowed_paths") if overrides.get("allowed_paths") is not None else pkt_q.get("allowed_paths")
+                if raw_q_paths and pkt_q.get("allowed_paths") != raw_q_paths:
+                    q_updates["allowed_paths"] = raw_q_paths
+                if overrides.get("model_tier") and pkt_q.get("model_tier") != overrides["model_tier"]:
+                    q_updates["model_tier"] = overrides["model_tier"]
+                if overrides.get("read_only") is not None and pkt_q.get("read_only") != bool(overrides["read_only"]):
+                    q_updates["read_only"] = bool(overrides["read_only"])
+                if overrides.get("workstream") and pkt_q.get("workstream") != overrides["workstream"]:
+                    q_updates["workstream"] = overrides["workstream"]
+                part_owner_q = _partition_owner_for_conn(conn, scope, scope_id)
+                cur_db_q = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or scope_id))
+                scratch_q = str(
+                    pkt_q.get("scratch_dir")
+                    or _lane_scratch_dir(scope_id, req_lane_key, root_owner_session=part_owner_q, db_path=cur_db_q)
+                ).strip()
+                if scratch_q and pkt_q.get("scratch_dir") != scratch_q:
+                    q_updates["scratch_dir"] = scratch_q
+                if q_updates:
+                    _update_step_packet(conn, scope_id, int(step_id), q_updates)
+                return {
+                    "ok": True,
+                    "queued": True,
+                    "launched": False,
+                    "mode": "queued",
+                    "scope_id": scope_id,
+                    "step_id": int(step_id),
+                    "role_profile": profile.name,
+                    "lane_key": req_lane_key,
+                    "waiting_on": waiting_on,
+                    "unmet_dependencies": unmet,
+                }
+            return {
+                "ok": False,
+                "error": f"waiting on prerequisites: {', '.join(waiting_on)}",
+                "unmet_dependencies": unmet,
+            }
+
+    packet = _json_loads(step.get("work_packet_json"), {})
+    lane_key = req_lane_key
+    if str(step.get("role_profile") or "").strip().lower() != profile.name or str(step.get("lane_key") or "") != lane_key:
+        _db_write(
+            conn,
+            lambda: conn.execute(
+                "UPDATE steps SET role_profile = ?, lane_key = ? WHERE scope_id = ? AND step_id = ?",
+                (profile.name, lane_key, scope_id, int(step_id)),
+            ),
+        )
+        step = dict(step)
+        step["role_profile"] = profile.name
+        step["lane_key"] = lane_key
+    caller_session = str(overrides.get("caller_session") or scope.get("owner_session") or "")
+    read_only_raw = overrides["read_only"] if ("read_only" in overrides and overrides["read_only"] is not None) else packet.get("read_only")
+    read_only: bool | None = bool(read_only_raw) if read_only_raw is not None else None
+    workstream_src = overrides["workstream"] if ("workstream" in overrides and overrides["workstream"] is not None) else packet.get("workstream")
+    workstream = str(workstream_src or "").strip()
+    if workstream and callable(getattr(_bus, "pod_is_paused", None)):
+        try:
+            if _bus.pod_is_paused(conn, scope_id, workstream):
+                return {
+                    "ok": False,
+                    "launched": False,
+                    "paused": True,
+                    "pod": workstream,
+                    "scope_id": scope_id,
+                    "step_id": int(step_id),
+                    "error": f"Pod '{workstream}' is paused; resume it before launching new steps.",
+                }
+        except Exception:
+            pass
+
+    # Resolve write/read_only policy dynamically and provision per-lane scratch directory
+    raw_allowed_src = overrides["allowed_paths"] if ("allowed_paths" in overrides and overrides["allowed_paths"] is not None) else packet.get("allowed_paths")
+    raw_allowed = [str(x) for x in (raw_allowed_src or []) if str(x).strip()]
+    part_owner_sp = _partition_owner_for_conn(conn, scope, scope_id)
+    cur_db_sp = _db_for_scope_or_conn(conn, scope_id=scope_id, root_swarm_id=str(scope.get("root_swarm_id") or scope_id))
+    scratch_dir = str(
+        packet.get("scratch_dir")
+        or _lane_scratch_dir(scope_id, lane_key, root_owner_session=part_owner_sp, db_path=cur_db_sp)
+    ).strip()
+    eff = resolve_effective_write_policy(profile, allowed_paths=raw_allowed, read_only=read_only)
+    pkt_updates: dict[str, Any] = {}
+    if scratch_dir and packet.get("scratch_dir") != scratch_dir:
+        pkt_updates["scratch_dir"] = scratch_dir
+        packet["scratch_dir"] = scratch_dir
+    if ctx is not None and scratch_dir:
+        with contextlib.suppress(Exception):
+            os.makedirs(scratch_dir, exist_ok=True)
+    if lane_key and packet.get("lane_key") != lane_key:
+        pkt_updates["lane_key"] = lane_key
+        packet["lane_key"] = lane_key
+    if read_only is not None and packet.get("read_only") != read_only:
+        pkt_updates["read_only"] = read_only
+        packet["read_only"] = read_only
+    if workstream and packet.get("workstream") != workstream:
+        pkt_updates["workstream"] = workstream
+        packet["workstream"] = workstream
+    workspace_claims: list[str] = list(raw_allowed) if eff.can_write else []
+    if not eff.can_write:
+        if raw_allowed and not packet.get("review_paths"):
+            pkt_updates["review_paths"] = raw_allowed
+            pkt_updates["allowed_paths"] = []
+            packet["review_paths"] = raw_allowed
+            packet["allowed_paths"] = []
+        allowed_paths: list[str] = []
+    else:
+        effective_allowed = list(raw_allowed)
+        if (effective_allowed or is_coordinator_role(profile.name)) and scratch_dir and scratch_dir not in effective_allowed:
+            effective_allowed.append(scratch_dir)
+        if effective_allowed and packet.get("allowed_paths") != effective_allowed:
+            pkt_updates["allowed_paths"] = effective_allowed
+            packet["allowed_paths"] = effective_allowed
+        allowed_paths = effective_allowed
+    # Provision worktree if isolation='worktree' requested without pre-provisioned worktree_path
+    wt_proj_sp = str(
+        overrides.get("project_root")
+        or packet.get("project_root")
+        or _json_loads(scope.get("loop_spec_json"), {}).get("project_root")
+        or ""
+    ).strip()
+    wt_path_sp = str(overrides.get("worktree_path") or packet.get("worktree_path") or "").strip()
+    wt_branch_sp = str(overrides.get("branch_name") or packet.get("branch_name") or "").strip()
+    wt_provisioned_here = bool(overrides.get("worktree_provisioned_here") or packet.get("worktree_provisioned_here"))
+    if (
+        not wt_path_sp
+        and str(overrides.get("isolation") or packet.get("isolation") or "").strip().lower() == "worktree"
+        and wt_proj_sp
+    ):
+        bus_root_sp = os.path.dirname(os.path.abspath(cur_db_sp)) if cur_db_sp else str(_path_utils.swarm_bus_root())
+        wt_res = provision_worker_worktree(wt_proj_sp, bus_root_sp, scope_id, lane_key)
+        if wt_res.get("ok") and wt_res.get("worktree_path"):
+            wt_path_sp = str(wt_res["worktree_path"])
+            wt_branch_sp = str(wt_res.get("branch_name") or "")
+            wt_provisioned_here = not bool(wt_res.get("reused"))
+            pkt_updates["worktree_path"] = wt_path_sp
+            packet["worktree_path"] = wt_path_sp
+            if wt_branch_sp:
+                pkt_updates["branch_name"] = wt_branch_sp
+                packet["branch_name"] = wt_branch_sp
+            if wt_res.get("base_sha"):
+                pkt_updates["base_sha"] = str(wt_res["base_sha"])
+                packet["base_sha"] = str(wt_res["base_sha"])
+
+    def _rollback_worktree() -> None:
+        if not (wt_provisioned_here and wt_path_sp):
+            return
+        with contextlib.suppress(Exception):
+            other_use = conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id = ? AND worktree_path = ? AND state != 'retired' LIMIT 1",
+                (scope_id, wt_path_sp),
+            ).fetchone()
+            if other_use is not None:
+                return
+            _remove_single_worktree(wt_proj_sp, wt_path_sp, wt_branch_sp)
+            _update_step_packet(conn, scope_id, int(step_id), {"worktree_path": "", "branch_name": ""})
+
+    if pkt_updates:
+        _update_step_packet(conn, scope_id, step_id, pkt_updates)
+        step = _step_fetch(conn, scope_id, step_id) or step
+
+    # Find-or-Spawn check BEFORE budget_check so reusing an existing teammate works at member cap
+    existing_member: dict[str, Any] | None = None
+    if not step.get("child_session"):
+        erow = conn.execute(
+            "SELECT * FROM roster WHERE scope_id = ? AND LOWER(role_name) = LOWER(?) AND state != 'retired' "
+            "ORDER BY started_ts DESC LIMIT 1",
+            (scope_id, lane_key),
+        ).fetchone()
+        if erow is not None:
+            existing_member = dict(erow)
+    elif prev_m is not None and str(prev_m.get("state") or "") != "retired":
+        existing_member = prev_m
+
+    if existing_member is None:
+        budget = _bus.budget_check(conn, scope.get("root_swarm_id") or scope_id, scope_id)
+        if not budget.get("ok", True):
+            _rollback_worktree()
+            return {
+                "ok": False,
+                "error": budget.get("reason") or budget.get("error") or "member budget exhausted",
+                "budget": budget,
+            }
+
+    # Pre-bind exclusive claims (transferring coordinator/owner pre-held claims atomically)
+    pre_holder = str(
+        step.get("child_session")
+        or (existing_member.get("child_session") if existing_member else "")
+        or f"step:{step_id}"
+    )
+    bound_claims: list[str] = []
+    if eff.can_write and not is_coordinator_role(profile.name) and workspace_claims:
+        bound_claims, claim_conflict_notes = _prebind_member_claims(
+            conn,
+            scope_id,
+            pre_holder,
+            workspace_claims,
+            caller_session=caller_session,
+            owner_session=str(scope.get("owner_session") or ""),
+        )
+        if claim_conflict_notes:
+            _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+            _rollback_worktree()
+            return {
+                "ok": False,
+                "error": f"claim conflict on {claim_conflict_notes[0]}",
+                "conflicts": claim_conflict_notes,
+            }
+
+    tier_name = str(overrides.get("model_tier") or packet.get("model_tier") or profile.default_model_tier)
+    tier_spec = _resolve_model_tier_spec(ctx, tier_name)
+    model = tier_spec["model"]
+    provider = tier_spec["provider"]
+    if overrides.get("model"):
+        model = str(overrides["model"])
+    if overrides.get("provider"):
+        provider = str(overrides["provider"])
+    if profile.can_judge and not overrides.get("model"):
+        cf_sel = getattr(_policies, "select_cross_family_judge_model", None)
+        cf_inf = getattr(_policies, "infer_model_family", None)
+        if callable(cf_sel) and callable(cf_inf):
+            author_fam = ""
+            tgt_sid = int(packet.get("verify_of_step") or packet.get("target_step_id") or 0)
+            if tgt_sid > 0:
+                t_st = _step_fetch(conn, scope_id, tgt_sid)
+                author_fam = str((t_st or {}).get("author_model_family") or "").strip()
+            if not author_fam:
+                with contextlib.suppress(Exception):
+                    r_af = conn.execute(
+                        "SELECT author_model_family FROM steps WHERE scope_id = ? AND trim(COALESCE(author_model_family, '')) != '' ORDER BY step_id DESC LIMIT 1",
+                        (scope_id,),
+                    ).fetchone()
+                    if r_af is not None:
+                        author_fam = str(r_af["author_model_family"] or "")
+            cands: list[str] = list(overrides.get("candidate_models") or ())
+            for t_k in ("reasoning", "coding", "vision", "fast"):
+                sp_c = _resolve_model_tier_spec(ctx, t_k)
+                if sp_c.get("model"):
+                    m_full = f"{sp_c['provider']}/{sp_c['model']}" if sp_c.get("provider") else str(sp_c["model"])
+                    if m_full not in cands:
+                        cands.append(m_full)
+            if author_fam and cands:
+                picked = cf_sel(author_fam, cands)
+                if picked and cf_inf(picked) != author_fam:
+                    if "/" in picked and ":" not in picked:
+                        provider, model = picked.split("/", 1)
+                    else:
+                        model = picked
+    with contextlib.suppress(Exception):
+        cf_inf = getattr(_policies, "infer_model_family", None)
+        if callable(cf_inf) and model:
+            fam = cf_inf(model)
+            cols_st = {r[1] for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+            if "author_model_family" in cols_st:
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET author_model_family = ? WHERE scope_id = ? AND step_id = ?",
+                        (fam, scope_id, int(step_id)),
+                    ),
+                )
+    reasoning_effort = _resolve_reasoning_effort(ctx, profile, tier_spec, overrides=overrides, packet=packet)
+    service_tier = str(overrides.get("service_tier") or packet.get("service_tier") or tier_spec.get("service_tier") or "").strip() or None
+
+    parent_enabled = _parent_enabled_toolsets(
+        ctx,
+        overrides,
+        root_swarm_id=str(scope.get("root_swarm_id") or scope_id),
+    )
+    explicit_ts = overrides["toolsets"] if ("toolsets" in overrides and overrides["toolsets"] is not None) else packet.get("toolsets")
+    toolsets = resolve_child_toolsets(profile, parent_enabled, explicit_toolsets=explicit_ts)
+    disallowed_mcp = disallowed_parent_mcp_toolsets(parent_enabled, profile, explicit_toolsets=explicit_ts)
+
+    work_packet = compile_work_packet(conn, scope_id, step)
+    goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
+    tag_prefix = f"[{scope_id}#{step_id}]"
+    tagged_goal = goal_text if goal_text.startswith(tag_prefix) else f"{tag_prefix} {goal_text}"
+    next_attempt = max(1, int(step.get("attempt") or 1))
+
+    launch_spec = {
+        "goal": tagged_goal,
+        "context": work_packet,
+        "role": profile.hermes_role,
+        "role_profile": profile.name,
+        "model": model,
+        "provider": provider,
+        **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
+        "allowed_toolsets": list(toolsets),
+        **({"disabled_toolsets": list(disallowed_mcp)} if disallowed_mcp else {}),
+        "lane_key": lane_key,
+        "scope_id": scope_id,
+        "step_id": step_id,
+        "attempt": next_attempt,
+        "read_only": not eff.can_write,
+        **({"workstream": workstream} if workstream else {}),
+    }
+
+    if ctx is None:
+        return {
+            "ok": True,
+            "launched": False,
+            "mode": "spec_only",
+            "scope_id": scope_id,
+            "step_id": step_id,
+            "role_profile": profile.name,
+            "lane_key": lane_key,
+            "allowed_toolsets": list(toolsets),
+            "bound_claims": bound_claims,
+            "launch_spec": launch_spec,
+        }
+
+    launch_errors: list[str] = []
+    _ensure_watchdog_started(ctx)
+    root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
+
+    # Find-or-Spawn reservation when step is unassigned
+    def _reuse_existing_member(res_row: dict[str, Any]) -> dict[str, Any]:
+        _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+        existing_cs = str(res_row["child_session"])
+        prev_role = str(res_row.get("role_profile") or "").strip().lower()
+        new_role = str(profile.name).strip().lower()
+        update_cols: list[str] = []
+        update_vals: list[Any] = []
+        if new_role and prev_role != new_role:
+            update_cols.append("role_profile = ?")
+            update_vals.append(new_role)
+        if eff.can_write and allowed_paths:
+            prev_paths = _json_loads(res_row.get("allowed_paths_json"), [])
+            merged_paths = list(dict.fromkeys([*(str(x) for x in prev_paths if x), *(str(x) for x in allowed_paths if x)]))
+            if merged_paths != prev_paths:
+                update_cols.append("allowed_paths_json = ?")
+                update_vals.append(json.dumps(merged_paths))
+        elif read_only is True:
+            prev_paths = _json_loads(res_row.get("allowed_paths_json"), [])
+            if prev_paths:
+                update_cols.append("allowed_paths_json = ?")
+                update_vals.append("[]")
+        if list(toolsets):
+            prev_ts = _json_loads(res_row.get("toolsets_json"), [])
+            if list(toolsets) != prev_ts:
+                update_cols.append("toolsets_json = ?")
+                update_vals.append(json.dumps(list(toolsets)))
+        if update_cols:
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    f"UPDATE roster SET {', '.join(update_cols)} WHERE scope_id = ? AND child_session = ?",
+                    (*update_vals, scope_id, existing_cs),
+                ),
+            )
+        scope_note = (
+            f"Editable paths: {', '.join(str(p) for p in allowed_paths[:16])}"
+            if (eff.can_write and allowed_paths)
+            else ("Write permissions: read-only (do not modify files)" if not eff.can_write else "Editable paths: workspace defaults")
+        )
+        cmd_hdr = str(packet.get("acceptance_cmd") or step.get("evidence_cmd") or "").strip()
+        ws_note = f" | workstream: {workstream}" if workstream else ""
+        wake_prompt = (
+            f"Updated assignment (@{lane_key}, {profile.name}{ws_note}):\n"
+            f"{goal_text}\n"
+            f"{scope_note}"
+            + (f"\nScratch directory: {scratch_dir}" if scratch_dir else "")
+            + (f"\nChecks: {cmd_hdr}" if cmd_hdr else "")
+        )
+        from . import wake_steer as _ws
+        wres = _ws.wake_teammate(
+            root_swarm_id,
+            scope_id,
+            existing_cs,
+            wake_prompt,
+            ctx=ctx,
+            conn=conn,
+            by_session=caller_session,
+            reason="reassigned",
+            step_id=step_id,
+            bypass_breaker=True,
+        )
+        return {
+            "ok": bool(wres.get("ok")),
+            "launched": bool(wres.get("woke") or wres.get("steered") or wres.get("queued")),
+            "reused": True,
+            "mode": wres.get("mode", "wake_teammate"),
+            "scope_id": scope_id,
+            "step_id": step_id,
+            "child_session": existing_cs,
+            "role_profile": profile.name,
+            "lane_key": lane_key,
+            "wake": wres,
+        }
+
+    if existing_member is not None:
+        return _reuse_existing_member(existing_member)
+
+    placeholder_session = ""
+    if not step.get("child_session"):
+        ephemeral_flag = bool(overrides.get("ephemeral")) if "ephemeral" in overrides else bool(profile.ephemeral)
+        placeholder_session = f"spawning:{scope_id}:{step_id}:{uuid.uuid4().hex[:8]}"
+        reserved, res_row, res_reason = _bus.roster_try_reserve_spawn(
+            conn,
+            scope_id,
+            lane_key,
+            profile.name,
+            placeholder_session,
+            parent_session=caller_session,
+            ephemeral=ephemeral_flag,
+            allowed_paths=allowed_paths,
+        )
+        if res_reason == "exists" and res_row is not None:
+            return _reuse_existing_member(res_row)
+        if not reserved:
+            _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+            _rollback_worktree()
+            return {
+                "ok": False,
+                "launched": False,
+                "error": res_reason or "spawn reservation failed",
+                "scope_id": scope_id,
+                "step_id": step_id,
+                "role_profile": profile.name,
+                "lane_key": lane_key,
+                "launch_spec": launch_spec,
+            }
+        if wt_path_sp:
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE roster SET worktree_path = ? WHERE scope_id = ? AND child_session = ?",
+                    (wt_path_sp, scope_id, placeholder_session),
+                ),
+            )
+
+    def _cleanup_placeholder() -> None:
+        if placeholder_session:
+            with contextlib.suppress(Exception):
+                def _del() -> None:
+                    conn.execute(
+                        "DELETE FROM roster WHERE scope_id = ? AND child_session = ? AND state = 'spawning'",
+                        (scope_id, placeholder_session),
+                    )
+                    conn.execute(
+                        "DELETE FROM cursors WHERE scope_id = ? AND child_session = ?",
+                        (scope_id, placeholder_session),
+                    )
+
+                _db_write(conn, _del)
+
+    # Path A: Plugin-native PersistentRunner when real Hermes AIAgent parent is live
+    cur_parent = _get_active_subagent_parent() if callable(_get_active_subagent_parent) else None
+    cur_depth = int(getattr(cur_parent, "_delegate_depth", 0) or 0) if cur_parent is not None else 0
+    if cur_parent is not None and cur_depth == 0:
+        remember_scope_owner(root_swarm_id)
+    live_parent = _resolve_live_parent_agent(ctx, root_swarm_id)
+    if _is_real_ai_agent(live_parent):
+        build_fn = _lazy_hermes_attr("agent.subagents.results", "_build_child_preserving_parent_tools")
+        run_fn = _lazy_hermes_attr("agent.subagents.results", "_run_child_lifecycle")
+        if callable(build_fn) and callable(run_fn):
+            promoted_child_sid = ""
+
+            def _rollback_path_a() -> None:
+                if not promoted_child_sid:
+                    return
+
+                def _rb() -> None:
+                    conn.execute(
+                        "UPDATE steps SET child_session = NULL, subagent_id = NULL, "
+                        "status = CASE WHEN status = 'active' THEN 'pending' ELSE status END "
+                        "WHERE scope_id = ? AND step_id = ? AND child_session = ?",
+                        (scope_id, int(step_id), promoted_child_sid),
+                    )
+                    if bound_claims and pre_holder.startswith("step:"):
+                        conn.execute(
+                            "UPDATE claims SET holder_session = ? WHERE scope_id = ? AND holder_session = ?",
+                            (pre_holder, scope_id, promoted_child_sid),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+                            (scope_id, promoted_child_sid),
+                        )
+                    if placeholder_session:
+                        ex_ph = conn.execute(
+                            "SELECT 1 FROM roster WHERE scope_id = ? AND child_session = ?",
+                            (scope_id, placeholder_session),
+                        ).fetchone()
+                        if ex_ph is None:
+                            conn.execute(
+                                "UPDATE roster SET child_session = ?, tip_session_id = '', subagent_id = '', state = 'spawning' "
+                                "WHERE scope_id = ? AND child_session = ?",
+                                (placeholder_session, scope_id, promoted_child_sid),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM roster WHERE scope_id = ? AND child_session = ?",
+                                (scope_id, promoted_child_sid),
+                            )
+                    else:
+                        conn.execute(
+                            "DELETE FROM roster WHERE scope_id = ? AND child_session = ?",
+                            (scope_id, promoted_child_sid),
+                        )
+                    conn.execute(
+                        "DELETE FROM cursors WHERE scope_id = ? AND child_session = ?",
+                        (scope_id, promoted_child_sid),
+                    )
+
+                try:
+                    _db_write(conn, _rb)
+                except Exception as rb_exc:
+                    logger.warning("Path A rollback failed (%s / %s): %s", scope_id, promoted_child_sid, rb_exc)
+
+            try:
+                if lane_key and str(step.get("lane_key") or "") != lane_key:
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET lane_key = ? WHERE scope_id = ? AND step_id = ?",
+                            (lane_key, scope_id, int(step_id)),
+                        ),
+                    )
+                with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False), _with_parent_disabled_toolsets(live_parent, disallowed_mcp):
+                    child = build_fn(
+                        **_build_child_kwargs(
+                            goal=tagged_goal,
+                            context=work_packet,
+                            toolsets=list(toolsets),
+                            model=model,
+                            parent_agent=live_parent,
+                            override_provider=provider,
+                            override_reasoning_effort=reasoning_effort,
+                            override_service_tier=service_tier,
+                            disabled_toolsets=disallowed_mcp or None,
+                            role=profile.hermes_role,
+                        )
+                    )
+                    _promote_direct_hive_tools(
+                        child,
+                        role_profile=profile.name,
+                        allowed_toolsets=list(toolsets),
+                    )
+                child_sid = str(getattr(child, "session_id", "") or "")
+                subagent_id = str(getattr(child, "_subagent_id", "") or "")
+                if child_sid:
+                    _attach_child_stream_callbacks(child, root_swarm_id, scope_id, child_sid)
+                resume_meta = getattr(child, "_delegate_resume", {}) or {}
+                ep_json = json.dumps(list(resume_meta.get("endpoint") or ()))
+                root_parent_sid = str(getattr(live_parent, "session_id", "") or "")
+                if placeholder_session and child_sid:
+                    _bus.roster_promote_spawn(
+                        conn,
+                        scope_id,
+                        placeholder_session,
+                        child_sid,
+                        subagent_id=subagent_id,
+                        goal=tagged_goal,
+                        context=work_packet,
+                        toolsets=list(toolsets),
+                        model=model or "",
+                        provider=provider or "",
+                        endpoint=ep_json,
+                        root_parent_session_id=root_parent_sid,
+                        allowed_paths=allowed_paths,
+                    )
+                    promoted_child_sid = child_sid
+                    if lane_key or work_packet:
+                        try:
+                            _db_write(
+                                conn,
+                                lambda: conn.execute(
+                                    "UPDATE roster SET role_name = ?, role_profile = ?, context = ? "
+                                    "WHERE scope_id = ? AND child_session = ?",
+                                    (lane_key, profile.name, work_packet, scope_id, child_sid),
+                                ),
+                            )
+                        except Exception as exc:
+                            logger.debug("roster lane_key sync failed (%s / %s): %s", scope_id, child_sid, exc)
+                if bound_claims and pre_holder.startswith("step:") and child_sid:
+                    try:
+                        _bus.claim_transfer(conn, scope_id, pre_holder, child_sid)
+                    except Exception as exc:
+                        logger.debug("claim_transfer failed (%s / %s): %s", pre_holder, child_sid, exc)
+                _db_write(
+                    conn,
+                    lambda: conn.execute(
+                        "UPDATE steps SET child_session = COALESCE(NULLIF(?, ''), child_session), "
+                        "subagent_id = ?, lane_key = ?, status = 'active', started_ts = COALESCE(started_ts, ?) "
+                        "WHERE scope_id = ? AND step_id = ?",
+                        (child_sid, subagent_id, lane_key, time.time(), scope_id, int(step_id)),
+                    ),
+                )
+                _update_step_packet(conn, scope_id, step_id, {"lane_key": lane_key})
+                ev_owner_sp = _event_owner_for_scope(conn, scope, scope_id)
+                dispatch = _submit_persistent_child_turn(
+                    root_swarm_id=root_swarm_id,
+                    scope_id=scope_id,
+                    canon_sid=child_sid or placeholder_session,
+                    subagent_id=subagent_id,
+                    wakeup_text=tagged_goal,
+                    child=child,
+                    parent_agent=live_parent,
+                    ctx=ctx,
+                    db_path=cur_db_sp,
+                    root_owner_session=ev_owner_sp,
+                )
+                if dispatch.get("ok"):
+                    _publish_lifecycle_event(
+                        "lifecycle.spawn",
+                        root_swarm_id,
+                        scope_id,
+                        child_sid or placeholder_session,
+                        {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
+                        root_owner_session=ev_owner_sp,
+                    )
+                    signal_board_event()
+                    return {
+                        "ok": True,
+                        "launched": True,
+                        "mode": "persistent_runner",
+                        "scope_id": scope_id,
+                        "step_id": step_id,
+                        "child_session": child_sid or None,
+                        "subagent_id": subagent_id,
+                        "role_profile": profile.name,
+                        "lane_key": lane_key,
+                        "allowed_toolsets": list(toolsets),
+                        "bound_claims": bound_claims,
+                    }
+                _rollback_path_a()
+                launch_errors.append(f"persistent_runner: {dispatch.get('error') or 'failed'}")
+            except Exception as exc:
+                _rollback_path_a()
+                logger.warning("PersistentRunner initial launch error (%s): %s", scope_id, exc)
+                launch_errors.append(f"persistent_runner: {exc}")
+
+    # Path B: ctx.subagent_lifecycle (test / legacy fallback)
+    lifecycle = getattr(ctx, "subagent_lifecycle", None)
+    launch_req_cls = _subagent_lifecycle_attr("SubagentLaunchRequest") or SubagentLaunchRequest
+    lifecycle_err_cls = _subagent_lifecycle_attr("SubagentLifecycleError") or SubagentLifecycleError or RuntimeError
+    if lifecycle is not None and launch_req_cls is not None:
+        corr_id = f"hive:{scope_id}:{step_id}:a{next_attempt}:{int(time.time() * 1000)}"
+        req = launch_req_cls(
+            goal=tagged_goal,
+            context=work_packet,
+            role=profile.hermes_role,
+            model=model,
+            provider=provider,
+            allowed_toolsets=toolsets,
+            parent_session_id=None,
+            correlation_id=corr_id,
+            metadata={
+                "scope_id": scope_id,
+                "step_id": step_id,
+                "role_profile": profile.name,
+                "lane_key": lane_key,
+                "attempt": next_attempt,
+            },
+        )
+
+        def _do_launch() -> Any:
+            with _suppress_post_tool_call_hook(False):
+                return lifecycle.launch(req)
+
+        try:
+            if cur_parent is None or cur_depth > 0:
+                with _ROOT_OWNERS_LOCK:
+                    has_remembered = root_swarm_id in _ROOT_OWNERS
+                with bind_scope_owner(root_swarm_id) as bound_root:
+                    if bound_root is None and (cur_depth > 0 or has_remembered):
+                        _cleanup_placeholder()
+                        _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+                        from . import outer_loop as _ol
+                        _ol._notify_parent(
+                            ctx,
+                            scope,
+                            f"[System note: swarm scope={scope_id} step_ready={step_id}]\nTask @{lane_key} awaits parent launch.",
+                        )
+                        return {
+                            "ok": False,
+                            "launched": False,
+                            "deferred_to_parent": True,
+                            "error": "root parent agent unavailable/closed; notified owner via inject_message",
+                            "scope_id": scope_id,
+                            "step_id": step_id,
+                            "role_profile": profile.name,
+                            "lane_key": lane_key,
+                            "launch_spec": launch_spec,
+                        }
+                    handle = _do_launch()
+            else:
+                handle = _do_launch()
+
+            handle_dict = handle.to_dict() if hasattr(handle, "to_dict") else dict(handle)
+            subagent_id = str(handle_dict.get("subagent_id") or "")
+            if placeholder_session and subagent_id:
+                with contextlib.suppress(Exception):
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
+                            "WHERE scope_id = ? AND child_session = ?",
+                            (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                        ),
+                    )
+            _db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE steps SET subagent_id = ?, lane_key = ?, "
+                    "child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                    "WHERE scope_id = ? AND step_id = ?",
+                    (subagent_id, lane_key, placeholder_session or "", scope_id, int(step_id)),
+                ),
+            )
+            _update_step_packet(conn, scope_id, step_id, {"_handle": handle_dict, "lane_key": lane_key})
+            _publish_lifecycle_event(
+                "lifecycle.spawn",
+                root_swarm_id,
+                scope_id,
+                placeholder_session or subagent_id,
+                {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
+            )
+            signal_board_event()
+            return {
+                "ok": True,
+                "launched": True,
+                "mode": "subagent_lifecycle",
+                "scope_id": scope_id,
+                "step_id": step_id,
+                "child_session": placeholder_session or None,
+                "subagent_id": subagent_id,
+                "role_profile": profile.name,
+                "lane_key": lane_key,
+                "allowed_toolsets": list(toolsets),
+                "bound_claims": bound_claims,
+            }
+        except lifecycle_err_cls as exc:
+            logger.debug("subagent_lifecycle.launch fallback (%s): %s", scope_id, exc)
+            launch_errors.append(f"subagent_lifecycle: {exc}")
+        except Exception as exc:
+            logger.warning("subagent_lifecycle.launch error (%s): %s", scope_id, exc)
+            launch_errors.append(f"subagent_lifecycle: {exc}")
+    else:
+        launch_errors.append("subagent_lifecycle unavailable")
+
+    dispatch_fn = getattr(ctx, "dispatch_tool", None)
+    if callable(dispatch_fn):
+        try:
+            raw = dispatch_fn(
+                "delegate_task",
+                {"tasks": [{"goal": tagged_goal, "context": work_packet}]},
+            )
+            parsed = _json_loads(raw, {})
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                launch_errors.append(f"delegate_task: {parsed.get('error') or 'failed'}")
+            else:
+                subagent_id = str(parsed.get("subagent_id") or "")
+                if not subagent_id and isinstance(parsed.get("tasks"), list) and parsed["tasks"]:
+                    subagent_id = str(parsed["tasks"][0].get("subagent_id") or "")
+                if placeholder_session and subagent_id:
+                    with contextlib.suppress(Exception):
+                        _db_write(
+                            conn,
+                            lambda: conn.execute(
+                                "UPDATE roster SET subagent_id = ?, goal = ?, context = ?, toolsets_json = ? "
+                                "WHERE scope_id = ? AND child_session = ?",
+                                (subagent_id, tagged_goal, work_packet, json.dumps(list(toolsets)), scope_id, placeholder_session),
+                            ),
+                        )
+                if subagent_id or placeholder_session:
+                    _db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
+                            "lane_key = ?, child_session = COALESCE(NULLIF(child_session, ''), ?) "
+                            "WHERE scope_id = ? AND step_id = ?",
+                            (subagent_id, lane_key, placeholder_session or "", scope_id, int(step_id)),
+                        ),
+                    )
+                _publish_lifecycle_event(
+                    "lifecycle.spawn",
+                    root_swarm_id,
+                    scope_id,
+                    placeholder_session or subagent_id,
+                    {"role_name": lane_key, "role_profile": profile.name, "step_id": step_id, "workstream": workstream},
+                )
+                signal_board_event()
+                return {
+                    "ok": True,
+                    "launched": True,
+                    "mode": "delegate_task",
+                    "scope_id": scope_id,
+                    "step_id": step_id,
+                    "child_session": placeholder_session or None,
+                    "subagent_id": subagent_id or None,
+                    "role_profile": profile.name,
+                    "lane_key": lane_key,
+                    "allowed_toolsets": list(toolsets),
+                    "bound_claims": bound_claims,
+                    "delegate_result": parsed or raw,
+                }
+        except Exception as exc:
+            launch_errors.append(f"delegate_task: {exc}")
+    else:
+        launch_errors.append("delegate_task unavailable")
+
+    _cleanup_placeholder()
+    _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+    _rollback_worktree()
+    return {
+        "ok": False,
+        "launched": False,
+        "error": "; ".join(launch_errors) or "no live launch path available",
+        "scope_id": scope_id,
+        "step_id": step_id,
+        "role_profile": profile.name,
+        "lane_key": lane_key,
+        "launch_spec": launch_spec,
+    }

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
+import os
 import re
 import sys
 import threading
 import time
 import types
 import uuid
+from pathlib import Path
 from typing import Any
 
 _SHARED_MOD_KEY = "_hermes_swarm_shared_event_hub_v8"
@@ -25,11 +28,210 @@ _COALESCE_INTERVAL_S = 0.10
 _ACTIVITY_COALESCE_INTERVAL_S = 0.12
 _SLOW_COALESCE_INTERVAL_S = 0.40
 _BRIDGE_QUEUE_MAX = 1024
-_MAX_STREAM_SESSIONS = 128
+_MAX_STREAM_SESSIONS = 256
 _MAX_TEXT_CHARS = 65536
+_TRIMMED_TEXT_CHARS = 8192
+_ACTIVE_TEXT_TRIM_THRESHOLD = 1024
 _MAX_RECENT_TOOLS = 24
 _MAX_COALESCED_CHUNK = 16384
 _SETTLED_TTL_S = 6.0
+_SIDECAR_FILENAME = "live_state.json"
+_SIDECAR_MIN_INTERVAL_S = 0.50
+_SIDECAR_MAX_AGE_S = 15.0
+_SIDECAR_PREVIEW_CHARS = 512
+
+_SIDECAR_LOCK = threading.RLock()
+_SIDECAR_LAST_WRITE: dict[str, float] = {}
+_SIDECAR_DEFAULT_DIR: str = ""
+_SIDECAR_BOUND_DIRS: dict[str, str] = {}
+
+
+def _canonical_dir_key(bus_dir: str | os.PathLike[str] | None) -> str:
+    if not bus_dir:
+        return ""
+    try:
+        return str(Path(bus_dir).resolve())
+    except Exception:
+        return str(bus_dir)
+
+
+def bind_live_state_dir(bus_dir: str | os.PathLike[str] | None, *, root_swarm_id: str = "") -> None:
+    """Bind an ephemeral sidecar directory for cross-process live_state.json mirroring."""
+    global _SIDECAR_DEFAULT_DIR
+    dkey = _canonical_dir_key(bus_dir)
+    rid = str(root_swarm_id or "").strip()
+    with _SIDECAR_LOCK:
+        if rid:
+            if dkey:
+                _SIDECAR_BOUND_DIRS[rid] = dkey
+            else:
+                _SIDECAR_BOUND_DIRS.pop(rid, None)
+        else:
+            _SIDECAR_DEFAULT_DIR = dkey
+    try:
+        LIVE_MEMBER_STREAM.bind_bus_dir(dkey or None, root_swarm_id=rid)
+    except Exception:
+        pass
+
+
+def write_live_state_sidecar(
+    bus_dir: str | os.PathLike[str],
+    payload: dict[str, Any] | None,
+    *,
+    min_interval_s: float = _SIDECAR_MIN_INTERVAL_S,
+    force: bool = False,
+) -> bool:
+    """Atomically write ``live_state.json`` (throttled >= 500ms) or remove it when idle."""
+    if not bus_dir:
+        return False
+    d = Path(bus_dir)
+    dkey = _canonical_dir_key(d)
+    target = d / _SIDECAR_FILENAME
+    tmp = d / f"{_SIDECAR_FILENAME}.tmp"
+
+    is_idle = payload is None or (
+        not payload.get("active_turns")
+        and not payload.get("streams")
+        and not payload.get("activity")
+    )
+    with _SIDECAR_LOCK:
+        if is_idle:
+            _SIDECAR_LAST_WRITE.pop(dkey, None)
+            removed = False
+            for p in (target, tmp):
+                try:
+                    if p.exists():
+                        p.unlink()
+                        if p == target:
+                            removed = True
+                except OSError:
+                    pass
+            return removed
+
+        now_m = time.monotonic()
+        if not force and min_interval_s > 0.0:
+            last_m = _SIDECAR_LAST_WRITE.get(dkey, 0.0)
+            if last_m > 0.0 and (now_m - last_m) < float(min_interval_s):
+                return False
+
+        out = dict(payload)
+        out.setdefault("pid", os.getpid())
+        out.setdefault("updated_ts", time.time())
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            raw = json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)
+            tmp.write_text(raw, encoding="utf-8")
+            os.replace(tmp, target)
+            _SIDECAR_LAST_WRITE[dkey] = now_m
+            return True
+        except OSError:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            return False
+
+
+def read_live_state_sidecar(
+    bus_dir: str | os.PathLike[str],
+    *,
+    max_age_s: float = _SIDECAR_MAX_AGE_S,
+) -> dict[str, Any] | None:
+    """Read cross-process ``live_state.json`` if present and fresh (within ``max_age_s``)."""
+    if not bus_dir:
+        return None
+    target = Path(bus_dir) / _SIDECAR_FILENAME
+    try:
+        st = target.stat()
+        raw = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    now = time.time()
+    updated_ts = float(data.get("updated_ts") or st.st_mtime or 0.0)
+    if max_age_s > 0.0 and updated_ts > 0.0 and (now - updated_ts) > float(max_age_s):
+        return None
+    return data
+
+
+def _collect_inproc_activity_and_telemetry(root_swarm_id: str = "") -> tuple[int, dict[str, Any], dict[str, Any]]:
+    """Best-effort snapshot of in-process LIVE_ACTIVITY and LIVE_TELEMETRY for sidecar mirroring."""
+    live_rev = 0
+    activity: dict[str, Any] = {}
+    tele_sessions: dict[str, Any] = {}
+    tele_scopes: dict[str, Any] = {}
+    seen_mods: set[int] = set()
+    rid = str(root_swarm_id or "").strip()
+    for mod in list(sys.modules.values()):
+        if mod is None or id(mod) in seen_mods:
+            continue
+        if not (
+            getattr(mod, "PLUGIN_NAME", None) in ("hermes-swarm", "swarm-bus")
+            or getattr(mod, "VERSION", None) is not None
+        ):
+            continue
+        seen_mods.add(id(mod))
+        act_fn = getattr(mod, "get_live_activity_snapshot", None)
+        if callable(act_fn):
+            try:
+                res = act_fn()
+                if isinstance(res, tuple) and len(res) == 2:
+                    live_rev = max(live_rev, int(res[0] or 0))
+                    if isinstance(res[1], dict):
+                        for k, v in res[1].items():
+                            if isinstance(v, dict):
+                                activity[str(k)] = dict(v)
+            except Exception:
+                pass
+        tele_fn = getattr(mod, "get_live_telemetry", None)
+        if callable(tele_fn):
+            try:
+                try:
+                    t_res = tele_fn(root_swarm_id=rid) if rid else tele_fn()
+                except TypeError:
+                    t_res = tele_fn()
+                if isinstance(t_res, dict):
+                    sc = t_res.get("scopes") or t_res.get("by_scope")
+                    ss = t_res.get("sessions") or t_res.get("by_session")
+                    if isinstance(sc, dict):
+                        for k, v in sc.items():
+                            if isinstance(v, dict):
+                                tele_scopes[str(k)] = dict(v)
+                    if isinstance(ss, dict):
+                        for k, v in ss.items():
+                            if isinstance(v, dict):
+                                tele_sessions[str(k)] = dict(v)
+            except Exception:
+                pass
+    return live_rev, activity, {"scopes": tele_scopes, "sessions": tele_sessions}
+
+
+def mirror_live_telemetry_sidecar(
+    bus_dir: str | os.PathLike[str],
+    telemetry: dict[str, Any] | None = None,
+    *,
+    activity: dict[str, Any] | None = None,
+    root_swarm_id: str = "",
+    force: bool = False,
+) -> bool:
+    """Mirror active turns + live activity + telemetry into ``live_state.json`` (throttled >= 500ms)."""
+    if not bus_dir:
+        return False
+    return LIVE_MEMBER_STREAM.mirror_sidecar(
+        bus_dir=bus_dir,
+        telemetry=telemetry,
+        activity=activity,
+        root_swarm_id=root_swarm_id,
+        force=force,
+    )
 
 
 def _safe_event_type(raw: str) -> str:
@@ -243,9 +445,19 @@ class EventHub:
             return int(self._stream_gen.get(sid, 0)), int(self._stream_seq.get(sid, 0))
 
     def _trim_stream_cursors_locked(self) -> None:
-        cap = _MAX_STREAM_SESSIONS * 4
-        while len(self._stream_gen) > cap:
-            old_sid, _ = self._stream_gen.popitem(last=False)
+        store = self._stream_store
+        active_sids: set[str] = set()
+        if store is not None:
+            active_turns = getattr(store, "_active_turns", None)
+            if isinstance(active_turns, dict):
+                active_sids = set(active_turns.keys())
+        cap = max(_MAX_STREAM_SESSIONS * 4, len(active_sids) * 4)
+        if len(self._stream_gen) <= cap:
+            return
+        to_drop = [sid for sid in self._stream_gen if sid not in active_sids]
+        excess = len(self._stream_gen) - cap
+        for old_sid in to_drop[:excess]:
+            self._stream_gen.pop(old_sid, None)
             self._stream_seq.pop(old_sid, None)
             self._stream_cleared.discard(old_sid)
 
@@ -649,6 +861,11 @@ class EventHub:
         for ev in matching_sync:
             ev.set()
 
+        if safe_type in ("telemetry.delta", "activity.update", "activity.clear"):
+            store = self._stream_store
+            if store is not None and callable(getattr(store, "_maybe_mirror_sidecar", None)):
+                store._maybe_mirror_sidecar(root_swarm_id=root_key)
+
         return rev
 
     def shutdown(self) -> None:
@@ -672,16 +889,171 @@ class EventHub:
 
 
 class LiveMemberStreamStore:
-    """Thread-safe bounded LRU ring holding ephemeral live turn thinking/text/tool streams."""
+    """Thread-safe stream store decoupling unbounded active-turn liveness from bounded settled text buffers."""
 
     def __init__(self, max_sessions: int = _MAX_STREAM_SESSIONS, *, hub: EventHub | None = None) -> None:
         self._lock = threading.RLock()
         self._hub = hub
         self._max = max(8, int(max_sessions or _MAX_STREAM_SESSIONS))
         self._entries: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+        # Unbounded active-turn liveness metadata (removed only on settle/clear) so >128 concurrent
+        # agents never suffer LRU eviction or false watchdog S1 stall detections.
+        self._active_turns: dict[str, dict[str, Any]] = {}
         self._local_gens: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._local_seqs: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._local_cleared: set[str] = set()
+        self._bus_dir: str = ""
+        self._root_bus_dirs: dict[str, str] = {}
+
+    def bind_bus_dir(self, bus_dir: str | os.PathLike[str] | None, *, root_swarm_id: str = "") -> None:
+        dkey = _canonical_dir_key(bus_dir)
+        rid = str(root_swarm_id or "").strip()
+        with self._lock:
+            if rid:
+                if dkey:
+                    self._root_bus_dirs[rid] = dkey
+                else:
+                    self._root_bus_dirs.pop(rid, None)
+            else:
+                self._bus_dir = dkey
+
+    def _resolve_sidecar_dir(self, root_swarm_id: str = "") -> str:
+        rid = str(root_swarm_id or "").strip()
+        if rid:
+            d = self._root_bus_dirs.get(rid) or _SIDECAR_BOUND_DIRS.get(rid)
+            if d:
+                return d
+        return self._bus_dir or _SIDECAR_DEFAULT_DIR
+
+    def _sidecar_snapshot_locked(self, root_swarm_id: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+        rid = str(root_swarm_id or "").strip()
+        active_turns: dict[str, Any] = {}
+        streams: dict[str, Any] = {}
+        for sid, meta in self._active_turns.items():
+            if rid and meta.get("root_swarm_id") and str(meta.get("root_swarm_id")) != rid:
+                continue
+            active_turns[sid] = dict(meta)
+            e = self._entries.get(sid)
+            if e is not None and e.get("phase") != "settled":
+                streams[sid] = {
+                    "session_id": e["session_id"],
+                    "root_swarm_id": e["root_swarm_id"],
+                    "scope_id": e["scope_id"],
+                    "phase": e["phase"],
+                    "thinking_text": _tail_cap(str(e.get("thinking_text") or ""), _SIDECAR_PREVIEW_CHARS),
+                    "thinking_started_ts": float(e.get("thinking_started_ts") or 0.0),
+                    "assistant_draft": _tail_cap(str(e.get("assistant_draft") or ""), _SIDECAR_PREVIEW_CHARS),
+                    "active_tools": {k: dict(v) for k, v in (e.get("active_tools") or {}).items()},
+                    "active_tool_name": str(e.get("active_tool_name") or ""),
+                    "active_tool_kind": str(e.get("active_tool_kind") or ""),
+                    "activity_kind": str(e.get("activity_kind") or ""),
+                    "activity_detail": str(e.get("activity_detail") or ""),
+                    "turn_started_ts": float(e.get("turn_started_ts") or 0.0),
+                    "settled_ts": float(e.get("settled_ts") or 0.0),
+                    "updated_ts": float(e.get("updated_ts") or 0.0),
+                    "stream_gen": int(e.get("stream_gen") or 0),
+                    "seq": int(e.get("seq") or 0),
+                    "iter_seq": int(e.get("iter_seq") or 0),
+                }
+        return active_turns, streams
+
+    def mirror_sidecar(
+        self,
+        *,
+        bus_dir: str | os.PathLike[str] | None = None,
+        telemetry: dict[str, Any] | None = None,
+        activity: dict[str, Any] | None = None,
+        root_swarm_id: str = "",
+        force: bool = False,
+    ) -> bool:
+        bdir = _canonical_dir_key(bus_dir) if bus_dir else self._resolve_sidecar_dir(root_swarm_id)
+        if not bdir:
+            return False
+        with self._lock:
+            active_turns, streams = self._sidecar_snapshot_locked(root_swarm_id)
+        if not active_turns and not streams and not activity:
+            return write_live_state_sidecar(bdir, None, force=True)
+        live_rev, inproc_act, inproc_tele = _collect_inproc_activity_and_telemetry(root_swarm_id)
+        eff_act = dict(inproc_act)
+        if isinstance(activity, dict):
+            eff_act.update(activity)
+        eff_tele = inproc_tele
+        if isinstance(telemetry, dict):
+            eff_tele = telemetry
+        hub_rev = self._hub.get_rev(root_swarm_id) if self._hub is not None else 0
+        payload = {
+            "pid": os.getpid(),
+            "updated_ts": time.time(),
+            "live_rev": max(live_rev, hub_rev),
+            "active_turns": active_turns,
+            "streams": streams,
+            "activity": eff_act,
+            "telemetry": eff_tele,
+        }
+        return write_live_state_sidecar(bdir, payload, force=force)
+
+    def _maybe_mirror_sidecar(self, *, root_swarm_id: str = "", force: bool = False) -> None:
+        bdir = self._resolve_sidecar_dir(root_swarm_id)
+        if not bdir:
+            return
+        try:
+            self.mirror_sidecar(bus_dir=bdir, root_swarm_id=root_swarm_id, force=force)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _build_active_meta(entry: dict[str, Any]) -> dict[str, Any]:
+        active_tools = entry.get("active_tools") or {}
+        tool_names = [
+            str(t.get("tool_name") or t.get("name") or "")
+            for t in active_tools.values()
+            if isinstance(t, dict) and (t.get("tool_name") or t.get("name"))
+        ]
+        return {
+            "session_id": str(entry.get("session_id") or ""),
+            "root_swarm_id": str(entry.get("root_swarm_id") or ""),
+            "scope_id": str(entry.get("scope_id") or ""),
+            "phase": str(entry.get("phase") or ""),
+            "active_tool_name": str(entry.get("active_tool_name") or ""),
+            "active_tool_names": tool_names,
+            "has_active_tools": bool(active_tools),
+            "turn_started_ts": float(entry.get("turn_started_ts") or 0.0),
+            "updated_ts": float(entry.get("updated_ts") or 0.0),
+            "stream_gen": int(entry.get("stream_gen") or 0),
+        }
+
+    def _sync_active_turn_locked(self, entry: dict[str, Any]) -> None:
+        sid = str(entry.get("session_id") or "")
+        if not sid:
+            return
+        if entry.get("phase") == "settled":
+            self._active_turns.pop(sid, None)
+        else:
+            self._active_turns[sid] = self._build_active_meta(entry)
+
+    def _text_char_limit_locked(self) -> int:
+        if len(self._active_turns) > _ACTIVE_TEXT_TRIM_THRESHOLD:
+            return _TRIMMED_TEXT_CHARS
+        return _MAX_TEXT_CHARS
+
+    def _dynamic_entries_cap_locked(self) -> int:
+        return max(self._max, 256, len(self._active_turns) * 2)
+
+    def _evict_settled_locked(self) -> None:
+        cap = self._dynamic_entries_cap_locked()
+        if len(self._entries) > cap:
+            # Evict ONLY phase == "settled" entries oldest-first; never evict active turns.
+            settled_keys = [k for k, v in self._entries.items() if v.get("phase") == "settled"]
+            for k in settled_keys:
+                if len(self._entries) <= cap:
+                    break
+                self._entries.pop(k, None)
+        if len(self._active_turns) > _ACTIVE_TEXT_TRIM_THRESHOLD:
+            for e in self._entries.values():
+                if len(e.get("thinking_text") or "") > _TRIMMED_TEXT_CHARS:
+                    e["thinking_text"] = _tail_cap(e["thinking_text"], _TRIMMED_TEXT_CHARS)
+                if len(e.get("assistant_draft") or "") > _TRIMMED_TEXT_CHARS:
+                    e["assistant_draft"] = _tail_cap(e["assistant_draft"], _TRIMMED_TEXT_CHARS)
 
     def _alloc_cursor(self, session_id: str, *, start_new: bool = False) -> tuple[int, int]:
         if self._hub is not None:
@@ -698,10 +1070,14 @@ class LiveMemberStreamStore:
         seq = int(self._local_seqs.get(sid, 0)) + 1
         self._local_seqs[sid] = seq
         self._local_seqs.move_to_end(sid)
-        while len(self._local_gens) > _MAX_STREAM_SESSIONS * 4:
-            old_sid, _ = self._local_gens.popitem(last=False)
-            self._local_seqs.pop(old_sid, None)
-            self._local_cleared.discard(old_sid)
+        cap = max(_MAX_STREAM_SESSIONS * 4, len(self._active_turns) * 4)
+        if len(self._local_gens) > cap:
+            to_drop = [k for k in self._local_gens if k not in self._active_turns]
+            excess = len(self._local_gens) - cap
+            for old_sid in to_drop[:excess]:
+                self._local_gens.pop(old_sid, None)
+                self._local_seqs.pop(old_sid, None)
+                self._local_cleared.discard(old_sid)
         return gen, seq
 
     def _is_expired_settled(self, entry: dict[str, Any], now: float) -> bool:
@@ -723,8 +1099,6 @@ class LiveMemberStreamStore:
         was_settled = bool(entry is not None and entry.get("phase") == "settled")
         if entry is None or (for_new_content and was_settled):
             gen, seq = self._alloc_cursor(session_id, start_new=True)
-            if entry is None and len(self._entries) >= self._max:
-                self._entries.popitem(last=False)
             prev_root = str(entry.get("root_swarm_id") or "") if entry else ""
             prev_scope = str(entry.get("scope_id") or "") if entry else ""
             entry = {
@@ -750,6 +1124,8 @@ class LiveMemberStreamStore:
             }
             self._entries[session_id] = entry
             self._entries.move_to_end(session_id)
+            self._sync_active_turn_locked(entry)
+            self._evict_settled_locked()
         else:
             gen, seq = self._alloc_cursor(session_id, start_new=False)
             self._entries.move_to_end(session_id)
@@ -762,6 +1138,7 @@ class LiveMemberStreamStore:
             entry["updated_ts"] = now
             entry["stream_gen"] = gen
             entry["seq"] = seq
+            self._sync_active_turn_locked(entry)
         return entry
 
     @staticmethod
@@ -806,7 +1183,8 @@ class LiveMemberStreamStore:
                 sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=True
             )
             txt = str(chunk or "")
-            e["thinking_text"] = _tail_cap((e["thinking_text"] + txt) if append else txt)
+            limit = self._text_char_limit_locked()
+            e["thinking_text"] = _tail_cap((e["thinking_text"] + txt) if append else txt, limit)
             if not e["thinking_started_ts"]:
                 e["thinking_started_ts"] = now
             if not e["active_tools"]:
@@ -815,7 +1193,10 @@ class LiveMemberStreamStore:
                 e["active_tool_kind"] = ""
                 e["activity_kind"] = "thinking"
                 e["activity_detail"] = ""
-            return self._copy_entry(e)
+            self._sync_active_turn_locked(e)
+            snap = self._copy_entry(e)
+        self._maybe_mirror_sidecar(root_swarm_id=snap["root_swarm_id"])
+        return snap
 
     def set_text(
         self,
@@ -835,12 +1216,16 @@ class LiveMemberStreamStore:
                 sid, root_swarm_id=root_swarm_id, scope_id=scope_id, now=now, for_new_content=True
             )
             txt = str(chunk or "")
-            e["assistant_draft"] = _tail_cap((e["assistant_draft"] + txt) if append else txt)
+            limit = self._text_char_limit_locked()
+            e["assistant_draft"] = _tail_cap((e["assistant_draft"] + txt) if append else txt, limit)
             if not e["active_tools"]:
                 e["phase"] = "streaming"
                 if not e.get("active_tool_kind"):
                     e["activity_kind"] = "writing"
-            return self._copy_entry(e)
+            self._sync_active_turn_locked(e)
+            snap = self._copy_entry(e)
+        self._maybe_mirror_sidecar(root_swarm_id=snap["root_swarm_id"])
+        return snap
 
     def set_generating(
         self,
@@ -870,7 +1255,10 @@ class LiveMemberStreamStore:
             e["activity_detail"] = a_detail
             if not e["active_tools"]:
                 e["phase"] = "streaming"
-            return self._copy_entry(e)
+            self._sync_active_turn_locked(e)
+            snap = self._copy_entry(e)
+        self._maybe_mirror_sidecar(root_swarm_id=snap["root_swarm_id"])
+        return snap
 
     def tool_start(
         self,
@@ -911,7 +1299,10 @@ class LiveMemberStreamStore:
             e["activity_kind"] = t_kind or str(e.get("activity_kind") or "")
             e["activity_detail"] = t_label[:240]
             e["phase"] = "tool_running"
-            return self._copy_entry(e)
+            self._sync_active_turn_locked(e)
+            snap = self._copy_entry(e)
+        self._maybe_mirror_sidecar(root_swarm_id=snap["root_swarm_id"])
+        return snap
 
     def tool_end(
         self,
@@ -966,7 +1357,10 @@ class LiveMemberStreamStore:
                 e["activity_kind"] = ""
                 e["activity_detail"] = ""
                 e["phase"] = "awaiting_tool"
-            return self._copy_entry(e)
+            self._sync_active_turn_locked(e)
+            snap = self._copy_entry(e)
+        self._maybe_mirror_sidecar(root_swarm_id=snap["root_swarm_id"])
+        return snap
 
     def rekey_active_tool(self, session_id: str, old_tid: str, new_tid: str) -> dict[str, Any] | None:
         """Replace a temporary synthetic tool_call_id with the canonical tool_call_id."""
@@ -998,6 +1392,7 @@ class LiveMemberStreamStore:
             e["stream_gen"] = gen
             e["seq"] = seq
             e["updated_ts"] = now
+            self._sync_active_turn_locked(e)
             return self._copy_entry(e)
 
     def begin_iteration(self, session_id: str) -> dict[str, Any] | None:
@@ -1038,6 +1433,7 @@ class LiveMemberStreamStore:
             e["stream_gen"] = gen
             e["seq"] = seq
             e["updated_ts"] = now
+            self._sync_active_turn_locked(e)
             return self._copy_entry(e)
 
     def settle_session(
@@ -1051,22 +1447,32 @@ class LiveMemberStreamStore:
             return None
         now = float(settled_ts) if settled_ts is not None else time.time()
         with self._lock:
+            self._active_turns.pop(sid, None)
             e = self._entries.get(sid)
             if e is None:
-                return None
-            self._entries.move_to_end(sid)
-            e["active_tools"] = {}
-            e["active_tool_name"] = ""
-            e["active_tool_kind"] = ""
-            e["activity_kind"] = ""
-            e["activity_detail"] = ""
-            e["phase"] = "settled"
-            e["settled_ts"] = now
-            e["updated_ts"] = now
-            gen, seq = self._alloc_cursor(sid, start_new=False)
-            e["stream_gen"] = gen
-            e["seq"] = seq
-            return self._copy_entry(e)
+                is_empty = len(self._active_turns) == 0
+                snap = None
+            else:
+                self._entries.move_to_end(sid)
+                e["active_tools"] = {}
+                e["active_tool_name"] = ""
+                e["active_tool_kind"] = ""
+                e["activity_kind"] = ""
+                e["activity_detail"] = ""
+                e["phase"] = "settled"
+                e["settled_ts"] = now
+                e["updated_ts"] = now
+                gen, seq = self._alloc_cursor(sid, start_new=False)
+                e["stream_gen"] = gen
+                e["seq"] = seq
+                self._evict_settled_locked()
+                is_empty = len(self._active_turns) == 0
+                snap = self._copy_entry(e)
+        self._maybe_mirror_sidecar(
+            root_swarm_id=str((snap or {}).get("root_swarm_id") or ""),
+            force=is_empty,
+        )
+        return snap
 
     def clear_session(self, session_id: str, *, expected_gen: int | None = None) -> dict[str, Any] | None:
         sid = str(session_id or "").strip()
@@ -1077,10 +1483,36 @@ class LiveMemberStreamStore:
                 cur = self._entries.get(sid)
                 if cur is None or int(cur.get("stream_gen") or 0) != int(expected_gen):
                     return None
+            self._active_turns.pop(sid, None)
             old = self._entries.pop(sid, None)
             if self._hub is None:
                 self._local_cleared.add(sid)
-            return self._copy_entry(old) if old is not None else None
+            is_empty = len(self._active_turns) == 0
+            snap = self._copy_entry(old) if old is not None else None
+        self._maybe_mirror_sidecar(
+            root_swarm_id=str((snap or {}).get("root_swarm_id") or ""),
+            force=is_empty,
+        )
+        return snap
+
+    def has_active_turn(self, session_id: str) -> bool:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        with self._lock:
+            return sid in self._active_turns
+
+    def active_turn_meta(self, session_id: str) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            meta = self._active_turns.get(sid)
+            return dict(meta) if meta is not None else None
+
+    def active_turn_count(self) -> int:
+        with self._lock:
+            return len(self._active_turns)
 
     def snapshot(self, session_id: str) -> dict[str, Any] | None:
         sid = str(session_id or "").strip()
@@ -1115,6 +1547,14 @@ class LiveMemberStreamStore:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._active_turns.clear()
+            dirs = list(dict.fromkeys([d for d in (self._bus_dir, *self._root_bus_dirs.values()) if d]))
+        for d in dirs:
+            write_live_state_sidecar(d, None, force=True)
+        with _SIDECAR_LOCK:
+            extra_dirs = [d for d in (_SIDECAR_DEFAULT_DIR, *_SIDECAR_BOUND_DIRS.values()) if d and d not in dirs]
+        for d in extra_dirs:
+            write_live_state_sidecar(d, None, force=True)
 
     def get(self, session_id: str, default: Any = None) -> Any:
         snap = self.snapshot(session_id)
@@ -1357,6 +1797,14 @@ def stream_clear(
 
 def stream_snapshot(session_id: str) -> dict[str, Any] | None:
     return LIVE_MEMBER_STREAM.snapshot(session_id)
+
+
+def stream_has_active_turn(session_id: str) -> bool:
+    return LIVE_MEMBER_STREAM.has_active_turn(session_id)
+
+
+def stream_active_turn_meta(session_id: str) -> dict[str, Any] | None:
+    return LIVE_MEMBER_STREAM.active_turn_meta(session_id)
 
 
 def stream_rekey_tool(session_id: str, old_tid: str, new_tid: str) -> dict[str, Any] | None:
