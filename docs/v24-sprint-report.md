@@ -1,7 +1,7 @@
 # hermes-swarm v24.0.0 — Sprint Completion Report
 
-> **Candidate:** `5fdd85445132c878a72a3a3b6bef74a5a6e73f52` · branch `v24-production-hardening`
-> **Remote:** `github.com/MAHDI-AQ/hermes-swarm` — `master` and `v24-production-hardening` both at `5fdd854`
+> **Candidate:** code `5fdd85445132c878a72a3a3b6bef74a5a6e73f52` · docs tip `f8df0a0` · branch `v24-production-hardening`
+> **Remote:** `github.com/MAHDI-AQ/hermes-swarm` — `master` and `v24-production-hardening` both at the docs tip
 > **Date:** 2026-12-11 · **Scope:** Waves 0–5 of the 2026-12-10 architecture consultation
 > **Verdict:** `WORKING` for source, gate, build, install, and push. Two rows remain `UNVERIFIED`: a real multi-agent swarm run, and a real locked-file Windows upgrade.
 
