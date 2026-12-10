@@ -118,12 +118,14 @@ def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
     with pytest.raises(ValueError):
         policies.resolve_role_profile("cto", strict=True)
 
-    # Conditional scoped writes vs read_only=True lock
+    # Conditional scoped writes vs B3 read_only clamping
     br = policies.resolve_role_profile("briefer", strict=True)
     assert policies.resolve_effective_write_policy(br, allowed_paths=[]).can_write is False
     eff_br = policies.resolve_effective_write_policy(br, allowed_paths=["docs/brief.md"])
-    assert eff_br.can_write is True and eff_br.write_paths[0] == "docs/brief.md"
-    assert "evidence/**" in eff_br.write_paths
+    assert eff_br.can_write is False and eff_br.review_paths == ("docs/brief.md",)
+    eff_br_rw = policies.resolve_effective_write_policy(br, allowed_paths=["docs/brief.md"], read_only=False)
+    assert eff_br_rw.can_write is True and eff_br_rw.write_paths[0] == "docs/brief.md"
+    assert ".swarm/**" in eff_br_rw.write_paths
     assert policies.resolve_effective_write_policy(br, allowed_paths=["docs/brief.md"], read_only=True).can_write is False
 
     # Documenter explicit allowed_paths overrides default_path_globs

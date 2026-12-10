@@ -1,6 +1,7 @@
-"""Single source of truth for swarm role profiles, write policies, and marketplace toolset inheritance."""
+"""Single source of truth for swarm role profiles, write policies, capabilities, and config defaults."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import posixpath
@@ -9,37 +10,69 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from . import path_utils as _path_utils
+except ImportError:
+    _path_utils = None
+
+DEFAULT_MAX_ATTEMPTS = 2
+
+CONFIG_CHOICES: dict[str, tuple[str, ...]] = {
+    "default_topology": (
+        "auto",
+        "hub_spoke",
+        "workstream_pods",
+        "pipeline",
+        "adversarial",
+        "research_council",
+        "minimal",
+        "managed",
+        "triad",
+    ),
+    "qa_gate_mode": ("strict", "adaptive", "advisory"),
+    "mascot_motion": ("smooth", "minimal", "reduced", "full", "off"),
+    "default_members_density": ("auto", "cards", "matrix", "compact", "expanded"),
+    "isolation_mode": ("auto", "worktree", "shared_claims"),
+    "tier3_overnight_policy": ("queue", "block"),
+    "activation_mode": ("dynamic", "explicit", "slash_only", "off"),
+    "claims_enforce": ("auto", "off", "warn", "refuse"),
+}
+
+CONFIG_DEFAULTS: dict[str, Any] = {
+    "max_concurrent_children": 16,
+    "tree_cap": 0,
+    "swarm_max_members": 0,
+    "max_spawn_depth": 0,
+    "max_wakes_per_member": 0,
+    "max_pair_bounces": 6,
+    "default_topology": "auto",
+    "qa_gate_mode": "strict",
+    "require_visual_qa": True,
+    "mascot_motion": "smooth",
+    "default_members_density": "auto",
+    "collapse_completed_threshold": 12,
+    "max_cost_usd_default": 0.0,
+    "default_epoch_cap": 10,
+    "auto_model_routing": False,
+    "notify_on_complete": True,
+    "isolation_mode": "auto",
+    "tier3_overnight_policy": "queue",
+    "oracle_anti_tamper": True,
+    "playbooks_opt_in": False,
+    "enable_flamegraph_spans": True,
+    "dynamic_topology_morph": True,
+    "record_globs": "",
+    "activation_mode": "dynamic",
+    "claims_enforce": "auto",
+    "retention_days": 14,
+    "swarm_model_tiers": {},
+}
+
 _COORDINATOR_COORD_GLOBS: tuple[str, ...] = (
     "docs/**",
-    # Swarm record roots: the coordinator owns the audit trail even while lanes hold the code.
-    "Evidence/**",
-    "evidence/**",
-    "Handoffs/**",
-    "handoffs/**",
-    "Authority/**",
-    "authority/**",
-    "Execution/**",
-    "execution/**",
-    "Plans/**",
-    "plans/**",
-    "claims/**",
-    "Claims/**",
-    "notes/**",
-    "*CONTRACT*.md",
-    "*HANDOFF*.md",
-    "*SPEC*.md",
-    "*RFC*.md",
-    "README.md",
-    "outline.md",
-    "editorial-plan.md",
-    "research-plan.md",
-    "glossary.md",
-    "rubric.md",
-    "brief.md",
-    "synthesis.md",
-    "report.md",
-    "plan.md",
-    "spec.md",
+    "*.md",
+    "**/*.md",
+    ".swarm/**",
 )
 _LOCALIZATION_GLOBS: tuple[str, ...] = (
     "locales/**",
@@ -80,6 +113,10 @@ class RoleProfile:
     ephemeral: bool = False
     blinded_review: bool = False
 
+    @property
+    def read_only_by_default(self) -> bool:
+        return bool(self.can_judge or not self.allow_write_by_default)
+
     # Backward-compatible attribute aliases for v7 callers
     @property
     def allow_write(self) -> bool:
@@ -105,6 +142,40 @@ class EffectiveWritePolicy:
     read_only: bool
     profile_name: str
     clamped: bool = False
+
+
+@dataclass(frozen=True)
+class EffectiveCapabilities:
+    """Unified effective capability resolution across write paths, review paths, worktrees, scratch, and publish."""
+
+    profile_name: str
+    can_manage: bool
+    can_write: bool
+    can_mutating_shell: bool
+    can_judge: bool
+    read_only: bool
+    write_paths: tuple[str, ...]
+    review_paths: tuple[str, ...]
+    record_paths: tuple[str, ...]
+    allowed_paths: tuple[str, ...]
+    publish_roots: tuple[str, ...]
+    worktree_path: str = ""
+    scratch_dir: str = ""
+    isolation_mode: str = "auto"
+    toolsets: tuple[str, ...] = ()
+    clamped: bool = False
+
+    def can_publish_path(self, candidate: str, *, project_roots: Any = None) -> bool:
+        return is_publish_path_allowed(
+            candidate,
+            publish_roots=self.publish_roots,
+            write_paths=self.write_paths,
+            allowed_paths=self.allowed_paths,
+            review_paths=self.review_paths,
+            worktree_path=self.worktree_path,
+            scratch_dir=self.scratch_dir,
+            project_roots=project_roots,
+        )
 
 
 ROLE_PROFILES: dict[str, RoleProfile] = {
@@ -629,6 +700,8 @@ ROLE_ALIASES: dict[str, str] = {
     "inspector": "researcher",
     "forensics": "researcher",
     "curator": "librarian",
+    "knowledge": "librarian",
+    "vault": "librarian",
     # Implementation & Design
     "engineer": "coder",
     "developer": "coder",
@@ -744,13 +817,16 @@ def _coerce_str_tuple(raw: Any) -> tuple[str, ...]:
 
 
 def _is_lane_scratch_path(raw_p: str, segs: list[str]) -> bool:
-    """Return True strictly for <HERMES_HOME>/cache/scratch/<scope>/<lane> per-lane scratch dirs."""
+    """Return True for per-lane scratch dirs under cache/scratch or sessions/<owner>/scratch."""
     if len(segs) < 4:
         return False
     for i in range(len(segs) - 3):
         if segs[i] == "cache" and segs[i + 1] == "scratch":
             tail = segs[i + 2 :]
             return len(tail) >= 2 and all(s and s not in (".", "..") and not any(ch in s for ch in "*?[") for s in tail[:2])
+        if segs[i] == "sessions" and i + 2 < len(segs) and segs[i + 2] == "scratch":
+            tail = segs[i + 3 :]
+            return len(tail) >= 1 and all(s and s not in (".", "..") and not any(ch in s for ch in "*?[") for s in tail[:2])
     return False
 
 
@@ -770,15 +846,9 @@ def _looks_like_file_path(raw_p: str, base_lower: str) -> bool:
 
 
 def _is_coord_doc_name(base_lower: str) -> bool:
-    if base_lower == "readme.md":
+    if base_lower in ("readme.md", "spec.md", "plan.md", "report.md", "brief.md", "rubric.md"):
         return True
-    return base_lower.endswith(".md") and any(
-        tok in base_lower
-        for tok in (
-            "contract", "handoff", "spec", "rfc", "outline", "editorial-plan",
-            "research-plan", "glossary", "rubric", "brief", "synthesis", "report", "plan",
-        )
-    )
+    return base_lower.endswith(".md")
 
 
 def _normalize_clamp_posix(raw_p: str) -> tuple[str, bool]:
@@ -786,7 +856,6 @@ def _normalize_clamp_posix(raw_p: str) -> tuple[str, bool]:
     p_fwd = str(raw_p or "").strip().replace("\\", "/")
     if not p_fwd:
         return "", True
-    # Reject explicit '..' segments mixed with glob wildcards (e.g. 'docs/../*.py').
     if any(ch in p_fwd for ch in "*?[") and ".." in p_fwd.split("/"):
         return "", True
     if len(p_fwd) >= 2 and p_fwd[1] == ":" and p_fwd[0].isalpha():
@@ -802,8 +871,72 @@ def _normalize_clamp_posix(raw_p: str) -> tuple[str, bool]:
     return norm, False
 
 
-def _clamp_coordinator_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
-    """Restrict coordinator/lead allowed_paths to coordination docs inside each root plus lane scratch."""
+def _norm_glob_str(raw: str, *, case_insensitive: bool | None = None) -> str:
+    txt = str(raw or "").strip().replace("\\", "/")
+    while txt.startswith("./"):
+        txt = txt[2:]
+    if txt != "/" and txt.endswith("/"):
+        txt = txt.rstrip("/")
+    ci = (os.name == "nt") if case_insensitive is None else bool(case_insensitive)
+    return txt.lower() if ci else txt
+
+
+def _glob_segments_match(pat_segs: list[str], path_segs: list[str]) -> bool:
+    pi = si = 0
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == len(pat_segs) and j == len(path_segs):
+            res = True
+        elif i == len(pat_segs):
+            res = False
+        elif pat_segs[i] == "**":
+            res = _dp(i + 1, j) or (j < len(path_segs) and _dp(i, j + 1))
+        elif j == len(path_segs):
+            res = False
+        else:
+            res = fnmatch.fnmatchcase(path_segs[j], pat_segs[i]) and _dp(i + 1, j + 1)
+        memo[key] = res
+        return res
+
+    return _dp(pi, si)
+
+
+def match_path_glob(path: str, pattern: str, *, case_insensitive: bool | None = None) -> bool:
+    """Cross-OS segment-aware glob matching supporting '**', '*', '?', and case-insensitive nt/record globs."""
+    ci = (os.name == "nt") if case_insensitive is None else bool(case_insensitive)
+    p = _norm_glob_str(path, case_insensitive=ci)
+    pat = _norm_glob_str(pattern, case_insensitive=ci)
+    if not p or not pat:
+        return False
+    if pat in ("*", "**", "."):
+        return True
+    if p == pat:
+        return True
+    pat_segs = [s for s in pat.split("/") if s]
+    path_segs = [s for s in p.split("/") if s]
+    if _glob_segments_match(pat_segs, path_segs):
+        return True
+    if not any(ch in pat for ch in "*?["):
+        pref = pat + "/"
+        if p.startswith(pref):
+            return True
+    return False
+
+
+def _matches_any_glob(norm_path: str, patterns: tuple[str, ...]) -> bool:
+    return any(match_path_glob(norm_path, pat, case_insensitive=True) for pat in patterns if pat)
+
+
+def _clamp_coordinator_paths(paths: tuple[str, ...], *, record_paths: Any = None) -> tuple[str, ...]:
+    """Restrict coordinator/lead allowed_paths to coordination docs, explicit record_paths/record_globs, and scratch."""
+    rec_override = _RECORD_GLOBS_OVERRIDE or ()
+    rec_explicit = _coerce_str_tuple(record_paths)
+    active_rec_globs = tuple(dict.fromkeys((*rec_override, *rec_explicit)))
+    coord_globs = tuple(dict.fromkeys((*_COORDINATOR_COORD_GLOBS, *active_rec_globs)))
     out: list[str] = []
     for raw_p in paths:
         norm, rejected = _normalize_clamp_posix(raw_p)
@@ -811,11 +944,11 @@ def _clamp_coordinator_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
             continue
         root_clean = "/" if norm == "/" else norm.rstrip("/")
         segs = [s for s in root_clean.lower().split("/") if s]
-        if _is_lane_scratch_path(norm, segs):
+        if _is_lane_scratch_path(norm, segs) or ".swarm" in segs:
             out.append(norm)
             continue
         if norm in (".", "./", "*", "**", "./**") or root_clean == ".":
-            out.extend(_COORDINATOR_COORD_GLOBS)
+            out.extend(coord_globs)
             continue
         base = segs[-1] if segs else ""
         has_wild = any(ch in norm for ch in "*?[")
@@ -828,25 +961,22 @@ def _clamp_coordinator_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
         if _is_coord_doc_name(base):
             out.append(norm)
             continue
+        if active_rec_globs and _matches_any_glob(norm, active_rec_globs):
+            out.append(norm)
+            continue
         if has_wild or _looks_like_file_path(norm, base):
             continue
         prefix = "/" if root_clean == "/" else (f"{root_clean}/" if root_clean else "")
-        out.extend(f"{prefix}{pat}" for pat in _COORDINATOR_COORD_GLOBS)
+        out.extend(f"{prefix}{pat}" for pat in coord_globs)
+    if rec_explicit:
+        for rp in rec_explicit:
+            norm_rp, rejected = _normalize_clamp_posix(rp)
+            if not rejected and norm_rp:
+                out.append(norm_rp)
     return tuple(dict.fromkeys(out))
 
 
-_DEFAULT_RECORD_GLOBS: tuple[str, ...] = (
-    # The swarm's own audit trail. Project-relative and convention-only: any writable lane may keep
-    # claims and evidence even when its assigned paths are a narrow slice of the tree. Installers who
-    # use different folder names override this with the `record_globs` setting.
-    "Evidence/**",
-    "evidence/**",
-    "claims/**",
-    "Claims/**",
-    "claim.json",
-    "Handoffs/**",
-    "handoffs/**",
-)
+_DEFAULT_RECORD_GLOBS: tuple[str, ...] = (".swarm/**",)
 
 _RECORD_GLOBS_OVERRIDE: tuple[str, ...] | None = None
 
@@ -859,7 +989,7 @@ def set_record_globs(globs: Any) -> None:
 
 
 def record_globs() -> tuple[str, ...]:
-    """Active record-write globs (config override or the shipped defaults)."""
+    """Active record-write globs (config override or the shipped minimal defaults)."""
     return _RECORD_GLOBS_OVERRIDE or _DEFAULT_RECORD_GLOBS
 
 
@@ -869,11 +999,18 @@ def resolve_effective_write_policy(
     allowed_paths: Any = None,
     read_only: bool | None = None,
     allow_code_writes: bool = False,
+    record_paths: Any = None,
+    can_write: bool | None = None,
+    can_shell: bool | None = None,
+    can_judge: bool | None = None,
 ) -> EffectiveWritePolicy:
-    """Compute effective write & mutating-shell rights given role profile + scope overrides."""
+    """Compute effective write & mutating-shell rights given role profile + scope/capability overrides."""
     prof = profile if isinstance(profile, RoleProfile) else resolve_role_profile(str(profile or ""))
     paths = _coerce_str_tuple(allowed_paths)
-    if read_only is True:
+    rec_paths = _coerce_str_tuple(record_paths)
+    eff_judge = bool(prof.can_judge) if can_judge is None else bool(can_judge)
+    eff_ro_default = bool(eff_judge or not prof.allow_write_by_default)
+    if read_only is True or can_write is False:
         return EffectiveWritePolicy(
             can_write=False,
             can_mutating_shell=False,
@@ -884,7 +1021,7 @@ def resolve_effective_write_policy(
         )
     if is_coordinator_role(prof.name) and not allow_code_writes:
         if paths:
-            clamped = _clamp_coordinator_paths(paths)
+            clamped = _clamp_coordinator_paths(paths, record_paths=rec_paths)
             if not clamped:
                 return EffectiveWritePolicy(
                     can_write=False,
@@ -895,38 +1032,57 @@ def resolve_effective_write_policy(
                     profile_name=prof.name,
                     clamped=True,
                 )
+            eff_shell = False if can_shell is None else bool(can_shell)
             return EffectiveWritePolicy(
                 can_write=True,
-                can_mutating_shell=False,
+                can_mutating_shell=eff_shell,
                 write_paths=clamped,
                 review_paths=(),
                 read_only=False,
                 profile_name=prof.name,
                 clamped=True,
             )
+        base_coord = tuple(prof.default_path_globs) or _COORDINATOR_COORD_GLOBS
+        extra_rec = (*(_RECORD_GLOBS_OVERRIDE or ()), *rec_paths)
+        eff_coord_paths = tuple(dict.fromkeys((*base_coord, *extra_rec))) if extra_rec else base_coord
+        eff_shell = False if can_shell is None else bool(can_shell)
         return EffectiveWritePolicy(
             can_write=True,
-            can_mutating_shell=False,
-            write_paths=tuple(prof.default_path_globs) or _COORDINATOR_COORD_GLOBS,
+            can_mutating_shell=eff_shell,
+            write_paths=eff_coord_paths,
             review_paths=(),
             read_only=False,
             profile_name=prof.name,
             clamped=True,
         )
-    if paths and (prof.allow_write_by_default or prof.allow_scoped_write or read_only is False):
+    explicit_write_unlock = (read_only is False) or (can_write is True)
+    can_scoped = (
+        bool(paths)
+        and (prof.allow_write_by_default or prof.allow_scoped_write or explicit_write_unlock)
+        and (not eff_ro_default or explicit_write_unlock)
+    )
+    if can_scoped:
+        eff_shell = bool(prof.allow_mutating_shell_by_default or prof.allow_scoped_shell) if can_shell is None else bool(can_shell)
         return EffectiveWritePolicy(
             can_write=True,
-            can_mutating_shell=bool(prof.allow_mutating_shell_by_default or prof.allow_scoped_shell),
-            write_paths=tuple(dict.fromkeys((*paths, *record_globs()))),
+            can_mutating_shell=eff_shell,
+            write_paths=tuple(dict.fromkeys((*paths, *record_globs(), *rec_paths))),
             review_paths=(),
             read_only=False,
             profile_name=prof.name,
         )
-    if prof.allow_write_by_default or read_only is False:
+    if (prof.allow_write_by_default and not eff_ro_default) or explicit_write_unlock:
+        base_globs = tuple(prof.default_path_globs) or ("**",)
+        if "**" not in base_globs:
+            extra_rec = (*(_RECORD_GLOBS_OVERRIDE or ()), *rec_paths)
+            eff_globs = tuple(dict.fromkeys((*base_globs, *extra_rec))) if extra_rec else base_globs
+        else:
+            eff_globs = base_globs
+        eff_shell = bool(prof.allow_mutating_shell_by_default) if can_shell is None else bool(can_shell)
         return EffectiveWritePolicy(
             can_write=True,
-            can_mutating_shell=bool(prof.allow_mutating_shell_by_default),
-            write_paths=tuple(prof.default_path_globs) or ("**",),
+            can_mutating_shell=eff_shell,
+            write_paths=eff_globs,
             review_paths=(),
             read_only=False,
             profile_name=prof.name,
@@ -1034,8 +1190,11 @@ def is_leaf_role(role_profile: str) -> bool:
     return not resolve_role_profile(key).can_manage
 
 
+_ROLE_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
 def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
-    """Map role_name / role_profile cleanly to one of the canonical UI/bus roles."""
+    """Map role_name / role_profile cleanly to one of the canonical UI/bus roles via declarative lookup."""
     for candidate in (role_profile, role_name):
         raw = str(candidate or "").strip().lower()
         if not raw:
@@ -1046,56 +1205,188 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
             return raw
         if raw in ROLE_ALIASES:
             return ROLE_ALIASES[raw]
-    rn = str(role_name or "").strip().lower()
-    if "coord" in rn or "orchestr" in rn or "manager" in rn:
-        return "coordinator"
-    if "lead" in rn or "supervis" in rn:
-        return "lead"
-    if "arch" in rn:
-        return "architect"
-    if "strat" in rn:
-        return "strategist"
-    if "plan" in rn or "roadmap" in rn or re.search(r"\bpm\b", rn):
-        return "planner"
-    if "analy" in rn or "metric" in rn or re.search(r"\bdata\b", rn):
-        return "analyst"
-    if "secretar" in rn or "scribe" in rn or "minute" in rn:
-        return "secretary"
-    if "chore" in rn or "janit" in rn or "hygien" in rn or "clean" in rn or "steward" in rn:
-        return "chore"
-    if "debug" in rn or "triag" in rn:
-        return "debugger"
-    if "secur" in rn or "appsec" in rn or re.search(r"\bsec\b", rn):
-        return "security"
-    if "perf" in rn or "bench" in rn or "profil" in rn:
-        return "perf"
-    if "devops" in rn or "sre" in rn or "release" in rn or "infra" in rn:
-        return "devops"
-    if "synth" in rn or "distil" in rn:
-        return "synthesizer"
-    if "edit" in rn or "copywrit" in rn or "proofread" in rn:
-        return "editor"
-    if "critic" in rn or "a11y" in rn or "accessib" in rn:
-        return "critic"
-    if "librar" in rn or "obsidian" in rn or "vault" in rn or "knowledge" in rn:
-        return "librarian"
-    if "research" in rn or "scout" in rn or "explor" in rn:
-        return "researcher"
-    if "brief" in rn:
-        return "briefer"
-    if "design" in rn or "visual" in rn or "ui" in rn or "ux" in rn or "css" in rn:
-        return "designer"
-    if "break" in rn or "fuzz" in rn or "red-team" in rn or "redteam" in rn or "adversar" in rn:
-        return "breaker"
-    if "audit" in rn or "fact" in rn:
-        return "auditor"
-    if "verif" in rn or "review" in rn or "test" in rn or "qa" in rn:
-        return "verifier"
-    if "doc" in rn or "readme" in rn or "writ" in rn:
-        return "documenter"
-    if "refin" in rn or "merg" in rn or "integrat" in rn:
-        return "refinery"
+    tokens = _ROLE_TOKEN_RE.findall(str(role_name or "").strip().lower())
+    for tok in reversed(tokens):
+        if tok == "primary":
+            return "primary"
+        if tok in ROLE_PROFILES:
+            return tok
+    for tok in reversed(tokens):
+        if tok in ROLE_ALIASES:
+            return ROLE_ALIASES[tok]
     return "coder"
+
+
+def _concrete_dir_from_pattern(raw_pat: str, project_roots: tuple[str, ...]) -> list[str]:
+    pat = str(raw_pat or "").strip()
+    if not pat:
+        return []
+    fwd = pat.replace("\\", "/")
+    if "*" in fwd or "?" in fwd or "[" in fwd:
+        cut = len(fwd)
+        for ch in "*?[":
+            idx = fwd.find(ch)
+            if idx != -1 and idx < cut:
+                cut = idx
+        prefix = fwd[:cut]
+        last_sep = prefix.rfind("/")
+        prefix = prefix[:last_sep] if last_sep != -1 else ""
+        if not prefix or prefix in (".", ".."):
+            return []
+        fwd = prefix
+    if fwd in (".", "./"):
+        return list(project_roots)
+    p = Path(fwd)
+    if p.is_absolute() or (len(fwd) >= 2 and fwd[1] == ":" and fwd[0].isalpha()):
+        cand = p.parent if _looks_like_file_path(fwd, p.name.lower()) else p
+        return [str(cand)]
+    if not project_roots:
+        return []
+    out: list[str] = []
+    for root in project_roots:
+        base = Path(root)
+        joined = base / fwd
+        cand = joined.parent if _looks_like_file_path(str(joined), joined.name.lower()) else joined
+        out.append(str(cand))
+    return out
+
+
+def _is_unsafe_bus_internal_path(candidate: str) -> bool:
+    fwd = str(candidate or "").strip().replace("\\", "/").lower()
+    if not fwd:
+        return True
+    if any(seg in fwd for seg in ("swarm_bus.db", "session_lineage.db", "playbooks.db", "/swarm.db")):
+        return True
+    if "/swarm-bus/sessions/" in fwd and "/scratch/" not in fwd and "/blobs/" not in fwd:
+        return True
+    return False
+
+
+def is_publish_path_allowed(
+    candidate: str,
+    *,
+    publish_roots: tuple[str, ...] = (),
+    write_paths: tuple[str, ...] = (),
+    allowed_paths: tuple[str, ...] = (),
+    review_paths: tuple[str, ...] = (),
+    worktree_path: str = "",
+    scratch_dir: str = "",
+    project_roots: Any = None,
+) -> bool:
+    """Return True if candidate is safe and authorized for artifact publishing under unified policy."""
+    raw = str(candidate or "").strip()
+    if not raw or "\x00" in raw or _is_unsafe_bus_internal_path(raw):
+        return False
+    p_fwd = raw.replace("\\", "/")
+    if ".." in [seg for seg in p_fwd.split("/") if seg]:
+        try:
+            resolved = Path(raw).resolve()
+        except Exception:
+            return False
+    else:
+        try:
+            resolved = Path(raw).resolve()
+        except Exception:
+            resolved = Path(os.path.abspath(raw))
+    if _path_utils is not None:
+        is_within = _path_utils.is_within_root
+    else:
+        def is_within(path_v: str | os.PathLike[str], root_v: str | os.PathLike[str]) -> bool:
+            try:
+                rp = Path(path_v).resolve()
+                rr = Path(root_v).resolve()
+                return rp == rr or rr in rp.parents
+            except Exception:
+                return False
+
+    for root in (*publish_roots, worktree_path, scratch_dir, *_coerce_str_tuple(project_roots)):
+        if root and is_within(resolved, root):
+            return True
+
+    proj_list = _coerce_str_tuple(project_roots)
+    rel_candidates: list[str] = [p_fwd]
+    for pr in proj_list:
+        try:
+            rel = resolved.relative_to(Path(pr).resolve()).as_posix()
+            rel_candidates.append(rel)
+        except Exception:
+            pass
+    for pat in (*write_paths, *allowed_paths, *review_paths):
+        if any(match_path_glob(rc, pat, case_insensitive=(os.name == "nt")) for rc in rel_candidates):
+            return True
+    return False
+
+
+def resolve_effective_capabilities(
+    profile: RoleProfile | str,
+    *,
+    allowed_paths: Any = None,
+    review_paths: Any = None,
+    record_paths: Any = None,
+    worktree_path: str = "",
+    scratch_dir: str = "",
+    project_roots: Any = None,
+    read_only: bool | None = None,
+    can_write: bool | None = None,
+    can_shell: bool | None = None,
+    can_judge: bool | None = None,
+    allow_code_writes: bool = False,
+    isolation_mode: str = "auto",
+    parent_toolsets: Any = None,
+    explicit_toolsets: Any = None,
+) -> EffectiveCapabilities:
+    """Resolve unified write, review, worktree, scratch, publish-root, and toolset capabilities."""
+    prof = profile if isinstance(profile, RoleProfile) else resolve_role_profile(str(profile or ""))
+    eff_judge = bool(prof.can_judge) if can_judge is None else bool(can_judge)
+    raw_allowed = _coerce_str_tuple(allowed_paths)
+    raw_review = _coerce_str_tuple(review_paths)
+    raw_record = _coerce_str_tuple(record_paths)
+    proj_tuple = _coerce_str_tuple(project_roots)
+
+    eff_write = resolve_effective_write_policy(
+        prof,
+        allowed_paths=raw_allowed or None,
+        read_only=read_only,
+        allow_code_writes=allow_code_writes,
+        record_paths=raw_record or None,
+        can_write=can_write,
+        can_shell=can_shell,
+        can_judge=can_judge,
+    )
+    merged_review = tuple(dict.fromkeys((*eff_write.review_paths, *raw_review)))
+    pub_roots_list: list[str] = []
+    if worktree_path:
+        pub_roots_list.append(str(worktree_path).strip())
+    if scratch_dir:
+        pub_roots_list.append(str(scratch_dir).strip())
+    pub_roots_list.extend(proj_tuple)
+    for pat in (*eff_write.write_paths, *raw_allowed, *merged_review, *raw_record):
+        pub_roots_list.extend(_concrete_dir_from_pattern(pat, proj_tuple))
+    pub_roots = tuple(dict.fromkeys(r for r in pub_roots_list if r))
+
+    toolsets = resolve_child_toolsets(prof, parent_toolsets=parent_toolsets, explicit_toolsets=explicit_toolsets)
+    iso = str(isolation_mode or "auto").strip().lower()
+    if iso not in CONFIG_CHOICES["isolation_mode"]:
+        iso = "auto"
+
+    return EffectiveCapabilities(
+        profile_name=prof.name,
+        can_manage=bool(prof.can_manage),
+        can_write=bool(eff_write.can_write),
+        can_mutating_shell=bool(eff_write.can_mutating_shell),
+        can_judge=eff_judge,
+        read_only=bool(eff_write.read_only),
+        write_paths=eff_write.write_paths,
+        review_paths=merged_review,
+        record_paths=raw_record,
+        allowed_paths=raw_allowed,
+        publish_roots=pub_roots,
+        worktree_path=str(worktree_path or "").strip(),
+        scratch_dir=str(scratch_dir or "").strip(),
+        isolation_mode=iso,
+        toolsets=toolsets,
+        clamped=bool(eff_write.clamped),
+    )
 
 
 def infer_model_family(model_name: str) -> str:

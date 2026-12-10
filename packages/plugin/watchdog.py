@@ -38,6 +38,27 @@ _LONG_RUNNING_TOOLS = frozenset({"terminal", "browser_exec", "execute_code"})
 _BUDGETS_MAX = 2048
 _BOOT_TS = time.time()
 _STANDALONE_PKG = "_hermes_swarm_plugin_pkg"
+_DEFAULT_THRESHOLDS: dict[str, float] = {
+    "poll_s": POLL_DEFAULT_S,
+    "scope_grace_s": SCOPE_GRACE_S,
+    "member_start_grace_s": MEMBER_START_GRACE_S,
+    "zombie_active_stale_s": ZOMBIE_ACTIVE_STALE_S,
+    "all_parked_stale_s": ALL_PARKED_STALE_S,
+    "parked_active_step_stale_s": PARKED_ACTIVE_STEP_STALE_S,
+    "unread_mention_stale_s": UNREAD_MENTION_STALE_S,
+    "pending_wake_stale_s": PENDING_WAKE_STALE_S,
+    "stale_esc_s": STALE_ESC_S,
+    "idle_abandonment_s": IDLE_ABANDONMENT_S,
+    "heartbeat_default_s": HEARTBEAT_DEFAULT_S,
+    "heartbeat_long_tool_s": HEARTBEAT_LONG_TOOL_S,
+    "nudge_backoff_1_to_2_s": NUDGE_BACKOFF_1_TO_2_S,
+    "nudge_backoff_2_to_esc_s": NUDGE_BACKOFF_2_TO_ESC_S,
+}
+
+try:
+    from . import path_utils as _path_utils
+except Exception:  # pragma: no cover
+    _path_utils = None  # type: ignore[assignment]
 
 _STATE_LOCK = threading.RLock()
 _SWEEP_LOCK = threading.Lock()
@@ -49,6 +70,7 @@ _THREAD: threading.Thread | None = None
 _CTX: Any = None
 _POLL_S = POLL_DEFAULT_S
 _BUDGETS: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
+_FROZEN_NOTIFIED: collections.OrderedDict[tuple[str, int, int], float] = collections.OrderedDict()
 _STATS: dict[str, Any] = {
     "sweeps": 0,
     "actions": 0,
@@ -59,6 +81,21 @@ _STATS: dict[str, Any] = {
 
 
 def _resolve_mod(name: str) -> Any:
+    if _path_utils is not None:
+        loader = getattr(_path_utils, "load_sibling_module", None)
+        if callable(loader):
+            try:
+                loaded = loader(
+                    name,
+                    package=__package__ or "",
+                    anchor_file=__file__,
+                    standalone_pkg=_STANDALONE_PKG,
+                    sibling_aliases=("bus", "watchdog", "event_hub", "policies", "store_schema", "schemas", "loop_driver"),
+                )
+                if loaded is not None:
+                    return loaded
+            except Exception:
+                pass
     pkg = __package__ or ""
     if pkg:
         cand = sys.modules.get(f"{pkg}.{name}")
@@ -97,6 +134,24 @@ def _resolve_mod(name: str) -> Any:
         spec.loader.exec_module(mod)
         return mod
     return None
+
+
+def _stall_threshold(key: str, global_name: str, ctx: Any = None) -> float:
+    """Resolve stall threshold, honoring test monkeypatches first, then ctx config, then default."""
+    cur_global = float(globals().get(global_name, _DEFAULT_THRESHOLDS.get(key, 10.0)))
+    shipped = float(_DEFAULT_THRESHOLDS.get(key, cur_global))
+    if abs(cur_global - shipped) > 1e-9:
+        return max(0.05, cur_global)
+    eff_ctx = ctx if ctx is not None else _get_ctx()
+    if eff_ctx is not None and hasattr(eff_ctx, "get_config"):
+        for cfg_key in (f"watchdog_{key}", key):
+            with contextlib.suppress(Exception):
+                raw = eff_ctx.get_config(cfg_key, None)
+                if raw is not None and not isinstance(raw, bool):
+                    val = float(raw)
+                    if val > 0.0:
+                        return val
+    return max(0.05, cur_global)
 
 
 def _bus():
@@ -237,13 +292,51 @@ def _live_activity_map(override: dict[str, Any] | None) -> dict[str, dict[str, A
     return {}
 
 
-def _is_fresh_activity(entry: Any, now_ts: float) -> bool:
+def _is_fresh_activity(entry: Any, now_ts: float, *, ctx: Any = None) -> bool:
     if not isinstance(entry, dict):
         return False
     tool = str(entry.get("tool") or "").strip().lower()
-    limit = HEARTBEAT_LONG_TOOL_S if tool in _LONG_RUNNING_TOOLS else HEARTBEAT_DEFAULT_S
+    hb_def = _stall_threshold("heartbeat_default_s", "HEARTBEAT_DEFAULT_S", ctx)
+    hb_long = _stall_threshold("heartbeat_long_tool_s", "HEARTBEAT_LONG_TOOL_S", ctx)
+    limit = hb_long if tool in _LONG_RUNNING_TOOLS else hb_def
     hb = float(entry.get("updated_ts") or entry.get("since_ts") or 0.0)
     return hb > 0.0 and (now_ts - hb) < limit
+
+
+def _has_live_stream_activity(sid: str, now_ts: float, *, ctx: Any = None) -> bool:
+    if not sid:
+        return False
+    eh = _event_hub()
+    if eh is None:
+        return False
+    snap_fn = getattr(eh, "stream_snapshot", None)
+    if not callable(snap_fn):
+        return False
+    with contextlib.suppress(Exception):
+        snap = snap_fn(sid)
+        if not isinstance(snap, dict):
+            return False
+        phase = str(snap.get("phase") or "").strip().lower()
+        active_tools = snap.get("active_tools")
+        has_tools = isinstance(active_tools, dict) and bool(active_tools)
+        if phase not in ("thinking", "generating", "streaming", "tool", "tools") and not has_tools:
+            return False
+        upd = float(snap.get("updated_ts") or snap.get("turn_started_ts") or 0.0)
+        if upd <= 0.0:
+            return False
+        tool_name = str(snap.get("active_tool_name") or "").strip().lower()
+        is_long = tool_name in _LONG_RUNNING_TOOLS
+        if not is_long and has_tools:
+            is_long = any(
+                str((t or {}).get("tool_name") or (t or {}).get("name") or "").strip().lower() in _LONG_RUNNING_TOOLS
+                for t in active_tools.values()
+                if isinstance(t, dict)
+            )
+        hb_def = _stall_threshold("heartbeat_default_s", "HEARTBEAT_DEFAULT_S", ctx)
+        hb_long = _stall_threshold("heartbeat_long_tool_s", "HEARTBEAT_LONG_TOOL_S", ctx)
+        limit = hb_long if is_long else hb_def
+        return 0.0 <= (now_ts - upd) < limit
+    return False
 
 
 def _session_is_live(
@@ -253,6 +346,8 @@ def _session_is_live(
     rt: dict[str, Any],
     act_map: dict[str, dict[str, Any]],
     now_ts: float,
+    *,
+    ctx: Any = None,
 ) -> bool:
     cands = [str(session_id or "").strip()]
     if member is not None:
@@ -271,7 +366,9 @@ def _session_is_live(
     for sid in sids:
         if sid in active_sessions or sid in sub_reg:
             return True
-        if _is_fresh_activity(act_map.get(sid), now_ts):
+        if _is_fresh_activity(act_map.get(sid), now_ts, ctx=ctx):
+            return True
+        if _has_live_stream_activity(sid, now_ts, ctx=ctx):
             return True
         if (scope_id, sid) in active_runners or sid in active_runners:
             return True
@@ -465,7 +562,58 @@ def purge_scope_budgets(scope_id: str) -> int:
         for k in [k for k in _BUDGETS if k and k[0] == sid]:
             _BUDGETS.pop(k, None)
             removed += 1
+        for fk in [fk for fk in _FROZEN_NOTIFIED if fk and fk[0] == sid]:
+            _FROZEN_NOTIFIED.pop(fk, None)
     return removed
+
+
+def _freeze_key(scope_id: str, step_id: int, attempt: int) -> tuple[str, int, int]:
+    return (str(scope_id), int(step_id or 0), max(1, int(attempt or 1)))
+
+
+def _is_freeze_notified(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int) -> bool:
+    fk = _freeze_key(scope_id, step_id, attempt)
+    with _STATE_LOCK:
+        if fk in _FROZEN_NOTIFIED:
+            _FROZEN_NOTIFIED.move_to_end(fk)
+            return True
+    b = _bus()
+    wd_get = getattr(b, "scope_watchdog_state_get", None) if b is not None else None
+    if callable(wd_get):
+        with contextlib.suppress(Exception):
+            st = wd_get(conn, scope_id) or {}
+            fn_map = st.get("frozen_notified")
+            tok = f"{fk[1]}:{fk[2]}"
+            if isinstance(fn_map, dict) and tok in fn_map:
+                with _STATE_LOCK:
+                    _FROZEN_NOTIFIED[fk] = float(fn_map[tok] or 0.0)
+                    _FROZEN_NOTIFIED.move_to_end(fk)
+                    while len(_FROZEN_NOTIFIED) > _BUDGETS_MAX:
+                        _FROZEN_NOTIFIED.popitem(last=False)
+                return True
+    return False
+
+
+def _mark_freeze_notified(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int, now_ts: float) -> None:
+    fk = _freeze_key(scope_id, step_id, attempt)
+    with _STATE_LOCK:
+        _FROZEN_NOTIFIED[fk] = float(now_ts)
+        _FROZEN_NOTIFIED.move_to_end(fk)
+        while len(_FROZEN_NOTIFIED) > _BUDGETS_MAX:
+            _FROZEN_NOTIFIED.popitem(last=False)
+    b = _bus()
+    wd_get = getattr(b, "scope_watchdog_state_get", None) if b is not None else None
+    wd_set = getattr(b, "scope_watchdog_state_set", None) if b is not None else None
+    if callable(wd_get) and callable(wd_set):
+        with contextlib.suppress(Exception):
+            st = dict(wd_get(conn, scope_id) or {})
+            fn_map = dict(st.get("frozen_notified") or {})
+            fn_map[f"{fk[1]}:{fk[2]}"] = float(now_ts)
+            if len(fn_map) > 512:
+                for old_k in list(fn_map.keys())[:-512]:
+                    fn_map.pop(old_k, None)
+            st["frozen_notified"] = fn_map
+            wd_set(conn, scope_id, st)
 
 
 def _epoch_token(epoch: Any) -> str:
@@ -722,7 +870,8 @@ def _dispatch_with_ladder(
                 return act, False
 
             if count < MAX_NUDGES_PER_TARGET:
-                if (now_ts - last_ts) < NUDGE_BACKOFF_1_TO_2_S:
+                backoff_1_2 = _stall_threshold("nudge_backoff_1_to_2_s", "NUDGE_BACKOFF_1_TO_2_S", ctx)
+                if (now_ts - last_ts) < backoff_1_2:
                     return None, True
                 msg = escalated_message_fn(cur_target, cur_tier) if (was_escalated and callable(escalated_message_fn)) else message
                 res = _send_nudge_action(
@@ -744,7 +893,8 @@ def _dispatch_with_ladder(
                 _emit_hub_event(scope_id, root_id, cur_target, act, root_owner_session=root_owner)
                 return act, False
 
-            if (now_ts - last_ts) < NUDGE_BACKOFF_2_TO_ESC_S:
+            backoff_2_esc = _stall_threshold("nudge_backoff_2_to_esc_s", "NUDGE_BACKOFF_2_TO_ESC_S", ctx)
+            if (now_ts - last_ts) < backoff_2_esc:
                 return None, True
 
             # Budget exhausted without epoch progress -> mark exhausted and advance ONE tier up.
@@ -785,9 +935,19 @@ def _run_scope(
                 return []
             if root_id != scope_id and (wd_get(conn, root_id) or {}).get("muted"):
                 return []
+    scope_grace_s = _stall_threshold("scope_grace_s", "SCOPE_GRACE_S", ctx)
+    member_start_grace_s = _stall_threshold("member_start_grace_s", "MEMBER_START_GRACE_S", ctx)
+    zombie_stale_s = _stall_threshold("zombie_active_stale_s", "ZOMBIE_ACTIVE_STALE_S", ctx)
+    all_parked_stale_s = _stall_threshold("all_parked_stale_s", "ALL_PARKED_STALE_S", ctx)
+    parked_active_step_stale_s = _stall_threshold("parked_active_step_stale_s", "PARKED_ACTIVE_STEP_STALE_S", ctx)
+    unread_mention_stale_s = _stall_threshold("unread_mention_stale_s", "UNREAD_MENTION_STALE_S", ctx)
+    pending_wake_stale_s = _stall_threshold("pending_wake_stale_s", "PENDING_WAKE_STALE_S", ctx)
+    stale_esc_s = _stall_threshold("stale_esc_s", "STALE_ESC_S", ctx)
+    idle_abandonment_s = _stall_threshold("idle_abandonment_s", "IDLE_ABANDONMENT_S", ctx)
+
     if not b.is_explicit_swarm_scope_row(scope_id, scope.get("loop_spec_json"), root_id):
         return []
-    if float(scope.get("created_ts") or 0.0) > now_ts - SCOPE_GRACE_S:
+    if float(scope.get("created_ts") or 0.0) > now_ts - scope_grace_s:
         return []
     if b.scope_has_open_human_escalation(conn, scope_id):
         return []
@@ -799,10 +959,10 @@ def _run_scope(
     has_pw_any = any(int(m.get("pending_wake") or 0) == 1 and str(m.get("state") or "") != "retired" for m in roster_rows)
     has_live_any = any(
         str(m.get("state") or "").lower() != "retired"
-        and _session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts)
+        and _session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx)
         for m in roster_rows
     )
-    if not has_live_any and not has_pw_any and _last_scope_activity_ts(conn, scope) < now_ts - IDLE_ABANDONMENT_S:
+    if not has_live_any and not has_pw_any and _last_scope_activity_ts(conn, scope) < now_ts - idle_abandonment_s:
         return []
     epoch = _scope_progress_epoch(conn, scope_id, steps)
     actions: list[dict[str, Any]] = []
@@ -817,26 +977,32 @@ def _run_scope(
         if tip:
             by_sid[tip] = m
 
-    # S1: Zombie active/spawning member recovery.
-    zombies: list[tuple[dict[str, Any], str]] = []
+    # S1: Zombie active/spawning member recovery (distinguishing restart_orphan from runtime_crash).
+    cur_boot_epoch = str(getattr(b, "BOOT_EPOCH_ID", "") or (getattr(ld, "BOOT_EPOCH_ID", "") if ld is not None else "") or "").strip()
+    zombies: list[tuple[dict[str, Any], str, bool]] = []
     for m in roster_rows:
         m_state = str(m.get("state") or "").lower()
         if m_state not in ("active", "spawning"):
             continue
-        if float(m.get("started_ts") or 0.0) > now_ts - MEMBER_START_GRACE_S:
+        if float(m.get("started_ts") or 0.0) > now_ts - member_start_grace_s:
             continue
         cs = str(m.get("child_session") or "")
-        if _session_is_live(scope_id, m, cs, rt, act_map, now_ts):
+        if _session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx):
             continue
         opid = int(m.get("owner_pid") or 0)
         pid_dead = bool(opid > 0 and opid != cur_pid and not b._pid_is_alive(opid))
+        m_boot = str(m.get("boot_epoch_id") or "").strip()
+        boot_mismatch = bool(m_boot and cur_boot_epoch and m_boot != cur_boot_epoch)
+        pre_boot_started = bool(0.0 < float(m.get("started_ts") or 0.0) < _BOOT_TS and (opid != cur_pid or opid == 0))
+        is_restart_orphan = pid_dead or boot_mismatch or (pre_boot_started and int(m.get("pending_wake") or 0) == 1)
         seen = float(m["last_seen_ts"] if m.get("last_seen_ts") is not None else (m.get("started_ts") or 0.0))
-        if pid_dead or seen < now_ts - ZOMBIE_ACTIVE_STALE_S:
-            zombies.append((m, "dead_pid" if pid_dead else "stale_active"))
+        if pid_dead or boot_mismatch or seen < now_ts - zombie_stale_s:
+            z_reason = "restart_orphan" if is_restart_orphan else "stale_active"
+            zombies.append((m, z_reason, is_restart_orphan))
 
     if zombies:
-        zombie_sids = {str(m["child_session"]) for m, _ in zombies}
-        for m, z_reason in zombies:
+        zombie_sids = {str(m["child_session"]) for m, _, _ in zombies}
+        for m, z_reason, is_restart_orphan in zombies:
             cs = str(m["child_session"])
             tip = str(m.get("tip_session_id") or "")
             role_label = str(m.get("role_name") or cs[-8:])
@@ -853,6 +1019,8 @@ def _run_scope(
             b._run_immediate(conn, _recover_roster_tx)
 
             recovered_steps: list[dict[str, Any]] = []
+            all_froze_already_notified = True
+            any_froze = False
             retry_fn = getattr(ld, "step_retry_or_freeze", None) if ld is not None else None
             if not callable(retry_fn):
                 retry_fn = b.step_retry_or_freeze
@@ -860,14 +1028,44 @@ def _run_scope(
             for st in b.step_list(conn, scope_id):
                 if st.get("status") == "active" and str(st.get("child_session") or "") in ids_set:
                     sid_i = int(st["step_id"])
-                    if b.step_mark_failed_if_active(conn, scope_id, sid_i, reason="teammate exited unexpectedly"):
+                    cur_att = max(1, int(st.get("attempt") or 1))
+                    max_att = max(1, int(st.get("max_attempts") or 2))
+                    if is_restart_orphan and cur_att >= max_att:
+                        # Gateway restart orphan at max_attempts: re-queue cleanly without burning/freezing!
+                        def _requeue_orphan_tx(_sid: int = sid_i) -> bool:
+                            cur = conn.execute(
+                                "UPDATE steps SET status='pending', child_session=NULL, subagent_id=NULL, started_ts=NULL "
+                                "WHERE scope_id=? AND step_id=? AND status='active'",
+                                (scope_id, _sid),
+                            )
+                            return bool(cur.rowcount)
+
+                        if b._run_immediate(conn, _requeue_orphan_tx):
+                            recovered_steps.append({
+                                "step_id": sid_i,
+                                "restart_orphan": True,
+                                "retry": {"action": "requeued_restart_orphan", "step_id": sid_i, "attempt": cur_att},
+                            })
+                            all_froze_already_notified = False
+                    elif b.step_mark_failed_if_active(conn, scope_id, sid_i, reason="teammate exited unexpectedly"):
                         r_res = retry_fn(conn, scope_id, sid_i, f"@{role_label} exited before submitting")
-                        recovered_steps.append({"step_id": sid_i, "retry": r_res})
+                        recovered_steps.append({"step_id": sid_i, "restart_orphan": is_restart_orphan, "retry": r_res})
+                        r_act = str((r_res or {}).get("action") or "").lower() if isinstance(r_res, dict) else ""
+                        if r_act == "frozen":
+                            any_froze = True
+                            f_att = int((r_res or {}).get("attempt") or cur_att)
+                            if not _is_freeze_notified(conn, scope_id, sid_i, f_att):
+                                all_froze_already_notified = False
+                                _mark_freeze_notified(conn, scope_id, sid_i, f_att, now_ts)
+                        else:
+                            all_froze_already_notified = False
 
             # Refresh steps/epoch after zombie recovery and wake ONE single unsticker.
             steps = b.step_list(conn, scope_id)
             roster_rows = b.roster_list(conn, scope_id)
             epoch = _scope_progress_epoch(conn, scope_id, steps)
+            if any_froze and all_froze_already_notified:
+                continue
             u_target, u_scope, u_tier = _resolve_unsticker_target(conn, scope, root_scope, exclude=zombie_sids)
             if u_target:
                 msg = (
@@ -884,6 +1082,8 @@ def _run_scope(
                 )
                 if act is not None:
                     act["zombie_session"] = cs
+                    act["zombie_reason"] = z_reason
+                    act["restart_orphan"] = is_restart_orphan
                     act["recovered_steps"] = recovered_steps
                     actions.append(act)
                 elif blocked:
@@ -893,6 +1093,8 @@ def _run_scope(
                     "rule": "zombie_active_member",
                     "scope_id": scope_id,
                     "zombie_session": cs,
+                    "zombie_reason": z_reason,
+                    "restart_orphan": is_restart_orphan,
                     "recovered_steps": recovered_steps,
                     "target_session": "",
                 }
@@ -940,10 +1142,10 @@ def _run_scope(
             # Coordinator is intentionally parked waiting on active worker steps / child scopes.
             continue
         cs = str(m["child_session"])
-        if _session_is_live(scope_id, m, cs, rt, act_map, now_ts) or _has_queued_or_cooldown(scope_id, m, cs, rt):
+        if _session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _has_queued_or_cooldown(scope_id, m, cs, rt):
             continue
         turn_end = float(m.get("last_turn_end_ts") or m.get("stopped_ts") or m.get("last_seen_ts") or 0.0)
-        if turn_end <= 0.0 or turn_end >= now_ts - PARKED_ACTIVE_STEP_STALE_S:
+        if turn_end <= 0.0 or turn_end >= now_ts - parked_active_step_stale_s:
             continue
         st_id = int(st["step_id"])
         role_label = str(m.get("role_name") or st.get("name") or cs[-8:])
@@ -978,14 +1180,14 @@ def _run_scope(
         tip = str(m.get("tip_session_id") or "")
         if not cs or cs in woken_by_s4:
             continue
-        if _session_is_live(scope_id, m, cs, rt, act_map, now_ts) or _has_queued_or_cooldown(scope_id, m, cs, rt):
+        if _session_is_live(scope_id, m, cs, rt, act_map, now_ts, ctx=ctx) or _has_queued_or_cooldown(scope_id, m, cs, rt):
             continue
         has_pw = int(m.get("pending_wake") or 0) == 1
         seen_ts = float(m.get("last_seen_ts") or m.get("stopped_ts") or m.get("started_ts") or 0.0)
         m_pid = int(m.get("owner_pid") or 0)
         turn_end_ts = float(m.get("last_turn_end_ts") or 0.0)
         boot_replay = (m_pid > 0 and m_pid != cur_pid) or (0.0 < turn_end_ts < _BOOT_TS)
-        pw_ready = has_pw and (boot_replay or seen_ts < now_ts - PENDING_WAKE_STALE_S)
+        pw_ready = has_pw and (boot_replay or seen_ts < now_ts - pending_wake_stale_s)
         direct_unread: list[dict[str, Any]] = []
         if not pw_ready:
             ids_set = {x for x in (cs, tip) if x}
@@ -993,7 +1195,7 @@ def _run_scope(
             direct_unread = [
                 um for um in unread
                 if str(um.get("to_session") or "") in ids_set
-                and float(um.get("ts") or 0.0) < now_ts - UNREAD_MENTION_STALE_S
+                and float(um.get("ts") or 0.0) < now_ts - unread_mention_stale_s
                 and not (str(um.get("kind") or "") == "need_decision" and um.get("resolved_ts") is not None)
                 and not (str(um.get("kind") or "") == "steer" and um.get("steer_delivered_ts") is not None)
             ]
@@ -1040,10 +1242,14 @@ def _run_scope(
         esc_mid = int(esc.get("msg_id") or 0)
         if esc_mid > 0:
             handled_esc_mids.add(esc_mid)
-        esc_ts = float(esc.get("updated_ts") or esc.get("created_ts") or 0.0)
-        if esc_ts <= 0.0 or esc_ts >= now_ts - STALE_ESC_S:
-            continue
         st_id = int(st["step_id"])
+        st_att = max(1, int(st.get("attempt") or 1))
+        is_frozen_esc = bool(esc.get("frozen")) or ("frozen after" in str(esc.get("question") or "").lower())
+        if is_frozen_esc and _is_freeze_notified(conn, scope_id, st_id, st_att):
+            continue
+        esc_ts = float(esc.get("updated_ts") or esc.get("created_ts") or 0.0)
+        if esc_ts <= 0.0 or esc_ts >= now_ts - stale_esc_s:
+            continue
         asked_by = str(esc.get("asked_by") or st.get("child_session") or "")
         holder = str(esc.get("holder") or "")
         holder_m = (by_sid.get(holder) or b.member_row(conn, scope_id, holder)) if holder else None
@@ -1076,11 +1282,11 @@ def _run_scope(
         if not holder:
             continue
         if holder_m is not None:
-            if _session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts) or _has_queued_or_cooldown(scope_id, holder_m, holder, rt):
+            if _session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx) or _has_queued_or_cooldown(scope_id, holder_m, holder, rt):
                 continue
             t_tier = "primary" if holder == root_owner else "coordinator"
         else:
-            if _is_fresh_activity(act_map.get(holder), now_ts) or holder in (rt.get("active_sessions") or ()):
+            if _is_fresh_activity(act_map.get(holder), now_ts, ctx=ctx) or _has_live_stream_activity(holder, now_ts, ctx=ctx) or holder in (rt.get("active_sessions") or ()):
                 continue
             t_tier = "primary" if holder == root_owner else "coordinator"
         q_txt = str(esc.get("question") or "")[:1000]
@@ -1095,6 +1301,8 @@ def _run_scope(
             now_ts=now_ts, ctx=ctx, step_id=st_id, ticket=esc_mid,
         )
         if act is not None:
+            if is_frozen_esc:
+                _mark_freeze_notified(conn, scope_id, st_id, st_att, now_ts)
             actions.append(act)
         elif blocked:
             deferred_to_specific = True
@@ -1102,12 +1310,22 @@ def _run_scope(
     stale_msgs = conn.execute(
         "SELECT * FROM messages WHERE scope_id=? AND kind='need_decision' AND resolved_ts IS NULL"
         " AND lower(COALESCE(audience, ''))!='human' AND ts < ? ORDER BY id ASC",
-        (scope_id, now_ts - STALE_ESC_S),
+        (scope_id, now_ts - stale_esc_s),
     ).fetchall()
+    steps_by_id = {int(s["step_id"]): s for s in steps}
     for r in stale_msgs:
         mid = int(r["id"])
         if mid in handled_esc_mids:
             continue
+        body_s = str(r["body"] or "")
+        if "frozen after" in body_s.lower():
+            import re as _re
+            m_f = _re.search(r"step\s*#?\s*(\d+)", body_s, _re.IGNORECASE)
+            if m_f:
+                f_sid = int(m_f.group(1))
+                f_att = max(1, int((steps_by_id.get(f_sid) or {}).get("attempt") or 1))
+                if _is_freeze_notified(conn, scope_id, f_sid, f_att):
+                    continue
         sender = str(r["sender_session"] or "")
         raw_to = str(r["to_session"] or "")
         raw_aud = str(r["audience"] or "").lower()
@@ -1133,12 +1351,12 @@ def _run_scope(
         if not holder:
             continue
         if holder_m is not None:
-            if _session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts) or _has_queued_or_cooldown(scope_id, holder_m, holder, rt):
+            if _session_is_live(scope_id, holder_m, holder, rt, act_map, now_ts, ctx=ctx) or _has_queued_or_cooldown(scope_id, holder_m, holder, rt):
                 continue
-        elif _is_fresh_activity(act_map.get(holder), now_ts) or holder in (rt.get("active_sessions") or ()):
+        elif _is_fresh_activity(act_map.get(holder), now_ts, ctx=ctx) or _has_live_stream_activity(holder, now_ts, ctx=ctx) or holder in (rt.get("active_sessions") or ()):
             continue
         sender_lbl = str(r["sender_name"] or "a teammate")
-        msg = f"Unresolved decision from {sender_lbl}: {str(r['body'] or '')[:1000]} (reply via hive_post with resolves={mid})."
+        msg = f"Unresolved decision from {sender_lbl}: {body_s[:1000]} (reply via hive_post with resolves={mid})."
         act, blocked = _dispatch_with_ladder(
             conn, scope, root_scope, epoch,
             initial_target=holder, initial_scope_id=t_scope, initial_tier=t_tier,
@@ -1147,6 +1365,13 @@ def _run_scope(
             now_ts=now_ts, ctx=ctx, ticket=mid,
         )
         if act is not None:
+            if "frozen after" in body_s.lower():
+                import re as _re
+                m_f = _re.search(r"step\s*#?\s*(\d+)", body_s, _re.IGNORECASE)
+                if m_f:
+                    f_sid = int(m_f.group(1))
+                    f_att = max(1, int((steps_by_id.get(f_sid) or {}).get("attempt") or 1))
+                    _mark_freeze_notified(conn, scope_id, f_sid, f_att, now_ts)
             actions.append(act)
         elif blocked:
             deferred_to_specific = True
@@ -1156,7 +1381,7 @@ def _run_scope(
         any_worker_busy = any(
             str(m.get("state") or "").lower() != "retired"
             and (
-                _session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts)
+                _session_is_live(scope_id, m, str(m.get("child_session") or ""), rt, act_map, now_ts, ctx=ctx)
                 or _has_queued_or_cooldown(scope_id, m, str(m.get("child_session") or ""), rt)
             )
             for m in roster_rows
@@ -1164,13 +1389,14 @@ def _run_scope(
         owner_busy = bool(
             root_owner
             and (
-                _is_fresh_activity(act_map.get(root_owner), now_ts)
+                _is_fresh_activity(act_map.get(root_owner), now_ts, ctx=ctx)
+                or _has_live_stream_activity(root_owner, now_ts, ctx=ctx)
                 or root_owner in {str(x) for x in (rt.get("active_sessions") or ()) if x}
                 or root_owner in {str(x) for x in (rt.get("subagent_registry_active") or ()) if x}
             )
         )
         last_act = _last_scope_activity_ts(conn, scope)
-        if not any_worker_busy and not owner_busy and last_act < now_ts - ALL_PARKED_STALE_S:
+        if not any_worker_busy and not owner_busy and last_act < now_ts - all_parked_stale_s:
             active_view = [s for s in steps if not _is_superseded_step(s, steps)]
             non_skipped = [s for s in active_view if s.get("status") != "skipped"]
             all_done = bool(active_view) and all(s.get("status") == "done" for s in non_skipped)
@@ -1429,6 +1655,7 @@ def reset_state_for_tests() -> None:
         _CTX = None
         _POLL_S = POLL_DEFAULT_S
         _BUDGETS.clear()
+        _FROZEN_NOTIFIED.clear()
         _STATS["sweeps"] = 0
         _STATS["actions"] = 0
         _STATS["last_sweep_ts"] = 0.0

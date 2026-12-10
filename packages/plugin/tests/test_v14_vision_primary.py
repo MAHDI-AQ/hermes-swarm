@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 
 import pytest
-from _kit import find_hermes_agent_dir, load
+from _kit import canonical_version, find_hermes_agent_dir, load
 
 init = load("__init__")
 bus = load("bus")
@@ -559,20 +559,14 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
     assert isinstance(fin_llm, dict) and init._DYNAMIC_POST_CLOSE_REMINDER in fin_llm.get("context", "")
     assert ctx.prompt_sections["hermes-swarm"]({"platform": "desktop", "session_id": owner}) == ""
 
-    # Post-close Primary lock holds BEFORE AND AFTER simulated Gateway restart (read-only allowed, mutations/QA/delegate blocked!)
+    # Post-close Primary unlock (CLOSE-LOCK fixed): normal workflow resumes immediately after scope close
     for phase in ("in_process", "after_gateway_restart"):
         if phase == "after_gateway_restart":
             _clear_all_runtime_state()
             loop_driver.reset_runtime_for_start()
         assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(ws_dir / "ui.py")}, session_id=owner) is None
         assert ctx.hooks["pre_tool_call"](tool_name="vision_analyze", args={"path": str(ws_dir / "shot.png")}, session_id=owner) is None
-        # Measuring stays legal after close; only building/verifying actions are locked.
-        assert (
-            ctx.hooks["pre_tool_call"](
-                tool_name="execute_code", args={"code": "print('self-verify')"}, session_id=owner
-            )
-            is None
-        )
+        assert ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "print('self-verify')"}, session_id=owner) is None
         for post_tool, post_args in (
             ("write_file", {"path": str(ws_dir / "fix.py"), "content": "x=2\n"}),
             ("patch", {"path": str(ws_dir / "ui.py"), "old_string": "ok", "new_string": "ok2"}),
@@ -581,9 +575,7 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
             ("delegate_task", {"goal": "Self-check UI"}),
             ("tool_call", {"calls": [{"name": "write_file", "arguments": {"path": str(ws_dir / "x.py"), "content": "1"}}]}),
         ):
-            blk = ctx.hooks["pre_tool_call"](tool_name=post_tool, args=post_args, session_id=owner)
-            assert isinstance(blk, dict) and blk.get("action") == "block", (phase, post_tool, blk)
-            assert "not even on completion" in blk["message"] and "hive_post(to='coordinator'" in blk["message"]
+            assert ctx.hooks["pre_tool_call"](tool_name=post_tool, args=post_args, session_id=owner) is None, (phase, post_tool)
 
     # Also test garbled tool_call repair for hive_scope(action='reopen', reason=...)
     repaired_reopen = ctx.hooks["pre_tool_call"](
@@ -875,10 +867,11 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
     monkeypatch.chdir(tmp_path)
 
     # 1. Verify Turn-1 register_skill populates real Hermes PluginManager.list_plugin_skill_metadata() descriptions
+    ver = canonical_version()
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_desc and s_fm.get("version") == "21.0.0"
-    assert c_desc and c_fm.get("version") == "21.0.0"
+    assert s_desc and s_fm.get("version") == ver
+    assert c_desc and c_fm.get("version") == ver
 
     if HERMES_AGENT_DIR is not None and HERMES_AGENT_DIR.is_dir():
         ha_str = str(HERMES_AGENT_DIR)
@@ -918,17 +911,17 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
             if added_sys and ha_str in sys.path:
                 sys.path.remove(ha_str)
 
-    # 2. Version lockstep ("14.0.0") & zero duct-tape / leak / forbidden-string hygiene checks
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    # 2. Version lockstep & zero duct-tape / leak / forbidden-string hygiene checks
+    assert init.VERSION == ver and bus.VERSION == ver
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "21.0.0"' in manifest_txt
-    assert 'version: "21.0.0"' in swarm_txt and len(swarm_txt.splitlines()) <= 28
-    assert 'version: "21.0.0"' in coop_txt and len(coop_txt.splitlines()) <= 22
-    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
+    assert f'version: "{ver}"' in manifest_txt
+    assert f'version: "{ver}"' in swarm_txt and len(swarm_txt.splitlines()) <= 28
+    assert f'version: "{ver}"' in coop_txt and len(coop_txt.splitlines()) <= 22
+    assert desktop_pkg["version"] == ver and f"PLUGIN_VERSION_FALLBACK = '{ver}'" in desktop_js
 
     leak_re = re.compile(r"beatforge|relaylab|pulselab|starhop|swarm-demos|\bhive_wake\b", re.IGNORECASE)
     for label, txt in (
@@ -1117,7 +1110,9 @@ def test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions(v14_env):
         assert isinstance(blk_s1, dict) and blk_s1.get("action") == "block", (qa_args, blk_s1)
     assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": f"powershell -EncodedCommand {ps_ro_b64}"}, session_id=disc_sid) is None
 
-    # Active & post-close Primary (reuse closed sw-v14-nest) also block decoded QA commands
+    # Post-close Primary unlocks immediately (CLOSE-LOCK fixed), while open/reopened Primary blocks decoded QA commands
+    assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": f"powershell -EncodedCommand {ps_qa_b64}"}, session_id=owner_nest) is None
+    assert json.loads(tools.hive_scope({"action": "reopen", "scope_id": "sw-v14-nest", "reason": "QA check"}, session_id=owner_nest))["ok"] is True
     assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": f"powershell -EncodedCommand {ps_qa_b64}"}, session_id=owner_nest)["action"] == "block"
     assert ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": cmd_qa}, session_id=owner_nest)["action"] == "block"
 

@@ -16,6 +16,8 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import importlib
+import importlib.util
 import inspect
 import json
 import logging
@@ -67,7 +69,41 @@ _OWNER_SESSION_ALIASES = frozenset({"primary", "owner", "user", "human"})
 _GENERIC_VIEWER_ALIASES = _OWNER_SESSION_ALIASES | frozenset({"all"})
 
 
+_PLUGIN_PARENT_DIR = Path(__file__).resolve().parent.parent
+_BOARD_STATE_TARGET = (_PLUGIN_PARENT_DIR / "board_state.py").resolve()
+_LOOP_DRIVER_TARGET = (_PLUGIN_PARENT_DIR / "loop_driver.py").resolve()
+
+
+def _path_utils_module() -> Any:
+    """Resolve ``path_utils.py`` from the parent plugin directory if present."""
+    key = "hermes_swarm_path_utils"
+    for cand_key in (key, "path_utils", "packages.plugin.path_utils"):
+        mod = sys.modules.get(cand_key)
+        if mod is not None:
+            return mod
+    fp = (_PLUGIN_PARENT_DIR / "path_utils.py").resolve()
+    if not fp.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(key, fp)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[key] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception:
+        return None
+    return None
+
+
 def _data_dir() -> Path:
+    pu = _path_utils_module()
+    pu_fn = getattr(pu, "hermes_home", None) if pu is not None else None
+    if callable(pu_fn):
+        try:
+            return Path(pu_fn()) / "plugin-data" / DATA_DIRNAME
+        except Exception:
+            pass
     env = os.environ.get("HERMES_HOME", "").strip()
     if env:
         home = Path(env)
@@ -91,16 +127,22 @@ def _state_db() -> Path:
     return _data_dir().parent.parent / "state.db"
 
 
-_PLUGIN_PARENT_DIR = Path(__file__).resolve().parent.parent
-_BOARD_STATE_TARGET = (_PLUGIN_PARENT_DIR / "board_state.py").resolve()
-_LOOP_DRIVER_TARGET = (_PLUGIN_PARENT_DIR / "loop_driver.py").resolve()
-
-
 def _board_state():
     """``board_state.py`` beside this file: the board's payload, no transport (O(1) hot path)."""
-    import importlib.util
-
     key = "hermes_swarm_board_state"
+    pu = _path_utils_module()
+    pu_fn = getattr(pu, "load_sibling_module", None) if pu is not None else None
+    if callable(pu_fn):
+        try:
+            return pu_fn("board_state.py", key, module_dir=_PLUGIN_PARENT_DIR)
+        except TypeError:
+            try:
+                return pu_fn("board_state.py", key)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     cached = sys.modules.get(key)
     if cached is not None:
         return cached
@@ -132,9 +174,20 @@ def _bus_module():
 
 def _loop_driver():
     """Return the live ``loop_driver.py`` module if loaded (O(1) hot path)."""
-    import importlib.util
-
     key = "hermes_swarm_loop_driver_for_api"
+    pu = _path_utils_module()
+    pu_fn = getattr(pu, "load_sibling_module", None) if pu is not None else None
+    if callable(pu_fn) and _LOOP_DRIVER_TARGET.exists():
+        try:
+            return pu_fn("loop_driver.py", key, module_dir=_PLUGIN_PARENT_DIR)
+        except TypeError:
+            try:
+                return pu_fn("loop_driver.py", key)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     cached = sys.modules.get(key)
     if cached is not None:
         return cached
@@ -1081,11 +1134,26 @@ def _hub_event_matches_viewer(
     last_room: str,
     viewer_aliases: set[str],
     watched_aliases: set[str] | None = None,
+    req_scope_id: str = "",
 ) -> bool:
     """Strictly match an EventHub item to this socket/SSE viewer or bound room."""
+    ev_type = str(ev.get("type") or "").strip()
     ev_root = str(ev.get("root_swarm_id") or "").strip()
+    ev_scope = str(ev.get("scope_id") or "").strip()
     ev_owner = str(ev.get("root_owner_session") or ev.get("owner_session") or "").strip()
     ev_sess = str(ev.get("session_id") or "").strip()
+    scope_filter = (req_scope_id or "").strip()
+    if (
+        scope_filter
+        and scope_filter.lower() != "all"
+        and last_room
+        and scope_filter != last_room
+        and ev_scope
+        and ev_scope != scope_filter
+        and ev_scope != last_room
+        and not ev_type.startswith("scope.")
+    ):
+        return False
     if last_room:
         if ev_root:
             return ev_root == last_room
@@ -1097,6 +1165,59 @@ def _hub_event_matches_viewer(
     if ev_owner:
         return ev_owner in viewer_aliases
     return bool(ev_sess and ev_sess in viewer_aliases)
+
+
+def _stat_sig(path: Path | None) -> tuple[int, int, int, int]:
+    if path is None:
+        return (0, 0, 0, 0)
+    try:
+        st = path.stat()
+        wal = path.with_name(path.name + "-wal")
+        wst = wal.stat() if wal.exists() else None
+        return (
+            int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+            int(st.st_size),
+            int(getattr(wst, "st_mtime_ns", int(wst.st_mtime * 1e9))) if wst else 0,
+            int(wst.st_size) if wst else 0,
+        )
+    except OSError:
+        return (0, 0, 0, 0)
+
+
+def _read_pragma_data_version(conn: sqlite3.Connection) -> int:
+    try:
+        row = conn.execute("PRAGMA data_version").fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
+def _lightweight_rev_sig(
+    bus_path: Path | None,
+    board: Any,
+    room: str = "",
+    *,
+    state_path: Path | None = None,
+) -> tuple[Any, ...]:
+    hub, _ = _event_hub(board)
+    hub_rev = 0
+    if hub is not None and callable(getattr(hub, "get_rev", None)):
+        try:
+            hub_rev = int(hub.get_rev(room) or 0)
+        except Exception:
+            hub_rev = 0
+    live_rev = 0
+    if hasattr(board, "get_live_rev"):
+        try:
+            live_rev = int(board.get_live_rev() or 0)
+        except Exception:
+            live_rev = 0
+    return (
+        hub_rev,
+        live_rev,
+        _stat_sig(bus_path),
+        _stat_sig(state_path),
+    )
 
 
 def _ws_origin_allowed(websocket: Any) -> bool:
@@ -1128,24 +1249,29 @@ def _sse_poll_snapshot(
     ref: str,
     eff_viewer: str,
     viewer_aliases: tuple[str, ...] = (),
-) -> tuple[str | None, dict[str, Any] | None, str]:
+    req_scope_id: str = "",
+) -> tuple[str | None, dict[str, Any] | None, str, Path | None]:
     aliases = viewer_aliases or ((eff_viewer,) if eff_viewer else ())
     bus_path, _, _ = _resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
-        return None, None, ""
+        return None, None, "", None
     conn = None
     try:
         live_rev = board.get_live_rev() if hasattr(board, "get_live_rev") else 0
         conn = _open_ro(bus_path)
+        _ = _read_pragma_data_version(conn)
         room = board.resolve_room(conn, ref, eff_viewer, viewer_aliases=aliases)
         if not room:
-            return None, None, ""
+            return None, None, "", bus_path
         watermark = board.head_seq_for_root(conn, room)
         composite = f"{watermark}:{live_rev}"
-        return composite, board.stream_payload(conn, room, watermark), room
+        payload = board.stream_payload(conn, room, watermark)
+        if isinstance(payload, dict) and req_scope_id:
+            payload["scope_id"] = req_scope_id
+        return composite, payload, room, bus_path
     except Exception as exc:
         logger.debug("sse poll snapshot failed: %s", exc)
-        return None, None, ""
+        return None, None, "", bus_path
     finally:
         if conn is not None:
             try:
@@ -1155,8 +1281,14 @@ def _sse_poll_snapshot(
 
 
 @router.get("/events")
-async def events(viewer: str = "", swarm: str = "", stored_session: str = "", request: Request = None):
-    """Non-blocking event-driven SSE stream using ``EVENT_HUB`` + ``asyncio.to_thread``."""
+async def events(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Any = None,
+):
+    """Event-driven SSE stream using ``EVENT_HUB`` + lightweight rev/stat checks (zero 1s idle polling)."""
     eff_viewer, aliases, err, mismatch = _resolve_viewer_and_aliases(request, viewer, stored_session)
     if err:
         if mismatch:
@@ -1175,62 +1307,90 @@ async def events(viewer: str = "", swarm: str = "", stored_session: str = "", re
 
     board = _board_state()
     ref = (swarm or "").strip()
+    req_scope = (scope_id or "").strip()
     hub, _ = _event_hub(board)
     alias_set = set(aliases)
 
     async def frames():
         last: Any = None
-        last_room = ""
+        last_room = ref if ref else ""
+        last_bus_path: Path | None = None
+        last_light_sig: tuple[Any, ...] | None = None
         last_ping = time.monotonic()
         sub_id = ""
+        sub_root = last_room or None
         hub_q: asyncio.Queue[dict[str, Any]] | None = None
+        loop = asyncio.get_running_loop()
         if hub is not None and callable(getattr(hub, "subscribe", None)):
-            sub_id, hub_q = hub.subscribe(root_swarm_id=None, loop=asyncio.get_running_loop(), queue_maxsize=256)
+            sub_id, hub_q = hub.subscribe(root_swarm_id=sub_root, loop=loop, queue_maxsize=256)
         yield f"retry: {SSE_RETRY_MS}\n\n"
+        need_snapshot = True
         try:
             while True:
-                composite, payload, room_id = await asyncio.to_thread(_sse_poll_snapshot, board, ref, eff_viewer, aliases)
-                if room_id:
-                    last_room = room_id
+                if need_snapshot:
+                    composite, payload, room_id, bus_path = await asyncio.to_thread(
+                        _sse_poll_snapshot, board, ref, eff_viewer, aliases, req_scope
+                    )
+                    if bus_path is not None:
+                        last_bus_path = bus_path
+                    if room_id:
+                        last_room = room_id
+                        if hub is not None and sub_root != room_id and callable(getattr(hub, "subscribe", None)):
+                            if sub_id and callable(getattr(hub, "unsubscribe", None)):
+                                try:
+                                    hub.unsubscribe(sub_id)
+                                except Exception:
+                                    pass
+                            sub_root = room_id
+                            sub_id, hub_q = hub.subscribe(root_swarm_id=sub_root, loop=loop, queue_maxsize=256)
+                    last_light_sig = _lightweight_rev_sig(last_bus_path, board, last_room)
+                    now = time.monotonic()
+                    if payload is not None and composite != last:
+                        last = composite
+                        yield "event: state\ndata: " + json.dumps(payload) + "\n\n"
+                        last_ping = now
+                    elif now - last_ping >= SSE_PING_S:
+                        yield ": ping\n\n"
+                        last_ping = now
+                    need_snapshot = False
+
+                wait_timeout = max(0.5, float(SSE_PING_S) - (time.monotonic() - last_ping))
+                if hub_q is not None:
+                    try:
+                        ev = await asyncio.wait_for(hub_q.get(), timeout=wait_timeout)
+                        matched = _hub_event_matches_viewer(
+                            ev if isinstance(ev, dict) else {},
+                            last_room=last_room,
+                            viewer_aliases=alias_set,
+                            req_scope_id=req_scope,
+                        )
+                        while not hub_q.empty():
+                            try:
+                                nxt = hub_q.get_nowait()
+                                if _hub_event_matches_viewer(
+                                    nxt if isinstance(nxt, dict) else {},
+                                    last_room=last_room,
+                                    viewer_aliases=alias_set,
+                                    req_scope_id=req_scope,
+                                ):
+                                    matched = True
+                            except asyncio.QueueEmpty:
+                                break
+                        if matched or not last_room:
+                            need_snapshot = True
+                            continue
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(wait_timeout)
+
                 now = time.monotonic()
-                if payload is not None and composite != last:
-                    last = composite
-                    yield "event: state\ndata: " + json.dumps(payload) + "\n\n"
-                    last_ping = now
+                cur_light_sig = _lightweight_rev_sig(last_bus_path, board, last_room)
+                if not last_room or cur_light_sig != last_light_sig:
+                    need_snapshot = True
                 elif now - last_ping >= SSE_PING_S:
                     yield ": ping\n\n"
                     last_ping = now
-
-                if hub_q is not None:
-                    deadline = time.monotonic() + float(SSE_TICK_S)
-                    while True:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        try:
-                            ev = await asyncio.wait_for(hub_q.get(), timeout=rem)
-                            matched = _hub_event_matches_viewer(
-                                ev if isinstance(ev, dict) else {},
-                                last_room=last_room,
-                                viewer_aliases=alias_set,
-                            )
-                            while not hub_q.empty():
-                                try:
-                                    nxt = hub_q.get_nowait()
-                                    if _hub_event_matches_viewer(
-                                        nxt if isinstance(nxt, dict) else {},
-                                        last_room=last_room,
-                                        viewer_aliases=alias_set,
-                                    ):
-                                        matched = True
-                                except asyncio.QueueEmpty:
-                                    break
-                            if matched:
-                                break
-                        except asyncio.TimeoutError:
-                            break
-                else:
-                    await asyncio.sleep(SSE_TICK_S)
         except asyncio.CancelledError:
             return
         finally:
@@ -1500,8 +1660,9 @@ async def ws_events(
     hub, _ = _event_hub(board)
     loop = asyncio.get_running_loop()
     sub_id = ""
+    sub_root = (swarm or "").strip() or None
     if hub is not None and callable(getattr(hub, "subscribe", None)):
-        sub_id, hub_q = hub.subscribe(root_swarm_id=None, loop=loop, queue_maxsize=512)
+        sub_id, hub_q = hub.subscribe(root_swarm_id=sub_root, loop=loop, queue_maxsize=512)
     else:
         hub_q = asyncio.Queue()
     cmd_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -1524,6 +1685,38 @@ async def ws_events(
     watched_aliases: set[str] = {cur_watched} if cur_watched else set()
     last_ping = time.monotonic()
     last_catchup = time.monotonic()
+    last_ws_light_sig: tuple[Any, ...] | None = None
+    last_ws_bus_path: Path | None = None
+
+    def _sync_ws_hub_root(room_id: str) -> None:
+        nonlocal sub_id, sub_root, hub_q, hub_wait
+        if hub is None or not room_id or sub_root == room_id:
+            return
+        if not callable(getattr(hub, "subscribe", None)):
+            return
+        if sub_id and callable(getattr(hub, "unsubscribe", None)):
+            try:
+                hub.unsubscribe(sub_id)
+            except Exception:
+                pass
+        sub_root = room_id
+        sub_id, hub_q = hub.subscribe(root_swarm_id=sub_root, loop=loop, queue_maxsize=512)
+        if hub_wait is not None and not hub_wait.done():
+            hub_wait.cancel()
+            hub_wait = None
+
+    def _refresh_ws_light_sig(room_id: str) -> None:
+        nonlocal last_ws_bus_path, last_ws_light_sig
+        bp, _, _ = _resolve_viewer_db(bound_aliases, swarm_ref=cur_root)
+        if bp is not None:
+            last_ws_bus_path = bp
+        sp = _state_db()
+        last_ws_light_sig = _lightweight_rev_sig(
+            last_ws_bus_path,
+            board,
+            room_id,
+            state_path=sp if sp.exists() else None,
+        )
 
     async def _push_hello(reset_lane: bool = True) -> None:
         nonlocal last_sent_ok, last_slices, last_tele_sig, last_room, last_tx_head, last_lane_sig, watched_aliases, last_ping
@@ -1556,6 +1749,7 @@ async def ws_events(
             last_slices = {}
             last_tele_sig = None
             last_room = ""
+            _refresh_ws_light_sig("")
             return
 
         await websocket.send_json(
@@ -1573,6 +1767,8 @@ async def ws_events(
         last_slices = dict(st.get("slice_revs") or {})
         last_tele_sig = _tele_signature(tele)
         last_room = str((st.get("root_swarm") or {}).get("id") or "")
+        _sync_ws_hub_root(last_room)
+        _refresh_ws_light_sig(last_room)
         if cur_watched and lane is not None:
             await websocket.send_json(
                 {
@@ -1599,6 +1795,9 @@ async def ws_events(
                 cmd_wait = asyncio.create_task(cmd_q.get())
             if hub_wait is None or hub_wait.done():
                 hub_wait = asyncio.create_task(hub_q.get())
+            cur_cmd_wait = cmd_wait
+            cur_hub_wait = hub_wait
+            assert cur_cmd_wait is not None and cur_hub_wait is not None
 
             now = time.monotonic()
             until_ping = max(0.05, float(WS_HEARTBEAT_S) - (now - last_ping))
@@ -1606,7 +1805,7 @@ async def ws_events(
             wait_s = min(until_ping, until_catchup)
 
             done, _ = await asyncio.wait(
-                {cmd_wait, hub_wait},
+                {cur_cmd_wait, cur_hub_wait},
                 timeout=wait_s,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -1616,8 +1815,8 @@ async def ws_events(
             saw_hub_event = False
             saw_lane_hub_ev = False
 
-            if cmd_wait in done:
-                cmd = cmd_wait.result()
+            if cur_cmd_wait in done:
+                cmd = cur_cmd_wait.result()
                 cmd_wait = None
                 if cmd is None:
                     return
@@ -1650,8 +1849,8 @@ async def ws_events(
                         if cur_watched and not force_hello:
                             force_lane = True
 
-            if hub_wait in done:
-                batch = [hub_wait.result()]
+            if cur_hub_wait in done:
+                batch = [cur_hub_wait.result()]
                 hub_wait = None
                 saw_hub_event = True
                 # Instant 0ms coalesce on first dynamic scope.opened; coalesce steady-state bursts
@@ -1710,6 +1909,17 @@ async def ws_events(
 
             now = time.monotonic()
             need_catchup = (now - last_catchup) >= float(WS_CATCHUP_S)
+            if need_catchup and not saw_hub_event and not force_lane and last_sent_ok:
+                sp = _state_db()
+                cur_ws_sig = _lightweight_rev_sig(
+                    last_ws_bus_path,
+                    board,
+                    last_room,
+                    state_path=sp if sp.exists() else None,
+                )
+                if last_ws_light_sig is not None and cur_ws_sig == last_ws_light_sig:
+                    last_catchup = now
+                    need_catchup = False
             if saw_hub_event or force_lane or need_catchup:
                 last_catchup = now
                 st, tele, lane, lane_aliases = await asyncio.to_thread(
@@ -1725,6 +1935,9 @@ async def ws_events(
                 )
                 if lane_aliases:
                     watched_aliases = lane_aliases
+                resolved_room = str((st.get("root_swarm") or {}).get("id") or last_room)
+                _sync_ws_hub_root(resolved_room)
+                _refresh_ws_light_sig(resolved_room)
 
                 if st.get("ok"):
                     new_slices = dict(st.get("slice_revs") or {})
@@ -3788,7 +4001,7 @@ def replay_endpoint(
         msgs = [
             dict(r)
             for r in conn.execute(
-                "SELECT id, scope_id, from_session, from_role, kind, body, to_session, ts FROM messages "
+                "SELECT id, scope_id, sender_session, sender_name, kind, body, to_session, ts FROM messages "
                 "WHERE scope_id=? AND id<=? ORDER BY id ASC LIMIT 200",
                 (target_scope, at_seq),
             ).fetchall()

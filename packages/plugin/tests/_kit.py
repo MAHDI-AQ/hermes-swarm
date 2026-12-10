@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import sys
 import types
 from pathlib import Path
@@ -12,6 +13,15 @@ PLUGIN_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = PLUGIN_DIR.parent.parent
 PKG = "swarm_bus_test_pkg"
 _loaded: dict[str, object] = {}
+
+
+def canonical_version() -> str:
+    """Return the canonical semver declared in ``packages/plugin/plugin.yaml``."""
+    text = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    match = re.search(r'^version:\s*["\']?([^"\'\r\n#]+)["\']?', text, re.MULTILINE)
+    if not match:
+        raise AssertionError("plugin.yaml declares no version")
+    return match.group(1).strip()
 
 
 def find_hermes_agent_dir() -> Path | None:

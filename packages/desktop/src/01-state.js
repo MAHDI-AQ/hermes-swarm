@@ -1,0 +1,1383 @@
+/**
+ * hermes-swarm v8 — zero-freeze fractal swarm cockpit of a session, inside that session.
+ *
+ * One contribution: `composer.top` (+ palette, keybind, composer action & middleware).
+ * Event-driven WS (`hello` / `patch` / `lane_delta` / `heartbeat`) + Gateway `ctx.onEvent`
+ * + SSE `/events` fallback with structural reference-preserving reconciliation and
+ * Hermes-native live member session streaming (`Live Session` | `Board Posts`).
+ */
+
+import * as SdkNs from '@hermes/plugin-sdk'
+import { Component, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+/** Notify a parent scroll container synchronously before paint when an expandable card toggles. */
+function useSnapOnExpand(open, onLayoutSnap) {
+  const mountedRef = useRef(false)
+  const snapRef = useRef(onLayoutSnap)
+  snapRef.current = onLayoutSnap
+  useIsomorphicLayoutEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true
+      return
+    }
+    if (typeof snapRef.current === 'function') snapRef.current()
+  }, [open])
+}
+
+/** Pin a scroll container to its bottom and update scrollTop/scrollHeight tracking refs. */
+function snapContainerBottom(el, prevTopRef, lastHRef) {
+  el.scrollTop = el.scrollHeight
+  prevTopRef.current = el.scrollTop
+  if (lastHRef) lastHRef.current = el.scrollHeight
+}
+
+/** Ignore sentinel unpinning caused solely by downward content growth while still pinned. */
+function handleStickySentinel(hit, root, nearBottomRef, prevTopRef, lastHRef, setPinnedBottom, setUnseenCount) {
+  const vis = Boolean(hit.isIntersecting)
+  if (!vis && nearBottomRef.current) {
+    const scrolledUp = root.scrollTop < prevTopRef.current - 4
+    const grew = lastHRef && root.scrollHeight > lastHRef.current + 2
+    if (!scrolledUp && grew) {
+      snapContainerBottom(root, prevTopRef, lastHRef)
+      return
+    }
+  }
+  if (vis !== nearBottomRef.current) {
+    nearBottomRef.current = vis
+    setPinnedBottom(vis)
+    if (vis) setUnseenCount(0)
+  }
+}
+
+const {
+  atom,
+  PanelEmpty,
+  PALETTE_AREA,
+  KEYBINDS_AREA,
+  SearchField,
+  StatusDot,
+  cn,
+  host,
+  useComposerSession,
+  usePluginI18n,
+  useQuery,
+  useValue
+} = SdkNs
+
+const SdkQueryClient = SdkNs.queryClient || null
+const SdkMessageTextContent = SdkNs.MessageTextContent || null
+const SdkGlyphSpinner = SdkNs.GlyphSpinner || null
+const SdkDisclosureCaret = SdkNs.DisclosureCaret || null
+const SdkCopyButton = SdkNs.CopyButton || null
+
+const prefersReducedMotion = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+const ID = 'hermes-swarm'
+const WS_PATH = '/ws'
+const EVENTS_PATH = '/events'
+const STATE_MS = 4000
+const STATE_SLOW_MS = 20000
+const STREAM_FALLBACK_MS = 25000
+const TELEMETRY_STREAM_MS = 25000
+const WS_FALLBACK_PROBE_MS = 3500
+const LANE_MS = 10000
+const LANE_LIVE_MS = 12000
+const SETTLED_HOLD_S = 2.5
+const FEED_LIMIT = 100
+const MD_CACHE_MAX = 600
+const STREAM_MAX_CHARS = 64000
+const STREAM_BASE_CAP = 256
+const PLUGIN_VERSION_FALLBACK = '22.0.0'
+const UI_KEY = 'ui.v3'
+const UI_CAP = 40
+const MIN_H = 300
+const DEFAULT_H = 440
+const MAX_FRACTION = 0.72
+
+let _knownActiveMembers = 0
+let _livePluginVersion = PLUGIN_VERSION_FALLBACK
+const setKnownActiveMembers = count => {
+  const n = Number(count)
+  if (Number.isFinite(n) && n >= 0) _knownActiveMembers = n
+}
+const getLiveStreamCap = () => Math.max(STREAM_BASE_CAP, _knownActiveMembers * 2)
+const setLivePluginVersion = v => {
+  const s = String(v || '').trim()
+  if (s) _livePluginVersion = s
+}
+const resolvePluginVersion = data => {
+  const fromData = data && (data.plugin_version || data.version)
+  if (typeof fromData === 'string' && fromData.trim()) return fromData.trim()
+  return _livePluginVersion || PLUGIN_VERSION_FALLBACK
+}
+
+const TABS = ['overview', 'board', 'members', 'files', 'graph']
+
+const createMiniStore = initial => {
+  let current = initial
+  const subs = new Set()
+  return {
+    get: () => current,
+    set: next => {
+      if (Object.is(current, next)) return
+      current = next
+      for (const fn of subs) {
+        try {
+          fn()
+        } catch {
+          /* isolate subscriber */
+        }
+      }
+    },
+    subscribe: fn => {
+      subs.add(fn)
+      return () => subs.delete(fn)
+    }
+  }
+}
+
+const $ui = atom({ expanded: {}, tab: {}, height: {}, scopeId: {}, openSteps: {} })
+const $liveStreams = createMiniStore({})
+const $liveActivities = createMiniStore({})
+const $swarmStatus = createMiniStore({})
+const $statusBarSummary = createMiniStore({})
+const PaneContext = createContext({ mountId: 'default', mascotMotion: 'smooth', uiPrefs: {} })
+const _mountedPanes = new Set()
+let _lastActivePaneId = ''
+
+const $lightbox = createMiniStore({})
+const getLightboxFor = (mountId = 'default') => {
+  const map = $lightbox.get()
+  return (map && map[mountId || 'default']) || null
+}
+const openLightbox = (item, mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $lightbox.get() || {}
+  $lightbox.set({ ...cur, [k]: item || null })
+}
+const closeLightbox = (mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $lightbox.get() || {}
+  if (!(k in cur)) return
+  const next = { ...cur }
+  delete next[k]
+  $lightbox.set(next)
+}
+
+const $mascotInspector = createMiniStore({})
+const getMascotInspectorFor = (mountId = 'default') => {
+  const map = $mascotInspector.get()
+  return (map && map[mountId || 'default']) || null
+}
+const openMascotInspector = (item, mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $mascotInspector.get() || {}
+  $mascotInspector.set({ ...cur, [k]: item || null })
+}
+const closeMascotInspector = (mountId = 'default') => {
+  const k = mountId || 'default'
+  const cur = $mascotInspector.get() || {}
+  if (!(k in cur)) return
+  const next = { ...cur }
+  delete next[k]
+  $mascotInspector.set(next)
+}
+const FX_MODE_KEY = 'hsw:fxMode'
+const readStoredFxMode = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'full'
+    return window.localStorage.getItem(FX_MODE_KEY) === 'lite' ? 'lite' : 'full'
+  } catch {
+    return 'full'
+  }
+}
+const $fxMode = createMiniStore(readStoredFxMode())
+const setFxMode = next => {
+  const mode = next === 'lite' ? 'lite' : 'full'
+  $fxMode.set(mode)
+  if (mode === 'lite') {
+    _activeChips.clear()
+    if (fxLayerEl) {
+      while (fxLayerEl.firstChild) fxLayerEl.removeChild(fxLayerEl.firstChild)
+    }
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(FX_MODE_KEY, mode)
+    }
+  } catch {
+    /* ignore storage sandbox */
+  }
+}
+const useFxMode = () => useSyncExternalStore($fxMode.subscribe, $fxMode.get, () => 'full')
+const startedAtByKey = new Map()
+const txCacheByKey = new Map()
+const laneSyncListeners = new Map()
+const boardFallbackListeners = new Set()
+const mountedSessions = new Map()
+let _mountSeq = 0
+
+const storedSessionQueryParam = (viewer, storedSessionId) => {
+  const v = String(viewer || '').trim()
+  const s = String(storedSessionId || '').trim()
+  return s && s !== v ? `&stored_session=${encodeURIComponent(s)}` : ''
+}
+
+const getRootSwarmId = d => {
+  if (!d || typeof d !== 'object') return ''
+  const rs = d.root_swarm || d.swarm || {}
+  return String(rs.id || rs.root_swarm_id || rs.scope_id || rs.short || '').trim()
+}
+
+const resolveStoredSessionForViewer = (viewer, explicit = '') => {
+  const exp = String(explicit || '').trim()
+  if (exp) return exp
+  const v = String(viewer || '').trim()
+  if (!v) return ''
+  for (const b of mountedSessions.values()) {
+    if (b && b.viewer === v && b.storedSessionId) return b.storedSessionId
+  }
+  return ''
+}
+
+const withStoredSessionBody = (viewer, body, explicit = '') => {
+  const stored = resolveStoredSessionForViewer(viewer, explicit)
+  if (stored && stored !== String(viewer || '').trim()) return { ...body, stored_session: stored }
+  return body
+}
+
+const collectBindingScopeAndMembers = data => {
+  const scopeIds = new Set()
+  const memberSessions = new Set()
+  if (!data || typeof data !== 'object' || data.ok !== true) return { scopeIds, memberSessions }
+  const rootId = getRootSwarmId(data)
+  if (rootId) scopeIds.add(rootId)
+  if (data.active_scope && data.active_scope.scope_id && data.active_scope.scope_id !== 'all') {
+    scopeIds.add(String(data.active_scope.scope_id))
+  }
+  for (const sc of Array.isArray(data.scopes_tree) ? data.scopes_tree : []) {
+    if (sc && sc.scope_id) scopeIds.add(String(sc.scope_id))
+  }
+  const addMem = m => {
+    if (!m || typeof m !== 'object') return
+    if (m.session) memberSessions.add(String(m.session))
+    if (m.tip_session_id) memberSessions.add(String(m.tip_session_id))
+  }
+  for (const m of Array.isArray(data.members) ? data.members : []) addMem(m)
+  for (const m of Array.isArray(data.overview && data.overview.team_preview) ? data.overview.team_preview : []) addMem(m)
+  if (data.graph && typeof data.graph === 'object') {
+    if (data.graph.center) addMem(data.graph.center)
+    for (const n of Array.isArray(data.graph.nodes) ? data.graph.nodes : []) addMem(n)
+  }
+  return { scopeIds, memberSessions }
+}
+
+const isScopeReopenEvent = evtName => {
+  const e = String(evtName || '').trim().toLowerCase()
+  return (
+    e === 'scope.reopened' ||
+    e === 'scope_reopened' ||
+    e === 'scope.reopen' ||
+    e === 'scope_reopen' ||
+    e === 'lifecycle.scope_reopened' ||
+    e === 'lifecycle.scope.reopened'
+  )
+}
+
+const isScopeLifecycleEvent = evtName => {
+  const e = String(evtName || '').trim().toLowerCase()
+  return e === 'scope.opened' || e === 'scope_opened' || isScopeReopenEvent(e)
+}
+
+const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } = {}) => {
+  if (!binding) return false
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const evOwner = String(p.root_owner_session || p.owner_session || '').trim()
+  const evRoot = String(p.root_swarm_id || p.root_id || '').trim()
+  const evScope = String(p.scope_id || '').trim()
+  const evSess = String(p.session_id || p.tip_session_id || p.member_session || '').trim()
+  const myOwners = new Set([binding.viewer, binding.storedSessionId].filter(Boolean))
+
+  if (evOwner) {
+    if (!myOwners.has(evOwner)) return false
+    if (evRoot && binding.rootSwarmId && evRoot !== binding.rootSwarmId && !isScopeLifecycleEvent(evtName)) {
+      return false
+    }
+    return true
+  }
+  if (evRoot) {
+    if (binding.rootSwarmId) return evRoot === binding.rootSwarmId
+    return Boolean(evSess && myOwners.has(evSess))
+  }
+  if (evScope && binding.scopeIds && binding.scopeIds.size > 0) {
+    if (binding.scopeIds.has(evScope)) return true
+    if (binding.rootSwarmId) return false
+  }
+  if (evSess) {
+    if (myOwners.has(evSess)) return true
+    if (binding.memberSessions && binding.memberSessions.has(evSess)) return true
+    if (isStream) {
+      return Boolean(binding.rootSwarmId && (!binding.memberSessions || binding.memberSessions.size === 0))
+    }
+    return false
+  }
+  return Boolean(binding.rootSwarmId && !isStream)
+}
+
+const isStreamEventForMountedSurface = (evtName, payload) => {
+  if (mountedSessions.size === 0) return false
+  for (const binding of mountedSessions.values()) {
+    if (payloadMatchesBinding(binding, evtName, payload, { isStream: true })) return true
+  }
+  return false
+}
+
+const pruneLiveStreamsToMounted = () => {
+  const cur = $liveStreams.get()
+  const keys = Object.keys(cur)
+  if (!keys.length) return
+  const allowedSessions = new Set()
+  const allowedRoots = new Set()
+  for (const b of mountedSessions.values()) {
+    if (!b) continue
+    if (b.viewer) allowedSessions.add(b.viewer)
+    if (b.storedSessionId) allowedSessions.add(b.storedSessionId)
+    if (b.rootSwarmId) allowedRoots.add(b.rootSwarmId)
+    if (b.memberSessions) {
+      for (const sid of b.memberSessions) allowedSessions.add(sid)
+    }
+  }
+  let changed = false
+  const next = {}
+  for (const sid of keys) {
+    const entry = cur[sid]
+    const entryRoot = String((entry && entry.root_swarm_id) || '').trim()
+    const keep = allowedSessions.has(sid) || (entryRoot && allowedRoots.has(entryRoot))
+    if (keep) {
+      next[sid] = entry
+    } else {
+      changed = true
+      clearedTsBySid.delete(sid)
+      clearedGenBySid.delete(sid)
+    }
+  }
+  if (changed) $liveStreams.set(next)
+  pruneLiveActivitiesToMounted(allowedSessions, allowedRoots)
+}
+
+const pruneLiveActivitiesToMounted = (allowedSessionsArg, allowedRootsArg) => {
+  const cur = $liveActivities.get()
+  const keys = Object.keys(cur)
+  if (!keys.length) return
+  let allowedSessions = allowedSessionsArg
+  let allowedRoots = allowedRootsArg
+  if (!allowedSessions || !allowedRoots) {
+    allowedSessions = new Set()
+    allowedRoots = new Set()
+    for (const b of mountedSessions.values()) {
+      if (!b) continue
+      if (b.viewer) allowedSessions.add(b.viewer)
+      if (b.storedSessionId) allowedSessions.add(b.storedSessionId)
+      if (b.rootSwarmId) allowedRoots.add(b.rootSwarmId)
+      if (b.memberSessions) {
+        for (const sid of b.memberSessions) allowedSessions.add(sid)
+      }
+    }
+  }
+  let changed = false
+  const next = {}
+  for (const sid of keys) {
+    const entry = cur[sid]
+    const entryRoot = String((entry && entry.root_swarm_id) || '').trim()
+    const keep = allowedSessions.has(sid) || (entryRoot && allowedRoots.has(entryRoot))
+    if (keep) next[sid] = entry
+    else changed = true
+  }
+  if (changed) $liveActivities.set(next)
+}
+
+function useSafeAtomValue(maybeAtom) {
+  const subscribe = useCallback(
+    cb => {
+      if (maybeAtom && typeof maybeAtom.listen === 'function') return maybeAtom.listen(cb)
+      if (maybeAtom && typeof maybeAtom.subscribe === 'function') return maybeAtom.subscribe(cb)
+      return () => {}
+    },
+    [maybeAtom]
+  )
+  const getSnap = useCallback(
+    () => (maybeAtom && typeof maybeAtom.get === 'function' ? maybeAtom.get() : null),
+    [maybeAtom]
+  )
+  return useSyncExternalStore(subscribe, getSnap, getSnap)
+}
+
+const tailCap = (text, limit = STREAM_MAX_CHARS) => {
+  const s = String(text || '')
+  return s.length <= limit ? s : s.slice(-limit)
+}
+
+const rememberStartedAt = (key, explicitSec = 0) => {
+  if (!key) return Date.now() / 1000
+  const numExplicit = Number(explicitSec) || 0
+  const existing = startedAtByKey.get(key)
+  if (existing) {
+    if (numExplicit > 0 && numExplicit < existing) {
+      startedAtByKey.set(key, numExplicit)
+      return numExplicit
+    }
+    return existing
+  }
+  const ts = numExplicit > 0 ? numExplicit : Date.now() / 1000
+  if (startedAtByKey.size >= 500) {
+    const oldest = startedAtByKey.keys().next().value
+    if (oldest !== undefined) startedAtByKey.delete(oldest)
+  }
+  startedAtByKey.set(key, ts)
+  return ts
+}
+
+const shallowEqObj = (a, b) => {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  const ka = Object.keys(a)
+  const kb = Object.keys(b)
+  if (ka.length !== kb.length) return false
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i]
+    if (a[k] !== b[k]) {
+      const va = a[k]
+      const vb = b[k]
+      if (!va || !vb || typeof va !== 'object' || JSON.stringify(va) !== JSON.stringify(vb)) return false
+    }
+  }
+  return true
+}
+
+const reuseArrayItems = (prevArr, nextArr, keyFn) => {
+  if (!Array.isArray(nextArr)) return nextArr
+  if (!Array.isArray(prevArr) || !prevArr.length) return nextArr
+  const byKey = new Map()
+  for (let i = 0; i < prevArr.length; i++) {
+    const it = prevArr[i]
+    if (it && typeof it === 'object') byKey.set(keyFn(it, i), it)
+  }
+  let changed = prevArr.length !== nextArr.length
+  const out = nextArr.map((it, i) => {
+    if (!it || typeof it !== 'object') {
+      if (prevArr[i] !== it) changed = true
+      return it
+    }
+    const old = byKey.get(keyFn(it, i))
+    if (old && shallowEqObj(old, it)) return old
+    changed = true
+    return it
+  })
+  return changed ? out : prevArr
+}
+
+const reconcileStateData = (prev, next) => {
+  if (!next || typeof next !== 'object') return next
+  if (next.plugin_version) setLivePluginVersion(next.plugin_version)
+  if (!prev || typeof prev !== 'object' || !prev.ok || !next.ok) return next
+  const prevRoot = getRootSwarmId(prev)
+  const nextRoot = getRootSwarmId(next)
+  if (prevRoot && nextRoot && prevRoot !== nextRoot) return next
+  if (
+    (Boolean((prev.status || {}).closed) && !Boolean((next.status || {}).closed)) ||
+    (prev._optimisticReopen && !next._optimisticReopen)
+  ) {
+    return next
+  }
+  const out = { ...next }
+  const prevRevs = prev.slice_revs || {}
+  const nextRevs = next.slice_revs || {}
+  if (prevRevs.overview && prevRevs.overview === nextRevs.overview) {
+    if (prev.overview) out.overview = prev.overview
+    if (prev.awaiting) out.awaiting = prev.awaiting
+    if (prev.steps) out.steps = prev.steps
+    if (prev.claims) out.claims = prev.claims
+    if (prev.artifacts) out.artifacts = prev.artifacts
+    if (prev.scopes_tree) out.scopes_tree = prev.scopes_tree
+    if (prev.active_scope) out.active_scope = prev.active_scope
+  }
+  if (
+    prevRevs.board &&
+    prevRevs.board === nextRevs.board &&
+    prev.messages &&
+    Number(next.board_head_seq ?? next.head_seq ?? 0) === Number(prev.board_head_seq ?? prev.head_seq ?? 0)
+  ) {
+    out.messages = prev.messages
+  } else if (Array.isArray(next.messages) && Array.isArray(prev.messages)) {
+    out.messages = reuseArrayItems(prev.messages, next.messages, m => String(m.db_id || m.board_seq || m.seq))
+  }
+  if (prevRevs.members && prevRevs.members === nextRevs.members && prevRevs.activity === nextRevs.activity && prev.members) {
+    out.members = prev.members
+  } else if (Array.isArray(next.members) && Array.isArray(prev.members)) {
+    out.members = reuseArrayItems(prev.members, next.members, m => String(m.session || m.name || ''))
+  }
+  if (prevRevs.graph && prevRevs.graph === nextRevs.graph && prev.graph) {
+    out.graph = prev.graph
+  }
+  if (prevRevs.files && prevRevs.files === nextRevs.files && prev.files) {
+    out.files = prev.files
+  }
+  if (prevRevs.blackboard && prevRevs.blackboard === nextRevs.blackboard && prev.blackboard) {
+    out.blackboard = prev.blackboard
+  }
+  return out
+}
+
+const mergeStatePatch = (prev, patch) => {
+  if (!prev || typeof prev !== 'object' || !prev.ok || !patch || !patch.data) return null
+  if (patch.data.plugin_version) setLivePluginVersion(patch.data.plugin_version)
+  const prevRoot = getRootSwarmId(prev)
+  const patchRoot = getRootSwarmId(patch.data)
+  if (prevRoot && patchRoot && prevRoot !== patchRoot) return null
+  if (Boolean((prev.status || {}).closed) && patch.data.status && patch.data.status.closed === false) return null
+  const merged = {
+    ...prev,
+    ...(patch.data || {}),
+    rev: patch.rev ?? prev.rev,
+    live_rev: patch.live_rev ?? prev.live_rev,
+    slice_revs: patch.slice_revs || prev.slice_revs
+  }
+  if (Array.isArray(merged.members) && Array.isArray(prev.members) && merged.members !== prev.members) {
+    merged.members = reuseArrayItems(prev.members, merged.members, m => String(m.session || m.name || ''))
+  }
+  if (Array.isArray(merged.messages) && Array.isArray(prev.messages) && merged.messages !== prev.messages) {
+    merged.messages = reuseArrayItems(prev.messages, merged.messages, m => String(m.db_id || m.board_seq || m.seq))
+  }
+  return merged
+}
+
+const applyOptimisticReopenState = (prev, payload) => {
+  if (!prev || typeof prev !== 'object' || prev.ok !== true) return prev
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const targetCoordSess = String(p.coordinator_session || p.session_id || '').trim()
+  const targetCoordName = String(p.coordinator_name || p.coordinator || '').trim().toLowerCase()
+  const isCoordMatch = m => {
+    if (!m || typeof m !== 'object') return false
+    const sid = String(m.session || m.id || '').trim()
+    const nm = String(m.name || m.label || '').trim().toLowerCase()
+    const rp = String(m.role_profile || m.role || m.kind || '').trim().toLowerCase()
+    if (targetCoordSess && sid === targetCoordSess) return true
+    if (targetCoordName && nm === targetCoordName) return true
+    return rp === 'coordinator' || rp === 'lead'
+  }
+  const nextMembers = Array.isArray(prev.members)
+    ? prev.members.map(m =>
+        isCoordMatch(m)
+          ? { ...m, state: 'active', display_state: 'working', status: 'active', triage_tier: 'active', activity_kind: 'coordinating', stopped_ts: null }
+          : m
+      )
+    : prev.members
+  const prevCounts = prev.counts || {}
+  const prevTreeCounts = prev.tree_counts || prevCounts
+  const nextActive = Math.max(1, Number(prevCounts.active) || 0)
+  const nextTreeActive = Math.max(1, Number(prevTreeCounts.active) || 0)
+  const prevOverview = prev.overview || {}
+  const prevProg = prevOverview.summary_progress || {}
+  const nextOverview = {
+    ...prevOverview,
+    scope_cancelled: false,
+    reopened: true,
+    summary_progress: { ...prevProg, scope_cancelled: false },
+    team_preview: Array.isArray(prevOverview.team_preview)
+      ? prevOverview.team_preview.map(tm =>
+          isCoordMatch(tm)
+            ? { ...tm, state: 'active', display_state: 'working', status: 'active', triage_tier: 'active', activity_kind: 'coordinating', stopped_ts: null }
+            : tm
+        )
+      : prevOverview.team_preview,
+    workstreams: Array.isArray(prevOverview.workstreams)
+      ? prevOverview.workstreams.map(ws => {
+          const ms = Array.isArray(ws && ws.members) ? ws.members : []
+          const hasCoord = ms.some(isCoordMatch)
+          if (!hasCoord) return ws
+          return {
+            ...ws,
+            state: 'active',
+            members: ms.map(mm => (isCoordMatch(mm) ? { ...mm, state: 'active', display_state: 'working' } : mm))
+          }
+        })
+      : prevOverview.workstreams
+  }
+  const prevGraph = prev.graph && typeof prev.graph === 'object' ? prev.graph : null
+  const nextGraph = prevGraph
+    ? {
+        ...prevGraph,
+        scope_cancelled: false,
+        center: prevGraph.center ? { ...prevGraph.center, state: 'active' } : prevGraph.center,
+        nodes: Array.isArray(prevGraph.nodes)
+          ? prevGraph.nodes.map(n => (isCoordMatch(n) ? { ...n, state: 'active', retired: false } : n))
+          : prevGraph.nodes,
+        timeline:
+          prevGraph.timeline && typeof prevGraph.timeline === 'object'
+            ? {
+                ...prevGraph.timeline,
+                lanes: Array.isArray(prevGraph.timeline.lanes)
+                  ? prevGraph.timeline.lanes.map(ln => {
+                      if (!isCoordMatch(ln)) return ln
+                      const spList = Array.isArray(ln.spans)
+                        ? ln.spans.map((sp, i, arr) => (i === arr.length - 1 ? { ...sp, state: 'working' } : sp))
+                        : ln.spans
+                      return { ...ln, state: 'working', display_state: 'working', spans: spList }
+                    })
+                  : prevGraph.timeline.lanes
+              }
+            : prevGraph.timeline
+      }
+    : prevGraph
+  return {
+    ...prev,
+    _optimisticReopen: true,
+    rev: '',
+    live_rev: -1,
+    status: {
+      ...(prev.status || {}),
+      closed: false,
+      closed_by: '',
+      cancelled: false,
+      scope_cancelled: false,
+      reopened: true,
+      run_status: 'running'
+    },
+    counts: { ...prevCounts, active: nextActive },
+    tree_counts: { ...prevTreeCounts, active: nextTreeActive },
+    overview: nextOverview,
+    members: nextMembers,
+    graph: nextGraph
+  }
+}
+
+const clearedTsBySid = new Map()
+const clearedGenBySid = new Map()
+
+const markStreamCleared = (sid, tsSec = 0, streamGen = 0) => {
+  if (!sid) return
+  const numTs = Number(tsSec) || 0
+  if (numTs > 0) {
+    if (clearedTsBySid.size >= 64) {
+      const oldest = clearedTsBySid.keys().next().value
+      if (oldest !== undefined) clearedTsBySid.delete(oldest)
+    }
+    clearedTsBySid.set(sid, Math.max(clearedTsBySid.get(sid) || 0, numTs))
+  }
+  const numGen = Number(streamGen) || 0
+  if (numGen > 0) {
+    if (clearedGenBySid.size >= 64) {
+      const oldest = clearedGenBySid.keys().next().value
+      if (oldest !== undefined) clearedGenBySid.delete(oldest)
+    }
+    clearedGenBySid.set(sid, Math.max(clearedGenBySid.get(sid) || 0, numGen))
+  }
+}
+
+const isFullLiveSnap = snap =>
+  Boolean(
+    snap &&
+      typeof snap === 'object' &&
+      ('thinking_text' in snap || 'assistant_draft' in snap || (snap.active_tools && typeof snap.active_tools === 'object'))
+  )
+
+const isSettledHoldActive = entry => {
+  if (!entry || String(entry.phase || '').toLowerCase() !== 'settled') return false
+  const clientTs = Number(entry._settledClientTs || 0)
+  return clientTs > 0 && Date.now() / 1000 - clientTs < SETTLED_HOLD_S
+}
+
+const mergeSnapWithPrev = (prev, snap) => {
+  const snapGen = Number(snap && snap.stream_gen) || 0
+  const prevGen = Number(prev && prev.stream_gen) || 0
+  if (isFullLiveSnap(snap)) {
+    return {
+      ...snap,
+      stream_gen: Math.max(snapGen, prevGen),
+      stream_seq: Math.max(Number(snap.stream_seq) || 0, snapGen === prevGen ? Number(prev && prev.stream_seq) || 0 : 0),
+      _settledClientTs:
+        String(snap.phase || '').toLowerCase() === 'settled'
+          ? Number((prev && prev._settledClientTs) || 0) || Date.now() / 1000
+          : 0
+    }
+  }
+  if (!prev || (snapGen > 0 && prevGen > 0 && snapGen > prevGen)) {
+    return {
+      session_id: String((snap && snap.session_id) || (prev && prev.session_id) || ''),
+      root_swarm_id: String((snap && snap.root_swarm_id) || (prev && prev.root_swarm_id) || ''),
+      scope_id: String((snap && snap.scope_id) || (prev && prev.scope_id) || ''),
+      phase: String((snap && snap.phase) || 'thinking'),
+      thinking_text: '',
+      thinking_started_ts: Number(snap && snap.thinking_started_ts) || 0,
+      assistant_draft: '',
+      active_tools: {},
+      recent_tools: [],
+      turn_started_ts: Number(snap && snap.turn_started_ts) || Number(snap && snap.updated_ts) || 0,
+      updated_ts: Number(snap && snap.updated_ts) || 0,
+      settled_ts: Number(snap && snap.settled_ts) || 0,
+      stream_gen: snapGen,
+      stream_seq: Number(snap && snap.stream_seq) || 0,
+      active_tool_count: Number(snap && snap.active_tool_count) || 0,
+      active_tool_label: String((snap && snap.active_tool_label) || ''),
+      _settledClientTs: String((snap && snap.phase) || '').toLowerCase() === 'settled' ? Date.now() / 1000 : 0
+    }
+  }
+  const nextPhase = String((snap && snap.phase) || prev.phase || 'thinking')
+  const settledNow = nextPhase.toLowerCase() === 'settled'
+  return {
+    ...prev,
+    phase: nextPhase,
+    active_tools: settledNow ? {} : prev.active_tools || {},
+    active_tool_count: snap && snap.active_tool_count != null ? Number(snap.active_tool_count) || 0 : Object.keys(prev.active_tools || {}).length,
+    active_tool_label: String((snap && snap.active_tool_label) ?? prev.active_tool_label ?? ''),
+    stream_gen: Math.max(snapGen, prevGen),
+    stream_seq: Math.max(Number(snap && snap.stream_seq) || 0, Number(prev.stream_seq) || 0),
+    settled_ts: Number((snap && snap.settled_ts) || prev.settled_ts) || 0,
+    updated_ts: Math.max(Number(snap && snap.updated_ts) || 0, Number(prev.updated_ts) || 0),
+    _settledClientTs: settledNow ? Number(prev._settledClientTs || 0) || Date.now() / 1000 : 0
+  }
+}
+
+const shouldSkipStaleSnap = (sid, snap, prev) => {
+  const snapGen = Number(snap && snap.stream_gen) || 0
+  const prevGen = Number(prev && prev.stream_gen) || 0
+  const clearedGen = clearedGenBySid.get(sid) || 0
+  const snapTs = Number(snap && snap.updated_ts) || 0
+  const clearedTs = clearedTsBySid.get(sid) || 0
+  if (snapGen > 0 && clearedGen > 0) {
+    if (snapGen < clearedGen) return true
+    if (snapGen === clearedGen && clearedTs > 0 && snapTs > 0 && snapTs <= clearedTs) return true
+  } else if (clearedTs > 0 && snapTs > 0 && snapTs <= clearedTs) {
+    return true
+  }
+  if (!prev) return false
+  if (snapGen > 0 && prevGen > 0) {
+    if (snapGen < prevGen) return true
+    if (snapGen > prevGen) return false
+    const snapSeq = Number(snap && snap.stream_seq) || 0
+    const prevSeq = Number(prev && prev.stream_seq) || 0
+    if (snapSeq > 0 && prevSeq > 0 && snapSeq < prevSeq) return true
+  }
+  return snapTs > 0 && Number(prev.updated_ts || 0) > 0 && snapTs < Number(prev.updated_ts || 0)
+}
+
+const syncLiveStreamsFromMembers = members => {
+  if (!Array.isArray(members) || !members.length) return
+  setKnownActiveMembers(members.filter(m => m && !isRetiredMember(m) && !isDormantMember(m)).length)
+  const cap = getLiveStreamCap()
+  const cur = $liveStreams.get()
+  let next = null
+  for (const m of members) {
+    if (!m || !m.session) continue
+    const sid = String(m.session)
+    const snap = m.live_stream
+    if (snap && typeof snap === 'object') {
+      const prev = (next || cur)[sid]
+      if (shouldSkipStaleSnap(sid, snap, prev)) continue
+      const snapGen = Number(snap.stream_gen) || 0
+      const clearedGen = clearedGenBySid.get(sid) || 0
+      const snapTs = Number(snap.updated_ts || 0)
+      const clearedTs = clearedTsBySid.get(sid) || 0
+      if (snapGen > clearedGen && snapGen > 0) clearedGenBySid.delete(sid)
+      if (clearedTs > 0 && snapTs > clearedTs) clearedTsBySid.delete(sid)
+      const merged = mergeSnapWithPrev(prev, snap)
+      if (!prev || merged !== prev) {
+        if (!next) next = { ...cur }
+        next[sid] = merged
+      }
+    } else if (
+      cur[sid] &&
+      !isSettledHoldActive(cur[sid]) &&
+      (String(m.state || '').toLowerCase() !== 'active' || String(cur[sid].phase || '').toLowerCase() === 'settled')
+    ) {
+      if (!next) next = { ...cur }
+      delete next[sid]
+    }
+  }
+  if (next) $liveStreams.set(pruneMapObj(next, cap))
+  syncLiveActivitiesFromMembers(members)
+}
+
+const syncLiveActivitiesFromMembers = members => {
+  if (!Array.isArray(members) || !members.length) return
+  const cur = $liveActivities.get()
+  let next = null
+  const nowSec = Date.now() / 1000
+  for (const m of members) {
+    if (!m || !m.session) continue
+    const sid = String(m.session)
+    const prev = (next || cur)[sid]
+    if (!prev) continue
+    const retired = isRetiredMember(m)
+    const st = String(m.display_state || m.state || '').toLowerCase()
+    const parked = !retired && isParkedState(st)
+    const age = prev._clientTs ? nowSec - prev._clientTs : Infinity
+    if (retired || (parked && age > 1.8 && (!m.activity_kind || m.activity_kind === 'standby'))) {
+      if (!next) next = { ...cur }
+      delete next[sid]
+    }
+  }
+  if (next) $liveActivities.set(next)
+}
+
+const isSettledStreamEntry = entry =>
+  Boolean(entry && (String(entry.phase || '').toLowerCase() === 'settled' || Number(entry._settledClientTs) > 0 || Number(entry.settled_ts) > 0))
+
+const pruneMapObj = (obj, maxEntries) => {
+  const keys = Object.keys(obj)
+  if (keys.length <= maxEntries) return obj
+  const settledKeys = keys
+    .filter(k => isSettledStreamEntry(obj[k]))
+    .sort((a, b) => Number((obj[a] && obj[a].updated_ts) || 0) - Number((obj[b] && obj[b].updated_ts) || 0))
+  const dropNeed = keys.length - maxEntries
+  const out = { ...obj }
+  let dropped = 0
+  for (const k of settledKeys) {
+    if (dropped >= dropNeed) break
+    delete out[k]
+    dropped += 1
+  }
+  // Never drop active streaming sessions when settled eviction satisfied or no settled sessions remain
+  return out
+}
+
+const applyLiveStreamEvent = (evtName, payload) => {
+  const sid = String((payload && payload.session_id) || '').trim()
+  if (!sid) return
+  const payloadTs = Number(payload && payload.ts) || 0
+  const nowSec = payloadTs || Date.now() / 1000
+  const inGen = Number(payload && payload.stream_gen) || 0
+  const inSeq = Number(payload && (payload.seq ?? payload.stream_seq)) || 0
+  const cur = $liveStreams.get()
+  const notifyLane = () => {
+    const notify = laneSyncListeners.get(sid)
+    if (notify) notify()
+  }
+
+  if (evtName === 'stream.clear') {
+    const prev = cur[sid]
+    const prevGen = Number(prev && prev.stream_gen) || 0
+    if (inGen > 0 && prevGen > 0 && inGen < prevGen) return
+    markStreamCleared(sid, payloadTs, Math.max(inGen, prevGen))
+    if (prev) {
+      const next = { ...cur }
+      delete next[sid]
+      $liveStreams.set(next)
+    }
+    notifyLane()
+    return
+  }
+
+  const prevClearedGen = clearedGenBySid.get(sid) || 0
+  const prevClearedTs = clearedTsBySid.get(sid) || 0
+  if (inGen > 0 && prevClearedGen > 0) {
+    if (inGen < prevClearedGen) return
+    if (inGen === prevClearedGen && prevClearedTs > 0 && payloadTs > 0 && payloadTs <= prevClearedTs) return
+    if (inGen > prevClearedGen || (prevClearedTs > 0 && payloadTs > prevClearedTs)) {
+      clearedGenBySid.delete(sid)
+      clearedTsBySid.delete(sid)
+    }
+  } else if (prevClearedTs > 0 && payloadTs > 0) {
+    if (payloadTs <= prevClearedTs) return
+    clearedTsBySid.delete(sid)
+  }
+
+  const existing = cur[sid]
+  const existingGen = Number(existing && existing.stream_gen) || 0
+  if (existing && inGen > 0 && existingGen > 0) {
+    if (inGen < existingGen) return
+    const existingSeq = Number(existing.stream_seq) || 0
+    if (inGen === existingGen && inSeq > 0 && existingSeq > 0 && inSeq < existingSeq) return
+  }
+  const freshTurn = !existing || (inGen > 0 && existingGen > 0 && inGen > existingGen)
+  const prev = freshTurn
+    ? {
+        session_id: sid,
+        root_swarm_id: String((payload && payload.root_swarm_id) || ''),
+        scope_id: String((payload && payload.scope_id) || ''),
+        phase: 'thinking',
+        thinking_text: '',
+        thinking_started_ts: 0,
+        assistant_draft: '',
+        active_tools: {},
+        recent_tools: [],
+        turn_started_ts: Number(payload && payload.turn_started_ts) || nowSec,
+        settled_ts: 0,
+        stream_gen: inGen,
+        stream_seq: inSeq,
+        updated_ts: nowSec,
+        _settledClientTs: 0,
+        _clientTs: Date.now() / 1000
+      }
+    : existing
+  const nextEntry = {
+    ...prev,
+    active_tools: { ...(prev.active_tools || {}) },
+    recent_tools: [...(prev.recent_tools || [])],
+    stream_gen: Math.max(inGen, Number(prev.stream_gen) || 0),
+    stream_seq: inGen === (Number(prev.stream_gen) || 0) ? Math.max(inSeq, Number(prev.stream_seq) || 0) : inSeq || Number(prev.stream_seq) || 0,
+    updated_ts: Math.max(nowSec, Number(prev.updated_ts) || 0),
+    _clientTs: Date.now() / 1000
+  }
+  if (evtName === 'stream.settled') {
+    nextEntry.active_tools = {}
+    nextEntry.phase = 'settled'
+    nextEntry.settled_ts = Number(payload && (payload.settled_ts || payload.ts)) || nowSec
+    nextEntry._settledClientTs = Date.now() / 1000
+    if (payload && payload.thinking_text) nextEntry.thinking_text = tailCap(payload.thinking_text)
+    if (payload && payload.assistant_draft) nextEntry.assistant_draft = tailCap(payload.assistant_draft)
+    $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
+    notifyLane()
+    return
+  }
+  nextEntry.settled_ts = 0
+  nextEntry._settledClientTs = 0
+  if (evtName === 'reasoning.delta' || evtName === 'thinking.delta') {
+    const chunk = String((payload && payload.delta) || '')
+    const append = payload && payload.append !== false
+    nextEntry.thinking_text = tailCap(append ? (prev.thinking_text || '') + chunk : chunk)
+    nextEntry.thinking_started_ts = Number(payload && payload.thinking_started_ts) || prev.thinking_started_ts || nowSec
+    nextEntry.turn_started_ts = Number(payload && payload.turn_started_ts) || prev.turn_started_ts || nowSec
+    if (!Object.keys(nextEntry.active_tools).length) nextEntry.phase = (payload && payload.phase) || 'thinking'
+  } else if (evtName === 'stream.delta') {
+    const chunk = String((payload && payload.delta) || '')
+    const append = payload && payload.append !== false
+    nextEntry.assistant_draft = tailCap(append ? (prev.assistant_draft || '') + chunk : chunk)
+    nextEntry.turn_started_ts = Number(payload && payload.turn_started_ts) || prev.turn_started_ts || nowSec
+    if (!Object.keys(nextEntry.active_tools).length) nextEntry.phase = (payload && payload.phase) || 'streaming'
+  } else if (evtName === 'tool.start') {
+    const tid = String((payload && payload.tool_call_id) || '') || `t-${Math.round(nowSec * 1000)}`
+    nextEntry.active_tools[tid] = {
+      tool_call_id: tid,
+      tool_name: String((payload && payload.tool_name) || ''),
+      emoji: String((payload && payload.emoji) || ''),
+      label: String((payload && (payload.label || payload.tool_name)) || 'Running tool'),
+      args_preview: String((payload && payload.args_preview) || '').slice(0, 512),
+      started_ts: Number(payload && payload.started_ts) || nowSec
+    }
+    nextEntry.phase = 'tool_running'
+  } else if (evtName === 'tool.complete') {
+    const tid = String((payload && payload.tool_call_id) || '')
+    const prevTool = (tid && nextEntry.active_tools[tid]) || {}
+    if (tid) delete nextEntry.active_tools[tid]
+    const doneEntry = {
+      ...prevTool,
+      tool_call_id: tid || prevTool.tool_call_id || '',
+      tool_name: String((payload && payload.tool_name) || prevTool.tool_name || ''),
+      emoji: String((payload && payload.emoji) || prevTool.emoji || ''),
+      label: String((payload && payload.label) || prevTool.label || ''),
+      args_preview: String((payload && payload.args_preview) || prevTool.args_preview || ''),
+      started_ts: Number((payload && payload.started_ts) || prevTool.started_ts || nowSec),
+      ok: payload ? payload.ok !== false : true,
+      duration_s: Number(payload && payload.duration_s) || 0,
+      ended_ts: Number(payload && payload.ended_ts) || nowSec
+    }
+    const filteredRecent = nextEntry.recent_tools.filter(rt => !doneEntry.tool_call_id || rt.tool_call_id !== doneEntry.tool_call_id)
+    filteredRecent.push(doneEntry)
+    nextEntry.recent_tools = filteredRecent.slice(-12)
+    nextEntry.phase = Object.keys(nextEntry.active_tools).length ? 'tool_running' : (payload && payload.phase) || 'awaiting_tool'
+    notifyLane()
+  } else {
+    return
+  }
+  $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
+}
+
+const setLiveStreamSnapshot = (sessionId, snap, msgTs = 0) => {
+  const sid = String(sessionId || '').trim()
+  if (!sid) return
+  const cur = $liveStreams.get()
+  const prev = cur[sid]
+  if (!snap || typeof snap !== 'object') {
+    const clientAge = prev && prev._clientTs ? Date.now() / 1000 - prev._clientTs : Infinity
+    if (isSettledHoldActive(prev) || (prev && clientAge < 1.5 && !(msgTs > 0 && msgTs >= Number(prev.updated_ts || 0)))) {
+      return
+    }
+    const prevGen = Number(prev && prev.stream_gen) || 0
+    markStreamCleared(sid, Number(msgTs) || Number(prev && prev.updated_ts) || 0, prevGen)
+    if (prev) {
+      const next = { ...cur }
+      delete next[sid]
+      $liveStreams.set(next)
+    }
+    return
+  }
+  if (shouldSkipStaleSnap(sid, snap, prev)) return
+  const snapGen = Number(snap.stream_gen || 0)
+  const snapTs = Number(snap.updated_ts || 0)
+  if (snapGen > 0) clearedGenBySid.delete(sid)
+  if (snapTs > 0) clearedTsBySid.delete(sid)
+  const merged = mergeSnapWithPrev(prev, snap)
+  if (prev && merged === prev) return
+  $liveStreams.set(pruneMapObj({ ...cur, [sid]: merged }, getLiveStreamCap()))
+}
+
+const mergeTranscriptData = (
+  prev,
+  next,
+  fallbackKey = '',
+  { maxItems = 1200, isOlderPage = false, isIncremental = false } = {}
+) => {
+  if (!next || typeof next !== 'object') return prev
+  if (next.ok === false) return next
+  const nextItems = Array.isArray(next.items) ? next.items.slice() : []
+  nextItems.sort((a, b) => (Number(a && a.id) || 0) - (Number(b && b.id) || 0))
+  const prevItems = prev && prev.ok && Array.isArray(prev.items) ? prev.items : []
+  const byId = new Map()
+  for (const it of prevItems) if (it && it.id != null) byId.set(Number(it.id), it)
+  for (const it of nextItems) if (it && it.id != null) byId.set(Number(it.id), it)
+  const mergedItems = byId.size ? [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id)) : nextItems
+  const capped = !isOlderPage && mergedItems.length > maxItems ? mergedItems.slice(-maxItems) : mergedItems
+  const maxItemId = capped.length ? Number(capped[capped.length - 1].id) || 0 : 0
+  const minItemId = capped.length ? Number(capped[0].id) || 0 : 0
+  const head = Math.max(Number((prev && prev.head) || 0), Number(next.head || 0), maxItemId)
+  const oldestId = minItemId || Number(next.oldest_id || (prev && prev.oldest_id) || 0)
+  const hasMoreOlder = isOlderPage
+    ? Boolean(next.has_more_older)
+    : isIncremental && prev && prev.ok && 'has_more_older' in prev
+      ? Boolean(prev.has_more_older)
+      : 'has_more_older' in next
+        ? Boolean(next.has_more_older)
+        : Boolean(prev && prev.has_more_older)
+  const totalCount = Math.max(Number((prev && prev.total_count) || 0), Number(next.total_count || 0), capped.length)
+  const merged = {
+    ...(prev && prev.ok ? prev : {}),
+    ...next,
+    items: capped,
+    head,
+    oldest_id: oldestId,
+    has_more_older: hasMoreOlder,
+    total_count: totalCount,
+    count: capped.length
+  }
+  if (fallbackKey) {
+    if (txCacheByKey.size >= 64) {
+      const oldest = txCacheByKey.keys().next().value
+      if (oldest !== undefined) txCacheByKey.delete(oldest)
+    }
+    txCacheByKey.set(fallbackKey, merged)
+  }
+  return merged
+}
+
+function useMemberLiveStream(sessionId, tipSessionId, fallbackSnap) {
+  const streams = useSyncExternalStore($liveStreams.subscribe, $liveStreams.get, $liveStreams.get)
+  const clearedGen = Math.max(
+    sessionId ? clearedGenBySid.get(sessionId) || 0 : 0,
+    tipSessionId ? clearedGenBySid.get(tipSessionId) || 0 : 0
+  )
+  const clearedTs = Math.max(
+    sessionId ? clearedTsBySid.get(sessionId) || 0 : 0,
+    tipSessionId ? clearedTsBySid.get(tipSessionId) || 0 : 0
+  )
+  const isUnexpired = s => {
+    if (!s || typeof s !== 'object') return false
+    const g = Number(s.stream_gen) || 0
+    const ts = Number(s.updated_ts) || 0
+    if (g > 0 && clearedGen > 0) {
+      if (g < clearedGen) return false
+      if (g === clearedGen && clearedTs > 0 && ts > 0 && ts <= clearedTs) return false
+      return true
+    }
+    return !(clearedTs > 0 && ts > 0 && ts <= clearedTs)
+  }
+  const aRaw = sessionId ? streams[sessionId] : null
+  const bRaw = tipSessionId && tipSessionId !== sessionId ? streams[tipSessionId] : null
+  const a = isUnexpired(aRaw) ? aRaw : null
+  const b = isUnexpired(bRaw) ? bRaw : null
+  const pick = a && b ? ((Number(b.updated_ts) || 0) > (Number(a.updated_ts) || 0) ? b : a) : a || b || null
+  const validFallback = isUnexpired(fallbackSnap) ? fallbackSnap : null
+  if (pick && validFallback) {
+    const pGen = Number(pick.stream_gen) || 0
+    const fGen = Number(validFallback.stream_gen) || 0
+    if (pGen > 0 && fGen > 0 && pGen !== fGen) return pGen > fGen ? pick : validFallback
+    if (isFullLiveSnap(pick) && !isFullLiveSnap(validFallback)) return pick
+    return (Number(pick.updated_ts) || 0) >= (Number(validFallback.updated_ts) || 0) ? pick : validFallback
+  }
+  return pick || validFallback || null
+}
+
+const normalizeActivityKind = raw => {
+  const k = String(raw || '').toLowerCase().trim()
+  if (!k) return ''
+  if (k === 'think' || k === 'thinking' || k === 'reasoning') return 'thinking'
+  if (k === 'edit' || k === 'write' || k === 'writing' || k === 'coding' || k === 'patch') return 'writing'
+  if (k === 'read' || k === 'reading' || k === 'inspect') return 'reading'
+  if (k === 'search' || k === 'searching' || k === 'grep' || k === 'find' || k === 'browser' || k === 'web') return 'searching'
+  if (k === 'run' || k === 'running' || k === 'exec' || k === 'terminal' || k === 'tool' || k === 'shell') return 'running'
+  if (k === 'wait' || k === 'waiting_tool' || k === 'awaiting_tool' || k === 'monitoring') return 'waiting_tool'
+  if (k === 'coord' || k === 'coordinate' || k === 'coordinating' || k === 'post' || k === 'spawn' || k === 'delegate' || k === 'message') return 'coordinating'
+  if (k === 'review' || k === 'reviewing' || k === 'verify' || k === 'audit') return 'reviewing'
+  if (k === 'done' || k === 'submit' || k === 'completed' || k === 'passed' || k === 'shipped') return 'done'
+  if (k === 'blocked' || k === 'escalate' || k === 'failed' || k === 'error') return 'blocked'
+  if (k === 'standby' || k === 'idle' || k === 'parked' || k === 'waiting') return 'standby'
+  return ''
+}
+
+const inferActivityKindFromTool = toolName => {
+  const n = String(toolName || '').toLowerCase().trim()
+  if (!n) return 'running'
+  if (/read_file|view_file|cat|head|tail|inspect|list_dir|stat/.test(n)) return 'reading'
+  if (/search|grep|find|ripgrep|glob|web_search|fetch|browser|crawl/.test(n)) return 'searching'
+  if (/write_file|edit_file|patch|replace|apply_diff|create_file|multi_replace/.test(n)) return 'writing'
+  if (/swarm_post|swarm_say|swarm_spawn|swarm_wake|swarm_delegate|send_message|post_message|handoff|assign/.test(n)) return 'coordinating'
+  if (/review|verdict|verify|audit|lint|check/.test(n)) return 'reviewing'
+  if (/wait|sleep|poll|watch/.test(n)) return 'waiting_tool'
+  if (/submit|complete|finish|close/.test(n)) return 'done'
+  return 'running'
+}
+
+const applyLiveActivityEvent = (evtName, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const nowSec = Number(p.ts) || Date.now() / 1000
+  const cur = $liveActivities.get()
+  if (evtName === 'scope.closed' || evtName === 'scope_closed') {
+    const scopeId = String(p.scope_id || '').trim()
+    const rootId = String(p.root_swarm_id || p.root_id || '').trim()
+    let changed = false
+    const next = {}
+    for (const [k, v] of Object.entries(cur)) {
+      const hitScope = scopeId && v && v.scope_id === scopeId
+      const hitRoot = rootId && v && v.root_swarm_id === rootId
+      if (hitScope || hitRoot) changed = true
+      else next[k] = v
+    }
+    if (changed) $liveActivities.set(next)
+    return
+  }
+  const sid = String(p.session_id || p.member_session || p.tip_session_id || '').trim()
+  if (!sid) return
+  if (evtName === 'activity.clear' || evtName === 'stream.clear') {
+    if (!cur[sid]) return
+    const next = { ...cur }
+    delete next[sid]
+    $liveActivities.set(next)
+    return
+  }
+  const prev = cur[sid] || {}
+  let kind = ''
+  let detail = ''
+  let toolName = String(p.tool_name || prev.tool_name || '')
+  let phase = String(p.phase || prev.phase || '')
+  let state = String(p.state || prev.state || '')
+  if (evtName === 'activity.update') {
+    kind = normalizeActivityKind(p.activity_kind || p.kind || (p.tool_name ? inferActivityKindFromTool(p.tool_name) : ''))
+    detail = cleanUiText(p.activity_detail || p.detail || p.label || '')
+    toolName = String(p.tool_name || '')
+    phase = String(p.phase || '')
+    state = String(p.state || '')
+  } else if (evtName === 'tool.generating') {
+    kind = normalizeActivityKind(p.activity_kind || p.kind) || 'thinking'
+    detail = cleanUiText(p.activity_detail || p.detail || p.label || (p.tool_name ? `Preparing ${p.tool_name}` : ''))
+    toolName = String(p.tool_name || '')
+    phase = 'thinking'
+  } else if (evtName === 'tool.start') {
+    kind = normalizeActivityKind(p.activity_kind || p.kind) || inferActivityKindFromTool(p.tool_name || p.label)
+    detail = cleanUiText(p.activity_detail || p.label || p.args_preview || p.tool_name || '')
+    toolName = String(p.tool_name || '')
+    phase = 'tool_running'
+  } else if (evtName === 'tool.complete') {
+    kind = normalizeActivityKind(p.activity_kind) || 'thinking'
+    detail = cleanUiText(p.activity_detail || '')
+    toolName = ''
+    phase = 'thinking'
+  } else if (evtName === 'reasoning.delta' || evtName === 'thinking.delta') {
+    kind = 'thinking'
+    detail = prev.activity_kind === 'thinking' ? prev.activity_detail || '' : ''
+    phase = 'thinking'
+  } else if (evtName === 'stream.delta') {
+    kind = 'writing'
+    detail = prev.activity_kind === 'writing' ? prev.activity_detail || '' : ''
+    phase = 'streaming'
+  } else if (evtName === 'stream.settled') {
+    if (cur[sid]) {
+      const next = { ...cur }
+      delete next[sid]
+      $liveActivities.set(next)
+    }
+    return
+  } else if (evtName.startsWith('step.')) {
+    const sub = evtName.slice(5).toLowerCase()
+    if (sub === 'done' || sub === 'completed' || sub === 'passed') {
+      kind = 'done'
+      detail = cleanUiText(p.summary || p.step_name || '')
+    } else if (sub === 'failed' || sub === 'blocked' || sub === 'error') {
+      kind = 'blocked'
+      detail = cleanUiText(p.summary || p.error || p.step_name || '')
+    } else if (sub === 'started' || sub === 'running' || sub === 'active') {
+      kind = 'writing'
+      detail = cleanUiText(p.step_name || p.label || '')
+    } else {
+      return
+    }
+  } else {
+    return
+  }
+  const nextEntry = {
+    session_id: sid,
+    root_swarm_id: String(p.root_swarm_id || p.root_id || prev.root_swarm_id || ''),
+    scope_id: String(p.scope_id || prev.scope_id || ''),
+    activity_kind: kind,
+    activity_detail: detail,
+    tool_name: toolName,
+    phase,
+    state,
+    since_ts: kind && kind === prev.activity_kind && prev.since_ts ? prev.since_ts : nowSec,
+    updated_ts: nowSec,
+    _clientTs: Date.now() / 1000
+  }
+  $liveActivities.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
+}
+
+function useMemberLiveActivity(m, fallbackStream = null) {
+  const activities = useSyncExternalStore($liveActivities.subscribe, $liveActivities.get, $liveActivities.get)
+  const streams = useSyncExternalStore($liveStreams.subscribe, $liveStreams.get, $liveStreams.get)
+  const sid = String((m && m.session) || '')
+  const tip = String((m && m.tip_session_id) || '')
+  const actA = sid ? activities[sid] : null
+  const actB = tip && tip !== sid ? activities[tip] : null
+  const liveEv = actA && actB ? ((Number(actB.updated_ts) || 0) > (Number(actA.updated_ts) || 0) ? actB : actA) : actA || actB || null
+  const stA = sid ? streams[sid] : null
+  const stB = tip && tip !== sid ? streams[tip] : null
+  const liveStr = stA && stB ? ((Number(stB.updated_ts) || 0) > (Number(stA.updated_ts) || 0) ? stB : stA) : stA || stB || fallbackStream || (m && m.live_stream) || null
+
+  const retired = isRetiredMember(m)
+  const dormant = isDormantMember(m)
+  const settled = isSettledMember(m)
+  const rawState = String((m && (m.display_state || m.state)) || '').toLowerCase()
+  const waitingOnWorkers = Array.isArray(m && m.waiting_on_workers) ? m.waiting_on_workers.filter(Boolean) : []
+  const streamActiveTools = liveStr && liveStr.active_tools && typeof liveStr.active_tools === 'object' ? Object.values(liveStr.active_tools) : []
+  const streamHasLiveActivity = Boolean(
+    liveStr &&
+      String(liveStr.phase || '').toLowerCase() !== 'settled' &&
+      (streamActiveTools.length > 0 || String(liveStr.phase || '').toLowerCase() === 'thinking' || String(liveStr.phase || '').toLowerCase() === 'streaming')
+  )
+  const liveActiveEv = Boolean(liveEv && liveEv.activity_kind && !['standby', 'done', 'blocked'].includes(liveEv.activity_kind))
+  const working = !retired && ((!settled && (isWorkingState(rawState) || streamHasLiveActivity)) || liveActiveEv)
+
+  const evKind = liveEv ? normalizeActivityKind(liveEv.activity_kind) : ''
+  const strTool = streamActiveTools[0] || null
+  const strKind = liveStr
+    ? normalizeActivityKind(liveStr.active_tool_kind || liveStr.activity_kind) ||
+      (strTool ? inferActivityKindFromTool(strTool.tool_name || strTool.label) : '') ||
+      normalizeActivityKind(liveStr.phase === 'thinking' ? 'thinking' : liveStr.phase === 'streaming' ? 'writing' : '')
+    : ''
+  const memKind = normalizeActivityKind((m && m.activity_kind) || (m && m.live_activity && m.live_activity.kind) || '')
+
+  let activityKind = ''
+  if (retired || (settled && !working)) activityKind = 'done'
+  else if (evKind) activityKind = evKind
+  else if (strKind && (working || streamHasLiveActivity)) activityKind = strKind
+  else if (memKind && (working || memKind === 'waiting_tool' || memKind === 'blocked' || memKind === 'done')) activityKind = memKind
+  else if (waitingOnWorkers.length > 0) activityKind = 'waiting_tool'
+
+  const phase = String((liveEv && liveEv.phase) || (liveStr && liveStr.phase) || '')
+  const animState = retired || (settled && !working)
+    ? 'done'
+    : waitingOnWorkers.length > 0 && !working && !evKind
+      ? 'waiting_tool'
+      : resolveAvatarAnimState({ state: rawState, phase, activityKind, retired })
+
+  const isStandby =
+    !retired &&
+    !settled &&
+    !working &&
+    animState === 'standby' &&
+    waitingOnWorkers.length === 0 &&
+    !isCancelledState(rawState)
+
+  const activityDetail = cleanUiText(
+    (liveEv && liveEv.activity_detail) ||
+      (liveStr && liveStr.activity_detail) ||
+      (m && m.activity_detail) ||
+      (m && m.live_activity && (m.live_activity.detail || m.live_activity.label)) ||
+      (waitingOnWorkers.length > 0 ? `Monitoring ${waitingOnWorkers.length} active` : '')
+  )
+
+  const toolName = String((liveEv && liveEv.tool_name) || (strTool && strTool.tool_name) || (liveStr && liveStr.active_tool_name) || (m && m.tool_name) || '')
+  const sinceTs = Number(
+    (liveEv && liveEv.since_ts) ||
+      (strTool && strTool.started_ts) ||
+      (m && m.thinking_since_ts) ||
+      (m && m.live_activity && m.live_activity.since_ts) ||
+      0
+  )
+
+  const baseLiveAct = m && m.live_activity && m.live_activity.label ? m.live_activity : null
+  const pillKindMap = {
+    thinking: 'think',
+    writing: 'edit',
+    reading: 'read',
+    searching: 'search',
+    running: 'run',
+    waiting_tool: 'wait',
+    coordinating: 'post',
+    reviewing: 'read',
+    done: 'submit',
+    blocked: 'escalate'
+  }
+  const liveAct =
+    !retired && (working || animState === 'waiting_tool')
+      ? baseLiveAct && (!liveEv || !liveEv.activity_detail)
+        ? { ...baseLiveAct, kind: pillKindMap[animState] || baseLiveAct.kind || 'think', detail: activityDetail || baseLiveAct.detail || baseLiveAct.label }
+        : activityDetail
+          ? {
+              kind: pillKindMap[animState] || 'think',
+              label: activityDetail,
+              detail: activityDetail,
+              since_ts: sinceTs
+            }
+          : null
+      : null
+
+  return {
+    activityKind,
+    activityDetail,
+    toolName,
+    phase,
+    animState,
+    working,
+    retired,
+    dormant,
+    settled,
+    isStandby,
+    waitingOnWorkers,
+    liveAct,
+    liveStr,
+    sinceTs
+  }
+}
+
+// Older persisted blobs may predate a key; read through defaults, never index raw.
+const uiAt = (ui, key, field) => (ui && ui[field] && ui[field][key]) || undefined
+
+const prune = state => {
+  const keys = Object.keys((state && state.expanded) || {})
+  if (keys.length <= UI_CAP) return state
+  const keep = new Set(keys.slice(-UI_CAP))
+  const grab = src => Object.fromEntries(Object.entries(src || {}).filter(([k]) => keep.has(k)))
+  return {
+    expanded: grab(state.expanded),
+    tab: grab(state.tab),
+    height: grab(state.height),
+    scopeId: grab(state.scopeId),
+    openSteps: state.openSteps || {}
+  }
+}
+
+const patchUi = (_key, value) => {
+  const cur = $ui.get()
+  $ui.set(prune({ ...cur, ...value }))
+}
+
+const setExpanded = (key, on) => patchUi(key, { expanded: { ...($ui.get().expanded || {}), [key]: on } })
+const setTab = (key, tab) => patchUi(key, { tab: { ...($ui.get().tab || {}), [key]: tab } })
+const setHeight = (key, px) => patchUi(key, { height: { ...($ui.get().height || {}), [key]: px } })
+const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().scopeId || {}), [key]: scopeId } })
+

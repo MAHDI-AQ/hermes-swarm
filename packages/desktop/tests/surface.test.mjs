@@ -251,31 +251,16 @@ check('useSwarmEvents subscribes via ctx.socket(/ws) and queryKeys contain zero 
 const areas = registered.map(c => c.area)
 check('registers exactly one in-session surface', areas.filter(a => a === 'composer.top').length === 1, areas.join(','))
 check('registers no route / nav / pane / status chip', !areas.some(a => /route|sidebar|panes|statusBar/.test(a)), areas.join(','))
-check('registers a palette row, one keybind, composer.actions and composer.middleware',
+check('registers a palette row, one keybind, composer.actions and NO composer.middleware /swarm stop rewrite',
   areas.includes('palette') &&
   areas.includes('keybinds') &&
   areas.includes('composer.actions') &&
-  areas.includes('composer.middleware')
+  !areas.includes('composer.middleware') &&
+  !source.includes('/swarm-status ')
 )
 
 const surface = registered.find(c => c.area === 'composer.top').render
 const swarmAction = registered.find(c => c.area === 'composer.actions').render
-const swarmMiddleware = registered.find(c => c.area === 'composer.middleware').data.handler
-
-// 0. composer.middleware rewrites only utility subcommands and leaves /swarm <vision> untouched
-const mwStatus = await swarmMiddleware({ text: '/swarm status' })
-const mwStop = await swarmMiddleware({ text: '/swarm stop' })
-const mwId = await swarmMiddleware({ text: '/swarm sw-123' })
-const mwVision = await swarmMiddleware({ text: '/swarm Build an arcade game' })
-const mwBare = await swarmMiddleware({ text: '/swarm' })
-check('composer.middleware rewrites utility subcommands to /swarm-status',
-  mwStatus.text === '/swarm-status status' &&
-  mwStop.text === '/swarm-status stop' &&
-  mwId.text === '/swarm-status sw-123'
-)
-check('composer.middleware leaves /swarm <vision> and bare /swarm untouched',
-  mwVision.text === '/swarm Build an arcade game' && mwBare.text === '/swarm'
-)
 
 // 1. no room in this session -> renders nothing at all + SwarmActionButton is visible
 composerSession = { sessionId: 'rt-this-chat', storedSessionId: 'stored-this-chat' }
@@ -2129,7 +2114,7 @@ queryHandler = ({ queryKey }) => {
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, height: {}, scopeId: {}, openSteps: {} }
 const v17MatrixHtml = renderToStaticMarkup(h(surface, { ctx }))
 queryHandler = prevQh17
-check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, density toggle, per-pane modal keys, 21.0.0)',
+check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, density toggle, per-pane modal keys, dynamic version)',
   v17MatrixHtml.includes('data-density-toggle="1"') &&
   v17MatrixHtml.includes('Core Pod') &&
   v17MatrixHtml.includes('UI Pod') &&
@@ -2137,7 +2122,47 @@ check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, dens
   source.includes('getLightboxFor') &&
   source.includes('getMascotInspectorFor') &&
   source.includes('MASCOT_DWELL_MS') &&
-  source.includes("version: '21.0.0'")
+  source.includes('resolvePluginVersion(') &&
+  source.includes("PLUGIN_VERSION_FALLBACK = '22.0.0'") &&
+  !source.includes('21.0.0')
+)
+
+const orphanState = {
+  ...v15ZeroState,
+  members: [
+    {
+      ...v15ActiveMember,
+      session: 'rt-v22-orphan',
+      name: 'orphan-worker',
+      state: 'active',
+      display_state: 'working',
+      orphaned: true,
+      orphan_reason: 'dead_owner_pid',
+      runtime_liveness: { live: false, orphaned: true, orphan_reason: 'dead_owner_pid' }
+    }
+  ]
+}
+const prevQh22 = queryHandler
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: hiPrecTeleK, isError: false }
+  if (queryKey[1] === 'lane') return { data: v11LaneTranscript, isError: false }
+  return { data: orphanState, isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, height: {}, scopeId: {}, openSteps: {} }
+const v22OrphanHtml = renderToStaticMarkup(h(surface, { ctx }))
+queryHandler = prevQh22
+check('v22 Uncapped $liveStreams, SSE stream.close() + gateway base URL, replaySnap.steps & calm orphan recovery',
+  source.includes('getLiveStreamCap') &&
+  source.includes('STREAM_BASE_CAP = 256') &&
+  source.includes('isSettledStreamEntry') &&
+  !source.includes('STREAM_MAX_SESSIONS = 96') &&
+  source.includes('closeStreamOnly()') &&
+  source.includes('resolveGatewayHttpBase') &&
+  source.includes('replaySnap.steps') &&
+  v22OrphanHtml.includes('hsw-orphan-pill') &&
+  v22OrphanHtml.includes('hsw-recover-btn') &&
+  v22OrphanHtml.includes('Interrupted') &&
+  v22OrphanHtml.includes('Recover')
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

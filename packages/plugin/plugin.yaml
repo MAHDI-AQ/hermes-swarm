@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "21.0.0"
+version: "22.0.0"
 description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (time-travel replay & counterfactual fork, flamegraph, pod steering, Artifact Studio, Contract-Net affinity, and opt-in playbooks) across 9 static hive_* tools."
 author: Mahdi Almiskin, Hermes Agent
 license: MIT
@@ -47,20 +47,48 @@ provides_skills:
 requires_env: []
 tags: [multi-agent, subagents, delegation, swarm, cooperation]
 config_schema:
+  activation_mode:
+    type: string
+    label: "Activation Mode"
+    description: "How swarm mode arms for a session (dynamic matches explicit launch requests, explicit requires tool/command, slash_only requires /swarm)."
+    choices: [dynamic, explicit, slash_only]
+    default: dynamic
   max_concurrent_children:
     type: integer
     label: "Max Concurrent Workers"
-    description: "Leaf-only concurrent worker semaphore (1-32); coordinator and @lead wakes never wait for leaf slots."
-    default: 8
-    min: 1
-    max: 32
+    description: "Leaf-only concurrent worker semaphore (0 = unlimited); coordinator and @lead wakes never wait for leaf slots."
+    default: 16
+    min: 0
   tree_cap:
     type: integer
     label: "Max Teammates per Swarm"
-    description: "Maximum live members across the swarm tree (4-64)."
-    default: 32
-    min: 4
-    max: 64
+    description: "Maximum live members across the swarm tree (0 = unlimited)."
+    default: 0
+    min: 0
+  swarm_max_members:
+    type: integer
+    label: "Max Members per Scope"
+    description: "Maximum live members inside a single coordination scope (0 = unlimited)."
+    default: 0
+    min: 0
+  max_spawn_depth:
+    type: integer
+    label: "Max Sub-Swarm Depth"
+    description: "Maximum nested sub-swarm depth with cycle detection (0 = unlimited)."
+    default: 0
+    min: 0
+  max_wakes_per_member:
+    type: integer
+    label: "Max Wakes per Member"
+    description: "Maximum wakes per teammate across a scope lifecycle (0 = unlimited)."
+    default: 0
+    min: 0
+  max_pair_bounces:
+    type: integer
+    label: "Max Peer Pair Bounces"
+    description: "Maximum consecutive peer-to-peer wakes before the ping-pong breaker pauses unproductive loops (0 = unlimited)."
+    default: 6
+    min: 0
   default_topology:
     type: string
     label: "Default Swarm Topology"
@@ -82,7 +110,7 @@ config_schema:
     type: string
     label: "Mascot Motion"
     description: "Animation level for the live Desktop pixel-art mascot studio."
-    choices: [smooth, minimal, off]
+    choices: [smooth, minimal, "off"]
     default: smooth
   default_members_density:
     type: string
@@ -93,29 +121,43 @@ config_schema:
   collapse_completed_threshold:
     type: integer
     label: "Collapse Completed Threshold"
-    description: "Collapse settled/completed teammates when total swarm members exceed this count (4-64)."
+    description: "Collapse settled/completed teammates when total swarm members exceed this count (0 = never auto-collapse)."
     default: 12
-    min: 4
-    max: 64
+    min: 0
   max_cost_usd_default:
     type: number
     label: "Default Campaign Cost Cap (USD)"
-    description: "Default USD spend cap for autonomous campaigns (0 = unlimited, max 1000)."
+    description: "Default USD spend cap for autonomous campaigns (0 = unlimited)."
     default: 0
     min: 0
-    max: 1000
   default_epoch_cap:
     type: integer
     label: "Default Epoch Cap"
-    description: "Default maximum epochs for bounded or overnight campaigns (1-100)."
+    description: "Default maximum epochs for bounded or overnight campaigns (0 = unlimited)."
     default: 10
-    min: 1
-    max: 100
+    min: 0
+  retention_days:
+    type: integer
+    label: "Retention Days"
+    description: "Days to retain archived swarm session data and blobs before cleanup (0 = keep forever)."
+    default: 14
+    min: 0
+  claims_enforce:
+    type: string
+    label: "Claim Enforcement Mode"
+    description: "How overlapping file claims are enforced across concurrent writers."
+    choices: [auto, "off", warn, refuse]
+    default: auto
   auto_model_routing:
     type: boolean
     label: "Auto Model Routing"
     description: "Automatically route roles by default_model_tier (reasoning, coding, fast, vision) when configured."
     default: false
+  swarm_model_tiers:
+    type: object
+    label: "Swarm Model Tiers"
+    description: "Optional mapping of tier names (reasoning, coding, fast, vision) to {provider, model, reasoning_effort, service_tier} specs."
+    default: {}
   notify_on_complete:
     type: boolean
     label: "Notify on Completion"
@@ -156,5 +198,5 @@ config_schema:
   record_globs:
     type: string
     label: "Record-Write Globs"
-    description: "Comma-separated project-relative globs that every writable lane may always write — the swarm's own claim and evidence record. Leave empty for the shipped defaults (Evidence/, claims/, Handoffs/)."
+    description: "Comma-separated project-relative globs that every writable lane may always write, using .swarm/** by default or custom patterns."
     default: ""

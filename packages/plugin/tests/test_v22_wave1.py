@@ -195,8 +195,7 @@ def test_b2_coordinator_can_write_the_record():
     eff = policies.resolve_effective_write_policy("coordinator")
     globs = " ".join(eff.write_paths).lower()
     assert eff.can_write
-    for token in ("evidence/", "handoffs/", "claims/"):
-        assert token in globs, f"coordinator cannot write its record: missing {token} in {eff.write_paths}"
+    assert ".swarm/**" in globs, f"coordinator missing default record glob in {eff.write_paths}"
 
 
 # ---------------------------------------------------------------- B3 / C4 / G2
@@ -206,18 +205,18 @@ def test_b3_lane_may_write_the_record():
     eff = policies.resolve_effective_write_policy("coder", allowed_paths=["src/**"])
     globs = " ".join(eff.write_paths).lower()
     assert "src/**" in globs
-    assert "evidence/" in globs and "claims/" in globs, eff.write_paths
+    assert ".swarm/**" in globs, eff.write_paths
 
 
 def test_b3_record_globs_are_config_overridable():
     try:
-        policies.set_record_globs("Notes/**, audit/*.md")
+        policies.set_record_globs("Evidence/**, Claims/**")
         eff = policies.resolve_effective_write_policy("coder", allowed_paths=["src/**"])
         globs = " ".join(eff.write_paths).lower()
-        assert "notes/**" in globs and "audit/*.md" in globs, eff.write_paths
+        assert "evidence/**" in globs and "claims/**" in globs, eff.write_paths
     finally:
         policies.set_record_globs("")
-    assert "evidence/" in " ".join(policies.resolve_effective_write_policy("coder", allowed_paths=["src/**"]).write_paths).lower()
+    assert ".swarm/**" in " ".join(policies.resolve_effective_write_policy("coder", allowed_paths=["src/**"]).write_paths).lower()
 
 
 def test_c4_parked_lane_is_not_forced_to_submit(env):

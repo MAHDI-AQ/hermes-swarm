@@ -27,7 +27,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from _kit import find_hermes_agent_dir, load
+from _kit import canonical_version, find_hermes_agent_dir, load
 
 init = load("__init__")
 bus = load("bus")
@@ -203,23 +203,24 @@ def test_v17_lockstep_config_schema_ui_prefs_and_progressive_skills(v17_env):
     """Covers 17.0.0 lockstep, 8-key config_schema, get_runtime_config, ui_prefs/pod metadata, skills & repo hygiene."""
     hh_dir, _ws_dir, ctx = v17_env
 
-    # 1. Version lockstep 21.0.0
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    # 1. Version lockstep
+    ver = canonical_version()
+    assert init.VERSION == ver and bus.VERSION == ver
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "21.0.0"' in manifest_txt
-    assert 'version: "21.0.0"' in swarm_txt
-    assert 'version: "21.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
+    assert f'version: "{ver}"' in manifest_txt
+    assert f'version: "{ver}"' in swarm_txt
+    assert f'version: "{ver}"' in coop_txt
+    assert desktop_pkg["version"] == ver and f"PLUGIN_VERSION_FALLBACK = '{ver}'" in desktop_js
 
     # 2. Lean progressive-disclosure skills + references/*.md
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "21.0.0" and len(swarm_txt.splitlines()) <= 24 and len(s_desc) == 58
-    assert c_fm.get("version") == "21.0.0" and len(coop_txt.splitlines()) <= 18 and len(c_desc) == 57
+    assert s_fm.get("version") == ver and len(swarm_txt.splitlines()) <= 24 and len(s_desc) == 58
+    assert c_fm.get("version") == ver and len(coop_txt.splitlines()) <= 18 and len(c_desc) == 57
     for ref_name in ("topologies.md", "domain-playbooks.md", "qa-and-verification.md"):
         ref_p = PLUGIN_DIR / "skills" / "swarm" / "references" / ref_name
         assert ref_p.is_file() and ref_p.stat().st_size > 200
@@ -246,8 +247,8 @@ def test_v17_lockstep_config_schema_ui_prefs_and_progressive_skills(v17_env):
     )
     live_cfg = init.get_runtime_config(refresh=True)
     assert int(live_cfg["max_concurrent_children"]) == 12
-    assert live_cfg["mascot_motion"] == "reduced"
-    assert live_cfg["default_members_density"] == "compact"
+    assert live_cfg["mascot_motion"] == "minimal"
+    assert live_cfg["default_members_density"] == "matrix"
     assert int(live_cfg["collapse_completed_threshold"]) == 16
 
     # 4. board_state emits ui_prefs and pod grouping metadata (parent_scope_id, workstream_id, is_lead, pod_label)
@@ -300,12 +301,18 @@ def test_v17_fresh_run_subagent_id_leaf_semaphore_and_pod_scale(v17_env, monkeyp
         bus.roster_upsert(conn, scope_id, worker, subagent_id="sa-0-initial", role_name="worker", role_profile="coder", state="waiting")
         bus.step_claim_cas(conn, scope_id, worker, step_id=int(st_w))
 
-        # 32-agent pod caps (Tier C scope default tree_cap >= 32)
-        assert bus.MEMBER_CAP_CEILING == 64
+        # 0 = unlimited default + configurable tree_cap >= 32
+        assert bus.MEMBER_CAP_CEILING == 0
         c_sc = "sw-v17-tierc"
         bus.scope_open(conn, root_swarm_id=c_sc, owner_session=pri, tier="C", vision_anchor="Pod 32", scope_id=c_sc)
         snap = bus._budget_snapshot(conn, c_sc, c_sc)  # noqa: SLF001
-        assert snap["tree_cap"] >= 32
+        assert snap["tree_cap"] == 0
+        bus.set_limits(tree_cap=32)
+        try:
+            snap_capped = bus._budget_snapshot(conn, c_sc, c_sc)  # noqa: SLF001
+            assert snap_capped["tree_cap"] >= 32
+        finally:
+            bus.set_limits(tree_cap=0)
     finally:
         bus.close_pooled(db_file)
 

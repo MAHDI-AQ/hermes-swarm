@@ -73,8 +73,11 @@ def test_public_schemas_hide_internal_db_plumbing():
         assert hidden not in scope_props, f"HIVE_SCOPE must not expose {hidden}"
     spawn_props = schemas.HIVE_SPAWN["parameters"]["properties"]
     assert "step_id" in spawn_props
-    for hidden in ("requires_verdict", "ephemeral", "durable", "model_tier", "acceptance_cmd"):
+    for hidden in ("requires_verdict", "ephemeral", "durable"):
         assert hidden not in spawn_props, f"HIVE_SPAWN must not expose {hidden}"
+    worker_props = spawn_props["workers"]["items"]["properties"]
+    for declared in ("paths", "workstream", "read_only", "depends_on", "model_tier", "acceptance_cmd"):
+        assert declared in worker_props, f"HIVE_SPAWN.workers missing declared field {declared}"
 
 
 def test_tool_namespaces_disjoint():

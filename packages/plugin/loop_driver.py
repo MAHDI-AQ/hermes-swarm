@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import hashlib
+import importlib
 import inspect
 import itertools
 import json
@@ -23,6 +25,7 @@ from typing import Any
 
 from . import bus as _bus
 from . import event_hub as _event_hub
+from . import path_utils as _path_utils
 from . import policies as _policies
 try:
     from . import playbooks as _playbooks
@@ -50,33 +53,55 @@ logger = logging.getLogger(__name__)
 WORK_PACKET_MAX_CHARS = 131072  # preserve huge full-repo specs without truncation
 SCOPE_DIGEST_MAX_CHARS = 8000
 MIN_WAKE_COOLDOWN_S = 1.0
-MAX_PAIR_BOUNCES = 10
+MAX_PAIR_BOUNCES = 6
 MAX_WAKES_PER_MEMBER = 80
 MAX_ACTIVE_WORKERS = 16
 MAX_TREE_ACTIVE_WORKERS = 24
 
-try:
-    from agent.subagent_lifecycle import (
-        SubagentLaunchRequest,
-        SubagentLifecycleError,
-        bind_subagent_parent as _bind_subagent_parent,
-        get_active_subagent_parent as _get_active_subagent_parent,
-    )
-except ImportError:  # pragma: no cover - standalone test environments
-    SubagentLaunchRequest = None  # type: ignore[assignment]
-    SubagentLifecycleError = RuntimeError  # type: ignore[assignment,misc]
-    _get_active_subagent_parent = None  # type: ignore[assignment]
+SubagentLaunchRequest: Any = None
+SubagentLifecycleError: Any = RuntimeError
 
-    @contextlib.contextmanager
-    def _bind_subagent_parent(_parent: Any):
-        yield
 
-try:
-    from tools.calls import suppress_post_tool_call_hook as _suppress_post_tool_call_hook
-except ImportError:  # pragma: no cover - standalone test environments
-    @contextlib.contextmanager
-    def _suppress_post_tool_call_hook(_suppress: bool = True):
-        yield
+def _resolve_dynamic_attr(module_path: str, attr: str) -> Any:
+    """Resolve an attribute from sys.modules or importlib without caching ImportError."""
+    mod = sys.modules.get(module_path)
+    if mod is None:
+        try:
+            mod = importlib.import_module(module_path)
+        except Exception:
+            return None
+    return getattr(mod, attr, None)
+
+
+def _subagent_lifecycle_attr(name: str) -> Any:
+    return _resolve_dynamic_attr("agent.subagent_lifecycle", name)
+
+
+def _get_active_subagent_parent() -> Any:
+    fn = _subagent_lifecycle_attr("get_active_subagent_parent")
+    if callable(fn):
+        return fn()
+    return None
+
+
+@contextlib.contextmanager
+def _bind_subagent_parent(parent: Any):
+    fn = _subagent_lifecycle_attr("bind_subagent_parent")
+    if callable(fn):
+        with fn(parent):
+            yield
+        return
+    yield
+
+
+@contextlib.contextmanager
+def _suppress_post_tool_call_hook(suppress: bool = True):
+    fn = _resolve_dynamic_attr("tools.calls", "suppress_post_tool_call_hook")
+    if callable(fn):
+        with fn(suppress):
+            yield
+        return
+    yield
 
 # Heavy Hermes runtime imports (run_agent, persistence_assembly, agent.subagents.*)
 # MUST stay lazy inside helpers so importing loop_driver.py never triggers circular
@@ -303,20 +328,26 @@ _PLUGIN_EXECUTOR_CAP = 32
 
 
 class _DynamicSemaphore:
-    """Thread-safe semaphore whose concurrency cap can adjust dynamically from config."""
+    """Thread-safe semaphore whose concurrency cap can adjust dynamically (0 = unlimited)."""
 
     def __init__(self, default_cap: int = 8) -> None:
         self._cond = threading.Condition()
         self._in_use = 0
-        self._default_cap = max(1, int(default_cap))
+        self._default_cap = max(0, int(default_cap))
+
+    def active_count(self) -> int:
+        with self._cond:
+            return self._in_use
 
     def acquire(self, cap: int | None = None) -> None:
-        limit = max(1, int(cap if cap is not None else self._default_cap))
+        raw_cap = self._default_cap if cap is None else int(cap)
+        limit = max(0, raw_cap)
         with self._cond:
-            while self._in_use >= limit:
-                self._cond.wait(timeout=0.5)
-                if _SHUTTING_DOWN:
-                    break
+            if limit > 0:
+                while self._in_use >= limit:
+                    self._cond.wait(timeout=0.5)
+                    if _SHUTTING_DOWN:
+                        break
             self._in_use += 1
 
     def release(self) -> None:
@@ -326,33 +357,155 @@ class _DynamicSemaphore:
             self._cond.notify_all()
 
 
+def _read_config_value(ctx: Any, *keys: str, default: Any = None) -> Any:
+    for key in keys:
+        if ctx is not None and hasattr(ctx, "get_config"):
+            with contextlib.suppress(Exception):
+                val = ctx.get_config(key, None)
+                if val is not None:
+                    return val
+    with contextlib.suppress(Exception):
+        pkg = sys.modules.get(__package__) if __package__ else None
+        if pkg is None:
+            pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin")
+        cfg_fn = getattr(pkg, "get_runtime_config", None) if pkg is not None else None
+        if callable(cfg_fn):
+            rcfg = cfg_fn() or {}
+            if isinstance(rcfg, dict):
+                for key in keys:
+                    if key in rcfg and rcfg[key] is not None:
+                        return rcfg[key]
+    return default
+
+
 def _max_concurrent_children_cap(ctx: Any = None) -> int:
-    raw: Any = None
-    if ctx is not None and hasattr(ctx, "get_config"):
-        with contextlib.suppress(Exception):
-            raw = ctx.get_config("max_concurrent_children", None)
-    if raw is None:
-        with contextlib.suppress(Exception):
-            pkg = sys.modules.get(__package__) if __package__ else None
-            if pkg is None:
-                pkg = sys.modules.get("hermes_swarm") or sys.modules.get("packages.plugin")
-            cfg_fn = getattr(pkg, "get_runtime_config", None) if pkg is not None else None
-            if callable(cfg_fn):
-                raw = (cfg_fn() or {}).get("max_concurrent_children")
-    try:
-        val = int(raw) if raw is not None else 8
-    except (TypeError, ValueError):
-        val = 8
-    return max(1, min(val, 32))
+    raw = _read_config_value(ctx, "max_concurrent_children", default=None)
+    return _path_utils.clamp_nonneg_int(raw, 8, allow_zero_unlimited=True)
+
+
+def _max_tree_active_workers_cap(ctx: Any = None) -> int:
+    raw = _read_config_value(ctx, "max_tree_active_workers", "tree_cap", default=None)
+    return _path_utils.clamp_nonneg_int(raw, 0, allow_zero_unlimited=True)
+
+
+def _max_scope_active_workers_cap(ctx: Any = None) -> int:
+    raw = _read_config_value(ctx, "max_scope_active_workers", "max_active_workers", default=None)
+    return _path_utils.clamp_nonneg_int(raw, 0, allow_zero_unlimited=True)
+
+
+def _max_wakes_per_member_cap(ctx: Any = None) -> int:
+    raw = _read_config_value(ctx, "max_wakes_per_member", default=None)
+    if raw is not None:
+        return _path_utils.clamp_nonneg_int(raw, 0, allow_zero_unlimited=True)
+    return _path_utils.clamp_nonneg_int(MAX_WAKES_PER_MEMBER, 0, allow_zero_unlimited=True)
+
+
+def _max_pair_bounces_cap(ctx: Any = None) -> int:
+    raw = _read_config_value(ctx, "max_pair_bounces", default=None)
+    if raw is not None:
+        return _path_utils.clamp_nonneg_int(raw, 0, allow_zero_unlimited=True)
+    return _path_utils.clamp_nonneg_int(MAX_PAIR_BOUNCES, 0, allow_zero_unlimited=True)
+
+
+def set_wake_limits(
+    *,
+    max_wakes_per_member: int | None = None,
+    max_pair_bounces: int | None = None,
+) -> None:
+    """Update runtime wake & bounce limits from plugin config (0 = unlimited)."""
+    global MAX_WAKES_PER_MEMBER, MAX_PAIR_BOUNCES
+    if max_wakes_per_member is not None:
+        MAX_WAKES_PER_MEMBER = _path_utils.clamp_nonneg_int(
+            max_wakes_per_member, MAX_WAKES_PER_MEMBER, allow_zero_unlimited=True
+        )
+    if max_pair_bounces is not None:
+        MAX_PAIR_BOUNCES = _path_utils.clamp_nonneg_int(
+            max_pair_bounces, MAX_PAIR_BOUNCES, allow_zero_unlimited=True
+        )
+
+
+_AIMD_LOCK = threading.Lock()
+_AIMD_STATE: dict[str, Any] = {
+    "limit": 0,
+    "cooldown_until": 0.0,
+    "consecutive_429": 0,
+    "consecutive_ok": 0,
+}
+
+
+def note_rate_limit_backoff(ctx: Any = None, *, retry_after_s: float = 0.0) -> dict[str, Any]:
+    """Apply multiplicative AIMD decrease & brief cooldown on 429/quota rate-limit errors."""
+    base_cap = _max_concurrent_children_cap(ctx)
+    with _AIMD_LOCK:
+        cur_lim = int(_AIMD_STATE["limit"] or 0)
+        if cur_lim <= 0:
+            seed = base_cap if base_cap > 0 else 16
+            new_lim = max(1, seed // 2)
+        else:
+            new_lim = max(1, cur_lim // 2)
+        c429 = int(_AIMD_STATE["consecutive_429"] or 0) + 1
+        delay = float(retry_after_s or 0.0)
+        if delay <= 0.0:
+            delay = min(30.0, 1.0 * (2 ** min(4, c429 - 1)))
+        _AIMD_STATE["limit"] = new_lim
+        _AIMD_STATE["consecutive_429"] = c429
+        _AIMD_STATE["consecutive_ok"] = 0
+        _AIMD_STATE["cooldown_until"] = max(
+            float(_AIMD_STATE["cooldown_until"] or 0.0),
+            time.monotonic() + max(0.25, delay),
+        )
+        return dict(_AIMD_STATE)
+
+
+def note_request_success(ctx: Any = None) -> dict[str, Any]:
+    """Apply additive AIMD recovery after clean worker completions."""
+    base_cap = _max_concurrent_children_cap(ctx)
+    with _AIMD_LOCK:
+        _AIMD_STATE["consecutive_429"] = 0
+        cur_lim = int(_AIMD_STATE["limit"] or 0)
+        if cur_lim <= 0:
+            return dict(_AIMD_STATE)
+        ok_n = int(_AIMD_STATE["consecutive_ok"] or 0) + 1
+        if ok_n >= 2:
+            ok_n = 0
+            cur_lim += 1
+            if base_cap > 0 and cur_lim >= base_cap:
+                cur_lim = 0
+            elif base_cap == 0 and cur_lim >= 64:
+                cur_lim = 0
+        _AIMD_STATE["limit"] = cur_lim
+        _AIMD_STATE["consecutive_ok"] = ok_n
+        if cur_lim == 0:
+            _AIMD_STATE["cooldown_until"] = 0.0
+        return dict(_AIMD_STATE)
+
+
+def _effective_leaf_concurrency_cap(ctx: Any = None) -> int:
+    base_cap = _max_concurrent_children_cap(ctx)
+    with _AIMD_LOCK:
+        aimd_lim = int(_AIMD_STATE["limit"] or 0)
+    if aimd_lim > 0:
+        return min(base_cap, aimd_lim) if base_cap > 0 else aimd_lim
+    return base_cap
+
+
+def _aimd_cooldown_remaining_s() -> float:
+    with _AIMD_LOCK:
+        until = float(_AIMD_STATE["cooldown_until"] or 0.0)
+    rem = until - time.monotonic()
+    return rem if rem > 0.0 else 0.0
 
 
 _LEAF_CONCURRENCY_SEM = _DynamicSemaphore(8)
-_GLOBAL_CONCURRENCY_SEM = threading.Semaphore(MAX_TREE_ACTIVE_WORKERS)
+_GLOBAL_CONCURRENCY_SEM = _DynamicSemaphore(0)
 _SCOPE_SEMAPHORES_LOCK = threading.Lock()
-_SCOPE_SEMAPHORES: dict[str, threading.Semaphore] = {}
+_SCOPE_SEMAPHORES: dict[str, _DynamicSemaphore] = {}
 
 _PAIR_BOUNCE_LOCK = threading.Lock()
 _PAIR_BOUNCES: dict[tuple[str, frozenset[str]], dict[str, Any]] = {}
+_COORD_WAKE_LOCK = threading.Lock()
+_RECENT_COORD_WAKES: dict[tuple[str, str, str], dict[str, Any]] = {}
+COORD_WAKE_COALESCE_WINDOW_S = 30.0
 _BOARD_EVENT_COND = threading.Condition()
 _COOLDOWN_LOCK = threading.Lock()
 _COOLDOWN_TIMERS: dict[tuple[str, str], threading.Timer] = {}
@@ -870,18 +1023,24 @@ def signal_board_event() -> None:
         _BOARD_EVENT_COND.notify_all()
 
 
-def _scope_semaphore(scope_id: str) -> threading.Semaphore:
+def _scope_semaphore(scope_id: str) -> _DynamicSemaphore:
     with _SCOPE_SEMAPHORES_LOCK:
         sem = _SCOPE_SEMAPHORES.get(scope_id)
         if sem is None:
-            sem = threading.Semaphore(MAX_ACTIVE_WORKERS)
+            sem = _DynamicSemaphore(0)
             _SCOPE_SEMAPHORES[scope_id] = sem
         return sem
 
 
 def _get_executor(ctx: Any = None) -> Any:
     global _PLUGIN_EXECUTOR, _PLUGIN_EXECUTOR_CAP
-    want_workers = max(32, _max_concurrent_children_cap(ctx) + 8)
+    cap = _max_concurrent_children_cap(ctx)
+    with _RUNNERS_LOCK:
+        queued_n = len(_QUEUED_WAKES) + len(_ACTIVE_RUNNERS)
+    if cap == 0:
+        want_workers = min(512, max(64, _LEAF_CONCURRENCY_SEM.active_count() + queued_n + 24))
+    else:
+        want_workers = max(32, cap + 16, min(512, queued_n + 16))
     with _EXECUTOR_LOCK:
         if _SHUTTING_DOWN:
             return None
@@ -892,6 +1051,12 @@ def _get_executor(ctx: Any = None) -> Any:
                 _PLUGIN_EXECUTOR = pool_cls(max_workers=want_workers, thread_name_prefix="hermes-swarm")
             except TypeError:
                 _PLUGIN_EXECUTOR = pool_cls(max_workers=want_workers)
+        else:
+            cur_max = int(getattr(_PLUGIN_EXECUTOR, "_max_workers", _PLUGIN_EXECUTOR_CAP) or 0)
+            if want_workers > cur_max:
+                with contextlib.suppress(Exception):
+                    _PLUGIN_EXECUTOR._max_workers = want_workers
+                    _PLUGIN_EXECUTOR_CAP = want_workers
         return _PLUGIN_EXECUTOR
 
 
@@ -1551,15 +1716,7 @@ def bind_scope_owner(root_swarm_id: str):
 
 
 def _json_loads(raw: Any, default: Any) -> Any:
-    if isinstance(raw, type(default)):
-        return raw
-    if not raw or not isinstance(raw, str):
-        return default
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, type(default)) else default
-    except Exception:
-        return default
+    return _path_utils.json_loads_safe(raw, default)
 
 
 def _norm_path(path: str) -> str:
@@ -1836,12 +1993,7 @@ def _hermes_home_root() -> str:
             return hh
     except Exception:
         pass
-    local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
-    if local_app:
-        cand = os.path.join(local_app, "hermes")
-        if os.path.isdir(cand):
-            return cand
-    return os.path.join(os.path.expanduser("~"), ".hermes")
+    return str(_path_utils.hermes_home())
 
 
 def _lane_scratch_dir(
@@ -1983,7 +2135,8 @@ def _compact_workspace_tree(
     review_paths: list[Any],
     *,
     is_blinded: bool = False,
-    limit: int = 35,
+    limit: int = 12,
+    max_depth: int = 2,
 ) -> list[str]:
     """Return up to `limit` compact workspace-relative files (skipped when is_blinded=True)."""
     if is_blinded or limit <= 0:
@@ -2000,7 +2153,7 @@ def _compact_workspace_tree(
                 if d not in _SKIP_TREE_DIRS and not d.startswith(".git") and not d.endswith(".egg-info")
             )
             cur_depth = root.rstrip("\\/").count(os.sep) - base_depth
-            if cur_depth >= 3:
+            if cur_depth >= max_depth:
                 dirs[:] = []
             rel_dir = os.path.relpath(root, ws_root)
             for fname in sorted(files):
@@ -2275,18 +2428,13 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     if profile.name in ("synthesizer", "briefer", "documenter"):
         lines.append("- Editing docs: Use patch (not write_file) on existing files unless read in full.")
     tree_entries = _compact_workspace_tree(
-        scope, packet, allowed_paths, review_paths, is_blinded=is_blinded, limit=35
+        scope, packet, allowed_paths, review_paths, is_blinded=is_blinded, limit=12, max_depth=2
     )
     if tree_entries:
-        lines.append("Workspace files (sample <= 35):\n" + ", ".join(tree_entries))
+        lines.append("Workspace files:\n" + ", ".join(tree_entries))
     lines.append(
-        "hive_* JSON cheat-sheet (Do NOT call tool_search or tool_describe for hive_* unless a call fails; "
-        "never batch multiple local calls in one tool_call):\n"
-        "- hive_memory(action='query'|'put', key=..., value=..., namespace='workspace'|'contract')\n"
-        "- hive_post(to='@name'|'@all', message=..., attachments=[...])\n"
-        "- hive_submit(outcome='done'|'pass'|'fail'|'blocked'|'needs_info', summary=..., files=[...], evidence=[...], attachments=[...])\n"
-        "- hive_artifact(action='publish'|'list'|'fetch'|'slice', kind='report'|'screenshot'|'diff'|'file', name=..., path=...|content=..., artifact_id=...)\n"
-        "- Always use patch (not write_file) on existing files — including your own scratch files — unless you read the entire file without offset/limit. Stop background processes with process_manage(action='kill') (not 'stop')."
+        "Tool hygiene: Do NOT call tool_search or tool_describe for hive_* unless a call fails; "
+        "use patch on existing files unless read in full, and stop background processes with process_manage(action='kill')."
     )
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
@@ -2330,6 +2478,45 @@ def _run_git(cwd: str | os.PathLike[str], args: list[str], *, timeout: int = 20)
     )
 
 
+def _worktree_dir_for_lane(
+    bus_root: str | os.PathLike[str],
+    scope_id: str,
+    lane_name: str,
+    *,
+    allow_existing_legacy: bool = True,
+) -> tuple[str, bool]:
+    """Return ``(wt_dir, is_hashed)``, hashing long paths under ``<bus_root>/wt/<hash>`` for Windows MAX_PATH."""
+    b_abs = str(_path_utils.norm_abs_path(bus_root))
+    sc_slug = _safe_wt_slug(scope_id, "scope")
+    ln_slug = _safe_wt_slug(lane_name, "lane")
+    legacy_dir = os.path.join(b_abs, "worktrees", sc_slug, ln_slug)
+    if allow_existing_legacy and (
+        os.path.isdir(os.path.join(legacy_dir, ".git"))
+        or os.path.isfile(os.path.join(legacy_dir, ".git"))
+        or os.path.isdir(legacy_dir)
+    ):
+        return legacy_dir, False
+    digest = hashlib.sha256(f"{scope_id}\0{lane_name}".encode("utf-8")).hexdigest()[:12]
+    short_dir = os.path.join(b_abs, "wt", digest)
+    if os.path.isdir(os.path.join(short_dir, ".git")) or os.path.isfile(os.path.join(short_dir, ".git")):
+        return short_dir, True
+    if (
+        (os.name == "nt" and len(legacy_dir) > 140)
+        or len(legacy_dir) > 180
+        or len(sc_slug) > 48
+        or len(ln_slug) > 48
+    ):
+        return short_dir, True
+    return legacy_dir, False
+
+
+def _write_wt_sidecar(wt_dir: str, scope_id: str, lane_name: str, branch_name: str) -> None:
+    with contextlib.suppress(Exception):
+        meta_path = f"{os.path.abspath(wt_dir)}.meta.json"
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            json.dump({"scope_id": str(scope_id), "lane_name": str(lane_name), "branch_name": str(branch_name)}, fh)
+
+
 def provision_worker_worktree(
     project_root: str | os.PathLike[str],
     bus_root: str | os.PathLike[str],
@@ -2337,8 +2524,8 @@ def provision_worker_worktree(
     lane_name: str,
     base_sha: str = "",
 ) -> dict[str, Any]:
-    """Provision an isolated git worktree under `<bus_root>/worktrees/<scope>/<lane>` on `swarm/<scope>/<lane>`."""
-    proj = os.path.abspath(str(project_root or "").strip())
+    """Provision an isolated git worktree under `<bus_root>/worktrees/<scope>/<lane>` or `<bus_root>/wt/<hash>`."""
+    proj = str(_path_utils.norm_abs_path(project_root)) if str(project_root or "").strip() else ""
     if not proj or not os.path.isdir(proj):
         return {"ok": False, "fallback": "shared_claims", "reason": "project_root directory missing"}
     try:
@@ -2356,10 +2543,12 @@ def provision_worker_worktree(
     sc_slug = _safe_wt_slug(scope_id, "scope")
     ln_slug = _safe_wt_slug(lane_name, "lane")
     branch_name = f"swarm/{sc_slug}/{ln_slug}"
-    wt_dir = os.path.join(os.path.abspath(str(bus_root)), "worktrees", sc_slug, ln_slug)
+    wt_dir, is_hashed = _worktree_dir_for_lane(bus_root, scope_id, lane_name)
     os.makedirs(os.path.dirname(wt_dir), exist_ok=True)
 
     if os.path.isdir(os.path.join(wt_dir, ".git")) or os.path.isfile(os.path.join(wt_dir, ".git")):
+        if is_hashed:
+            _write_wt_sidecar(wt_dir, scope_id, lane_name, branch_name)
         return {
             "ok": True,
             "mode": "worktree",
@@ -2376,12 +2565,18 @@ def provision_worker_worktree(
             "fallback": "shared_claims",
             "reason": (add_proc.stderr or add_proc.stdout or "git worktree add failed").strip()[:300],
         }
+    if is_hashed:
+        _write_wt_sidecar(wt_dir, scope_id, lane_name, branch_name)
 
     # Hydrate heavy deps via safe junction/symlink + .worktreeinclude (never copying secrets).
     for dep_name in ("node_modules", ".venv"):
-        src_dep = os.path.join(proj, dep_name)
-        dst_dep = os.path.join(wt_dir, dep_name)
-        if os.path.isdir(src_dep) and not os.path.exists(dst_dep):
+        src_dep = str(_path_utils.norm_abs_path(os.path.join(proj, dep_name)))
+        dst_dep = str(_path_utils.norm_abs_path(os.path.join(wt_dir, dep_name)))
+        if (
+            os.path.isdir(src_dep)
+            and not os.path.exists(dst_dep)
+            and not _path_utils.has_reparse_or_symlink_ancestor(src_dep)
+        ):
             with contextlib.suppress(Exception):
                 if os.name == "nt":
                     subprocess.run(["cmd", "/c", "mklink", "/J", dst_dep, src_dep], capture_output=True, check=False)
@@ -2394,7 +2589,7 @@ def provision_worker_worktree(
                 rel = raw_ln.strip()
                 if not rel or rel.startswith("#") or ".." in rel.replace("\\", "/").split("/"):
                     continue
-                if _SECRET_INCLUDE_RE.search(rel):
+                if _SECRET_INCLUDE_RE.search(rel) or _path_utils.has_ntfs_ads_or_trailing_junk(rel):
                     continue
                 src_p = os.path.join(proj, rel)
                 dst_p = os.path.join(wt_dir, rel)
@@ -2428,13 +2623,13 @@ def enqueue_and_rebase_worktree(
     upd_fn = getattr(_bus, "merge_queue_update", None)
     q_row = enq_fn(conn, scope_id, int(step_id), lane_name, branch_name, base_sha, state="queued") if callable(enq_fn) else {"id": 0}
     qid = int((q_row or {}).get("id") or 0)
-    proj = os.path.abspath(str(project_root or "").strip())
+    proj = str(_path_utils.norm_abs_path(project_root)) if str(project_root or "").strip() else ""
     if not (proj and os.path.isdir(proj) and branch_name):
         return {"ok": False, "state": "queued", "queue_id": qid}
 
     sc_slug = _safe_wt_slug(scope_id, "scope")
     int_branch = f"swarm/{sc_slug}/integrate"
-    int_wt = os.path.join(os.path.abspath(str(bus_root)), "worktrees", sc_slug, "_integrate")
+    int_wt, int_hashed = _worktree_dir_for_lane(bus_root, scope_id, "_integrate")
     os.makedirs(os.path.dirname(int_wt), exist_ok=True)
 
     if not os.path.isdir(int_wt):
@@ -2442,6 +2637,8 @@ def enqueue_and_rebase_worktree(
         if chk_int.returncode != 0:
             _run_git(proj, ["branch", int_branch, base_sha or "HEAD"])
         _run_git(proj, ["worktree", "add", int_wt, int_branch])
+    if int_hashed:
+        _write_wt_sidecar(int_wt, scope_id, "_integrate", int_branch)
 
     # Commit any dirty tracked/untracked changes inside worker worktree first if needed
     if worktree_path and os.path.isdir(worktree_path):
@@ -2484,30 +2681,172 @@ def enqueue_and_rebase_worktree(
     }
 
 
+def _remove_single_worktree(project_root: str, wt_dir: str, branch_name: str = "") -> None:
+    if not wt_dir:
+        return
+    if project_root and os.path.isdir(project_root):
+        _run_git(project_root, ["worktree", "remove", "--force", wt_dir])
+    shutil.rmtree(wt_dir, ignore_errors=True)
+    sidecar = f"{os.path.abspath(wt_dir)}.meta.json"
+    if os.path.isfile(sidecar):
+        with contextlib.suppress(OSError):
+            os.remove(sidecar)
+    if branch_name and project_root and os.path.isdir(project_root):
+        _run_git(project_root, ["branch", "-D", branch_name])
+
+
 def cleanup_scope_worktrees(
     project_root: str | os.PathLike[str],
     bus_root: str | os.PathLike[str],
     scope_id: str,
+    *,
+    conn: Any = None,
 ) -> dict[str, Any]:
-    """Remove all git worktrees under `<bus_root>/worktrees/<scope_id>` and prune."""
+    """Collect any pending worktree handbacks (when conn given) and remove all worktrees for scope_id."""
+    proj = str(_path_utils.norm_abs_path(project_root)) if str(project_root or "").strip() else ""
+    b_abs = str(_path_utils.norm_abs_path(bus_root))
     sc_slug = _safe_wt_slug(scope_id, "scope")
-    wt_root = os.path.join(os.path.abspath(str(bus_root)), "worktrees", sc_slug)
+    wt_root = os.path.join(b_abs, "worktrees", sc_slug)
+    hashed_root = os.path.join(b_abs, "wt")
     removed: list[str] = []
+
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            _collect_scope_worktree_handbacks(conn, scope_id, project_root=proj)
+
     if os.path.isdir(wt_root):
         for entry in os.listdir(wt_root):
             sub = os.path.join(wt_root, entry)
-            if project_root and os.path.isdir(str(project_root)):
-                _run_git(str(project_root), ["worktree", "remove", "--force", sub])
-            shutil.rmtree(sub, ignore_errors=True)
+            _remove_single_worktree(proj, sub)
             removed.append(sub.replace("\\", "/"))
         shutil.rmtree(wt_root, ignore_errors=True)
-    if project_root and os.path.isdir(str(project_root)):
-        _run_git(str(project_root), ["worktree", "prune"])
+
+    if os.path.isdir(hashed_root):
+        branch_prefix = f"swarm/{sc_slug}/"
+        for entry in os.listdir(hashed_root):
+            if entry.endswith(".meta.json"):
+                continue
+            sub = os.path.join(hashed_root, entry)
+            if not os.path.isdir(sub):
+                continue
+            matches_scope = False
+            meta_p = f"{sub}.meta.json"
+            if os.path.isfile(meta_p):
+                meta = _json_loads(open(meta_p, encoding="utf-8", errors="ignore").read(), {})
+                if str(meta.get("scope_id") or "") == str(scope_id):
+                    matches_scope = True
+            if not matches_scope:
+                br_proc = _run_git(sub, ["rev-parse", "--abbrev-ref", "HEAD"])
+                if br_proc.returncode == 0 and br_proc.stdout.strip().startswith(branch_prefix):
+                    matches_scope = True
+            if matches_scope:
+                _remove_single_worktree(proj, sub)
+                removed.append(sub.replace("\\", "/"))
+
+    if proj and os.path.isdir(proj):
+        _run_git(proj, ["worktree", "prune"])
     return {"ok": True, "removed": removed, "count": len(removed)}
 
 
 _HANDBACK_EXTS = frozenset({".png", ".jpg", ".jpeg", ".svg", ".pdf", ".html", ".json", ".log", ".md", ".csv"})
 _HANDBACK_SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"})
+_HANDBACK_DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+
+
+def _classify_handback_kind(ext: str) -> str:
+    low = (ext or "").lower()
+    if low in (".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif"):
+        return "screenshot"
+    if low in (".patch", ".diff"):
+        return "diff"
+    if low == ".log":
+        return "log"
+    if low in (".md", ".html", ".pdf", ".csv", ".json", ".txt", ".rst"):
+        return "report"
+    return "file"
+
+
+def _handback_skip_rel(rel: str) -> bool:
+    clean = str(rel or "").strip().replace("\\", "/").lstrip("./")
+    if not clean or clean in (".", ".."):
+        return True
+    parts = [p for p in clean.split("/") if p]
+    if not parts or any(p in _HANDBACK_SKIP_DIRS for p in parts) or ".." in parts:
+        return True
+    if _SECRET_INCLUDE_RE.search(clean) or _path_utils.has_ntfs_ads_or_trailing_junk(clean):
+        return True
+    return False
+
+
+def _git_changed_rel_paths(wt_abs: str, base_sha: str = "") -> tuple[bool, list[str]]:
+    """Collect modified/untracked/ignored deliverable paths via git status + git diff."""
+    chk = _run_git(wt_abs, ["rev-parse", "--is-inside-work-tree"])
+    if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+        return False, []
+
+    rel_paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add_rel(candidate: str) -> None:
+        c = str(candidate or "").strip().replace("\\", "/").lstrip("./")
+        if not c or _handback_skip_rel(c):
+            return
+        if c not in seen:
+            seen.add(c)
+            rel_paths.append(c)
+
+    st_proc = subprocess.run(
+        ["git", "-C", wt_abs, "status", "--porcelain=v1", "-z", "-uall", "--ignored"],
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    if st_proc.returncode == 0 and st_proc.stdout:
+        tokens = st_proc.stdout.decode("utf-8", errors="replace").split("\x00")
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            idx += 1
+            if len(tok) < 4:
+                continue
+            xy = tok[:2]
+            raw_rel = tok[3:]
+            if "R" in xy or "C" in xy:
+                # Rename/copy emits the source path as the next NUL token
+                idx += 1
+            if "D" in xy and xy.strip() in ("D", "DD", "AD", "MD", "RD"):
+                continue
+            norm_rel = raw_rel.replace("\\", "/")
+            if norm_rel.endswith("/"):
+                dir_clean = norm_rel.rstrip("/")
+                if not _handback_skip_rel(dir_clean):
+                    sub_abs = os.path.join(wt_abs, dir_clean)
+                    if os.path.isdir(sub_abs) and not _path_utils.is_symlink_or_reparse(sub_abs):
+                        for r_root, r_dirs, r_files in os.walk(sub_abs):
+                            r_dirs[:] = [
+                                d for d in r_dirs
+                                if d not in _HANDBACK_SKIP_DIRS
+                                and not _path_utils.is_symlink_or_reparse(os.path.join(r_root, d))
+                            ]
+                            for fn in sorted(r_files):
+                                fp = os.path.join(r_root, fn)
+                                _add_rel(os.path.relpath(fp, wt_abs))
+            else:
+                _add_rel(norm_rel)
+
+    if base_sha:
+        diff_proc = subprocess.run(
+            ["git", "-C", wt_abs, "diff", "--name-only", "-z", "--diff-filter=ACMR", f"{base_sha}..HEAD"],
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        if diff_proc.returncode == 0 and diff_proc.stdout:
+            for raw_rel in diff_proc.stdout.decode("utf-8", errors="replace").split("\x00"):
+                if raw_rel:
+                    _add_rel(raw_rel)
+
+    return True, rel_paths
 
 
 def collect_worktree_handback_files(
@@ -2519,61 +2858,176 @@ def collect_worktree_handback_files(
     started_ts: float = 0.0,
     *,
     project_root: str = "",
+    base_sha: str = "",
+    max_file_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan newly-created/modified worktree deliverable artifacts, publish to CAS, and mirror cleanly."""
+    """Collect changed/created worktree deliverable files via git status/diff, publish to CAS, and mirror."""
     if not wt_path or not os.path.isdir(wt_path):
         return []
-    wt_abs = os.path.abspath(wt_path)
-    since_ts = max(0.0, float(started_ts or 0.0) - 2.0)
+    wt_abs = str(_path_utils.norm_abs_path(wt_path))
+    step_row = _step_fetch(conn, scope_id, int(step_id)) if (conn is not None and step_id) else None
+    step_pkt = _json_loads((step_row or {}).get("work_packet_json"), {})
+    resolved_base = str(base_sha or step_pkt.get("base_sha") or "").strip()
+    if not resolved_base and conn is not None:
+        sc_row = _bus.scope_get(conn, scope_id) or {}
+        resolved_base = str(_json_loads(sc_row.get("loop_spec_json"), {}).get("base_sha") or "").strip()
+
+    if max_file_bytes is None:
+        cfg_max = _read_config_value(None, "worktree_handback_max_file_bytes", default=None)
+        eff_max_bytes = _path_utils.clamp_nonneg_int(cfg_max, _HANDBACK_DEFAULT_MAX_BYTES, allow_zero_unlimited=True)
+    else:
+        eff_max_bytes = _path_utils.clamp_nonneg_int(max_file_bytes, _HANDBACK_DEFAULT_MAX_BYTES, allow_zero_unlimited=True)
+
+    is_git, git_rels = _git_changed_rel_paths(wt_abs, base_sha=resolved_base)
+    if not is_git:
+        git_rels = []
+        for root, dirs, files in os.walk(wt_abs):
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in _HANDBACK_SKIP_DIRS and not _path_utils.is_symlink_or_reparse(os.path.join(root, d))
+            ]
+            for fname in sorted(files):
+                rel_cand = os.path.relpath(os.path.join(root, fname), wt_abs).replace("\\", "/")
+                if not _handback_skip_rel(rel_cand):
+                    git_rels.append(rel_cand)
+
+    prev_entries: dict[str, dict[str, Any]] = {}
+    for prev in (step_pkt.get("handback_files") or []):
+        if isinstance(prev, dict) and prev.get("rel_path"):
+            prev_entries[str(prev["rel_path"])] = dict(prev)
+
     collected: list[dict[str, Any]] = []
     art_fn = getattr(_bus, "artifact_add", None)
-    for root, dirs, files in os.walk(wt_abs):
-        dirs[:] = [d for d in dirs if d not in _HANDBACK_SKIP_DIRS]
-        for fname in files:
-            ext = os.path.splitext(fname)[1].lower()
-            if ext not in _HANDBACK_EXTS:
+    proj_abs = str(_path_utils.norm_abs_path(project_root)) if (project_root and os.path.isdir(project_root)) else ""
+
+    for rel in git_rels:
+        if _handback_skip_rel(rel):
+            continue
+        fpath = os.path.join(wt_abs, rel)
+        if not os.path.isfile(fpath):
+            continue
+        if _path_utils.is_symlink_or_reparse(fpath) or not _path_utils.is_within_root(fpath, wt_abs, resolve_symlinks=True):
+            continue
+        try:
+            st = os.stat(fpath)
+            if eff_max_bytes > 0 and st.st_size > eff_max_bytes:
                 continue
-            fpath = os.path.join(root, fname)
-            try:
-                st = os.stat(fpath)
-                if since_ts > 0 and st.st_mtime < since_ts:
-                    continue
-                if st.st_size > 20 * 1024 * 1024:
-                    continue
-            except OSError:
-                continue
-            rel = os.path.relpath(fpath, wt_abs).replace("\\", "/")
+        except OSError:
+            continue
+
+        ext = os.path.splitext(fpath)[1].lower()
+        prev_rec = prev_entries.get(rel)
+        if (
+            prev_rec is not None
+            and int(prev_rec.get("size") or -1) == int(st.st_size)
+            and abs(float(prev_rec.get("mtime") or 0.0) - float(st.st_mtime)) < 0.01
+            and int(prev_rec.get("artifact_id") or 0) > 0
+        ):
+            art_id = int(prev_rec["artifact_id"])
+        else:
             art_id = 0
-            if callable(art_fn):
+            if callable(art_fn) and conn is not None:
                 with contextlib.suppress(Exception):
-                    kind = "screenshot" if ext in (".png", ".jpg", ".jpeg", ".svg") else "report"
+                    kind = _classify_handback_kind(ext)
                     a_res = art_fn(
                         conn,
                         scope_id,
                         lane_name,
                         rel,
                         type_value=kind,
-                        meta={"path": fpath, "rel_path": rel, "worktree_handback": True},
+                        meta={"path": fpath.replace("\\", "/"), "rel_path": rel, "worktree_handback": True},
                         step_id=int(step_id),
                     )
                     art_id = int((a_res or {}).get("id") or 0)
-            mirrored = ""
-            if project_root and os.path.isdir(project_root):
-                dest = os.path.join(os.path.abspath(project_root), rel)
-                if os.path.abspath(dest) != os.path.abspath(fpath):
-                    with contextlib.suppress(Exception):
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        shutil.copy2(fpath, dest)
-                        mirrored = dest.replace("\\", "/")
-            collected.append({"rel_path": rel, "src": fpath.replace("\\", "/"), "artifact_id": art_id, "mirrored": mirrored})
-            if len(collected) >= 32:
-                break
-        if len(collected) >= 32:
-            break
-    if collected:
+        mirrored = ""
+        if proj_abs:
+            dest = os.path.join(proj_abs, rel)
+            if (
+                _path_utils.norm_case_key(dest) != _path_utils.norm_case_key(fpath)
+                and _path_utils.is_within_root(dest, proj_abs)
+                and not _path_utils.has_reparse_or_symlink_ancestor(os.path.dirname(dest))
+            ):
+                with contextlib.suppress(Exception):
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(fpath, dest)
+                    mirrored = dest.replace("\\", "/")
+        collected.append(
+            {
+                "rel_path": rel,
+                "src": fpath.replace("\\", "/"),
+                "artifact_id": art_id,
+                "mirrored": mirrored,
+                "size": int(st.st_size),
+                "mtime": float(st.st_mtime),
+            }
+        )
+
+    if collected and conn is not None and step_id:
+        merged_map = dict(prev_entries)
+        for item in collected:
+            merged_map[item["rel_path"]] = item
         with contextlib.suppress(Exception):
-            _update_step_packet(conn, scope_id, int(step_id), {"handback_files": collected})
+            _update_step_packet(conn, scope_id, int(step_id), {"handback_files": list(merged_map.values())})
     return collected
+
+
+def _collect_scope_worktree_handbacks(conn: Any, scope_id: str, *, project_root: str = "") -> list[dict[str, Any]]:
+    """Harvest deliverables from all active/submitted/stopped worktrees in scope_id before cleanup."""
+    if conn is None or not scope_id:
+        return []
+    seen_wts: set[str] = set()
+    harvested: list[dict[str, Any]] = []
+    steps = _steps_in_scope(conn, scope_id)
+    roster = _bus.roster_list(conn, scope_id) if hasattr(_bus, "roster_list") else []
+    roster_wt = {
+        str(r.get("child_session") or ""): str(r.get("worktree_path") or "").strip()
+        for r in roster
+        if str(r.get("worktree_path") or "").strip()
+    }
+    for st in steps:
+        pkt = _json_loads(st.get("work_packet_json"), {})
+        cs = str(st.get("child_session") or "")
+        wt_p = str(pkt.get("worktree_path") or roster_wt.get(cs) or "").strip()
+        if not wt_p or not os.path.isdir(wt_p):
+            continue
+        wt_k = _path_utils.norm_case_key(wt_p)
+        if wt_k in seen_wts:
+            continue
+        seen_wts.add(wt_k)
+        lane = str(st.get("lane_key") or st.get("name") or cs or f"step-{st.get('step_id')}")
+        harvested.extend(
+            collect_worktree_handback_files(
+                conn,
+                scope_id,
+                int(st.get("step_id") or 0),
+                lane,
+                wt_p,
+                float(st.get("started_ts") or 0.0),
+                project_root=project_root,
+                base_sha=str(pkt.get("base_sha") or ""),
+            )
+        )
+    for r in roster:
+        wt_p = str(r.get("worktree_path") or "").strip()
+        if not wt_p or not os.path.isdir(wt_p):
+            continue
+        wt_k = _path_utils.norm_case_key(wt_p)
+        if wt_k in seen_wts:
+            continue
+        seen_wts.add(wt_k)
+        lane = str(r.get("role_name") or r.get("child_session") or "lane")
+        harvested.extend(
+            collect_worktree_handback_files(
+                conn,
+                scope_id,
+                0,
+                lane,
+                wt_p,
+                float(r.get("started_ts") or 0.0),
+                project_root=project_root,
+            )
+        )
+    return harvested
 
 
 def integrate_scope_worktrees(
@@ -2583,7 +3037,7 @@ def integrate_scope_worktrees(
     bus_root: str = "",
     project_root: str = "",
 ) -> dict[str, Any]:
-    """Drain queued merge_queue entries onto swarm/<scope_id>/integrate in Python and mirror handback artifacts."""
+    """Collect pre-cleanup worktree handbacks, drain merge_queue onto integrate branch, and mirror files."""
     c = getattr(store, "conn", None) or (store if hasattr(store, "execute") else None)
     close_c = False
     if c is None and isinstance(store, (str, os.PathLike)):
@@ -2592,6 +3046,15 @@ def integrate_scope_worktrees(
     if c is None:
         return {"ok": False, "error": "no store connection for integrate_scope_worktrees"}
     try:
+        proj = str(_path_utils.norm_abs_path(project_root)) if project_root else ""
+        if not proj:
+            sc_row = _bus.scope_get(c, scope_id) or {}
+            lp = _json_loads(sc_row.get("loop_spec_json"), {})
+            raw_proj = str((lp.get("project_root") or lp.get("cwd") or "") if isinstance(lp, dict) else "").strip()
+            proj = str(_path_utils.norm_abs_path(raw_proj)) if raw_proj else ""
+
+        _collect_scope_worktree_handbacks(c, scope_id, project_root=proj)
+
         mq_list = getattr(_bus, "merge_queue_list", None)
         mq_upd = getattr(_bus, "merge_queue_update", None)
         if not callable(mq_list):
@@ -2601,18 +3064,13 @@ def integrate_scope_worktrees(
         existing_conflicts = [r for r in rows if str(r.get("state") or "").lower() == "conflict"]
         sc_slug = _safe_wt_slug(scope_id, "scope")
         int_branch = f"swarm/{sc_slug}/integrate"
-        proj = os.path.abspath(project_root) if project_root else ""
-        if not proj:
-            sc_row = _bus.scope_get(c, scope_id) or {}
-            lp = _json_loads(sc_row.get("loop_spec_json"), {})
-            proj = str((lp.get("project_root") or lp.get("cwd") or "") if isinstance(lp, dict) else "").strip()
-        b_root = os.path.abspath(bus_root) if bus_root else ""
+        b_root = str(_path_utils.norm_abs_path(bus_root)) if bus_root else ""
         if not b_root:
             with contextlib.suppress(Exception):
                 db_p = str(c.execute("PRAGMA database_list").fetchone()[2] or "")
                 if db_p and db_p != ":memory:":
                     b_root = str(os.path.dirname(os.path.abspath(db_p)))
-        int_wt = os.path.join(b_root, "worktrees", sc_slug, "_integrate") if b_root else ""
+        int_wt, int_hashed = _worktree_dir_for_lane(b_root, scope_id, "_integrate") if b_root else ("", False)
         merged: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = list(existing_conflicts)
         if queued and proj and os.path.isdir(proj) and int_wt:
@@ -2622,6 +3080,8 @@ def integrate_scope_worktrees(
                 if chk.returncode != 0:
                     _run_git(proj, ["branch", int_branch, "HEAD"])
                 _run_git(proj, ["worktree", "add", int_wt, int_branch])
+            if int_hashed:
+                _write_wt_sidecar(int_wt, scope_id, "_integrate", int_branch)
             for qr in queued:
                 qid = int(qr.get("id") or 0)
                 br = str(qr.get("branch_name") or "").strip()
@@ -2647,7 +3107,10 @@ def integrate_scope_worktrees(
                 for hb in (pkt.get("handback_files") or []):
                     if isinstance(hb, dict) and hb.get("src") and hb.get("rel_path") and os.path.isfile(hb["src"]):
                         dest = os.path.join(proj, hb["rel_path"])
-                        if os.path.abspath(dest) != os.path.abspath(hb["src"]):
+                        if (
+                            _path_utils.norm_case_key(dest) != _path_utils.norm_case_key(hb["src"])
+                            and _path_utils.is_within_root(dest, proj)
+                        ):
                             with contextlib.suppress(Exception):
                                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                                 shutil.copy2(hb["src"], dest)
@@ -3212,24 +3675,107 @@ def _escalate_runner_failure(
             )
 
 
-def _prebind_member_claims(conn: Any, scope_id: str, holder: str, allowed_paths: list[str]) -> tuple[list[str], list[str]]:
-    """Best-effort bind non-overlapping concrete path prefixes; return (bound, conflict_notes)."""
+def _prebind_member_claims(
+    conn: Any,
+    scope_id: str,
+    holder: str,
+    allowed_paths: list[str],
+    *,
+    caller_session: str = "",
+    owner_session: str = "",
+) -> tuple[list[str], list[str]]:
+    """Bind non-overlapping path prefixes; atomically transfer caller/owner pre-held claims."""
     concrete = list(dict.fromkeys(p for p in (_claim_prefix_for(str(x)) for x in allowed_paths) if p))
     if not concrete:
         return [], []
+    transfer_holders = {str(x).strip() for x in (caller_session, owner_session) if str(x or "").strip()} - {str(holder or "").strip()}
+    if not transfer_holders and conn is not None:
+        with contextlib.suppress(Exception):
+            sc = _bus.scope_get(conn, scope_id) or {}
+            sc_own = str(sc.get("owner_session") or "").strip()
+            if sc_own and sc_own != str(holder or "").strip():
+                transfer_holders.add(sc_own)
+
     conflicts = _bus.claim_conflicts_prefix(conn, scope_id, holder, concrete)
-    if conflicts:
-        notes = [f"{c.get('item')} (held by {c.get('holder_session')})" for c in conflicts[:4]]
-        return [], notes
     bound: list[str] = []
+    if conflicts:
+        real_conflicts = [c for c in conflicts if str(c.get("holder_session") or "") not in transfer_holders]
+        if real_conflicts:
+            notes = [f"{c.get('item')} (held by {c.get('holder_session')})" for c in real_conflicts[:4]]
+            return [], notes
+        by_src: dict[str, list[str]] = {}
+        for c in conflicts:
+            src_h = str(c.get("holder_session") or "").strip()
+            c_item = str(c.get("item") or "").strip()
+            if src_h and c_item:
+                by_src.setdefault(src_h, []).append(c_item)
+        xfer_fn = getattr(_bus, "claim_transfer", None)
+        for src_h, items in by_src.items():
+            uniq_items = list(dict.fromkeys(items))
+            transferred_ok = False
+            if callable(xfer_fn):
+                with contextlib.suppress(Exception):
+                    xres = xfer_fn(conn, scope_id, src_h, holder, paths=uniq_items)
+                    if isinstance(xres, dict):
+                        transferred_ok = bool(xres.get("ok"))
+                        for t_rec in xres.get("transferred") or []:
+                            t_it = str((t_rec.get("item") if isinstance(t_rec, dict) else t_rec) or "")
+                            if t_it:
+                                bound.append(t_it)
+                    elif isinstance(xres, int) and xres > 0:
+                        transferred_ok = True
+                        bound.extend(uniq_items)
+            if not transferred_ok:
+                now_ts = time.time()
+                def _xfer_sql(_src: str = src_h, _items: list[str] = uniq_items) -> None:
+                    for it in _items:
+                        conn.execute(
+                            "UPDATE claims SET holder_session = ?, heartbeat_ts = ?, ts = ? "
+                            "WHERE scope_id = ? AND holder_session = ? AND item = ?",
+                            (holder, now_ts, now_ts, scope_id, _src, it),
+                        )
+                with contextlib.suppress(Exception):
+                    _db_write(conn, _xfer_sql)
+                    bound.extend(uniq_items)
+        rem_conflicts = _bus.claim_conflicts_prefix(conn, scope_id, holder, concrete)
+        if rem_conflicts:
+            notes = [f"{c.get('item')} (held by {c.get('holder_session')})" for c in rem_conflicts[:4]]
+            return bound, notes
+
     for item in concrete:
         res = _bus.claim_upsert(conn, scope_id, item, holder, ttl=600)
         if res.get("ok", True):
-            bound.append(item)
+            if item not in bound:
+                bound.append(item)
         else:
             notes = [f"{item} (held by {res.get('held_by') or res.get('holder_session')})"]
             return bound, notes
     return bound, []
+
+
+def _scope_progress_fingerprint(conn: Any, scope_id: str) -> tuple[int, int, str] | None:
+    """Return lightweight (max_artifact_id, done_steps, latest_git_sha) progress signature."""
+    if conn is None or not scope_id:
+        return None
+    try:
+        max_art = int(
+            conn.execute("SELECT COALESCE(MAX(id), 0) FROM artifacts WHERE scope_id = ?", (scope_id,)).fetchone()[0] or 0
+        )
+        done_steps = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM steps WHERE scope_id = ? AND status = 'done'", (scope_id,)
+            ).fetchone()[0]
+            or 0
+        )
+        sha_row = conn.execute(
+            "SELECT git_tree_sha FROM artifacts WHERE scope_id = ? AND trim(COALESCE(git_tree_sha, '')) != '' "
+            "ORDER BY id DESC LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        latest_sha = str(sha_row["git_tree_sha"] or "") if sha_row is not None else ""
+        return (max_art, done_steps, latest_sha)
+    except Exception:
+        return None
 
 
 def _record_and_check_breaker(
@@ -3241,37 +3787,53 @@ def _record_and_check_breaker(
     *,
     bypass_breaker: bool = False,
     count_bounce: bool = True,
+    conn: Any = None,
+    ctx: Any = None,
 ) -> tuple[bool, str]:
-    """Return (allowed, reason). Enforces MAX_WAKES_PER_MEMBER and MAX_PAIR_BOUNCES."""
+    """Return (allowed, reason) with configurable caps (0=unlimited) and progress-aware loop breaker."""
     if bypass_breaker:
         if by_session and target_session:
             with _PAIR_BOUNCE_LOCK:
                 _PAIR_BOUNCES.pop((scope_id, frozenset({by_session, target_session})), None)
         return True, ""
     wake_count = int(member.get("wake_count") or 0)
-    if wake_count >= MAX_WAKES_PER_MEMBER:
-        return False, f"wake cap reached ({wake_count}/{MAX_WAKES_PER_MEMBER})"
+    wake_cap = _max_wakes_per_member_cap(ctx)
+    if wake_cap > 0 and wake_count >= wake_cap:
+        return False, f"wake cap reached ({wake_count}/{wake_cap})"
     owner = str(scope.get("owner_session") or "")
     if not by_session or by_session in (owner, "coordinator", "lead", "primary", "owner", "ui", "system"):
         if by_session and target_session:
             with _PAIR_BOUNCE_LOCK:
                 _PAIR_BOUNCES.pop((scope_id, frozenset({by_session, target_session})), None)
         return True, ""
+    pair_cap = _max_pair_bounces_cap(ctx)
+    if pair_cap == 0:
+        return True, ""
     pair_key = (scope_id, frozenset({by_session, target_session}))
     now = time.monotonic()
+    progress_fp = _scope_progress_fingerprint(conn, scope_id)
+    window_s = 1800.0
     with _PAIR_BOUNCE_LOCK:
         st = _PAIR_BOUNCES.get(pair_key)
+        timestamps = [
+            float(t) for t in (st.get("timestamps") or []) if (now - float(t)) <= window_s
+        ] if st is not None else []
+        prev_fp = st.get("progress") if st is not None else None
+        if progress_fp is not None and prev_fp is not None and progress_fp != prev_fp:
+            timestamps = []
         if not count_bounce:
-            if st is not None and (now - float(st.get("last_ts") or 0.0)) <= 1800.0 and int(st["count"]) > MAX_PAIR_BOUNCES:
-                return False, f"peer ping-pong breaker tripped ({st['count']}/{MAX_PAIR_BOUNCES} bounces)"
+            if len(timestamps) > pair_cap:
+                return False, f"peer ping-pong breaker tripped ({len(timestamps)}/{pair_cap} bounces)"
             return True, ""
-        if st is None or (now - float(st.get("last_ts") or 0.0)) > 1800.0:
-            st = {"count": 1, "last_ts": now}
-        else:
-            st = {"count": int(st["count"]) + 1, "last_ts": now}
-        _PAIR_BOUNCES[pair_key] = st
-        if st["count"] > MAX_PAIR_BOUNCES:
-            return False, f"peer ping-pong breaker tripped ({st['count']}/{MAX_PAIR_BOUNCES} bounces)"
+        timestamps.append(now)
+        _PAIR_BOUNCES[pair_key] = {
+            "timestamps": timestamps,
+            "count": len(timestamps),
+            "last_ts": now,
+            "progress": progress_fp if progress_fp is not None else prev_fp,
+        }
+        if len(timestamps) > pair_cap:
+            return False, f"peer ping-pong breaker tripped ({len(timestamps)}/{pair_cap} bounces)"
     return True, ""
 
 
@@ -3344,12 +3906,32 @@ def _submit_persistent_child_turn(
             sc_now = _bus.scope_get(conn, scope_id)
             m_now = _bus.member_row(conn, scope_id, canon_sid)
             is_coord_worker = is_coordinator_role(str((m_now or {}).get("role_profile") or ""))
+            is_unblocker = False
             if not is_coord_worker:
-                _GLOBAL_CONCURRENCY_SEM.acquire()
+                with contextlib.suppress(Exception):
+                    st_chk = conn.execute(
+                        "SELECT work_packet_json, escalation_json FROM steps "
+                        "WHERE scope_id = ? AND child_session = ? ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
+                        (scope_id, canon_sid),
+                    ).fetchone()
+                    if st_chk is not None:
+                        st_pkt = _json_loads(st_chk["work_packet_json"], {})
+                        st_esc = _json_loads(st_chk["escalation_json"], {})
+                        if (
+                            st_pkt.get("unblocker")
+                            or str(st_pkt.get("priority") or "").strip().lower() in ("unblocker", "critical", "urgent")
+                            or (isinstance(st_esc, dict) and st_esc.get("state") == "open")
+                        ):
+                            is_unblocker = True
+            if not (is_coord_worker or is_unblocker):
+                cd_rem = _aimd_cooldown_remaining_s()
+                if cd_rem > 0.0:
+                    time.sleep(min(cd_rem, 5.0))
+                _GLOBAL_CONCURRENCY_SEM.acquire(_max_tree_active_workers_cap(ctx))
                 global_acq = True
-                _LEAF_CONCURRENCY_SEM.acquire(_max_concurrent_children_cap(ctx))
+                _LEAF_CONCURRENCY_SEM.acquire(_effective_leaf_concurrency_cap(ctx))
                 leaf_acq = True
-            sem_scope.acquire()
+            sem_scope.acquire(0 if (is_coord_worker or is_unblocker) else _max_scope_active_workers_cap(ctx))
             scope_acq = True
 
             extra_queued_texts: list[str] = []
@@ -3434,6 +4016,7 @@ def _submit_persistent_child_turn(
                 saved_sid = str(m_now.get("subagent_id") or subagent_id or "")
                 root_parent_sid = str(m_now.get("root_parent_session_id") or sc_now.get("owner_session") or "")
                 saved_tip = str(m_now.get("tip_session_id") or canon_sid)
+                history: list[Any] = []
                 with open_pers(prof_scope()) as store:
                     if callable(stored_fn) and saved_sid:
                         tip_sid = stored_fn(store, saved_sid, [root_parent_sid, canon_sid]) or saved_tip
@@ -3446,7 +4029,30 @@ def _submit_persistent_child_turn(
                         m.as_openai_message() if hasattr(m, "as_openai_message") else m
                         for m in (raw_msgs or [])
                     ]
-                    if not history:
+                    if history:
+                        store.sessions.reopen(tip_sid)
+                if tip_sid != str(m_now.get("tip_session_id") or ""):
+                    _bus.roster_update_tip(conn, canon_sid, tip_sid, bump_compaction=False)
+                orig_goal = str(m_now.get("goal") or m_now.get("role_name") or canon_sid)
+                orig_ctx = str(m_now.get("context") or "") or None
+                cold_relaunch = False
+                if not history:
+                    cold_relaunch = True
+                    st_rec = conn.execute(
+                        "SELECT * FROM steps WHERE scope_id = ? AND child_session = ? "
+                        "ORDER BY (status IN ('active', 'waiting', 'pending')) DESC, step_id DESC LIMIT 1",
+                        (scope_id, canon_sid),
+                    ).fetchone()
+                    rebuilt_pkt = ""
+                    if st_rec is not None:
+                        with contextlib.suppress(Exception):
+                            rebuilt_pkt = compile_work_packet(conn, scope_id, dict(st_rec))
+                    scope_dig = ""
+                    with contextlib.suppress(Exception):
+                        scope_dig = _compile_scope_digest(conn, sc_now, _steps_in_scope(conn, scope_id))
+                    recovery_parts = [p for p in (rebuilt_pkt or orig_ctx or "", f"Scope digest:\n{scope_dig}" if scope_dig else "") if p]
+                    orig_ctx = "\n\n".join(recovery_parts) or None
+                    if not orig_goal and not orig_ctx:
                         rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                         if callable(rollback_fn):
                             rollback_fn(conn, scope_id, canon_sid, next_state="error", summary="empty conversation history on resume")
@@ -3454,11 +4060,6 @@ def _submit_persistent_child_turn(
                             _bus.roster_park(conn, scope_id, canon_sid, release_claims=True, next_state="error", summary="empty conversation history on resume")
                         _escalate_runner_failure(conn, root_swarm_id, scope_id, canon_sid, m_now, sc_now, "empty conversation history on resume", ctx=ctx)
                         return
-                    store.sessions.reopen(tip_sid)
-                if tip_sid != str(m_now.get("tip_session_id") or ""):
-                    _bus.roster_update_tip(conn, canon_sid, tip_sid, bump_compaction=False)
-                orig_goal = str(m_now.get("goal") or m_now.get("role_name") or canon_sid)
-                orig_ctx = str(m_now.get("context") or "") or None
                 orig_toolsets = _json_loads(m_now.get("toolsets_json"), []) or None
                 orig_model = str(m_now.get("model") or "").strip() or None
                 orig_provider = str(m_now.get("provider") or "").strip() or None
@@ -3485,12 +4086,13 @@ def _submit_persistent_child_turn(
                             disabled_toolsets=disallowed_res or None,
                             role=orig_role,
                             subagent_id=run_subagent_id,
-                            session_id=tip_sid,
-                            expect_endpoint=orig_endpoint,
+                            session_id=None if cold_relaunch else tip_sid,
+                            expect_endpoint=None if cold_relaunch else orig_endpoint,
                         )
                     )
-                    active_child._delegate_continue_history = history
-                    active_child._delegate_run_origin = "continue"
+                    if not cold_relaunch:
+                        active_child._delegate_continue_history = history
+                        active_child._delegate_run_origin = "continue"
                 _attach_child_stream_callbacks(active_child, root_swarm_id, scope_id, canon_sid)
                 run_token = register_active_child(
                     scope_id, canon_sid, active_child, subagent_id=run_subagent_id, run_token=wake_token
@@ -3511,11 +4113,14 @@ def _submit_persistent_child_turn(
                 )
                 with bind_scope_owner(root_swarm_id), _suppress_post_tool_call_hook(False):
                     run_fn(0, effective_wake_text, active_child, iso_parent)
+                note_request_success(ctx)
             else:
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 if callable(rollback_fn):
                     rollback_fn(conn, scope_id, canon_sid, next_state="error", summary="_run_child_lifecycle unavailable")
         except Exception as exc:
+            if _is_quota_or_rate_error(exc):
+                note_rate_limit_backoff(ctx)
             tb_tail = traceback.format_exc()
             logger.warning("PersistentRunner worker failed (%s / %s): %s\n%s", scope_id, canon_sid, exc, tb_tail[-1200:])
             _publish_lifecycle_event(
@@ -3896,6 +4501,8 @@ def wake_teammate(
         scope,
         bypass_breaker=bypass_breaker,
         count_bounce=not _cooldown_retry,
+        conn=c,
+        ctx=ctx,
     )
     if not allowed:
         try:
@@ -4042,10 +4649,10 @@ def wake_teammate(
                 "UPDATE steps SET child_session = ?, subagent_id = COALESCE(NULLIF(?, ''), subagent_id), "
                 "status = CASE WHEN status IN ('pending', 'waiting', 'failed', 'blocked') THEN 'active' ELSE status END, "
                 "started_ts = COALESCE(started_ts, ?), "
-                # A retry consumes an attempt only for a real failure (crash or stall). A BLOCK is a
-                # decision request, not a failed attempt, and no step may exceed its own max_attempts.
+                # A retry consumes an attempt only for a real failure (crash or stall). Waiting/blocked
+                # states must NEVER increment attempt, and no step may exceed its own max_attempts.
                 "attempt = CASE "
-                "WHEN status IN ('waiting', 'failed') THEN MIN(attempt + 1, COALESCE(max_attempts, attempt + 1)) "
+                "WHEN status = 'failed' THEN MIN(attempt + 1, COALESCE(max_attempts, attempt + 1)) "
                 "ELSE attempt END "
                 "WHERE scope_id = ? AND step_id = ?",
                 (canon_sid, str(claimed.get("subagent_id") or ""), time.time(), m_scope_id, int(step_id)),
@@ -4057,7 +4664,14 @@ def wake_teammate(
     eff_wake = resolve_effective_write_policy(profile, allowed_paths=allowed_paths)
     claim_notes: list[str] = []
     if eff_wake.can_write and not is_coordinator_role(profile.name) and allowed_paths:
-        _, claim_notes = _prebind_member_claims(c, m_scope_id, canon_sid, allowed_paths)
+        _, claim_notes = _prebind_member_claims(
+            c,
+            m_scope_id,
+            canon_sid,
+            allowed_paths,
+            caller_session=by_session,
+            owner_session=str(scope.get("owner_session") or ""),
+        )
 
     unread = _bus.unread_mentions_for(c, m_scope_id, canon_sid, include_broadcast=False)
     injected_steer_ids = [
@@ -4068,11 +4682,29 @@ def wake_teammate(
     max_injected_seq = max(
         [int(ticket or 0), *(int(m.get("id") or 0) for m in unread if m.get("id"))]
     )
+    session_has_history = bool(
+        claimed.get("tip_session_id")
+        or claimed.get("endpoint")
+        or claimed.get("stopped_ts")
+        or int(claimed.get("wake_count") or 0) > 1
+        or (st_pre is not None and str(st_pre.get("child_session") or "") == canon_sid)
+    )
     lines = [f"Resuming @{role_name}:"]
     if can_bind_step:
         st_obj = _step_fetch(c, m_scope_id, int(step_id))
         if st_obj:
-            lines.append(compile_work_packet(c, m_scope_id, st_obj))
+            if session_has_history:
+                pkt_obj = _json_loads(st_obj.get("work_packet_json"), {})
+                if reason != "reassigned":
+                    obj_txt = str(pkt_obj.get("objective") or pkt_obj.get("brief") or st_obj.get("name") or "").strip()
+                    lane_lbl = str(st_obj.get("lane_key") or st_obj.get("name") or step_id)
+                    if obj_txt and obj_txt not in (wakeup_text or ""):
+                        lines.append(f"Task #{step_id} (@{lane_lbl}): {_clip(obj_txt, 1200)}")
+                f_delta = str(pkt_obj.get("failure_delta") or pkt_obj.get("last_failure") or "").strip()
+                if f_delta and f_delta not in (wakeup_text or ""):
+                    lines.append(f"Prior feedback:\n{f_delta}")
+            else:
+                lines.append(compile_work_packet(c, m_scope_id, st_obj))
     if claim_notes:
         lines.append("Paths currently held by other teammates: " + "; ".join(claim_notes))
     if wakeup_text:
@@ -4241,6 +4873,7 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
             reason="gateway_restart_replay",
             step_id=st_id,
             allow_stand_in=True,
+            bypass_breaker=True,
         )
         results.append({"scope_id": sid, "child_session": cs, "step_id": st_id, "wake": wres})
     return results
@@ -4295,6 +4928,44 @@ def notify_owner_or_wake(
     resolved_target = str(target_session or "").strip()
     if resolved_target.lstrip("@").lower() in ("owner", "primary"):
         resolved_target = str((root_scope or {}).get("owner_session") or "")
+
+    # Unified coordinator/owner wake coalescing across hive_submit + subagent_stop
+    if not bypass_dedup and resolved_target and by_session and ticket_int <= 0 and conn is not None:
+        sender_step_sig: tuple[int, str, int] = (0, "", 0)
+        with contextlib.suppress(Exception):
+            s_row = conn.execute(
+                "SELECT step_id, status, attempt FROM steps WHERE scope_id = ? AND child_session = ? "
+                "ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
+                (scope_id, by_session),
+            ).fetchone()
+            if s_row is not None:
+                sender_step_sig = (int(s_row["step_id"] or 0), str(s_row["status"] or ""), int(s_row["attempt"] or 1))
+        if sender_step_sig != (0, "", 0):
+            c_key = (scope_id, resolved_target, by_session)
+            now_m = time.monotonic()
+            with _COORD_WAKE_LOCK:
+                if len(_RECENT_COORD_WAKES) > 512:
+                    for k_old in [
+                        k for k, v in _RECENT_COORD_WAKES.items()
+                        if now_m - float(v.get("ts") or 0.0) > COORD_WAKE_COALESCE_WINDOW_S * 4
+                    ]:
+                        _RECENT_COORD_WAKES.pop(k_old, None)
+                prev_cw = _RECENT_COORD_WAKES.get(c_key)
+                if (
+                    prev_cw is not None
+                    and (now_m - float(prev_cw.get("ts") or 0.0)) < COORD_WAKE_COALESCE_WINDOW_S
+                    and prev_cw.get("step_sig") == sender_step_sig
+                ):
+                    return {
+                        "ok": True,
+                        "woke": False,
+                        "coalesced": True,
+                        "reason": "coalesced_coordinator_wake",
+                        "scope_id": scope_id,
+                        "target": resolved_target,
+                        "board_seq": bseq,
+                    }
+                _RECENT_COORD_WAKES[c_key] = {"ts": now_m, "step_sig": sender_step_sig}
 
     member = (
         _bus.roster_find_in_tree(conn, root_id, resolved_target)
@@ -4616,6 +5287,49 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             pkt_updates["allowed_paths"] = effective_allowed
             packet["allowed_paths"] = effective_allowed
         allowed_paths = effective_allowed
+    # Provision worktree if isolation='worktree' requested without pre-provisioned worktree_path
+    wt_proj_sp = str(
+        overrides.get("project_root")
+        or packet.get("project_root")
+        or _json_loads(scope.get("loop_spec_json"), {}).get("project_root")
+        or ""
+    ).strip()
+    wt_path_sp = str(overrides.get("worktree_path") or packet.get("worktree_path") or "").strip()
+    wt_branch_sp = str(overrides.get("branch_name") or packet.get("branch_name") or "").strip()
+    wt_provisioned_here = bool(overrides.get("worktree_provisioned_here") or packet.get("worktree_provisioned_here"))
+    if (
+        not wt_path_sp
+        and str(overrides.get("isolation") or packet.get("isolation") or "").strip().lower() == "worktree"
+        and wt_proj_sp
+    ):
+        bus_root_sp = os.path.dirname(os.path.abspath(cur_db_sp)) if cur_db_sp else str(_path_utils.swarm_bus_root())
+        wt_res = provision_worker_worktree(wt_proj_sp, bus_root_sp, scope_id, lane_key)
+        if wt_res.get("ok") and wt_res.get("worktree_path"):
+            wt_path_sp = str(wt_res["worktree_path"])
+            wt_branch_sp = str(wt_res.get("branch_name") or "")
+            wt_provisioned_here = not bool(wt_res.get("reused"))
+            pkt_updates["worktree_path"] = wt_path_sp
+            packet["worktree_path"] = wt_path_sp
+            if wt_branch_sp:
+                pkt_updates["branch_name"] = wt_branch_sp
+                packet["branch_name"] = wt_branch_sp
+            if wt_res.get("base_sha"):
+                pkt_updates["base_sha"] = str(wt_res["base_sha"])
+                packet["base_sha"] = str(wt_res["base_sha"])
+
+    def _rollback_worktree() -> None:
+        if not (wt_provisioned_here and wt_path_sp):
+            return
+        with contextlib.suppress(Exception):
+            other_use = conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id = ? AND worktree_path = ? AND state != 'retired' LIMIT 1",
+                (scope_id, wt_path_sp),
+            ).fetchone()
+            if other_use is not None:
+                return
+            _remove_single_worktree(wt_proj_sp, wt_path_sp, wt_branch_sp)
+            _update_step_packet(conn, scope_id, int(step_id), {"worktree_path": "", "branch_name": ""})
+
     if pkt_updates:
         _update_step_packet(conn, scope_id, step_id, pkt_updates)
         step = _step_fetch(conn, scope_id, step_id) or step
@@ -4636,13 +5350,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     if existing_member is None:
         budget = _bus.budget_check(conn, scope.get("root_swarm_id") or scope_id, scope_id)
         if not budget.get("ok", True):
+            _rollback_worktree()
             return {
                 "ok": False,
                 "error": budget.get("reason") or budget.get("error") or "member budget exhausted",
                 "budget": budget,
             }
 
-    # Pre-bind exclusive claims for workspace paths when role writes (skip coordinator roots and unique lane scratch)
+    # Pre-bind exclusive claims (transferring coordinator/owner pre-held claims atomically)
     pre_holder = str(
         step.get("child_session")
         or (existing_member.get("child_session") if existing_member else "")
@@ -4650,25 +5365,22 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     )
     bound_claims: list[str] = []
     if eff.can_write and not is_coordinator_role(profile.name) and workspace_claims:
-        concrete = list(dict.fromkeys(p for p in (_claim_prefix_for(str(x)) for x in workspace_claims) if p))
-        if concrete:
-            conflicts = _bus.claim_conflicts_prefix(conn, scope_id, pre_holder, concrete)
-            if conflicts:
-                return {
-                    "ok": False,
-                    "error": f"claim conflict on {conflicts[0].get('item')} (held by {conflicts[0].get('holder_session')})",
-                    "conflicts": conflicts,
-                }
-            if existing_member is None:
-                for item in concrete:
-                    res = _bus.claim_upsert(conn, scope_id, item, pre_holder, ttl=600)
-                    if not res.get("ok", True):
-                        return {
-                            "ok": False,
-                            "error": f"claim failed for {item}: held by {res.get('held_by') or res.get('holder_session')}",
-                            "claim": res,
-                        }
-                    bound_claims.append(item)
+        bound_claims, claim_conflict_notes = _prebind_member_claims(
+            conn,
+            scope_id,
+            pre_holder,
+            workspace_claims,
+            caller_session=caller_session,
+            owner_session=str(scope.get("owner_session") or ""),
+        )
+        if claim_conflict_notes:
+            _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+            _rollback_worktree()
+            return {
+                "ok": False,
+                "error": f"claim conflict on {claim_conflict_notes[0]}",
+                "conflicts": claim_conflict_notes,
+            }
 
     tier_name = str(overrides.get("model_tier") or packet.get("model_tier") or profile.default_model_tier)
     tier_spec = _resolve_model_tier_spec(ctx, tier_name)
@@ -4871,6 +5583,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             return _reuse_existing_member(res_row)
         if not reserved:
             _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+            _rollback_worktree()
             return {
                 "ok": False,
                 "launched": False,
@@ -4881,7 +5594,6 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "lane_key": lane_key,
                 "launch_spec": launch_spec,
             }
-        wt_path_sp = str(overrides.get("worktree_path") or packet.get("worktree_path") or "").strip()
         if wt_path_sp:
             _db_write(
                 conn,
@@ -5090,9 +5802,11 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
     # Path B: ctx.subagent_lifecycle (test / legacy fallback)
     lifecycle = getattr(ctx, "subagent_lifecycle", None)
-    if lifecycle is not None and SubagentLaunchRequest is not None:
+    launch_req_cls = _subagent_lifecycle_attr("SubagentLaunchRequest") or SubagentLaunchRequest
+    lifecycle_err_cls = _subagent_lifecycle_attr("SubagentLifecycleError") or SubagentLifecycleError or RuntimeError
+    if lifecycle is not None and launch_req_cls is not None:
         corr_id = f"hive:{scope_id}:{step_id}:a{next_attempt}:{int(time.time() * 1000)}"
-        req = SubagentLaunchRequest(
+        req = launch_req_cls(
             goal=tagged_goal,
             context=work_packet,
             role=profile.hermes_role,
@@ -5185,7 +5899,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "allowed_toolsets": list(toolsets),
                 "bound_claims": bound_claims,
             }
-        except SubagentLifecycleError as exc:
+        except lifecycle_err_cls as exc:
             logger.debug("subagent_lifecycle.launch fallback (%s): %s", scope_id, exc)
             launch_errors.append(f"subagent_lifecycle: {exc}")
         except Exception as exc:
@@ -5257,6 +5971,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
 
     _cleanup_placeholder()
     _release_prebound_claims(conn, scope_id, pre_holder, bound_claims)
+    _rollback_worktree()
     return {
         "ok": False,
         "launched": False,
@@ -6414,6 +7129,32 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
         read_only=packet.get("read_only"),
     )
 
+    # Harvest worktree deliverables across ALL outcomes (done, failed, blocked, waiting, skipped, cancelled)
+    if status in ("done", "failed", "blocked", "waiting", "skipped", "cancelled"):
+        wt_p = str(packet.get("worktree_path") or "").strip()
+        if not wt_p and step.get("child_session"):
+            m_wt = _bus.member_row(conn, scope_id, str(step["child_session"]))
+            wt_p = str((m_wt or {}).get("worktree_path") or "").strip()
+        if wt_p and os.path.isdir(wt_p):
+            lp_sc = _json_loads(scope.get("loop_spec_json"), {})
+            proj_hb = str(
+                packet.get("project_root")
+                or (lp_sc.get("project_root") or lp_sc.get("cwd") or "" if isinstance(lp_sc, dict) else "")
+                or ""
+            ).strip()
+            lane_hb = str(step.get("lane_key") or step.get("name") or f"step-{step_id}")
+            with contextlib.suppress(Exception):
+                collect_worktree_handback_files(
+                    conn,
+                    scope_id,
+                    int(step_id),
+                    lane_hb,
+                    wt_p,
+                    float(step.get("started_ts") or 0.0),
+                    project_root=proj_hb,
+                    base_sha=str(packet.get("base_sha") or ""),
+                )
+
     # 0. Zero-token declarative cyclic edge router
     edge_fn = getattr(_bus, "evaluate_step_edges", None)
     if callable(edge_fn) and status in ("done", "failed", "blocked", "waiting"):
@@ -6691,14 +7432,20 @@ def on_step_completed(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict:
                 ps = dict(ps_row)
                 ps_deps = _load_depends_on_expr(ps.get("depends_on_json"))
                 dep_ids = _dep_step_ids(ps_deps)
+                ps_pkt = _json_loads(ps.get("work_packet_json"), {})
                 if not dep_ids:
+                    if ps_pkt.get("auto_spawn_on_ready") and ctx is not None:
+                        sp_res = spawn_step(ctx, conn, scope_id, int(ps["step_id"]))
+                        if isinstance(sp_res, dict) and sp_res.get("launched"):
+                            continue
+                        ps_name = str(ps.get("lane_key") or ps.get("name") or ps["step_id"])
+                        ready_names.append(f"@{ps_name}")
                     continue
                 if failed_ids and (set(dep_ids) & failed_ids) and not _deps_satisfied_compat(ps, optimistic_nonfailed):
                     _update_step_packet(conn, scope_id, int(ps["step_id"]), {"upstream_failed": int(step_id)})
                     _mark_step_terminal(conn, scope_id, int(ps["step_id"]), "skipped")
                     continue
                 if _deps_satisfied_compat(ps, st_by_id):
-                    ps_pkt = _json_loads(ps.get("work_packet_json"), {})
                     if ps_pkt.get("auto_spawn_on_ready"):
                         if ctx is not None:
                             sp_res = spawn_step(ctx, conn, scope_id, int(ps["step_id"]))

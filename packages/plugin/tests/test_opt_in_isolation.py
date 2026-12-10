@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 
 import pytest
-from _kit import load
+from _kit import canonical_version, load
 
 bus = load("bus")
 loop_driver = load("loop_driver")
@@ -348,15 +348,16 @@ def test_schemas_and_skills_enforce_strict_opt_in_copy():
         assert "opt-in only" not in desc
         assert "never unprompted" not in desc
 
+    ver = canonical_version().lower()
     manifest_txt = (REPO_ROOT / "packages" / "plugin" / "plugin.yaml").read_text(encoding="utf-8").lower()
-    assert 'version: "21.0.0"' in manifest_txt
+    assert f'version: "{ver}"' in manifest_txt
     assert "stays dormant on simple single-step chats" in manifest_txt
     assert "vision-only primary" in manifest_txt
     assert "session-bound" in manifest_txt
 
     swarm_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     swarm_head = "\n".join(swarm_txt.splitlines()[:12]).lower()
-    assert 'version: "21.0.0"' in swarm_head
+    assert f'version: "{ver}"' in swarm_head
     assert "vision-only primary" in swarm_head
     assert "never code or self-verify solo" in swarm_head
     assert "launch `@coordinator` immediately" in swarm_head
@@ -364,7 +365,7 @@ def test_schemas_and_skills_enforce_strict_opt_in_copy():
     assert "single-file / trivial edit" not in swarm_txt.lower()
 
     coop_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'version: "21.0.0"' in coop_txt.lower()
+    assert f'version: "{ver}"' in coop_txt.lower()
     assert "vision-only primary stays hands-off" in coop_txt.lower()
     assert "never write swarm rules to `memory.md`" in coop_txt.lower()
     assert "opt-in law" not in coop_txt.lower()
