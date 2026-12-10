@@ -333,9 +333,26 @@ def test_v14_stage0_vs_stage1_anti_solo_hero_discovery_lock(v14_env):
         ctx.hooks["post_tool_call"](tool_name=tname, args=targs, result="loaded", status="ok", session_id=d_sid)
         assert init._is_discovery_locked(d_sid) is True
 
+    # 3b. Discovery alone is guidance, never a policy change: nothing is blocked until the USER arms.
+    locked_sid = "sess_disc_sk1"
+    assert (
+        ctx.hooks["pre_tool_call"](
+            tool_name="write_file",
+            args={"path": str(ws_dir / "server.py"), "content": "x=1\n"},
+            session_id=locked_sid,
+        )
+        is None
+    ), "reading the swarm skill must not arm a blocking swarm"
+    # Explicit user arming is what turns the guard on.
+    ctx.hooks["pre_llm_call"](
+        session_id=locked_sid,
+        platform="desktop",
+        user_message="/swarm build an interactive studio app",
+    )
+    assert init._is_user_armed(locked_sid) is True
+
     # 4. Stage-1 lock blocks coding / execute_code / mutating+QA terminal / browser / delegate_task / mixed tool_call batch,
     #    while permitting read-only inspection, memory, and hive_* launch
-    locked_sid = "sess_disc_sk1"
     for bad_tool, bad_args in (
         ("write_file", {"path": str(ws_dir / "server.py"), "content": "x=1\n"}),
         ("patch", {"path": str(ws_dir / "server.py"), "old_string": "a", "new_string": "b"}),
@@ -1086,6 +1103,9 @@ def test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions(v14_env):
     disc_sid = "sess_v14_ps_disc"
     ctx.hooks["post_tool_call"](tool_name="skill_view", args={"name": "swarm"}, result="loaded", status="ok", session_id=disc_sid)
     assert init._is_discovery_locked(disc_sid) is True
+    # Discovery is guidance only; the QA-shell guard applies once the user arms the session.
+    ctx.hooks["pre_llm_call"](session_id=disc_sid, platform="desktop", user_message="/swarm fix the failing tests")
+    assert init._is_user_armed(disc_sid) is True
     for qa_args in ({"command": f"powershell -EncodedCommand {ps_qa_b64}"}, {"command": cmd_qa}):
         blk_s1 = ctx.hooks["pre_tool_call"](tool_name="terminal", args=qa_args, session_id=disc_sid)
         assert isinstance(blk_s1, dict) and blk_s1.get("action") == "block", (qa_args, blk_s1)

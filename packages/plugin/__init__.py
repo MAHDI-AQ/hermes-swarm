@@ -239,8 +239,19 @@ _OPT_IN_LAUNCH_RE = re.compile(
     r"(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm\b"
     r"|\b(?:with|via|using|as)\s+(?:(?:a|the|an|this|that|our|my|new)\s+){0,2}(?:hermes[- ]?)?swarm\b"
     r"|\bswarm\s+(?:this|it|them|the\s+(?:task|project|repo|app|codebase)|our\s+agents|a\s+team)\b"
+    r"|\b(?:hermes[- ]?)?swarm\s+(?:edition|mode)\b"
     r")",
     re.IGNORECASE,
+)
+# Announced whenever a session is armed, so a false positive is visible and reversible
+# (`/swarm off`) instead of silently rewriting the session's tool policy.
+_SWARM_ARMED_HINT = (
+    "[swarm] armed for this session (reason: explicit request in your message). "
+    "Say '/swarm off' to disarm; tools stay blocked only while armed."
+)
+_SWARM_DISCOVERY_HINT = (
+    "[swarm] swarm guidance loaded (not armed). This does not change your tools — "
+    "say '/swarm <goal>' to actually launch a swarm."
 )
 _OPT_IN_BLOCK_MSG = (
     "[swarm] Blocked swarm launch for this session: answer directly with your normal tools "
@@ -998,6 +1009,21 @@ def _is_discovery_locked(session_id: str) -> bool:
         if sid in _OPT_OUT_SESSIONS or sid in _TURN_STATUS_ONLY_SESSIONS:
             return False
         return sid in _SWARM_DISCOVERY_SESSIONS
+
+
+def _is_user_armed(session_id: str) -> bool:
+    """True only when the USER armed swarm mode (slash command or explicit request).
+
+    Reading the `swarm` skill sets discovery, not arming: a documentation read must never
+    rewrite a session's tool policy. Discovery alone is advisory.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _OPT_IN_LOCK:
+        if sid in _OPT_OUT_SESSIONS or sid in _TURN_STATUS_ONLY_SESSIONS:
+            return False
+        return sid in _SLASH_OPT_IN_SESSIONS
 
 
 def mark_swarm_opt_out(session_id: str) -> None:
@@ -8405,6 +8431,65 @@ def _find_role_as_tool_name(
     return "", ""
 
 
+_SPAWN_ARG_KEYS = frozenset(
+    {
+        "brief",
+        "role",
+        "paths",
+        "workers",
+        "model",
+        "tools",
+        "env_runtime",
+        "read_only",
+        "max_attempts",
+        "worktree",
+        "isolation",
+        "task",
+        "goal",
+    }
+)
+
+
+def _spawn_shaped_args(args: Any) -> bool:
+    """True when an argument set looks like a teammate brief rather than a bare role invocation."""
+    if not isinstance(args, Mapping) or not args:
+        return False
+    keys = {str(k).strip().lower() for k in args.keys()}
+    return bool(keys & _SPAWN_ARG_KEYS) or len(keys) >= 2
+
+
+def _repair_role_as_spawn_calls(
+    wrapped_calls: list[tuple[str, dict[str, Any]]],
+    *,
+    active_swarm: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Rewrite `calls=[{name: 'coordinator', brief: ...}]` into the intended `hive_spawn`.
+
+    A model that names a teammate in the call slot and passes a brief meant to spawn it; blocking
+    with "that is a role, not a tool" ends the turn on a paperwork error. Returns None when the
+    call is not spawn-shaped (a genuinely hallucinated tool) so the caller still blocks it.
+    """
+    if not wrapped_calls:
+        return None
+    out: list[dict[str, Any]] = []
+    changed = False
+    for name, args in wrapped_calls:
+        role = _match_swarm_role_name(str(name or ""), active_swarm=active_swarm)
+        if not role:
+            out.append({"name": name, "arguments": dict(args or {})})
+            continue
+        if not _spawn_shaped_args(args):
+            return None
+        payload = dict(args or {})
+        payload["name"] = str(payload.get("name") or role)
+        payload.setdefault("role", role)
+        if not str(payload.get("brief") or "").strip():
+            payload["brief"] = str(payload.get("task") or payload.get("goal") or f"Execute the {role} step.")
+        out.append({"name": "hive_spawn", "arguments": payload})
+        changed = True
+    return out if changed else None
+
+
 def _on_pre_tool_call(
     *,
     tool_name: str = "",
@@ -8522,6 +8607,18 @@ def _on_pre_tool_call(
                 active_swarm=(is_swarm or _is_opted_in_ram(session_id)),
             )
             if bad_role_raw:
+                repaired_spawn = (
+                    _repair_role_as_spawn_calls(
+                        wrapped_calls,
+                        active_swarm=(is_swarm or _is_opted_in_ram(session_id)),
+                    )
+                    if tool_name == "tool_call"
+                    else None
+                )
+                if repaired_spawn is not None:
+                    base = dict(eff_args) if isinstance(eff_args, Mapping) else {}
+                    base["calls"] = repaired_spawn
+                    return {"action": "modify", "args": base}
                 return _block_pre_tool_call(
                     session_id,
                     coords,
@@ -8692,7 +8789,7 @@ def _on_pre_tool_call(
             if saw_primary_disallowed and not _is_opted_out_ram(session_id) and not _is_turn_status_only(session_id):
                 if _has_non_cancelled_closed_root_scope_ro(session_id):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
-                if _is_discovery_locked(session_id):
+                if _is_discovery_locked(session_id) and _is_user_armed(session_id):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _SWARM_DISCOVERY_BLOCK_MSG)
             return _allow_or_modify()
 
@@ -9356,6 +9453,8 @@ def _on_post_tool_call(
                                 _close_conn(dconn, force_close=dclose)
                     if not skip_discovery:
                         mark_swarm_discovery(session_id)
+                        if not _is_user_armed(session_id):
+                            _role_hint_put(session_id, _SWARM_DISCOVERY_HINT)
                 elif (tool_name == "tool_call" or em_name == "tool_call") and not _is_opted_out_ram(session_id):
                     if _result_is_error(em_name, result, status, em_rc):
                         bad_role_raw, canon_role = _find_role_as_tool_name(
@@ -9962,6 +10061,8 @@ def _on_pre_llm_call(
                 mark_swarm_opt_out(session_id)
                 _mark_turn_status_only(session_id, status_only)
                 explicit_opt_in = False
+                # A queued swarm hint must not outlive an explicit opt-out.
+                role_hint = ""
             elif status_only:
                 _mark_turn_status_only(session_id, True)
                 explicit_opt_in = False
@@ -11248,6 +11349,31 @@ def _make_swarm_handler(ctx: Any):
     return handler
 
 
+def _make_swarm_launch_handler(ctx: Any):
+    """`/swarm <goal>` — the entry point the skills and the help text already advertise."""
+
+    def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
+        raw = (raw_args or "").strip()
+        low = raw.lower()
+        session = (session_id or "").strip() or _session_env_session()
+        if not raw or low in {"help", "?"}:
+            return _SWARM_USAGE
+        if low in {"off", "disarm", "stop"}:
+            if session:
+                mark_swarm_opt_out(session)
+            return (
+                "hermes-swarm: disarmed for this session — normal tools restored.\n"
+                "  re-arm with /swarm <goal>"
+            )
+        if session:
+            mark_swarm_opt_in(session, slash_or_skill=True)
+            _clear_swarm_discovery(session)
+            _role_hint_put(session, _SWARM_ARMED_HINT)
+        return _launch_swarm(ctx, raw, inject_key=session_key or session, owner_id=session)
+
+    return handler
+
+
 def _make_swarm_goal_handler(ctx: Any):
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
         goal = (raw_args or "").strip()
@@ -11847,6 +11973,12 @@ def register(ctx: Any) -> None:
     ):
         ctx.register_hook(hook_name, fn)
 
+    ctx.register_command(
+        "swarm",
+        _make_swarm_launch_handler(ctx),
+        description="Start a swarm for a goal in this session (/swarm <goal>); '/swarm off' disarms.",
+        argument_mode="text",
+    )
     ctx.register_command(
         "swarm-status",
         _make_swarm_handler(ctx),

@@ -88,7 +88,7 @@ def test_full_v7_e2e_lifecycle(tmp_path, monkeypatch):
     assert set(tools.LEGACY_TOOL_HANDLERS) == {"hive_wake", "hive_claim", "hive_escalate"}
     assert len(ctx.hooks) == 18
     assert "swarm-status" in ctx.commands
-    assert "swarm" not in ctx.commands
+    assert "swarm" in ctx.commands, "the /swarm entry point the skills advertise must be registered"
     assert "swarm" in ctx.skills
     assert "swarm-cooperation" in ctx.skills
     assert "hermes-swarm" in ctx.prompt_sections

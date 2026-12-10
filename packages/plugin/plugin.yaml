@@ -35,6 +35,7 @@ provides_hooks:
   - pre_approval_request
   - post_approval_response
 provides_commands:
+  - swarm
   - swarm-status
   - swarm-goal
   - swarm-pause
