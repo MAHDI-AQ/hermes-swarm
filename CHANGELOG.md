@@ -3,6 +3,30 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
+## [Unreleased — 22.0.0] — Entry truth, advisory discovery, spawn repair & coordinator record rights
+
+Wave 1 of the v22 hardening pass against `docs/v22-defect-ledger.md` (defects A1–A3, B1–B2 of the
+2026-12-10 sprint report). Staged on `v22-hardening`; not installed.
+
+- **`/swarm <goal>` exists (`__init__.py`, `plugin.yaml`).** Registered the command the skills and
+  help text already advertised, routing through `_launch_swarm`; `/swarm off` disarms the session.
+  Previously the CLI refused `/swarm` before the model saw it while `_SKILL_SWARM_INVOKED_RE` matched
+  a trigger nothing delivered.
+- **Reading the `swarm` skill no longer arms a swarm (`__init__.py`).** Discovery is now advisory:
+  `_is_user_armed()` gates the Vision-Only Primary guard on an explicit user arm (slash command or
+  opt-in request) instead of on a successful `skill_view`. A discovery read queues a one-line
+  "loaded, not armed" hint; an explicit opt-out drops any queued hint. Behaviour change: a session
+  that only read the skill keeps its full toolset.
+- **Opt-in detection extended and announced (`__init__.py`).** `_OPT_IN_LAUNCH_RE` accepts
+  `<hermes> swarm edition|mode`; every arm now emits `_SWARM_ARMED_HINT` so a false positive is
+  visible and reversible with `/swarm off`.
+- **Single-teammate spawn is repaired, not refused (`__init__.py`).** `tool_call(calls=[{name:
+  'coordinator', brief: …}])` is rewritten into `hive_spawn` via `modify`; a bare role name with no
+  brief still blocks. The `tool_call` transport no longer dead-ends the turn on a paperwork error.
+- **Coordinator may write the swarm record (`policies.py`).** `_COORDINATOR_COORD_GLOBS` now includes
+  `Evidence/`, `Handoffs/`, `Authority/`, `Execution/`, `Plans/` and `claims/`, so the coordinator can
+  keep claim records, wave notes and evidence while project source stays read-only.
+
 ## [21.0.0] - 2026-12-09 — Worktree CWD-Safe Shell, Venv Read-Only QA, Auto-Handback, 3-Tier QA & Zero-Turn Integration
 
 - **CWD-Safe Worktree Shell & Project-Venv Read-Only QA (`__init__.py`, `policies.py`).** Allowed worktree-isolated writers running inside their own `worktree_path` (`eff_cwd`/`base_cwd` in `allowed_wt_dirs`) to execute empty-target commands (`pytest`, `python3 -c`, `node`, `git add`/`git commit` on `swarm/<scope>/<lane>`) without false `could not verify target path` blocks, while keeping `project_root` commits/writes, escapes, and Tier-3 `git push` strictly blocked/gated. Added `allow_venv_readonly_exec=True` on `verifier`/`critic`/`auditor` (`policies.py`) and stripped `.exe`/`.cmd`/`.bat` suffixes in `_entry_is_scratch_confined` so `.venv/Scripts/python.exe -m pytest -o cache_dir=<own_scratch>` is permitted while `pip install` and foreign `cache_dir` remain blocked.

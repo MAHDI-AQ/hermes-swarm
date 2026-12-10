@@ -11,6 +11,20 @@ from typing import Any
 
 _COORDINATOR_COORD_GLOBS: tuple[str, ...] = (
     "docs/**",
+    # Swarm record roots: the coordinator owns the audit trail even while lanes hold the code.
+    "Evidence/**",
+    "evidence/**",
+    "Handoffs/**",
+    "handoffs/**",
+    "Authority/**",
+    "authority/**",
+    "Execution/**",
+    "execution/**",
+    "Plans/**",
+    "plans/**",
+    "claims/**",
+    "Claims/**",
+    "notes/**",
     "*CONTRACT*.md",
     "*HANDOFF*.md",
     "*SPEC*.md",
