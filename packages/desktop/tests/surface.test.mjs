@@ -2114,6 +2114,9 @@ queryHandler = ({ queryKey }) => {
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-this-chat': true }, tab: { 'stored-this-chat': 'members' }, height: {}, scopeId: {}, openSteps: {} }
 const v17MatrixHtml = renderToStaticMarkup(h(surface, { ctx }))
 queryHandler = prevQh17
+const canonicalPluginYamlVer =
+  (readFileSync(join(HERE, '..', '..', 'plugin', 'plugin.yaml'), 'utf8').match(/^version:\s*["']?([^"'\r\n#]+)["']?/m) || [])[1]?.trim() ||
+  '23.0.0'
 check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, density toggle, per-pane modal keys, dynamic version)',
   v17MatrixHtml.includes('data-density-toggle="1"') &&
   v17MatrixHtml.includes('Core Pod') &&
@@ -2123,7 +2126,7 @@ check('v17 Adaptive Mission Control Grid (28 members -> Pods + 32px Matrix, dens
   source.includes('getMascotInspectorFor') &&
   source.includes('MASCOT_DWELL_MS') &&
   source.includes('resolvePluginVersion(') &&
-  source.includes("PLUGIN_VERSION_FALLBACK = '22.0.0'") &&
+  source.includes(`PLUGIN_VERSION_FALLBACK = '${canonicalPluginYamlVer}'`) &&
   !source.includes('21.0.0')
 )
 

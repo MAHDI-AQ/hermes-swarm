@@ -28,7 +28,7 @@ PLUGIN_NAME = "hermes-swarm"
 _PLUGIN_PKG_ROOT = Path(__file__).resolve().parent
 
 
-def _read_plugin_yaml_version(fallback: str = "22.0.0") -> str:
+def _read_plugin_yaml_version(fallback: str = "23.0.0") -> str:
     """Read canonical plugin version from plugin.yaml (cached at module import)."""
     manifest = _PLUGIN_PKG_ROOT / "plugin.yaml"
     try:
@@ -42,7 +42,7 @@ def _read_plugin_yaml_version(fallback: str = "22.0.0") -> str:
     return fallback
 
 
-VERSION = _read_plugin_yaml_version("22.0.0")
+VERSION = _read_plugin_yaml_version("23.0.0")
 
 TOOLSET_LEAF = getattr(_schemas, "TOOLSET_LEAF", "swarm-leaf")
 TOOLSET_COLLAB = getattr(_schemas, "TOOLSET_COLLAB", "swarm-collab")

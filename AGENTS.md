@@ -17,7 +17,7 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 
 | path | what |
 |---|---|
-| `packages/plugin/plugin.yaml` | Canonical plugin manifest (`version: "22.0.0"`), tools, hooks, commands, and `config_schema` |
+| `packages/plugin/plugin.yaml` | Canonical plugin manifest (`version: "23.0.0"`), tools, hooks, commands, and `config_schema` |
 | `packages/plugin/bus.py` | SQLite store (`swarm_bus.db`): scopes, members, steps, messages, notes, claims, verdicts, artifacts |
 | `packages/plugin/board_state.py` | Board API v3 state builder (`API_VERSION = 3`): workstreams, `runtime_liveness`/orphans, `needs_you`, `claim_history`, `verdicts` |
 | `packages/plugin/tools.py` | The 9 `hive_*` tool handlers; every handler returns a JSON string |
@@ -30,7 +30,7 @@ python scripts/uninstall.py [--dry-run]                    # Remove installed ha
 ## Invariants
 
 - **100% Plugin-Only**: Zero edits to `hermes-agent` core. A plugin loads once per session: code changes require a new chat, config changes require a gateway restart.
-- **Canonical Version Lockstep**: `packages/plugin/plugin.yaml` (`22.0.0`) is the single source of truth across `__init__.py`, `bus.py`, `skills/*/SKILL.md`, and `packages/desktop/.hermes-package.json`.
+- **Canonical Version Lockstep**: `packages/plugin/plugin.yaml` (`23.0.0`) is the single source of truth across `__init__.py`, `bus.py`, `skills/*/SKILL.md`, and `packages/desktop/.hermes-package.json`.
 - **Session & Scope Isolation**: Every row is addressed by `swarm_id` / `scope_id`; a session never leaks into another session's rows.
 - **Fail-Safe Handlers & Sandbox**: Tool handlers never raise (return `{"ok": false, "error": "…"}`). Hooks never raise and are no-ops without a swarm. The desktop plugin runs in-process via `ctx.rest` and `ctx.socket('/ws')`, never importing app internals.
 - **No Idle Polling / Append-Only Messages**: `/events` SSE and `/ws` wake via `EVENT_HUB` + `PRAGMA data_version` checks (zero 1s idle SQLite polling). Messages are append-only.
