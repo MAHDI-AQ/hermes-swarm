@@ -105,7 +105,7 @@ def test_v20_lockstep_18_settings_swarm_replay_and_playbooks(v20_env):
         parse_manifest_file = None
     if parse_manifest_file is not None:
         m = parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
-        assert len(m.config_schema) == 18
+        assert len(m.config_schema) == 19
         assert {"playbooks_opt_in", "enable_flamegraph_spans", "dynamic_topology_morph"} <= set(m.config_schema.keys())
 
     # 3. Isolated playbooks.db: sanitizer, quarantine -> promote -> select -> auto-demote, MEMORY.md untouched

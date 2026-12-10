@@ -122,13 +122,14 @@ def test_v80_policies_roles_aliases_write_policies_and_toolset_inheritance():
     br = policies.resolve_role_profile("briefer", strict=True)
     assert policies.resolve_effective_write_policy(br, allowed_paths=[]).can_write is False
     eff_br = policies.resolve_effective_write_policy(br, allowed_paths=["docs/brief.md"])
-    assert eff_br.can_write is True and eff_br.write_paths == ("docs/brief.md",)
+    assert eff_br.can_write is True and eff_br.write_paths[0] == "docs/brief.md"
+    assert "evidence/**" in eff_br.write_paths
     assert policies.resolve_effective_write_policy(br, allowed_paths=["docs/brief.md"], read_only=True).can_write is False
 
     # Documenter explicit allowed_paths overrides default_path_globs
     doc = policies.resolve_role_profile("documenter", strict=True)
     eff_doc = policies.resolve_effective_write_policy(doc, allowed_paths=["notes/canvas.json"])
-    assert eff_doc.write_paths == ("notes/canvas.json",)
+    assert eff_doc.write_paths[0] == "notes/canvas.json"
 
     # Coordinator defaults allow contract docs
     coord = policies.resolve_role_profile("coordinator", strict=True)

@@ -4257,15 +4257,51 @@ def _is_primary_disallowed_action(tool_name: str, args: Any) -> bool:
         return False
     if tool_name in _DISCOVERY_TOOL_NAMES or tool_name in ("skills_list", "memory"):
         return False
-    if tool_name in WRITE_TOOLS or tool_name in ("execute_code", "delegate_task"):
+    if tool_name in WRITE_TOOLS or tool_name == "delegate_task":
         return True
+    if tool_name == "execute_code":
+        # Measuring is not building: hashing, counting lines or checking a fence in a script is
+        # read-only work and must never be refused as "coding". Only a detected mutation counts.
+        is_mut, _targets, _unresolved = _inspect_execute_code_detail(_terminal_command(_args_dict(args)))
+        return bool(is_mut)
     if tool_name == "browser_exec" or tool_name.startswith("browser_"):
         return True
     if tool_name in _SHELL_TOOLS:
         u_args = _args_dict(args)
         cmd = _terminal_command(u_args)
+        if _is_measurement_shell(cmd):
+            return False
         return _is_mutating_terminal(u_args) or _is_primary_disallowed_shell(cmd, u_args)
     return False
+
+
+_MEASUREMENT_CMD_RE = re.compile(
+    r"^(?:\s*(?:sha256sum|sha1sum|md5sum|shasum|wc|stat|file|du|df|head|tail|cat|"
+    r"grep|egrep|rg|awk|sed\s+-n|sort|uniq|cut|tr|diff|cmp|basename|dirname|realpath|"
+    r"readlink|jq|ls|tree|find|whereis|which|whoami|date|git\s+(?:status|log|diff|show|"
+    r"rev-parse|ls-files|blame|describe)))\b"
+)
+
+
+def _is_measurement_shell(cmd: str) -> bool:
+    """True for read-only inspection commands a verifier or Primary must be able to run.
+
+    Deliberately narrow: only plain inspection utilities, and only when the command contains no
+    redirection, no in-place edit, and no command substitution.
+    """
+    text = str(cmd or "").strip()
+    if not text:
+        return False
+    # Redirection can write; command substitution can hide anything. Pipes and && are fine as long
+    # as every segment is itself an inspection command.
+    if any(tok in text for tok in (">", "$(", "`", " -delete", "-exec", " -i")):
+        return False
+    for part in re.split(r"\s*(?:&&|\|\||\||;|\n)\s*", text):
+        if not part.strip():
+            continue
+        if not _MEASUREMENT_CMD_RE.match(part):
+            return False
+    return True
 
 
 def _latest_owned_closed_root_scope_locked(conn: Any, session_id: str) -> bool:
@@ -8789,7 +8825,7 @@ def _on_pre_tool_call(
             if saw_primary_disallowed and not _is_opted_out_ram(session_id) and not _is_turn_status_only(session_id):
                 if _has_non_cancelled_closed_root_scope_ro(session_id):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_VISION_BLOCK_MSG)
-                if _is_discovery_locked(session_id) and _is_user_armed(session_id):
+                if _is_user_armed(session_id):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _SWARM_DISCOVERY_BLOCK_MSG)
             return _allow_or_modify()
 
@@ -9687,6 +9723,26 @@ def _on_pre_verify(
 ) -> dict[str, str] | None:
     """Require valid current-tree verification evidence and hive_submit on mutating turns."""
     if not session_id:
+        return None
+    # C4 wake hygiene: a lane that parks (the swarm protocol tells lanes to end a turn and wait) or
+    # reports a blocker is not "finishing". Never force it into a partial submit, and never nudge the
+    # same turn twice — one nudge is a reminder, the second is noise that trains lanes to ignore wakes.
+    if attempt >= 1:
+        return None
+    resp_low = str(final_response or "").lower()
+    if any(
+        tok in resp_low
+        for tok in (
+            "waiting",
+            "standing by",
+            "parked",
+            "blocked",
+            "awaiting",
+            "will continue",
+            "need a decision",
+            "escalat",
+        )
+    ):
         return None
     canon_hint = _tip_alias_get(session_id)
     if not changed_paths and not _turn_mut_has(session_id, canon_hint):
@@ -11076,8 +11132,10 @@ _ROOT_PROMPT_PREFIX = (
     "keep replies free of internal IDs/tags, and on completion inspect reported proof read-only or push any fixes "
     "back to `@coordinator` with `hive_post(to='coordinator', ...)` (which reopens `@coordinator` automatically).\n"
     "Never store swarm rules in global persistent memory or edit bundled swarm skills. "
-    "Authority order: Runtime Hooks > Live `hive_*` Tool Schemas & Loaded Swarm Skills > Active Config > Older Persistent Memory. "
-    "Treat live `hive_*` tool schemas and runtime hooks as authoritative over older persistent memory notes."
+    "Authority order: the user's newest instruction > executable truth in the repo/system > runtime hooks > "
+    "live `hive_*` tool schemas and loaded swarm skills > active config > older persistent memory. "
+    "If any sentence in this prompt, in memory, in a skill, or in a tool description contradicts what the user "
+    "just asked for, follow the user and say which instruction you overrode."
 )
 
 
@@ -11792,6 +11850,8 @@ def _apply_config(ctx: Any) -> None:
             _bus.set_retention_days(_cfg_get("retention_days", None))
         if hasattr(_bus, "set_member_cap"):
             _bus.set_member_cap(_cfg_get("swarm_max_members", getattr(_bus, "SWARM_MAX_MEMBERS", 16)))
+        if hasattr(_policies, "set_record_globs"):
+            _policies.set_record_globs(_cfg_get("record_globs", ""))
     except Exception as exc:
         logger.debug("hermes-swarm config apply partial: %s", exc)
 
