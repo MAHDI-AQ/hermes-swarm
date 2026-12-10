@@ -233,7 +233,7 @@ def _resolve_plugin_version() -> str:
                 return m.group(1).strip()
         except Exception:
             pass
-    return "22.0.0"
+    return "23.0.0"
 
 
 def _pid_is_alive(pid: int) -> bool:

@@ -44,7 +44,7 @@ EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
 
 
-def _read_manifest_version(fallback: str = "22.0.0") -> str:
+def _read_manifest_version(fallback: str = "23.0.0") -> str:
     try:
         raw = (Path(__file__).resolve().parent / "plugin.yaml").read_text(encoding="utf-8", errors="replace")
         m = re.search(r"^\s*version\s*:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?", raw, re.MULTILINE)
@@ -55,7 +55,7 @@ def _read_manifest_version(fallback: str = "22.0.0") -> str:
     return fallback
 
 
-version = VERSION = _read_manifest_version("22.0.0")
+version = VERSION = _read_manifest_version("23.0.0")
 BOOT_EPOCH_ID = uuid.uuid4().hex[:16]
 ensure_v7_columns, ensure_v10_columns, ensure_v11_columns, ensure_v12_schema, ensure_v18_schema, ensure_v19_schema, ensure_v20_schema, ensure_v8_schema, ensure_lineage_schema = (
     _schema.ensure_v7_columns, _schema.ensure_v10_columns, _schema.ensure_v11_columns,

@@ -3,7 +3,14 @@
 One entry per release. Each entry names every behaviour that changed, so a
 reader can tell a refactor from a semantic break.
 
-## [Unreleased — 22.0.0] — Entry truth, advisory discovery, spawn repair & coordinator record rights
+## [23.0.0] — Production hardening, uncapped scale, cold-session isolation & modularization
+
+- **Cold-session isolation & O(1) short-circuit (`runtime_state.py`, `intent_guard.py`, `hooks.py`):** Removed global blocks on `$HERMES_HOME`, `cache`, `cache/scratch`, and unrelated `plugin-data` roots; moved swarm scratch under `<bus_root>/sessions/<owner>/scratch/`; short-circuited non-swarm sessions in O(1) RAM; folded redundant middlewares into lifecycle hooks.
+- **Security & opt-in fixes (`hooks.py`, `intent_guard.py`, `policies.py`):** Fixed `B1-SEC` batched role-as-tool early-return bypass; fixed `A2-REG` plain-text opt-in arming (`_is_user_armed`); hardened `_is_measurement_shell` / `_inspect_execute_code_detail` (`E4/G1-BYP`); eliminated judge `record_globs` write leakage (`B3`); replaced `C4-REG` prose/retry bypass with SQLite state + per-`(turn, attempt)` nudges; unified Primary post-close unlock + `hive_scope(suspend | resume)`.
+- **Schema v8, DAG/claims/worktree hardening & uncapped scale (`store_schema.py`, `bus.py`, `loop_driver.py`, `tools.py`):** Bumped to `SCHEMA_VERSION = 8` (`claim_history`, `worktrees`, `boot_epoch_id`, `orphaned`, `wave_num`); fixed `C1`/`C2`/`C3`/`C5`/`B4`/`B5`/`D2`/`E1–E3` & `hive_artifact(name=...)`; wired `0 = unlimited` across worker/tree/depth/wake/bounce caps with cycle detection, FIFO queueing, AIMD `429` backoff, and progress-aware loop breaking; switched worktree handback to `git status`/`git diff` across all outcomes and preserved `.venv`/`node_modules` read-only junctions.
+- **Board API v3, Desktop Cockpit & Installer (`board_state.py`, `plugin_api.py`, `packages/desktop/src/*`, `scripts/install.py`, `scripts/uninstall.py`):** Replaced `?` `needs_you` heuristic with unresolved human `need_decision` queries; made `/events` SSE event-driven; modularized `plugin.js` via `build.mjs`; removed `/swarm stop` rewrite; fixed `stream.close()` & non-HTTP SSE fallback; uncapped `$liveStreams`; fixed `install.py` minimal `config.yaml` handling, `--verify`, all `skills/*` installs, and added `scripts/uninstall.py`.
+
+## [22.0.0] — Entry truth, advisory discovery, spawn repair & coordinator record rights
 
 Wave 1 of the v22 hardening pass against `docs/v22-defect-ledger.md` (defects A1–A3, B1–B2 of the
 2026-12-10 sprint report). Staged on `v22-hardening`; not installed.
