@@ -1,10 +1,16 @@
-"""Swarm bus SQLite schema (10 tables, 0 views, 0 counters) and zero-payload lineage router schema."""
+"""Swarm bus SQLite schema (v8: 19 tables, 0 views, 0 triggers) and zero-payload lineage router schema."""
 from __future__ import annotations
 
-import json, os, sqlite3, time
+import importlib.util
+import os
+import random
+import sqlite3
+import sys
+import time
+from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 LINEAGE_SCHEMA_VERSION = 1
 LINEAGE_TABLES = ("session_routes", "active_roots", "scope_routes")
 LINEAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -46,7 +52,11 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         state TEXT NOT NULL DEFAULT 'open', created_ts REAL NOT NULL,
         closed_ts REAL, closed_by TEXT, summary TEXT NOT NULL DEFAULT '',
         watchdog_state_json TEXT NOT NULL DEFAULT '{}', watchdog_muted INTEGER NOT NULL DEFAULT 0,
-        domain_profile TEXT NOT NULL DEFAULT 'auto'
+        domain_profile TEXT NOT NULL DEFAULT 'auto',
+        budget_json TEXT NOT NULL DEFAULT '{}',
+        domain_pack TEXT NOT NULL DEFAULT '',
+        oracle_manifest_json TEXT NOT NULL DEFAULT '{}',
+        paused_pods_json TEXT NOT NULL DEFAULT '[]'
     )""",
     "CREATE INDEX IF NOT EXISTS idx_scopes_root ON scopes(root_swarm_id, parent_scope_id)",
     "CREATE INDEX IF NOT EXISTS idx_scopes_owner ON scopes(owner_session, created_ts)",
@@ -59,7 +69,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         requires_verdict INTEGER NOT NULL DEFAULT 0, evidence_cmd TEXT NOT NULL DEFAULT '',
         git_base_sha TEXT NOT NULL DEFAULT '', child_session TEXT, subagent_id TEXT,
         lane_key TEXT, started_ts REAL, ended_ts REAL, escalation_json TEXT,
-        race_group TEXT NOT NULL DEFAULT ''
+        race_group TEXT NOT NULL DEFAULT '',
+        edges_json TEXT NOT NULL DEFAULT '[]',
+        subscribe_facts_json TEXT NOT NULL DEFAULT '[]',
+        author_model_family TEXT NOT NULL DEFAULT '',
+        orphaned INTEGER NOT NULL DEFAULT 0,
+        wave_num INTEGER NOT NULL DEFAULT 1
     )""",
     "CREATE INDEX IF NOT EXISTS idx_steps_scope ON steps(scope_id, status, step_id)",
     """CREATE TABLE IF NOT EXISTS roster (
@@ -77,6 +92,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         last_wake_seq INTEGER NOT NULL DEFAULT 0, root_parent_session_id TEXT NOT NULL DEFAULT '',
         pending_wake INTEGER NOT NULL DEFAULT 0, compaction_count INTEGER NOT NULL DEFAULT 0,
         owner_pid INTEGER NOT NULL DEFAULT 0,
+        boot_epoch_id TEXT NOT NULL DEFAULT '',
+        orphaned INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (scope_id, child_session)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_roster_child ON roster(child_session)",
@@ -95,6 +112,34 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(scope_id, id)",
     "CREATE TABLE IF NOT EXISTS cursors (scope_id TEXT NOT NULL, child_session TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '*', last_read INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope_id, child_session, channel))",
     "CREATE TABLE IF NOT EXISTS claims (scope_id TEXT NOT NULL, item TEXT NOT NULL, holder_session TEXT NOT NULL, lease_gen INTEGER NOT NULL DEFAULT 1, expires_ts REAL NOT NULL, heartbeat_ts REAL, ts REAL NOT NULL, PRIMARY KEY (scope_id, item))",
+    """CREATE TABLE IF NOT EXISTS claim_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_id TEXT NOT NULL,
+        item TEXT NOT NULL,
+        holder_session TEXT NOT NULL DEFAULT '',
+        holder_name TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        actor_session TEXT NOT NULL DEFAULT '',
+        lease_gen INTEGER NOT NULL DEFAULT 1,
+        ts REAL NOT NULL,
+        expires_ts REAL NOT NULL DEFAULT 0.0,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_claim_history_scope ON claim_history(scope_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_claim_history_item ON claim_history(scope_id, item, id DESC)",
+    """CREATE TABLE IF NOT EXISTS worktrees (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_id TEXT NOT NULL,
+        step_id INTEGER NOT NULL DEFAULT 0,
+        lane_key TEXT NOT NULL DEFAULT '',
+        wt_path TEXT NOT NULL DEFAULT '',
+        branch_name TEXT NOT NULL DEFAULT '',
+        base_sha TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_ts REAL NOT NULL,
+        cleaned_ts REAL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_worktrees_scope ON worktrees(scope_id, status, step_id)",
     """CREATE TABLE IF NOT EXISTS artifacts (
         id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
         step_id INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 1,
@@ -138,16 +183,16 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
 )
-SCHEMA_V7 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
+SCHEMA_V8 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
+SCHEMA_V7 = SCHEMA_V8
 V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "artifacts")
 V12_TABLES = ("facts", "artifact_annotations", "reviews")
 V18_TABLES = ("campaigns", "epochs", "backlog_items", "events")
 V19_TABLES = ("merge_queue", "pending_external_actions", "audit_chain")
-ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES
-_SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts")
-_LEGACY_TABLES = ("counters", "wakes", "acked", "events", "threads", "notes", "escalations", "slots", "swarms", "members")
-_STEP_STATUSES = frozenset({"pending", "active", "waiting", "done", "failed", "blocked", "skipped"})
-_ROSTER_STATES = frozenset({"spawning", "active", "waiting", "idle", "sleeping", "error", "retired"})
+V8_TABLES = ("claim_history", "worktrees")
+ALL_TABLES = V7_TABLES + V12_TABLES + V18_TABLES + V19_TABLES + V8_TABLES
+_SHARED_TABLES = ("steps", "roster", "messages", "cursors", "claims", "artifacts", "events")
+_LEGACY_TABLES = ("counters", "wakes", "acked", "threads", "notes", "escalations", "slots", "swarms", "members")
 _V71_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "roster": (
         ("goal", "TEXT NOT NULL DEFAULT ''"),
@@ -226,16 +271,54 @@ _V20_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("paused_pods_json", "TEXT NOT NULL DEFAULT '[]'"),
     ),
 }
-_DONE_WORDS = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
-_KEEP_KINDS = frozenset({"need_decision", "verdict", "steer"})
-_ART_MAP = {"context_pack": "context_pack", "plan": "context_pack", "hypothesis": "hypothesis",
-            "verdict": "verdict", "evidence": "evidence", "scope_digest": "scope_digest", "handoff": "scope_digest"}
+_V8_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "roster": (
+        ("boot_epoch_id", "TEXT DEFAULT ''"),
+        ("owner_pid", "INTEGER DEFAULT 0"),
+        ("orphaned", "INTEGER DEFAULT 0"),
+    ),
+    "steps": (
+        ("orphaned", "INTEGER DEFAULT 0"),
+        ("wave_num", "INTEGER DEFAULT 1"),
+    ),
+}
+
+
+def _strip_claim_trailing_wildcards(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    fwd = txt.replace("\\", "/")
+    is_unc = fwd.startswith("//")
+    while True:
+        if fwd in ("/", "/*", "/**"):
+            return "/"
+        if len(fwd) == 2 and fwd[1] == ":" and fwd[0].isalpha():
+            return fwd + "/"
+        if len(fwd) >= 3 and fwd[1] == ":" and fwd[0].isalpha() and fwd[2:] in ("/", "/*", "/**", "/*/"):
+            return fwd[:2] + "/"
+        if fwd in (".", "./", "./*", "./**", "*", "**"):
+            return "."
+        if fwd.endswith("/**"):
+            fwd = fwd[:-3] or "/"
+            continue
+        if fwd.endswith("/*"):
+            fwd = fwd[:-2] or "/"
+            continue
+        if len(fwd) > 1 and fwd.endswith("/"):
+            if not (is_unc and fwd.count("/") <= 3):
+                fwd = fwd.rstrip("/") or "/"
+                continue
+        break
+    return fwd
 
 
 def normalize_claim_item(item: str) -> str:
-    """Windows-normalize a claim path/item so separators and casing cannot alias."""
-    raw = str(item or "").strip()
-    return os.path.normcase(os.path.normpath(raw)) if raw else ""
+    """Canonicalize a claim path/glob so dir, dir/, dir/*, and dir/** produce identical keys."""
+    cleaned = _strip_claim_trailing_wildcards(item)
+    if not cleaned:
+        return ""
+    return os.path.normcase(os.path.normpath(cleaned))
 
 
 def _cols(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -253,199 +336,45 @@ def _begin_immediate(conn: sqlite3.Connection, attempts: int = 16) -> None:
     if conn.in_transaction:
         conn.commit()
     last: Exception | None = None
-    for i in range(attempts):
+    for i in range(max(1, int(attempts or 1))):
         try:
             conn.execute("BEGIN IMMEDIATE")
             return
         except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
                 raise
             last = exc
-            time.sleep(0.015 * (i + 1))
+            base = min(0.5, 0.01 * (2 ** min(i, 6)))
+            time.sleep(base * (0.75 + 0.5 * random.random()))
     raise last if last else sqlite3.OperationalError("BEGIN IMMEDIATE failed")
 
 
-def _fetch_all(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
-    cur = conn.execute(f'SELECT * FROM "{table}"')
-    cols = [d[0] for d in (cur.description or ())]
-    return [dict(zip(cols, r)) for r in cur.fetchall()]
+def _load_legacy_migrate() -> Any:
+    try:
+        from . import legacy_v6_migrate as _lm
+        return _lm
+    except ImportError:
+        existing = sys.modules.get("hermes_swarm_legacy_v6_migrate") or sys.modules.get("legacy_v6_migrate")
+        if existing is not None:
+            return existing
+        fp = Path(__file__).resolve().parent / "legacy_v6_migrate.py"
+        spec = importlib.util.spec_from_file_location("hermes_swarm_legacy_v6_migrate", fp)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["hermes_swarm_legacy_v6_migrate"] = mod
+        spec.loader.exec_module(mod)
+        return mod
 
 
-def _migrate_swarms_and_slots(conn: sqlite3.Connection, tables: set[str]) -> None:
-    notes_by: dict[str, dict[str, str]] = {}
-    handoffs: dict[str, str] = {}
-    if "notes" in tables:
-        for r in _fetch_all(conn, "notes"):
-            sid, key, val = str(r.get("swarm_id") or ""), str(r.get("key") or ""), str(r.get("value") or "")
-            if key == "handoff":
-                handoffs[sid] = val
-            else:
-                notes_by.setdefault(sid, {})[key] = val
-    threads_by: dict[str, list[dict[str, Any]]] = {}
-    if "threads" in tables:
-        for r in _fetch_all(conn, "threads"):
-            threads_by.setdefault(str(r.get("swarm_id") or ""), []).append(
-                {"id": r.get("thread_id") or "", "title": r.get("title") or "",
-                 "owner": r.get("owner") or "", "state": r.get("state") or ""}
-            )
-    for r in _fetch_all(conn, "swarms"):
-        sid = str(r["swarm_id"])
-        goal, acc, tmpl = str(r.get("goal") or ""), str(r.get("acceptance") or ""), str(r.get("template") or "")
-        vision = json.dumps({"goal": goal, "acceptance": acc}, ensure_ascii=False) if (goal or acc) else "{}"
-        plan: dict[str, Any] = {}
-        if tmpl and tmpl != "auto":
-            plan["template"] = tmpl
-        if threads_by.get(sid):
-            plan["threads"] = threads_by[sid]
-        if notes_by.get(sid):
-            plan["notes"] = notes_by[sid]
-        summary = str(r.get("summary") or "") or handoffs.get(sid) or (f"migrated {len(notes_by[sid])} v6 notes" if notes_by.get(sid) else "")
-        closed_ts = r.get("closed_ts")
-        conn.execute(
-            "INSERT OR IGNORE INTO scopes(scope_id, root_swarm_id, parent_scope_id, parent_step_id,"
-            " scope_path, depth, owner_session, tier, vision_anchor_json, plan_json, loop_spec_json,"
-            " max_members, state, created_ts, closed_ts, closed_by, summary)"
-            " VALUES(?, ?, ?, NULL, '/', 0, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?)",
-            (sid, str(r.get("root_swarm_id") or sid), (r.get("parent_swarm_id") or None),
-             str(r.get("owner_session") or r.get("parent_session") or ""), str(r.get("tier") or "B"),
-             vision, json.dumps(plan, ensure_ascii=False) if plan else "{}", int(r.get("max_members") or 0),
-             "closed" if closed_ts else "open", float(r.get("created_ts") or 0.0), closed_ts, r.get("closed_by"), summary),
-        )
-    if "slots" in tables:
-        for r in _fetch_all(conn, "slots"):
-            if r.get("slot_id") is None or not str(r["slot_id"]).isdigit():
-                continue
-            raw = str(r.get("status") or "pending").strip().lower()
-            status = "failed" if raw == "departed" else (raw if raw in _STEP_STATUSES else "pending")
-            dep = int(r.get("depends_on") or 0)
-            pkt = {"objective": str(r.get("goal") or ""), "brief": str(r.get("brief") or "")}
-            for k in ("outputs", "gate"):
-                if r.get(k):
-                    pkt[k] = str(r[k])
-            conn.execute(
-                "INSERT OR IGNORE INTO steps(step_id, scope_id, name, role_profile, kind, status, attempt,"
-                " max_attempts, depends_on_json, work_packet_json, requires_verdict, evidence_cmd, git_base_sha,"
-                " child_session, subagent_id, lane_key, started_ts, ended_ts, escalation_json)"
-                " VALUES(?, ?, ?, ?, ?, ?, ?, 2, ?, ?, 0, '', '', ?, NULL, ?, ?, ?, NULL)",
-                (int(r["slot_id"]), str(r["swarm_id"]), str(r.get("role") or ""),
-                 str(r.get("role_kind") or "").strip() or "coder", str(r.get("kind") or "lane"), status,
-                 max(1, int(r.get("attempt") or 1)), json.dumps([dep]) if dep > 0 else "[]",
-                 json.dumps(pkt, ensure_ascii=False), r.get("child_session"), r.get("lane_key"),
-                 r.get("started_ts") if r.get("started_ts") is not None else r.get("claimed_ts"), r.get("ended_ts")),
-            )
-    if "_v6_steps" in tables:
-        for r in _fetch_all(conn, "_v6_steps"):
-            raw = str(r.get("status") or "pending").strip().lower()
-            status = "pending" if raw == "ready" else ("failed" if raw == "departed" else (raw if raw in _STEP_STATUSES else "pending"))
-            conn.execute(
-                "INSERT OR IGNORE INTO steps(step_id, scope_id, name, role_profile, kind, status, attempt,"
-                " max_attempts, depends_on_json, work_packet_json, requires_verdict, evidence_cmd, git_base_sha,"
-                " child_session, subagent_id, lane_key, started_ts, ended_ts, escalation_json)"
-                " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (int(r["step_id"]), str(r.get("scope_id") or r.get("swarm_id") or ""), str(r.get("name") or ""),
-                 str(r.get("role_profile") or r.get("role") or "coder"), str(r.get("kind") or "lane"), status,
-                 max(1, int(r.get("attempt") or 1)), max(1, int(r.get("max_attempts") or 2)),
-                 str(r.get("depends_on_json") or "[]"), str(r.get("work_packet_json") or "{}"),
-                 int(r.get("requires_verdict") or 0), str(r.get("evidence_cmd") or ""), str(r.get("git_base_sha") or ""),
-                 r.get("child_session") or r.get("assigned_session") or None, r.get("subagent_id") or None,
-                 r.get("lane_key") or None, r.get("started_ts") or r.get("created_ts"), r.get("ended_ts"), r.get("escalation_json")),
-            )
-
-
-def _migrate_rest(conn: sqlite3.Connection, tables: set[str]) -> None:
-    if "_v6_roster" in tables or "members" in tables:
-        src_r = "_v6_roster" if "_v6_roster" in tables else "members"
-        for r in _fetch_all(conn, src_r):
-            sid = str(r.get("swarm_id") or r.get("scope_id") or "")
-            rs, st = str(r.get("state") or "").strip().lower(), str(r.get("status") or "").strip().lower()
-            state = rs if rs in _ROSTER_STATES else ("retired" if st == "departed" else ("idle" if st in _DONE_WORDS else "active"))
-            conn.execute(
-                "INSERT OR IGNORE INTO roster(scope_id, child_session, subagent_id, role_name, role_profile,"
-                " parent_session, model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts, stopped_ts)"
-                " VALUES(?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?, ?, ?, ?)",
-                (sid, str(r.get("child_session") or r.get("session_id") or ""),
-                 r.get("child_subagent") or r.get("subagent_id"), str(r.get("role_name") or r.get("role") or r.get("name") or ""),
-                 str(r.get("role_profile") or r.get("role_kind") or r.get("role") or "").strip() or "coder",
-                 str(r.get("parent_session") or ""), state, str(r.get("channels") or "*"),
-                 float(r.get("started_ts") or r.get("last_seen_ts") or 0.0), r.get("last_seen_ts"), r.get("stopped_ts") or r.get("retired_ts")),
-            )
-    acked_ts = {(str(a.get("swarm_id") or a.get("scope_id") or ""), str(a.get("child_session") or a.get("session_id") or ""), int(a["seq"])): float(a["ts"])
-                for a in (_fetch_all(conn, "acked") if "acked" in tables else ())}
-    if "_v6_messages" in tables:
-        for r in _fetch_all(conn, "_v6_messages"):
-            rk = str(r.get("kind") or "info").strip().lower()
-            kind = rk if rk in _KEEP_KINDS else "info"
-            subj, body = str(r.get("subject") or "").strip(), str(r.get("body") or "")
-            if subj and not body.startswith(f"[{subj}]"):
-                body = f"[{subj}] {body}" if body else f"[{subj}]"
-            sid, to_s, mid = str(r.get("swarm_id") or r.get("scope_id") or ""), r.get("to_child") or r.get("to_session"), int(r.get("id") or r.get("seq"))
-            conn.execute(
-                "INSERT OR IGNORE INTO messages(id, scope_id, sender_session, sender_name, kind, body,"
-                " to_session, channel, verdict_of_step, verdict_of_attempt, steer_delivered_ts, ts)"
-                " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-                (mid, sid, str(r.get("sender_session") or ""), str(r.get("sender") or r.get("sender_name") or ""), kind, body,
-                 to_s, str(r.get("channel") or "main") or "main", int(r.get("verdict_of") or r.get("verdict_of_step") or 0),
-                 acked_ts.get((sid, str(to_s or ""), mid), acked_ts.get(("", str(to_s or ""), mid))) if kind == "steer" else None,
-                 float(r.get("ts") or 0.0)),
-            )
-    if "_v6_cursors" in tables:
-        for r in _fetch_all(conn, "_v6_cursors"):
-            conn.execute("INSERT OR IGNORE INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, ?, ?)",
-                         (str(r.get("swarm_id") or r.get("scope_id") or ""), str(r.get("child_session") or ""), str(r.get("channel") or "*"), int(r.get("last_read") or 0)))
-    if "_v6_claims" in tables:
-        for r in sorted(_fetch_all(conn, "_v6_claims"), key=lambda x: float(x.get("ts") or x.get("claimed_ts") or 0.0)):
-            item = normalize_claim_item(str(r.get("item") or ""))
-            if item:
-                conn.execute(
-                    "INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts)"
-                    " VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id, item) DO UPDATE SET"
-                    " holder_session=excluded.holder_session, lease_gen=excluded.lease_gen,"
-                    " expires_ts=excluded.expires_ts, heartbeat_ts=excluded.heartbeat_ts, ts=excluded.ts WHERE excluded.ts >= claims.ts",
-                    (str(r.get("swarm_id") or r.get("scope_id") or ""), item, str(r.get("holder") or r.get("holder_session") or ""),
-                     max(1, int(r.get("lease_gen") or 1)),
-                     float(r.get("expires_ts") or (float(r.get("claimed_ts") or 0.0) + float(r.get("ttl_seconds") or 600))),
-                     r.get("heartbeat_ts"), float(r.get("ts") or r.get("claimed_ts") or 0.0)),
-                )
-    if "_v6_artifacts" in tables:
-        for r in _fetch_all(conn, "_v6_artifacts"):
-            ot = str(r.get("type") or "delta").strip().lower()
-            mt = _ART_MAP.get(ot, "delta")
-            raw_m = str(r.get("meta") or r.get("meta_json") or "").strip()
-            meta_obj: dict[str, Any] = {}
-            if raw_m:
-                try:
-                    p = json.loads(raw_m)
-                    meta_obj = p if isinstance(p, dict) else {"raw_meta": p}
-                except Exception:
-                    meta_obj = {"raw_meta": raw_m}
-            if mt != ot:
-                meta_obj.setdefault("v6_type", ot)
-            conn.execute(
-                "INSERT OR IGNORE INTO artifacts(id, scope_id, step_id, attempt, name, type, body,"
-                " meta_json, git_tree_sha, producer_session, created_ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
-                (int(r.get("id") or r.get("artifact_id")), str(r.get("swarm_id") or r.get("scope_id") or ""), int(r.get("step_id") or 0),
-                 max(1, int(r.get("attempt") or 1)), str(r.get("name") or r.get("path") or "artifact"), mt,
-                 str(r.get("body") or ""), json.dumps(meta_obj, ensure_ascii=False) if meta_obj else "{}",
-                 str(r.get("producer") or r.get("author_session") or r.get("producer_session") or ""), float(r.get("created_ts") or 0.0)),
-            )
-    if "escalations" in tables:
-        for r in _fetch_all(conn, "escalations"):
-            sid, step_id = str(r.get("swarm_id") or r.get("scope_id") or ""), int(r.get("step_id") or 0)
-            q, tried = str(r.get("question") or ""), str(r.get("tried") or "")
-            conn.execute(
-                "INSERT INTO messages(scope_id, sender_session, sender_name, kind, body, to_session, channel, ts)"
-                " VALUES(?, ?, ?, 'need_decision', ?, ?, 'main', ?)",
-                (sid, str(r.get("asked_by") or ""), str(r.get("asked_by") or ""),
-                 f"{q} (tried: {tried})" if tried else q, str(r.get("holder") or "") or None, float(r.get("created_ts") or 0.0)),
-            )
-            if step_id > 0:
-                esc_json = json.dumps({
-                    "state": str(r.get("state") or "open"), "holder": str(r.get("holder") or ""),
-                    "asked_by": str(r.get("asked_by") or ""), "question": q, "tried": tried,
-                    "answer": str(r.get("answer") or ""), "created_ts": r.get("created_ts"),
-                    "updated_ts": r.get("updated_ts"), "resolved_ts": r.get("resolved_ts"),
-                }, ensure_ascii=False)
-                conn.execute("UPDATE steps SET escalation_json=? WHERE scope_id=? AND step_id=?", (esc_json, sid, step_id))
+def _apply_additive_columns(conn: sqlite3.Connection, col_map: dict[str, tuple[tuple[str, str], ...]]) -> None:
+    for table, specs in col_map.items():
+        existing = _cols(conn, table)
+        if not existing:
+            continue
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
 
 def _backfill_board_seq(conn: sqlite3.Connection) -> None:
     if "messages" not in _objects(conn)["table"] or "board_seq" not in _cols(conn, "messages"):
@@ -749,24 +678,48 @@ def ensure_v19_schema(conn: sqlite3.Connection) -> None:
 
 def ensure_v20_schema(conn: sqlite3.Connection) -> None:
     """Idempotently ensure v20.0 additive columns (scopes.paused_pods_json)."""
-    for table, specs in _V20_COLUMNS.items():
-        existing = _cols(conn, table)
-        if not existing:
-            continue
-        for col, ddl in specs:
-            if col not in existing:
-                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+    _apply_additive_columns(conn, _V20_COLUMNS)
+
+
+def ensure_v8_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure v8 claim_history, worktrees, boot_epoch_id, orphaned, and wave_num columns."""
+    for stmt in (
+        """CREATE TABLE IF NOT EXISTS claim_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_id TEXT NOT NULL,
+            item TEXT NOT NULL,
+            holder_session TEXT NOT NULL DEFAULT '',
+            holder_name TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL,
+            actor_session TEXT NOT NULL DEFAULT '',
+            lease_gen INTEGER NOT NULL DEFAULT 1,
+            ts REAL NOT NULL,
+            expires_ts REAL NOT NULL DEFAULT 0.0,
+            meta_json TEXT NOT NULL DEFAULT '{}'
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_claim_history_scope ON claim_history(scope_id, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_claim_history_item ON claim_history(scope_id, item, id DESC)",
+        """CREATE TABLE IF NOT EXISTS worktrees (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_id TEXT NOT NULL,
+            step_id INTEGER NOT NULL DEFAULT 0,
+            lane_key TEXT NOT NULL DEFAULT '',
+            wt_path TEXT NOT NULL DEFAULT '',
+            branch_name TEXT NOT NULL DEFAULT '',
+            base_sha TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            created_ts REAL NOT NULL,
+            cleaned_ts REAL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_worktrees_scope ON worktrees(scope_id, status, step_id)",
+    ):
+        conn.execute(stmt)
+    _apply_additive_columns(conn, _V8_COLUMNS)
 
 
 def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     """Idempotently add v7.1/v7.2/v10.0 additive columns, indexes, and per-root board_seq backfill."""
-    for table, specs in _V71_COLUMNS.items():
-        existing = _cols(conn, table)
-        if not existing:
-            continue
-        for col, ddl in specs:
-            if col not in existing:
-                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}')
+    _apply_additive_columns(conn, _V71_COLUMNS)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_roster_tip ON roster(tip_session_id)")
     ensure_v10_columns(conn)
     _backfill_board_seq(conn)
@@ -775,50 +728,49 @@ def ensure_v7_columns(conn: sqlite3.Connection) -> None:
 _ensure_v7_columns = ensure_v7_columns
 
 
-def migrate_v6_to_v7(conn: sqlite3.Connection) -> bool:
-    """Idempotently initialize v7 schema or migrate a v6/hybrid DB in place under BEGIN IMMEDIATE."""
+def _ensure_all_v8(conn: sqlite3.Connection) -> None:
+    for stmt in SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+    ensure_v7_columns(conn)
+    ensure_v18_schema(conn)
+    ensure_v19_schema(conn)
+    ensure_v20_schema(conn)
+    ensure_v8_schema(conn)
+
+
+def ensure_schema(conn: sqlite3.Connection) -> bool:
+    """Idempotently initialize v8 schema or upgrade legacy v6/v7/hybrid DBs under BEGIN IMMEDIATE."""
     _begin_immediate(conn)
     try:
+        uv_row = conn.execute("PRAGMA user_version").fetchone()
+        user_ver = int(uv_row[0] if uv_row else 0)
         objs = _objects(conn)
         tables = objs["table"]
-        legacy_present = tables & set(_LEGACY_TABLES)
-        if not legacy_present and ("scopes" in tables or not tables):
-            for stmt in SCHEMA_STATEMENTS:
-                conn.execute(stmt)
-            ensure_v7_columns(conn)
-            ensure_v18_schema(conn)
-            ensure_v19_schema(conn)
-            ensure_v20_schema(conn)
+        legacy_present = bool(tables & set(_LEGACY_TABLES))
+        has_v6_shared = any(
+            tbl in tables and "scope_id" not in _cols(conn, tbl)
+            for tbl in _SHARED_TABLES
+        )
+        if (user_ver < 7 and (legacy_present or has_v6_shared)) or legacy_present or has_v6_shared:
+            legacy_mod = _load_legacy_migrate()
+            legacy_mod.migrate_legacy_v6(
+                conn,
+                ensure_base_schema_fn=_ensure_all_v8,
+                normalize_claim_fn=normalize_claim_item,
+                backfill_board_seq_fn=_backfill_board_seq,
+            )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
-            return False
-
-        for trig in ("trg_messages_trail", "trg_events_trail", *objs["trigger"]):
-            conn.execute(f'DROP TRIGGER IF EXISTS "{trig}"')
-        for view in ("trail", *objs["view"]):
-            conn.execute(f'DROP VIEW IF EXISTS "{view}"')
-        for tbl in _SHARED_TABLES:
-            if tbl in tables and f"_v6_{tbl}" not in tables and "scope_id" not in _cols(conn, tbl):
-                conn.execute(f'ALTER TABLE "{tbl}" RENAME TO "_v6_{tbl}"')
-        for stmt in SCHEMA_STATEMENTS:
-            conn.execute(stmt)
-        ensure_v7_columns(conn)
-        tables_now = _objects(conn)["table"]
-        if "swarms" in tables_now or "slots" in tables_now or "_v6_steps" in tables_now:
-            _migrate_swarms_and_slots(conn, tables_now)
-        _migrate_rest(conn, tables_now)
-        _backfill_board_seq(conn)
-        for tbl in _SHARED_TABLES:
-            conn.execute(f'DROP TABLE IF EXISTS "_v6_{tbl}"')
-        for tbl in _LEGACY_TABLES:
-            conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
-        ensure_v18_schema(conn)
-        ensure_v19_schema(conn)
-        ensure_v20_schema(conn)
+            return True
+        _ensure_all_v8(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
-        return True
+        return False
     except Exception:
         if conn.in_transaction:
             conn.rollback()
         raise
+
+
+migrate_v6_to_v7 = ensure_schema
+migrate_to_v8 = ensure_schema

@@ -82,19 +82,20 @@ def test_v20_lockstep_18_settings_swarm_replay_and_playbooks(v20_env):
 
     hh_dir, _ws, ctx = v20_env
 
-    # 1. Version lockstep 21.0.0
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    # 1. Version lockstep
+    ver = init._read_plugin_yaml_version()
+    assert init.VERSION == ver and bus.VERSION == ver
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "21.0.0"' in manifest_txt
-    assert 'version: "21.0.0"' in swarm_txt
-    assert 'version: "21.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
+    assert f'version: "{ver}"' in manifest_txt
+    assert f'version: "{ver}"' in swarm_txt
+    assert f'version: "{ver}"' in coop_txt
+    assert desktop_pkg["version"] == ver and f"PLUGIN_VERSION_FALLBACK = '{ver}'" in desktop_js
 
-    # 2. 18 config_schema fields + /swarm-replay + references/ade-mission-control.md
+    # 2. config_schema fields + /swarm-replay + references/ade-mission-control.md
     assert (PLUGIN_DIR / "skills" / "swarm" / "references" / "ade-mission-control.md").is_file()
     assert "swarm-replay" in ctx.commands
     if HERMES_AGENT_DIR is not None and str(HERMES_AGENT_DIR) not in sys.path:
@@ -105,7 +106,7 @@ def test_v20_lockstep_18_settings_swarm_replay_and_playbooks(v20_env):
         parse_manifest_file = None
     if parse_manifest_file is not None:
         m = parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
-        assert len(m.config_schema) == 19
+        assert set(m.config_schema.keys()) == set(init._RUNTIME_CONFIG_DEFAULTS.keys())
         assert {"playbooks_opt_in", "enable_flamegraph_spans", "dynamic_topology_morph"} <= set(m.config_schema.keys())
 
     # 3. Isolated playbooks.db: sanitizer, quarantine -> promote -> select -> auto-demote, MEMORY.md untouched
@@ -226,65 +227,10 @@ def test_v20_replay_fork_flamegraph_pod_steering_affinity_and_morph(v20_env):
 
 
 def test_v20_0_1_middleware_next_call_forwarding(v20_env):
-    """v20.0.1 regression: llm_execution & tool_execution middleware forward Hermes next_call() and return verbatim."""
+    """CS-2 regression: global llm_execution & tool_execution middlewares removed (folded into pre_api_request / pre_tool_call)."""
     _hh, _ws, ctx = v20_env
 
-    req = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
-    expected_llm = {"id": "resp_1", "choices": [{"message": {"content": "ok"}}]}
-    expected_tool = {"result": "tool_ok"}
-
-    llm_mw = ctx.middlewares["llm_execution"][0]
-    tool_mw = ctx.middlewares["tool_execution"][0]
-
-    # 1. Direct next_call= keyword convention (never returns None)
-    seen = {}
-
-    def _next_llm():
-        seen["llm_called"] = True
-        return expected_llm
-
-    def _next_tool():
-        seen["tool_called"] = True
-        return expected_tool
-
-    assert llm_mw(session_id="sess_v20_pri", request=req, next_call=_next_llm) is expected_llm
-    assert tool_mw(session_id="sess_v20_pri", tool_name="read_file", args={"path": "a.py"}, next_call=_next_tool) is expected_tool
-    assert seen == {"llm_called": True, "tool_called": True}
-
-    # 2. Real hermes_cli.middleware integration when importable
-    if HERMES_AGENT_DIR is not None and str(HERMES_AGENT_DIR) not in sys.path:
-        sys.path.insert(0, str(HERMES_AGENT_DIR))
-    try:
-        from hermes_cli import middleware as h_mw
-        from hermes_cli import plugins as h_plugins
-    except ImportError:
-        h_mw = None
-        h_plugins = None
-
-    if h_mw is not None and h_plugins is not None:
-        mgr = h_plugins._delivery_manager()
-        old_mw = {k: list(v) for k, v in mgr._middleware.items()}
-        try:
-            mgr._middleware[h_mw.LLM_EXECUTION_MIDDLEWARE] = [llm_mw]
-            mgr._middleware[h_mw.TOOL_EXECUTION_MIDDLEWARE] = [tool_mw]
-            got_req = {}
-
-            def _term_llm(r):
-                got_req["req"] = r
-                return expected_llm
-
-            def _term_tool(a):
-                got_req["args"] = a
-                return expected_tool
-
-            out_llm = h_mw.run_llm_execution_middleware(
-                request=req, next_call=_term_llm, session_id="sess_v20_pri",
-            )
-            out_tool = h_mw.run_tool_execution_middleware(
-                tool_name="read_file", args={"path": "a.py"}, next_call=_term_tool, session_id="sess_v20_pri",
-            )
-            assert got_req["req"] == req and out_llm is expected_llm
-            assert got_req["args"] == {"path": "a.py"} and out_tool is expected_tool
-        finally:
-            mgr._middleware.clear()
-            mgr._middleware.update(old_mw)
+    assert ctx.middlewares.get("llm_execution", []) == []
+    assert ctx.middlewares.get("tool_execution", []) == []
+    assert ctx.hooks["pre_api_request"][0](session_id="sess_v20_pri_cold", request={"model": "test-model"}) is None
+    assert ctx.hooks["pre_tool_call"][0](session_id="sess_v20_pri_cold", tool_name="read_file", args={"path": "a.py"}) is None

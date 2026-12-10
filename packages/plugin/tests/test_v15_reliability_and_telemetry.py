@@ -39,7 +39,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from _kit import find_hermes_agent_dir, load
+from _kit import canonical_version, find_hermes_agent_dir, load
 
 init = load("__init__")
 bus = load("bus")
@@ -797,7 +797,8 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
     monkeypatch.delenv("HERMES_SWARM_DB_PATH", raising=False)
     monkeypatch.chdir(tmp_path)
 
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    ver = canonical_version()
+    assert init.VERSION == ver and bus.VERSION == ver
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
@@ -805,16 +806,16 @@ def test_v15_lockstep_live_skill_registration_and_zero_leak_hygiene(tmp_path, mo
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
     changelog_txt = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert 'version: "21.0.0"' in manifest_txt
-    assert 'version: "21.0.0"' in swarm_txt
-    assert 'version: "21.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
+    assert f'version: "{ver}"' in manifest_txt
+    assert f'version: "{ver}"' in swarm_txt
+    assert f'version: "{ver}"' in coop_txt
+    assert desktop_pkg["version"] == ver and f"PLUGIN_VERSION_FALLBACK = '{ver}'" in desktop_js
     assert "## [15.0.0]" in changelog_txt
 
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "21.0.0" and len(s_desc) == 58
-    assert c_fm.get("version") == "21.0.0" and len(c_desc) == 57
+    assert s_fm.get("version") == ver and len(s_desc) == 58
+    assert c_fm.get("version") == ver and len(c_desc) == 57
 
     ha_str = str(HERMES_AGENT_DIR) if HERMES_AGENT_DIR is not None else ""
     added = bool(ha_str and ha_str not in sys.path)

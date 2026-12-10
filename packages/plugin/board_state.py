@@ -12,6 +12,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import OrderedDict
 import hashlib
+import importlib
 import importlib.util
 import inspect
 import json
@@ -36,9 +37,10 @@ API_VERSION = 3
 FEED_LIMIT = 600
 BOARD_PAGE_LIMIT = 100
 STALL_AFTER_SECONDS = 120
+STALL_LONG_TOOL_SECONDS = 300
+_LONG_RUNNING_TOOLS = frozenset({"terminal", "browser_exec", "execute_code"})
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 _MODULE_DIR = Path(__file__).resolve().parent
 _SIBLING_TARGETS = {
@@ -51,8 +53,60 @@ _PLUGIN_MOD_CACHE_KEY: tuple[int, str, float] = (-1, "", 0.0)
 _PLUGIN_MOD_CACHE_KEYS: list[str] = []
 
 
+def _path_utils_module() -> Any:
+    """Resolve sibling ``path_utils.py`` if present, else ``None``."""
+    cached = _SIBLING_CACHE.get("path_utils.py")
+    if cached is not None:
+        return cached
+    pkg = __package__ or ""
+    if pkg:
+        mod = sys.modules.get(f"{pkg}.path_utils")
+        if mod is not None:
+            _SIBLING_CACHE["path_utils.py"] = mod
+            return mod
+    for key in ("path_utils", "packages.plugin.path_utils", "hermes_swarm_path_utils"):
+        mod = sys.modules.get(key)
+        if mod is not None:
+            _SIBLING_CACHE["path_utils.py"] = mod
+            return mod
+    fp = (_MODULE_DIR / "path_utils.py").resolve()
+    if not fp.is_file():
+        return None
+    if pkg:
+        try:
+            mod = importlib.import_module(".path_utils", package=pkg)
+            _SIBLING_CACHE["path_utils.py"] = mod
+            return mod
+        except Exception:
+            pass
+    try:
+        spec = importlib.util.spec_from_file_location("hermes_swarm_path_utils", fp)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["hermes_swarm_path_utils"] = mod
+            spec.loader.exec_module(mod)
+            _SIBLING_CACHE["path_utils.py"] = mod
+            return mod
+    except Exception:
+        return None
+    return None
+
+
 def _load_sibling_module(filename: str, fallback_key: str) -> Any:
     """Return the single process-wide instance of a sibling module next to this file (O(1) hot path)."""
+    pu = _path_utils_module()
+    pu_fn = getattr(pu, "load_sibling_module", None) if pu is not None else None
+    if callable(pu_fn):
+        try:
+            return pu_fn(filename, fallback_key, package=__package__, module_dir=_MODULE_DIR)
+        except TypeError:
+            try:
+                return pu_fn(filename, fallback_key)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     cached = sys.modules.get(fallback_key)
     if cached is not None:
         return cached
@@ -139,6 +193,13 @@ def _json_load(raw: Any, default: Any) -> Any:
 
 
 def _hermes_home() -> Path:
+    pu = _path_utils_module()
+    pu_fn = getattr(pu, "hermes_home", None) if pu is not None else None
+    if callable(pu_fn):
+        try:
+            return Path(pu_fn())
+        except Exception:
+            pass
     env = os.environ.get("HERMES_HOME", "").strip()
     if env:
         return Path(env)
@@ -153,6 +214,107 @@ def _hermes_home() -> Path:
 
 def _state_db_path() -> Path:
     return _hermes_home() / "state.db"
+
+
+_VERSION_LINE_RE = re.compile(r"^version:\s*[\"']?([^\"'\r\n#]+)", re.MULTILINE)
+
+
+def _resolve_plugin_version() -> str:
+    """Resolve canonical plugin version from loaded plugin, ``plugin.yaml``, or fallback."""
+    for mod in _plugin_modules():
+        ver = getattr(mod, "VERSION", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    yaml_path = _MODULE_DIR / "plugin.yaml"
+    if yaml_path.is_file():
+        try:
+            m = _VERSION_LINE_RE.search(yaml_path.read_text(encoding="utf-8", errors="replace"))
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        except Exception:
+            pass
+    return "22.0.0"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _runtime_liveness_snapshot() -> dict[str, Any]:
+    """Return live runner/session snapshot from ``loop_driver.py`` if loaded in this process."""
+    for key in ("loop_driver", "packages.plugin.loop_driver", "hermes_swarm_loop_driver", "hermes_swarm_loop_driver_for_api"):
+        mod = sys.modules.get(key)
+        if mod is not None:
+            fn = getattr(mod, "get_runtime_liveness_snapshot", None)
+            if callable(fn):
+                try:
+                    snap = fn()
+                    if isinstance(snap, dict):
+                        return snap
+                except Exception:
+                    pass
+    return {}
+
+
+def _stall_threshold_for_member(
+    mem_live_act: dict[str, Any] | None,
+    mem_live_stream: dict[str, Any] | None,
+) -> float:
+    """Sync stall threshold with ``watchdog.py`` long-tool/thinking heartbeats."""
+    default_s = float(STALL_AFTER_SECONDS)
+    long_s = float(STALL_LONG_TOOL_SECONDS)
+    long_tools = _LONG_RUNNING_TOOLS
+    for key in ("watchdog", "packages.plugin.watchdog", "hermes_swarm_watchdog"):
+        wd = sys.modules.get(key)
+        if wd is not None:
+            try:
+                default_s = float(getattr(wd, "HEARTBEAT_DEFAULT_S", default_s) or default_s)
+                long_s = float(getattr(wd, "HEARTBEAT_LONG_TOOL_S", long_s) or long_s)
+                lt = getattr(wd, "_LONG_RUNNING_TOOLS", None)
+                if isinstance(lt, (set, frozenset, tuple, list)) and lt:
+                    long_tools = frozenset(str(x).lower() for x in lt)
+                break
+            except Exception:
+                pass
+    tool_act = str((mem_live_act or {}).get("tool") or "").strip().lower()
+    tool_stream = str((mem_live_stream or {}).get("active_tool_name") or "").strip().lower()
+    stream_phase = str((mem_live_stream or {}).get("phase") or "").strip().lower()
+    stream_unsettled = bool(mem_live_stream is not None and stream_phase not in ("", "settled", "idle"))
+    if tool_act in long_tools or tool_stream in long_tools:
+        return long_s
+    if stream_unsettled and stream_phase in ("tool_running", "thinking"):
+        return long_s
+    if mem_live_act and str(mem_live_act.get("kind") or "").lower() in ("thinking", "running", "terminal", "browser_exec", "execute_code"):
+        return long_s
+    return default_s
 
 
 def _plugin_modules() -> list[Any]:
@@ -198,7 +360,9 @@ def _plugin_modules() -> list[Any]:
 _DEFAULT_UI_PREFS: dict[str, Any] = {
     "mascot_motion": "smooth",
     "default_members_density": "auto",
-    "collapse_completed_threshold": 8,
+    "collapse_completed_threshold": 12,
+    "default_topology": "auto",
+    "qa_gate_mode": "strict",
     "notify_on_complete": True,
 }
 _UI_PREFS_CACHE_LOCK = threading.RLock()
@@ -216,11 +380,17 @@ def _sanitize_ui_prefs(raw: Any) -> dict[str, Any]:
     density = str(raw.get("default_members_density") or "").strip().lower()
     if density in ("auto", "cards", "matrix"):
         out["default_members_density"] = density
+    topo = str(raw.get("default_topology") or "").strip().lower()
+    if topo in ("auto", "hub_spoke", "workstream_pods", "pipeline", "adversarial", "research_council"):
+        out["default_topology"] = topo
+    qa_mode = str(raw.get("qa_gate_mode") or "").strip().lower()
+    if qa_mode in ("strict", "adaptive", "advisory"):
+        out["qa_gate_mode"] = qa_mode
     raw_thresh = raw.get("collapse_completed_threshold")
     if raw_thresh is not None and raw_thresh != "":
         try:
             t_val = int(raw_thresh)
-            out["collapse_completed_threshold"] = max(1, min(128, t_val))
+            out["collapse_completed_threshold"] = max(0, min(128, t_val))
         except (TypeError, ValueError):
             pass
     if "notify_on_complete" in raw and raw.get("notify_on_complete") is not None:
@@ -235,6 +405,14 @@ def _sanitize_ui_prefs(raw: Any) -> dict[str, Any]:
 def _resolve_ui_prefs() -> dict[str, Any]:
     """Read ``ui_prefs`` from loaded plugin context/config or ``config.yaml`` with safe defaults."""
     merged: dict[str, Any] = {}
+    _pref_keys = (
+        "mascot_motion",
+        "default_members_density",
+        "collapse_completed_threshold",
+        "default_topology",
+        "qa_gate_mode",
+        "notify_on_complete",
+    )
     for mod in _plugin_modules():
         fn = getattr(mod, "get_ui_prefs", None)
         if callable(fn):
@@ -253,7 +431,7 @@ def _resolve_ui_prefs() -> dict[str, Any]:
                     merged.update(sub)
             except Exception:
                 pass
-            for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold", "notify_on_complete"):
+            for k in _pref_keys:
                 try:
                     v = get_cfg(k, None)
                     if v is not None:
@@ -286,7 +464,7 @@ def _resolve_ui_prefs() -> dict[str, Any]:
                                 if isinstance(sw_sec, dict):
                                     if isinstance(sw_sec.get("ui_prefs"), dict):
                                         parsed_cfg.update(sw_sec["ui_prefs"])
-                                    for k in ("mascot_motion", "default_members_density", "collapse_completed_threshold", "notify_on_complete"):
+                                    for k in _pref_keys:
                                         if k in sw_sec and sw_sec[k] is not None:
                                             parsed_cfg[k] = sw_sec[k]
                         except Exception:
@@ -733,12 +911,9 @@ def _build_campaign_summary(
 
 
 def _load_sibling_mod(name: str) -> Any:
-    for mod_name in (name, f"packages.plugin.{name}"):
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            return mod
+    stem = Path(name).stem
     try:
-        return __import__(name)
+        return _load_sibling_module(f"{stem}.py", f"hermes_swarm_{stem}_for_api")
     except Exception:
         return None
 
@@ -957,8 +1132,7 @@ def _build_v20_metadata(
     pb_mod = _load_sibling_mod("playbooks")
     if pb_mod is not None and hasattr(pb_mod, "playbook_stats"):
         try:
-            hermes_home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-            pb_path = hermes_home / "plugin-data" / "swarm-bus" / "playbooks.db"
+            pb_path = _hermes_home() / "plugin-data" / "swarm-bus" / "playbooks.db"
             if pb_path.is_file():
                 st = pb_mod.playbook_stats(pb_path)
                 if isinstance(st, dict):
@@ -1648,19 +1822,6 @@ def _board_seq_map_for_root(conn: Any, all_scope_ids: list[str], msg_cols: set[s
 def _slice_hash(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
-
-
-def _ends_with_question(text: str) -> bool:
-    """True iff text ends with '?' outside fenced/inline code blocks and blockquotes."""
-    if not text:
-        return False
-    stripped = _FENCED_CODE_RE.sub("", str(text))
-    kept_lines = [
-        line for line in stripped.splitlines()
-        if not line.lstrip().startswith(">")
-    ]
-    cleaned = _INLINE_CODE_RE.sub("", "\n".join(kept_lines)).strip()
-    return cleaned.endswith("?")
 
 
 def _gate_label(requires_verdict: Any, evidence_cmd: Any) -> str:
@@ -2674,153 +2835,180 @@ def _session_models_and_activity_from_state_db(
     return models_out, ts_out
 
 
-_WS_VERIF_RE = re.compile(r"\b(verify|verifier|verif|audit|auditor|review|reviewer|test|tests|testing|smoke|qa|e2e|conformance|breaker|fuzzer|red-?team|security|critic|a11y)\b", re.IGNORECASE)
-_WS_DOCS_RE = re.compile(r"\b(readme|doc|docs|documenter|changelog|guide|documentation|knowledge|notes|scribe|librarian|writing|writer|secretary|minutes|editor|copywriter)\b", re.IGNORECASE)
-_WS_RESEARCH_RE = re.compile(r"\b(brief|briefer|architect|architecture|strateg|plan|planning|planner|scout|research|researcher|explor|analy|analysis|analyst|roadmap|spec|specs|synth|synthesizer)\b", re.IGNORECASE)
-_WS_UI_RE = re.compile(r"\b(render|renderer|canvas|visual|visuals|ui|ux|hud|css|html|frontend|desktop|view|component|designer|design|layout|theme|graphic|media)\b", re.IGNORECASE)
-_WS_INTEGRATION_RE = re.compile(r"\b(wiring|glue|api|hook|hooks|integration|integrat|network|bridge|cli|command|commands|terminal|shell|ops|operations|devops|deploy|ci|cd|mcp|plugin|route|router|ws|websocket|refinery|release|audio|chore|hygiene|cleanup|steward|janitor|perf|debug|debugger)\b", re.IGNORECASE)
-_WS_CORE_RE = re.compile(r"\b(sim|physics|engine|core|logic|storage|store|db|sqlite|schema|model|state|backend|domain|service|worker|bus|policy|policies)\b", re.IGNORECASE)
+_ROLE_TO_WORKSTREAM: dict[str, str] = {
+    "verifier": "verification",
+    "auditor": "verification",
+    "breaker": "verification",
+    "security": "verification",
+    "critic": "verification",
+    "documenter": "docs",
+    "librarian": "docs",
+    "secretary": "docs",
+    "editor": "docs",
+    "designer": "ui",
+    "briefer": "research",
+    "architect": "research",
+    "strategist": "research",
+    "researcher": "research",
+    "planner": "research",
+    "analyst": "research",
+    "synthesizer": "research",
+    "refinery": "integration",
+    "chore": "integration",
+    "devops": "integration",
+    "perf": "integration",
+}
 
-_CANONICAL_WORKSTREAMS: dict[str, tuple[str, str]] = {
-    "research": ("research", "Research & Planning"),
-    "spec": ("research", "Research & Planning"),
-    "specs": ("research", "Research & Planning"),
-    "discovery": ("research", "Research & Planning"),
-    "exploration": ("research", "Research & Planning"),
-    "scout": ("research", "Research & Planning"),
-    "planning": ("research", "Research & Planning"),
-    "planner": ("research", "Research & Planning"),
-    "strategy": ("research", "Research & Planning"),
-    "strategist": ("research", "Research & Planning"),
-    "roadmap": ("research", "Research & Planning"),
-    "analysis": ("research", "Research & Planning"),
-    "analyst": ("research", "Research & Planning"),
-    "analytics": ("research", "Research & Planning"),
-    "data": ("research", "Research & Planning"),
-    "metrics": ("research", "Research & Planning"),
-    "synthesizer": ("research", "Research & Planning"),
-    "architecture": ("research", "Research & Planning"),
-    "briefing": ("research", "Research & Planning"),
-    "research & planning": ("research", "Research & Planning"),
-    "core": ("core", "Core & Logic"),
-    "logic": ("core", "Core & Logic"),
-    "engine": ("core", "Core & Logic"),
-    "storage": ("core", "Core & Logic"),
-    "backend": ("core", "Core & Logic"),
-    "debugger": ("core", "Core & Logic"),
-    "core & logic": ("core", "Core & Logic"),
-    "ui": ("ui", "UI & Design"),
-    "design": ("ui", "UI & Design"),
-    "ux": ("ui", "UI & Design"),
-    "frontend": ("ui", "UI & Design"),
-    "rendering": ("ui", "UI & Design"),
-    "visual": ("ui", "UI & Design"),
-    "visuals": ("ui", "UI & Design"),
-    "media": ("ui", "UI & Design"),
-    "graphics": ("ui", "UI & Design"),
-    "layout": ("ui", "UI & Design"),
-    "theme": ("ui", "UI & Design"),
-    "creative": ("ui", "UI & Design"),
-    "ui & design": ("ui", "UI & Design"),
-    "docs": ("docs", "Docs & Knowledge"),
-    "documentation": ("docs", "Docs & Knowledge"),
-    "knowledge": ("docs", "Docs & Knowledge"),
-    "writing": ("docs", "Docs & Knowledge"),
-    "writer": ("docs", "Docs & Knowledge"),
-    "editor": ("docs", "Docs & Knowledge"),
-    "content": ("docs", "Docs & Knowledge"),
-    "copy": ("docs", "Docs & Knowledge"),
-    "secretary": ("docs", "Docs & Knowledge"),
-    "scribe": ("docs", "Docs & Knowledge"),
-    "minutes": ("docs", "Docs & Knowledge"),
-    "notes": ("docs", "Docs & Knowledge"),
-    "report": ("docs", "Docs & Knowledge"),
-    "docs & knowledge": ("docs", "Docs & Knowledge"),
-    "verification": ("verification", "Verification & QA"),
-    "qa": ("verification", "Verification & QA"),
-    "test": ("verification", "Verification & QA"),
-    "tests": ("verification", "Verification & QA"),
-    "testing": ("verification", "Verification & QA"),
-    "audit": ("verification", "Verification & QA"),
-    "review": ("verification", "Verification & QA"),
-    "verifier": ("verification", "Verification & QA"),
-    "critic": ("verification", "Verification & QA"),
-    "security": ("verification", "Verification & QA"),
-    "breaker": ("verification", "Verification & QA"),
-    "fuzzer": ("verification", "Verification & QA"),
-    "red-team": ("verification", "Verification & QA"),
-    "redteam": ("verification", "Verification & QA"),
-    "adversarial": ("verification", "Verification & QA"),
-    "e2e": ("verification", "Verification & QA"),
-    "smoke": ("verification", "Verification & QA"),
-    "conformance": ("verification", "Verification & QA"),
-    "verification & qa": ("verification", "Verification & QA"),
-    "integration": ("integration", "Integration & Ops"),
-    "ops": ("integration", "Integration & Ops"),
-    "operations": ("integration", "Integration & Ops"),
-    "devops": ("integration", "Integration & Ops"),
-    "perf": ("integration", "Integration & Ops"),
-    "chore": ("integration", "Integration & Ops"),
-    "chores": ("integration", "Integration & Ops"),
-    "cleanup": ("integration", "Integration & Ops"),
-    "hygiene": ("integration", "Integration & Ops"),
-    "maintenance": ("integration", "Integration & Ops"),
-    "steward": ("integration", "Integration & Ops"),
-    "janitor": ("integration", "Integration & Ops"),
-    "cli": ("integration", "Integration & Ops"),
-    "api": ("integration", "Integration & Ops"),
-    "delivery": ("integration", "Integration & Ops"),
-    "deploy": ("integration", "Integration & Ops"),
-    "release": ("integration", "Integration & Ops"),
-    "integration & ops": ("integration", "Integration & Ops"),
-    "general": ("general", "General"),
+_DEFAULT_WORKSTREAM_TITLES: dict[str, str] = {
+    "research": "Research & Planning",
+    "core": "Core & Logic",
+    "ui": "UI & Design",
+    "docs": "Docs & Knowledge",
+    "verification": "Verification & QA",
+    "integration": "Integration & Ops",
+    "general": "General",
+}
+
+_WORKSTREAM_TAG_ALIASES: dict[str, str] = {
+    "research": "research",
+    "planning": "research",
+    "spec": "research",
+    "specs": "research",
+    "discovery": "research",
+    "architecture": "research",
+    "analysis": "research",
+    "core": "core",
+    "logic": "core",
+    "engine": "core",
+    "storage": "core",
+    "backend": "core",
+    "ui": "ui",
+    "design": "ui",
+    "ux": "ui",
+    "frontend": "ui",
+    "visual": "ui",
+    "visuals": "ui",
+    "docs": "docs",
+    "documentation": "docs",
+    "knowledge": "docs",
+    "writing": "docs",
+    "verification": "verification",
+    "qa": "verification",
+    "test": "verification",
+    "tests": "verification",
+    "audit": "verification",
+    "review": "verification",
+    "integration": "integration",
+    "ops": "integration",
+    "devops": "integration",
+    "chore": "integration",
+    "cli": "integration",
+    "api": "integration",
+    "general": "general",
+}
+
+_NAME_TOKEN_WORKSTREAM: dict[str, str] = {
+    "sim": "core",
+    "physics": "core",
+    "engine": "core",
+    "core": "core",
+    "logic": "core",
+    "storage": "core",
+    "store": "core",
+    "db": "core",
+    "sqlite": "core",
+    "schema": "core",
+    "backend": "core",
+    "render": "ui",
+    "renderer": "ui",
+    "canvas": "ui",
+    "ui": "ui",
+    "ux": "ui",
+    "frontend": "ui",
+    "visual": "ui",
+    "visuals": "ui",
+    "layout": "ui",
+    "theme": "ui",
+    "wiring": "integration",
+    "glue": "integration",
+    "audio": "integration",
+    "cli": "integration",
+    "api": "integration",
+    "hook": "integration",
+    "hooks": "integration",
+    "bridge": "integration",
+    "ops": "integration",
+    "deploy": "integration",
+    "ci": "integration",
+    "doc": "docs",
+    "docs": "docs",
+    "readme": "docs",
+    "guide": "docs",
+    "qa": "verification",
+    "test": "verification",
+    "tests": "verification",
+    "verify": "verification",
+    "audit": "verification",
+    "review": "verification",
+    "spec": "research",
+    "plan": "research",
+    "research": "research",
 }
 
 
-def _normalize_explicit_workstream(tag: str) -> tuple[str, str]:
+def _resolve_active_domain_pack(
+    active_row: dict[str, Any] | None,
+    root_scope: dict[str, Any] | None,
+    goal_text: str,
+) -> dict[str, Any]:
+    ar = active_row or {}
+    rs = root_scope or {}
+    raw_pack_id = str(ar.get("domain_pack") or rs.get("domain_pack") or "").strip()
+    dp_mod = _load_sibling_mod("domain_packs")
+    if dp_mod is None:
+        return {}
+    try:
+        if raw_pack_id and hasattr(dp_mod, "get_domain_pack"):
+            pack = dp_mod.get_domain_pack(raw_pack_id)
+            if isinstance(pack, dict) and pack:
+                return pack
+        if hasattr(dp_mod, "auto_detect_domain_pack"):
+            pack = dp_mod.auto_detect_domain_pack(goal_text, domain_hint=raw_pack_id or None)
+            if isinstance(pack, dict) and pack:
+                return pack
+    except Exception:
+        pass
+    return {}
+
+
+def _domain_workstream_title(bucket_id: str, domain_pack: dict[str, Any] | None = None) -> str:
+    """Resolve workstream bucket title using active ``domain_packs.py`` vocabulary when non-software."""
+    if isinstance(domain_pack, dict) and str(domain_pack.get("id") or "software") != "software":
+        vocab = domain_pack.get("ui_vocabulary")
+        if isinstance(vocab, dict):
+            if bucket_id == "verification" and vocab.get("checks"):
+                return str(vocab["checks"])[:48]
+            if bucket_id == "docs" and vocab.get("deliverables"):
+                return str(vocab["deliverables"])[:48]
+            if bucket_id == "core" and vocab.get("files"):
+                return str(vocab["files"])[:48]
+    return _DEFAULT_WORKSTREAM_TITLES.get(bucket_id, bucket_id.replace("-", " ").title())
+
+
+def _normalize_explicit_workstream(tag: str, domain_pack: dict[str, Any] | None = None) -> tuple[str, str]:
     raw = str(tag or "").strip()
     if not raw:
         return "", ""
-    hit = _CANONICAL_WORKSTREAMS.get(raw.lower())
-    if hit:
-        return hit
-    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "custom"
-    hit_slug = _CANONICAL_WORKSTREAMS.get(slug)
-    if hit_slug:
-        return hit_slug
-    if slug.startswith(("qa-", "test-", "tests-", "verify-", "verif-", "audit-", "break-", "fuzz-")):
-        return "verification", "Verification & QA"
-    if slug.startswith(("visual-", "ui-", "ux-", "design-")):
-        return "ui", "UI & Design"
-    if slug.startswith(("spec-", "plan-", "research-", "analy-")):
-        return "research", "Research & Planning"
-    if slug.startswith(("doc-", "docs-", "writ-", "secr-")):
-        return "docs", "Docs & Knowledge"
-    if slug.startswith(("ops-", "operation-", "chore-", "integrat-")):
-        return "integration", "Integration & Ops"
+    low = raw.lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", low).strip("-") or "custom"
+    canonical = _WORKSTREAM_TAG_ALIASES.get(low) or _WORKSTREAM_TAG_ALIASES.get(slug)
+    if canonical:
+        return canonical, _domain_workstream_title(canonical, domain_pack)
     return slug, raw
 
 
-def _match_workstream_text(blob: str, *, allow_verif: bool = True) -> tuple[str, str] | None:
-    if not blob:
-        return None
-    if allow_verif and _WS_VERIF_RE.search(blob):
-        return "verification", "Verification & QA"
-    if _WS_DOCS_RE.search(blob):
-        return "docs", "Docs & Knowledge"
-    if _WS_RESEARCH_RE.search(blob):
-        return "research", "Research & Planning"
-    if _WS_UI_RE.search(blob):
-        return "ui", "UI & Design"
-    if _WS_INTEGRATION_RE.search(blob):
-        return "integration", "Integration & Ops"
-    if _WS_CORE_RE.search(blob):
-        return "core", "Core & Logic"
-    return None
-
-
-def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
-    # 1. Explicit workstream/domain/group tag first (step or work_packet)
+def _classify_workstream(step: dict[str, Any], domain_pack: dict[str, Any] | None = None) -> tuple[str, str]:
+    """Classify a step into a workstream strictly via explicit tag, role profile, or DomainPack vocabulary."""
     wp = step.get("work_packet") if isinstance(step.get("work_packet"), dict) else {}
     for raw_tag in (
         step.get("workstream"),
@@ -2831,37 +3019,29 @@ def _classify_workstream(step: dict[str, Any]) -> tuple[str, str]:
         wp.get("group"),
     ):
         if raw_tag:
-            bid, btitle = _normalize_explicit_workstream(str(raw_tag))
+            bid, btitle = _normalize_explicit_workstream(str(raw_tag), domain_pack=domain_pack)
             if bid:
                 return bid, btitle
 
     prof = str(step.get("role_profile") or "").strip().lower()
-    name = str(step.get("name") or "").strip()
-    goal = _strip_project_boilerplate(str(step.get("goal") or ""))
+    if prof in _ROLE_TO_WORKSTREAM:
+        bid = _ROLE_TO_WORKSTREAM[prof]
+        return bid, _domain_workstream_title(bid, domain_pack)
 
-    # 2. Explicit specialized role_profile and step name BEFORE scanning goal prose
-    if prof in ("verifier", "auditor", "breaker", "security", "critic"):
-        return "verification", "Verification & QA"
-    if prof in ("documenter", "librarian", "secretary", "editor"):
-        return "docs", "Docs & Knowledge"
-    if prof == "designer":
-        return "ui", "UI & Design"
-    if prof in ("briefer", "architect", "strategist", "researcher", "planner", "analyst", "synthesizer"):
-        return "research", "Research & Planning"
-    if prof in ("refinery", "chore", "devops", "perf"):
-        return "integration", "Integration & Ops"
+    name_tokens = [tok for tok in re.split(r"[^a-z0-9]+", str(step.get("name") or "").lower()) if tok]
+    for tok in name_tokens:
+        if tok in _NAME_TOKEN_WORKSTREAM:
+            bid = _NAME_TOKEN_WORKSTREAM[tok]
+            return bid, _domain_workstream_title(bid, domain_pack)
 
-    hit = _match_workstream_text(name)
-    if hit:
-        return hit
+    if isinstance(domain_pack, dict):
+        recommended = {str(r).strip().lower() for r in (domain_pack.get("recommended_roles") or ())}
+        if prof and prof in recommended:
+            return "core", _domain_workstream_title("core", domain_pack)
 
-    # 3. Boilerplate-stripped goal fallback
-    hit = _match_workstream_text(goal)
-    if hit:
-        return hit
     if prof in ("coder", "debugger"):
-        return "core", "Core & Logic"
-    return "general", "General"
+        return "core", _domain_workstream_title("core", domain_pack)
+    return "general", _domain_workstream_title("general", domain_pack)
 
 
 def _step_is_superseded(step: dict[str, Any]) -> bool:
@@ -3593,10 +3773,13 @@ def state_payload(
     wake_col = "wake_count" if "wake_count" in roster_cols else "0 AS wake_count"
     turn_end_col = "last_turn_end_ts" if "last_turn_end_ts" in roster_cols else "NULL AS last_turn_end_ts"
     root_par_col = "root_parent_session_id" if "root_parent_session_id" in roster_cols else "'' AS root_parent_session_id"
+    owner_pid_col = "owner_pid" if "owner_pid" in roster_cols else "0 AS owner_pid"
+    boot_epoch_col = "boot_epoch_id" if "boot_epoch_id" in roster_cols else "'' AS boot_epoch_id"
+    orphaned_col = "orphaned" if "orphaned" in roster_cols else "0 AS orphaned"
     all_roster_rows = conn.execute(
         f"SELECT scope_id, child_session, subagent_id, role_name, role_profile, parent_session, "
         f"model, provider, worktree_path, ephemeral, state, channels, started_ts, last_seen_ts, stopped_ts, "
-        f"{tip_col}, {wake_col}, {turn_end_col}, {root_par_col} "
+        f"{tip_col}, {wake_col}, {turn_end_col}, {root_par_col}, {owner_pid_col}, {boot_epoch_col}, {orphaned_col} "
         f"FROM roster WHERE scope_id IN ({marks}) ORDER BY started_ts ASC",
         all_scope_ids,
     ).fetchall()
@@ -3902,6 +4085,13 @@ def state_payload(
             d_cnt = (len(dir_lst) - bisect_right(dir_lst, lr)) if dir_lst else 0
             unread_by_session[s] = max(0, b_total - b_own) + d_cnt
 
+    rt_liveness = _runtime_liveness_snapshot()
+    rt_active_sessions = {str(x) for x in (rt_liveness.get("active_sessions") or ()) if x}
+    rt_sub_reg = {str(x) for x in (rt_liveness.get("subagent_registry_active") or ()) if x}
+    rt_active_runners = rt_liveness.get("active_runners") or ()
+    rt_boot_epoch = str(rt_liveness.get("boot_epoch_id") or "")
+    cur_pid = os.getpid()
+
     members: list[dict[str, Any]] = []
     for r in roster_rows:
         d = dict(r)
@@ -3994,7 +4184,43 @@ def state_payload(
         ]
         eff_last_seen_ts = max(live_ts_candidates)
         quiet_s = max(0, int(now - eff_last_seen_ts)) if eff_last_seen_ts > 0.0 else None
-        stalled = bool(eff_state == "active" and quiet_s is not None and quiet_s >= STALL_AFTER_SECONDS)
+        eff_stall_threshold = _stall_threshold_for_member(mem_live_act, mem_live_stream)
+        stalled = bool(eff_state == "active" and quiet_s is not None and quiet_s >= eff_stall_threshold)
+
+        row_owner_pid = int(d.get("owner_pid") or 0)
+        row_boot_epoch = str(d.get("boot_epoch_id") or "").strip()
+        row_sub_id = str(d.get("subagent_id") or "").strip()
+        cands_rt = {x for x in (sid, tip_sid, row_sub_id) if x}
+        is_rt_live = bool(
+            (cands_rt & rt_active_sessions)
+            or (cands_rt & rt_sub_reg)
+            or any((row_scope_id, c) in rt_active_runners or c in rt_active_runners for c in cands_rt)
+            or mem_live_act is not None
+            or (mem_live_stream is not None and mem_live_stream.get("phase") != "settled")
+        )
+        db_orphaned = bool(int(d.get("orphaned") or 0))
+        orphan_reason = ""
+        is_orphaned = False
+        if not row_scope_closed and eff_state not in ("retired", "dormant"):
+            if db_orphaned:
+                is_orphaned = True
+                orphan_reason = "boot_reconcile"
+            elif eff_state in ("active", "spawning") and not is_rt_live:
+                if row_owner_pid > 0 and row_owner_pid != cur_pid and not _pid_is_alive(row_owner_pid):
+                    is_orphaned = True
+                    orphan_reason = "dead_owner_pid"
+                elif rt_boot_epoch and row_boot_epoch and row_boot_epoch != rt_boot_epoch:
+                    is_orphaned = True
+                    orphan_reason = "stale_boot_epoch"
+        runtime_liveness = {
+            "live": bool(is_rt_live),
+            "orphaned": is_orphaned,
+            "orphan_reason": orphan_reason,
+            "owner_pid": row_owner_pid,
+            "boot_epoch_id": row_boot_epoch,
+            "quiet_s": quiet_s,
+            "stalled": stalled,
+        }
         last_read = cursor_max_by_session.get(sid, 0)
         unread_cnt = int(unread_by_session.get(sid, 0))
         m_steps = member_steps_map.get(sid, [])
@@ -4122,6 +4348,9 @@ def state_payload(
                 "stopped_ts": d.get("stopped_ts"),
                 "quiet_s": quiet_s,
                 "stalled": stalled,
+                "orphaned": is_orphaned,
+                "orphan_reason": orphan_reason,
+                "runtime_liveness": runtime_liveness,
                 "channels": d.get("channels") or "main",
             }
         )
@@ -4161,6 +4390,8 @@ def state_payload(
     research_notes_by_producer: dict[str, int] = {}
     total_research_notes = 0
     verdict_outcomes_by_producer: dict[str, dict[str, int]] = {}
+    verdicts_list: list[dict[str, Any]] = []
+    latest_verdict_by_step: dict[int, dict[str, Any]] = {}
     files_prose_map: dict[int, tuple[str, bool]] = {}
     failed_verdicts_total = 0
     seen_check_keys: set[tuple[str, str, str]] = set()
@@ -4350,6 +4581,37 @@ def state_payload(
                             vop["failed"] += 1
                 if stype == "verdict" and chk_status == "failed":
                     failed_verdicts_total += 1
+                if stype == "verdict":
+                    vd_cand = meta_dict.get("verdict_data")
+                    vd_raw: dict[str, Any] = vd_cand if isinstance(vd_cand, dict) else {}
+                    checks_raw = meta_dict.get("checks") if isinstance(meta_dict.get("checks"), list) else vd_raw.get("checks")
+                    ev_refs_raw = meta_dict.get("evidence_refs")
+                    passed_c_raw = vd_raw.get("passed_checks")
+                    failed_c_raw = vd_raw.get("failed_checks")
+                    blockers_raw = vd_raw.get("blockers")
+                    verdict_entry = {
+                        "id": art_id,
+                        "artifact_id": art_id,
+                        "scope_id": ad_scope_id,
+                        "step_id": st_id,
+                        "attempt": int(ad.get("attempt") or 1),
+                        "verdict": vrd_s or ("PASS" if chk_status == "passed" else "FAIL"),
+                        "status": chk_status,
+                        "producer_session": prod_sess,
+                        "producer_label": prod_label,
+                        "evidence_refs": list(ev_refs_raw)[:12] if isinstance(ev_refs_raw, list) else [],
+                        "verdict_data": vd_raw,
+                        "passed_checks": list(passed_c_raw)[:16] if isinstance(passed_c_raw, list) else [],
+                        "failed_checks": list(failed_c_raw)[:16] if isinstance(failed_c_raw, list) else [],
+                        "falsifier": _clean_preview(str(vd_raw.get("falsifier") or meta_dict.get("falsifier") or ""), 240),
+                        "blockers": list(blockers_raw)[:12] if isinstance(blockers_raw, list) else [],
+                        "checks": list(checks_raw)[:16] if isinstance(checks_raw, list) else [],
+                        "summary": _clean_preview(body_prefix, 240),
+                        "created_ts": ad.get("created_ts"),
+                    }
+                    verdicts_list.append(verdict_entry)
+                    if st_id > 0 and st_id not in latest_verdict_by_step:
+                        latest_verdict_by_step[st_id] = verdict_entry
                 check_items_raw.append(
                     {
                         "id": art_id,
@@ -4477,6 +4739,7 @@ def state_payload(
                 "ended_ts": ended,
                 "age_s": age_s,
                 "escalation": esc,
+                "latest_verdict": latest_verdict_by_step.get(sid_int),
                 "child_scope_id": child_scope_id,
                 "sub_progress": sub_progress,
                 "sub_steps": sub_steps,
@@ -4632,19 +4895,21 @@ def state_payload(
         ).fetchall()
         timeline_messages, ctx_bseq_max = _hydrate_msg_rows(ctx_msg_rows)
         scope_bseq_max = max(scope_bseq_max, ctx_bseq_max)
-    esc_messages = timeline_messages
-    if total_messages > FEED_LIMIT:
-        seen_ctx_ids = {int(m["db_id"]) for m in timeline_messages}
-        extra_esc_rows = conn.execute(
-            f"SELECT {msg_select_cols} FROM messages WHERE scope_id IN ({target_marks}) AND kind='need_decision' ORDER BY id DESC LIMIT 100",
-            target_scope_ids,
-        ).fetchall()
-        missing_esc_rows = [r for r in extra_esc_rows if int(r["id"]) not in seen_ctx_ids]
-        if missing_esc_rows:
-            extra_esc_msgs, _ = _hydrate_msg_rows(missing_esc_rows)
-            esc_messages = sorted([*extra_esc_msgs, *timeline_messages], key=lambda m: int(m["db_id"]))
+    esc_messages = list(timeline_messages)
+    seen_ctx_ids = {int(m["db_id"]) for m in timeline_messages}
+    unresolved_cond = "AND resolved_ts IS NULL " if "resolved_ts" in msg_cols else ""
+    extra_esc_rows = conn.execute(
+        f"SELECT {msg_select_cols} FROM messages WHERE scope_id IN ({target_marks}) "
+        f"AND kind='need_decision' {unresolved_cond}ORDER BY id ASC",
+        target_scope_ids,
+    ).fetchall()
+    missing_esc_rows = [r for r in extra_esc_rows if int(r["id"]) not in seen_ctx_ids]
+    if missing_esc_rows:
+        # _hydrate_msg_rows expects rows ordered DESC and reverses them
+        extra_esc_msgs, _ = _hydrate_msg_rows(list(reversed(missing_esc_rows)))
+        esc_messages = sorted([*extra_esc_msgs, *timeline_messages], key=lambda m: int(m["db_id"]))
 
-    # Claims for target_scope_ids
+    # Claims + claim history for target_scope_ids
     claims: list[dict[str, Any]] = []
     for cr in raw_active_claims:
         cd = dict(cr)
@@ -4667,6 +4932,42 @@ def state_payload(
                 "ts": cd.get("ts"),
             }
         )
+
+    claim_history: list[dict[str, Any]] = []
+    ch_table = "claim_history" if "claim_history" in existing_tables else ("claim_events" if "claim_events" in existing_tables else "")
+    if ch_table and target_scope_ids:
+        try:
+            ch_cols = _table_columns(conn, ch_table)
+            actor_sel = "actor_session" if "actor_session" in ch_cols else "'' AS actor_session"
+            exp_sel = "expires_ts" if "expires_ts" in ch_cols else "NULL AS expires_ts"
+            act_col = "action" if "action" in ch_cols else ("event_type" if "event_type" in ch_cols else "'' AS action")
+            for chr_row in conn.execute(
+                f"SELECT id, scope_id, item, holder_session, lease_gen, {act_col}, {actor_sel}, ts, {exp_sel} "
+                f"FROM {ch_table} WHERE scope_id IN ({target_marks}) ORDER BY id DESC LIMIT 100",
+                target_scope_ids,
+            ).fetchall():
+                hs_ch = str(chr_row[3] or "")
+                ac_ch = str(chr_row[6] or "")
+                ch_sc = scope_map.get(str(chr_row[1] or "")) or root_scope
+                claim_history.append(
+                    {
+                        "id": int(chr_row[0]),
+                        "scope_id": str(chr_row[1] or ""),
+                        "scope_label": ch_sc["label"],
+                        "item": str(chr_row[2] or ""),
+                        "display_item": _clean_claim_display_path(str(chr_row[2] or "")),
+                        "holder_session": hs_ch,
+                        "holder_label": _resolve_label(hs_ch) if hs_ch else "",
+                        "lease_gen": int(chr_row[4] or 1),
+                        "action": str(chr_row[5] or ""),
+                        "actor_session": ac_ch,
+                        "actor_label": _resolve_label(ac_ch) if ac_ch else "",
+                        "ts": chr_row[7],
+                        "expires_ts": chr_row[8],
+                    }
+                )
+        except Exception:
+            claim_history = []
 
     # Deterministic overview (zero LLM calls)
     va = active_row["vision_anchor"] if isinstance(active_row["vision_anchor"], dict) else {}
@@ -5031,33 +5332,40 @@ def state_payload(
                 bins[idx] += 1
         mem["activity_bins"] = bins
 
-    # needs_you: strictly human-only (audience=='human' OR @primary's open human-targeted '?' message)
+    # needs_you: strictly explicit unresolved human escalations & pending Tier-3 approvals (never prose '?' guessing)
+    pending_approvals_early: list[dict[str, Any]] = []
+    if not (closed or root_closed) and "pending_external_actions" in existing_tables:
+        appr_cands = list(dict.fromkeys(s for s in (*target_scope_ids, str(root_scope["root_swarm_id"])) if s))
+        if appr_cands:
+            appr_marks = ",".join("?" * len(appr_cands))
+            try:
+                for pr in conn.execute(
+                    f"SELECT id, scope_id, epoch_num, actor_session, tool_name, args_sha256, tier, reason, status, created_ts "
+                    f"FROM pending_external_actions WHERE scope_id IN ({appr_marks}) AND status='pending' "
+                    f"ORDER BY created_ts DESC, id DESC LIMIT 25",
+                    tuple(appr_cands),
+                ).fetchall():
+                    pending_approvals_early.append(
+                        {
+                            "id": int(pr[0]),
+                            "scope_id": str(pr[1] or ""),
+                            "epoch_num": int(pr[2] or 0),
+                            "actor_session": str(pr[3] or ""),
+                            "tool_name": str(pr[4] or ""),
+                            "args_sha256": str(pr[5] or ""),
+                            "tier": int(pr[6] or 3),
+                            "reason": _clean_preview(str(pr[7] or ""), 180),
+                            "status": str(pr[8] or "pending"),
+                            "created_ts": pr[9],
+                        }
+                    )
+            except Exception:
+                pending_approvals_early = []
+
     if closed or root_closed:
         needs_you = False
-    elif human_escalations:
-        needs_you = True
     else:
-        last_primary_human_msg: str | None = None
-        for m in reversed(timeline_messages):
-            if m.get("resolved_ts") is not None:
-                continue
-            m_sc = scope_map.get(m["scope_id"]) or root_scope
-            if m_sc.get("state") == "closed" or m_sc.get("closed_ts") is not None:
-                continue
-            ss_c = str(m.get("sender_canonical") or m.get("sender_session") or "")
-            is_prim_sender = (
-                (ss_c in root_owner_aliases)
-                if root_owner_aliases
-                else (str(m.get("sender_label") or "").lower() == "primary")
-            )
-            if not is_prim_sender:
-                continue
-            aud_m = str(m.get("audience") or "").lower()
-            to_m = str(m.get("to_session") or "").strip().lower()
-            if aud_m in ("", "human") and to_m in ("", "human"):
-                last_primary_human_msg = str(m.get("body") or "")
-                break
-        needs_you = _ends_with_question(last_primary_human_msg) if last_primary_human_msg is not None else False
+        needs_you = bool(human_escalations) or bool(pending_approvals_early)
 
     goal_title, goal_subtitle = _split_goal_headline(goal)
     done_only_cnt = sum(
@@ -5163,6 +5471,8 @@ def state_payload(
             mem["tool_name"] = t_name
             mem["thinking_since_ts"] = t_since
             mem["waiting_on_workers"] = []
+
+    active_domain_pack = _resolve_active_domain_pack(active_row, root_scope, goal)
 
     # Build grouped workstreams (2-6 clusters)
     # Count artifacts per step_id across target_scope_ids (unbounded count for raw evidence)
@@ -5381,7 +5691,7 @@ def state_payload(
         buckets: dict[str, dict[str, Any]] = {}
         bucket_order = ["research", "core", "ui", "integration", "docs", "verification", "general"]
         for s in bucket_steps:
-            bid, btitle = _classify_workstream(s)
+            bid, btitle = _classify_workstream(s, domain_pack=active_domain_pack)
             b = buckets.setdefault(bid, {"id": bid, "title": btitle, "steps": []})
             b["steps"].append(s)
 
@@ -5460,7 +5770,8 @@ def state_payload(
                     "role_profile": m.get("role_profile") or "",
                     "goal": m.get("goal") or m.get("objective") or "",
                     "workstream": "",
-                }
+                },
+                domain_pack=active_domain_pack,
             )
             existing_w = ws_by_id.get(bid)
             if existing_w is not None:
@@ -5634,6 +5945,8 @@ def state_payload(
         a for a in artifacts if a.get("type") in _DELIVERABLE_ARTIFACT_TYPES
     ]
     claims_summary = _build_overview_claims_summary(claims, deliverables, total_raw_evidence)
+    claims_summary["history"] = claim_history[:25]
+    claims_summary["history_count"] = len(claim_history)
 
     # Unified deduplicated ADE Files & Locks slice (per v12.0.0 contract; omit internal scratch claims & scope prefixes)
     file_locks = []
@@ -6827,10 +7140,15 @@ def state_payload(
 
     trimmed_artifacts = _trim_artifacts_for_payload(artifacts, max_evidence=30)
     ui_prefs = _resolve_ui_prefs()
+    plugin_ver = _resolve_plugin_version()
+    orphaned_sessions = [m["session"] for m in members if m.get("orphaned")]
+    stalled_sessions = [m["session"] for m in members if m.get("stalled")]
+    eff_pending_approvals = pending_approvals_early if not (closed or root_closed) else list(v19_meta.get("pending_approvals") or [])
 
     return {
         "ok": True,
         "v": API_VERSION,
+        "plugin_version": plugin_ver,
         "generated_at": now_iso(),
         "rev": rev,
         "live_rev": eff_live_rev,
@@ -6871,8 +7189,16 @@ def state_payload(
             "scope_cancelled": scope_cancelled,
             "closed_at": active_row.get("closed_ts"),
             "closed_by": active_row.get("closed_by"),
-            "stalled": [m["session"] for m in members if m["stalled"]],
+            "stalled": stalled_sessions,
+            "orphaned": orphaned_sessions,
             "threads": {"total": len(overview_threads), "items": overview_threads},
+        },
+        "runtime_liveness": {
+            "boot_epoch_id": rt_boot_epoch,
+            "orphaned_count": len(orphaned_sessions),
+            "orphaned_sessions": orphaned_sessions,
+            "stalled_count": len(stalled_sessions),
+            "stalled_sessions": stalled_sessions,
         },
         "counts": {
             "messages": total_messages,
@@ -6881,6 +7207,8 @@ def state_payload(
             "pending": members_pending,
             "steps": len(steps),
             "claims": len(claims),
+            "claim_history": len(claim_history),
+            "verdicts": len(verdicts_list),
             "artifacts": len(trimmed_artifacts),
             "artifacts_total": len(artifacts),
             "threads": len(overview_threads),
@@ -6893,6 +7221,8 @@ def state_payload(
         "board_oldest_id": board_oldest_id,
         "board_total": total_messages,
         "claims": claims,
+        "claim_history": claim_history,
+        "verdicts": verdicts_list,
         "artifacts": trimmed_artifacts,
         "files": files_payload,
         "blackboard": blackboard_payload,
@@ -6902,9 +7232,10 @@ def state_payload(
             "human_escalations": human_escalations,
             "internal_escalations": internal_escalations,
             "escalations_resolved": escalations_resolved,
+            "pending_approvals": eff_pending_approvals,
             "needs_you": needs_you,
             "watchdog_muted": bool(active_row.get("watchdog_muted")),
-            "total": 0 if (closed or root_closed) else (len(human_escalations) + (1 if needs_you and not human_escalations else 0)),
+            "total": 0 if (closed or root_closed) else (len(human_escalations) + len(eff_pending_approvals)),
         },
         "graph": graph_payload,
         "metrics": metrics,
@@ -6984,6 +7315,7 @@ def stream_payload(conn: Any, room: str, head: int | str) -> dict:
     return {
         "ok": True,
         "v": API_VERSION,
+        "plugin_version": _resolve_plugin_version(),
         "generated_at": now_iso(),
         "swarm": {"id": room, "short": _short(room)},
         "head": head,

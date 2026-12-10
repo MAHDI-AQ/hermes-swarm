@@ -35,7 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from _kit import find_hermes_agent_dir, load
+from _kit import canonical_version, find_hermes_agent_dir, load
 
 init = load("__init__")
 bus = load("bus")
@@ -360,7 +360,7 @@ def test_v16_warm_reassignment_dormant_lifecycle_coalesce_and_heartbeat_proxy(v1
             session_id=coord,
         )
     )
-    assert warm_sp["ok"] is True and warm_sp.get("warm_reassigned") is True and warm_sp["attempt"] == 2
+    assert warm_sp["ok"] is True and warm_sp.get("warm_reassigned") is True and warm_sp["wave_num"] == 2 and warm_sp["attempt"] == 1
     assert wakes and wakes[-1][0] == backend
     conn = bus.connect(db_file)
     try:
@@ -674,9 +674,10 @@ def test_v16_board_state_caps_work_packet_and_skill_lockstep(v16_env):
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     assert "deliverable_kind" not in swarm_txt
     assert "hive_inbox(wait=" not in coop_txt
+    ver = canonical_version()
     s_desc, s_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm" / "SKILL.md")  # noqa: SLF001
     c_desc, c_fm = init._parse_skill_frontmatter(PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md")  # noqa: SLF001
-    assert s_fm.get("version") == "21.0.0" and len(s_desc) <= 58
-    assert c_fm.get("version") == "21.0.0" and len(c_desc) <= 58
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
-    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == "21.0.0"
+    assert s_fm.get("version") == ver and len(s_desc) <= 58
+    assert c_fm.get("version") == ver and len(c_desc) <= 58
+    assert init.VERSION == ver and bus.VERSION == ver
+    assert json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))["version"] == ver

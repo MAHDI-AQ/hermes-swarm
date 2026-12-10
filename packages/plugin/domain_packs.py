@@ -2,8 +2,14 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
+
+try:
+    from . import path_utils as _path_utils
+except Exception:  # pragma: no cover
+    _path_utils = None  # type: ignore[assignment]
 
 BUILTIN_DOMAIN_PACKS: dict[str, dict[str, Any]] = {
     "software": {
@@ -197,6 +203,12 @@ _LEGACY_DOMAIN_MAP: dict[str, str] = {
 
 
 def _default_packs_dir() -> Path:
+    if _path_utils is not None and callable(getattr(_path_utils, "hermes_home", None)):
+        try:
+            base = Path(_path_utils.hermes_home())
+            return base / "plugins" / "hermes-swarm" / "packs"
+        except Exception:
+            pass
     hh = os.environ.get("HERMES_HOME")
     base = Path(hh) if hh else (Path.home() / ".hermes")
     return base / "plugins" / "hermes-swarm" / "packs"
@@ -231,6 +243,7 @@ def _load_custom_yaml_packs(packs_dir: str | os.PathLike[str] | None = None) -> 
             "verification_oracles": dict(data.get("verification_oracles") or {}),
             "epoch_metric": dict(data.get("epoch_metric") or {}),
             "keywords": tuple(str(k).lower() for k in (data.get("keywords") or ())),
+            **({"workstreams": list(data["workstreams"])} if isinstance(data.get("workstreams"), list) else {}),
         }
     return loaded
 
@@ -283,3 +296,280 @@ def auto_detect_domain_pack(
             best_score = score
             best_id = pid
     return dict(packs.get(best_id) or BUILTIN_DOMAIN_PACKS["software"])
+
+
+_FAMILY_WORKSTREAMS: dict[str, tuple[dict[str, Any], ...]] = {
+    "engineering": (
+        {
+            "id": "verification",
+            "label": "Verification & QA",
+            "roles": ("verifier", "auditor", "breaker", "security", "critic"),
+            "keywords": ("verify", "verifier", "verif", "audit", "auditor", "review", "reviewer", "test", "tests", "testing", "smoke", "qa", "e2e", "conformance", "breaker", "fuzzer", "red-team", "redteam", "adversarial", "security", "critic", "a11y"),
+        },
+        {
+            "id": "docs",
+            "label": "Docs & Knowledge",
+            "roles": ("documenter", "librarian", "secretary", "editor"),
+            "keywords": ("readme", "doc", "docs", "documenter", "changelog", "guide", "documentation", "knowledge", "notes", "scribe", "librarian", "writing", "writer", "secretary", "minutes", "editor", "copywriter"),
+        },
+        {
+            "id": "research",
+            "label": "Research & Planning",
+            "roles": ("briefer", "architect", "strategist", "researcher", "planner", "analyst", "synthesizer"),
+            "keywords": ("brief", "briefer", "architect", "architecture", "strategy", "strategist", "plan", "planning", "planner", "scout", "research", "researcher", "exploration", "discovery", "analysis", "analyst", "analytics", "data", "metrics", "roadmap", "spec", "specs", "synthesizer"),
+        },
+        {
+            "id": "ui",
+            "label": "UI & Design",
+            "roles": ("designer",),
+            "keywords": ("render", "renderer", "canvas", "visual", "visuals", "ui", "ux", "hud", "css", "html", "frontend", "desktop", "view", "component", "designer", "design", "layout", "theme", "graphic", "media", "creative"),
+        },
+        {
+            "id": "integration",
+            "label": "Integration & Ops",
+            "roles": ("refinery", "chore", "devops", "perf"),
+            "keywords": ("wiring", "glue", "api", "hook", "hooks", "integration", "network", "bridge", "cli", "command", "commands", "terminal", "shell", "ops", "operations", "devops", "deploy", "ci", "cd", "mcp", "plugin", "route", "router", "ws", "websocket", "refinery", "release", "delivery", "chore", "chores", "hygiene", "cleanup", "maintenance", "steward", "janitor", "perf"),
+        },
+        {
+            "id": "core",
+            "label": "Core & Logic",
+            "roles": ("coder", "debugger"),
+            "keywords": ("sim", "physics", "engine", "core", "logic", "storage", "store", "db", "sqlite", "schema", "model", "state", "backend", "domain", "service", "worker", "bus", "policy", "policies", "debugger"),
+        },
+    ),
+    "science": (
+        {"id": "protocol", "label": "Protocol & Search", "roles": ("planner", "researcher", "librarian"), "keywords": ("protocol", "search", "literature", "pubmed", "arxiv", "corpus", "screening", "query")},
+        {"id": "analysis", "label": "Evidence & Analysis", "roles": ("analyst",), "keywords": ("matrix", "analysis", "dataset", "experiment", "hypothesis", "statistics", "meta-analysis")},
+        {"id": "verification", "label": "Citation & Audit", "roles": ("auditor", "critic", "verifier"), "keywords": ("citation", "doi", "grounding", "contradiction", "audit", "verify", "peer")},
+        {"id": "synthesis", "label": "Synthesis & Brief", "roles": ("synthesizer", "documenter", "editor", "secretary"), "keywords": ("synthesis", "report", "manuscript", "summary", "abstract", "writing")},
+    ),
+    "quant": (
+        {"id": "research", "label": "Factors & Features", "roles": ("analyst", "researcher"), "keywords": ("factor", "feature", "alpha", "signal", "dataset", "hypothesis")},
+        {"id": "modeling", "label": "Models & Backtests", "roles": ("coder", "perf"), "keywords": ("model", "train", "backtest", "simulation", "benchmark", "portfolio", "execution")},
+        {"id": "verification", "label": "Leakage & Risk Audit", "roles": ("auditor", "verifier", "breaker"), "keywords": ("leakage", "lookahead", "sharpe", "stress", "regime", "risk", "audit", "verify")},
+        {"id": "docs", "label": "Experiment Cards", "roles": ("documenter", "synthesizer", "secretary"), "keywords": ("card", "report", "memo", "documentation")},
+    ),
+    "legal": (
+        {"id": "analysis", "label": "Clause & Policy Review", "roles": ("analyst", "researcher", "librarian"), "keywords": ("clause", "contract", "regulation", "gdpr", "hipaa", "statute", "jurisdiction")},
+        {"id": "drafting", "label": "Redlines & Drafting", "roles": ("editor", "documenter", "synthesizer"), "keywords": ("redline", "draft", "amendment", "language", "memo")},
+        {"id": "verification", "label": "Risk & Compliance Audit", "roles": ("auditor", "security", "critic", "verifier"), "keywords": ("risk", "liability", "compliance", "audit", "loophole", "verify")},
+    ),
+    "strategy": (
+        {"id": "intel", "label": "Market & Intel", "roles": ("briefer", "researcher", "analyst"), "keywords": ("competitor", "market", "intel", "pricing", "customer", "survey")},
+        {"id": "strategy", "label": "Strategy & Specs", "roles": ("strategist", "planner", "synthesizer"), "keywords": ("strategy", "prd", "roadmap", "positioning", "gtm", "launch", "assumption")},
+        {"id": "verification", "label": "Rebuttal & Review", "roles": ("critic", "auditor", "verifier"), "keywords": ("rebuttal", "steelman", "review", "risk", "verify")},
+    ),
+    "creative": (
+        {"id": "design", "label": "Visuals & Assets", "roles": ("designer",), "keywords": ("sprite", "pixel", "illustration", "art", "palette", "layout", "visual", "asset", "scene")},
+        {"id": "narrative", "label": "Narrative & Lore", "roles": ("editor", "documenter", "synthesizer"), "keywords": ("story", "narrative", "script", "dialogue", "character", "worldbuilding", "bible")},
+        {"id": "verification", "label": "Continuity & Critique", "roles": ("critic", "auditor", "verifier"), "keywords": ("continuity", "critique", "playtest", "qa", "review")},
+    ),
+    "ops": (
+        {"id": "triage", "label": "Timeline & Triage", "roles": ("debugger", "analyst", "researcher"), "keywords": ("incident", "timeline", "log", "rca", "root-cause", "latency", "outage", "cve")},
+        {"id": "remediation", "label": "Infra & Mitigation", "roles": ("devops", "coder", "refinery"), "keywords": ("kubernetes", "docker", "terraform", "deploy", "rollback", "runbook", "mitigation", "patch")},
+        {"id": "verification", "label": "Safety & SecOps Audit", "roles": ("security", "auditor", "verifier", "breaker"), "keywords": ("blast-radius", "safety", "secops", "audit", "verify", "alert")},
+    ),
+    "education": (
+        {"id": "curriculum", "label": "Syllabus & Design", "roles": ("planner", "strategist"), "keywords": ("syllabus", "curriculum", "dag", "prerequisite", "outline")},
+        {"id": "content", "label": "Lessons & Labs", "roles": ("documenter", "editor", "synthesizer"), "keywords": ("lesson", "module", "tutorial", "workshop", "quiz", "exam")},
+        {"id": "verification", "label": "Rubric & Pedagogy QA", "roles": ("auditor", "critic", "verifier"), "keywords": ("rubric", "pedagogy", "assessment", "accessibility", "review")},
+    ),
+    "localization": (
+        {"id": "glossary", "label": "Glossary & Source", "roles": ("librarian", "researcher"), "keywords": ("glossary", "terminology", "source", "context")},
+        {"id": "translation", "label": "Translation & Bundles", "roles": ("editor", "documenter"), "keywords": ("translate", "translation", "localize", "localization", "l10n", "i18n", "xliff", "locale")},
+        {"id": "verification", "label": "Parity & RTL Audit", "roles": ("auditor", "critic", "verifier"), "keywords": ("icu", "placeholder", "parity", "rtl", "back-translation", "review")},
+    ),
+    "hardware": (
+        {"id": "architecture", "label": "Specs & Interfaces", "roles": ("architect", "analyst"), "keywords": ("schematic", "icd", "pinout", "fpga", "asic", "cad", "bom")},
+        {"id": "validation", "label": "Margin & FMEA", "roles": ("auditor", "verifier", "security"), "keywords": ("drc", "thermal", "voltage", "power", "fmea", "tolerance", "audit")},
+        {"id": "firmware", "label": "Firmware & Bringup", "roles": ("coder", "debugger", "devops"), "keywords": ("firmware", "driver", "bringup", "hardware")},
+    ),
+    "executive": (
+        {"id": "briefing", "label": "Intel & Options", "roles": ("briefer", "analyst", "strategist"), "keywords": ("executive", "briefing", "okr", "quarterly", "stakeholder", "option")},
+        {"id": "coordination", "label": "Memo & Action Ledger", "roles": ("secretary", "synthesizer", "documenter"), "keywords": ("memo", "meeting", "digest", "action", "decision")},
+        {"id": "verification", "label": "Red-Team & Audit", "roles": ("auditor", "critic", "verifier"), "keywords": ("red-team", "audit", "blind-spot", "commitment", "verify")},
+    ),
+}
+
+_WORKSTREAM_PREFIX_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("qa-", "test-", "tests-", "verify-", "verif-", "audit-", "break-", "fuzz-"), "verification"),
+    (("visual-", "ui-", "ux-", "design-"), "ui"),
+    (("spec-", "plan-", "research-", "analy-"), "research"),
+    (("doc-", "docs-", "writ-", "secr-"), "docs"),
+    (("ops-", "operation-", "chore-", "integrat-"), "integration"),
+)
+
+
+def _taxonomy_buckets_for_pack(pack: dict[str, Any] | None) -> tuple[dict[str, Any], ...]:
+    if isinstance(pack, dict):
+        custom_ws = pack.get("workstreams")
+        if isinstance(custom_ws, (list, tuple)) and custom_ws:
+            out: list[dict[str, Any]] = []
+            for item in custom_ws:
+                if isinstance(item, dict) and item.get("id"):
+                    out.append(
+                        {
+                            "id": str(item["id"]).strip().lower(),
+                            "label": str(item.get("label") or item["id"]).strip(),
+                            "roles": tuple(str(r).strip().lower() for r in (item.get("roles") or ()) if str(r).strip()),
+                            "keywords": tuple(str(k).strip().lower() for k in (item.get("keywords") or ()) if str(k).strip()),
+                        }
+                    )
+            if out:
+                return tuple(out)
+        fam = str(pack.get("domain_family") or "engineering").strip().lower()
+        if fam in _FAMILY_WORKSTREAMS:
+            return _FAMILY_WORKSTREAMS[fam]
+    return _FAMILY_WORKSTREAMS["engineering"]
+
+
+def get_workstream_taxonomy(
+    domain_or_pack: str = "software",
+    *,
+    packs_dir: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Return canonical workstream buckets, role bindings, and aliases for a DomainPack."""
+    pack = get_domain_pack(domain_or_pack, packs_dir=packs_dir) if domain_or_pack else None
+    if pack is None:
+        pack = dict(BUILTIN_DOMAIN_PACKS["software"])
+    buckets = _taxonomy_buckets_for_pack(pack)
+    aliases: dict[str, tuple[str, str]] = {"general": ("general", "General")}
+    for b in buckets:
+        bid = str(b["id"])
+        lbl = str(b["label"])
+        aliases[bid.lower()] = (bid, lbl)
+        aliases[lbl.lower()] = (bid, lbl)
+        for kw in b.get("keywords") or ():
+            aliases.setdefault(str(kw).lower(), (bid, lbl))
+    return {
+        "pack_id": str(pack.get("id") or "software"),
+        "domain_family": str(pack.get("domain_family") or "engineering"),
+        "buckets": [dict(b) for b in buckets],
+        "aliases": aliases,
+        "default_bucket": ("general", "General"),
+    }
+
+
+def normalize_explicit_workstream(
+    tag: str,
+    *,
+    domain_or_pack: str = "software",
+    packs_dir: str | os.PathLike[str] | None = None,
+) -> tuple[str, str]:
+    """Normalize an explicit workstream/domain tag against the active DomainPack taxonomy."""
+    raw = str(tag or "").strip()
+    if not raw:
+        return "", ""
+    tax = get_workstream_taxonomy(domain_or_pack, packs_dir=packs_dir)
+    aliases = tax["aliases"]
+    hit = aliases.get(raw.lower())
+    if hit:
+        return hit
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "custom"
+    hit_slug = aliases.get(slug)
+    if hit_slug:
+        return hit_slug
+    for prefixes, target_id in _WORKSTREAM_PREFIX_MAP:
+        if slug.startswith(prefixes) and target_id in aliases:
+            return aliases[target_id]
+    return slug, raw
+
+
+def _match_keywords(blob: str, keywords: tuple[str, ...] | list[str]) -> bool:
+    if not blob or not keywords:
+        return False
+    low = blob.lower()
+    for kw in keywords:
+        k = str(kw or "").strip().lower()
+        if not k:
+            continue
+        if re.search(rf"\b{re.escape(k)}\b", low):
+            return True
+    return False
+
+
+def classify_workstream(
+    step: dict[str, Any],
+    *,
+    domain_or_pack: str = "",
+    goal: str = "",
+    packs_dir: str | os.PathLike[str] | None = None,
+) -> tuple[str, str]:
+    """Classify a step into (workstream_id, workstream_label) using active DomainPack taxonomy."""
+    raw_wp = step.get("work_packet")
+    wp: dict[str, Any] = raw_wp if isinstance(raw_wp, dict) else {}
+    eff_domain = domain_or_pack or str(step.get("domain_pack") or wp.get("domain_pack") or "software")
+    for raw_tag in (
+        step.get("workstream"),
+        step.get("domain"),
+        step.get("group"),
+        wp.get("workstream"),
+        wp.get("domain"),
+        wp.get("group"),
+    ):
+        if raw_tag:
+            bid, btitle = normalize_explicit_workstream(
+                str(raw_tag),
+                domain_or_pack=eff_domain,
+                packs_dir=packs_dir,
+            )
+            if bid:
+                return bid, btitle
+
+    tax = get_workstream_taxonomy(eff_domain, packs_dir=packs_dir)
+    buckets: list[dict[str, Any]] = tax["buckets"]
+    prof = str(step.get("role_profile") or "").strip().lower()
+    name = str(step.get("name") or "").strip()
+    step_goal = str(goal if goal else (step.get("goal") or "")).strip()
+
+    if prof:
+        for b in buckets:
+            if prof in (b.get("roles") or ()):
+                return str(b["id"]), str(b["label"])
+
+    for text in (name, step_goal):
+        if text:
+            for b in buckets:
+                if _match_keywords(text, b.get("keywords") or ()):
+                    return str(b["id"]), str(b["label"])
+
+    return tax["default_bucket"]
+
+
+def workstream_labels_for_domain(
+    domain_or_pack: str = "software",
+    *,
+    packs_dir: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """Return {workstream_id: human_label} mapping for the given DomainPack."""
+    tax = get_workstream_taxonomy(domain_or_pack, packs_dir=packs_dir)
+    out = {str(b["id"]): str(b["label"]) for b in (tax.get("buckets") or ()) if isinstance(b, dict) and b.get("id")}
+    def_id, def_lbl = tax.get("default_bucket") or ("general", "General")
+    out.setdefault(str(def_id), str(def_lbl))
+    return out
+
+
+def infer_workstream(
+    step_or_name: dict[str, Any] | str = "",
+    *,
+    role_profile: str = "",
+    domain_or_pack: str = "",
+    goal: str = "",
+    explicit_tag: str = "",
+    packs_dir: str | os.PathLike[str] | None = None,
+) -> tuple[str, str]:
+    """Convenience taxonomy lookup for board/UI callers without hardcoded SWE regexes."""
+    if isinstance(step_or_name, dict):
+        step_dict = dict(step_or_name)
+    else:
+        step_dict = {"name": str(step_or_name or "")}
+    if role_profile and not step_dict.get("role_profile"):
+        step_dict["role_profile"] = role_profile
+    if explicit_tag and not step_dict.get("workstream"):
+        step_dict["workstream"] = explicit_tag
+    return classify_workstream(
+        step_dict,
+        domain_or_pack=domain_or_pack,
+        goal=goal,
+        packs_dir=packs_dir,
+    )

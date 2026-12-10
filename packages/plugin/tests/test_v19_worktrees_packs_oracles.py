@@ -83,17 +83,18 @@ def test_v19_lockstep_15_settings_domain_packs_and_refs(v19_env):
 
     _hh, _ws, _ctx = v19_env
 
-    # 1. Version lockstep 21.0.0
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    # 1. Version lockstep
+    ver = init._read_plugin_yaml_version()
+    assert init.VERSION == ver and bus.VERSION == ver
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "21.0.0"' in manifest_txt
-    assert 'version: "21.0.0"' in swarm_txt
-    assert 'version: "21.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
+    assert f'version: "{ver}"' in manifest_txt
+    assert f'version: "{ver}"' in swarm_txt
+    assert f'version: "{ver}"' in coop_txt
+    assert desktop_pkg["version"] == ver and f"PLUGIN_VERSION_FALLBACK = '{ver}'" in desktop_js
 
     # 2. references/worktrees-and-oracles.md exists & 15 config_schema keys parse cleanly
     ref_p = PLUGIN_DIR / "skills" / "swarm" / "references" / "worktrees-and-oracles.md"
@@ -106,7 +107,7 @@ def test_v19_lockstep_15_settings_domain_packs_and_refs(v19_env):
         parse_manifest_file = None
     if parse_manifest_file is not None:
         m = parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
-        assert len(m.config_schema) == 19
+        assert set(m.config_schema.keys()) == set(init._RUNTIME_CONFIG_DEFAULTS.keys())
         assert {"isolation_mode", "tier3_overnight_policy", "oracle_anti_tamper"} <= set(m.config_schema.keys())
 
     # 3. All 11 built-in DomainPacks + auto_detect_domain_pack

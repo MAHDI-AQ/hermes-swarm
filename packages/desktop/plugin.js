@@ -92,12 +92,30 @@ const SETTLED_HOLD_S = 2.5
 const FEED_LIMIT = 100
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
-const STREAM_MAX_SESSIONS = 96
+const STREAM_BASE_CAP = 256
+const PLUGIN_VERSION_FALLBACK = '22.0.0'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
 const DEFAULT_H = 440
 const MAX_FRACTION = 0.72
+
+let _knownActiveMembers = 0
+let _livePluginVersion = PLUGIN_VERSION_FALLBACK
+const setKnownActiveMembers = count => {
+  const n = Number(count)
+  if (Number.isFinite(n) && n >= 0) _knownActiveMembers = n
+}
+const getLiveStreamCap = () => Math.max(STREAM_BASE_CAP, _knownActiveMembers * 2)
+const setLivePluginVersion = v => {
+  const s = String(v || '').trim()
+  if (s) _livePluginVersion = s
+}
+const resolvePluginVersion = data => {
+  const fromData = data && (data.plugin_version || data.version)
+  if (typeof fromData === 'string' && fromData.trim()) return fromData.trim()
+  return _livePluginVersion || PLUGIN_VERSION_FALLBACK
+}
 
 const TABS = ['overview', 'board', 'members', 'files', 'graph']
 
@@ -466,6 +484,7 @@ const reuseArrayItems = (prevArr, nextArr, keyFn) => {
 
 const reconcileStateData = (prev, next) => {
   if (!next || typeof next !== 'object') return next
+  if (next.plugin_version) setLivePluginVersion(next.plugin_version)
   if (!prev || typeof prev !== 'object' || !prev.ok || !next.ok) return next
   const prevRoot = getRootSwarmId(prev)
   const nextRoot = getRootSwarmId(next)
@@ -517,6 +536,7 @@ const reconcileStateData = (prev, next) => {
 
 const mergeStatePatch = (prev, patch) => {
   if (!prev || typeof prev !== 'object' || !prev.ok || !patch || !patch.data) return null
+  if (patch.data.plugin_version) setLivePluginVersion(patch.data.plugin_version)
   const prevRoot = getRootSwarmId(prev)
   const patchRoot = getRootSwarmId(patch.data)
   if (prevRoot && patchRoot && prevRoot !== patchRoot) return null
@@ -749,6 +769,8 @@ const shouldSkipStaleSnap = (sid, snap, prev) => {
 
 const syncLiveStreamsFromMembers = members => {
   if (!Array.isArray(members) || !members.length) return
+  setKnownActiveMembers(members.filter(m => m && !isRetiredMember(m) && !isDormantMember(m)).length)
+  const cap = getLiveStreamCap()
   const cur = $liveStreams.get()
   let next = null
   for (const m of members) {
@@ -778,7 +800,7 @@ const syncLiveStreamsFromMembers = members => {
       delete next[sid]
     }
   }
-  if (next) $liveStreams.set(pruneMapObj(next, STREAM_MAX_SESSIONS))
+  if (next) $liveStreams.set(pruneMapObj(next, cap))
   syncLiveActivitiesFromMembers(members)
 }
 
@@ -804,13 +826,24 @@ const syncLiveActivitiesFromMembers = members => {
   if (next) $liveActivities.set(next)
 }
 
+const isSettledStreamEntry = entry =>
+  Boolean(entry && (String(entry.phase || '').toLowerCase() === 'settled' || Number(entry._settledClientTs) > 0 || Number(entry.settled_ts) > 0))
+
 const pruneMapObj = (obj, maxEntries) => {
   const keys = Object.keys(obj)
   if (keys.length <= maxEntries) return obj
-  keys.sort((a, b) => Number((obj[a] && obj[a].updated_ts) || 0) - Number((obj[b] && obj[b].updated_ts) || 0))
-  const drop = keys.length - maxEntries
+  const settledKeys = keys
+    .filter(k => isSettledStreamEntry(obj[k]))
+    .sort((a, b) => Number((obj[a] && obj[a].updated_ts) || 0) - Number((obj[b] && obj[b].updated_ts) || 0))
+  const dropNeed = keys.length - maxEntries
   const out = { ...obj }
-  for (let i = 0; i < drop; i++) delete out[keys[i]]
+  let dropped = 0
+  for (const k of settledKeys) {
+    if (dropped >= dropNeed) break
+    delete out[k]
+    dropped += 1
+  }
+  // Never drop active streaming sessions when settled eviction satisfied or no settled sessions remain
   return out
 }
 
@@ -899,7 +932,7 @@ const applyLiveStreamEvent = (evtName, payload) => {
     nextEntry._settledClientTs = Date.now() / 1000
     if (payload && payload.thinking_text) nextEntry.thinking_text = tailCap(payload.thinking_text)
     if (payload && payload.assistant_draft) nextEntry.assistant_draft = tailCap(payload.assistant_draft)
-    $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, STREAM_MAX_SESSIONS))
+    $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
     notifyLane()
     return
   }
@@ -953,7 +986,7 @@ const applyLiveStreamEvent = (evtName, payload) => {
   } else {
     return
   }
-  $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, STREAM_MAX_SESSIONS))
+  $liveStreams.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
 }
 
 const setLiveStreamSnapshot = (sessionId, snap, msgTs = 0) => {
@@ -982,7 +1015,7 @@ const setLiveStreamSnapshot = (sessionId, snap, msgTs = 0) => {
   if (snapTs > 0) clearedTsBySid.delete(sid)
   const merged = mergeSnapWithPrev(prev, snap)
   if (prev && merged === prev) return
-  $liveStreams.set(pruneMapObj({ ...cur, [sid]: merged }, STREAM_MAX_SESSIONS))
+  $liveStreams.set(pruneMapObj({ ...cur, [sid]: merged }, getLiveStreamCap()))
 }
 
 const mergeTranscriptData = (
@@ -1199,7 +1232,7 @@ const applyLiveActivityEvent = (evtName, payload) => {
     updated_ts: nowSec,
     _clientTs: Date.now() / 1000
   }
-  $liveActivities.set(pruneMapObj({ ...cur, [sid]: nextEntry }, STREAM_MAX_SESSIONS))
+  $liveActivities.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
 }
 
 function useMemberLiveActivity(m, fallbackStream = null) {
@@ -1467,6 +1500,9 @@ const isSwarmCancelled = data => {
   )
 }
 
+const isOrphanedMember = m =>
+  Boolean(m && !isRetiredMember(m) && !isDormantMember(m) && (m.orphaned || (m.runtime_liveness && m.runtime_liveness.orphaned)))
+
 const isMonitoringMember = m =>
   Boolean(
     m &&
@@ -1483,6 +1519,7 @@ const toneOf = m => {
     return isCancelledState(memberFinalStepState(m)) ? 'warn' : 'muted'
   }
   if (isDormantMember(m)) return 'good'
+  if (isOrphanedMember(m)) return 'warn'
   if (isMonitoringMember(m)) return 'warn'
   const ds = String((m && m.display_state) || '').toLowerCase()
   if (ds && TONE[ds]) return TONE[ds]
@@ -1497,9 +1534,11 @@ function StateDot({ m, state, className = '', title = '' }) {
       ? 'warn'
       : !state && isDormantMember(m)
         ? 'good'
-        : !state && isMonitoringMember(m)
+        : !state && isOrphanedMember(m)
           ? 'warn'
-          : TONE[String(effective).toLowerCase()] || 'muted'
+          : !state && isMonitoringMember(m)
+            ? 'warn'
+            : TONE[String(effective).toLowerCase()] || 'muted'
   if (tone === 'parked') {
     return jsx('span', {
       className: cn('hsw-dot-parked', className),
@@ -1642,6 +1681,7 @@ const stateWord = (t, m) => {
     if (isCancelledState(finalStep)) return t('state.stopped')
     return t('state.departed')
   }
+  if (isOrphanedMember(m)) return t('members.orphanedBadge')
   if (ds === 'error' || state === 'error') return t('state.error')
   if (ds === 'working' || state === 'active' || state === 'working') return t('state.active')
   if (ds === 'waiting_escalation') return t('state.needsReply')
@@ -1662,7 +1702,7 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 // ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
 /**
- * hermes-swarm v21.0.0 — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ * hermes-swarm — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
  *
  * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
  * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
@@ -3464,7 +3504,7 @@ const { buildWorkstationLayers, createReactPixelMascot, attachPixelMascotWaapi }
     buildCharacterLayers
   }
 /**
- * Hermes Swarm v21.0.0 — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
+ * Hermes Swarm — True 64x64 HD Pixel-Art Workstation, Props, 11 Living States,
  * 3 Cozy Alive Standby Vignettes (coffee / phone / music) & WAAPI Choreography Engine.
  *
  * Strictly integer 64x64 pixel grid -> horizontal-run crispEdges <path d="M x y h w v 1 h -w z"/>
@@ -8978,15 +9018,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
     let fallbackTimer = null
     const storedParam = storedSessionQueryParam(viewer, storedSessionId)
 
-    const closeFallbackSse = () => {
-      if (fallbackProbe) {
-        clearTimeout(fallbackProbe)
-        fallbackProbe = null
-      }
-      if (fallbackPollTimer) {
-        clearInterval(fallbackPollTimer)
-        fallbackPollTimer = null
-      }
+    const closeStreamOnly = () => {
       if (stream) {
         try {
           stream.close()
@@ -8997,6 +9029,18 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
       }
     }
 
+    const closeFallbackSse = () => {
+      if (fallbackProbe) {
+        clearTimeout(fallbackProbe)
+        fallbackProbe = null
+      }
+      if (fallbackPollTimer) {
+        clearInterval(fallbackPollTimer)
+        fallbackPollTimer = null
+      }
+      closeStreamOnly()
+    }
+
     const startHttpPollFallback = () => {
       if (closed || fallbackPollTimer || wsFrameSeen) return
       if (onHintRef.current) onHintRef.current(null)
@@ -9005,17 +9049,36 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
       }, 3500)
     }
 
-    const isHttpOrigin = () =>
-      typeof window !== 'undefined' && /^https?:$/i.test(String((window.location && window.location.protocol) || ''))
+    const resolveGatewayHttpBase = () => {
+      const cands = [
+        ctx && ctx.gatewayUrl,
+        ctx && ctx.apiBaseUrl,
+        ctx && ctx.restBaseUrl,
+        typeof host !== 'undefined' && host && host.gatewayUrl,
+        typeof host !== 'undefined' && host && host.apiUrl,
+        typeof window !== 'undefined' && window.__HERMES_GATEWAY_URL__,
+        typeof window !== 'undefined' && window.__HERMES_API_BASE__
+      ]
+      for (const cand of cands) {
+        const s = String(cand || '').trim()
+        if (/^https?:\/\/[^/\s]+/i.test(s)) return s.replace(/\/+$/, '')
+      }
+      if (typeof window !== 'undefined' && /^https?:$/i.test(String((window.location && window.location.protocol) || ''))) {
+        return ''
+      }
+      return null
+    }
 
     const startFallbackSse = () => {
       if (closed || stream) return
-      if (typeof EventSource === 'undefined' || !isHttpOrigin()) {
+      const gwBase = resolveGatewayHttpBase()
+      if (typeof EventSource === 'undefined' || gwBase === null) {
         startHttpPollFallback()
         return
       }
       try {
-        stream = new EventSource(`/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}${storedParam}`)
+        const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
+        stream = new EventSource(`${gwBase}/api/plugins/${ID}${EVENTS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`)
         const bump = ev => {
           if (closed || wsFrameSeen) return
           let parsed = null
@@ -9039,6 +9102,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
         stream.onmessage = bump
         if (typeof stream.addEventListener === 'function') stream.addEventListener('state', bump)
         stream.onerror = () => {
+          closeStreamOnly()
           if (!closed && !wsFrameSeen) {
             setLive(false)
             setTransport('poll')
@@ -9046,6 +9110,7 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
           }
         }
       } catch {
+        closeStreamOnly()
         if (!wsFrameSeen) {
           setLive(false)
           setTransport('poll')
@@ -11452,7 +11517,7 @@ function exportSwarmBundle(data, telemetry) {
   const d = data || {}
   const swarm = d.root_swarm || d.swarm || {}
   const payload = {
-    version: '21.0.0',
+    version: resolvePluginVersion(d),
     exported_at: new Date().toISOString(),
     swarm,
     active_scope: d.active_scope || null,
@@ -15424,7 +15489,17 @@ export function LaneDetail({
           body: withStoredSessionBody(viewer, { viewer, scope_id: effectiveScopeId, to: member.session || name, action })
         })
         if (out && out.ok) {
-          setUnitHint(action === 'pause' ? t('lane.pausedAck') : action === 'resume' ? t('lane.resumedAck') : action === 'nudge' ? t('lane.nudgedAck') : '')
+          setUnitHint(
+            action === 'pause'
+              ? t('lane.pausedAck')
+              : action === 'resume'
+                ? t('lane.resumedAck')
+                : action === 'nudge'
+                  ? t('lane.nudgedAck')
+                  : action === 'wake'
+                    ? t('members.recoveredAck')
+                    : ''
+          )
           if (typeof q.refetch === 'function') q.refetch()
           if (onMutate) onMutate()
         }
@@ -15577,6 +15652,30 @@ export function LaneDetail({
                 className: 'hsw-drawer-actions',
                 children: [
                   unitHint ? jsx('span', { className: 'hsw-unit-feedback', children: unitHint }, 'ufb') : null,
+                  isOrphanedMember(member) && !closed && !retired && !isRootOwner
+                    ? jsxs(
+                        'span',
+                        {
+                          className: 'hsw-orphan-pill',
+                          title: t('members.orphanedHint', member.orphan_reason || (member.runtime_liveness && member.runtime_liveness.orphan_reason) || ''),
+                          children: [
+                            jsx('span', { children: t('members.orphanedBadge') }, 'lbl'),
+                            jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'hsw-recover-btn',
+                                disabled: Boolean(unitBusy),
+                                onClick: () => handleUnitAction('wake'),
+                                children: t('members.recover')
+                              },
+                              'rec'
+                            )
+                          ]
+                        },
+                        'orphan'
+                      )
+                    : null,
                   !closed && !retired && !isRootOwner
                     ? jsxs(
                         'div',
@@ -16010,6 +16109,7 @@ export function LaneDetail({
 
 const resolveMemberTriageTier = m => {
   const monitoring = isMonitoringMember(m)
+  if (isOrphanedMember(m)) return 'attention'
   const raw = String((m && m.triage_tier) || '').toLowerCase()
   if (raw === 'attention' || raw === 'active') return raw
   if (raw === 'settled') return 'settled'
@@ -16155,7 +16255,7 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
   })
 })
 
-const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, compact = false, tile = false, onSelect, onSelectScope }) {
+const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, compact = false, tile = false, onSelect, onSelectScope, onRecover = null }) {
   const name = label(m)
   const actInfo = useMemberLiveActivity(m)
   const retired = actInfo.retired
@@ -16359,6 +16459,42 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                     },
                     'state'
                   ),
+                  isOrphanedMember(m)
+                    ? jsxs(
+                        'span',
+                        {
+                          className: 'hsw-orphan-pill',
+                          title: t('members.orphanedHint', m.orphan_reason || (m.runtime_liveness && m.runtime_liveness.orphan_reason) || ''),
+                          children: [
+                            jsx('span', { children: t('members.orphanedBadge') }, 'olbl'),
+                            typeof onRecover === 'function'
+                              ? jsx(
+                                  'span',
+                                  {
+                                    role: 'button',
+                                    tabIndex: 0,
+                                    className: 'hsw-recover-btn',
+                                    onClick: e => {
+                                      e.stopPropagation()
+                                      onRecover(m)
+                                    },
+                                    onKeyDown: e => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.stopPropagation()
+                                        e.preventDefault()
+                                        onRecover(m)
+                                      }
+                                    },
+                                    children: t('members.recover')
+                                  },
+                                  'orec'
+                                )
+                              : null
+                          ]
+                        },
+                        'orphan'
+                      )
+                    : null,
                   !isStandby && !retired && !settled && !(actInfo.waitingOnWorkers.length > 0 && !working)
                     ? jsx(
                         MascotActivityBubble,
@@ -16661,6 +16797,28 @@ const Members = memo(function Members({
     : null
   const closed = Boolean((data.status || {}).closed)
   const rootOwner = (data.root_swarm || data.swarm || {}).owner || (data.viewer || {}).session || ''
+  const handleRecoverMember = useCallback(
+    async m => {
+      if (!m || !viewer || closed || !ctx || typeof ctx.rest !== 'function') return
+      const targetScope = m.scope_id || scopeId || ''
+      try {
+        const res = await ctx.rest('/say', {
+          method: 'POST',
+          body: withStoredSessionBody(viewer, {
+            viewer,
+            scope_id: targetScope,
+            to: m.session || m.name,
+            action: 'wake',
+            body: 'Recover interrupted session and resume.'
+          })
+        })
+        if (res && res.ok && onMutate) onMutate()
+      } catch {
+        /* non-fatal */
+      }
+    },
+    [ctx, viewer, scopeId, closed, onMutate]
+  )
   const detailMember = selectedMember
   const highlightedSession = detailMember ? detailMember.session : cursorSession
 
@@ -16929,7 +17087,8 @@ const Members = memo(function Members({
                                         compact: denseMode || effectiveDensity === 'tiles',
                                         tile: effectiveDensity === 'tiles',
                                         onSelect,
-                                        onSelectScope
+                                        onSelectScope,
+                                        onRecover: closed ? null : handleRecoverMember
                                       },
                                       m.session
                                     )
@@ -19604,7 +19763,26 @@ export const GraphTab = memo(function GraphTab({
       }
     }
 
+    const replaySteps = !atLiveHead && replaySnap && replaySnap.ok && Array.isArray(replaySnap.steps) ? replaySnap.steps : null
+    const replayStepById = replaySteps ? new Map(replaySteps.map(s => [Number(s.step_id ?? s.id), s])) : null
+    const replayStepByChild = new Map()
+    if (replaySteps) {
+      for (const rs of replaySteps) {
+        const cs = String(rs.child_session || '').trim()
+        if (cs) replayStepByChild.set(cs, rs)
+      }
+    }
+
     const nodes = graph.nodes.map(n => {
+      const rsNode = replayStepByChild.get(n.id) || replayStepByChild.get(n.session)
+      if (rsNode) {
+        const rst = String(rsNode.status || '').toLowerCase()
+        if (rst === 'done') return { ...n, replayState: 'waiting', replayRetired: true, replayQueued: false }
+        if (rst === 'failed' || rst === 'blocked') return { ...n, replayState: 'waiting_escalation', replayRetired: false, replayQueued: false }
+        if (rst === 'active' || rst === 'running') return { ...n, replayState: 'working', replayRetired: false, replayQueued: false }
+        if (rst === 'waiting') return { ...n, replayState: 'waiting', replayRetired: false, replayQueued: false }
+        if (rst === 'pending') return { ...n, replayState: 'queued', replayRetired: false, replayQueued: true }
+      }
       const started = Number(n.started_ts) || 0
       const retiredAt = n.retired_ts ? Number(n.retired_ts) : (n.retired ? Number(n.ended_ts) || 0 : 0)
       if (started && cutTs && started > cutTs) {
@@ -19640,12 +19818,37 @@ export const GraphTab = memo(function GraphTab({
 
     for (const c of graph.clusters) {
       const cNodes = (c.member_ids || []).map(id => nodeLookup.get(id)).filter(Boolean)
-      const cTotal = Number(c.total) || cNodes.length
-      const doneMembers = cNodes.filter(n => n.replayState === 'done' || n.replayState === 'waiting' || n.replayRetired).length
-      const ratioDone = cNodes.length ? Math.round((doneMembers / cNodes.length) * cTotal) : 0
-      const cDone = Math.min(cTotal, ratioDone)
-      const hasWait = cNodes.some(n => n.replayState === 'waiting_escalation' || n.replayState === 'failed')
-      const hasActive = cNodes.some(n => n.replayState === 'working' || n.replayState === 'active')
+      let cTotal = Number(c.total) || cNodes.length
+      let cDone = 0
+      let hasWait = cNodes.some(n => n.replayState === 'waiting_escalation' || n.replayState === 'failed')
+      let hasActive = cNodes.some(n => n.replayState === 'working' || n.replayState === 'active')
+
+      if (replaySteps) {
+        const cStepIds = Array.isArray(c.step_ids) ? c.step_ids.map(x => Number(x)).filter(Boolean) : []
+        const cMemSet = new Set(c.member_ids || [])
+        let matchedSteps = cStepIds.length
+          ? cStepIds.map(sid => replayStepById.get(sid)).filter(Boolean)
+          : replaySteps.filter(
+              s =>
+                (c.scope_id && String(s.scope_id || '') === String(c.scope_id)) ||
+                (s.child_session && cMemSet.has(String(s.child_session)))
+            )
+        matchedSteps = matchedSteps.filter(s => String(s.status || '').toLowerCase() !== 'skipped')
+        if (matchedSteps.length > 0) {
+          cTotal = matchedSteps.length
+          cDone = matchedSteps.filter(s => String(s.status || '').toLowerCase() === 'done').length
+          hasWait = matchedSteps.some(s => ['blocked', 'failed'].includes(String(s.status || '').toLowerCase()))
+          hasActive = matchedSteps.some(s => ['active', 'running'].includes(String(s.status || '').toLowerCase()))
+        } else {
+          const doneMembers = cNodes.filter(n => n.replayState === 'done' || n.replayState === 'waiting' || n.replayRetired).length
+          cDone = Math.min(cTotal, cNodes.length ? Math.round((doneMembers / cNodes.length) * cTotal) : 0)
+        }
+      } else {
+        const doneMembers = cNodes.filter(n => n.replayState === 'done' || n.replayState === 'waiting' || n.replayRetired).length
+        const ratioDone = cNodes.length ? Math.round((doneMembers / cNodes.length) * cTotal) : 0
+        cDone = Math.min(cTotal, ratioDone)
+      }
+
       const cState =
         cTotal > 0 && cDone >= cTotal && !hasActive && !hasWait
           ? 'done'
@@ -19659,8 +19862,20 @@ export const GraphTab = memo(function GraphTab({
       totalSteps += cTotal
     }
 
+    let effCenterDone = totalDone
+    let effCenterTotal = graph.center.total || totalSteps
+    if (replaySteps && replaySteps.length > 0) {
+      const nonSkipped = replaySteps.filter(s => String(s.status || '').toLowerCase() !== 'skipped')
+      const workerReplaySteps = nonSkipped.filter(s => !['coordinator', 'lead'].includes(String(s.role_profile || s.kind || '').toLowerCase()))
+      const basis = workerReplaySteps.length ? workerReplaySteps : nonSkipped
+      if (basis.length > 0) {
+        effCenterDone = basis.filter(s => String(s.status || '').toLowerCase() === 'done').length
+        effCenterTotal = basis.length
+      }
+    }
+
     const centerState =
-      totalSteps > 0 && totalDone >= totalSteps
+      effCenterTotal > 0 && effCenterDone >= effCenterTotal
         ? 'done'
         : activeEvent && activeEvent.kind === 'need_decision'
           ? 'waiting'
@@ -19671,12 +19886,12 @@ export const GraphTab = memo(function GraphTab({
       clusterMap,
       edges: [...edgeAgg.values()],
       activeEvent,
-      centerDone: totalDone,
+      centerDone: effCenterDone,
       centerCancelled: 0,
-      centerTotal: graph.center.total || totalSteps,
+      centerTotal: effCenterTotal,
       centerState
     }
-  }, [graph, events, isLive, effCursor])
+  }, [graph, events, isLive, effCursor, replaySnap])
 
   const scrubTo = useCallback(
     idx => {
@@ -22996,6 +23211,9 @@ const CSS = `
   .hsw-mission-conn{width:8px}
 }
 
+.hsw-orphan-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:999px;font-size:.66rem;font-weight:600;border:1px solid rgba(245,158,11,.4);background:rgba(245,158,11,.12);color:rgb(252,211,77);white-space:nowrap}
+.hsw-recover-btn{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid rgba(245,158,11,.55);background:rgba(245,158,11,.2);color:rgb(254,243,199);font-size:.64rem;font-weight:600;cursor:pointer}
+.hsw-recover-btn:hover{background:rgba(245,158,11,.34)}
 @media (prefers-reduced-motion: reduce){ .hsw-prog-fill{transition:none} .hsw-band,.hsw-ws-card,.hsw-ws-chip,.hsw-team-card,.hsw-member-card,.hsw-tab,.hsw-stat-wrap,.hsw-absorb-val,.hsw-thinking-block,.hsw-board-card,.hsw-handoff-chip,.hsw-tool-card,.hsw-turn-prose,.hsw-turn-user,.hsw-standby-veil,.hsw-avatar.is-inspectable,.hsw-jump-latest{transition:none;transform:none} .hsw-dot-pulse,.hsw-hex-dot.is-working,.hsw-ws-chip-dot.is-working,.hsw-eq-bar,.hsw-stat-delta,.hsw-absorb-chip,.hsw-absorb.is-impact-a .hsw-absorb-val,.hsw-absorb.is-impact-b .hsw-absorb-val,.hsw-think-shimmer,.hsw-dither-dot,.hsw-hex-link.is-pulse,.hsw-edge.is-hot,.hsw-hex-pulse-ring,.hsw-av-bubble-dots>span{animation:none!important} }
 `
 
@@ -23139,7 +23357,11 @@ const EN = {
     densityCards: 'Cards',
     densityMatrix: 'Matrix',
     podDefault: 'Core Pod',
-    podLead: 'Lead'
+    podLead: 'Lead',
+    orphanedBadge: 'Interrupted',
+    orphanedHint: reason => (reason ? `Session interrupted (${reason}) — click Recover to resume` : 'Session interrupted — click Recover to resume'),
+    recover: 'Recover',
+    recoveredAck: 'Recovery queued'
   },
   attachments: {
     image: 'Image',
@@ -23412,7 +23634,7 @@ const EN = {
     rubricPass: 'PASS',
     rubricFail: 'FAIL',
     settingsTitle: 'Hermes Swarm',
-    settingsDesc: 'Fractal multi-agent swarm cockpit (v21.0.0) — live board, time-travel replay, flamegraph, and artifact studio.'
+    settingsDesc: (ver = PLUGIN_VERSION_FALLBACK) => `Fractal multi-agent swarm cockpit (v${ver}) — live board, time-travel replay, flamegraph, and artifact studio.`
   },
   cmd: {
     toggle: 'Swarm: show or hide the panel',
@@ -23594,7 +23816,11 @@ const AR = {
     densityCards: 'بطاقات',
     densityMatrix: 'مصفوفة',
     podDefault: 'المجموعة الأساسية',
-    podLead: 'قائد'
+    podLead: 'قائد',
+    orphanedBadge: 'متوقف فجأة',
+    orphanedHint: reason => (reason ? `انقطعت الجلسة (${reason}) — اضغط استعادة للمتابعة` : 'انقطعت الجلسة — اضغط استعادة للمتابعة'),
+    recover: 'استعادة',
+    recoveredAck: 'تم إرسال طلب الاستعادة'
   },
   attachments: {
     image: 'صورة',
@@ -23867,7 +24093,7 @@ const AR = {
     rubricPass: 'ناجح',
     rubricFail: 'راسب',
     settingsTitle: 'سرب هيرميس',
-    settingsDesc: 'غرفة عمليات السرب متعددة الوكلاء (v21.0.0) — اللوحة الحية، الإعادة الزمنية، خريطة اللهب، واستوديو المخرجات.'
+    settingsDesc: (ver = PLUGIN_VERSION_FALLBACK) => `غرفة عمليات السرب متعددة الوكلاء (v${ver}) — اللوحة الحية، الإعادة الزمنية، خريطة اللهب، واستوديو المخرجات.`
   },
   cmd: {
     toggle: 'السرب: إظهار أو إخفاء اللوحة',
@@ -24042,20 +24268,6 @@ export default {
       render: () => jsx(SwarmActionButton, { ctx })
     })
 
-    ctx.register({
-      id: 'swarm-middleware',
-      area: 'composer.middleware',
-      data: {
-        handler: async draft => {
-          const text = String((draft && draft.text) || '')
-          const m = text.match(/^\s*\/swarm\s+(status|stop|sw-[a-z0-9_-]+)(\s[\s\S]*)?$/i)
-          if (!m) return draft
-          const rest = m[2] || ''
-          return { ...draft, text: `/swarm-status ${m[1]}${rest}` }
-        }
-      }
-    })
-
     if (typeof ctx.registerStatusBarItem === 'function') {
       const stopSb = ctx.registerStatusBarItem({
         id: 'swarm-status',
@@ -24092,7 +24304,7 @@ export default {
             className: 'hsw-section',
             children: [
               jsx('div', { className: 'hsw-section-label', children: ctx.i18n.t('v20.settingsTitle') }, 't'),
-              jsx('div', { className: 'hsw-dim', children: ctx.i18n.t('v20.settingsDesc') }, 'd')
+              jsx('div', { className: 'hsw-dim', children: ctx.i18n.t('v20.settingsDesc', resolvePluginVersion()) }, 'd')
             ]
           })
       })

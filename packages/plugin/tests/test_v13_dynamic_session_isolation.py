@@ -42,7 +42,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from _kit import load
+from _kit import canonical_version, load
 
 init = load("__init__")
 bus = load("bus")
@@ -204,13 +204,14 @@ def v13_env(tmp_path, monkeypatch):
 
 
 def test_v13_version_lockstep_and_tool_namespaces():
-    assert init.VERSION == "21.0.0"
-    assert bus.VERSION == "21.0.0"
-    assert 'version: "21.0.0"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert 'version: "21.0.0"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'version: "21.0.0"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    ver = canonical_version()
+    assert init.VERSION == ver
+    assert bus.VERSION == ver
+    assert f'version: "{ver}"' in (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    assert f'version: "{ver}"' in (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    assert f'version: "{ver}"' in (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     pkg_meta = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert pkg_meta["version"] == "21.0.0"
+    assert pkg_meta["version"] == ver
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "check_tool_namespaces.py")],
@@ -525,7 +526,9 @@ def test_v13_unconditional_storage_and_foreign_scratch_blocks(v13_env):
     assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_scratch / "new.md"), "content": "ok"}, session_id="worker_a") is None
     assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-store-a", "kind": "report", "path": str(legacy_file)}, session_id=owner_a))["ok"] is False
 
-    # Both cold session C and active Session B are unconditionally blocked from raw swarm-bus/, DBs, lineage, blobs/A, scratch/A, legacy cache/scratch
+    # Both cold session C and active Session B are unconditionally blocked from raw swarm-bus/, DBs, lineage, blobs/A, scratch/A,
+    # while non-swarm $HERMES_HOME/cache/scratch remains accessible to cold sessions (CS-1)
+    assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(cache_legacy_file)}, session_id=cold_c) is None
     blocked_calls = [
         ("read_file", {"path": str(db_a)}),
         ("read_file", {"path": str(lineage_db)}),
@@ -534,7 +537,6 @@ def test_v13_unconditional_storage_and_foreign_scratch_blocks(v13_env):
         ("read_file", {"path": str(own_shot)}),
         ("read_file", {"path": str(own_scr_file)}),
         ("write_file", {"path": str(own_scr_file), "content": "hijack"}),
-        ("read_file", {"path": str(cache_legacy_file)}),
         ("terminal", {"command": f'sqlite3 "{db_a.as_posix()}" "SELECT * FROM scopes"'}),
         ("terminal", {"command": f'python -c "import sqlite3; sqlite3.connect(\'file:{db_a.as_posix()}?mode=ro\', uri=True)"'}),
         ("terminal", {"command": f'find "{bus.swarm_bus_root().as_posix()}" -name "*.db"'}),
@@ -866,12 +868,12 @@ def test_v13_wave35_p0_2_raw_storage_bypass_vectors_blocked(v13_env):
     app_db = ws_dir / "app.db"
     sqlite3.connect(str(app_db)).close()
 
-    # Create optional NTFS junction on Windows to test junction traversal rejection
+    # Create optional NTFS junction on Windows to test junction traversal into swarm-bus rejection
     junction_dir = ws_dir / "junc_pdata"
     junction_created = False
     if os.name == "nt":
         proc = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(plugin_data_dir)],
+            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(bus_root)],
             capture_output=True,
             text=True,
             timeout=10,
@@ -906,14 +908,17 @@ def test_v13_wave35_p0_2_raw_storage_bypass_vectors_blocked(v13_env):
         fwd_verb = "//?/" + db_a.resolve().as_posix()
         file_verb = "file:///\\\\?\\" + str(db_a.resolve())
 
+        # CS-1: Cold session is NOT blocked on $HERMES_HOME root, cache/, or non-swarm plugin-data/
+        assert ctx.hooks["pre_tool_call"](tool_name="search_files", args={"target": "sw-", "path": str(tmp_path)}, session_id=cold_c) is None
+        assert ctx.hooks["pre_tool_call"](tool_name="glob", args={"pattern": "**/*", "path": str(cache_dir)}, session_id=cold_c) is None
+        assert ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "import os; print(list(os.walk(os.environ['HERMES_HOME'])))"}, session_id=cold_c) is None
+
         bypass_probes: list[tuple[str, dict]] = [
-            # (a) Parent/ancestor traversal + wildcards + NTFS junction
-            ("search_files", {"target": "sw-", "path": str(tmp_path)}),
-            ("list_dir", {"path": str(plugin_data_dir)}),
-            ("glob", {"pattern": "**/*", "path": str(cache_dir)}),
-            ("terminal", {"command": f'rg "Alpha" "{plugin_data_dir.as_posix()}"'}),
-            ("terminal", {"command": f'Get-ChildItem -Recurse "{tmp_path.as_posix()}"'}),
-            ("terminal", {"command": f'find "{plugin_data_dir.as_posix()}" -name "*.db"'}),
+            # (a) Parent/ancestor traversal into swarm-bus + wildcards + NTFS junction
+            ("search_files", {"target": "sw-", "path": str(bus_root)}),
+            ("list_dir", {"path": str(bus_root)}),
+            ("terminal", {"command": f'rg "Alpha" "{bus_root.as_posix()}"'}),
+            ("terminal", {"command": f'find "{bus_root.as_posix()}" -name "*.db"'}),
             ("terminal", {"command": f'cd "{bus_root.as_posix()}" && cat sw*/audit.log'}),
             # (b) Win32 verbatim device prefixes
             ("read_file", {"path": win_verb}),
@@ -924,8 +929,8 @@ def test_v13_wave35_p0_2_raw_storage_bypass_vectors_blocked(v13_env):
             ("execute_code", {"code": f"p = {chr_bus}; print(p)"}),
             ("execute_code", {"code": f"p = bytes.fromhex('{hex_bus}').decode(); print(p)"}),
             ("execute_code", {"code": f"import base64; p = base64.b64decode('{b64_bus}').decode(); print(p)"}),
-            ("execute_code", {"code": "import os; print(list(os.walk(os.environ['HERMES_HOME'])))"}),
-            ("terminal", {"command": "python -c \"import os; print(list(os.walk(os.environ['HERMES_HOME'])))\""}),
+            ("execute_code", {"code": "import os; print(list(os.walk(os.path.join(os.environ['HERMES_HOME'], 'plugin-data', 'swarm-bus'))))"}),
+            ("terminal", {"command": "python -c \"import os; print(list(os.walk(os.path.join(os.environ['HERMES_HOME'], 'plugin-data', 'swarm-bus'))))\""}),
             # (d) tool_call wrapper skip (must inspect inner non-hive_* tools)
             ("tool_call", {"calls": [{"name": "read_file", "arguments": {"path": str(db_a)}}]}),
             ("tool_call", {"calls": [{"name": "terminal", "arguments": {"command": f'sqlite3 "{db_a.as_posix()}" "SELECT 1"'}}]}),

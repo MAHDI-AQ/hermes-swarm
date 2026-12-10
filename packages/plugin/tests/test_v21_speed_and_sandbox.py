@@ -77,17 +77,18 @@ def test_v21_lockstep_and_worktree_cwd_safe_and_venv_readonly(v21_env):
 
     hh_dir, ws_dir, ctx = v21_env
 
-    # 1. Version lockstep 21.0.0
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    # 1. Version lockstep
+    ver = init._read_plugin_yaml_version()
+    assert init.VERSION == ver and bus.VERSION == ver
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "21.0.0"' in manifest_txt
-    assert 'version: "21.0.0"' in swarm_txt
-    assert 'version: "21.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
+    assert f'version: "{ver}"' in manifest_txt
+    assert f'version: "{ver}"' in swarm_txt
+    assert f'version: "{ver}"' in coop_txt
+    assert desktop_pkg["version"] == ver and f"PLUGIN_VERSION_FALLBACK = '{ver}'" in desktop_js
 
     # 2. Worktree CWD-safe shell guard
     subprocess.run(["git", "init"], cwd=ws_dir, check=True, capture_output=True)

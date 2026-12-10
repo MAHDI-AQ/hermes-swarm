@@ -89,17 +89,18 @@ def test_v18_lockstep_settings_commands_middleware_and_skills(v18_env):
 
     hh_dir, _ws_dir, ctx = v18_env
 
-    # 1. Version lockstep 21.0.0
-    assert init.VERSION == "21.0.0" and bus.VERSION == "21.0.0"
+    # 1. Version lockstep
+    ver = init._read_plugin_yaml_version()
+    assert init.VERSION == ver and bus.VERSION == ver
     manifest_txt = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     swarm_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     desktop_js = (DESKTOP_DIR / "plugin.js").read_text(encoding="utf-8")
     desktop_pkg = json.loads((DESKTOP_DIR / ".hermes-package.json").read_text(encoding="utf-8"))
-    assert 'version: "21.0.0"' in manifest_txt
-    assert 'version: "21.0.0"' in swarm_txt
-    assert 'version: "21.0.0"' in coop_txt
-    assert desktop_pkg["version"] == "21.0.0" and "version: '21.0.0'" in desktop_js
+    assert f'version: "{ver}"' in manifest_txt
+    assert f'version: "{ver}"' in swarm_txt
+    assert f'version: "{ver}"' in coop_txt
+    assert desktop_pkg["version"] == ver and f"PLUGIN_VERSION_FALLBACK = '{ver}'" in desktop_js
 
     # 2. Skills & references/campaigns-and-epochs.md + topologies.md hive_task fix
     topo_txt = (PLUGIN_DIR / "skills" / "swarm" / "references" / "topologies.md").read_text(encoding="utf-8")
@@ -122,7 +123,7 @@ def test_v18_lockstep_settings_commands_middleware_and_skills(v18_env):
     if parse_manifest_file is not None:
         m = parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
         assert expected_keys <= set((m.config_schema or {}).keys())
-        assert len(m.config_schema) == 19
+        assert set(m.config_schema.keys()) == set(init._RUNTIME_CONFIG_DEFAULTS.keys())
 
     (hh_dir / "config.yaml").write_text(
         "plugins:\n  hermes-swarm:\n    max_cost_usd_default: 25.5\n    default_epoch_cap: 15\n    auto_model_routing: true\n    notify_on_complete: false\n",
@@ -134,10 +135,11 @@ def test_v18_lockstep_settings_commands_middleware_and_skills(v18_env):
     assert live_cfg["auto_model_routing"] is True
     assert live_cfg["notify_on_complete"] is False
 
-    # 4. Native commands (/swarm-goal, /swarm-pause, /swarm-resume) & middleware hooks
+    # 4. Native commands (/swarm-goal, /swarm-pause, /swarm-resume) & API/tool hooks (CS-2)
     for cmd_name in ("swarm-goal", "swarm-pause", "swarm-resume"):
         assert cmd_name in ctx.commands
-    assert "llm_execution" in ctx.middlewares and "tool_execution" in ctx.middlewares
+    for hook_name in ("pre_api_request", "post_api_request", "api_request_error", "pre_tool_call", "pre_llm_call"):
+        assert hook_name in ctx.hooks
 
 
 def test_v18_campaign_epochs_capsule_breakers_and_digest(v18_env):

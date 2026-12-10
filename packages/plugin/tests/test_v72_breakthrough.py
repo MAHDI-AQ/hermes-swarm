@@ -246,19 +246,20 @@ def test_v72_post_done_followup_evidence_and_cmd_satisfies(v72_env, tmp_path, mo
     sim_ev = conn.execute("SELECT meta_json FROM artifacts WHERE scope_id=? AND step_id=0 AND producer_session='sim_pd'", (sid,)).fetchone()
     assert json.loads(sim_ev["meta_json"]).get("valid", True) is True
 
-    # 4. Wave-2 @mention wake -> edit -> test -> hive_submit(step_id=st_a) succeeds and preserves Turn-1 attempt=1 evidence!
+    # 4. Wave-2 @mention wake -> edit invalidates stale Turn-1 evidence -> re-test -> hive_submit(step_id=st_a) preserves attempt<=max_attempts!
     loop_driver.wake_teammate(sid, sid, "audio_pd", "@audio adjust gain", ctx=ctx, conn=conn, by_session="coord_pd", reason="mention")
     f_audio.write_text("export const vol = 3;\n", encoding="utf-8")
     init._invalidate_git_sha_cache(str(repo))
     ctx.hooks["post_tool_call"](tool_name="write_file", args={"file_path": str(f_audio), "content": "export const vol = 3;\n"}, result={"ok": True}, session_id="audio_pd")
     att1_ev = conn.execute("SELECT meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=1 AND type='evidence'", (sid, st_a)).fetchone()
-    assert json.loads(att1_ev["meta_json"]).get("valid", True) is True
+    assert json.loads(att1_ev["meta_json"]).get("valid", True) is False
 
     ctx.hooks["post_tool_call"](tool_name="terminal", args={"command": "node --test", "workdir": str(repo)}, result={"returncode": 0, "output": "pass"}, session_id="audio_pd")
     assert ctx.hooks["pre_verify"](session_id="audio_pd", coding=True, changed_paths=[str(f_audio)]) is None
     sub2 = json.loads(tools.hive_submit({"scope_id": sid, "step_id": st_a, "status": "done", "summary": "v2", "files_changed": ["audio.js"]}, session_id="audio_pd"))
     assert sub2["ok"] is True
-    assert conn.execute("SELECT attempt FROM steps WHERE step_id=?", (st_a,)).fetchone()["attempt"] >= 2
+    st_after = conn.execute("SELECT attempt, max_attempts FROM steps WHERE step_id=?", (st_a,)).fetchone()
+    assert 1 <= int(st_after["attempt"]) <= int(st_after["max_attempts"])
 
 
 def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
@@ -302,12 +303,24 @@ def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
     v_wp = json.loads(v_step["work_packet_json"])
     assert v_wp.get("allowed_paths") == [] and "tools/verify/**" in (v_wp.get("review_paths") or [])
 
-    # Scoped verifier without read_only=True empowers scoped report writing
+    # Judge/verifier with paths but without read_only=False stays read-only (B3 judge clamping); read_only=False empowers scoped report writing
     ver_cs = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='ver-ro'", (sid,)).fetchone()[0]
     bus.roster_retire(conn, sid, ver_cs, fail_waiting=False)
+    sp_v_clamped = json.loads(
+        tools.hive_spawn(
+            {"scope_id": sid, "name": "ver-clamped", "role_profile": "verifier", "goal": "Review report", "allowed_paths": ["docs/AUDIT.md"]},
+            session_id="coord_cap",
+        )
+    )
+    assert sp_v_clamped["ok"] is True
+    vc_wp = json.loads(conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_v_clamped["step_id"],)).fetchone()["work_packet_json"])
+    assert vc_wp.get("allowed_paths") == [] and "docs/AUDIT.md" in (vc_wp.get("review_paths") or [])
+    vc_cs = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='ver-clamped'", (sid,)).fetchone()[0]
+    bus.roster_retire(conn, sid, vc_cs, fail_waiting=False)
+
     sp_vw = json.loads(
         tools.hive_spawn(
-            {"scope_id": sid, "name": "ver-rw", "role_profile": "verifier", "goal": "Write report", "allowed_paths": ["docs/AUDIT.md"]},
+            {"scope_id": sid, "name": "ver-rw", "role_profile": "verifier", "goal": "Write report", "allowed_paths": ["docs/AUDIT.md"], "read_only": False},
             session_id="coord_cap",
         )
     )

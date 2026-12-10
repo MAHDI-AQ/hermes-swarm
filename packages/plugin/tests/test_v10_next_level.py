@@ -355,13 +355,17 @@ def test_v10_bug2_system_note_wakes_hermes_titler_and_composer_pastes_naming(v10
         "/swarm Build interactive DSP analyzer\n"
         "```\n"
     )
-    assert ctx.hooks["pre_llm_call"](session_id="sess-paste-1", platform="desktop", user_message=paste_msg) is None
+    paste_out = ctx.hooks["pre_llm_call"](session_id="sess-paste-1", platform="desktop", user_message=paste_msg)
+    assert paste_out is None or init._SWARM_ARMED_HINT in str(paste_out.get("context") or "")
     assert title_calls == [("sess-paste-1", "Build interactive DSP analyzer")]
     assert store_opens == 1
 
     # Duplicate turn on same session_id is RAM-deduplicated; user-titled session preserves user title
+    dup_out = ctx.hooks["pre_llm_call"](session_id="sess-paste-1", platform="desktop", user_message=paste_msg)
+    assert dup_out is None or init._SWARM_ARMED_HINT in str(dup_out.get("context") or "")
     assert ctx.hooks["pre_llm_call"](session_id="sess-paste-1", platform="desktop", user_message=paste_msg) is None
-    assert ctx.hooks["pre_llm_call"](session_id="sess-titled", platform="desktop", user_message=paste_msg) is None
+    titled_out = ctx.hooks["pre_llm_call"](session_id="sess-titled", platform="desktop", user_message=paste_msg)
+    assert titled_out is None or init._SWARM_ARMED_HINT in str(titled_out.get("context") or "")
     assert len(title_calls) == 1
 
 
@@ -492,9 +496,9 @@ def test_v10_relaxed_limits_scale_depths_and_wal_convoy_removal(v10_env, monkeyp
     assert bus.MAX_BODY == 64_000
     assert bus.MAX_ARTIFACT_BODY == 512_000
     assert bus.RETAIN_MESSAGES == 5_000
-    assert bus.SWARM_MAX_MEMBERS == 16
-    assert bus.MEMBER_CAP_CEILING == 64
-    assert bus.DEPTH_LIMIT == 6
+    assert bus.SWARM_MAX_MEMBERS == 0
+    assert bus.MEMBER_CAP_CEILING == 0
+    assert bus.DEPTH_LIMIT == 0
     assert loop_driver.MAX_ACTIVE_WORKERS == 16
     assert loop_driver.MAX_TREE_ACTIVE_WORKERS == 24
 
@@ -520,17 +524,28 @@ def test_v10_relaxed_limits_scale_depths_and_wal_convoy_removal(v10_env, monkeyp
     assert atts and atts[0]["sha256"] and atts[0]["bytes"] == len(huge_body.encode("utf-8"))
     assert bus.blob_resolve(sid, atts[0]["sha256"], db_path=db) is not None
 
-    # 2. 512KB artifact succeeds; DEPTH_LIMIT=6 enforced inside scope_open
+    # 2. 512KB artifact succeeds; 0 = unlimited depth + cycle guard, and explicit spawn_depth=6 enforced when configured
     big_art = bus.artifact_add(conn, sid, "coord_s", "big.log", body="X" * 100_000)
     assert int(big_art["id"]) > 0
     parent = sid
-    for d in range(1, bus.DEPTH_LIMIT):
+    for d in range(1, 8):
         child = f"{sid}:d{d}"
         res_d = bus.scope_open(conn, root_swarm_id=sid, parent_scope_id=parent, owner_session="coord_s", scope_id=child)
         assert int(res_d["depth"]) == d
         parent = child
-    with pytest.raises(ValueError, match="DEPTH_LIMIT"):
-        bus.scope_open(conn, root_swarm_id=sid, parent_scope_id=parent, owner_session="coord_s", scope_id=f"{sid}:d6")
+    # Cycle guard stays active even when DEPTH_LIMIT == 0
+    conn.execute("UPDATE scopes SET parent_scope_id=? WHERE scope_id=?", (f"{sid}:d7", f"{sid}:d2"))
+    conn.commit()
+    with pytest.raises(ValueError, match="cycle"):
+        bus.scope_open(conn, root_swarm_id=sid, parent_scope_id=f"{sid}:d7", owner_session="coord_s", scope_id=f"{sid}:d8")
+    conn.execute("UPDATE scopes SET parent_scope_id=? WHERE scope_id=?", (f"{sid}:d1", f"{sid}:d2"))
+    conn.commit()
+    bus.set_limits(spawn_depth=6)
+    try:
+        with pytest.raises(ValueError, match="DEPTH_LIMIT"):
+            bus.scope_open(conn, root_swarm_id=sid, parent_scope_id=f"{sid}:d5", owner_session="coord_s", scope_id=f"{sid}:d6_cap")
+    finally:
+        bus.set_limits(spawn_depth=0)
 
     # 3. claim_conflicts_prefix is strictly read-only (works on ?mode=ro without WAL write sweep!),
     #    while watchdog.run_once sweeps expired claims via bus.sweep_expired_claims.
