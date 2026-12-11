@@ -221,7 +221,101 @@ Checklist, all evidence-backed:
 
 ---
 
-## 9. Cadence after v25
+## 9. V25.8 — capacity, residency and deadlock freedom
+
+### Target
+
+- **32 live sessions on the current server**: a hot VRAM set plus warm RAM / cold NVMe sessions,
+  paged in on demand with ~2–3 s added latency. Agents mostly wait on tool calls, so paging is
+  acceptable outside the control plane.
+- **Tens to hundreds** on other hosts. The only hard limit is the number of hot/parallel slots.
+  Role definitions, tasks, scopes and messages are **not** capped.
+- No worker or helper can starve the coordinator, a lead, or an independent verifier.
+
+### Residency tiers
+
+| Tier | Medium | Page-in | Used by |
+|---|---|---|---|
+| **Hot** | VRAM | 0 | Primary, coordinator, chief of staff, active verifier, active leads, running workers |
+| **Warm** | RAM | 1–3 s | parked workers/helpers, idle leads |
+| **Cold** | NVMe | 2–3 s+ | idle sessions, completed workstreams |
+
+The scheduler pages an agent in when it has a turn, a message, a claim, or a verification request.
+Control/verify/lead sessions keep hot reservations; workers and helpers are parkable.
+
+### Slot classes
+
+| Class | Roles | Reservation | Preemptible | Can spawn |
+|---|---|---|---|---|
+| Control | Primary, coordinator, chief of staff, program office | 2 hot slots or 15–20% | No | Yes |
+| Verify | Independent verifier/auditor | 1 hot slot or 10% | No | No |
+| Lead | Active workstream leads | 1 hot slot per active lead | No | Workers |
+| Worker | Engineers, designers, researchers, writers, testers | Elastic | Park at a safe point | Helpers |
+| Helper | Depth-4 research/test/triage/format helpers | Elastic, lowest | Park immediately | No |
+
+Workers may borrow unused control/lead hot slots, but a control/lead request preempts the borrower.
+Helpers are never a dependency: if no helper slot is available, the worker does the subtask itself.
+
+### Admission and deadlock prevention
+
+- Spawns **queue**, never fail for “too many roles”.
+- Control/verify/lead requests jump the queue and preempt helpers first, then workers at safe points.
+- A spawn request does not hold a slot while waiting; no hold-and-wait.
+- Wait-for graph detection: cycle or control wait beyond threshold → park helper, then idle worker;
+  if nothing is safely preemptible, return typed `capacity_deadlock` with a fallback instruction.
+- Close always has a verifier slot; if verification capacity is genuinely unavailable, close returns
+  `verification_capacity_wait`, never a false `verified:true`.
+- `parallel_slots` is read from the host’s real limit (`delegation.max_concurrent_children`) and shown
+  on the board. `max_spawn_depth` is depth policy only; depth 4 must work.
+- Slot leases expire on crash; cancellation kills the process tree and releases the slot.
+
+### Acceptance
+
+- Fill all 16 hot slots with workers: coordinator, lead and verifier still act.
+- Fill all slots with helpers: a lead spawn parks a helper.
+- All workers waiting on helpers: fallback completes; no deadlock.
+- 32 live sessions with 16 hot: paging preserves state; page-in ≤3 s; control latency unaffected.
+- 100-slot simulation: one lead cannot monopolize; no role/tree/member cap.
+- 200 role definitions, 16 live slots: spawns queue; roles are not capped.
+- Crash/restart: slot leases expire; queue resumes.
+- Close during saturation: verifier reservation holds; no false verified close.
+
+### Implementation slices
+
+- [ ] `_bus/capacity.py`: slot classes, reservations, queue, leases, park/unpark, preemption, wait-for graph.
+- [ ] `hive_spawn` / lifecycle hooks: acquire/release slot; return `queued` instead of rejecting.
+- [ ] `_runner` residency adapter: page-out/page-in hooks for the host; no plugin-owned model runtime.
+- [ ] Board: `capacity` object (`total`, `hot`, `warm`, `cold`, `used_by_class`, `queued`, `preemptions`, `wait_p95`).
+- [ ] Watchdog: expired slot leases, starvation/deadlock alerts.
+- [ ] Tests: 16/32/100-slot matrix; 200 role definitions; helper fallback; crash/restart.
+- [ ] Docs: support matrix and operator guide for capacity/residency.
+
+---
+
+## 10. Remaining work ledger
+
+| Item | Severity | Status |
+|---|---|---|
+| GIT-02 env/shell escape (`GIT_DIR`, `GIT_WORK_TREE`, `bash -lc`) | P0 | open |
+| Verifier self-PASS / coordinator step-skip | P0 | open |
+| Tier-3 self-approval via `hive_scope(approval_resolve)` | P0 | open |
+| No five-minute first-run path | P0 | open |
+| SCALE-04 WAL checkpoint throttle | P1 | open |
+| COLD-03-R1 re-arm reuses suspended scope | P1 | open |
+| Depth-4 helpers / spawn-depth off-by-one | P1 | open |
+| Verifier write ban opt-out / claims not ACLs | P1 | open |
+| Primary self-suspend / dead coordinator replacement | P1 | open |
+| Reliability P1s: stuck closing, cross-process liveness, nudge delivery, watchdog supervisor, cancellation, generation fence | P1 | open |
+| API-06 artifact/attachment typed errors, 405, oversized replay seq | P2 | open |
+| API WS unknown-scope root fallback | P2 | open |
+| CI POSIX hook test (`chmod +x` fixture) | P1 release gate | open |
+| UI / OS / MKT / OPS audits (29 questions) | mixed | not started |
+| Marketplace checklist 12 UNVERIFIED | release gate | open |
+| Version bump / desktop rebuild / final audit | release gate | not started |
+
+---
+
+## 11. Cadence after v25
 
 - **Every PR:** domain probes for changed files + full unit suite; no full audit.
 - **Every release candidate:** full 101-question audit + scenario E2E + platform matrix.
