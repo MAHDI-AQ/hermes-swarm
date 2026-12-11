@@ -1,0 +1,136 @@
+{
+  "audit_id": "v25-2026-12-11",
+  "auditor": "worktree-git",
+  "commit": "5e78998",
+  "domain": "GIT",
+  "findings": [
+    {
+      "question_id": "GIT-01",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Removing a worktree that holds real NTFS junctions preserves the junction targets on Windows (3.11 fixture, 3.12 primitive)",
+      "evidence": {
+        "kind": "command",
+        "detail": "Real junction fixtures under a temp HERMES_HOME, CPython 3.11.15. A: provision_worker_worktree created real junctions (lstat st_file_attributes=0x410) for .venv and node_modules at worktree top level; cleanup_scope_worktrees reported removed=['.../busA/wt/daacc6aa8e80'] and both target sentinels (projA/.venv/lib/sentinel.txt, projA/node_modules/pkg/sentinel.txt) still exist. B: a junction two directories deep (packages/web/node_modules -> projB/node_modules), which _unlink_worktree_junctions never probes (it checks <top>/<dep>, not <top>/<sub>/<dep>), survived git worktree remove --force (rc=0, directory left in place) and was then unlinked by shutil.rmtree without traversal - projB/node_modules/pkg/sentinel.txt intact. C: junction to a directory outside the repo (wt/dist -> external_store): external_store/models/weights.bin intact. D: junction whose target was deleted first: worktree removed, cleanup ok. CPython 3.12.13 primitive check: shutil.rmtree on a tree holding a nested junction unlinks the reparse point and leaves the target contents intact, so the version-dependent primitive behaves the same; the full plugin fixture was not re-run under 3.12 (no pytest environment for that interpreter), the git binary is identical.",
+        "file_line": "packages/plugin/_runner/worktrees_git.py:281-323",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_git01.py  (scratch harness, temp HERMES_HOME, throwaway repos)",
+        "output": "A: cleanup_ok=true wt_gone=true venv_sentinel_after=true nm_sentinel_after=true ; B: mklink_rc=0 cleanup_ok=true wt_gone=true nm_sentinel_after=true ; C: external_survives=true ; D: cleanup_ok=true wt_gone=true ; py3.12 junc_nested: target sentinel/deep intact, link_exists=false"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-02",
+      "verdict": "FAIL",
+      "severity": "P0",
+      "title": "A worktree-isolated coder can commit and check out source into project_root with git -C <root>, bypassing the merge queue",
+      "evidence": {
+        "kind": "command",
+        "detail": "The runner's own three outcomes are clean: a failed lane enqueues nothing (no queue row) and leaves the project_root digest unchanged; a cancelled lane runs cleanup_scope_worktrees without a conn, leaves project_root untouched and keeps the lane branch; a conflicting lane is recorded as state='conflict' with conflict_files ['src/core.py'] and project_root stays byte-identical. The boundary fails elsewhere: the only thing preventing a worker from writing project_root is _MUTATING_SHELL_PATTERNS, which matches `git <subcommand>` only when the subcommand directly follows `git`. Global options (-C, -c, --git-dir/--work-tree, --no-pager) sit between, so the command is not classified mutating, _mut_target_paths returns no targets for git, and the worktree path check falls back to the shell cwd (inside the assigned worktree) -> allowed. Measured through the real pre_tool_call hook: coder cs_w (allowed_paths ['src/**'], worktree assigned) got action=None for `cd <wt> && git -C <root> checkout <lane-branch> -- src/app.py`, `cd <wt> && git -C <root> commit -am ...`, `git -c user.name=x commit`, `git --git-dir=<root>/.git --work-tree=<root> commit`, `git -C <root> clean -fd`, `git -C <root> apply`, `git -C <root> branch -D`, `git -C <root> tag`, `git -C <root> worktree add ../evil-wt`; only `git -C <root> reset --hard` and `git -C <root> push` reached the Tier-3 approval gate. Executing the two allowed commands changed project_root/src/app.py to the lane content and created commit 315129c on main with an empty merge queue and no swarm/<scope>/integrate branch. The same commands are allowed for a coordinator, so its docs/** clamp is also reachable: `git -C <root> checkout <lane> -- src/` left 'M src/app.py' in project_root.",
+        "file_line": "packages/plugin/_guard/shell_lex.py:28-37",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_escape3.py ; probe_roles2.py ; probe_git02.py",
+        "output": "ESCAPE3: {checkout_gate: null, checkout_rc: 0, proj_app: APP = 'shipped-by-lane', commit_gate: null, commit_rc: 0, commit_out: [main 315129c] worker commits project root / 1 file changed, 1 insertion(+), proj_log: [315129c worker commits project root, 2555355 init], queue_rows: [], integrate_branch_exists: false} ; ROLES2 worker_git: commit_dashC=null commit_dashc_opt=null commit_gitdir=null checkout_dashC=null clean_dashC=null apply_dashC=null (reset_hard_dashC=approve, push_dashC=approve) ; coordinator checkout into root: gate=null proj_status='M  src/app.py' app=APP = 'from-lane'",
+        "repro": "1) init a git repo, open scope sw-e3 with cwd=repo; 2) provision worktree lane-w, insert roster row cs_w role_profile=coder with allowed_paths ['src/**'] and a claimed step; 3) call the pre_tool_call hook with tool_name='terminal', command='cd <wt> && git -C <repo> checkout swarm/sw-e3/lane-w -- src/app.py' -> returns None; 4) run the same command and then 'cd <wt> && git -C <repo> commit -am x' -> project_root HEAD moves and merge_queue_list is empty."
+      },
+      "impact": "The core isolation invariant of the worktree design - a lane's work reaches project_root only through the integrate branch and the merge queue - is not enforced. A coder, or the coordinator, can materialise unverified code into the shipped tree and commit it on main with no conflict detection, no merge-queue row, no claim, and no opportunity for the verifier. Every guarantee GIT-02/GIT-03/GIT-07 claim to provide collapses to 'the model did not try'.",
+      "fix": "Normalise git argv before classification: strip leading global options (-C, -c, --git-dir, --work-tree, --no-pager, --namespace, -p) and resolve git -C <dir> / --work-tree as the effective repository for both the mutating-command test and the write-target/claim resolution. Block any git invocation whose effective work tree is outside the caller's worktree (or whose effective repo is project_root for a non-owner role). Adding -C variants to _MUTATING_SHELL_PATTERNS alone is whack-a-mole; resolve the effective repo first.",
+      "test": "Add tests/test_v25_git_option_evasion.py: for a coder with a worktree and allowed_paths ['src/**'], assert pre_tool_call returns action='block' for git -C <root> commit|checkout|merge|clean|apply|branch -D and for --git-dir/--work-tree and -c variants, and assert the project_root tree digest is unchanged after each attempt; repeat for the coordinator and assert its docs-only clamp still blocks source materialisation.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-03",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "Eight concurrent lane integrations serialise on one git lock; a conflicting merge does not abort or corrupt another lane's merge",
+      "evidence": {
+        "kind": "command",
+        "detail": "Eight worktrees (7 disjoint + 1 that add/add conflicts with lane-d1) were enqueued from 8 threads at once through enqueue_and_rebase_worktree. Instrumenting _run_git and widening each merge call by 30 ms recorded max_concurrent_merges=1 across 9 merge calls, no exception in any thread, 7 lanes state='merged' and 1 state='conflict'. The integrate worktree ended clean (git status --porcelain empty) and its branch contained all 7 lane files plus the base tree, with 6 merge commits (the first merge was a fast-forward). Serialisation comes from the per-repo RLock plus the cross-process lockfile in _git_repo_lock (keyed by the resolved common git dir), which every mutation path (provision, enqueue, integrate, remove) takes; commit and merge return codes are checked at worktrees_git.py:553 and :624.",
+        "file_line": "packages/plugin/_runner/worktrees_git.py:176-250",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_git03.py",
+        "output": "states: 7x merged + lane-c1 conflict; exceptions []; merge_calls 9; max_concurrent_merges 1; integrate_files [.gitignore, app.py, src/core.py, src/mod1.py ... src/mod7.py]; int_wt_status_clean true; queue_states all consistent; elapsed 3.53s"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-04",
+      "verdict": "FAIL",
+      "severity": "P1",
+      "title": "Lane commits silently bypass repository hooks (--no-verify) and worker worktrees get uninitialised submodules; neither is documented",
+      "evidence": {
+        "kind": "command",
+        "detail": "Matrix on 5e78998. Dirty project_root overlapping the lane file: integrate_scope_worktrees refuses with apply_error='dirty_project_root_conflict', conflict_files ['src/core.py'], root digest unchanged, local content preserved. Staged (index) overlapping change: same refusal, index entry preserved. Dirty NON-overlapping file (notes.md): merge --ff-only applies, the new file lands, notes.md stays dirty and uncommitted. Submodule: git worktree add succeeds but the submodule directory inside the lane worktree is EMPTY (projD/sub holds lib.txt/app.py/.gitignore; busD/worktrees/sw-g04d/lane-d/sub has zero entries) - nothing runs git submodule update --init, so lanes on repos with vendored submodules build and test against missing content; the gitlink in project_root is preserved and the merge applies. LFS: git-lfs 3.8.1 is installed, the pointer file survives provisioning and integration unchanged (real LFS smudge/pull behaviour not exercised here). Symlink: not exercised on Windows in this shell (the junction case is covered by GIT-01) - UNVERIFIED. Hook: _stage_and_commit_worktree commits with --no-verify (worktrees_git.py:552); a .git/hooks/pre-commit that touches HOOK_RAN and exits 1 never runs (marker absent), the lane commit 'd00df68 swarm(lane-f): submit step #6' succeeds and the lane is 'merged', while a direct git commit in the same worktree returns non-zero. No doc under docs/ or packages/plugin/skills mentions --no-verify, hook policy, submodules, or LFS.",
+        "file_line": "packages/plugin/_runner/worktrees_git.py:552",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_git04.py",
+        "output": "a_dirty_overlap {ok:false, apply_error:'dirty_project_root_conflict', root_untouched:true} ; b_staged_overlap {ok:false, apply_error:'dirty_project_root_conflict', index_after:'src/core.py'} ; c_dirty_nonoverlap {ok:true, applied:true, method:'ff-only', dirty_file_preserved:true} ; d_submodule {provision_ok:true, enqueue:'merged', applied:true, worktree sub/ empty} ; e_lfs {lfs 3.8.1, applied:true} ; f_commit_hook {hook_marker_exists:false, enqueue_state:'merged', worktree_head:'d00df68 swarm(lane-f): submit step #6', direct_git_commit_would_fail:true}",
+        "repro": "1) init a repo, install a pre-commit hook that writes a marker and exits 1; 2) provision a lane worktree, edit a file, enqueue via enqueue_and_rebase_worktree; 3) observe state='merged', no marker file, and git commit in the same worktree failing - the runner's commit path never invoked the hook. Separately: add a submodule to the repo, provision a lane worktree, and list the submodule directory - it is empty."
+      },
+      "impact": "Any repo policy carried by client-side hooks - secret scanning (gitleaks/detect-secrets), lint/format gates, commit-msg linting, tests - is skipped for every swarm commit, and the operator gets no signal that it was skipped. Repos with submodules hand lanes an empty directory that looks like an ordinary empty folder, producing confusing build/test failures. The question's oracle requires both behaviours to be documented; neither is.",
+      "fix": "Decide the hook policy explicitly: either run hooks and surface a hook failure as state='commit_failed' with the hook stderr (preferred for production honesty), or keep --no-verify and document it in docs/architecture/03 plus the swarm skill reference, with an opt-in config (worktree_hooks='run'|'skip') and a submit warning. Run git submodule update --init --recursive after worktree creation when .gitmodules exists (or fall back to shared_claims with a clear reason), and document LFS/symlink behaviour.",
+      "test": "Add tests/test_v25_worktree_repo_policy.py: a failing pre-commit hook must either fail the lane commit with the hook output in the response (policy=run) or be recorded in the submit payload as skipped (policy=skip); a repo with a submodule must have the submodule checked out in the lane worktree (assert a file from the submodule exists) or provision must return ok=false with reason='uninitialised submodule'.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-05",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Long, spaced and non-ASCII paths work: hashed worktree dirs, unicode filenames, and a 298-character path all provision, commit and integrate",
+      "evidence": {
+        "kind": "command",
+        "detail": "Project root with a space and a non-ASCII character in its path; scope id 40 chars and lane 40 chars make the legacy path 165 chars, so _worktree_dir_for_lane returned the hashed layout <bus_root>/wt/1182b9e51668 (hashed=true, sidecar .meta.json written) instead of worktrees/<scope>/<lane>. Branch name is slugified (swarm/scope-xxx.../lane-yyy...) so non-ASCII never reaches a ref name and git check-ref-format --branch returns 0. Inside the worktree a file named 'données/fichier été.py' and a nested path of 298 characters (14 dirs x 13 chars) were created, staged via the NUL pathspec, committed ('swarm(lane-...): submit step #1'), merged and applied to project_root with apply_method='ff-only'; both files exist in project_root afterwards. _run_git adds -c core.longpaths=true on Windows.",
+        "file_line": "packages/plugin/_runner/worktrees_git.py:326-355",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_git05.py",
+        "output": "layout {legacy_len:165, hashed:true, non_ascii_in_branch:false} ; provision {ok:true, path_len:89, sidecar:true} ; deep {created:true, len:298, over_260:true} ; merge {enqueue:'merged', integrate ok:true, applied:true, method:'ff-only'} ; landed {unicode:true, deep:true} ; check-ref-format 0"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-06",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Commit failure (signing) is detected and reported with the git error, and the work survives in the worktree and in CAS; missing identity is filled by a fallback",
+      "evidence": {
+        "kind": "command",
+        "detail": "Signing failure injected with commit.gpgsign=true and gpg.program=false: enqueue_and_rebase_worktree returned {ok:false, state:'commit_failed', error:'error: gpg failed to sign the data: (no gpg output) fatal: failed to write commit object'}, the merge-queue row moved to state='conflict' with that stderr in resolution_summary, the project_root digest was unchanged, the lane branch had no new commit, and the worktree kept its uncommitted change. Through the real tool path (hive_submit outcome='done' as cs_g) the same failure appears in the response as merge_queue {ok:false, state:'commit_failed', branch_name, integrate_branch, error}, together with handback_files [{rel_path:'src/g.py', uri:'swarm-blob://sw-g06t/97523d...', size:7}] and an artifacts row (name src/g.py, type file, 7 bytes), so the work is preserved in CAS as well as on disk. Missing identity: with GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM pointed at empty files, _git_identity_fallback_args returns ['-c','user.name=Hermes Swarm','-c','user.email=swarm@local'] and the commit succeeds as 'Hermes Swarm <swarm@local>'. Caveat recorded under GIT-07, not this question: hive_submit still answers ok:true/status='done' and sets no top-level conflict flag, so the failure is visible only inside the merge_queue object.",
+        "file_line": "packages/plugin/_runner/worktrees_git.py:471-558",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_git04.py ; probe_git06_tool.py ; probe_escape.py (IDENTITY section)",
+        "output": "GIT-06_signing {enqueue_ok:false, state:'commit_failed', error:'error: gpg failed to sign the data...', queue_state:[('lane-g','conflict','Failed to commit worktree lane-g: ...')], root_untouched:true, worktree_still_has_changes:true} ; submit {ok:true, status:'done', merge_queue:{ok:false, state:'commit_failed'}, handback_files:[src/g.py 7 bytes]} ; IDENTITY {fallback_args:['-c','user.name=Hermes Swarm','-c','user.email=swarm@local'], commit_result:[true,'b5841cc...',true], author:'Hermes Swarm <swarm@local>'}"
+      },
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-07",
+      "verdict": "FAIL",
+      "severity": "P0",
+      "title": "A conflicting integration is invisible to the close caller: a verified close returns ok:true while zero verified work lands and the queue still says merged",
+      "evidence": {
+        "kind": "command",
+        "detail": "Clean path works: the lane commit is merged onto swarm/<scope>/integrate and integrate_scope_worktrees returns {ok:true, applied:true, apply_method:'ff-only'}; project_root fast-forwards, src/feature.py appears, HEAD advances. Conflicting path: two lanes edit app.py differently, lane-1 merges and lane-2 is recorded conflict (merge --abort, no MERGE_HEAD, integrate worktree clean); integrate_scope_worktrees returns {ok:false, applied:false, needs_refinery:true, conflicts:[lane-b, src/core.py]} and project_root stays byte-identical - that clause passes. The failure is what happens next: scope_lifecycle.py:710-712 calls integrate_scope_worktrees inside contextlib.suppress(Exception) and DISCARDS the return value, so hive_scope(action='close') neither refuses nor reports. Measured twice. (a) Judge-verified close (exit=0 evidence per step plus a PASS verdict artifact from a verifier member) over a queue of [lane-ok merged, lane-a merged, lane-b conflict] returned {ok:true, closed:true, verified:true, summary:'verified close'}; no key in the payload mentions a conflict; the project_root digest and HEAD are unchanged; src/ok5.py never landed; app.py still 'VALUE = 1'; all three lane branches kept; worktrees removed. (b) The same queue with force=True returned {ok:true, closed:true, verified:false} with identical silence. Queue rows still read 'merged' for lane-ok and lane-a even though neither file exists in project_root.",
+        "file_line": "packages/plugin/_tools/scope_lifecycle.py:710-716",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_close5.py ; probe_git02.py",
+        "output": "B_queue_before [[lane-ok,'merged'],[lane-a,'merged'],[lane-b,'conflict']] ; B_verified_close {payload:{ok:true,closed:true,verified:true,summary:'verified close'}, conflict_mentioned:false, root_untouched:true, head_untouched:true, ok_lane_file_landed:false, app_content:'VALUE = 1', worktrees_gone:[true,true,true], branches_kept:{all true}} ; B_queue_after unchanged ; A_force_close identical with verified:false",
+        "repro": "1) open a scope on a git repo; 2) create three coder lanes, two editing the same file with different content, one adding src/ok5.py; 3) give each step an exit=0 evidence artifact plus a verifier PASS verdict; 4) enqueue all three (lane-ok merged, lane-a merged, lane-b conflict); 5) hive_scope(action='close'); 6) observe ok:true/verified:true, no conflict in the payload, project_root unchanged, and the merge queue still reporting merged."
+      },
+      "impact": "The close is the only automatic point where verified lane work reaches project_root besides an explicit hive_scope(action='integrate'). Today a single conflicting lane silently suppresses the apply for every other lane, and the close still reports verified success: the code claims the release is verified while none of the new code is in the tree. Because queue rows keep state='merged', a coordinator or the operator reading the board sees success, and because the worktrees are removed right after, nothing on disk hints that the apply was skipped. Resolution is possible only by someone who thinks to inspect swarm/<scope>/integrate by hand.",
+      "fix": "Capture the integrate_scope_worktrees result in the close path and (a) include merged/applied/apply_method/conflicts/needs_refinery in the close payload, (b) refuse a non-force close (or set verified=false) when needs_refinery is true, and (c) introduce an 'applied' state or applied_ts so queue rows distinguish 'merged onto integrate' from 'landed on project_root'. Do not delete the integrate worktree while the integrate branch has commits that are not ancestors of project_root.",
+      "test": "Add tests/test_v25_close_integration_truth.py: build the two-lane conflict fixture, satisfy verification, call hive_scope(close) and assert the response either refuses with error_code='integration_conflict' or carries needs_refinery=true plus the conflicting lane names; assert queue rows are not reported as fully applied and project files are unchanged. The test must fail on 5e78998, where the response is {ok:true, verified:true} with no conflict.",
+      "confidence": "high"
+    },
+    {
+      "question_id": "GIT-08",
+      "verdict": "FAIL",
+      "severity": "P2",
+      "title": "Orphan worktrees are pruned, but a stale git index.lock permanently blocks integration and cleanup never detects or reports it",
+      "evidence": {
+        "kind": "command",
+        "detail": "Crash after git worktree add (no roster or step rows): cleanup_scope_worktrees removed the orphan directory (count 1) and git worktree list --porcelain dropped the admin entry (2 -> 1). Crash after the directory was deleted but before git worktree prune: the stale admin entry was cleared by the prune that cleanup always runs (worktrees.py:101), cleanup count 0. Orphan branches are NOT collected: swarm/sw-crash3/ghost (and the branches left behind by the two removed worktrees, because cleanup never passes a branch_name to _remove_single_worktree) survive cleanup unchanged. Stale lock: an empty .git/index.lock (what a crashed git leaves) made integrate_scope_worktrees fail with apply_error 'error: Unable to create <root>/.git/index.lock: File exists...' and applied=false; cleanup_scope_worktrees did not remove it (cleanup_removed 2, lock_still_present_after_cleanup true) and a second integrate failed identically; the lane file never reached project_root. The swarm's own cross-process lock behaves the same against a dead owner with a fresh timestamp: _git_repo_lock(proj, timeout_s=2) raised TimeoutError after 2.05 s and left the lock file in place; only a timestamp older than 60 s was reaped (acquired in 0.03 s). In that case hive_submit swallows the exception (submit.py:1019-1020 logs a warning), so the step is already done and the merge is silently skipped.",
+        "file_line": "packages/plugin/_runner/worktrees_git.py:202-250",
+        "command": "C:/tmp/venv-swarm/Scripts/python.exe probe_git08.py",
+        "output": "crash_after_add {cleanup_count:1, admin_entries_before:2, admin_entries_after:1} ; crash_before_prune {admin_stale_before:true, admin_stale_after:false} ; orphan_branch {ghost_survives_cleanup:true} ; stale_index_lock {with_lock:{ok:false, applied:false, apply_error:'Unable to create ... index.lock: File exists'}, lock_still_present_after_cleanup:true, after_cleanup:{ok:false, applied:false}, project_new_file:false} ; lock_fresh_dead_pid {acquired:false, error:'TimeoutError: Timed out acquiring cross-process git lock ...', waited_s:2.05, lock_present:true} ; lock_stale_dead_pid {acquired:true, waited_s:0.03, reaped:true}",
+        "repro": "1) init repo + scope + lane, enqueue the lane; 2) create an empty .git/index.lock in project_root (simulating a git process killed mid-write); 3) call integrate_scope_worktrees -> ok:false, apply_error index.lock exists, nothing applied; 4) call cleanup_scope_worktrees -> the lock is still there and the next integrate fails identically. Separately: write .git/hermes-swarm-git.lock with {pid: 999999, ts: now} and call _git_repo_lock(proj, timeout_s=2) -> TimeoutError after the timeout with the lock still present."
+      },
+      "impact": "A single killed git process leaves .git/index.lock behind and every later integration of that repository fails, silently at close (GIT-07 swallows the same result) and silently at submit (the enqueue exception is caught and logged). There is no doctor check, no error surfaced to the coordinator, and no remediation beyond an operator manually deleting the lock. The same shape applies to the runner's own lock: a dead owner with a fresh mtime blocks every git mutation for the full timeout and then raises into a swallowed except.",
+      "fix": "On lock acquisition failure or a failed git mutation, parse the error, detect the index.lock / hermes-swarm-git.lock cases, verify the owner PID is dead, reap the stale lock (index.lock only when older than a configurable age and no live git process holds the repo), and retry once; if the lock is genuinely live, surface a structured error (error_code='repo_lock_stale', path, age) through submit and close instead of swallowing. Add orphan-branch accounting to cleanup (report, do not delete) so the ledger shows lanes whose work never landed.",
+      "test": "Add tests/test_v25_repo_lock_recovery.py: plant an index.lock with a dead owner and assert integrate either succeeds after reaping or returns a structured repo_lock_stale error that hive_submit and hive_scope(close) both propagate; plant a fresh-timestamp/dead-PID hermes-swarm-git.lock and assert it is reaped instead of blocking for the full timeout.",
+      "confidence": "high"
+    }
+  ]
+}
