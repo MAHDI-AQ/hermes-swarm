@@ -354,37 +354,11 @@ def lane_processes_alive(scope_id: str, sessions: Any = ()) -> bool:
 
 
 def _posix_descendants(root_pid: int) -> list[int]:
-    """Descendants of ``root_pid`` from ``/proc`` (best effort, no external process)."""
+    """Descendants of ``root_pid`` from the portable process table (best effort)."""
     children: dict[int, list[int]] = {}
-    try:
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                with open(f"/proc/{name}/stat", "rb") as fh:
-                    raw = fh.read()
-            except OSError:
-                continue
-            try:
-                tail = raw[raw.rindex(b")") + 2 :].split()
-                ppid = int(tail[1])
-            except (ValueError, IndexError):
-                continue
-            children.setdefault(ppid, []).append(int(name))
-    except OSError:
-        return []
-    out: list[int] = []
-    stack = [int(root_pid)]
-    seen: set[int] = set()
-    while stack:
-        cur = stack.pop()
-        for child in children.get(cur, ()):
-            if child in seen:
-                continue
-            seen.add(child)
-            out.append(child)
-            stack.append(child)
-    return out
+    for pid, ppid in _posix_process_rows():
+        children.setdefault(ppid, []).append(pid)
+    return descendant_pids(root_pid, max_depth=8, max_nodes=256, children_map=children)
 
 
 _killpg = getattr(os, "killpg", None)

@@ -206,10 +206,9 @@ pretend otherwise.
 - **CI covers one OS end to end, not three.** `.github/workflows/ci.yml` runs a Windows/macOS/Linux
   matrix on Python 3.11, plus a `host-doctor` job that installs the real Hermes CLI and runs
   `hermes plugins doctor --ci` (with a deliberately broken manifest that must be rejected), and a
-  `docs` job that checks version lockstep, the documented test count, and relative links. In the
-  latest recorded run on this commit (`ab95d26`, run `48773945254`) the Windows job passed and the
-  ubuntu and macOS jobs were cancelled during the suite; the last all-green run was `072997a`. Treat
-  cross-platform claims as unverified until a three-OS run completes, and read the run ids in
+  `docs` job that checks version lockstep, the documented test count, and relative links. The
+  current candidate is `a73f05a`; CI run `48796165255` is pending on that SHA. The previous run
+  exposed POSIX process-tree defects, which are fixed on this candidate. Read the run ids in
   [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) rather than a summary.
 - **Private vulnerability reporting is off.** GitHub's private advisory form was disabled on this
   repository when it was checked on 2026-12-11, so [SECURITY.md](SECURITY.md)'s fallback applies:

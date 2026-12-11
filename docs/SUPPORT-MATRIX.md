@@ -2,14 +2,15 @@
 
 This matrix records what was actually executed against this tree, not what is intended to work. The
 verification pass for this document was **2026-12-11** on branch `v25-production-readiness` at commit
-`ab95d26`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
+`a73f05a`, with the release version frozen at `24.0.0`. `24.0.0` is **not published**: GitHub
 Releases for this repository is empty and the newest tag is `v21.0.0`, so there is nothing to
 download for it yet — install from a checkout.
 
-Evidence is the recorded CI run **48773945254** at `ab95d26` plus commands run locally on the
-verification host below. The working tree also contained uncommitted v25 fixes while this pass was
-written, so a local run can differ from the committed SHA; the suite counts below are the
-CI-recorded ones for `ab95d26`.
+Evidence is the local Windows run plus CI run **48796165255** at `a73f05a`; the run was still in
+progress when this row was written. A local full-suite run at that commit was `807 passed, 4 skipped`
+(`811 collected`) on Windows 11 with Python 3.11.17. The working tree also contained uncommitted v25
+fixes while earlier passes were written, so a local run can differ from the committed SHA; the suite
+counts below are the local `a73f05a` counts until CI completes.
 
 ## Status definitions
 
@@ -51,11 +52,11 @@ interpreters from the absence of a declaration.
 
 | OS | Status | Evidence / notes |
 |---|---|---|
-| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | CI `windows-latest` on Python 3.11: run **48773945254** at `ab95d26` → `669 passed, 7 skipped` in 3m21s; desktop build, SSR surface, install + `--verify` all passed. Namespace gate passed locally; install dry-run exited `0`. |
+| Windows 11 x64 (`10.0.26200.8653`) | **Tested** | Local `a73f05a` on Python 3.11: `807 passed, 4 skipped` (`811 collected`); desktop build, SSR surface, Chromium verification, install + `--verify` all passed. CI run 48796165255 is the current-sha confirmation. |
 | Windows 10 | **Unverified** | Same installer code path is intended to work; no run in this tree. |
-| macOS (Apple silicon) | **Unverified** | The CI `macos-latest` job in run 48773945254 was cancelled mid-suite (`The operation was canceled.`); the desktop build, SSR check and installer did run. |
+| macOS (Apple silicon) | **Best effort / Unverified** | CI `macos-latest` on `a73f05a` is pending. The prior run exposed three POSIX process-tree defects; the portable `ps` tree walk and own-group kill guard are the fixes under test. |
 | macOS (Intel) | **Best effort / Unverified** | No run. |
-| Linux x86_64 (glibc) | **Unverified** | The CI `ubuntu-latest` job in the same run was cancelled mid-suite (last progress marker 74%); the desktop build, SSR check and installer did run, the suite did not finish. |
+| Linux x86_64 (glibc) | **Best effort / Unverified** | CI `ubuntu-latest` on `a73f05a` is pending. The prior run exposed the same POSIX process-tree defects now fixed. |
 | Linux arm64 | **Unverified** | No run. |
 | WSL2 | **Unverified** | No run. The Windows installer path is not a substitute for a native Linux run. |
 | Containers / CI containers | **Partially verified** | GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners execute the workflow; only the Windows job's suite step has completed (see above). |
@@ -64,7 +65,7 @@ interpreters from the absence of a declaration.
 
 | Python | Status | Notes |
 |---|---|---|
-| `3.11` | **Tested (test suite)** | CI `windows-latest`: `669 passed, 7 skipped` (676 collected), run 48773945254. |
+| `3.11` | **Tested (test suite)** | Local Windows 11 at `a73f05a`: `807 passed, 4 skipped` (`811 collected`); CI `macos-latest`/`ubuntu-latest` pending. |
 | `3.14.9` | **Tested (scripts)** | `install.py --dry-run`, `check_tool_namespaces.py`, and `audit_score.py --selftest` ran under this interpreter. |
 | `3.13.x` | **Unverified** | No run. `uv run` resolved to `3.13.15` when invoked, but the suite was not executed there. |
 | `3.12.x` | **Unverified** | No run. |
@@ -94,22 +95,22 @@ starts quoting a count again.
 
 | Component | Status | Evidence |
 |---|---|---|
-| Python plugin test suite | **Tested (CI, windows-latest)** | Run **48773945254** at `ab95d26`: `python -m pytest packages/plugin/tests -q --tb=short` → `669 passed, 7 skipped` in 3m21s (676 collected). |
-| Python plugin test suite on macOS / Linux | **Unverified** | Both jobs were cancelled mid-suite in that run; no completed pass is recorded. |
-| Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` locally (Node 26.4.0) and in CI (Node 20). |
-| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes in run 48773945254. |
-| Desktop bundle build | **Tested (CI)** | `node packages/desktop/build.mjs` ran on all three OSes in run 48773945254. |
-| Desktop headless Chromium suite | **Unverified** | Requires `npm install` in `packages/desktop/tests` and Playwright browsers; not run. |
+| Python plugin test suite | **Tested (local Windows + CI pending)** | Local `a73f05a`: `807 passed, 4 skipped` (`811 collected`). CI run 48796165255 is the current-sha confirmation. |
+| Python plugin test suite on macOS / Linux | **Best effort / Unverified** | The prior CI run exposed three POSIX process-tree defects; the fixes are on `a73f05a` and the new run is pending. |
+| Desktop SSR surface | **Tested** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks) locally (Node 26.4.0) and in CI (Node 20). |
+| Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes in the prior run; the `a73f05a` run is pending. |
+| Desktop bundle build | **Tested** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 lines, 1,017,161 bytes, `node --check OK`. |
+| Desktop headless Chromium suite | **Tested** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including the capacity/profile strip and windowed member grid. A real Hermes Desktop app mount remains unverified. |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
-| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes in run 48773945254. |
+| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes in the prior run; the `a73f05a` run is pending. |
 | Installer `--verify` | **Tested (CI, throwaway home)** | Exits `0` immediately after that install. On a long-lived host it can still fail with SHA-256 drift when the installed copy predates the checkout; that is expected drift, not a clean-install result. |
 | Uninstaller | **Tested** | Refuses while a gateway/desktop pid owns the home (`4 / LIVE_PROCESS`) or a file is held (`3 / IN_USE`) and changes nothing in either case; on success it detaches the halves into a quarantine, deletes them, and only then disables config. Proven by `test_v25_ops_recovery.py` and `test_v25_install_matrix.py`. |
 | Rollback + two-version drill | **Tested** | `scripts/rollback.py --drill --to <24.0.0> --candidate <24.1.0 copy>` runs install → upgrade → rollback → verify → bus round-trip and exits `0` (`test_rollback_drill_two_versions`). A live pid gives `4`, an unreadable database gives `5` with the install untouched. |
 | Support bundle | **Tested** | `scripts/support_bundle.py` writes a zip of versions, counters, doctor output, and a redacted log tail; a planted API key, bearer token, `sk-` key, email, and home path do not appear in any member (`test_support_bundle_redacts_secrets_and_paths`). |
 | Namespace gate | **Tested** | 9 + 7 tools, `0` collisions. |
 | Audit gate self-test | **Tested** | `python scripts/audit_score.py --selftest` → `PASS` (good=0, bad=1, empty=2). |
-| Full 101-question audit | **In progress** | `docs/v25/audit-ledger.md` is the status view (13 domains, per-domain PASS/FAIL, candidate SHA). This document does not restate its counts; read the ledger. |
+| Full 101-question audit | **Complete; blockers tracked** | 101/101 answered across 13 domains against `3857258`; the ledger records 76 PASS/16 open P0/P1 at that SHA and the fixes landed on this branch. Read `docs/v25/audit-ledger.md` for the authoritative per-domain status. |
 
 ## Feature scenarios
 

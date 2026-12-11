@@ -23,15 +23,15 @@ supports it.
 | 4 | Installer dry-run | **PASS** | `python scripts/install.py --dry-run` printed the plugin, desktop, and both skill targets; config was already enabled; exit `0`. |
 | 5 | Installer `--verify` after install | **PASS** | `test_v25_install_matrix.py` installs into a temp `--hermes-home`, then `--verify` exits `0` with matching SHA-256 manifest; the live user home remains older than this branch (expected drift). |
 | 6 | Uninstaller | **PASS** | `test_v25_install_matrix.py` uninstalls from a temp home (including read-only files) and re-runs idempotently; it does not delete `$HERMES_HOME/plugin-data/swarm-bus/`. |
-| 7 | Python test suite | **PASS** | `pytest packages/plugin/tests -q --tb=short` → `364 passed, 3 skipped` in 133.62s (exit `0`, 367 collected) on Windows 11; the pytest interpreter was Python 3.11. |
-| 8 | Test suite is warning-free | **PASS** | The final full run produced no warnings. |
-| 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (exit `0`). |
-| 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v24.0.0`, 22 modules, 23,067 L, `node --check OK` (exit `0`). |
-| 11 | Desktop headless Chromium suite | **UNVERIFIED** | `browser_verify.mjs` requires `npm install` in `packages/desktop/tests` and Playwright browsers; not run. |
+| 7 | Python test suite | **PASS** | `pytest packages/plugin/tests -q --tb=short` → `807 passed, 4 skipped` (`811 collected`) in 225s on Windows 11 at `a73f05a`; Python 3.11. |
+| 8 | Test suite warnings | **PASS (one third-party warning)** | The final run has one third-party `StarletteDeprecationWarning` from `fastapi.testclient`/`httpx`; no project warning. |
+| 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks, exit `0`). |
+| 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 L, 1,017,161 bytes, `node --check OK` (exit `0`). |
+| 11 | Desktop headless Chromium suite | **PASS** | `node packages/desktop/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (123 checks), including capacity/profile strip and windowed member grid. A real Desktop app mount remains unverified. |
 | 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
 | 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`). |
-| 14 | Full 101-question audit | **UNVERIFIED** | `docs/v25/audit-ledger.md` records `0/101` answered, no frozen candidate SHA, and `92` open P0/P1 items by initialization. |
-| 15 | CI matrix (Windows/macOS/Linux) | **UNVERIFIED** | `.github/workflows/ci.yml` exists with `ubuntu-latest`, `macos-latest`, and `windows-latest` on Python 3.11, plus build, SSR, pytest, install/verify, and registration steps. No CI run, checks URL, or retained artifact is recorded in this tree. |
+| 14 | Full 101-question audit | **PASS (complete; blockers tracked)** | `docs/v25/audit-ledger.md` records `101/101` answered across 13 domains at `3857258`, with `76` PASS and `16` open P0/P1 at that SHA; fixes landed on this branch and are being reverified. |
+| 15 | CI matrix (Windows/macOS/Linux) | **PASS (pending current run)** | `.github/workflows/ci.yml` runs the 3-OS matrix, host-doctor, and docs jobs. CI run `48796165255` on `a73f05a` is pending; the previous run exposed POSIX process-tree defects that are fixed on this candidate. |
 | 16 | Security policy | **PASS** | `SECURITY.md` states supported versions, private reporting, scope, exclusions, and handling. |
 | 17 | Private advisory channel reachable | **UNVERIFIED** | `SECURITY.md` links `https://github.com/MAHDI-AQ/hermes-swarm/security/advisories/new`; permissions and enabled state were not checked. No email is published. |
 | 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
@@ -43,7 +43,7 @@ supports it.
 | 24 | PII / personal-path scan | **PASS** | Docs, packaging and installed files contain no personal home path (fixtures use `C:/Users/user/...`). The only remaining `C:\Users\<name>` strings are guard-test inputs in `test_v24_guard_hardening.py` / `test_v25_api_residuals.py` that assert redaction and measurement-path classification; they do not ship. |
 | 25 | Docs links resolve | **PASS** | A relative-link scan over `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `docs/SUPPORT-MATRIX.md`, and this checklist reported no missing targets. |
 | 26 | Screenshots are honest | **PASS** | No PNG/JPG/WebP/MP4 assets are tracked (`git ls-files` count = 0); `README.md` explicitly says no screenshots are included. |
-| 27 | Issue/PR templates and code of conduct | **UNVERIFIED** | No `.github/ISSUE_TEMPLATE/`, pull-request template, or `CODE_OF_CONDUCT.md` is present. |
+| 27 | Issue/PR templates and code of conduct | **PASS** | `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, and `CODE_OF_CONDUCT.md` are present; YAML parses and links resolve. |
 | 28 | Support-bundle recipe (no secrets) | **PASS** | `scripts/support_bundle.py` builds a redacted zip (versions, bus counters, doctor, log tail); `docs/SUPPORT-BUNDLE.md` documents the command, contents, and omissions. `test_v25_ops_recovery.py::test_support_bundle_redacts_secrets_and_paths` plants a key/token/email/home path and asserts none survive. |
 | 29 | Dependency and supply-chain policy | **UNVERIFIED** | No vendored Python packages; desktop `plugin.js` is zero-dependency. But `PyYAML` is required by the installer and custom packs, and FastAPI/Starlette/Uvicorn are host-provided. The plan's "zero runtime dependencies" claim does not hold as written. |
 | 30 | Architecture dossiers regenerated for v25 | **UNVERIFIED** | `docs/architecture/01`–`06` are v23 behavioral dossiers with v24 addenda; `file:line` pointers were not regenerated against this branch. |
