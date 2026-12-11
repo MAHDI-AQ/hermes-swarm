@@ -282,6 +282,12 @@ def _on_pre_llm_call(
                             _rs._role_hint_put(session_id, _rs._SWARM_ARMED_HINT)
                     _maybe_title_composer_paste_session(session_id, user_msg)
 
+        # Stock hosts freeze plugin prompt sections for the whole session, so a cold-started
+        # session armed later can only learn the one-hop hive_* rule through this turn's hint.
+        # Covers natural-language opt-in and the /swarm + /swarm-goal commands (which queue it).
+        role_hint = _with_host_defer_hint(session_id, role_hint)
+
+
         if not (
             rearmed
             or role_hint
@@ -610,6 +616,71 @@ _ROOT_PROMPT_PREFIX = (
     f"{_rs._AUTHORITY_ORDER}"
 )
 
+# Hosts whose ``ctx.register_tool`` lacks the ``defer`` parameter (stock Hermes) cannot mark
+# hive_* as never-deferred, so the host's deferral layer hides them behind the tool_search
+# bridge. The extra prompt section below tells Primary to reach them in one direct hop.
+_HOST_TOOL_DEFER_SUPPORTED = True
+_HOST_DEFERRED_HIVE_HINT = (
+    "Host note: the `hive_*` swarm tools are deferred on this host. Invoke them directly by name in ONE "
+    "`tool_call` hop (e.g. `tool_call(calls=[{'name': 'hive_spawn', 'arguments': {...}}])`). "
+    "Do NOT call `tool_search` first — they are already registered and callable as-is."
+)
+
+
+def _set_host_tool_defer_support(supported: bool) -> None:
+    """Record whether the host's ``register_tool`` accepts ``defer`` (stock hosts do not)."""
+    global _HOST_TOOL_DEFER_SUPPORTED
+    _HOST_TOOL_DEFER_SUPPORTED = bool(supported)
+
+
+def _with_host_defer_hint(session_id: str, role_hint: str) -> str:
+    """Append the stock-host one-hop note to a mid-session armed hint, at most once.
+
+    The host composes plugin system-prompt sections once per session and reuses that text for
+    the rest of the session (KV-cache safety). A session that starts cold therefore renders
+    ``hermes-swarm-host-defer`` as "" and never re-renders it, even after the swarm is armed
+    later. The role-hint channel is the only mid-session delivery path left, so a queued
+    ``_SWARM_ARMED_HINT`` (natural-language opt-in or ``/swarm``/``/swarm-goal``) carries the
+    one-hop ``tool_call`` instruction with it exactly once.
+    """
+    note = "" if _HOST_TOOL_DEFER_SUPPORTED else _HOST_DEFERRED_HIVE_HINT
+    if not note or not role_hint or note in role_hint:
+        return role_hint
+    if _rs._SWARM_ARMED_HINT not in role_hint:
+        return role_hint
+    sid = str(session_id or "").strip()
+    with _rs._OPT_IN_LOCK:
+        frozen_off = _rs._STICKY_PROMPT_MODE.get(sid) is False
+    if not frozen_off:
+        # Turn-1 arm: the section still renders armed on the next compose and carries the note.
+        return role_hint
+    return f"{role_hint}\n\n{note}"
+
+
+def _session_is_armed(session_id: str) -> bool:
+    """Return True when ``session_id`` is an armed/active explicit swarm Primary (no sticky write)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    if _rs._is_opted_in_ram(sid):
+        return True
+    db_file = _rs._resolve_hook_db_path(sid)
+    if not (db_file and (not _rs._db_missing_for_default_open(db_file) or not _rs._is_default_open())):
+        return False
+    conn, must_close = _rs._open_hook_conn(sid)
+    if conn is None:
+        return False
+    try:
+        scope_id = _rs._resolve_scope_for_session(conn, sid, prefer_owned=True)
+        if not scope_id:
+            return False
+        scope = _rs._scope_get(conn, scope_id)
+        return bool(scope and _rs._is_explicit_swarm_scope(conn, scope))
+    except Exception:
+        return False
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
 
 def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
     """Sticky-per-session prompt section: empty for subagents/non-swarm; frozen after Turn 1 for KV-cache safety."""
@@ -625,24 +696,7 @@ def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
     if sticky is not None:
         return _ROOT_PROMPT_PREFIX if sticky else ""
 
-    opted_ram = _rs._is_opted_in_ram(sid)
-    result_flag = False
-    if opted_ram:
-        result_flag = True
-    else:
-        db_file = _rs._resolve_hook_db_path(sid)
-        if db_file and (not _rs._db_missing_for_default_open(db_file) or not _rs._is_default_open()):
-            conn, must_close = _rs._open_hook_conn(sid)
-            if conn is not None:
-                try:
-                    scope_id = _rs._resolve_scope_for_session(conn, sid, prefer_owned=True)
-                    if scope_id:
-                        scope = _rs._scope_get(conn, scope_id)
-                        result_flag = bool(scope and _rs._is_explicit_swarm_scope(conn, scope))
-                except Exception:
-                    result_flag = False
-                finally:
-                    _rs._close_conn(conn, force_close=must_close)
+    result_flag = _session_is_armed(sid)
 
     with _rs._OPT_IN_LOCK:
         _rs._STICKY_PROMPT_MODE[sid] = result_flag
@@ -650,6 +704,26 @@ def _system_prompt_section(session_info: Mapping[str, Any]) -> str:
         while len(_rs._STICKY_PROMPT_MODE) > _rs._TELEMETRY_CAP:
             _rs._STICKY_PROMPT_MODE.popitem(last=False)
     return _ROOT_PROMPT_PREFIX if result_flag else ""
+
+
+def _deferred_hive_tool_section(session_info: Mapping[str, Any]) -> str:
+    """Stock-host fallback: one-hop ``tool_call`` guidance, only for an armed swarm Primary.
+
+    Registered only when ``ctx.register_tool`` has no ``defer`` parameter. Kept as its own
+    section so ``_system_prompt_section`` stays byte-identical for KV-cache and existing
+    contracts.
+    """
+    if _HOST_TOOL_DEFER_SUPPORTED or not isinstance(session_info, Mapping):
+        return ""
+    if str(session_info.get("platform") or "").strip().lower() == "subagent":
+        return ""
+    sid = str(session_info.get("session_id") or "").strip()
+    if not sid:
+        return ""
+    with _rs._OPT_IN_LOCK:
+        sticky = _rs._STICKY_PROMPT_MODE.get(sid)
+    armed = sticky if sticky is not None else _session_is_armed(sid)
+    return _HOST_DEFERRED_HIVE_HINT if armed else ""
 
 
 def _register_delegation_provider(ctx: Any) -> None:

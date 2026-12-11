@@ -32,16 +32,19 @@ upstream acceleration, never a requirement.
 
 | Item | Color | Why it is flagged | V25 workstream | Exit oracle |
 |---|---|---|---|---|
-| Core SDK `defer=never` patch | **RED** | plugin-only invariant depends on an uncommitted core edit | V25.1 | stock host (no `defer` param) completes a Primary flow; zero `tool_search`; no core edits required |
-| `watchdog.py` 1,792 L | **AMBER** | six concerns in one module | V25.2 | `_watchdog/` subpackage; facade ≤150 L; no file >1,100 L; suite green |
-| `event_hub.py` 1,816 L | **AMBER** | pub/sub + live stream + sidecar + coalescing | V25.2 | `_hub/` subpackage; facade ≤150 L; cross-process sidecar tests green |
-| `policies.py` 1,446 L | **AMBER** | profiles + aliases + config + capability in one file | V25.2 | `_policies/` subpackage; public surface preserved |
+| Core SDK `defer=never` patch | **RED** | plugin-only invariant depends on an uncommitted core edit | V25.1 | **code complete**: stock-host fallback + frozen-prompt delivery shipped; core patch still installed, removal pending the v25 gate |
+| `watchdog.py` 1,792 L | **AMBER** | six concerns in one module | V25.2 | **done**: 24 L facade + `_watchdog/` (7 modules, max 709 L) |
+| `event_hub.py` 1,816 L | **AMBER** | pub/sub + live stream + sidecar + coalescing | V25.2 | **done**: 25 L facade + `_hub/` (4 modules, max 974 L) |
+| `policies.py` 1,446 L | **AMBER** | profiles + aliases + config + capability in one file | V25.2 | **done**: 22 L facade + `_policies/` (4 modules, max 631 L) |
 | Docs dossiers 01–06 | **AMBER** | v23 line numbers, addenda only | V25.6 | regenerated against the v25 tree; cited lines resolve |
 | Live multi-agent behavior | **AMBER** | never exercised on v24 | V25.5 | one software task + one knowledge task on the release candidate |
 | Real locked-file upgrade | **AMBER** | only simulated | V25.3 | real Windows handle held during install; exit 3; siblings intact |
 | macOS/Linux install | **AMBER** | no real runner yet | V25.3 | CI matrix green on all three OS |
 
 Anything that becomes red during the sprint blocks the release; it is not deferred to 25.1.
+
+**V25.2 receipt:** `346 passed, 2 skipped` on the branch; facades are 22–25 L; max Python module 974 L;
+every runtime module ≤1,100 L. Net +670 L is scaffolding, behavior-neutral.
 
 ---
 

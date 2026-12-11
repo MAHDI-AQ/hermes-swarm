@@ -237,7 +237,13 @@ def _make_swarm_goal_handler(ctx: Any):
             )
         session = (session_id or "").strip() or _rs._session_env_session()
         if session:
+            was_armed = _rs._is_user_armed(session)
             _rs.mark_swarm_opt_in(session, slash_or_skill=True, user_armed=True)
+            if not was_armed:
+                # Same mid-session channel as /swarm: _on_pre_llm_call prepends this hint to the
+                # next turn and, on hosts without register_tool(defer=...), appends the one-hop
+                # tool_call guidance whose prompt section was frozen while the session was cold.
+                _rs._role_hint_put(session, _rs._SWARM_ARMED_HINT)
         rc = _rs.get_runtime_config(refresh=True)
         raw_cap = rc.get("default_epoch_cap")
         if _path_utils is not None and callable(getattr(_path_utils, "clamp_nonneg_int", None)):
