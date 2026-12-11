@@ -83,10 +83,53 @@ def roster_try_reserve_spawn(
         return True, member_row(conn, scope_id, placeholder_session), "reserved"
     return _b._run_immediate(conn, _op)
 
+def _write_revive_audit(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    member: dict[str, Any] | None,
+    *,
+    tool_name: str,
+    decision: str,
+    new_state: str,
+    reason: str = "",
+) -> None:
+    """Record a roster revival (allow) or a refused un-retire (deny) in audit_chain + the events ledger."""
+    m = member or {}
+    cs = str(m.get("child_session") or "")
+    role = str(m.get("role_profile") or "")
+    allow = str(decision).lower() == "allow"
+    ev_type = "roster_revived" if allow else "roster_revive_refused"
+    payload = {
+        "child_session": cs,
+        "role_name": str(m.get("role_name") or ""),
+        "from_state": str(m.get("state") or ""),
+        "to_state": str(new_state or ""),
+        "tool": str(tool_name or ""),
+        "reason": str(reason or "")[:300],
+    }
+    try:
+        _b.audit_append(
+            conn,
+            scope_id,
+            actor_session=cs,
+            role=role,
+            event_type=ev_type,
+            tool_name=str(tool_name or "roster_guard"),
+            decision=("allow" if allow else "deny"),
+            reason=str(reason or ev_type)[:300],
+        )
+    except Exception:
+        pass
+    try:
+        _b.event_append(conn, scope_id, ev_type, actor=cs, payload=payload)
+    except Exception:
+        pass
+
+
 def roster_promote_spawn(
     conn: sqlite3.Connection, scope_id: str, placeholder_session: str, child_session: str, *, subagent_id: str = "",
     goal: str = "", context: str = "", toolsets: Any = None, model: str = "", provider: str = "", endpoint: str = "",
-    root_parent_session_id: str = "", allowed_paths: Any = None,
+    root_parent_session_id: str = "", allowed_paths: Any = None, allow_revive: bool = False,
 ) -> dict[str, Any] | None:
     """Atomically promote a reserved spawning placeholder to a live child_session with immutable Turn-1 resume metadata."""
     if not (scope_id and child_session):
@@ -97,6 +140,23 @@ def roster_promote_spawn(
         now, pid = _b._now(), os.getpid()
         ph = conn.execute("SELECT * FROM roster WHERE scope_id=? AND child_session=?", (scope_id, placeholder_session)).fetchone() if placeholder_session else None
         ex = conn.execute("SELECT * FROM roster WHERE scope_id=? AND child_session=?", (scope_id, child_session)).fetchone()
+        if ex is not None and str(ex["state"] or "") == _b.STATE_RETIRED:
+            if not allow_revive:
+                _write_revive_audit(
+                    conn, scope_id, dict(ex), tool_name="roster_promote_spawn", decision="deny",
+                    new_state=_b.STATE_ACTIVE,
+                    reason="refused retired->active promote; revival requires roster_revive or allow_revive=True",
+                )
+                return {
+                    **dict(ex),
+                    "ok": False,
+                    "revive_refused": True,
+                    "error": f"member {child_session!r} is retired; call roster_revive before promoting its spawn",
+                }
+            _write_revive_audit(
+                conn, scope_id, dict(ex), tool_name="roster_promote_spawn", decision="allow",
+                new_state=_b.STATE_ACTIVE, reason="explicit allow_revive promote",
+            )
         if placeholder_session and placeholder_session != child_session:
             conn.execute("UPDATE steps SET child_session=? WHERE scope_id=? AND child_session=?", (child_session, scope_id, placeholder_session))
             conn.execute("UPDATE claims SET holder_session=?, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (child_session, now, scope_id, placeholder_session))
@@ -150,7 +210,7 @@ def roster_upsert(
     role_name: str = "", role_profile: str = "coder", parent_session: str = "", model: str = "",
     provider: str = "", worktree_path: str = "", ephemeral: bool | int = 0, state: str = STATE_ACTIVE, channels: Any = "*",
     goal: str = "", context: str = "", toolsets: Any = None, endpoint: str = "", tip_session_id: str = "",
-    allowed_paths: Any = None, root_parent_session_id: str = "",
+    allowed_paths: Any = None, root_parent_session_id: str = "", allow_revive: bool = False,
 ) -> dict[str, Any]:
     if not child_session:
         raise ValueError("child_session is required")
@@ -162,6 +222,22 @@ def roster_upsert(
     ap_json = _b._to_json(list(allowed_paths) if isinstance(allowed_paths, (list, tuple, set)) else (allowed_paths if allowed_paths is not None else []), "[]")
     def _op() -> dict[str, Any]:
         ex = member_row(conn, scope_id, child_session)
+        if ex is not None and str(ex.get("state") or "") == _b.STATE_RETIRED and st != _b.STATE_RETIRED:
+            if not allow_revive:
+                _write_revive_audit(
+                    conn, scope_id, ex, tool_name="roster_upsert", decision="deny", new_state=st,
+                    reason=f"refused retired->{st} upsert; revival requires roster_revive or allow_revive=True",
+                )
+                return {
+                    **ex,
+                    "ok": False,
+                    "revive_refused": True,
+                    "error": f"member {child_session!r} is retired; call roster_revive (or pass allow_revive=True) to revive",
+                }
+            _write_revive_audit(
+                conn, scope_id, ex, tool_name="roster_upsert", decision="allow", new_state=st,
+                reason="explicit allow_revive upsert",
+            )
         canon = str(ex["child_session"]) if ex else child_session
         tip = tip_session_id or (child_session if ex and canon != child_session else "") or canon
         now, pid = _b._now(), os.getpid()

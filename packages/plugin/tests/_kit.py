@@ -45,6 +45,66 @@ def find_hermes_agent_dir() -> Path | None:
     return None
 
 
+def authed_app(app):
+    """Simulate the gateway's authentication seam for a bare ``TestClient`` app.
+
+    Hermes' dashboard middleware verifies the caller and attaches the session to
+    ``request.state`` before a plugin router runs; a bare ``TestClient(app)`` has no
+    such seam, so every mutation would (correctly) be refused as unauthenticated.
+    This wrapper stamps ``scope["state"]["session_id"]`` from an explicit
+    ``x-hermes-session-id`` header, else from the JSON body's ``viewer`` — i.e. it
+    plays the role of the gateway for tests that exercise authenticated mutations.
+    Production requests never traverse this wrapper.
+    """
+    import json as _json
+
+    async def _wrapped(scope, receive, send):
+        if scope.get("type") != "http":
+            return await app(scope, receive, send)
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in (scope.get("headers") or [])
+        }
+        session_id = (headers.get("x-hermes-session-id") or "").strip()
+        if session_id:
+            new_scope = {**scope, "state": {**scope.get("state", {}), "session_id": session_id}}
+            return await app(new_scope, receive, send)
+
+        body = b""
+        buffered = []
+        while True:
+            message = await receive()
+            buffered.append(message)
+            if message.get("type") == "http.disconnect":
+                break
+            body += message.get("body", b"")
+            if not message.get("more_body", False):
+                break
+        try:
+            payload = _json.loads(body or b"{}")
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict):
+            session_id = str(payload.get("viewer") or "").strip()
+
+        replayed = False
+
+        async def _replay():
+            nonlocal replayed
+            if replayed:
+                return {"type": "http.disconnect"}
+            replayed = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        state = dict(scope.get("state") or {})
+        if session_id:
+            state["session_id"] = session_id
+        return await app({**scope, "state": state}, _replay, send)
+
+    return _wrapped
+
+
 def load(name: str):
     """Import ``__init__``, ``bus``, ``store_schema``, ``loop_driver``, ``tools``, ``schemas``, ``board_state``, or ``dashboard.plugin_api``."""
     pkg = sys.modules.get(PKG)

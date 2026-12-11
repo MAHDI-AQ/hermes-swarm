@@ -8,6 +8,7 @@ import importlib.util
 import json
 import logging
 import os
+import tempfile
 import re
 import sqlite3
 import sys
@@ -331,10 +332,16 @@ def _signal_board_event(ld: Any = None) -> None:
 def _sensitive_text_roots() -> tuple[str, ...]:
     """Return every home-root prefix that must be collapsed before error text leaves the API."""
     roots: set[str] = set()
-    for env_key in ("HERMES_HOME", "USERPROFILE", "HOME"):
+    for env_key in ("HERMES_HOME", "USERPROFILE", "HOME", "TMPDIR", "TEMP", "TMP"):
         val = os.environ.get(env_key, "").strip()
         if val and len(val) >= 4:
             roots.add(val)
+    try:
+        tmp_root = str(tempfile.gettempdir())
+        if len(tmp_root) >= 4:
+            roots.add(tmp_root)
+    except Exception:
+        pass
     try:
         home = str(Path.home())
         if len(home) >= 4:
@@ -387,27 +394,93 @@ def _header_value(headers: Any, name: str) -> str:
     return ""
 
 
+#: Deployment-provided gateway session token (``HERMES_DASHBOARD_SESSION_TOKEN``),
+#: the only bearer the plugin can actually verify. When it is not provisioned the
+#: gateway mints a random per-process token the plugin cannot check, so mutations
+#: fall back to the host-attested request state (or the plugin's own viewer token).
+_GATEWAY_TOKEN_ENV = "HERMES_DASHBOARD_SESSION_TOKEN"
+_GATEWAY_TOKEN_HEADERS: tuple[str, ...] = ("x-hermes-session-token",)
+
+_MUTATION_AUTH_ERROR = (
+    "authentication required: this mutation needs a host-verified Hermes session "
+    "(dashboard request.state.session) or a configured credential "
+    "(X-Swarm-Viewer-Token / HERMES_SWARM_VIEWER_SECRET for the plugin, "
+    "HERMES_DASHBOARD_SESSION_TOKEN for a provisioned dashboard); a claimed viewer "
+    "and a caller-supplied session header are not proof of identity"
+)
+
+
+def _gateway_token_expected() -> str:
+    """Read the deployment dashboard token, supporting the ``file:`` indirection."""
+    raw = str(os.environ.get(_GATEWAY_TOKEN_ENV) or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("file:"):
+        try:
+            return Path(raw[len("file:"):]).read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            return ""
+    return raw
+
+
+def _gateway_token_matches(request: Any) -> bool:
+    """True only when the caller presented the deployment dashboard token verbatim."""
+    expected = _gateway_token_expected()
+    if not expected:
+        return False
+    provided = _header_value(getattr(request, "headers", None), _GATEWAY_TOKEN_HEADERS[0])
+    return bool(provided) and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _session_from_host_state(request: Any) -> str:
+    """Session id the *host* attached to the request (never a caller-supplied header)."""
+    if request is None:
+        return ""
+    state = getattr(request, "state", None)
+    if state is None:
+        return ""
+    for attr in ("session_id", "authenticated_session"):
+        val = getattr(state, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    native = getattr(state, "native_http_principal", None)
+    if isinstance(native, dict):
+        for key in ("session_id", "session"):
+            val = native.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    sess_obj = getattr(state, "session", None)
+    if sess_obj is not None:
+        sid = sess_obj.get("session_id") if isinstance(sess_obj, dict) else getattr(sess_obj, "session_id", None)
+        if isinstance(sid, str) and sid.strip():
+            return sid.strip()
+    return ""
+
+
+def _host_admitted(request: Any) -> bool:
+    """True when the Hermes host itself authenticated this request.
+
+    Only signals the caller cannot mint: a session object/principal the gateway
+    attached to ``request.state``, the hosted-plugin admission flag carried over the
+    host's private IPC, or the deployment dashboard token verified verbatim.
+    A bare ``x-hermes-session-id`` is *not* enough: any local process can set it,
+    which is exactly the SEC-02 loopback-forgery path.
+    """
+    if _session_from_host_state(request):
+        return True
+    state = getattr(request, "state", None)
+    if state is not None and getattr(state, "hosted_http_authenticated", None) is True:
+        return True
+    return _gateway_token_matches(request)
+
+
 def _authenticated_session(request: Any) -> str:
     """Extract authenticated chat session id from Hermes request context/headers if present."""
     if request is None:
         return ""
-    state = getattr(request, "state", None)
-    if state is not None:
-        for attr in ("session_id", "authenticated_session"):
-            val = getattr(state, attr, None)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        native = getattr(state, "native_http_principal", None)
-        if isinstance(native, dict):
-            for key in ("session_id", "session"):
-                val = native.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-        sess_obj = getattr(state, "session", None)
-        if sess_obj is not None:
-            sid = sess_obj.get("session_id") if isinstance(sess_obj, dict) else getattr(sess_obj, "session_id", None)
-            if isinstance(sid, str) and sid.strip():
-                return sid.strip()
+    sid = _session_from_host_state(request)
+    if sid:
+        return sid
     headers = getattr(request, "headers", None)
     for hdr in ("x-hermes-authenticated-session", "x-hermes-session-id", "x-session-id"):
         val = _header_value(headers, hdr)
@@ -824,6 +897,58 @@ def _resolve_viewer_or_error(
             return "", (), (board.refused(err) if mismatch else board.no_room(""))
         return "", (), {"ok": False, "error": err}
     return eff_viewer, aliases, None
+
+
+def _mutation_viewer(request: Any, claimed_viewer: str) -> tuple[str, str, bool]:
+    """Return ``(effective_viewer, error, refuse)`` for a *mutating* route.
+
+    A claimed ``?viewer=`` is never authorization on its own: the caller must be
+    admitted by the host (authenticated session/principal, hosted-plugin admission,
+    or a verified deployment dashboard token) or present a configured viewer
+    token/HMAC. Reads stay permissive for the local cockpit; writes do not.
+    """
+    effective, err, mismatch = _resolve_viewer_identity(request, claimed_viewer)
+    if err:
+        return "", err, mismatch
+    tok_err, token_active, _ = _check_viewer_token(request, effective)
+    if tok_err:
+        return "", tok_err, True
+    if not (_host_admitted(request) or token_active):
+        return "", _MUTATION_AUTH_ERROR, True
+    return effective, "", False
+
+
+def _resolve_mutation_viewer_or_error(
+    request: Any,
+    viewer: str,
+    stored_session: str,
+    response: Any,
+    *,
+    board: Any = None,
+) -> tuple[str, tuple[str, ...], dict[str, Any] | None]:
+    """Authenticate a mutation's viewer; refuse unauthenticated callers with 403.
+
+    Same alias/lineage rules as :func:`_resolve_viewer_or_error`, plus the
+    host-admission requirement for anything that writes.
+    """
+    eff_viewer, err, _mismatch = _mutation_viewer(request, viewer)
+    if err:
+        if response is not None:
+            response.status_code = 403
+        if board is not None:
+            return "", (), board.refused(err)
+        return "", (), {"ok": False, "error": err, "error_code": "unauthenticated"}
+    # A host-admitted request may still carry a stored_session; re-check aliases.
+    if str(stored_session or "").strip():
+        eff_viewer, aliases, err2, _mismatch2 = _resolve_viewer_and_aliases(request, viewer, stored_session)
+        if err2:
+            if response is not None:
+                response.status_code = 403
+            if board is not None:
+                return "", (), board.refused(err2)
+            return "", (), {"ok": False, "error": err2, "error_code": "unauthenticated"}
+        return eff_viewer, aliases, None
+    return eff_viewer, (eff_viewer,), None
 
 
 def _open_ro_board_room(

@@ -38,6 +38,11 @@ board_state = load("board_state")
 plugin_api = load("dashboard.plugin_api")
 
 
+def _host_req(session_id: str) -> SimpleNamespace:
+    """What the Hermes gateway attaches to a dashboard request before the plugin runs."""
+    return SimpleNamespace(state=SimpleNamespace(session_id=session_id), headers={})
+
+
 class _FakeCtx:
     def __init__(self, config: dict | None = None):
         self.config = config or {}
@@ -107,12 +112,16 @@ def v71_env(tmp_path, monkeypatch):
     init.register(ctx)
     tools.set_ctx(ctx)
     init._PLUGIN_CTX = ctx
-    conn = bus.connect(db)
+    conn = bus.connect(db, pooled=False)
     yield tmp_path, db, conn, ctx
     loop_driver.shutdown_runtime()
     loop_driver.reset_runtime_for_start()
     tools.set_ctx(None)
     init._PLUGIN_CTX = None
+    try:
+        conn.close()
+    except Exception:
+        pass
     bus.close_pooled(db)
 
 
@@ -490,7 +499,10 @@ def test_scenario_i_anti_self_judge_and_retired_wake_rejection(v71_env):
     post_res = json.loads(tools.hive_post({"scope_id": sid, "body": "@cli fix again", "to": "cli"}, session_id="owner_i"))
     assert post_res["ok"] is False and "retired" in post_res["error"].lower()
 
-    say_res = plugin_api.say({"viewer": "owner_i", "swarm": "sw_i", "action": "wake", "to": "cli", "body": "wake up"})
+    say_res = plugin_api.say(
+        {"viewer": "owner_i", "swarm": "sw_i", "action": "wake", "to": "cli", "body": "wake up"},
+        request=_host_req("owner_i"),
+    )
     assert say_res["ok"] is False and ("retired" in say_res["error"].lower() or "no live" in say_res["error"].lower())
 
 
@@ -591,7 +603,8 @@ def test_scenario_l_boot_reconcile_legacy_ro_migration_and_say_wake_retire_graph
             "to": "cli",
             "body": "Yes, use JSONL",
             "reply_to_seq": esc["message_id"],
-        }
+        },
+        request=_host_req("primary_l"),
     )
     assert wake_say["ok"] is True
     assert wake_say["woke"] is True
@@ -599,7 +612,9 @@ def test_scenario_l_boot_reconcile_legacy_ro_migration_and_say_wake_retire_graph
     assert bus.member_row(conn, "sw_l", "stale_a")["state"] == "active"
     assert conn.execute("SELECT resolved_ts FROM messages WHERE id=?", (esc["message_id"],)).fetchone()["resolved_ts"] is not None
 
-    retire_say = plugin_api.say({"viewer": "primary_l", "swarm": "sw_l", "action": "retire", "to": "cli"})
+    retire_say = plugin_api.say(
+        {"viewer": "primary_l", "swarm": "sw_l", "action": "retire", "to": "cli"}, request=_host_req("primary_l")
+    )
     assert retire_say["ok"] is True and retire_say["retired"] is True
     assert bus.member_row(conn, "sw_l", "stale_a")["state"] == "retired"
 
@@ -906,7 +921,10 @@ def test_orbital_drift_7_ui_api_all_scope_workstreams_hex_and_clean_objectives(v
     assert tr["ok"] is True and tr["count"] == 1
 
     bus.roster_park(conn, root, "sim_od7", next_state="waiting")
-    say_all = plugin_api.say({"viewer": "prim_od7", "swarm": root, "scope_id": "all", "action": "wake", "to": "sim", "body": "Check orbit"})
+    say_all = plugin_api.say(
+        {"viewer": "prim_od7", "swarm": root, "scope_id": "all", "action": "wake", "to": "sim", "body": "Check orbit"},
+        request=_host_req("prim_od7"),
+    )
     assert say_all["ok"] is True and say_all["woke"] is True
 
     p = board_state.state_payload(conn, root, viewer="prim_od7", scope_id="all")

@@ -50,6 +50,16 @@ _TIER3_CURL_MUT_RE = re.compile(
     re.IGNORECASE,
 )
 _TIER3_LOCALHOST_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/|\?|#|$)", re.IGNORECASE)
+#: A loopback target in either ``scheme://host:port/path`` or bare ``host:port/path`` form.
+_TIER3_LOOPBACK_TARGET_RE = re.compile(
+    r"^(?:https?://)?(?P<host>localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?P<path>/[^\s'\"`<>|;&)]*)?$",
+    re.IGNORECASE,
+)
+#: The dashboard/plugin REST surface. A *mutating* loopback call here is an
+#: escalation primitive (it can resolve approvals, steer the room, or fork a
+#: scope), so it is never treated as a harmless local health check.
+_DASHBOARD_API_PATH_RE = re.compile(r"/api/plugins/[A-Za-z0-9_.\-]+", re.IGNORECASE)
+_TIER3_POWERSHELL_MUT_RE = re.compile(r"(?:^|\s)(?:-Method|-M)\s*(?:=|:)?\s*(?:POST|PUT|PATCH|DELETE)\b", re.IGNORECASE)
 _TIER3_HTTP_URL_RE = re.compile(r"https?://[^\s'\"`<>|;&)]+", re.IGNORECASE)
 _TIER3_METADATA_HOST_RE = re.compile(
     r"\b(?:169\.254\.169\.254|100\.100\.100\.200|metadata\.google\.internal"
@@ -246,6 +256,35 @@ def _is_segment_tier3_reset_hard(seg: str) -> bool:
     if target_ref.startswith(("swarm/", "origin/swarm/")):
         return False
     return True
+
+
+def _loopback_dashboard_mutation_targets(seg: str) -> list[str]:
+    """Loopback URLs in *seg* that point at a dashboard/plugin REST surface."""
+    hits: list[str] = []
+    cands = list(_TIER3_HTTP_URL_RE.findall(seg))
+    cands += re.findall(r"(?<![\w.:/-])(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/[^\s'\"`<>|;&)]*", seg, re.IGNORECASE)
+    for u in cands:
+        m = _TIER3_LOOPBACK_TARGET_RE.match(u.strip())
+        if m is None:
+            continue
+        path = m.group("path") or ""
+        if path and _DASHBOARD_API_PATH_RE.search(path):
+            hits.append(u)
+    return hits
+
+
+def _is_segment_tier3_loopback_dashboard_mut(seg: str) -> bool:
+    """True for a mutating loopback call into the dashboard/plugin API.
+
+    SEC-02: the dashboard route can resolve Tier-3 approvals, so the plugin's own
+    loopback endpoint is never exempt from the gate just because it is local.
+    """
+    low = seg.lower()
+    curl_mut = bool(_TIER3_CURL_MUT_RE.search(seg)) and "curl" in low
+    ps_mut = bool(_TIER3_FETCH_VERB_RE.search(seg)) and bool(_TIER3_POWERSHELL_MUT_RE.search(seg))
+    if not (curl_mut or ps_mut):
+        return False
+    return bool(_loopback_dashboard_mutation_targets(seg))
 
 
 def _is_segment_tier3_curl_mut(seg: str) -> bool:
@@ -583,6 +622,8 @@ def _match_tier3_shell_text(cmd: str, *, _depth: int = 0) -> str:
                     return label
             if _is_segment_tier3_reset_hard(seg):
                 return "git reset --hard"
+            if _is_segment_tier3_loopback_dashboard_mut(seg):
+                return "loopback dashboard API mutation"
             if _is_segment_tier3_curl_mut(seg):
                 return "external curl mutation"
             if _is_segment_tier3_metadata_fetch(seg):

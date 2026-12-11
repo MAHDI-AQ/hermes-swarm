@@ -261,7 +261,11 @@ def test_v19_audit_chain_tier3_approvals_oracle_and_tournaments(v19_env):
     from plugin.dashboard import plugin_api
     app = FastAPI()
     app.include_router(plugin_api.router)
-    client = TestClient(app)
+    from _kit import authed_app
+
+    # The gateway authenticates the caller and attaches request.state.session; a bare
+    # TestClient has no such seam, so simulate it for authenticated mutations.
+    client = TestClient(authed_app(app))
 
     assert _call_tool(ctx, "hive_scope", {"action": "audit_verify", "scope_id": "sw-v19-gov"})["verified"] is True
     r_aud = client.get("/audit/verify", params={"swarm": "sw-v19-gov", "viewer": "sess_v19_pri"})
@@ -274,5 +278,26 @@ def test_v19_audit_chain_tier3_approvals_oracle_and_tournaments(v19_env):
     )
     assert r_403.status_code == 403
 
-    r_ok = client.post("/approvals/resolve", json={"swarm": "sw-v19-gov", "id": act_id, "action": "approve", "viewer": "sess_v19_pri"})
+    # SEC-02: the owner may not approve an action it filed itself, so the happy path uses a
+    # teammate's queued action (the realistic approver/actor split).
+    _c19 = bus.connect(db)
+    try:
+        teammate_pending = bus.pending_action_enqueue(
+            _c19,
+            "sw-v19-gov",
+            actor_session="sess_v19_worker",
+            tool_name="terminal",
+            args_json=json.dumps({"command": "git push origin main"}),
+            args_sha256="5" * 64,
+            tier=3,
+            reason="teammate git push",
+        )
+        teammate_id = int(teammate_pending["id"])
+    finally:
+        _c19.close()
+
+    r_self = client.post("/approvals/resolve", json={"swarm": "sw-v19-gov", "id": act_id, "action": "approve", "viewer": "sess_v19_pri"})
+    assert r_self.status_code == 403 and "self-approval" in r_self.json()["error"]
+
+    r_ok = client.post("/approvals/resolve", json={"swarm": "sw-v19-gov", "id": teammate_id, "action": "approve", "viewer": "sess_v19_pri"})
     assert r_ok.status_code == 200 and r_ok.json()["ok"] is True

@@ -19,6 +19,9 @@ _TRIMMED_TEXT_CHARS = 8192
 _ACTIVE_TEXT_TRIM_THRESHOLD = 1024
 _MAX_RECENT_TOOLS = 24
 _SETTLED_TTL_S = 6.0
+# One writer may serve several rooms into the same bus dir; its shard must carry all
+# of them (never one room overwriting another's snapshot).
+_SIDECAR_ROOT_SNAP_TTL_S = 60.0
 
 
 class LiveMemberStreamStore:
@@ -37,6 +40,9 @@ class LiveMemberStreamStore:
         self._local_cleared: set[str] = set()
         self._bus_dir: str = ""
         self._root_bus_dirs: dict[str, str] = {}
+        # dkey -> {root_swarm_id: (cached_ts, active_turns, streams)}; keeps a shard
+        # carrying every room this writer published into that bus dir.
+        self._sidecar_roots: dict[str, dict[str, tuple[float, dict[str, Any], dict[str, Any]]]] = {}
 
     def bind_bus_dir(self, bus_dir: str | os.PathLike[str] | None, *, root_swarm_id: str = "") -> None:
         dkey = _sidecar._canonical_dir_key(bus_dir)
@@ -90,6 +96,34 @@ class LiveMemberStreamStore:
                 }
         return active_turns, streams
 
+    def _merged_sidecar_snapshot_locked(
+        self,
+        dkey: str,
+        root_swarm_id: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Union this writer's snapshots for *every* room it published into ``dkey``.
+
+        A per-writer shard is a single file, so writing only the room that changed
+        last would erase the writer's other rooms. Cache each room's newest snapshot
+        and merge them (oldest first, so newer entries win). Caller holds ``self._lock``.
+        """
+        rid = str(root_swarm_id or "").strip()
+        per_dir = self._sidecar_roots.setdefault(dkey, {})
+        now = time.time()
+        for stale_key in [k for k, v in per_dir.items() if (now - float(v[0])) > _SIDECAR_ROOT_SNAP_TTL_S]:
+            per_dir.pop(stale_key, None)
+        active_turns, streams = self._sidecar_snapshot_locked(rid)
+        if active_turns or streams:
+            per_dir[rid] = (now, active_turns, streams)
+        else:
+            per_dir.pop(rid, None)
+        merged_at: dict[str, Any] = {}
+        merged_streams: dict[str, Any] = {}
+        for key in sorted(per_dir, key=lambda k: float(per_dir[k][0])):
+            merged_at.update(per_dir[key][1])
+            merged_streams.update(per_dir[key][2])
+        return merged_at, merged_streams
+
     def mirror_sidecar(
         self,
         *,
@@ -103,7 +137,7 @@ class LiveMemberStreamStore:
         if not bdir:
             return False
         with self._lock:
-            active_turns, streams = self._sidecar_snapshot_locked(root_swarm_id)
+            active_turns, streams = self._merged_sidecar_snapshot_locked(bdir, root_swarm_id)
         if not active_turns and not streams and not activity:
             return _sidecar.write_live_state_sidecar(bdir, None, force=True)
         live_rev, inproc_act, inproc_tele = _collect_inproc_activity_and_telemetry(root_swarm_id)
@@ -681,6 +715,7 @@ class LiveMemberStreamStore:
         with self._lock:
             self._entries.clear()
             self._active_turns.clear()
+            self._sidecar_roots.clear()
             dirs = list(dict.fromkeys([d for d in (self._bus_dir, *self._root_bus_dirs.values()) if d]))
         for d in dirs:
             _sidecar.write_live_state_sidecar(d, None, force=True)

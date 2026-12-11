@@ -200,6 +200,63 @@ def _validate_contract_requirements(
                 errors.append(f"field {pname!r} must be {ptype}")
     return errors
 
+def _submit_replay_signature(summary: str, files_changed: list[str] | None) -> tuple[str, list[str]]:
+    return (" ".join(str(summary or "").split()), sorted(str(f) for f in (files_changed or [])))
+
+
+def _find_prior_submit(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    attempt: int,
+    status_norm: str,
+    summary: str,
+    files_changed: list[str] | None,
+) -> dict[str, Any] | None:
+    """Return the already-recorded result of an identical (scope, step, attempt, status, payload) submit.
+
+    The delta artifact and the board message are written in the same transaction by ``step_submit``, so the
+    artifact row doubles as the crash-safe idempotency record: a retried ``hive_submit`` after a crash (or a
+    plain duplicated call) resolves to the prior message instead of appending another completion report.
+    """
+    want_summary, want_files = _submit_replay_signature(summary, files_changed)
+    if not want_summary:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT id, body, meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=?"
+            " AND type='delta' AND name='submit' ORDER BY id DESC LIMIT 5",
+            (scope_id, int(step_id), int(attempt)),
+        ).fetchall()
+    except Exception:
+        return None
+    for r in rows:
+        meta = _t._driver._json_loads(r["meta_json"], {})
+        if not isinstance(meta, dict):
+            continue
+        if str(meta.get("status") or "").strip().lower() != status_norm:
+            continue
+        got_summary, got_files = _submit_replay_signature(str(r["body"] or ""), list(meta.get("files_changed") or []))
+        if got_summary != want_summary or got_files != want_files:
+            continue
+        message_id, board_seq = 0, 0
+        head = f"step #{int(step_id)} ("
+        try:
+            msg_rows = conn.execute(
+                "SELECT id, board_seq, body FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT 200",
+                (scope_id,),
+            ).fetchall()
+        except Exception:
+            msg_rows = []
+        for m in msg_rows:
+            body = str(m["body"] or "")
+            if body.startswith(head) and want_summary[:120] in body:
+                message_id, board_seq = int(m["id"]), int(m["board_seq"] or 0)
+                break
+        return {"artifact_id": int(r["id"]), "message_id": message_id, "board_seq": board_seq, "status": status_norm}
+    return None
+
+
 def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     with _t._open_tool_ctx(
         args,
@@ -334,6 +391,31 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         structured_bundle["artifacts_produced"] = artifacts_produced
     if structured_output:
         structured_bundle["structured_output"] = structured_output
+    status_hint = {"completed": "done", "complete": "done", "ok": "done", "success": "done"}.get(raw_status, raw_status or "done")
+    if (
+        status_hint == "done"
+        and not raw_verdict
+        and not judge_without_own_step
+        and not (step_prof.can_judge or caller_is_judge)
+    ):
+        # LIFE-05: an identical replay of an already-recorded submission returns the prior result
+        # (same message id/board_seq), skips attachment/artifact re-writes, and never appends a
+        # second completion message to the board.
+        prior = _find_prior_submit(
+            conn, scope_id, step_id, max(1, int(step.get("attempt") or 1)), "done", summary, files_changed
+        )
+        if prior is not None:
+            return _t._ok(
+                scope_id=scope_id,
+                step_id=step_id,
+                status=str(step.get("status") or prior["status"]),
+                message_id=prior["message_id"],
+                board_seq=prior["board_seq"],
+                artifact_id=prior["artifact_id"],
+                idempotent_replay=True,
+                note="Replay of an already-recorded submission for this step/attempt; no new board message was posted.",
+                next="End your turn now to wait for review or follow-up updates.",
+            )
     ctx = kwargs.get("ctx") or _t.get_ctx()
     submit_attempt_hint = max(1, int(step.get("attempt") or 1))
     stored_atts = _t._ingest_attachments(
@@ -868,6 +950,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         if (
             isinstance(gate, dict)
             and gate.get("evidence_ok") is False
+            and gate.get("evidence_declared", True)
             and not step_is_coord
             and not is_judge_role
             and step_eff.can_write
@@ -949,10 +1032,17 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         ctx,
     )
     final_status = sres.get("status", status_norm) if isinstance(sres, dict) else status_norm
+    msg_fields: dict[str, Any] = {}
+    if isinstance(sres, dict):
+        if int(sres.get("message_id") or 0) > 0:
+            msg_fields["message_id"] = int(sres["message_id"])
+        if int(sres.get("board_seq") or 0) > 0:
+            msg_fields["board_seq"] = int(sres["board_seq"])
     return _t._ok(
         scope_id=scope_id,
         step_id=step_id,
         status=final_status,
+        **msg_fields,
         **({"note": coerced_pass_note} if coerced_pass_note else {}),
         **({"attachments": stored_atts} if stored_atts else {}),
         **({"handback_files": handback_files} if handback_files else {}),

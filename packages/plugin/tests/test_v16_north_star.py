@@ -35,6 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import os
 from _kit import canonical_version, find_hermes_agent_dir, load
 
 init = load("__init__")
@@ -499,6 +500,7 @@ def test_v16_fact_upsert_batch_retire_claim_release_guard_coalesce_and_auth(v16_
     assert post_ret["ok"] is False and "retired" in post_ret["error"].lower()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="MSYS /c/... path semantics are Windows-only")
 def test_v16_msys_scratch_tools_dir_qa_own_scratch_and_delegate_copy(v16_env, monkeypatch):
     """MSYS /c/... own-scratch, <HERMES_HOME>/tools/ RO exemption, QA own-scratch writes/evidence & role-aware delegate_task copy."""
     hh_dir, ws_dir, ctx = v16_env

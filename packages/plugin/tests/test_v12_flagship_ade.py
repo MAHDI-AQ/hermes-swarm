@@ -376,7 +376,9 @@ def test_v12_hive_artifact_publish_slice_annotate_and_sha_stem_dedup(v12_env):
     rep_id = rep["artifact_id"]
 
     sl = json.loads(tools.hive_artifact({"action": "slice", "scope_id": sid, "artifact_id": rep_id, "start_line": 2, "end_line": 3}, session_id="prim_a"))
-    assert sl["ok"] is True and sl["total_lines"] == 4 and sl["truncated"] is True and sl["text"] == "line 2 finding\nline 3 fix"
+    assert sl["ok"] is True and sl["total_lines"] == 4 and sl["truncated"] is True
+    assert sl["text"].startswith(init.DATA_PREFIX)
+    assert "line 2 finding\nline 3 fix" in sl["text"]
 
     img_slice_fail = json.loads(tools.hive_artifact({"action": "slice", "scope_id": sid, "artifact_id": pub1["artifact_id"], "start_line": 1, "end_line": 2}, session_id="prim_a"))
     assert img_slice_fail["ok"] is False

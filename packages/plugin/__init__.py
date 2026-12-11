@@ -98,6 +98,21 @@ def _register_optional_middleware(ctx: Any) -> None:
     return None
 
 
+def _supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
+    """Return only the kwargs ``fn`` can accept (``**kwargs`` means all of them).
+
+    Host APIs evolve; a plugin must degrade to the minimal call instead of
+    raising ``TypeError`` and aborting load on an older Hermes.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidates)
+    return {name: value for name, value in candidates.items() if name in params}
+
+
 def register(ctx: Any) -> None:
     """Register the 9 hive_* tools, 18 lifecycle/gate hooks, prompt section, provider, slash commands, skills, and teardown."""
     rt = _rs._rt
@@ -197,12 +212,17 @@ def register(ctx: Any) -> None:
             ctx.register_tool(**reg_kw)
 
     if hasattr(ctx, "register_system_prompt_section"):
-        ctx.register_system_prompt_section("hermes-swarm", _hooks._system_prompt_section, position="after_memory", max_chars=1200)
+        section_reg = ctx.register_system_prompt_section
+        sections: list[tuple[str, Any, int]] = [("hermes-swarm", _hooks._system_prompt_section, 1200)]
         if not supports_defer:
             # Stock hosts defer plugin tools by default; tell Primary to reach hive_* in one direct hop.
-            ctx.register_system_prompt_section(
-                "hermes-swarm-host-defer", _hooks._deferred_hive_tool_section, position="after_memory", max_chars=400
-            )
+            sections.append(("hermes-swarm-host-defer", _hooks._deferred_hive_tool_section, 400))
+        for section_id, section_fn, section_chars in sections:
+            section_kw = _supported_kwargs(section_reg, {"position": "after_memory", "max_chars": section_chars})
+            try:
+                section_reg(section_id, section_fn, **section_kw)
+            except Exception as exc:
+                _rs.logger.warning("hermes-swarm prompt section %s registration skipped: %s", section_id, exc)
     _hooks._register_delegation_provider(ctx)
 
     for hook_name, fn in (
@@ -226,7 +246,11 @@ def register(ctx: Any) -> None:
         ("swarm-resume", _commands._make_swarm_campaign_ctl_handler(ctx, "campaign_resume", "resumed"), "Resume a paused swarm campaign.", "none"),
         ("swarm-replay", _commands._make_swarm_replay_handler(ctx), "Time-travel replay of swarm state at a given sequence number (<seq> or <scope_id>:<seq>).", "text"),
     ):
-        ctx.register_command(cmd_name, cmd_fn, description=desc, argument_mode=arg_mode)
+        cmd_kw = _supported_kwargs(ctx.register_command, {"description": desc, "argument_mode": arg_mode})
+        try:
+            ctx.register_command(cmd_name, cmd_fn, **cmd_kw)
+        except Exception as exc:
+            _rs.logger.warning("hermes-swarm command %s registration skipped: %s", cmd_name, exc)
 
     skills_dir = Path(__file__).parent / "skills"
     try:

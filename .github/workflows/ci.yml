@@ -61,9 +61,6 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           node packages/desktop/tests/surface.test.mjs
 
-      - name: Plugin test suite (bus, tools, hooks, board, installer)
-        run: python -m pytest packages/plugin/tests -q --tb=short
-
       - name: Install into a throwaway HERMES_HOME and verify
         env:
           HOME_DIR: ${{ runner.temp }}/ci-hermes-home
@@ -71,6 +68,11 @@ jobs:
           python scripts/install.py --hermes-home "$HOME_DIR" --dry-run
           python scripts/install.py --hermes-home "$HOME_DIR"
           python scripts/install.py --hermes-home "$HOME_DIR" --verify
+
+      - name: Plugin test suite (bus, tools, hooks, board, installer)
+        env:
+          HERMES_HOME: ${{ runner.temp }}/ci-hermes-home
+        run: python -m pytest packages/plugin/tests -q --tb=short
 
       - name: Plugin registration smoke (plugins doctor or direct import)
         env:

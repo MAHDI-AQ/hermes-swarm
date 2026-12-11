@@ -304,7 +304,9 @@ def _on_pre_llm_call(
         # Only refresh config on active/armed sessions
         _rs._maybe_refresh_config()
 
-        conn, must_close = _rs._open_hook_conn(session_id)
+        # Read-only: the pre-LLM hot path must not write (KV-cache safety), and a
+        # read-only handle never runs schema init/CREATE TABLE on first use.
+        conn, must_close = _rs._open_hook_conn(session_id, read_only=True)
         if conn is None:
             parts = [p for p in (role_hint, rearmed) if p]
             return {"context": "\n\n".join(parts)[: _rs.REARM_MAX_CHARS * 2]} if parts else None
@@ -351,10 +353,16 @@ def _on_pre_llm_call(
                                             params = inspect.signature(replay_fn).parameters
                                         except Exception:
                                             params = {}
-                                        if "ctx" in params:
-                                            replay_fn(conn, root_id, ctx=_rs.get_plugin_ctx())
-                                        else:
-                                            replay_fn(conn, root_id)
+                                        # The hot pre-LLM path holds a read-only handle; a replay
+                                        # mutates, so it borrows a write connection for the call.
+                                        rw_conn, rw_close = _rs._open_hook_conn(session_id)
+                                        try:
+                                            if "ctx" in params:
+                                                replay_fn(rw_conn, root_id, ctx=_rs.get_plugin_ctx())
+                                            else:
+                                                replay_fn(rw_conn, root_id)
+                                        finally:
+                                            _rs._close_conn(rw_conn, force_close=rw_close)
                 except Exception as exc:
                     logger.debug("pre_llm_call root owner rebind/replay skipped: %s", exc)
 
@@ -667,7 +675,7 @@ def _session_is_armed(session_id: str) -> bool:
     db_file = _rs._resolve_hook_db_path(sid)
     if not (db_file and (not _rs._db_missing_for_default_open(db_file) or not _rs._is_default_open())):
         return False
-    conn, must_close = _rs._open_hook_conn(sid)
+    conn, must_close = _rs._open_hook_conn(sid, read_only=True)
     if conn is None:
         return False
     try:
