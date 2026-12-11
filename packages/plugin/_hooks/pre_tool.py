@@ -844,6 +844,108 @@ def _git_join_wrapper_commands(tokens: list[str], idx: int) -> list[str]:
     return cmds
 
 
+def _git_substitution_bodies(text: str) -> list[str]:
+    """Bodies of ``$(…)`` and backtick command substitutions, including quoted/nested ones.
+
+    A command substitution runs its body in a subshell with the caller's cwd and environment,
+    so a git call there moves a repository the segment tokenizer never sees:
+
+    * ``G=`git -C <root> commit -am x`; $G`` — backticks are not word characters, but the
+      tokenizer keeps them inside the assignment value, so the invocation is invisible;
+    * ``echo `git -C <root> commit -am x``` and ``X="$(git -C <root> commit -am x)"`` —
+      the substitution sits inside or after a normal command word;
+    * nested forms (``X="$(echo `git …`)"``) resolve because each body is parsed again.
+
+    Single quotes suppress substitution (the shell would not run the text), so a body inside
+    ``'…'`` is not returned; double-quoted bodies are, exactly like the shell does.
+    """
+    s = str(text or "")
+    n = len(s)
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < n:
+        ch = s[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            quote = "'"
+            i += 1
+            continue
+        if ch == '"':
+            quote = None if quote == '"' else '"'
+            i += 1
+            continue
+        if ch == "`":
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                # Inside backticks a backslash only escapes `` ` ``, `\`, `$` and newline; a
+                # Windows path's separators (`C:\Users\…`) must survive verbatim.
+                if s[j] == "\\" and j + 1 < n and s[j + 1] in ("`", "\\", "$", "\n"):
+                    buf.append(s[j + 1])
+                    j += 2
+                    continue
+                if s[j] == "`":
+                    break
+                buf.append(s[j])
+                j += 1
+            if j < n:
+                body = "".join(buf).strip()
+                if body:
+                    out.append(body)
+                i = j + 1
+                continue
+            i += 1
+            continue
+        if s[i : i + 2] == "$(":
+            depth = 1
+            j = i + 2
+            buf = []
+            while j < n:
+                c = s[j]
+                if c == "\\" and j + 1 < n:
+                    buf.append(c)
+                    buf.append(s[j + 1])
+                    j += 2
+                    continue
+                if s[j : j + 2] == "$(":
+                    depth += 1
+                    buf.append("$(")
+                    j += 2
+                    continue
+                if c == "(":
+                    depth += 1
+                    buf.append(c)
+                    j += 1
+                    continue
+                if c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                    buf.append(c)
+                    j += 1
+                    continue
+                buf.append(c)
+                j += 1
+            if depth == 0:
+                body = "".join(buf).strip()
+                if body:
+                    out.append(body)
+                i = j + 1
+                continue
+            i += 2
+            continue
+        i += 1
+    return out
+
+
 def _iter_git_invocations(
     cmd: str, base_cwd: str = "", *, _depth: int = 0, _base_env: Mapping[str, str] | None = None
 ) -> list[dict[str, Any]]:
@@ -880,6 +982,12 @@ def _iter_git_invocations(
     # (`awk '...system("git ...")...' | sh`, `printf 'git commit ...' | bash`): the git call is
     # then nowhere in the argv the guard parses.
     stdin_shell_write = bool(_GIT_EMBEDDED_WRITE_RE.search(expanded_text))
+    # Command substitution bodies run in a subshell with this cwd and environment: a git call
+    # there (`G=`git -C <root> commit -am x`; $G`, `echo `…``, `X="$(…)"`) is a real invocation
+    # the segment tokenizer never sees, so it is parsed and classified on its own.
+    if _depth < 3:
+        for body in _git_substitution_bodies(text):
+            out.extend(_iter_git_invocations(body, anchor, _depth=_depth + 1, _base_env=sticky_env))
     for raw, toks in segs:
         first = _git_basename(toks[0])
         if first in ("cd", "pushd", "popd", "chdir"):

@@ -20,6 +20,7 @@ bus = load("bus")
 loop_driver = load("loop_driver")
 init = load("__init__")
 tools = load("tools")
+pre_tool = load("_hooks.pre_tool")
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -293,6 +294,69 @@ def test_git02_env_and_shell_wrappers_cannot_target_project_root(env):
         assert res is None, f"lane work blocked: {cmd} -> {res}"
 
 
+def test_git02_command_substitution_cannot_target_project_root(env):
+    """GIT-02 P0: `G=`git …`; $G`, `echo `…``, `X="$(…)"` run git the argv parser never saw.
+
+    A command substitution body executes in a subshell with the caller's cwd and environment,
+    so the git call it holds is a real invocation. Backticks are ordinary characters to the
+    tokenizer and a quoted `$(…)` collapses into a single literal, which left
+    ``_iter_git_invocations`` empty and the command classified as read-only.
+    """
+    base, conn, _db = env
+    repo = base / "repo-g02sub"
+    base_sha = _init_repo(repo)
+    scope = "sw-g02sub"
+    _open_scope(conn, scope, repo, base_sha, "owner_g02sub")
+    bus_root = base / "bus-g02sub"
+    _step_id, wtp, branch = _lane(conn, scope, repo, bus_root, base_sha, "lane-w", "cs_sub")
+
+    head_before = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    project_root = str(repo)
+    escape_cases = [
+        f"G=`git -C {project_root} commit -am x`; $G",
+        f"`git -C {project_root} commit -am x`",
+        f"echo `git -C {project_root} commit -am x`",
+        f'X="$(git -C {project_root} commit -am x)"',
+        f"Y=$(git -C {project_root} checkout {branch} -- src/app.py)",
+        f'X="$(echo "$(git -C {project_root} commit -am x)")"',
+        f'G=$(git -C {project_root} commit -am x); eval "$G"',
+        f"cd {wtp} && G=`git -C {project_root} commit -am x`; $G",
+    ]
+    for cmd in escape_cases:
+        res = init._on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": cmd, "workdir": str(wtp)},
+            session_id="cs_sub",
+            tool_call_id="tc-sub",
+        )
+        assert isinstance(res, dict) and res.get("action") == "block", f"not blocked: {cmd} -> {res}"
+
+    # Nothing landed: the project root's HEAD and tracked file are untouched.
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == head_before
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    # The body is parsed, not dropped: the substitution is a resolved `commit` invocation.
+    invs = pre_tool._iter_git_invocations(f"G=`git -C {project_root} commit -am x`; $G", str(wtp))
+    assert any(inv.get("sub") == "commit" and inv.get("dash_c") == [project_root] for inv in invs), invs
+
+    # Lane-local substitutions and read-only root reads keep working.
+    lane_forms = [
+        f'X="$(git -C {wtp} rev-parse HEAD)"',
+        f"VER=$(git -C {wtp} rev-parse --short HEAD); echo $VER",
+        f'echo "$(git -C {project_root} status --short)"',
+        f'echo "$(date)"',
+        f"git -C {wtp} commit -am wip",
+    ]
+    for cmd in lane_forms:
+        res = init._on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": cmd, "workdir": str(wtp)},
+            session_id="cs_sub",
+            tool_call_id="tc-lane",
+        )
+        assert res is None, f"lane work blocked: {cmd} -> {res}"
+
+
 def test_git02_coordinator_cannot_materialise_source_via_env_or_wrappers(env):
     """A docs-clamped coordinator stays clamped when git is redirected through env/wrappers."""
     base, conn, _db = env
@@ -324,6 +388,9 @@ def test_git02_coordinator_cannot_materialise_source_via_env_or_wrappers(env):
         f'bash -lc "git -C {repo} commit -am source"',
         f"GIT_INDEX_FILE={gd / 'index'} git add src/app.py",
         "git -c alias.z=commit z -am source",
+        # Command substitution runs in a subshell the argv parser never tokenizes.
+        f"G=`git -C {repo} commit -am source`; $G",
+        f'X="$(git -C {repo} commit -am source)"',
     ]
     for cmd in blocked:
         res = init._on_pre_tool_call(

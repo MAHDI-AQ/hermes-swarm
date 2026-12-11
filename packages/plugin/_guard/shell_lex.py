@@ -37,6 +37,8 @@ _CMD_WRAPPER_PREFIX = (
     r"(?:(?:sudo|doas|command|builtin|nohup|exec|env|time|nice|xargs|start|call|then|do|else)\b"
     r"(?:\s+[A-Za-z_][A-Za-z0-9_]*=\S*)*\s+"
     r"|(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?|bash|sh|zsh|dash|fish)\s+(?:[-/][A-Za-z][\w-]*\s+)*"
+    # `@echo off` batch syntax: `@rd /s /q x` is the same built-in with echo suppressed.
+    r"|@\s*"
     r")*"
 )
 _CMD_PATH_PREFIX = r"(?:[A-Za-z]:)?(?:[^\s;&|()<>]*[\\/])?"
@@ -177,7 +179,22 @@ _SHELL_ASSIGN_RE = re.compile(
     r"(?:^|[;\n|&({]\s*)(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s;|&)>\r\n]+)"
 )
 _SHELL_VAR_REF_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
-_SHELL_CD_RE = re.compile(r"(?:^|[;\n|&({]\s*)cd\s+(?:\"([^\"]+)\"|'([^']+)'|([^\s;|&)\r\n]+))(?=\s*(?:&&|;|\n|$))")
+_SHELL_CD_RE = re.compile(
+    # `cd /d <dir>` (cmd.exe drive-qualified form) and bare `cd <dir>`; a following `&`
+    # backgrounds the cd without ending the segment, so it counts as a terminator too.
+    r"(?:^|[;\n|&(]\s*)cd\s+(?:/d\s+)?(?:\"([^\"]+)\"|'([^']+)'|([^\s;|&)\r\n]+))(?=\s*(?:&&|&|;|\n|$))",
+    re.IGNORECASE,
+)
+# cmd.exe `for` loops: `for %i in (a b) do rd /s /q %i`, `for /r <dir> %f in (*) do del %f`,
+# `for /d %d in (*) do move %d x`, and `@`-silenced forms. The loop variable is substituted
+# before the body is classified, otherwise the body names no operand at all and a clamped
+# caller cannot tell what it deletes.
+_CMD_FOR_EXPAND_RE = re.compile(
+    r"^\s*for\s+"
+    r"(?:(?:/(?:d|l)\b|/r\b(?:\s+([^\s()]+))?|/f\s+(?:\"[^\"]*\"|'[^']*'|\S+))\s+)*"
+    r"((?:%%)?%[A-Za-z])\s+in\s*\(([^)]*)\)\s+do\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
 _SHELL_TOKEN_SPLIT_RE = re.compile(r"""'([^']*)'|"([^"]*)"|(\S+)""")
 _SHELL_VAR_ASSIGN_RE = re.compile(
     r"(?:^|[\s;|&(])(?:set\s+)?(?:(\$env:|\$)?([A-Za-z_][A-Za-z0-9_]{0,31}))\s*=\s*(['\"]?)([^'\"&\r\n;|]+?)\3(?=$|[\s;&|)])",
@@ -778,6 +795,21 @@ def _split_shell_ops_outside_quotes(cmd: str) -> list[tuple[str, str]] | None:
             prev_op = cmd[i : i + 2]
             i += 2
             continue
+        if ch == "&":
+            # A bare `&` backgrounds the preceding command and starts the next one:
+            # `echo a & rm -rf <dir>`, `cd /d <dir> & rd /s /q <dir>`. `>&`/`<&`/`&>` are
+            # redirections, not separators, so they keep their place in the token.
+            if cmd[i + 1 : i + 2] == ">" or "".join(cur).rstrip().endswith((">", "<")):
+                cur.append(ch)
+                i += 1
+                continue
+            seg_s = "".join(cur).strip()
+            if seg_s:
+                segs.append((prev_op, seg_s))
+            cur = []
+            prev_op = ch
+            i += 1
+            continue
         if ch in ("|", ";", "\n"):
             seg_s = "".join(cur).strip()
             if seg_s:
@@ -1186,7 +1218,37 @@ def _shell_base_name(tok: str) -> str:
     """Lower-case command word of a token (path and ``.exe`` stripped)."""
     s = str(tok or "").strip()
     s = s.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    # `@rd /s /q x` is the batch spelling of `rd /s /q x` with echo suppressed.
+    s = s.lstrip("@")
     return re.sub(r"\.(?:exe|com|bat|cmd)$", "", s)
+
+
+def _cmd_for_expansions(seg: str) -> list[str]:
+    """Command lines a cmd.exe ``for`` loop runs, with ``%i`` replaced by each item.
+
+    ``for %i in (<dir>) do rd /s /q %i`` names no operand until the loop variable is
+    substituted: the body's target is the item list, so every iteration is rebuilt and
+    classified exactly like the literal spelling of the same intent.
+    """
+    m = _CMD_FOR_EXPAND_RE.match(str(seg or "").strip())
+    if not m:
+        return []
+    root = str(m.group(1) or "").strip()
+    var = m.group(2)
+    items = [t for t in re.split(r"[\s,]+", m.group(3)) if t]
+    body = m.group(4).strip()
+    if not items or not body:
+        return []
+    if root and root not in (".", "\\", "/"):
+        # `for /r <root> %f in (*) do del %f`: the loop variable is fully qualified under the
+        # root, so a relative item is anchored there, not on the shell's cwd.
+        base = root.rstrip("/\\")
+        items = [
+            it if re.match(r"^[A-Za-z]:[\\/]", it) or it.startswith(("/", "\\\\", "~")) else f"{base}/{it}"
+            for it in items
+        ]
+    var_re = re.compile(re.escape(var), re.IGNORECASE)
+    return [var_re.sub(lambda _m, item=item: item, body) for item in items]
 
 
 def _shell_skip_wrapper(toks: list[str], idx: int, base: str) -> int:
@@ -1478,6 +1540,21 @@ def _strip_redirect_tokens(tokens: list[str]) -> list[str]:
     return out
 
 
+def _shell_icacls_operands(args: list[str]) -> tuple[list[str], list[str]]:
+    """``icacls <path...> /grant <subject>:<perm>``: only the leading paths are operands.
+
+    ``u:f`` / ``*S-1-5-32-545:f`` after ``/grant`` name a trustee and a permission, not a
+    file. Reading them as paths turned a legitimate in-lane ``icacls src /grant u:f`` into a
+    write to ``<cwd>/u:f`` outside the lane's allowed paths.
+    """
+    lead: list[str] = []
+    for tok in args:
+        if str(tok)[:1] in ("/", "-"):
+            break
+        lead.append(str(tok))
+    return _shell_operand_kinds(lead, win_flags=True)
+
+
 def _shell_operand_tokens(
     toks: list[str], *, prev_seg: str = "", depth: int = 0
 ) -> tuple[list[str], list[str]]:
@@ -1486,6 +1563,8 @@ def _shell_operand_tokens(
     if not verb:
         return [], []
     args_tail = _strip_redirect_tokens(toks[idx + 1 :])
+    if verb == "icacls":
+        return _shell_icacls_operands(args_tail)
     if verb in _SCRIPT_INPLACE_VERBS:
         return _shell_script_inplace_operands(verb, args_tail)
     if verb in ("find", "gfind"):
@@ -1550,6 +1629,72 @@ def _shell_mutating_abs_operands(seg: str) -> list[str]:
 _MUTATION_OPTIONAL_OPERAND_VERBS = frozenset({"tee"})
 
 
+def _shell_inline_bodies(analyzed: Mapping[str, Any]) -> list[str]:
+    """Quoted/heredoc payloads an inline shell dispatch (`bash -c`, `cmd /c`) executes."""
+    if not _INLINE_SHELL_DISPATCH_RE.search(str(analyzed.get("skeleton") or "")):
+        return []
+    bodies = [*(analyzed.get("quoted_literals") or ()), *(analyzed.get("heredoc_bodies") or ())]
+    return [str(b) for b in bodies if str(b or "").strip()]
+
+
+def _shell_text_mutation_unresolved(text: str, *, _depth: int = 0) -> bool:
+    """Unresolved-target test for one shell text (see ``_shell_path_mutation_unresolved``)."""
+    for cand in _shell_candidate_texts(text):
+        if not _is_mutating_terminal_text(cand):
+            continue
+        analyzed = _analyze_shell(cand)
+        if _depth < 3:
+            # `cmd /c "…"` / `bash -c "…"`: the payload is the command that runs.
+            for body in _shell_inline_bodies(analyzed):
+                if _shell_text_mutation_unresolved(body, _depth=_depth + 1):
+                    return True
+        handled = False
+        prev_seg = ""
+        for seg in _split_shell_segments_outside_quotes(cand) or ():
+            expanded = _cmd_for_expansions(seg)
+            prev = prev_seg
+            prev_seg = seg
+            if expanded:
+                handled = True
+                if _depth < 3 and any(
+                    _shell_text_mutation_unresolved(body, _depth=_depth + 1) for body in expanded
+                ):
+                    return True
+                continue
+            toks = _tokenize_shell_segment(seg)
+            if not toks:
+                continue
+            idx, verb = _shell_head_verb(toks)
+            if not verb:
+                continue
+            if verb in _MUTATION_OPTIONAL_OPERAND_VERBS:
+                handled = True
+                continue
+            args_tail = toks[idx + 1 :]
+            abs_o, rel_o = _shell_operand_tokens(toks, prev_seg=prev, depth=0)
+            if abs_o or rel_o:
+                handled = True
+                continue
+            if verb in _SCRIPT_INPLACE_VERBS or verb in ("find", "gfind", "tar", "bsdtar", "gtar", "unzip", "dd"):
+                # Conditional verbs only mutate under their write flags; when this segment is not
+                # itself mutating it is a read (`tar -tf`, `sed s/a/b/ f`) with no target.
+                handled = True
+                if _has_mutating_measurement_flag(seg):
+                    return True
+                continue
+            if verb in _XARGS_BINS and not _shell_xargs_command(args_tail):
+                handled = True
+                continue  # bare `xargs` is `xargs echo`
+            if verb in _PATH_OPERAND_VERBS or verb in _XARGS_BINS or verb in _FOREACH_PIPELINE_VERBS or verb in _PS_START_PROCESS_VERBS:
+                return True
+        if not handled and _WIN_CMD_MUTATING_VERB_RE.search(analyzed["skeleton"]):
+            # The command is classified as a mutation (`@rd /s /q …`, an unexpanded `for` body,
+            # a spelling the token walk could not attribute) but no verb — and therefore no
+            # operand — was resolved. A clamp cannot prove containment, so fail closed.
+            return True
+    return False
+
+
 def _shell_path_mutation_unresolved(args: Any) -> bool:
     """True when a path-mutating command was recognised but no write/delete operand resolved.
 
@@ -1559,38 +1704,15 @@ def _shell_path_mutation_unresolved(args: Any) -> bool:
     list rebuilds nothing) therefore cannot be checked: the caller must fail closed instead of
     falling back to "the command's cwd is inside the lane". Read-only verbs and commands that are
     not mutating at all never report unresolved.
+
+    Wrapper bodies are resolved too: a `cmd /c "…"` / `bash -c "…"` payload is the command that
+    runs, and a cmd `for %i in (…) do …` loop is rebuilt with each item substituted. A mutation
+    spelling this walk cannot attribute at all still reports unresolved rather than trusting cwd.
     """
     text = str(_terminal_command(args) or "")
     if not text:
         return False
-    for cand in _shell_candidate_texts(text):
-        if not _is_mutating_terminal_text(cand):
-            continue
-        prev_seg = ""
-        for seg in _split_shell_segments_outside_quotes(cand) or ():
-            toks = _tokenize_shell_segment(seg)
-            prev = prev_seg
-            prev_seg = seg
-            if not toks:
-                continue
-            idx, verb = _shell_head_verb(toks)
-            if not verb or verb in _MUTATION_OPTIONAL_OPERAND_VERBS:
-                continue
-            args_tail = toks[idx + 1 :]
-            abs_o, rel_o = _shell_operand_tokens(toks, prev_seg=prev, depth=0)
-            if abs_o or rel_o:
-                continue
-            if verb in _SCRIPT_INPLACE_VERBS or verb in ("find", "gfind", "tar", "bsdtar", "gtar", "unzip", "dd"):
-                # Conditional verbs only mutate under their write flags; when this segment is not
-                # itself mutating it is a read (`tar -tf`, `sed s/a/b/ f`) with no target.
-                if _has_mutating_measurement_flag(seg):
-                    return True
-                continue
-            if verb in _XARGS_BINS and not _shell_xargs_command(args_tail):
-                continue  # bare `xargs` is `xargs echo`
-            if verb in _PATH_OPERAND_VERBS or verb in _XARGS_BINS or verb in _FOREACH_PIPELINE_VERBS or verb in _PS_START_PROCESS_VERBS:
-                return True
-    return False
+    return _shell_text_mutation_unresolved(text)
 
 
 def _shell_glob_static_prefix(raw: str) -> str:
@@ -1646,8 +1768,25 @@ def _terminal_target_paths(
         eff_cwd = _extract_shell_cd(cand, base_cwd=base_cwd, scratch_dir=scratch_dir) or str(base_cwd or "")
         raw_targets = list(analyzed["targets"])
         raw_relative: list[str] = []
+        for_targets: list[str] = []
         prev_seg = ""
         for seg in _split_shell_segments_outside_quotes(cand) or ():
+            expanded = _cmd_for_expansions(seg)
+            if expanded and _depth < 3:
+                # `cmd /c "for %i in (<dir>) do rd /s /q %i"`: each iteration is the same
+                # intent as the literal spelling with the item substituted.
+                for body in expanded:
+                    for_targets.extend(
+                        _terminal_target_paths(
+                            {"command": body},
+                            scratch_dir=scratch_dir,
+                            include_relative=include_relative,
+                            base_cwd=eff_cwd or base_cwd,
+                            _depth=_depth + 1,
+                        )
+                    )
+                prev_seg = seg
+                continue
             abs_ops, rel_ops = _shell_mutating_operands(seg, prev_seg=prev_seg)
             raw_targets.extend(abs_ops)
             raw_relative.extend(rel_ops)
@@ -1686,6 +1825,7 @@ def _terminal_target_paths(
                     )
                 )
         targets.extend(resolved)
+        targets.extend(for_targets)
     return list(dict.fromkeys(t for t in targets if t))
 
 
@@ -1722,6 +1862,17 @@ def _split_shell_segments_outside_quotes(cmd: str) -> list[str] | None:
             segs.append("".join(cur).strip())
             cur = []
             i += 2
+            continue
+        if ch == "&":
+            # Bare `&` is a command separator (`echo a & rm -rf <dir>`); `>&`/`<&`/`&>` are
+            # redirections and stay inside the token.
+            if cmd[i + 1 : i + 2] == ">" or "".join(cur).rstrip().endswith((">", "<")):
+                cur.append(ch)
+                i += 1
+                continue
+            segs.append("".join(cur).strip())
+            cur = []
+            i += 1
             continue
         if ch in ("|", ";", "\n"):
             segs.append("".join(cur).strip())

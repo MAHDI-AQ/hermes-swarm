@@ -768,3 +768,125 @@ def test_os07_unresolved_target_fails_closed_under_a_lane(env):
     res = _gate("xargs rm -rf < list.txt", str(wt), "cs_os07f")
     assert _blocked(res), f"unresolved mutating target not refused: {res}"
 
+
+# ── OS-07 residual 3: bare `&` separators, cmd `for` loops, icacls trustees ───
+#
+# `cmd /c "cd /d <dir> & rd /s /q <dir>"` and `cmd /c "for %i in (<dir>) do rd /s /q %i"` were
+# allowed: a bare `&` was not a separator, so the body produced no segment, and a `for` loop's
+# `%i` never resolved to the item it names. Neither yielded an operand, and the unresolved
+# detector only knew the verbs it had already walked, so the clamp fell back to "cwd is in lane".
+
+_CMD_SEPARATOR_TEMPLATES = [
+    'cmd /c "cd /d {p} & rd /s /q {p}"',
+    'cmd /c "echo hi & rd /s /q {p}"',
+    "cd /d {p} & rd /s /q {p}",
+    "echo hi & rm -rf {p}",
+    'cmd /c "for %i in ({p}) do rd /s /q %i"',
+    'cmd /c "for %i in ({p}) do @del /f /q %i/app.py"',
+    "for %i in ({p}) do @rd /s /q %i",
+    'cmd /c "for /r {p} %f in (*) do @del /f /q %f"',
+    'cmd /c "for /d %i in ({p}) do move %i {p}/moved"',
+]
+
+
+@pytest.mark.parametrize("template", _CMD_SEPARATOR_TEMPLATES)
+@pytest.mark.parametrize("spelling", ["absolute", "relative"])
+def test_os07_separator_and_for_loop_spellings_resolve_the_outside_operand(tmp_path, template, spelling):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    operand = str(tmp_path / "outside" / "src")
+    if spelling == "relative":
+        operand = os.path.relpath(operand, str(wt)).replace("\\", "/")
+    cmd = template.replace("{p}", operand)
+    assert guard._is_mutating_terminal_text(cmd) is True, f"not classified mutating: {cmd}"
+    targets = {
+        _norm(t)
+        for t in guard._terminal_target_paths({"command": cmd}, include_relative=True, base_cwd=str(wt))
+    }
+    assert targets, f"{cmd} resolved no operand"
+    # Every resolved operand is outside the caller's cwd: with a leading `cd` the shell-relative
+    # spelling really is anchored on the new directory, so only containment is asserted there.
+    wt_norm = _norm(wt)
+    assert not any(t == wt_norm or t.startswith(wt_norm + os.sep) for t in targets), f"{cmd} -> {targets}"
+    if "cd " not in template:
+        expected = _norm(tmp_path / "outside" / "src")
+        assert any(t == expected or t.startswith(expected + os.sep) for t in targets), f"{cmd} -> {targets}"
+
+
+def test_os07_real_gate_blocks_separator_and_for_loop_escapes(env):
+    base, conn, _db = env
+    repo = base / "repo-os07g"
+    base_sha = _init_repo(repo)
+    scope = "sw-os07g"
+    bus.scope_open(
+        conn,
+        root_swarm_id=scope,
+        owner_session="owner_os07g",
+        vision_anchor="bare & and cmd for loop escapes",
+        loop_spec={"project_root": str(repo), "base_sha": base_sha},
+    )
+    _step, wt, _wtp = _lane(conn, scope, repo, base / "bus", base_sha, "lane-os07g", "cs_os07g")
+
+    outside = repo / "src"
+    rel = os.path.relpath(str(outside), str(wt)).replace("\\", "/")
+    abs_out = str(outside).replace("\\", "/")
+    assert ".." in rel.split("/"), rel
+
+    for operand in (abs_out, rel):
+        for template in _CMD_SEPARATOR_TEMPLATES:
+            cmd = template.replace("{p}", operand)
+            res = _gate(cmd, str(wt), "cs_os07g")
+            assert _blocked(res), f"not blocked for a worktree-clamped coder: {cmd} -> {res}"
+
+    # A `for` body with no `%i` target left to resolve fails closed instead of trusting cwd.
+    for cmd in ('cmd /c "rd /s /q"', 'cmd /c "for %i in () do rd /s /q %i"', "@rd /s /q"):
+        assert guard._shell_path_mutation_unresolved({"command": cmd}) is True, cmd
+        res = _gate(cmd, str(wt), "cs_os07g")
+        assert _blocked(res), f"unresolved for/& body not refused: {cmd} -> {res}"
+
+    # The same intents inside the lane keep working.
+    for cmd in (
+        'cmd /c "cd /d src & rd /s /q sub"',
+        'cmd /c "for %i in (src/app.py) do @del /f /q %i"',
+        "for %i in (src/a.py src/b.py) do @rm -f %i",
+        'cmd /c "for /r src %f in (*.py) do @del /f /q %f"',
+        "echo hi & rm -f src/app.py",
+        "icacls src /grant u:f",
+        "icacls src/app.py /deny users:(F)",
+        "cd /d src & rm -f app.py",
+    ):
+        res = _gate(cmd, str(wt), "cs_os07g")
+        assert res is None, f"in-lane mutation refused: {cmd} -> {res}"
+
+    for cmd in ("git status --short", "dir src", "cd /d src & dir", "for %i in (src) do @echo %i"):
+        res = _gate(cmd, str(wt), "cs_os07g")
+        assert res is None, f"false block on a read-only control: {cmd} -> {res}"
+
+
+def test_os07_icacls_trustee_is_not_a_path_operand(tmp_path):
+    """`icacls src /grant u:f` names a trustee, not a file: the P3 false positive stays fixed."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    src = _norm(wt / "src")
+    for cmd in (
+        "icacls src /grant u:f",
+        "icacls src /grant *S-1-5-32-545:f",
+        "icacls src /deny users:(F)",
+        "icacls src /remove u",
+        "icacls src /grant:r u:(F)",
+        "icacls src dst /grant u:f",
+    ):
+        assert guard._is_mutating_terminal_text(cmd) is True, cmd
+        targets = {
+            _norm(t)
+            for t in guard._terminal_target_paths({"command": cmd}, include_relative=True, base_cwd=str(wt))
+        }
+        assert src in targets, f"{cmd} lost its path operand -> {targets}"
+        assert not any("u:f" in t or ":f" in t or "(F)" in t for t in targets), f"{cmd} -> {targets}"
+    # An outside icacls target is still a resolved escape operand.
+    outside = guard._terminal_target_paths(
+        {"command": "icacls ../repo/src /grant u:f"}, include_relative=True, base_cwd=str(wt)
+    )
+    assert _norm(tmp_path / "repo" / "src") in {_norm(t) for t in outside}, outside
+
+
