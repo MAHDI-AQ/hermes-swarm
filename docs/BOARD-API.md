@@ -28,6 +28,7 @@ The plugin opens **no port of its own** and ships no standalone HTML server. All
 1. **Authenticated session binding (`_resolve_viewer_identity`, `_resolve_viewer_and_aliases`):**
    - Extracts the authenticated session from Hermes `request.state` (`session_id`, `authenticated_session`, `native_http_principal`, `session`) or trusted headers (`x-hermes-authenticated-session`, `x-hermes-session-id`, `x-session-id`).
    - Rejects (`403`) mismatched `?viewer=` query/body parameters, empty viewers, generic aliases (`primary`, `owner`, `user`, `human`, `all`), control characters, or identifiers `> 256` chars.
+   - **A claimed `?viewer=` is never identity.** Mutating routes require a host-attested session (`request.state.session`/`session_id`/`native_principal`), a verified hosted-plugin admission, a configured `HERMES_DASHBOARD_SESSION_TOKEN`, or the plugin's `X-Swarm-Viewer-Token`/HMAC credential. Without one they return `403`, even on loopback.
    - Optional `X-Swarm-Viewer-Token` / `?viewer_token=` validation supports shared tokens (`request.state.swarm_viewer_token`, `HERMES_SWARM_VIEWER_TOKEN`) or HMAC-SHA256 (`HERMES_SWARM_VIEWER_SECRET`, including combined `effective_viewer|stored_session` or `effective_viewer:stored_session` signatures).
    - `stored_session` is accepted only after `_lineage_status` verifies shared `root_owner_session` in `session_lineage.db` (or same-root membership in legacy DBs) or a combined HMAC token.
 2. **Zero empty-viewer or unknown-room fallback:**
