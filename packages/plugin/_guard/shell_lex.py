@@ -82,14 +82,20 @@ _INLINE_SHELL_DISPATCH_RE = re.compile(
     r"|(?:bash|sh|zsh|dash|fish)\s+(?:[-/][A-Za-z][\w-]*\s+)*-[ce]\b)",
     re.IGNORECASE,
 )
-# Verbs whose non-flag operands name the paths they act on (used to extract absolute targets).
+# Verbs whose non-flag operands name the paths they act on (used to extract absolute and relative
+# targets). The long-form PowerShell cmdlets are listed next to their aliases so `Remove-Item` and
+# `ri` resolve the same operands; `_WIN_ONLY_PATH_VERBS` below only governs how `/x` is read.
 _PATH_OPERAND_VERBS = frozenset(
     {
         "rm", "del", "erase", "rmdir", "rd", "mkdir", "md", "mv", "move", "cp", "copy", "ren",
         "rename", "touch", "truncate", "chmod", "chown", "attrib", "icacls", "takeown", "mklink",
         "xcopy", "robocopy", "tee", "ri", "mi", "ci", "ni", "sc",
+        "remove-item", "set-content", "add-content", "clear-content", "out-file", "move-item",
+        "copy-item", "new-item", "rename-item",
     }
 )
+# In-place text editors: the script/program token is not a path, so only the trailing operands count.
+_SCRIPT_INPLACE_VERBS = frozenset({"sed", "perl", "awk", "gawk", "mawk", "nawk"})
 # Verbs that only exist as cmd.exe/PowerShell built-ins: their `/x` tokens are flags, not POSIX paths.
 _WIN_ONLY_PATH_VERBS = frozenset(
     {
@@ -965,17 +971,77 @@ def _extract_shell_cd(cmd: str, *, base_cwd: str = "", project_root: str = "", s
     return str(cur) if (saw_cd and cur is not None) else ""
 
 
-def _shell_mutating_abs_operands(seg: str) -> list[str]:
-    """Absolute path operands of a mutating shell verb in *seg*.
+def _shell_operand_kinds(tokens: list[str], *, win_flags: bool) -> tuple[list[str], list[str]]:
+    """Split candidate operand tokens into ``(absolute, relative)`` path lists."""
+    abs_out: list[str] = []
+    rel_out: list[str] = []
+    for tok in tokens:
+        if not tok or tok[:1] in ("-", "+", "%", "@"):
+            continue
+        # `/f`, `/q`, `/s`, `/mir`, `/grant` are cmd/robocopy/icacls flags, not `/abs` paths.
+        if re.fullmatch(r"/[A-Za-z][\w-]*" if win_flags else r"/[A-Za-z]", tok) or tok in ("/", "\\"):
+            continue
+        if re.match(r"^[A-Za-z]:[\\/]", tok) or tok.startswith(("/", "\\\\", "~")):
+            abs_out.append(tok)
+        else:
+            rel_out.append(tok)
+    return abs_out, rel_out
 
-    Relative operands are governed by the cwd containment check and are deliberately not returned:
-    only a path that is absolute in the command text can name a location outside the caller's lane
-    while the command itself runs from inside it. Known launcher wrappers (``sudo``, ``cmd /c``,
-    ``powershell -Command``) are skipped so the verb is resolved, never a flag or an argument.
+
+def _shell_script_inplace_operands(verb: str, args: list[str]) -> tuple[list[str], list[str]]:
+    """Operands of an in-place text editor (``sed -i``, ``perl -pi``, ``awk -i inplace``).
+
+    The script/program token is not a path, so it is dropped: only the files the edit lands on are
+    operands. Without an in-place flag the command is read-only (stdout only) and has no operands.
+    """
+    inplace = False
+    saw_script_flag = False
+    positionals: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        low = tok.lower()
+        nxt = args[i + 1].lower() if i + 1 < len(args) else ""
+        if verb in ("awk", "gawk", "mawk", "nawk") and low == "-i":
+            if nxt != "inplace":
+                return [], []
+            inplace = True
+            i += 2
+            continue
+        if low in ("-e", "--expression", "-f", "--file") or low.startswith(("--expression=", "--file=")):
+            saw_script_flag = True
+            i += 1 if "=" in low else 2
+            continue
+        if low in ("-i", "--in-place") or low.startswith("--in-place=") or (
+            verb in ("sed", "perl") and low.startswith("-") and not low.startswith("--") and "i" in low[1:]
+        ):
+            inplace = True
+            i += 1
+            continue
+        if low.startswith("-"):
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    if not inplace:
+        return [], []
+    if not saw_script_flag and positionals:
+        positionals = positionals[1:]
+    return _shell_operand_kinds(positionals, win_flags=False)
+
+
+def _shell_mutating_operands(seg: str) -> tuple[list[str], list[str]]:
+    """Path operands of a mutating shell verb in *seg*, split into absolute and relative.
+
+    Both spellings matter: an absolute operand names a location outside the caller's lane on its
+    own, while a relative operand names one only once it is resolved against the command's effective
+    cwd (`rm -rf ../repo/src`). Known launcher wrappers (``sudo``, ``cmd /c``, ``powershell -Command``)
+    are skipped so the verb is resolved, never a flag or an argument; long-form PowerShell cmdlets and
+    in-place editors resolve their file operands the same way as the POSIX spelling of the intent.
     """
     toks = _tokenize_shell_segment(str(seg or ""))
     if not toks:
-        return []
+        return [], []
     idx = 0
     while idx < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[idx]):
         idx += 1
@@ -988,39 +1054,103 @@ def _shell_mutating_abs_operands(seg: str) -> list[str]:
             while idx < len(toks) and toks[idx][:1] in ("-", "/"):
                 idx += 1
     if idx >= len(toks):
-        return []
+        return [], []
     verb = re.sub(r"\.(?:exe|com|bat|cmd)$", "", toks[idx].replace("\\", "/").rsplit("/", 1)[-1].lower())
+    args_tail = toks[idx + 1 :]
+    if verb in _SCRIPT_INPLACE_VERBS:
+        return _shell_script_inplace_operands(verb, args_tail)
     if verb not in _PATH_OPERAND_VERBS:
-        return []
-    win_flags = verb in _WIN_ONLY_PATH_VERBS
-    out: list[str] = []
-    for tok in toks[idx + 1 :]:
-        if not tok or tok[:1] in ("-", "+", "%"):
-            continue
-        # `/f`, `/q`, `/s`, `/mir`, `/grant` are cmd/robocopy/icacls flags, not `/abs` paths.
-        if re.fullmatch(r"/[A-Za-z][\w-]*" if win_flags else r"/[A-Za-z]", tok):
-            continue
-        if re.match(r"^[A-Za-z]:[\\/]", tok) or tok.startswith(("/", "\\\\", "~")):
-            out.append(tok)
-    return out
+        return [], []
+    return _shell_operand_kinds(args_tail, win_flags=verb in _WIN_ONLY_PATH_VERBS)
 
 
-def _terminal_target_paths(args: Any, *, scratch_dir: str = "") -> list[str]:
+def _shell_mutating_abs_operands(seg: str) -> list[str]:
+    """Absolute path operands of a mutating shell verb in *seg* (relative operands excluded)."""
+    return _shell_mutating_operands(seg)[0]
+
+
+def _shell_glob_static_prefix(raw: str) -> str:
+    """Longest wildcard-free directory prefix of a glob operand (``../repo/*.py`` -> ``../repo``)."""
+    tok = str(raw or "")
+    m = re.search(r"[*?\[]", tok)
+    if not m:
+        return tok
+    head = tok[: m.start()]
+    cut = max(head.rfind("/"), head.rfind("\\"))
+    return head[:cut] if cut > 0 else ""
+
+
+def _resolve_shell_operand_under_cwd(tok: str, cwd: str) -> str:
+    """Anchor a relative operand on *cwd*; absolute and home-rooted operands pass through."""
+    val = str(tok or "").strip()
+    base = _from_msys_drive_path(str(cwd or "").strip())
+    if not val or not base:
+        return val
+    if re.match(r"^[A-Za-z]:[\\/]", val) or val.startswith(("/", "\\\\", "~")):
+        return val
+    return os.path.normpath(os.path.join(base, val))
+
+
+
+def _terminal_target_paths(
+    args: Any,
+    *,
+    scratch_dir: str = "",
+    include_relative: bool = False,
+    base_cwd: str = "",
+    _depth: int = 0,
+) -> list[str]:
+    """Paths a terminal command writes or deletes.
+
+    ``include_relative=True`` additionally resolves verb operands and redirections that are relative
+    in the command text against the command's effective cwd (``cd`` targets included), which is what
+    a worktree clamp needs: `rm -rf ../repo/src` only names a location outside the lane once it is
+    anchored on the cwd the shell will run in. The default keeps the write-claim view (absolute
+    operands, redirect targets, inline-interpreter literals) so claim bookkeeping is unchanged.
+
+    Inline interpreter payloads (`bash -c '…'`, `cmd /c "…"`, `powershell -Command "…"`,
+    `-EncodedCommand` after decoding) are classified recursively, so a wrapper body cannot hide the
+    real verb or its operands.
+    """
     cmd = _terminal_command(args)
     if not cmd:
         return []
-    analyzed = _analyze_shell(cmd)
-    var_map = _extract_shell_vars(cmd)
-    raw_targets = list(analyzed["targets"])
-    for seg in _split_shell_segments_outside_quotes(cmd) or ():
-        raw_targets.extend(_shell_mutating_abs_operands(seg))
-    targets = [_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in raw_targets]
-    if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
-        for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
-            sub_mut, sub_targets = _py_ast()._inspect_execute_code(chunk)
-            if sub_mut and sub_targets:
-                targets.extend(_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in sub_targets)
-    return list(dict.fromkeys(targets))
+    targets: list[str] = []
+    for cand in _shell_candidate_texts(cmd):
+        analyzed = _analyze_shell(cand)
+        var_map = _extract_shell_vars(cand)
+        eff_cwd = _extract_shell_cd(cand, base_cwd=base_cwd, scratch_dir=scratch_dir) or str(base_cwd or "")
+        raw_targets = list(analyzed["targets"])
+        raw_relative: list[str] = []
+        for seg in _split_shell_segments_outside_quotes(cand) or ():
+            abs_ops, rel_ops = _shell_mutating_operands(seg)
+            raw_targets.extend(abs_ops)
+            raw_relative.extend(rel_ops)
+        resolved = [_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in raw_targets]
+        if include_relative:
+            for rel_tok in raw_relative:
+                exp_tok = _expand_shell_target(rel_tok, var_map, scratch_dir=scratch_dir)
+                resolved.append(_resolve_shell_operand_under_cwd(exp_tok, eff_cwd) if eff_cwd else exp_tok)
+        if _PYTHON_INLINE_RE.search(analyzed["skeleton"]):
+            for chunk in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                sub_mut, sub_targets = _py_ast()._inspect_execute_code(chunk)
+                if sub_mut and sub_targets:
+                    resolved.extend(_expand_shell_target(t, var_map, scratch_dir=scratch_dir) for t in sub_targets)
+        if _depth < 3 and _INLINE_SHELL_DISPATCH_RE.search(analyzed["skeleton"]):
+            for body in (*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]):
+                if not str(body or "").strip():
+                    continue
+                resolved.extend(
+                    _terminal_target_paths(
+                        {"command": body},
+                        scratch_dir=scratch_dir,
+                        include_relative=include_relative,
+                        base_cwd=eff_cwd or base_cwd,
+                        _depth=_depth + 1,
+                    )
+                )
+        targets.extend(resolved)
+    return list(dict.fromkeys(t for t in targets if t))
 
 
 def _split_shell_segments_outside_quotes(cmd: str) -> list[str] | None:

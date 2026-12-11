@@ -15,7 +15,7 @@
   "verifier": {
     "role": "independent verifier (not the fix author)",
     "constraints": "Read-only on the worktree. Only write is this file. No installs into the live HERMES_HOME, no git writes, no swarm tools, no model calls.",
-    "probe_source": "gh run view/log for 48803865663, 48796165255, 48801770676, 48805871787; `git archive`-equivalent clone of 6217c3c at C:/Users/mahdi/rv5-verify for the suite run; `hermes plugins doctor packages/plugin --ci` against the worktree."
+    "probe_source": "gh run view/log for 48803865663, 48796165255, 48801770676, 48805871787; `git archive`-equivalent clone of 6217c3c at a neutral path outside the repo for the suite run; `hermes plugins doctor packages/plugin --ci` against the worktree."
   },
   "method": "Claims were re-derived, not read back. CI counts came from the run log lines of the windows-latest / ubuntu-latest / macos-latest jobs and the job-level conclusions of all five jobs. Suite counts were produced on a fresh clone of 6217c3c at a neutral path with a new uv venv (Python 3.11) holding exactly the dependency set CONTRIBUTING documents. Desktop metrics were measured from packages/desktop (module count, wc -l, wc -c) and by running surface.test.mjs and browser_verify.mjs and counting `ok` lines. Doc figures were compared against those numbers. Markdown links were resolved with a relative-path walker over all 48 tracked .md files. The private-advisory state was read from the GitHub API.",
   "environment": {
@@ -81,7 +81,7 @@
       "claim": "Local Windows run is 807 passed, 4 skipped, 811 collected.",
       "verdict": "PASS",
       "severity": "P2",
-      "evidence": "Fresh hardlink clone of 6217c3c at C:/Users/mahdi/rv5-verify (neutral path, live HERMES_HOME, Python 3.11 venv): `pytest packages/plugin/tests -q --collect-only` -> `811 tests collected`; full run -> `807 passed, 4 skipped, 1 warning in 227.61s`. Note for reproducibility: the same clone placed under %TEMP% fails test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay, because `cd ../../outside` then lands inside the temp sandbox the guard allows - a path-sensitivity of the test, not a product defect, and the reason a clone-under-temp rerun will not reproduce the count."
+      "evidence": "Fresh hardlink clone of 6217c3c at a neutral path outside the repo (live HERMES_HOME, Python 3.11 venv): `pytest packages/plugin/tests -q --collect-only` -> `811 tests collected`; full run -> `807 passed, 4 skipped, 1 warning in 227.61s`. Note for reproducibility: the same clone placed under %TEMP% fails test_v11_tool_call_schema_envelope_shell_guard_tamper_and_relay, because `cd ../../outside` then lands inside the temp sandbox the guard allows - a path-sensitivity of the test, not a product defect, and the reason a clone-under-temp rerun will not reproduce the count."
     },
     {
       "id": "REV-DOC-DESKTOP",

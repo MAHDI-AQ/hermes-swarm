@@ -124,6 +124,41 @@ _GIT_UNVERIFIABLE_SUBS = frozenset(
     }
 )
 _GIT_PROTECTED_REFS = frozenset({"main", "master"})
+# Wrappers that run git with an argv this guard only sees a *prefix* of. `xargs` appends the
+# words it reads from stdin, `parallel`/`sem` append each `:::`/stdin item, `find -exec`
+# appends every matched `{}` path, and a shell with no `-c` and no script file executes text
+# another command produced. The parsed prefix is not the executed command line, so the
+# invocation is treated as unverifiable instead of being silently dropped: a pipeline like
+# `printf 'commit -am x' | xargs git -C <root>` would otherwise move project_root's HEAD with
+# no latch armed.
+_GIT_STDIN_ARGV_BINS = frozenset({"xargs"})
+_GIT_JOIN_ARGV_BINS = frozenset({"parallel", "sem"})
+_GIT_FIND_BINS = frozenset({"find", "gfind"})
+# Command words that execute the shell text they are handed (`eval "git ..."`, `awk
+# 'BEGIN{system("git ...")}'`) or a script read from stdin (`source`, `.`). Their git call is
+# invisible to the argv parser, so an embedded mutating git command is fail-closed.
+_GIT_OPAQUE_EXEC_BINS = frozenset({"eval", "source", ".", "awk", "gawk", "mawk", "nawk"})
+_GIT_TEXT_RE = re.compile(r"\bgit(?:\.exe)?\b", re.IGNORECASE)
+_GIT_EMBEDDED_CMD_RE = re.compile(r"git(?:\.exe)?\b[^\n\r|;&\"'`]*", re.IGNORECASE)
+_GIT_EMBEDDED_WRITE_RE = re.compile(
+    r"\bgit(?:\.exe)?\b[^\n|;&]{0,160}?\b(?:add|commit|checkout|switch|restore|reset|clean|rm|mv"
+    r"|merge|rebase|cherry-pick|revert|apply|am|stash|pull|push|worktree|submodule|branch|tag"
+    r"|remote|config|update-ref|symbolic-ref|pack-refs|gc|prune|notes|replace|filter-branch"
+    r"|filter-repo)\b",
+    re.IGNORECASE,
+)
+_GIT_SHORT_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "commit": frozenset({"m", "F", "C", "c", "t", "S", "u"}),
+    "tag": frozenset({"m", "F", "u"}),
+    "branch": frozenset({"m", "c", "C", "u", "t"}),
+    "checkout": frozenset({"b", "B"}),
+    "switch": frozenset({"c", "C"}),
+    "restore": frozenset({"s"}),
+    "stash": frozenset({"m"}),
+    "notes": frozenset({"m", "F"}),
+    "log": frozenset({"n"}),
+    "merge": frozenset({"m", "F", "s"}),
+}
 # Subcommands whose arguments this guard models. A subcommand outside this set may be a
 # user-configured alias (`~/.gitconfig`), whose body the guard cannot read: such calls stay
 # allowed but arm the project_root snapshot, so a committing alias is still latched.
@@ -337,7 +372,44 @@ def _git_resolve_alias(
     return sub, tail, ""
 
 
-def _git_parse_args(args: list[str]) -> dict[str, Any] | None:
+def _git_normalize_args(sub: str, args: list[str]) -> list[str]:
+    """Expand clustered short options so every flag check sees each flag.
+
+    getopt lets a caller cluster single-letter flags, so `git commit -am x` is exactly
+    `git commit -a -m x`. A check looking for the literal token `-a` misses the cluster,
+    which made an all-files commit look like an index-only commit. The first option that takes
+    a value swallows the rest of its cluster, exactly like getopt.
+    """
+    value_flags = _GIT_SHORT_VALUE_FLAGS.get(str(sub or "").strip().lower(), frozenset())
+    out: list[str] = []
+    for raw in args:
+        a = str(raw)
+        if len(a) < 3 or not a.startswith("-") or a.startswith("--"):
+            out.append(a)
+            continue
+        body = a[1:]
+        for pos, ch in enumerate(body):
+            out.append(f"-{ch}")
+            if ch in value_flags:
+                rest = body[pos + 1 :]
+                if rest:
+                    out.append(rest)
+                break
+    return out
+
+
+def _git_args_request_all(args: list[str]) -> bool:
+    """True when a commit argv asks for the whole working tree (`-a`, `-am`, `--all`)."""
+    for raw in args:
+        a = str(raw)
+        if a == "--all":
+            return True
+        if a.startswith("-") and not a.startswith("--") and "a" in a[1:]:
+            return True
+    return False
+
+
+def _git_parse_args(args: list[str], *, allow_empty_sub: bool = False) -> dict[str, Any] | None:
     """Parse ``git [global opts] <subcommand> [args]`` from the tokens after the git binary."""
     dash_c: list[str] = []
     work_tree = ""
@@ -388,15 +460,30 @@ def _git_parse_args(args: list[str]) -> dict[str, Any] | None:
         sub_args.append(a)
         i += 1
     if not sub:
-        return None
+        if not allow_empty_sub:
+            return None
+        # A prefix whose subcommand (and remaining words) arrive from stdin/`:::`/`find`:
+        # keep the global options so `-C`/`--git-dir`/`GIT_DIR` still resolve the repository.
+        return {
+            "sub": "",
+            "raw_sub": "",
+            "args": [],
+            "raw_args": [],
+            "dash_c": dash_c,
+            "work_tree": work_tree,
+            "git_dir": git_dir,
+            "shell_alias": "",
+        }
     low = sub.lower()
     resolved, alias_args, alias_shell = low, [], ""
     if low in aliases:
         resolved, alias_args, alias_shell = _git_resolve_alias(low, aliases)
+    all_args = [*alias_args, *sub_args]
     return {
         "sub": resolved,
         "raw_sub": sub,
-        "args": [*alias_args, *sub_args],
+        "args": _git_normalize_args(resolved, all_args) if resolved else all_args,
+        "raw_args": all_args,
         "dash_c": dash_c,
         "work_tree": work_tree,
         "git_dir": git_dir,
@@ -478,6 +565,136 @@ def _git_shell_script(tokens: list[str], idx: int, bin_name: str) -> str | None:
     return None
 
 
+def _git_shell_reads_stdin(tokens: list[str], idx: int) -> bool:
+    """True when a shell takes its script from stdin (``sh``, ``sh -s``), not ``-c`` / a file."""
+    i = idx + 1
+    while i < len(tokens):
+        tok = str(tokens[i])
+        if tok.startswith("-") and tok != "-":
+            low = tok.lstrip("-").lower()
+            if low in ("c", "command") or re.fullmatch(r"[a-z]*c[a-z]*", low or ""):
+                return False
+            if low in ("o", "+o"):
+                i += 2  # `bash -o pipefail -s`
+                continue
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _git_join_tokens(tokens: list[str]) -> str:
+    """Rebuild a shell command line from tokens so it can be parsed again."""
+    parts: list[str] = []
+    for raw in tokens:
+        s = str(raw)
+        if not s:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_@%+=:,./\\-]+", s):
+            parts.append(s)
+        else:
+            parts.append("'" + s.replace("'", "'\\''") + "'")
+    return " ".join(parts)
+
+
+def _git_embedded_commands(text: str) -> list[str]:
+    """Git command text found inside a quoted/embedded string (`eval "git ..."`, awk programs)."""
+    found: list[str] = []
+    for match in _GIT_EMBEDDED_CMD_RE.finditer(str(text or "")):
+        cmd = match.group(0).strip()
+        if cmd:
+            found.append(cmd)
+    return found
+
+
+def _git_opaque_invocations(
+    text: str,
+    anchor: str,
+    env: Mapping[str, str],
+    depth: int,
+    via: str,
+) -> list[dict[str, Any]]:
+    """Resolve (or fail closed on) a git command hidden in executed text.
+
+    The text is handed to a shell/`eval`/`awk`, so its git call is not part of the parsed
+    argv. Each embedded git command is parsed on its own so `-C`/env redirection is honoured;
+    when the text names a mutating git command the guard cannot resolve, a bare prefix marker
+    keeps it unverifiable instead of letting it pass.
+    """
+    out: list[dict[str, Any]] = []
+    for cmd in _git_embedded_commands(text):
+        for inv in _iter_git_invocations(cmd, anchor, _depth=depth + 1, _base_env=env):
+            inv.setdefault("argv_supplied", via)
+            out.append(inv)
+    if not out and _GIT_EMBEDDED_WRITE_RE.search(str(text or "")):
+        out.append(
+            {
+                "sub": "", "raw_sub": "", "args": [], "dash_c": [], "work_tree": "",
+                "git_dir": "", "shell_alias": "", "env": dict(env), "anchor": anchor,
+                "argv_supplied": via,
+            }
+        )
+    return out
+
+
+def _git_find_exec_commands(tokens: list[str], idx: int) -> list[tuple[str, bool]]:
+    """Inner command lines of ``find ... -exec/-execdir/-ok ... ;|+`` and whether they use ``{}``.
+
+    ``find`` runs the command once per match and substitutes every ``{}``, so a template with
+    a placeholder is only a prefix of the executed argv.
+    """
+    cmds: list[tuple[str, bool]] = []
+    i = idx + 1
+    while i < len(tokens):
+        tok = str(tokens[i]).lower()
+        if tok in ("-exec", "-execdir", "-ok", "-okdir"):
+            inner: list[str] = []
+            j = i + 1
+            while j < len(tokens):
+                nxt = str(tokens[j])
+                if nxt in (";", "\\;", "+", "\\+"):
+                    break
+                inner.append(nxt)
+                j += 1
+            if inner:
+                cmds.append((_git_join_tokens(inner), any("{}" in t for t in inner)))
+            i = j + 1
+            continue
+        i += 1
+    return cmds
+
+
+def _git_join_wrapper_commands(tokens: list[str], idx: int) -> list[str]:
+    """Command lines ``parallel``/``sem`` will run (template plus ``:::` words)."""
+    tail = [str(t) for t in tokens[idx + 1 :]]
+    value_flags = frozenset(
+        {
+            "-a", "--arg-file", "-d", "--delimiter", "-I", "--replace", "-j", "--jobs", "-L",
+            "--load", "-n", "--max-args", "-P", "--max-procs", "-S", "--sshlogin", "--joblog",
+            "--tmpdir", "--results", "--workdir", "--env", "--tag-string", "--timeout",
+        }
+    )
+    i = 0
+    while i < len(tail):
+        t = tail[i]
+        if t == "--":
+            i += 1
+            break
+        if t.startswith("-") and t != "-":
+            i += 2 if (t in value_flags and i + 1 < len(tail)) else 1
+            continue
+        break
+    template = tail[i:]
+    if ":::" in template:
+        template = template[: template.index(":::")]
+    cmds: list[str] = []
+    if template:
+        cmds.append(_git_join_tokens(template))
+        # `parallel 'git -C /r commit -am x' ::: a` passes the whole command as one word.
+        cmds.extend(t for t in template if _GIT_TEXT_RE.search(t))
+    return cmds
+
+
 def _iter_git_invocations(
     cmd: str, base_cwd: str = "", *, _depth: int = 0, _base_env: Mapping[str, str] | None = None
 ) -> list[dict[str, Any]]:
@@ -505,6 +722,10 @@ def _iter_git_invocations(
     else:
         sticky_env = {str(k).upper(): str(v) for k, v in _base_env.items() if str(v or "").strip()}
     anchor = str(base_cwd or "")
+    # A shell reading its script from stdin executes text produced elsewhere in this command
+    # (`awk '...system("git ...")...' | sh`, `printf 'git commit ...' | bash`): the git call is
+    # then nowhere in the argv the guard parses.
+    stdin_shell_write = bool(_GIT_EMBEDDED_WRITE_RE.search(text))
     for raw, toks in segs:
         first = _git_basename(toks[0])
         if first in ("cd", "pushd", "popd", "chdir"):
@@ -541,9 +762,38 @@ def _iter_git_invocations(
                 script = _git_shell_script(toks, i, base)
                 if script:
                     out.extend(_iter_git_invocations(script, seg_anchor, _depth=_depth + 1))
+                elif stdin_shell_write and _git_shell_reads_stdin(toks, i):
+                    # The shell runs whatever the pipeline produced; a mutating git command in
+                    # that text makes the whole segment unverifiable (fail closed).
+                    out.extend(
+                        _git_opaque_invocations(text, seg_anchor, env, _depth, f"{base} -c <stdin>")
+                    )
+                break
+            if base in _GIT_FIND_BINS:
+                for chunk, placeholder in _git_find_exec_commands(toks, i):
+                    for found in _iter_git_invocations(
+                        chunk, seg_anchor, _depth=_depth + 1, _base_env=env
+                    ):
+                        if placeholder:
+                            found.setdefault("argv_supplied", "find -exec")
+                        out.append(found)
+                break
+            if base in _GIT_JOIN_ARGV_BINS:
+                for chunk in _git_join_wrapper_commands(toks, i):
+                    for found in _iter_git_invocations(
+                        chunk, seg_anchor, _depth=_depth + 1, _base_env=env
+                    ):
+                        found.setdefault("argv_supplied", base)
+                        out.append(found)
+                break
+            if base in _GIT_OPAQUE_EXEC_BINS:
+                # `eval "git ..."`, `awk 'BEGIN{system("git ...")}'`, `source esc.sh`: the text
+                # is executed, so an embedded mutating git command is unverifiable.
+                if _GIT_EMBEDDED_WRITE_RE.search(raw):
+                    out.extend(_git_opaque_invocations(raw, seg_anchor, env, _depth, f"{base} text"))
                 break
             if base in _GIT_WRAPPER_BINS:
-                i, chdir = _git_wrapper_advance(toks, i, base, var_map)
+                nxt, chdir = _git_wrapper_advance(toks, i, base, var_map)
                 if chdir:
                     moved = _git_resolve_path(
                         Path(_ig._from_msys_drive_path(seg_anchor)).resolve(strict=False) if seg_anchor else None,
@@ -551,6 +801,22 @@ def _iter_git_invocations(
                     )
                     if moved is not None:
                         seg_anchor = str(moved)
+                if base in _GIT_STDIN_ARGV_BINS and nxt < len(toks) and (
+                    _git_basename(toks[nxt]) == "git"
+                    or _GIT_BIN_RE.match(str(toks[nxt]).replace("\\", "/"))
+                ):
+                    # `xargs` appends the words it read from stdin after this argv: the
+                    # subcommand and pathspecs the guard parsed are only a prefix of what runs.
+                    parsed_in = _git_parse_args(toks[nxt + 1 :], allow_empty_sub=True) or {
+                        "sub": "", "raw_sub": "", "args": [], "dash_c": [], "work_tree": "",
+                        "git_dir": "", "shell_alias": "",
+                    }
+                    parsed_in["env"] = dict(env)
+                    parsed_in["anchor"] = seg_anchor
+                    parsed_in["argv_supplied"] = base
+                    out.append(parsed_in)
+                    break
+                i = nxt if nxt > i else i + 1
                 continue
             if base == "git" or _GIT_BIN_RE.match(str(tok).replace("\\", "/")):
                 parsed = _git_parse_args(toks[i + 1 :])
@@ -573,6 +839,12 @@ def _iter_git_invocations(
 
 
 def _git_sub_is_mutating(sub: str, args: list[str]) -> bool:
+    sub = str(sub or "").strip().lower()
+    args = _git_normalize_args(sub, [str(a) for a in args])
+    if sub and _GIT_UNRESOLVED_RE.search(sub):
+        # A subcommand only known at run time (`git "$CMD" -am x` parses as sub=`$CMD`) cannot
+        # be ruled out: fail closed and treat it as a possible mutation.
+        return True
     if sub not in _GIT_WRITE_SUBS:
         return False
     if sub == "branch":
@@ -609,6 +881,10 @@ def _git_command_is_mutating(cmd: str) -> bool:
     for inv in _iter_git_invocations(cmd):
         if inv.get("unparseable"):
             return True
+        if inv.get("argv_supplied"):
+            # The executed argv is completed at run time (stdin/`:::`/`find -exec`/embedded
+            # text), so a mutating subcommand can appear after the parsed prefix.
+            return True
         body = str(inv.get("shell_alias") or "")
         if body and _alias_body_unresolved_write(body):
             # A `!` alias body may hold a write (or opaque exec) the argv parser cannot see;
@@ -630,6 +906,11 @@ def _git_has_unverified_sub(cmd: str) -> bool:
     if not cmd or "git" not in cmd:
         return False
     for inv in _iter_git_invocations(cmd):
+        if inv.get("argv_supplied"):
+            # Part of the command line arrives at run time (stdin, `:::`, `find -exec`,
+            # embedded text), so the invocation stays unverified even when the parsed prefix
+            # looks read-only: the project_root snapshot must be armed.
+            return True
         sub = str(inv.get("sub") or "").strip().lower()
         body = str(inv.get("shell_alias") or "").strip()
         if not sub and body and _alias_body_unresolved_write(body):
@@ -648,6 +929,7 @@ _GIT_COMMIT_VALUE_LONG = frozenset(
 
 
 def _git_pathspecs(sub: str, args: list[str]) -> list[str]:
+    args = _git_normalize_args(sub, [str(a) for a in args])
     if "--" in args:
         return [a for a in args[args.index("--") + 1 :] if a]
     if sub == "commit":
@@ -664,7 +946,7 @@ def _git_pathspecs(sub: str, args: list[str]) -> list[str]:
                     skip_next = True
                 continue
             if a.startswith("-") and a != "-":
-                if any(ch in a[1:] for ch in ("m", "F", "C", "c", "t")):
+                if any(ch in a[1:] for ch in ("m", "F", "C", "c", "t", "S", "u")):
                     skip_next = True
                 continue
             specs.append(a)
@@ -998,6 +1280,31 @@ def _git_isolation_violation(
                 "with literal paths, so it can be checked.",
                 claim_targets,
             )
+        argv_via = str(inv.get("argv_supplied") or "").strip()
+        if argv_via or (sub and _GIT_UNRESOLVED_RE.search(sub)):
+            # The executed argv is not the parsed argv: `xargs` appends stdin words,
+            # `parallel`/`sem` append `:::` items, `find -exec` appends matched `{}` paths, a
+            # stdin shell or `eval`/`awk` runs text built elsewhere, and `git $CMD` resolves
+            # its subcommand at run time. A mutating subcommand (and its pathspecs) can appear
+            # *after* the prefix the guard saw, so no path set can verify this call.
+            repo_v = _git_effective_repo(inv, str(inv.get("anchor") or anchor_base))
+            eff_v = str(repo_v.get("worktree") or "")
+            eff_v_in_proj = _path_in_any(eff_v, proj_vars)
+            eff_v_in_wt = _path_in_any(eff_v, wt_vars) if wt_vars else False
+            if (repo_v.get("unknown") or (eff_v_in_proj and not eff_v_in_wt)) and (wt_vars or restricted):
+                detail = (
+                    f"`{argv_via}` completes the git command line at run time (stdin, a generated "
+                    "list, `find -exec`, or embedded shell text)"
+                    if argv_via
+                    else f"`git {sub}` resolves its subcommand at run time"
+                )
+                return (
+                    f"[swarm] {detail}, so what it would run cannot be checked against your writable "
+                    f"paths {list(allowed_patterns)} in the project root {project_root!r}. Write the "
+                    "git command literally, with literal paths, so it can be verified.",
+                    claim_targets,
+                )
+            continue
         if not _git_sub_is_mutating(sub, list(inv.get("args") or [])):
             continue
         repo = _git_effective_repo(inv, str(inv.get("anchor") or anchor_base))
@@ -1059,11 +1366,12 @@ def _git_isolation_violation(
             continue
         offenders: list[str] = []
         if sub == "commit":
+            all_mode = _git_args_request_all(list(inv.get("args") or []))
             staged_ok, staged = _git_changed_paths(eff, unstaged=False)
             changed = list(staged)
-            if any(a in ("-a", "--all") for a in inv.get("args") or []) or not any(
-                a for a in inv.get("args") or [] if not a.startswith("-")
-            ):
+            if all_mode:
+                # `-a` / `--all` (also clustered as `-am`) lands every modified tracked file,
+                # not just the index: judge the unstaged diff too.
                 un_ok, unstaged = _git_changed_paths(eff, unstaged=True)
                 if not un_ok:
                     staged_ok = False
@@ -1071,7 +1379,7 @@ def _git_isolation_violation(
             if specs:
                 # `git commit -- <pathspec>` lands only the listed paths and ignores the rest of
                 # the index, so judging the whole index would false-positive on unrelated staging.
-                if not any(a in ("-a", "--all") for a in inv.get("args") or []):
+                if not all_mode:
                     spec_ok, spec_unstaged = _git_changed_paths(eff, unstaged=True)
                     if spec_ok:
                         changed.extend(spec_unstaged)
@@ -2189,7 +2497,27 @@ def _on_pre_tool_call(
                     if wt_raw and (e["is_write"] or e["is_mut_shell"] or e["is_exec"] or e["script_dispatch"]):
                         wt_dirs = _ig._realpath_variants(Path(_ig._from_msys_drive_path(wt_raw)))
                         allowed_wt_dirs = [*wt_dirs, *own_scratch_dirs]
-                        if not targets:
+                        # OS-07: a shell operand that is relative in the command text escapes the
+                        # lane just as effectively as the absolute spelling (`rm -rf ../repo/src`,
+                        # `Remove-Item -Recurse ../repo/src`); it is only a location once anchored on
+                        # the effective cwd. Resolve every operand against that cwd and through
+                        # inline wrappers/long-form cmdlets, then apply the same containment rule.
+                        wt_targets = targets
+                        if e["is_shell"]:
+                            wt_targets = list(
+                                dict.fromkeys(
+                                    [
+                                        *targets,
+                                        *_ig._terminal_target_paths(
+                                            e["shell_args"],
+                                            scratch_dir=scratch_dir,
+                                            include_relative=True,
+                                            base_cwd=eff_cwd or base_cwd,
+                                        ),
+                                    ]
+                                )
+                            )
+                        if not wt_targets:
                             cwd_to_check = eff_cwd or base_cwd
                             cwd_in_wt = bool(
                                 e["is_shell"] and not e["is_exec"] and cwd_to_check
@@ -2197,8 +2525,17 @@ def _on_pre_tool_call(
                             )
                             if not cwd_in_wt:
                                 return _block_pre_tool_call(session_id, coords, wn, f"[swarm] Worker is worktree-isolated ({wt_raw!r}); could not verify target path for `{wn}`.")
-                        for target in targets:
-                            if not _ig._is_target_in_dirs(target, allowed_wt_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=cd_target, worktree_root=wt_raw):
+                        for target in wt_targets:
+                            probe = str(target or "")
+                            if e["is_shell"]:
+                                # `rm -rf *` / `src/*.py` only pin their static prefix; an empty
+                                # prefix is the effective cwd itself.
+                                static_prefix = _ig._shell_glob_static_prefix(probe)
+                                if static_prefix != probe:
+                                    probe = static_prefix or (eff_cwd or base_cwd)
+                                    if not probe:
+                                        continue
+                            if not _ig._is_target_in_dirs(probe, allowed_wt_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=cd_target, worktree_root=wt_raw):
                                 return _block_pre_tool_call(session_id, coords, wn, f"[swarm] Worker is worktree-isolated: path {target!r} is outside assigned worktree {wt_raw!r} and own scratch.")
                     if wt_raw and not bool(step_pkt.get("allow_dep_install")):
                         dep_mut_fn = getattr(_ig, "_is_hydrated_dep_mutation", None)
