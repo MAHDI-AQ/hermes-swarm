@@ -2848,7 +2848,25 @@ def _on_pre_tool_call(
                     for tgt in targets:
                         unsafe_msg = _ig._has_unsafe_target_path(tgt, worktree_root=wt_raw)
                         if unsafe_msg:
-                            return _block_pre_tool_call(session_id, coords, wn, unsafe_msg)
+                            mapped_path = ""
+                            proj_for_map = project_root
+                            if not proj_for_map:
+                                with contextlib.suppress(Exception):
+                                    _lp_map = json.loads(str((scope or {}).get("loop_spec_json") or "{}"))
+                                    if isinstance(_lp_map, Mapping):
+                                        proj_for_map = str(_lp_map.get("project_root") or _lp_map.get("cwd") or "").strip()
+                            if proj_for_map and wt_raw:
+                                with contextlib.suppress(Exception):
+                                    rel_t = os.path.relpath(str(tgt), proj_for_map)
+                                    if rel_t and not rel_t.startswith("..") and not os.path.isabs(rel_t):
+                                        mapped_path = os.path.join(wt_raw, rel_t)
+                            mapped_hint = (
+                                f" Retry with path {mapped_path!r} — the same relative file inside your "
+                                "worktree; the project root stays read-only."
+                                if mapped_path
+                                else ""
+                            )
+                            return _block_pre_tool_call(session_id, coords, wn, f"{unsafe_msg}{mapped_hint}")
                     if allow_scratch_only and _ig._entry_is_scratch_confined(
                         wn, e["shell_args"] if e["is_shell"] else e["args_dict"], own_scratch_dirs,
                         is_write=e["is_write"], is_shell=e["is_shell"], is_exec=e["is_exec"],
@@ -2911,7 +2929,25 @@ def _on_pre_tool_call(
                                     if not probe:
                                         continue
                             if not _ig._is_target_in_dirs(probe, allowed_wt_dirs, base_cwd=base_cwd, project_root=project_root, target_cwd=cd_target, worktree_root=wt_raw):
-                                return _block_pre_tool_call(session_id, coords, wn, f"[swarm] Worker is worktree-isolated: path {target!r} is outside assigned worktree {wt_raw!r} and own scratch.")
+                                mapped_path = ""
+                                proj_for_map = project_root
+                                if not proj_for_map:
+                                    with contextlib.suppress(Exception):
+                                        _lp_map = json.loads(str((scope or {}).get("loop_spec_json") or "{}"))
+                                        if isinstance(_lp_map, Mapping):
+                                            proj_for_map = str(_lp_map.get("project_root") or _lp_map.get("cwd") or "").strip()
+                                if proj_for_map and wt_raw:
+                                    with contextlib.suppress(Exception):
+                                        rel_t = os.path.relpath(str(target), proj_for_map)
+                                        if rel_t and not rel_t.startswith("..") and not os.path.isabs(rel_t):
+                                            mapped_path = os.path.join(wt_raw, rel_t)
+                                mapped_hint = (
+                                    f" Retry with path {mapped_path!r} — the same relative file inside your "
+                                    "worktree; the project root stays read-only."
+                                    if mapped_path
+                                    else ""
+                                )
+                                return _block_pre_tool_call(session_id, coords, wn, f"[swarm] Worker is worktree-isolated: path {target!r} is outside assigned worktree {wt_raw!r} and own scratch.{mapped_hint}")
                     if wt_raw and not bool(step_pkt.get("allow_dep_install")):
                         dep_mut_fn = getattr(_ig, "_is_hydrated_dep_mutation", None)
                         if callable(dep_mut_fn):

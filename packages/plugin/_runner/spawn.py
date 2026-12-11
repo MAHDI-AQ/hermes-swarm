@@ -553,12 +553,18 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             if (eff.can_write and allowed_paths)
             else ("Write permissions: read-only (do not modify files)" if not eff.can_write else "Editable paths: workspace defaults")
         )
+        wt_note = (
+            f"\nWorktree: write under {wt_path_sp}; the project root is read-only."
+            if (eff.can_write and wt_path_sp)
+            else ""
+        )
         cmd_hdr = str(packet.get("acceptance_cmd") or step.get("evidence_cmd") or "").strip()
         ws_note = f" | workstream: {workstream}" if workstream else ""
         wake_prompt = (
             f"Updated assignment (@{lane_key}, {profile.name}{ws_note}):\n"
             f"{goal_text}\n"
             f"{scope_note}"
+            + wt_note
             + (f"\nScratch directory: {scratch_dir}" if scratch_dir else "")
             + (f"\nChecks: {cmd_hdr}" if cmd_hdr else "")
         )
