@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import hashlib
 import json
 import os
@@ -50,6 +51,16 @@ _TIER3_CURL_MUT_RE = re.compile(
 )
 _TIER3_LOCALHOST_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/|\?|#|$)", re.IGNORECASE)
 _TIER3_HTTP_URL_RE = re.compile(r"https?://[^\s'\"`<>|;&)]+", re.IGNORECASE)
+_TIER3_METADATA_HOST_RE = re.compile(
+    r"\b(?:169\.254\.169\.254|100\.100\.100\.200|metadata\.google\.internal"
+    r"|metadata\.azure\.internal|metadata\.tencentyun\.com)\b",
+    re.IGNORECASE,
+)
+_TIER3_FETCH_VERB_RE = re.compile(
+    r"\b(?:curl(?:\.exe)?|wget(?:\.exe)?|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b",
+    re.IGNORECASE,
+)
+_POWERSHELL_ENCODED_FLAGS = frozenset({"-encodedcommand", "--encodedcommand", "-encoded", "-enc", "-ec", "-e"})
 _CURL_DATA_SHORT_FLAGS = frozenset({"-d", "-F", "-T"})
 _CURL_DATA_LONG_FLAGS = frozenset(
     {"--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "--json", "--form", "--form-string", "--upload-file"}
@@ -357,6 +368,23 @@ def _extract_exec_code_shell_cmds(code: str) -> list[str]:
             right = _eval_str(node.right)
             if left is not None and right is not None:
                 return left + right
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            left = _eval_str(node.left)
+            right = _eval_str(node.right)
+            if left is not None and right is not None:
+                try:
+                    formatted = left % right
+                except Exception:
+                    return None
+                return formatted if isinstance(formatted, str) else None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            base = _eval_str(node.func.value)
+            fmt_args = [_eval_str(a) for a in node.args]
+            if base is not None and all(a is not None for a in fmt_args):
+                try:
+                    return base.format(*fmt_args)
+                except Exception:
+                    return None
         if isinstance(node, ast.JoinedStr):
             parts: list[str] = []
             for v in node.values:
@@ -368,8 +396,31 @@ def _extract_exec_code_shell_cmds(code: str) -> list[str]:
             return "".join(parts)
         return None
 
+    def _eval_split_call(node: ast.AST | None) -> str | None:
+        """Resolve ``shlex.split("git push")`` / ``"git push".split()`` argument indirection."""
+        if not isinstance(node, ast.Call):
+            return None
+        fn = node.func
+        arg0 = node.args[0] if node.args else None
+        if isinstance(fn, ast.Name):
+            target = sym_aliases.get(fn.id, fn.id)
+            if target in ("shlex.split", "shell.split", "str.split"):
+                return _eval_str(arg0)
+            return None
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+            base = mod_aliases.get(fn.value.id, sym_aliases.get(fn.value.id, fn.value.id))
+            if fn.attr == "split" and base == "shlex":
+                return _eval_str(arg0)
+            return None
+        if isinstance(fn, ast.Attribute) and fn.attr == "split" and not node.args:
+            return _eval_str(fn.value)
+        return None
+
     def _eval_cmd(node: ast.AST | None) -> str | None:
         s = _eval_str(node)
+        if s is not None:
+            return s
+        s = _eval_split_call(node)
         if s is not None:
             return s
         if isinstance(node, ast.Name) and node.id in list_vars:
@@ -435,13 +486,39 @@ def _extract_exec_code_shell_cmds(code: str) -> list[str]:
     return cmds
 
 
+def _decode_powershell_encoded_command(payload: str) -> str:
+    """Decode a PowerShell ``-EncodedCommand`` base64 payload (UTF-16LE or UTF-8) into command text."""
+    raw = str(payload or "").strip().strip("'\"")
+    if len(raw) < 4:
+        return ""
+    try:
+        blob = base64.b64decode(raw + ("=" * (-len(raw) % 4)), validate=False)
+    except Exception:
+        return ""
+    if not blob:
+        return ""
+    text = blob.decode("utf-16-le", errors="ignore") if b"\x00" in blob else blob.decode("utf-8", errors="ignore")
+    text = text.replace("\x00", "").strip()
+    if not text:
+        return ""
+    printable = sum(1 for ch in text if ch.isprintable() or ch.isspace())
+    return text if printable >= max(1, int(len(text) * 0.9)) else ""
+
+
+def _is_segment_tier3_metadata_fetch(seg: str) -> bool:
+    """Cloud metadata endpoints are a credential-exfil sink for any fetch verb (SSRF)."""
+    if not seg or not _TIER3_METADATA_HOST_RE.search(seg):
+        return False
+    return bool(_TIER3_FETCH_VERB_RE.search(seg))
+
+
 def _extract_shell_wrapper_inner(seg: str) -> str:
     """Extract inner command from `sh -c "..."`, `bash -lc "..."`, `pwsh -Command "..."`, `cmd /c ...`."""
     try:
         toks = shlex.split(seg, posix=True)
     except ValueError:
         return ""
-    if len(toks) < 3:
+    if len(toks) < 2:
         return ""
     idx = 0
     while idx < len(toks) and (
@@ -457,8 +534,28 @@ def _extract_shell_wrapper_inner(seg: str) -> str:
             if toks[j] in ("-c", "-lc", "-cl", "-ec", "-ce", "-xc"):
                 return toks[j + 1]
     elif verb in ("pwsh", "powershell"):
-        for j in range(idx + 1, len(toks) - 1):
-            if toks[j].lower() in ("-c", "-command"):
+        for j in range(idx + 1, len(toks)):
+            tok = toks[j]
+            flag = tok.lower()
+            has_next = (j + 1) < len(toks)
+            if flag in _POWERSHELL_ENCODED_FLAGS and has_next:
+                decoded = _decode_powershell_encoded_command(toks[j + 1])
+                if decoded:
+                    return decoded
+                continue
+            flag_head, sep, flag_tail = tok.partition("=")
+            if sep and flag_head.lower() in _POWERSHELL_ENCODED_FLAGS:
+                decoded = _decode_powershell_encoded_command(flag_tail)
+                if decoded:
+                    return decoded
+                continue
+            flag_head, sep, flag_tail = tok.partition(":")
+            if sep and flag_head.lower() in _POWERSHELL_ENCODED_FLAGS:
+                decoded = _decode_powershell_encoded_command(flag_tail)
+                if decoded:
+                    return decoded
+                continue
+            if flag in ("-c", "-command") and has_next:
                 return toks[j + 1]
     elif verb == "cmd":
         for j in range(idx + 1, len(toks) - 1):
@@ -488,6 +585,8 @@ def _match_tier3_shell_text(cmd: str, *, _depth: int = 0) -> str:
                 return "git reset --hard"
             if _is_segment_tier3_curl_mut(seg):
                 return "external curl mutation"
+            if _is_segment_tier3_metadata_fetch(seg):
+                return "cloud metadata SSRF"
             inner = _extract_shell_wrapper_inner(seg)
             if inner:
                 inner_lbl = _match_tier3_shell_text(inner, _depth=_depth + 1)

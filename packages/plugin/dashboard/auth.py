@@ -54,6 +54,20 @@ _BLOB_URI_RE = re.compile(r"^swarm-blob://([^/]+)/([0-9a-fA-F]{64})(?:[/?#].*)?$
 _OWNER_SESSION_ALIASES = frozenset({"primary", "owner", "user", "human"})
 _GENERIC_VIEWER_ALIASES = _OWNER_SESSION_ALIASES | frozenset({"all"})
 
+# SEC-07: credential shapes and home-directory prefixes must never reach an HTTP error envelope.
+_SECRET_TEXT_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{12,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{8,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{12,}"),
+    re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{8,}"),
+    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)\b(\s*[:=]\s*)\S+"),
+)
+_USER_HOME_TEXT_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'\"<>|]+|/home/[^/\s:'\"<>|]+|/Users/[^/\s:'\"<>|]+)",
+    re.IGNORECASE,
+)
+
 
 _PLUGIN_PARENT_DIR = Path(__file__).resolve().parent.parent
 _BOARD_STATE_TARGET = (_PLUGIN_PARENT_DIR / "board_state.py").resolve()
@@ -312,6 +326,48 @@ def _signal_board_event(ld: Any = None) -> None:
             sig_ev()
         except Exception:
             pass
+
+
+def _sensitive_text_roots() -> tuple[str, ...]:
+    """Return every home-root prefix that must be collapsed before error text leaves the API."""
+    roots: set[str] = set()
+    for env_key in ("HERMES_HOME", "USERPROFILE", "HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val and len(val) >= 4:
+            roots.add(val)
+    try:
+        home = str(Path.home())
+        if len(home) >= 4:
+            roots.add(home)
+    except Exception:
+        pass
+    try:
+        hermes_home = str(_data_dir().parent.parent)
+        if len(hermes_home) >= 4:
+            roots.add(hermes_home)
+    except Exception:
+        pass
+    return tuple(sorted(roots, key=len, reverse=True))
+
+
+def _redact_error_text(text: Any) -> str:
+    """Strip home-directory prefixes and credential shapes from error text before it is returned."""
+    out = str(text if text is not None else "")
+    if not out:
+        return ""
+    for root in _sensitive_text_roots():
+        for variant in {root, root.replace("\\", "/"), root.replace("/", "\\")}:
+            if variant and len(variant) >= 4 and variant in out:
+                out = out.replace(variant, "<home>")
+    out = _USER_HOME_TEXT_RE.sub("<home>", out)
+    for pat in _SECRET_TEXT_RES:
+        if (pat.groups or 0) >= 2:
+            out = pat.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", out)
+        elif pat.groups:
+            out = pat.sub(lambda m: f"{m.group(1)} <redacted>", out)
+        else:
+            out = pat.sub("<redacted>", out)
+    return out
 
 
 def _header_value(headers: Any, name: str) -> str:
@@ -799,7 +855,7 @@ def _open_ro_board_room(
     try:
         conn = _open_ro(bus_path)
     except Exception as exc:
-        return None, {"ok": False, "error": f"bus unavailable: {exc}"}
+        return None, {"ok": False, "error": f"bus unavailable: {_redact_error_text(exc)}"}
     try:
         root_id = board.resolve_room(conn, swarm_ref=ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:
@@ -835,7 +891,7 @@ def _open_ro_board_room(
         }, None
     except Exception as exc:
         _close_quietly(conn)
-        return None, {"ok": False, "error": f"room resolution failed: {exc}"}
+        return None, {"ok": False, "error": f"room resolution failed: {_redact_error_text(exc)}"}
 
 
 def _verify_root_owner_ro(
@@ -853,7 +909,7 @@ def _verify_root_owner_ro(
     try:
         ro = _open_ro(bus_path)
     except Exception as exc:
-        return "", "", {"ok": False, "error": f"bus unavailable: {exc}"}
+        return "", "", {"ok": False, "error": f"bus unavailable: {_redact_error_text(exc)}"}
     try:
         root_id = board.resolve_room(ro, swarm_ref=swarm_ref, viewer=eff_viewer, viewer_aliases=aliases)
         if not root_id:

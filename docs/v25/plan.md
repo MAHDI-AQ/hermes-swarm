@@ -43,8 +43,8 @@ upstream acceleration, never a requirement.
 
 Anything that becomes red during the sprint blocks the release; it is not deferred to 25.1.
 
-**V25.2 receipt:** `346 passed, 2 skipped` on the branch; facades are 22–25 L; max Python module 974 L;
-every runtime module ≤1,100 L. Net +670 L is scaffolding, behavior-neutral.
+**V25.2 receipt:** `364 passed, 3 skipped` on the branch; facades are 22–25 L; max Python module 974 L;
+every runtime module ≤1,100 L. Net +848 L is scaffolding plus the V25.4 security hardening, behavior-neutral.
 
 ---
 

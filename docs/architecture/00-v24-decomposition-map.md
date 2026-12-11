@@ -78,7 +78,7 @@ The three oversized modules from v24 are now facades too:
 | `event_hub.py` (1,816 L) | 25 L | `_hub/{core,live_stream,sidecar,telemetry}.py` — max 974 L |
 | `policies.py` (1,446 L) | 22 L | `_policies/{profiles,aliases,config,capability}.py` — max 631 L |
 
-Measured on the v25 branch: runtime Python `68,425` L across `127` modules, largest module `974` L, every
-runtime module `<=1,100` L; `348` tests collected, `346 passed / 2 skipped`. The splits are
-facade-preserving and behavior-neutral; the `+670` L is scaffolding. `ROLE_ALIASES` is measured at `111`
+Measured on the v25 branch: runtime Python `68,603` L across `127` modules, largest module `974` L, every
+runtime module `<=1,100` L; `367` tests collected, `364 passed / 3 skipped`. The splits are
+facade-preserving and behavior-neutral; the `+848` L is scaffolding plus security hardening. `ROLE_ALIASES` is measured at `111`
 (previous docs said `104`).

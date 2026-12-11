@@ -282,13 +282,13 @@ def _read_confined_blob_response(
     try:
         sz = int(blob_path.stat().st_size)
     except OSError as exc:
-        return {"ok": False, "error": f"attachment unreadable: {exc}"}
+        return {"ok": False, "error": f"attachment unreadable: {_auth._redact_error_text(exc)}"}
     if sz > _auth._ARTIFACT_MAX_IMAGE_BYTES:
         return {"ok": False, "error": "attachment exceeds 10MB image limit"}
     try:
         raw_bytes = blob_path.read_bytes()
     except OSError as exc:
-        return {"ok": False, "error": f"attachment unreadable: {exc}"}
+        return {"ok": False, "error": f"attachment unreadable: {_auth._redact_error_text(exc)}"}
     return _format_attachment_payload(
         raw_bytes,
         name=name or blob_path.name,
@@ -516,7 +516,7 @@ def artifact(
     try:
         bus = _auth._open_ro(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
     try:
         board = _auth._board_state()
         root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)
@@ -564,7 +564,7 @@ def attachment(
     try:
         bus = _auth._open_ro(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
     try:
         board = _auth._board_state()
         root_id = board.resolve_room(bus, ref, eff_viewer, viewer_aliases=aliases)

@@ -56,12 +56,12 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
     try:
         bus_mod = _auth._bus_module()
     except Exception as exc:  # pragma: no cover
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
 
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
 
     try:
         board = _auth._board_state()
@@ -541,7 +541,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
         }
     except Exception as exc:
         _auth.logger.debug("_write_say failed: %s", exc)
-        return {"ok": False, "error": f"say failed: {exc}"}
+        return {"ok": False, "error": f"say failed: {_auth._redact_error_text(exc)}"}
     finally:
         try:
             conn.close()
@@ -572,11 +572,11 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
     try:
         bus_mod = _auth._bus_module()
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except sqlite3.Error as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
 
     try:
         board = _auth._board_state()
@@ -662,7 +662,7 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
         _auth._audit({"action": "campaign_inject_backlog", "room": root_id, "campaign_id": cid, "item_id": item_id, "viewer": eff_viewer})
         return {"ok": True, "action": "inject_backlog", "campaign_id": cid, "item_id": item_id, "title": title}
     except Exception as exc:
-        return {"ok": False, "error": f"campaign control failed: {exc}"}
+        return {"ok": False, "error": f"campaign control failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(conn)
 
@@ -720,7 +720,7 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
     try:
         tables = _auth._table_names(conn)
         if "pending_external_actions" not in tables:
@@ -776,7 +776,7 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
         _auth._audit({"action": f"approval_{action}", "room": root_id, "id": item_id, "viewer": eff_viewer})
         return {"ok": True, "id": item_id, "action": action, "status": new_status}
     except Exception as exc:
-        return {"ok": False, "error": f"approval resolve failed: {exc}"}
+        return {"ok": False, "error": f"approval resolve failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(conn)
 
@@ -829,7 +829,7 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except Exception as exc:
-        return {"ok": False, "error": f"bus unavailable: {exc}"}
+        return {"ok": False, "error": f"bus unavailable: {_auth._redact_error_text(exc)}"}
     try:
         bus_mod = _auth._bus_module()
         fork_fn = getattr(bus_mod, "fork_scope_from_seq", None) if bus_mod is not None else None
@@ -880,6 +880,6 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
         )
         return out
     except Exception as exc:
-        return {"ok": False, "error": f"fork failed: {exc}"}
+        return {"ok": False, "error": f"fork failed: {_auth._redact_error_text(exc)}"}
     finally:
         _auth._close_quietly(conn)

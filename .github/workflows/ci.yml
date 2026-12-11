@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "v25-production-readiness"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest fastapi httpx ruamel.yaml pyyaml jsonschema
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build the desktop bundle
+        run: node packages/desktop/build.mjs
+
+      - name: Desktop SSR surface checks
+        run: |
+          mkdir -p "$RUNNER_TEMP/desktop-deps"
+          cd "$RUNNER_TEMP/desktop-deps"
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund --no-package-lock react@^19.3.0 react-dom@^19.3.0
+          export HERMES_DESKTOP_NODE_MODULES="$RUNNER_TEMP/desktop-deps/node_modules"
+          cd "$GITHUB_WORKSPACE"
+          node packages/desktop/tests/surface.test.mjs
+
+      - name: Plugin test suite (bus, tools, hooks, board, installer)
+        run: python -m pytest packages/plugin/tests -q --tb=short
+
+      - name: Install into a throwaway HERMES_HOME and verify
+        env:
+          HOME_DIR: ${{ runner.temp }}/ci-hermes-home
+        run: |
+          python scripts/install.py --hermes-home "$HOME_DIR" --dry-run
+          python scripts/install.py --hermes-home "$HOME_DIR"
+          python scripts/install.py --hermes-home "$HOME_DIR" --verify
+
+      - name: Plugin registration smoke (plugins doctor or direct import)
+        env:
+          HERMES_HOME: ${{ runner.temp }}/ci-hermes-home
+        run: |
+          python - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import types
+          from pathlib import Path
+
+          import yaml
+
+          home = Path(os.environ["HERMES_HOME"])
+          plugin = home / "plugins" / "hermes-swarm"
+          desktop = home / "desktop-plugins" / "hermes-swarm"
+
+          # 1. Authoritative check when the host CLI exists on the runner.
+          hermes = shutil.which("hermes")
+          if hermes:
+              proc = subprocess.run(
+                  [hermes, "plugins", "doctor", "hermes-swarm", "--ci"],
+                  capture_output=True,
+                  text=True,
+              )
+              print((proc.stdout or "").strip())
+              if proc.returncode != 0:
+                  print((proc.stderr or "").strip(), file=sys.stderr)
+                  print("hermes plugins doctor: FAILED", file=sys.stderr)
+                  sys.exit(proc.returncode)
+              print("hermes plugins doctor: OK")
+          else:
+              print("hermes CLI not installed on this runner -> direct import/registration smoke")
+
+          # 2. Direct smoke: always runs, so registration is proven even without the CLI.
+          problems = []
+          manifest = yaml.safe_load((plugin / "plugin.yaml").read_text(encoding="utf-8"))
+          package = json.loads((desktop / ".hermes-package.json").read_text(encoding="utf-8"))
+          version = str(manifest["version"])
+          tools = list(manifest["provides_tools"])
+
+          if manifest["name"] != "hermes-swarm":
+              problems.append(f"plugin.yaml name: {manifest['name']}")
+          if version != str(package["version"]):
+              problems.append(f"version lockstep: plugin.yaml={version} vs .hermes-package.json={package['version']}")
+          if len(tools) != 9 or any(not tool.startswith("hive_") for tool in tools):
+              problems.append(f"provides_tools: {tools}")
+          for hook in ("pre_tool_call", "post_llm_call", "post_compaction", "on_session_end"):
+              if hook not in (manifest.get("provides_hooks") or []):
+                  problems.append(f"hook missing from manifest: {hook}")
+          if "swarm" not in (manifest.get("provides_commands") or []):
+              problems.append("command missing from manifest: swarm")
+
+          for skill in ("swarm", "swarm-cooperation"):
+              text = (home / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+              match = re.search(r"^version:\s*['\"]?([^'\"\r\n]+)", text, re.MULTILINE)
+              if not match or match.group(1).strip() != version:
+                  problems.append(f"skill version drift: {skill}")
+
+          plugins_cfg = (yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8")) or {}).get("plugins") or {}
+          if "hermes-swarm" not in (plugins_cfg.get("enabled") or []):
+              problems.append("hermes-swarm is not in plugins.enabled")
+          entry = (plugins_cfg.get("entries") or {}).get("hermes-swarm") or {}
+          if entry.get("allow_gateway_injection") is not True:
+              problems.append("plugins.entries.hermes-swarm.allow_gateway_injection is not true")
+
+          probe = subprocess.run(
+              [
+                  sys.executable,
+                  "-c",
+                  "import sys; sys.path.insert(0, sys.argv[1]); import board_state; print(board_state.API_VERSION)",
+                  str(plugin),
+              ],
+              capture_output=True,
+              text=True,
+          )
+          if probe.returncode != 0 or probe.stdout.strip() != "3":
+              problems.append(f"board_state import probe: {((probe.stdout or '') + (probe.stderr or '')).strip()}")
+
+          pkg_name = "swarm_ci_smoke"
+          parent = types.ModuleType(pkg_name)
+          parent.__path__ = [str(plugin)]
+          parent.__package__ = pkg_name
+          sys.modules[pkg_name] = parent
+          spec = importlib.util.spec_from_file_location(
+              pkg_name, plugin / "__init__.py", submodule_search_locations=[str(plugin)]
+          )
+          module = importlib.util.module_from_spec(spec)
+          sys.modules[pkg_name] = module
+          spec.loader.exec_module(module)
+
+          if getattr(module, "PLUGIN_NAME", None) != "hermes-swarm":
+              problems.append(f"PLUGIN_NAME: {getattr(module, 'PLUGIN_NAME', None)!r}")
+          if set(getattr(module, "PUBLIC_HIVE_TOOL_NAMES", ())) != set(tools):
+              problems.append("PUBLIC_HIVE_TOOL_NAMES does not match provides_tools")
+          if not callable(getattr(module, "register", None)):
+              problems.append("register() entry point is missing")
+
+          if problems:
+              print("registration smoke: FAILED")
+              for problem in problems:
+                  print(f"  - {problem}")
+              sys.exit(1)
+
+          print(f"registration smoke: OK (version={version}, tools={len(tools)})")
+          PY
+
+      - name: Show install receipt
+        if: always()
+        env:
+          HOME_DIR: ${{ runner.temp }}/ci-hermes-home
+        run: |
+          if [ -f "$HOME_DIR/plugins/hermes-swarm/.install-manifest.json" ]; then
+            python -c "import json,sys; d=json.load(open(sys.argv[1])); print('installed version:', d['version'], '| files:', len(d['files']), '| partial_locked:', d.get('partial_locked'))" "$HOME_DIR/plugins/hermes-swarm/.install-manifest.json"
+          fi

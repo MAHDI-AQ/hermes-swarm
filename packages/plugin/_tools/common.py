@@ -458,6 +458,15 @@ def _check_opt_in_before_open(session_id: str, args: dict[str, Any]) -> None:
                 or "Swarm launch blocked: user did not invoke /swarm or explicitly request a swarm."
             )
 
+_HOME_PATH_RE = re.compile(
+    r"(?i)(?:[A-Z]:\\Users\\[^\\\s\"']+|/home/[^/\s\"']+|/Users/[^/\s\"']+)"
+)
+_SECRET_TEXT_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[bp]-[A-Za-z0-9-]{8,}"
+    r"|AKIA[0-9A-Z]{12,}|Bearer\s+[A-Za-z0-9._-]{8,})"
+)
+
+
 def _scrub(text: str) -> str:
     out = text or ""
     try:
@@ -467,6 +476,13 @@ def _scrub(text: str) -> str:
     for needle in (path, path.replace("\\", "/") if path else ""):
         if needle:
             out = out.replace(needle, "<bus-db>")
+    for env_key in ("HERMES_HOME", "USERPROFILE", "HOME"):
+        env_val = str(os.environ.get(env_key) or "").strip()
+        if env_val:
+            out = out.replace(env_val, "<home>")
+            out = out.replace(env_val.replace("\\", "/"), "<home>")
+    out = _HOME_PATH_RE.sub("<home>", out)
+    out = _SECRET_TEXT_RE.sub("<redacted>", out)
     return out
 
 def _ok(**fields: Any) -> str:
