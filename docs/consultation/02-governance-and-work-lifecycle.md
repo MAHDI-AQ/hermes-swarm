@@ -13,9 +13,8 @@ Three enforcement planes do the governing, and they should not be confused:
 | **Tool plane** (`_tools/*.py`) | `hive_*` handlers validate authority and return typed JSON refusals | `{"ok": false, "error_code": …}` — never an exception |
 | **Store plane** (`_bus/*.py`) | SQLite invariants under `BEGIN IMMEDIATE` via `_run_immediate` | Refuse inside the transaction; concurrent claims of the same row lose the CAS |
 
-A rule is only real if it appears in at least one of these. Several rules deliberately appear in two
-(e.g. the depth cap in both `_tools/spawn.py` and the capacity governor) so that a caller bypassing the
-tool cannot bypass the policy.
+A rule is real only if it appears in one of these; several appear in two, so bypassing the tool does not
+bypass the policy.
 
 ---
 
@@ -162,16 +161,15 @@ What a claim does **not** do:
 
 ### 3.1 A step is a row with a lifecycle
 
-`steps` carries `status`, `attempt`, `max_attempts`, `depends_on_json`, `work_packet_json`,
+`steps` carries `status`, `attempt`/`max_attempts`, `depends_on_json`, `work_packet_json`,
 `requires_verdict`, `evidence_cmd`, `git_base_sha`, `lane_key`, `race_group`, `edges_json` and
-`subscribe_facts_json` (`_bus/steps.py:75-82`). Statuses in use: `pending`, `active`, `waiting`, `done`,
-`failed`, `blocked`, `skipped`; submit words normalize so `pass`/`ok` land as `done`
-(`535-539`).
+`subscribe_facts_json` (`_bus/steps.py:75-82`). Statuses: `pending`, `active`, `waiting`, `done`,
+`failed`, `blocked`, `skipped`; submit words normalize so `pass`/`ok` land as `done` (`535-539`).
 
 Readiness is computed, never stored: `step_ready` returns pending rows whose dependency expression is true
-(`228-231`), and claiming is a compare-and-set on `status='pending'`
-(`233-264`, `_bus/steps_dag.py:9-47`). Two coordinators racing for one step produce one winner and one
-`"step claimed concurrently"`, never two owners.
+(`228-231`), and claiming is a compare-and-set on `status='pending'` (`233-264`,
+`_bus/steps_dag.py:9-47`). Two coordinators racing for one step produce one winner and one `"step claimed
+concurrently"`.
 
 ### 3.2 Dependencies
 
@@ -316,12 +314,12 @@ laundering it into a verified close is not.
 
 ### 5.5 Submit-side honesty checks
 
-- **Sycophancy guard.** `verifier`/`breaker`/`critic` cannot submit `PASS` with zero evidence artifacts
-  and zero recorded runs (`_tools/submit.py:641-669`) unless `qa_gate_mode='advisory'`.
+- **Sycophancy guard.** `verifier`/`breaker`/`critic` cannot submit `PASS` with zero evidence artifacts and
+  zero recorded runs (`_tools/submit.py:641-669`) unless `qa_gate_mode='advisory'`.
 - **Blind visual verdict.** A visual judge whose summary admits it did not look, in a scope with
   screenshots, is refused (`629-640`).
-- **Declarative contract.** A judge submission missing the step's required structured fields is refused
-  with `error_code="contract_incomplete"` (`596-605`, validator `153-201`).
+- **Declarative contract.** A judge submission missing required structured fields is refused with
+  `error_code="contract_incomplete"` (`596-605`).
 
 ---
 
@@ -355,10 +353,10 @@ outside a transaction (`714-773`).
 
 ### 6.3 Merge queue and refinery
 
-The queue is a small table with an explicit state machine: `queued → merged | conflict | commit_failed
-| repo_lock_stale | error`, and `applied` once the integrate branch has landed on the project root
-(`_bus/governance.py:18-82`; states at `_runner/worktrees_git.py:658`, `680`, `727`, `748`, `758`;
-`applied` at `_runner/worktrees_handback.py:534`).
+The queue is a small table with an explicit state machine: `queued`, then `merged`, `conflict`,
+`commit_failed`, `repo_lock_stale` or `error`, and `applied` once the integrate branch has landed on the
+project root (`_bus/governance.py:18-82`; states at `_runner/worktrees_git.py:658`, `680`, `727`, `748`,
+`758`; `applied` at `_runner/worktrees_handback.py:534`).
 
 On submit, a worktree lane enqueues its branch and attempts a locked rebase onto
 `swarm/<scope>/integrate` (`worktrees_git.py:644-781`). A conflict aborts the merge, records the conflict
@@ -404,9 +402,9 @@ the human's attention is scarce, and a level-3 question is the Primary's job. `/
 same block rather than re-deriving it (`commands.py:190-228`), which closes the earlier "status
 disagrees with the board" defect.
 
-Stale internal escalations are hidden rather than accumulated: a `need_decision` whose sender is
-retired, whose step is terminal, whose lane has no open steps, or which already has a later resolution
-reply counts as resolved (`escalations.py:289-306`). Without that, the list would only ever grow.
+Stale internal escalations are hidden rather than accumulated: a `need_decision` whose sender is retired,
+whose step is terminal, whose lane has no open steps, or which already has a later resolution reply counts
+as resolved (`escalations.py:289-306`). Without that, the list would only grow.
 
 ### 7.3 The watchdog nudge ladder
 
@@ -444,14 +442,14 @@ reuse cheaper than spawning.
 **How deep may the tree go?** `DEPTH_LIMIT` (6), `CHILDREN_MAX` (24), `WORKERS_MAX = CHILDREN_MAX - 1`
 (`pool.py:116`, `698-713`), enforced at spawn (`_tools/spawn.py:825-839`).
 
-**How much concurrent work can the host run?** The capacity governor (`_bus/capacity.py`). Its defaults
+**How much concurrent work can the host run?** The capacity governor (`_bus/capacity.py`), whose defaults
 are deliberately *unconfigured*: `active_sessions=0` means no admission ceiling, `decode_slots=0` means
 the host reported no width, `context_limit=0` means no routing limit (`310-345`). The plugin never
 invents a ceiling, and `_capacity_admit` returns `None` — proceed as if absent — when the module or
 config is missing (`_tools/spawn.py:245-298`).
 
 When configured, admission is classed (`control`, `verify`, `lead`, `worker`/`helper`) with reserves that
-always sum to the ceiling: control 15 % (min 2), verify 10 % (min 1), lead 12.5 % (min 1), rest elastic
+always sum to the ceiling — control 15 % (min 2), verify 10 % (min 1), lead 12.5 % (min 1), rest elastic
 (`capacity.py:415-445`). The spawn outcome is one of:
 
 | Status | Spawn result |
@@ -490,9 +488,8 @@ HEAD move and the remediation (`2602-2615`, message `1913-1926`).
 **Clear.** Any `tool_call` whose wrapped calls are *all* `hive_*` clears it (`2514-2518`) — escalating is
 the sanctioned exit, and the remediation path can never be blocked by what it remediates.
 
-This is a real safety property with a real cost: it cannot distinguish a lane's escape from the user's
-own screenshot landing in the root, and there is no path-scoped acknowledgement. The live lab caught
-exactly that (`docs/v25/live-lab-report.md:44`); §13 records it as a limit.
+This is a real safety property with a real cost: it cannot distinguish a lane's escape from the user's own
+screenshot landing in the root, and there is no path-scoped acknowledgement (`docs/v25/live-lab-report.md:44`).
 
 ---
 
@@ -554,12 +551,12 @@ it at watchdog boot **and** every tick (`_watchdog/service.py:95-113`, `_watchdo
 ### 11.2 Failure
 
 A worker that exits without submitting has its step flipped to `failed` (`_bus/steps.py:408-419`), then
-`step_retry_or_freeze` decides (`633-696`): `attempt < max_attempts` → `pending` with `attempt+1`, session cleared,
-failure recorded (`645-652`); otherwise **2-Fail Freeze** — `waiting`, an internal `need_decision`, and an
-`escalation_json` with `frozen: true` (`653-695`). The audience comes from depth, parent scope and owner,
-so a nested pod asks its coordinator and a root pod asks the Primary (`660-666`). A frozen step is not
-dead: an authority reply routes through `step_reactivate_blocked_for_member` (`488-517`), which resolves
-the escalation in the same transaction.
+`step_retry_or_freeze` decides (`633-696`): `attempt < max_attempts` → `pending` with `attempt+1`, session
+cleared, failure recorded (`645-652`); otherwise **2-Fail Freeze** — `waiting`, an internal
+`need_decision`, and `escalation_json` with `frozen: true` (`653-695`). The audience comes from depth,
+parent scope and owner, so a nested pod asks its coordinator and a root pod asks the Primary (`660-666`). A
+frozen step is not dead: an authority reply routes through `step_reactivate_blocked_for_member`
+(`488-517`), resolving the escalation in the same transaction.
 
 ### 11.3 Cancel
 
@@ -620,6 +617,7 @@ The designed path, with the code that enforces each stage. §13 says where reali
    `_watchdog/nudges.py:274-320`). Decisions are hash-chained (`_bus/governance.py:504-637`).
 
 ### 12.1 Where each rule actually lives
+
 | Rule | Primary enforcement | Second line |
 |---|---|---|
 | Primary cannot write during a swarm | `_guard/primary_gates.py:631-649` | `_tools/spawn_warm.py:52-60` |
@@ -648,9 +646,9 @@ evidence, or a property visible in the code above.
 `docs/v25/live-lab-report.md` is the only end-to-end evidence that this governance survives a real
 model. Four findings are governance defects rather than polish:
 
-1. **Worktree/root confusion.** A worktree-isolated coder was told the project-root path, tried to
-   write it, and was blocked until it found its worktree (`live-lab-report.md:42`). Every guard behaved
-   correctly; the *packet* was wrong. A clamp with a bad path in the brief produces a retry loop.
+1. **Worktree/root confusion.** A worktree-isolated coder was told the project-root path, tried to write
+   it, and was blocked until it found its worktree (`live-lab-report.md:42`). Every guard behaved
+   correctly; the *packet* was wrong.
 2. **The evidence loop.** `hive_submit` refused until a passing verification run existed, and a
    single-artifact goal had no default check (`:43`). The gate is right; the missing default acceptance
    command is a design gap (`:57-59`).
@@ -660,9 +658,9 @@ model. Four findings are governance defects rather than polish:
 4. **A lane-owned browser survived stop** (`:45`). Lane process registration and tree-kill arrived with
    OS-05; this run is the evidence they were missing.
 
-The rest is narrower: a timing-sensitive tap assertion produced a false FAIL (`:46`), a verifier could
-not write its report into the project root because the packet did not say to use scratch (`:47`), and a
-one-file goal grew into several tasks (`:49`). The verifier restriction is correct behaviour (§1.5).
+The rest is narrower: a timing-sensitive tap assertion produced a false FAIL (`:46`), a verifier could not
+write its report into the root because the packet did not say to use scratch (`:47`), and a one-file goal
+grew into several tasks (`:49`).
 
 ### 13.2 Residuals recorded in the audit
 
@@ -705,31 +703,15 @@ re-issuing the auditor packages rather than only re-running probes.
 
 ### 13.4 Open governance questions
 
-1. **Should a skip with no delta be silent?** Today it is (`verification.py:583-584`). Where a writer's
+1. **Should a skip with no delta be silent?** Today it is (`verification.py:583-584`); where a writer's
    tools failed early, "no delta" and "did nothing" are indistinguishable.
 2. **Should claims migrate between scopes?** `claim_transfer` is scope-local (`claims.py:795-949`); the
-   claim group shares only conflict *detection* (`523-549`). A lane changing pods must release and
-   re-acquire.
-3. **What is the contract for a refinery failure?** It has `max_attempts=2` and no verdict requirement
-   (`_bus/scope_ops.py:249-252`) and lands in the ordinary retry-or-freeze path with no
-   integration-specific escalation.
+   group shares only conflict *detection* (`523-549`).
+3. **What is the contract for a refinery failure?** It has `max_attempts=2`, no verdict requirement
+   (`_bus/scope_ops.py:249-252`), and no integration-specific escalation.
 4. **Should the escape latch have a path-scoped acknowledge?** The live lab recommends it
-   (`live-lab-report.md:60-61`); the answer today is "escalate via `hive_post`" (`pre_tool.py:1918-1922`),
+   (`live-lab-report.md:60-61`); today's answer is "escalate via `hive_post`" (`pre_tool.py:1918-1922`),
    which assumes a live coordinator.
 5. **Should capacity queueing appear in `needs_you`?** A queued spawn is `ok:true`
    (`_tools/spawn.py:1137-1155`), so a swarm can be blocked on capacity while the human sees nothing.
 
----
-
-## 14. Reading order for a reviewer
-
-1. `_policies/profiles.py:83-565` — the role table; everything else follows from it.
-2. `_policies/capability.py:239-352` — the write/judge/coordinator clamps.
-3. `_bus/claims.py:286-357`, `588-741` — lease semantics and expiry.
-4. `_bus/steps.py:528-696` — submit, gate interaction, retry-or-freeze.
-5. `_bus/verification.py:268-497` — anti-self-judge and the evidence gate.
-6. `_bus/scopes.py:647-854` and `_tools/scope_lifecycle.py:760-839` — close, cancel,
-   integrate-before-close.
-7. `_hooks/pre_tool.py:3035-3071`, `_hooks/post_tool.py:117-190` — the two hooks that make claims and the
-   project root real.
-8. `docs/v25/live-lab-report.md:38-50` — what a real model did to all of it.
