@@ -207,20 +207,31 @@ def _apply_escalations_cadence_and_mascot(
         sid for sid, prof in role_profile_by_session.items()
         if prof.lower() in ("coordinator", "lead")
     }
+    lead_sessions = {
+        sid for sid, prof in role_profile_by_session.items()
+        if prof.lower() == "lead"
+    }
+    #: Level is the audience rung: 1 worker→lead, 2 lead→coordinator, 3 coordinator→Primary, 4 Primary→human.
+    esc_level = {"human": 4, "primary": 3, "coordinator": 2, "lead": 1}
 
     def _classify_escalation_audience(msg: dict[str, Any]) -> str:
         raw_aud = str(msg.get("audience") or "").strip().lower()
-        if raw_aud in ("human", "primary", "coordinator", "lead"):
-            return raw_aud
         ss_c = str(msg.get("sender_canonical") or msg.get("sender_session") or "")
         to_r = str(msg.get("to_session") or "").strip()
         to_c = str(msg.get("to_canonical") or "").strip()
+        if raw_aud in ("human", "primary", "coordinator", "lead"):
+            if raw_aud == "human" and ss_c and root_owner_aliases and ss_c not in root_owner_aliases:
+                # Only the Primary (root owner, same chat) can author a level-4 human need.
+                return "primary" if has_distinct_coord else "coordinator"
+            return raw_aud
         if ss_c in root_owner_aliases and (not to_r or to_r.lower() == "human"):
             return "human"
         if (to_r in root_owner_aliases or to_c in root_owner_aliases) and ss_c not in root_owner_aliases:
             if has_distinct_coord and ss_c in coord_sessions:
                 return "primary"
             return "coordinator"
+        if to_c in lead_sessions or to_r in lead_sessions:
+            return "lead"
         return "coordinator"
 
     human_escalations: list[dict[str, Any]] = []
@@ -306,6 +317,7 @@ def _apply_escalations_cadence_and_mascot(
                 "to_label": (m["to_label"] or root_label).lstrip("@"),
                 "summary": summary_txt,
                 "audience": aud,
+                "level": esc_level.get(aud, 0),
                 "is_watchdog": is_wd,
                 "resolved": is_resolved,
                 "resolved_by": str(m.get("resolved_by") or ""),
@@ -326,6 +338,7 @@ def _apply_escalations_cadence_and_mascot(
                         "to_label": "human",
                         "summary": summary_txt,
                         "audience": "human",
+                        "level": 4,
                         "is_watchdog": is_wd,
                         "ts": m.get("ts"),
                     }
@@ -341,6 +354,7 @@ def _apply_escalations_cadence_and_mascot(
                         "waiting_on_label": w_label,
                         "summary": summary_txt,
                         "audience": aud,
+                        "level": esc_level.get(aud, 0),
                         "is_watchdog": is_wd,
                         "ts": m.get("ts"),
                     }
@@ -488,7 +502,9 @@ def _apply_escalations_cadence_and_mascot(
     if closed or root_closed:
         needs_you = False
     else:
-        needs_you = bool(human_escalations) or bool(pending_approvals_early)
+        # needs_you is human-only: a level-4 escalation authored by the Primary, or a pending
+        # Tier-3 approval. Internal rungs (lead/coordinator/primary) never raise it.
+        needs_you = any(int(e.get("level") or 0) >= 4 for e in human_escalations) or bool(pending_approvals_early)
 
     goal_title, goal_subtitle = _split_goal_headline(goal)
     done_only_cnt = sum(

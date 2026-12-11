@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -352,6 +353,132 @@ def test_live_status_is_the_digest_and_verbose_is_the_board(ux_env):
     assert "Phase" in board, board
 
 
+def test_status_digest_surfaces_a_pending_human_decision(ux_env):
+    """A human escalation must outrank 'nothing right now', even with all counts at zero."""
+    ctx, tools = ux_env["ctx"], ux_env["tools"]
+    sid = "sess_status_decision"
+    _open(ux_env, sid, "sw-ux-decision", goal="Ship the release notes")
+
+    out = tools.hive_post(
+        {"kind": "need_decision", "to": "human", "message": "Should we drop Python 3.10 support before the release?"},
+        session_id=sid,
+    )
+    posted = json.loads(out) if isinstance(out, str) else out
+    assert posted.get("ok") is True, posted
+
+    digest = ctx.commands["swarm"]["fn"]("status", session_id=sid)
+    assert "nothing right now" not in digest, digest
+    assert "1 decision" in digest and "drop Python 3.10" in digest, digest
+    assert "Swarm panel" in digest and "answer" in digest.lower(), digest
+    _assert_no_plumbing(digest, "/swarm status with a human escalation")
+
+    board = ctx.commands["swarm"]["fn"]("status --verbose", session_id=sid)
+    assert "1 decision" in board and "sw-ux-decision" in board, board
+
+    # The legacy long spelling must surface the same human need.
+    legacy = ctx.commands["swarm-status"]["fn"]("sw-ux-decision", session_id=sid)
+    assert "1 decision" in legacy and "drop Python 3.10" in legacy, legacy
+
+    # Answering it returns the digest to the calm state; no stale alarm.
+    resolved = tools.hive_post(
+        {"resolves": posted.get("message_id"), "message": "Keep 3.10 for now."}, session_id=sid
+    )
+    if isinstance(resolved, str):
+        resolved = json.loads(resolved)
+    assert resolved.get("ok") is True, resolved
+    assert "nothing right now" in ctx.commands["swarm"]["fn"]("status", session_id=sid)
+
+
+def test_status_digest_surfaces_a_pending_tier3_approval(ux_env):
+    """A pending Tier-3 approval is a human need too, not only a task count."""
+    ctx, bus = ux_env["ctx"], ux_env["bus"]
+    sid = "sess_status_approval"
+    scope_id = _open(ux_env, sid, "sw-ux-approval", goal="Ship the release notes")
+
+    conn = _conn_for(bus, sid)
+    try:
+        conn.execute(
+            "INSERT INTO pending_external_actions "
+            "(scope_id, epoch_num, actor_session, tool_name, args_json, args_sha256, tier, reason, status, created_ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                scope_id,
+                1,
+                sid,
+                "terminal",
+                json.dumps({"command": "git push origin main"}),
+                "a" * 64,
+                3,
+                "push to main",
+                "pending",
+                time.time(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    digest = ctx.commands["swarm"]["fn"]("status", session_id=sid)
+    assert "nothing right now" not in digest, digest
+    assert "1 approval" in digest and "git push origin main" in digest, digest
+    assert "approve or reject" in digest.lower(), digest
+    _assert_no_plumbing(digest, "/swarm status with a Tier-3 approval")
+
+
+def test_digest_reads_board_awaiting_without_a_live_board(ux_env):
+    commands = ux_env["commands"]
+    text = commands._render_digest(
+        {
+            "ok": True,
+            "state": "open",
+            "goal_preview": "Add a settings page with tests",
+            "counts": {"done": 3, "blocked": 0},
+            "steps_total": 7,
+            "member_counts": {"active": 2},
+            "awaiting": {
+                "needs_you": True,
+                "human_escalations": [{"summary": "Postgres or SQLite for the new service?"}],
+                "pending_approvals": [],
+            },
+        }
+    )
+    assert "1 decision" in text and "Postgres or SQLite" in text, text
+    assert "nothing right now" not in text, text
+    _assert_no_plumbing(text, "digest from board awaiting")
+
+    paused = commands._render_digest(
+        {
+            "ok": True,
+            "state": "open",
+            "suspended": True,
+            "goal_preview": "Add a settings page with tests",
+            "counts": {},
+            "member_counts": {},
+            "awaiting": {
+                "needs_you": True,
+                "human_escalations": [{"summary": "Postgres or SQLite for the new service?"}],
+                "pending_approvals": [],
+            },
+        }
+    )
+    assert "1 decision" in paused and "then /swarm resume" in paused, paused
+
+
+def test_status_still_renders_when_the_board_read_fails(ux_env, monkeypatch):
+    ctx, commands = ux_env["ctx"], ux_env["commands"]
+    sid = "sess_status_board_down"
+    _open(ux_env, sid, "sw-ux-board-down", goal="Keep status resilient")
+
+    def _boom() -> Any:
+        raise RuntimeError("board unavailable")
+
+    monkeypatch.setattr(commands, "_board_mod", _boom)
+    out = ctx.commands["swarm"]["fn"]("status", session_id=sid)
+    assert out.startswith("Swarm · "), out
+    assert "Needs you" in out and "nothing right now" in out, out
+    _assert_no_plumbing(out, "/swarm status without a board")
+
+
 def test_legacy_swarm_status_still_takes_an_id(ux_env):
     """Backward compatibility: `/swarm-status <id>` keeps working for scripts and old habits."""
     ctx, bus = ux_env["ctx"], ux_env["bus"]
@@ -430,3 +557,25 @@ def test_quickstart_doc_is_a_five_minute_path():
     # Install is the first thing you are told to do.
     first_block = text[text.index("```"): text.index("```", text.index("```") + 3)]
     assert "install.py" in first_block, first_block
+
+
+def test_readme_status_claims_point_at_the_live_ledger():
+    """Status bookkeeping must not fossilize: the ledger is the source of truth."""
+    text = README.read_text(encoding="utf-8")
+    assert "0/101" not in text, "the README repeats a stale answered count"
+    assert "no frozen candidate SHA" not in text, "the ledger has a frozen candidate"
+    assert "full v25 audit has not yet been run" not in text
+    assert "`19` PASS" not in text and "17 UNVERIFIED" not in text, "quote the checklist, do not fork its totals"
+    assert "docs/v25/audit-ledger.md" in text
+    assert "in progress" in text.lower() or "incomplete" in text.lower(), text
+
+
+def test_quickstart_campaign_commands_are_not_called_aliases():
+    """`/swarm-goal|pause|resume` are campaign controls, not aliases of the five verbs."""
+    text = QUICKSTART.read_text(encoding="utf-8")
+    start = text.index("Those five are the whole command surface.")
+    para = text[start: text.index("## 5:00", start)]
+    for name in ("/swarm-goal", "/swarm-pause", "/swarm-resume"):
+        assert name in para, para
+    assert "campaign" in para.lower(), para
+    assert "they are aliases" not in para.lower(), para

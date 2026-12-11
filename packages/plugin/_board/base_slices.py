@@ -591,6 +591,56 @@ def _load_base_room_slices(
     }
 
 
+_CAPACITY_SLICE_DEFAULTS: dict[str, Any] = {
+    "profile": "depth",
+    "active": 0,
+    "active_sessions": 32,
+    "decode_slots": 16,
+    "context_limit": 512_000,
+    "tps_class": "normal",
+    "parked": 0,
+    "queued": 0,
+    "queued_by_context": {"<=200k": 0, ">200k": 0, "unspecified": 0},
+    "latency_class": "nominal",
+    "used_by_class": {"control": 0, "verify": 0, "lead": 0, "worker": 0, "helper": 0},
+    "preemptions": 0,
+    "wait_p95": 0.0,
+}
+
+
+def _capacity_governor_module() -> Any:
+    """Import ``_bus/capacity.py`` from a ``_board`` module (package or bare)."""
+    try:
+        from importlib import import_module
+
+        if __package__:
+            parent = __package__.rsplit(".", 1)[0]
+            return import_module(f"{parent}._bus.capacity")
+        return import_module("_bus.capacity")
+    except Exception:
+        return None
+
+
+def _build_capacity_slice(root_swarm_id: str) -> dict[str, Any]:
+    """Board ``capacity`` object for one root swarm (plan V25.8).
+
+    Engine-owned fields (decode slots, context limit, tps class, restore
+    latency) are read from the host profile; the plugin contributes only the
+    logical active/parked/queued sessions and the wait-for statistics.
+    """
+    room = str(root_swarm_id or "")
+    module = _capacity_governor_module()
+    if module is None or not room:
+        return {key: (dict(value) if isinstance(value, dict) else value) for key, value in _CAPACITY_SLICE_DEFAULTS.items()}
+    try:
+        payload = dict(module.board_capacity(room))
+    except Exception:
+        return {key: (dict(value) if isinstance(value, dict) else value) for key, value in _CAPACITY_SLICE_DEFAULTS.items()}
+    for key, value in _CAPACITY_SLICE_DEFAULTS.items():
+        payload.setdefault(key, dict(value) if isinstance(value, dict) else value)
+    return payload
+
+
 def _compute_slice_revs(
     *,
     wm: dict[str, Any],

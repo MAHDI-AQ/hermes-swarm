@@ -80,12 +80,23 @@ def _open_decision_escalation_impl(
         if _t._BUS_CAPS.has(esc_fn, "audience"):
             esc_kw["audience"] = req_aud or ("human" if (is_root_owner and to_ref.lower() == "human") else "")
         res = esc_fn(conn, scope_id, **esc_kw)
-        holder = str((res or {}).get("holder") or scope.get("owner_session") or "")
-        aud = str((res or {}).get("audience") or "coordinator")
-        msg_id = int((res or {}).get("message_id") or 0)
-        bseq = int((res or {}).get("board_seq") or 0)
-        notify_target = root_owner if holder in ("owner", "primary", "") else holder
-        if aud != "human" and notify_target:
+        res_d = res if isinstance(res, dict) else {}
+        holder = str(res_d.get("holder") or "")
+        aud = str(res_d.get("audience") or "coordinator")
+        # Level is the audience rung; only level 4 (human) is addressed to the person in this chat.
+        level = int(res_d.get("level") or {"human": 4, "primary": 3, "coordinator": 2, "lead": 1}.get(aud, 0))
+        msg_id = int(res_d.get("message_id") or 0)
+        bseq = int(res_d.get("board_seq") or 0)
+        # Internal rungs wake the authority that holds them: level 1/2 wake the holding
+        # lead/coordinator, level 3 wakes the Primary (same chat, still an internal rung).
+        # Level 4 has no session to wake — needs_you is how the person sees it.
+        if level == 3:
+            notify_target = root_owner
+        elif level < 3:
+            notify_target = holder if holder and holder.lower() not in ("owner", "human") else ""
+        else:
+            notify_target = ""
+        if level < 4 and aud != "human" and notify_target:
             notice_parts = [f"scope={scope_id}", "kind=escalation", f"msg_id={msg_id}"]
             if bseq:
                 notice_parts.append(f"bseq={bseq}")
@@ -267,22 +278,42 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 if not step:
                     return _t._fail(f"step {step_id} not found")
                 esc_obj = _t._driver._json_loads(step.get("escalation_json"), {})
-                parent_scope_id = scope.get("parent_scope_id")
+                if str(esc_obj.get("state") or "").lower() != "open":
+                    return _t._fail(f"no open escalation on step {step_id}")
+                asker = str(esc_obj.get("asked_by") or step.get("child_session") or tctx.canon_caller or session_id or "")
+                human_level = int(getattr(_t._bus, "HUMAN_LEVEL", 4))
+                cur_level = int(_t._bus.escalation_level(esc_obj) or 0) or 1
+                if cur_level >= human_level:
+                    return _t._fail("escalation is already at the human level")
+                caller = tctx.canon_caller or session_id or ""
                 root_id = str(scope.get("root_swarm_id") or scope_id)
-                if parent_scope_id:
-                    parent_scope = _t._bus.scope_get(conn, parent_scope_id) or {}
-                    new_holder = str(parent_scope.get("owner_session") or "owner")
-                    dest_scope = str(parent_scope_id)
-                    aud = "coordinator" if parent_scope.get("parent_scope_id") else "primary"
-                else:
-                    new_holder = str(scope.get("owner_session") or "owner")
-                    dest_scope = scope_id
-                    aud = "primary"
-                esc_obj["holder"] = new_holder
+                caller_rank = int(
+                    getattr(_t._bus, "AUTHORITY_RANKS", {}).get(
+                        _t._bus.sender_authority(conn, scope_id, caller), 0
+                    )
+                )
+                # The ladder is ordered by level: exactly one step up, never a skip.
+                ladder = _t._bus.escalation_ladder(conn, scope_id, asker)
+                rung = next((r for r in ladder if int(r.get("level") or 0) > cur_level), None)
+                if rung is None:
+                    return _t._fail(f"no authority above level {cur_level} for step {step_id}")
+                next_level = int(rung.get("level") or 0)
+                if next_level >= human_level and caller_rank < 3:
+                    return _t._fail("only the primary may escalate to the human")
+                if next_level >= 3 and caller_rank < 2:
+                    # A leaderless ladder has no level-2 rung to skip, so the rank-1 lead may
+                    # hand the ask straight to the Primary (level 3, still internal).
+                    if caller_rank < 1 or any(int(r.get("level") or 0) == 2 for r in ladder):
+                        return _t._fail("only a coordinator or the primary may escalate to the primary")
+                aud = str(rung.get("audience") or "coordinator")
+                new_holder = "" if next_level >= human_level else str(rung.get("session") or "")
+                dest_scope = str(rung.get("scope_id") or scope_id)
+                esc_obj["holder"] = "owner" if next_level >= 3 else new_holder
                 esc_obj["audience"] = aud
+                esc_obj["level"] = next_level
                 esc_obj["escalated_up_ts"] = time.time()
                 esc_mid = int(esc_obj.get("message_id") or esc_obj.get("msg_id") or 0)
-                res_by = tctx.canon_caller or session_id or "escalated_up"
+                res_by = caller or "escalated_up"
                 step_holder = str(step.get("child_session") or esc_obj.get("asked_by") or "")
 
                 def _up_db() -> None:
@@ -307,6 +338,9 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
 
                 _t._driver._db_write(conn, _up_db)
                 msg_body = f"[escalated from {scope_id} step={step_id}] {esc_obj.get('question', '')}"[:2000]
+                up_kw: dict[str, Any] = {}
+                if "clamp_targets" in _t._bus_fn_params(_t._bus.post_msg):
+                    up_kw["clamp_targets"] = False
                 msg_id, bseq = _t._driver._unpack_msg_ref(
                     _t._bus.post_msg(
                         conn,
@@ -315,11 +349,12 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         sender_name=tctx.caller_name,
                         kind="need_decision",
                         body=msg_body,
-                        to_session=None if new_holder == "owner" else new_holder,
+                        to_session=None if (next_level >= human_level or not new_holder) else new_holder,
                         audience=aud,
+                        **up_kw,
                     )
                 )
-                if new_holder and new_holder != "owner":
+                if next_level < human_level and new_holder:
                     _t._driver.notify_owner_or_wake(
                         conn,
                         root_id,
@@ -333,7 +368,8 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         step_id=step_id,
                         by_session=session_id,
                     )
-                return _t._ok(scope_id=scope_id, target_scope=dest_scope, step_id=step_id, holder=new_holder, message_id=msg_id)
+                return _t._ok(scope_id=scope_id, target_scope=dest_scope, step_id=step_id,
+                              holder=esc_obj["holder"], level=next_level, audience=aud, message_id=msg_id)
 
             if action == "resolve":
                 answer = _t._text(args.get("answer"), "answer", limit=8000).strip()
@@ -593,6 +629,7 @@ _DECORATOR_TOKENS = frozenset(
 )
 
 _LEADING_AT_RE = re.compile(r"^\s*@([A-Za-z][A-Za-z0-9_-]*)(?=[\s,:!?.]|$)")
+_AUTHORITY_MENTION_RE = re.compile(r"@(owner|primary|human|coordinator|lead)\b", re.IGNORECASE)
 
 def _leading_unknown_mention(body: str, names: dict[str, str]) -> str | None:
     m = _LEADING_AT_RE.match(body or "")
@@ -756,7 +793,9 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 kind = "info"
             channel = _t._text(args.get("channel"), "channel").strip().lower() or "main"
             sender_name = _t._caller_name(conn, scope_id, session_id)
-            names = _t._roster_names_map(conn, scope_id, scope)
+            names = _t._authority_names(
+                conn, scope_id, canon_sender or session_id, _t._roster_names_map(conn, scope_id, scope)
+            )
 
             self_sids = {s for s in (canon_sender, session_id) if s}
             canon_member = _t._bus.member_row(conn, scope_id, canon_sender) if canon_sender else None
@@ -766,6 +805,8 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             delivery_scope = scope
             cross_scope_parent = False
             targets: list[str | None] = []
+            pre_aud = ""
+            authority_aliases = getattr(_t._bus, "AUTHORITY_ALIASES", frozenset())
             if explicit_to:
                 explicit_clean = explicit_to.lstrip("@").strip()
                 low = explicit_clean.lower()
@@ -795,6 +836,14 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     targets = [None]
                 elif low in names:
                     targets = [names[low]]
+                elif low in authority_aliases:
+                    # Clamp once rung up. In a leaderless flat scope the next authority is the
+                    # root Primary (level 3, internal): it is woken as an internal escalation,
+                    # never as a level-4 human need.
+                    auth = _t._authority_clamp(conn, scope_id, canon_sender or session_id, low)
+                    targets = [str(auth.get("session") or "").strip() or None]
+                    if kind == "need_decision" and int(auth.get("level") or 0) > 0:
+                        pre_aud = str(auth.get("audience") or "")
                 else:
                     resolver = getattr(_t._bus, "resolve_member", None)
                     hit = resolver(conn, scope_id, explicit_clean) if callable(resolver) else None
@@ -842,20 +891,53 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                         filtered_mentions: list[str | None] = [s for s in mentioned_sessions if s not in self_sids]
                         targets = filtered_mentions if filtered_mentions else [None]
                     else:
-                        retired_tok = _retired_mention_match(conn, scope_id, body)
-                        if retired_tok:
-                            hint = _retired_addressee_hint(conn, scope_id, retired_tok)
-                            return _t._fail(
-                                f"addressee @{retired_tok} is retired in scope {scope_id!r}. {hint}".strip()
-                            )
-                        unknown_tok = _leading_unknown_mention(body, names)
-                        if unknown_tok:
-                            live_refs = ", ".join(f"@{k}" for k in sorted(names)) or "(none)"
-                            return _t._fail(
-                                f"unknown addressee @{unknown_tok!r} in scope {scope_id!r}. "
-                                f"Live addressees: {live_refs} (or @all)."
-                            )
-                        targets = [None]
+                        # Authority aliases first: @owner/@primary/@human clamp one rung up
+                        # (lead/coordinator, else the root Primary in a leaderless scope)
+                        # instead of reading as unknown.
+                        auth_tok = _AUTHORITY_MENTION_RE.search(body or "")
+                        auth = (
+                            _t._authority_clamp(conn, scope_id, canon_sender or session_id, auth_tok.group(1))
+                            if auth_tok else None
+                        )
+                        if auth is not None and int(auth.get("level") or 0) > 0:
+                            targets = [str(auth.get("session") or "").strip() or None]
+                            if kind == "need_decision":
+                                pre_aud = str(auth.get("audience") or "")
+                        else:
+                            retired_tok = _retired_mention_match(conn, scope_id, body)
+                            if retired_tok:
+                                hint = _retired_addressee_hint(conn, scope_id, retired_tok)
+                                return _t._fail(
+                                    f"addressee @{retired_tok} is retired in scope {scope_id!r}. {hint}".strip()
+                                )
+                            unknown_tok = _leading_unknown_mention(body, names)
+                            if unknown_tok:
+                                live_refs = ", ".join(f"@{k}" for k in sorted(names)) or "(none)"
+                                return _t._fail(
+                                    f"unknown addressee @{unknown_tok!r} in scope {scope_id!r}. "
+                                    f"Live addressees: {live_refs} (or @all)."
+                                )
+                            targets = [None]
+
+            # A cross-scope @parent ask that lands on the delivery scope's root owner is a
+            # level-3 internal escalation to the Primary — never the human rung.
+            if cross_scope_parent and kind == "need_decision" and targets and targets[0]:
+                p_root = _t._bus.scope_get(conn, str(delivery_scope.get("root_swarm_id") or delivery_scope_id)) or delivery_scope
+                if str(targets[0]) == str(p_root.get("owner_session") or ""):
+                    pre_aud = "primary"
+
+            # Authority clamp: an explicit root-Primary session (or alias) from a worker/lead
+            # is redirected to their lead/coordinator, so the board label and the wake agree.
+            target_auds: list[str] = [pre_aud if idx == 0 else "" for idx in range(len(targets))]
+            if not cross_scope_parent and targets:
+                for idx, t_sess in enumerate(targets):
+                    if not t_sess:
+                        continue
+                    clamped = _t._authority_clamp(conn, scope_id, canon_sender or session_id, t_sess)
+                    if clamped.get("authority") or clamped.get("clamped"):
+                        targets[idx] = str(clamped.get("session") or "").strip() or None
+                        if kind == "need_decision" and int(clamped.get("level") or 0) > 0:
+                            target_auds[idx] = str(clamped.get("audience") or "")
 
             if kind == "steer" and (len(targets) != 1 or targets[0] is None):
                 return _t._fail("steering/grant_paths requires a single addressee (pass 'to' or @name)")
@@ -920,22 +1002,26 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             if pin and "pin" in post_params:
                 post_extra["pin"] = True
 
-            msg_refs = [
-                _t._driver._unpack_msg_ref(
-                    _t._bus.post_msg(
-                        conn,
-                        delivery_scope_id,
-                        sender_session=canon_sender or sender_name,
-                        sender_name=sender_name,
-                        kind=kind,
-                        body=post_body,
-                        to_session=target,
-                        channel=channel,
-                        **post_extra,
+            msg_refs: list[tuple[int, int]] = []
+            for idx, target in enumerate(targets):
+                call_kw: dict[str, Any] = dict(post_extra)
+                if target_auds[idx] and "audience" in post_params:
+                    call_kw["audience"] = target_auds[idx]
+                msg_refs.append(
+                    _t._driver._unpack_msg_ref(
+                        _t._bus.post_msg(
+                            conn,
+                            delivery_scope_id,
+                            sender_session=canon_sender or sender_name,
+                            sender_name=sender_name,
+                            kind=kind,
+                            body=post_body,
+                            to_session=target,
+                            channel=channel,
+                            **call_kw,
+                        )
                     )
                 )
-                for target in targets
-            ]
             msg_ids = [m for m, _ in msg_refs]
             board_seqs = [b for _, b in msg_refs]
             if stored_atts and msg_ids:

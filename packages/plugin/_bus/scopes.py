@@ -388,6 +388,111 @@ def _set_closing_mark(conn: sqlite3.Connection, scope_id: str, active: bool) -> 
         else:
             _b._ACTIVE_CLOSING_MARKS.pop(key, None)
 
+_CLOSING_IN_FLIGHT = {
+    "ok": False,
+    "already": False,
+    "closed": False,
+    "closing": False,
+    "error": "scope is already closing",
+    "error_code": "scope_close_in_progress",
+    "operator_action": (
+        "A two-phase close is running in this process. Wait for hive_scope(action='close') to finish; "
+        "if the caller died, retry the close after the in-flight mark expires, or abandon with "
+        "hive_scope(action='cancel')."
+    ),
+}
+
+def _reopen_orphaned_closing_tx(conn: sqlite3.Connection, scope_ids: list[str]) -> list[str]:
+    """CAS state 'closing' -> 'open' for scopes whose phase-1 close died (no live in-process mark).
+
+    Must run inside a transaction. Returns the reopened scope ids. Step rows, artifacts,
+    verdicts and evidence are never touched: recovery can only restore the open state, so a
+    retried close still has to pass every verification gate from scratch.
+    """
+    reopened: list[str] = []
+    for tid in scope_ids:
+        if not tid or _is_closing_mark_active(conn, tid):
+            continue
+        rows = conn.execute(
+            "UPDATE scopes SET state='open' WHERE scope_id=? AND state='closing' AND closed_ts IS NULL",
+            (tid,),
+        ).rowcount
+        if rows:
+            reopened.append(tid)
+    for tid in reopened:
+        _set_closing_mark(conn, tid, False)
+    return reopened
+
+def scope_reconcile_stuck_closing(
+    conn: sqlite3.Connection,
+    scope_id: str = "",
+    *,
+    include_descendants: bool = True,
+    reason: str = "stale two-phase close recovered",
+) -> dict[str, Any]:
+    """Recover scopes wedged in state='closing' by a crash between mark_closing and scope_close.
+
+    A close is genuinely in flight only while this process holds a live closing mark
+    (``_ACTIVE_CLOSING_MARKS``, TTL ``_ACTIVE_CLOSING_TTL_S``). A 'closing' row without a live
+    mark is an orphaned phase-1 record: the finalize never ran (or the process died mid-close),
+    so the scope is reopened and close may be retried. Pass ``scope_id=""`` to sweep every
+    orphaned closing scope in the database (boot/operator entry point). Scopes with a live mark
+    are reported in ``skipped`` with a typed ``operator_action`` instead of being touched.
+    """
+    sid = str(scope_id or "").strip()
+    if sid:
+        row = scope_get(conn, sid)
+        if row is None:
+            return {"ok": False, "error_code": "not_found", "error": f"no such scope {sid!r}", "scope_id": sid, "recovered": [], "skipped": []}
+        targets = [sid]
+        if include_descendants:
+            targets.extend(str(d["scope_id"]) for d in _b._scope_descendants_bottom_up(conn, sid))
+    else:
+        targets = [
+            str(r["scope_id"])
+            for r in conn.execute(
+                "SELECT scope_id FROM scopes WHERE state='closing' AND closed_ts IS NULL ORDER BY created_ts ASC"
+            ).fetchall()
+        ]
+    targets = list(dict.fromkeys(t for t in targets if t))
+    recovered: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    def _op() -> None:
+        for tid in targets:
+            if _is_closing_mark_active(conn, tid):
+                skipped.append({
+                    "scope_id": tid,
+                    "reason": "close in progress in this process",
+                    "operator_action": "wait_for_inflight_close",
+                })
+                continue
+            if conn.execute(
+                "UPDATE scopes SET state='open' WHERE scope_id=? AND state='closing' AND closed_ts IS NULL",
+                (tid,),
+            ).rowcount:
+                recovered.append(tid)
+    _b._run_immediate(conn, _op)
+    for tid in recovered:
+        _set_closing_mark(conn, tid, False)
+    if recovered:
+        for tid in recovered:
+            sc = scope_get(conn, tid) or {}
+            _publish_scope_event(
+                conn,
+                "scope.closing_recovered",
+                root_swarm_id=str(sc.get("root_swarm_id") or tid),
+                scope_id=tid,
+                payload={"scope_id": tid, "reason": str(reason or "")[:240], "state": "open"},
+            )
+    return {
+        "ok": True,
+        "scope_id": sid,
+        "recovered": recovered,
+        "count": len(recovered),
+        "skipped": skipped,
+        "reason": reason,
+    }
+
 def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool = False) -> dict[str, Any]:
     """Phase 1 of two-phase close: evaluate readiness and CAS state='open' -> 'closing'."""
     marked: list[str] = []
@@ -398,8 +503,19 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
         if scope.get("closed_ts") or scope.get("state") == "closed":
             return {"ok": True, "already": True, "closed": True, "closing": False, "scope_id": scope_id, "descendants": []}
         cur_state = str(scope.get("state") or "open")
-        if cur_state == "closing" and _is_closing_mark_active(conn, scope_id):
-            return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
+        recovered_stuck: list[str] = []
+        if cur_state == "closing":
+            if _is_closing_mark_active(conn, scope_id):
+                return {**_CLOSING_IN_FLIGHT, "scope_id": scope_id}
+            # A crash between this phase-1 CAS and scope_close leaves a 'closing' row with no
+            # live mark. Recover it (and any descendants it stranded) instead of wedging the
+            # scope in 'closing' forever, then re-evaluate readiness from scratch.
+            stuck_targets = [scope_id, *[str(d["scope_id"]) for d in _b._scope_descendants_bottom_up(conn, scope_id)]]
+            recovered_stuck = _reopen_orphaned_closing_tx(conn, stuck_targets)
+            scope = scope_get(conn, scope_id) or scope
+            cur_state = str(scope.get("state") or "open")
+            if cur_state == "closing":
+                return {**_CLOSING_IN_FLIGHT, "scope_id": scope_id, "recovered_stuck_closing": recovered_stuck}
         descendants = _b._scope_descendants_bottom_up(conn, scope_id)
         open_desc = [d for d in descendants if d.get("state") != "closed" and not d.get("closed_ts")]
         direct_open = [str(d["scope_id"]) for d in open_desc if str(d.get("parent_scope_id") or "") == scope_id]
@@ -422,7 +538,7 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
                 (scope_id,),
             ).fetchone() is not None
             if has_live_workers:
-                return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
+                return {**_CLOSING_IN_FLIGHT, "scope_id": scope_id}
         if not force and (direct_open or open_steps or unverified):
             return {
                 "ok": False, "closed": False, "closing": False, "scope_id": scope_id,
@@ -444,6 +560,7 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
             "ok": True, "already": False, "closed": False, "closing": True, "scope_id": scope_id,
             "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
             "pre_force_verified": pre_verified, "descendants": [str(d["scope_id"]) for d in open_desc],
+            "recovered_from_closing": recovered_stuck,
         }
     try:
         res = _b._run_immediate(conn, _op)

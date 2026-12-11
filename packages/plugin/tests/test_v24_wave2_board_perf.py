@@ -573,7 +573,7 @@ def test_v24_readonly_get_and_15_routes(tmp_path: Path, monkeypatch: pytest.Monk
     from plugin.dashboard import plugin_api
 
     assert board_state.API_VERSION == 3
-    routes = {getattr(r, "path", "") for r in plugin_api.router.routes}
+    routes = {getattr(r, "path", "") for r in plugin_api.router.routes} - {"/{unmatched_path:path}"}  # typed 405/404 fallback
     expected = {
         "/telemetry",
         "/state",

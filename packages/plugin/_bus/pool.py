@@ -717,8 +717,20 @@ def set_limits(
     return limits()
 
 def limits() -> dict[str, Any]:
+    """Advertised runtime limits.
+
+    ``children_max`` mirrors the host delegation knob (``delegation.max_concurrent_children``
+    / ``max_concurrent_children``). It is enforced as a cap on *concurrent child turns*
+    (``_effective_leaf_concurrency_cap``), never as a per-parent sibling count: a coordinator
+    may own more teammates than ``children_max`` (fan-out is bounded only by ``spawn_depth``,
+    ``tree_cap`` and ``member_cap``). The semantics are advertised explicitly so a UI or agent
+    cannot read ``children_max`` as an enforced child-count ceiling.
+    """
     return {
         "children_max": CHILDREN_MAX,
+        "children_concurrency_max": CHILDREN_MAX,
+        "children_max_semantics": "concurrent_child_turns",
+        "children_count_cap": 0,
         "workers_max": WORKERS_MAX,
         "spawn_depth": DEPTH_LIMIT,
         "tree_cap": TREE_CAP,

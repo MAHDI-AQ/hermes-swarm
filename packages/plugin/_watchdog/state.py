@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import importlib
 import importlib.util
 import json
 import logging
+import os
 import sqlite3
 import sys
 import threading
@@ -26,6 +28,7 @@ SWEEP_BUDGET_S = 6.0
 SCOPE_GRACE_S = 20.0
 MEMBER_START_GRACE_S = 15.0
 ZOMBIE_ACTIVE_STALE_S = 45.0
+FOREIGN_ZOMBIE_STALE_S = 300.0
 ALL_PARKED_STALE_S = 35.0
 PARKED_ACTIVE_STEP_STALE_S = 30.0
 UNREAD_MENTION_STALE_S = 30.0
@@ -39,6 +42,8 @@ WAL_PASSIVE_THRESHOLD_BYTES = 16 * 1024 * 1024
 NUDGE_BACKOFF_1_TO_2_S = 30.0
 NUDGE_BACKOFF_2_TO_ESC_S = 60.0
 MAX_NUDGES_PER_TARGET = 2
+#: Consecutive undelivered nudges after which the *transport* is reported degraded (never a mute).
+UNDELIVERED_TRANSPORT_ALERT_N = 3
 _LONG_RUNNING_TOOLS = frozenset({"terminal", "browser_exec", "execute_code"})
 _BUDGETS_MAX = 2048
 _BOOT_TS = time.time()
@@ -49,6 +54,7 @@ _DEFAULT_THRESHOLDS: dict[str, float] = {
     "scope_grace_s": SCOPE_GRACE_S,
     "member_start_grace_s": MEMBER_START_GRACE_S,
     "zombie_active_stale_s": ZOMBIE_ACTIVE_STALE_S,
+    "foreign_zombie_stale_s": FOREIGN_ZOMBIE_STALE_S,
     "all_parked_stale_s": ALL_PARKED_STALE_S,
     "parked_active_step_stale_s": PARKED_ACTIVE_STEP_STALE_S,
     "unread_mention_stale_s": UNREAD_MENTION_STALE_S,
@@ -71,11 +77,15 @@ except Exception:  # pragma: no cover
 
 _STATE_LOCK = threading.RLock()
 _SWEEP_LOCK = threading.Lock()
+_SWEEP_LOCK_OWNER = ""
+_SWEEP_LOCK_TS = 0.0
 _COND = threading.Condition()
 _STOP_EVENT = threading.Event()
 _THREAD_STOP: threading.Event | None = None
 _WAKE_PENDING = False
 _THREAD: threading.Thread | None = None
+_SUPERVISOR: threading.Thread | None = None
+_SUPERVISOR_STOP: threading.Event | None = None
 _CTX: Any = None
 _POLL_S = POLL_DEFAULT_S
 _BUDGETS: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
@@ -90,6 +100,14 @@ _STATS: dict[str, Any] = {
     "sweep_truncated": False,
     "sweep_cursor": None,
     "sweep_scopes": 0,
+    "last_iter_mono": 0.0,
+    "iterations": 0,
+    "error_count": 0,
+    "consecutive_errors": 0,
+    "restarts": 0,
+    "degraded": False,
+    "stale_lock_reclaims": 0,
+    "undelivered_nudges": 0,
 }
 
 
@@ -99,6 +117,120 @@ _HEARTBEAT_LOCK = threading.RLock()
 # (scope_id, member_id) -> (age_s at observation, monotonic at observation, wall stamp observed)
 _HEARTBEAT_ANCHORS: collections.OrderedDict[tuple[str, str], tuple[float, float, float]] = collections.OrderedDict()
 _SWEEP_CURSORS: dict[str, tuple[float, float, str]] = {}
+
+# Cross-process liveness (R-04): the sharded sidecar union is authoritative for peers,
+# so one read per sweep tick is cached here instead of one read per member.
+_CROSS_PROC_LOCK = threading.RLock()
+_CROSS_PROC_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+CROSS_PROC_CACHE_TTL_S = 2.0
+#: Bus directory of the partition currently being swept (its sidecar shards live beside it).
+_SIDECAR_DIR: contextvars.ContextVar[str] = contextvars.ContextVar("hermes_swarm_watchdog_sidecar_dir", default="")
+
+
+def sidecar_dir_set(path: str) -> contextvars.Token:
+    return _SIDECAR_DIR.set(str(path or ""))
+
+
+def sidecar_dir_reset(token: contextvars.Token) -> None:
+    with contextlib.suppress(Exception):
+        _SIDECAR_DIR.reset(token)
+
+
+def sidecar_dir_get() -> str:
+    return str(_SIDECAR_DIR.get() or "")
+
+
+def cross_proc_cache_get(key: str, *, ttl_s: float = CROSS_PROC_CACHE_TTL_S) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(hit, value)`` for a cached cross-process liveness union."""
+    k = str(key or "")
+    now_m = time.monotonic()
+    with _CROSS_PROC_LOCK:
+        rec = _CROSS_PROC_CACHE.get(k)
+        if rec is not None and (now_m - rec[0]) <= max(0.0, float(ttl_s)):
+            return True, rec[1]
+    return False, None
+
+
+def cross_proc_cache_put(key: str, value: dict[str, Any] | None) -> None:
+    k = str(key or "")
+    with _CROSS_PROC_LOCK:
+        if len(_CROSS_PROC_CACHE) > 128:
+            _CROSS_PROC_CACHE.clear()
+        _CROSS_PROC_CACHE[k] = (time.monotonic(), value)
+
+
+def reset_cross_process_cache() -> None:
+    with _CROSS_PROC_LOCK:
+        _CROSS_PROC_CACHE.clear()
+
+
+def sweep_lock_acquire(*, token: str = "", stale_after_s: float = 0.0) -> str:
+    """Acquire the single-sweep lock; reclaim it when a previous sweep is provably wedged.
+
+    Returns a non-empty owner token on success. A wedged sweep (still holding the lock
+    long past its monotonic budget) must never stop self-healing silently, so the lock is
+    reclaimed once it exceeds ``stale_after_s``; the stale holder's later release is a
+    no-op because it no longer matches the recorded owner.
+    """
+    global _SWEEP_LOCK_OWNER, _SWEEP_LOCK_TS
+    tok = str(token or f"{os.getpid()}:{threading.get_ident()}:{int(time.monotonic() * 1000)}")
+    if _SWEEP_LOCK.acquire(blocking=False):
+        with _STATE_LOCK:
+            _SWEEP_LOCK_OWNER = tok
+            _SWEEP_LOCK_TS = time.monotonic()
+        return tok
+    limit = float(stale_after_s or 0.0)
+    with _STATE_LOCK:
+        held_s = (time.monotonic() - _SWEEP_LOCK_TS) if _SWEEP_LOCK_TS > 0.0 else 0.0
+        holder = _SWEEP_LOCK_OWNER
+    if limit <= 0.0 or held_s <= limit or not holder or holder == tok:
+        return ""
+    with _STATE_LOCK:
+        _SWEEP_LOCK_OWNER = ""
+        _SWEEP_LOCK_TS = 0.0
+        _STATS["stale_lock_reclaims"] = int(_STATS.get("stale_lock_reclaims") or 0) + 1
+    with contextlib.suppress(RuntimeError):
+        _SWEEP_LOCK.release()
+    _log.warning("watchdog reclaimed a stale sweep lock held %.1fs by %s", held_s, holder)
+    if not _SWEEP_LOCK.acquire(blocking=False):
+        return ""
+    with _STATE_LOCK:
+        _SWEEP_LOCK_OWNER = tok
+        _SWEEP_LOCK_TS = time.monotonic()
+    return tok
+
+
+def sweep_lock_release(token: str) -> None:
+    """Release the sweep lock only if ``token`` still owns it (see ``sweep_lock_acquire``)."""
+    global _SWEEP_LOCK_OWNER, _SWEEP_LOCK_TS
+    with _STATE_LOCK:
+        if not token or _SWEEP_LOCK_OWNER != token:
+            return
+        _SWEEP_LOCK_OWNER = ""
+        _SWEEP_LOCK_TS = 0.0
+    with contextlib.suppress(RuntimeError):
+        _SWEEP_LOCK.release()
+
+
+def loop_note_iteration() -> None:
+    """Record loop progress for the watchdog-of-the-watchdog staleness check."""
+    with _STATE_LOCK:
+        _STATS["last_iter_mono"] = time.monotonic()
+        _STATS["iterations"] = int(_STATS.get("iterations") or 0) + 1
+
+
+def loop_note_error(exc: BaseException) -> int:
+    """Record one loop failure and return the consecutive-error count."""
+    with _STATE_LOCK:
+        _STATS["error_count"] = int(_STATS.get("error_count") or 0) + 1
+        _STATS["consecutive_errors"] = int(_STATS.get("consecutive_errors") or 0) + 1
+        _STATS["last_error"] = f"{type(exc).__name__}: {exc}"[:400]
+        return int(_STATS["consecutive_errors"])
+
+
+def loop_note_recovered() -> None:
+    with _STATE_LOCK:
+        _STATS["consecutive_errors"] = 0
 
 
 def sweep_cursor_get(db_key: str = "") -> tuple[float, float, str] | None:

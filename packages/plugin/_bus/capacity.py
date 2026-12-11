@@ -49,11 +49,15 @@ calling the host's session/profile API is the integration wave's job.
 from __future__ import annotations
 
 import collections
+import importlib
+import json
 import math
+import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 # --------------------------------------------------------------------------- #
@@ -308,6 +312,11 @@ class CapacityConfig:
 
     max_queue: int | None = None
     helper_on_full: str = "fallback"  # "fallback" | "queue"
+
+    #: The engine's own park/retire hot paths must not hand a slot to a request
+    #: whose launcher has already returned (a queued hive_spawn is re-evaluated
+    #: when the caller retries). Integration sets this to ``False``.
+    auto_pump: bool = True
 
     clock: Callable[[], float] | None = None
 
@@ -1478,6 +1487,15 @@ class CapacityGovernor:
             request_id = self._pending_agent.get(agent_id)
             return self.queue_position(request_id) if request_id else 0
 
+    def cancel_pending(self, agent_id: str) -> bool:
+        """Drop a waiting request (a retry re-evaluates admission from scratch)."""
+        with self._lock:
+            return self._remove_pending(str(agent_id)) is not None
+
+    def is_pending(self, agent_id: str) -> bool:
+        with self._lock:
+            return str(agent_id) in self._pending_agent
+
     def pending_requests(self) -> list[dict[str, Any]]:
         with self._lock:
             now = self._clock()
@@ -1580,7 +1598,8 @@ class CapacityGovernor:
             self._slots[lease.slot_index].holder = None
             self._leases.pop(agent, None)
             self._parked.add(agent)
-            self.pump()
+            if self._cfg.auto_pump:
+                self.pump()
             return CapacityResult(
                 STATUS_PARKED,
                 agent_id=agent,
@@ -1660,7 +1679,8 @@ class CapacityGovernor:
                     reason="unknown_session",
                 )
             self._retired += 1
-            self.pump()
+            if self._cfg.auto_pump:
+                self.pump()
             return CapacityResult(
                 STATUS_RETIRED,
                 agent_id=agent,
@@ -1701,7 +1721,7 @@ class CapacityGovernor:
                 self._leases_expired += 1
                 self._events.append({"event": "lease_expired", "agent_id": agent, "at": current})
                 expired.append(agent)
-            if expired:
+            if expired and self._cfg.auto_pump:
                 self.pump()
             return expired
 
@@ -1988,6 +2008,575 @@ def _p95(samples: Iterable[float]) -> float:
     return round(values[min(rank, len(values)) - 1], 3)
 
 
+# --------------------------------------------------------------------------- #
+# Integration: host/config profile, per-room registry, session binding
+# --------------------------------------------------------------------------- #
+#
+# The governor above is the engine. This section is the plugin integration: it
+# reads the capacity profile the host reports, keeps one governor per root
+# swarm (session/scope isolation), admits/releases logical sessions on behalf of
+# ``hive_spawn`` and the lifecycle hooks, and renders the Board object. Profile
+# switch requests still belong to the host: nothing here pages, evicts, parks
+# memory or switches the engine.
+
+#: JSON object merged over the config-file profile (highest precedence).
+CAPACITY_ENV_JSON = "HERMES_SWARM_CAPACITY_JSON"
+
+DEFAULT_CAPACITY_PROFILE: dict[str, Any] = {
+    "profile": DEPTH,
+    "active_sessions": DEFAULT_ACTIVE_SESSIONS,
+    "decode_slots": PROFILES[DEPTH].decode_slots,
+    "context_limit": PROFILES[DEPTH].context_limit,
+    "tps_class": PROFILES[DEPTH].tps_class,
+    "max_parked": 0,
+    "restore_latency_s": 2.0,
+    # A logical lease survives a long turn; only a crashed/never-stopped
+    # session reaches the TTL and is reclaimed by the next sweep.
+    "lease_ttl_s": 900.0,
+    "helper_on_full": "fallback",
+    # A queued hive_spawn is re-evaluated by the caller's retry, never handed a
+    # slot by another session's park/retire (that would lease a sleeping lane).
+    "auto_pump": False,
+}
+
+_PLUGIN_ROLE_CLASS: dict[str, str] = {
+    "primary": CONTROL,
+    "coordinator": CONTROL,
+    "chief_of_staff": CONTROL,
+    "program_office": CONTROL,
+    "orchestrator": CONTROL,
+    "control": CONTROL,
+    "lead": LEAD,
+    "workstream_lead": LEAD,
+    "team_lead": LEAD,
+    "verifier": VERIFY,
+    "auditor": VERIFY,
+    "breaker": VERIFY,
+    "critic": VERIFY,
+    "security": VERIFY,
+    "verify": VERIFY,
+    "helper": HELPER,
+    "assistant": HELPER,
+    "research_helper": HELPER,
+    "triage_helper": HELPER,
+    "test_helper": HELPER,
+    "format_helper": HELPER,
+    "worker": WORKER,
+    "engineer": WORKER,
+    "coder": WORKER,
+    "developer": WORKER,
+}
+
+_CONFIG_KEYS: frozenset[str] = frozenset(
+    f.name for f in dataclass_fields(CapacityConfig) if f.name != "clock"
+)
+_INT_KEYS = frozenset(
+    {
+        "active_sessions",
+        "decode_slots",
+        "context_limit",
+        "max_parked",
+        "control_reserve",
+        "verify_reserve",
+        "lead_reserve",
+        "max_queue",
+    }
+)
+_FLOAT_KEYS = frozenset(
+    {
+        "restore_latency_s",
+        "profile_switch_min_interval_s",
+        "degraded_latency_factor",
+        "control_reserve_fraction",
+        "verify_reserve_fraction",
+        "lead_reserve_fraction",
+        "lease_ttl_s",
+        "control_wait_threshold_s",
+        "aging_per_s",
+        "aging_cap",
+    }
+)
+_SKIP = object()
+
+
+def _plugin_top_module(name: str) -> Any:
+    """Import a top-level plugin module from either package or bare mode."""
+    try:
+        if __package__:
+            parent = __package__.rsplit(".", 1)[0]
+            return importlib.import_module(f"{parent}.{name}")
+        return importlib.import_module(name)
+    except Exception:
+        return None
+
+
+def _coerce_profile_value(key: str, value: Any) -> Any:
+    if value is _SKIP:
+        return _SKIP
+    try:
+        if key in _INT_KEYS:
+            return None if value is None else int(value)
+        if key in _FLOAT_KEYS:
+            return None if value is None else float(value)
+        if key == "auto_pump":
+            if isinstance(value, str):
+                return value.strip().lower() in ("1", "true", "yes", "on")
+            return bool(value)
+        if key in ("helper_on_full", "profile", "tps_class"):
+            return str(value)
+    except (TypeError, ValueError):
+        return _SKIP
+    return value
+
+
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_CACHE: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
+_PROFILE_CACHE_TTL = 2.0
+
+
+def _hermes_home_dir() -> Path | None:
+    pu = _plugin_top_module("path_utils")
+    if pu is not None:
+        try:
+            return Path(pu.hermes_home())
+        except Exception:
+            pass
+    env = (os.environ.get("HERMES_HOME") or "").strip()
+    return Path(env).expanduser() if env else None
+
+
+def _read_yaml_capacity(path: Path) -> dict[str, Any]:
+    """Read ``plugins.hermes-swarm.config.capacity`` from the host config.yaml."""
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace")) or {}
+    except Exception:
+        return {}
+    if not isinstance(data, Mapping):
+        return {}
+    plugins = data.get("plugins")
+    if not isinstance(plugins, Mapping):
+        return {}
+    entry = plugins.get("hermes-swarm")
+    if not isinstance(entry, Mapping):
+        return {}
+    sub = entry.get("config")
+    source = sub if isinstance(sub, Mapping) else entry
+    raw = source.get("capacity")
+    if raw is None:
+        raw = source.get("capacity_profile")
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _host_profile_layer() -> dict[str, Any]:
+    global _PROFILE_CACHE
+    env_sig = os.environ.get(CAPACITY_ENV_JSON) or ""
+    home = _hermes_home_dir()
+    path = (home / "config.yaml") if home is not None else None
+    mtime: float | None = None
+    if path is not None:
+        try:
+            mtime = path.stat().st_mtime if path.is_file() else None
+        except Exception:
+            mtime = None
+    sig = (str(path or ""), mtime, env_sig)
+    now = time.monotonic()
+    with _PROFILE_CACHE_LOCK:
+        cached = _PROFILE_CACHE
+        if cached is not None and cached[0] == sig and (now - cached[1]) < _PROFILE_CACHE_TTL:
+            return dict(cached[2])
+    layer: dict[str, Any] = {}
+    if path is not None and mtime is not None:
+        layer.update(_read_yaml_capacity(path))
+    if env_sig.strip():
+        try:
+            parsed = json.loads(env_sig)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            layer.update({str(k): v for k, v in parsed.items()})
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE = (sig, now, dict(layer))
+    return layer
+
+
+def capacity_profile(overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Host/config capacity profile merged over the documented defaults."""
+    merged = dict(DEFAULT_CAPACITY_PROFILE)
+    try:
+        merged.update(_host_profile_layer())
+    except Exception:
+        pass
+    if isinstance(overrides, Mapping):
+        merged.update({str(k): v for k, v in overrides.items() if v is not None})
+    return merged
+
+
+def capacity_config(overrides: Mapping[str, Any] | None = None) -> CapacityConfig:
+    """Build a :class:`CapacityConfig`; a bad host value degrades to defaults."""
+    merged = capacity_profile(overrides)
+    kwargs: dict[str, Any] = {}
+    for key, value in merged.items():
+        if key not in _CONFIG_KEYS:
+            continue
+        coerced = _coerce_profile_value(key, value)
+        if coerced is _SKIP:
+            continue
+        kwargs[key] = coerced
+    try:
+        return CapacityConfig(**kwargs)
+    except CapacityError:
+        base = {k: v for k, v in DEFAULT_CAPACITY_PROFILE.items() if k in _CONFIG_KEYS}
+        return CapacityConfig(**base)
+
+
+def slot_class_for(
+    role: Any,
+    *,
+    depth: int = 0,
+    can_judge: bool = False,
+    is_coordinator: bool = False,
+    helper_depth: int = 4,
+) -> str:
+    """Map a plugin role profile onto one of the five logical slot classes."""
+    name = normalise_role(role)
+    cls = _PLUGIN_ROLE_CLASS.get(name)
+    if cls is not None:
+        return cls
+    if can_judge:
+        return VERIFY
+    if is_coordinator:
+        return LEAD if "lead" in name else CONTROL
+    if "verif" in name or "audit" in name:
+        return VERIFY
+    if "coord" in name or name.endswith("_lead"):
+        return LEAD if "lead" in name else CONTROL
+    try:
+        level = int(depth or 0)
+    except (TypeError, ValueError):
+        level = 0
+    if level >= max(1, int(helper_depth or 4)):
+        return HELPER
+    return WORKER
+
+
+def agent_key(scope_id: Any, step_id: Any = None, session_id: Any = "") -> str:
+    """Stable logical-session key: ``<scope>#<step>`` or ``<scope>@<session>``."""
+    scope = str(scope_id or "").strip() or "scope"
+    try:
+        sid = int(step_id or 0)
+    except (TypeError, ValueError):
+        sid = 0
+    if sid > 0:
+        return f"{scope}#{sid}"
+    return f"{scope}@{str(session_id or '').strip() or 'session'}"
+
+
+class CapacityRegistry:
+    """One governor per root swarm; bounded, thread-safe, never leaks rooms."""
+
+    def __init__(self, max_rooms: int = 64) -> None:
+        self._lock = threading.RLock()
+        self._rooms: collections.OrderedDict[str, CapacityGovernor] = collections.OrderedDict()
+        self._sessions: dict[str, tuple[str, str]] = {}
+        self._max_rooms = max(8, int(max_rooms))
+
+    def governor(self, room: Any = "", profile: Mapping[str, Any] | None = None) -> CapacityGovernor:
+        key = str(room or "")
+        with self._lock:
+            g = self._rooms.get(key)
+            if g is None:
+                g = CapacityGovernor(capacity_config(profile))
+                self._rooms[key] = g
+            else:
+                self._rooms.move_to_end(key)
+            self._evict_locked()
+            return g
+
+    def peek(self, room: Any) -> CapacityGovernor | None:
+        with self._lock:
+            return self._rooms.get(str(room or ""))
+
+    def reset_room(self, room: Any, profile: Mapping[str, Any] | None = None) -> CapacityGovernor:
+        key = str(room or "")
+        with self._lock:
+            self._rooms.pop(key, None)
+            for sess, (rm, _agent) in list(self._sessions.items()):
+                if rm == key:
+                    self._sessions.pop(sess, None)
+        return self.governor(key, profile)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._rooms.clear()
+            self._sessions.clear()
+
+    def rooms(self) -> list[str]:
+        with self._lock:
+            return list(self._rooms)
+
+    def bind(self, room: Any, agent_id: str, session_id: str) -> None:
+        sess = str(session_id or "").strip()
+        if not sess:
+            return
+        with self._lock:
+            self._sessions[sess] = (str(room or ""), str(agent_id))
+
+    def agent_for(self, session_id: str) -> tuple[str, str] | None:
+        with self._lock:
+            return self._sessions.get(str(session_id or "").strip())
+
+    def forget_session(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(str(session_id or "").strip(), None)
+
+    def forget_agent(self, room: Any, agent_id: str) -> None:
+        key = str(room or "")
+        with self._lock:
+            for sess, (rm, agent) in list(self._sessions.items()):
+                if rm == key and agent == str(agent_id):
+                    self._sessions.pop(sess, None)
+
+    def _evict_locked(self) -> None:
+        if len(self._rooms) <= self._max_rooms:
+            return
+        for room in list(self._rooms):
+            if len(self._rooms) <= self._max_rooms:
+                break
+            g = self._rooms.get(room)
+            if g is None:
+                continue
+            if g.active_count == 0 and g.queued_count == 0 and g.parked_count == 0:
+                self._rooms.pop(room, None)
+
+
+REGISTRY = CapacityRegistry()
+
+
+def governor_for(room: Any = "", profile: Mapping[str, Any] | None = None) -> CapacityGovernor:
+    return REGISTRY.governor(room, profile)
+
+
+def configure_room(room: Any, profile: Mapping[str, Any] | None = None) -> CapacityGovernor:
+    """Host request: (re)build the governor for one root swarm with a profile."""
+    return REGISTRY.reset_room(room, profile)
+
+
+def reset_capacity() -> None:
+    """Clear every room governor and the cached host profile (tests/restart)."""
+    global _PROFILE_CACHE
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE = None
+    REGISTRY.reset()
+
+
+def admit(
+    room: Any,
+    agent_id: str,
+    *,
+    role: str = "",
+    slot_class: str | None = None,
+    context_budget: int = 0,
+    workload: str = "",
+    essential: bool = False,
+    priority: int = 0,
+    parent_id: str = "",
+    session_id: str = "",
+) -> CapacityResult:
+    """Acquire one logical active session, queueing instead of rejecting."""
+    g = governor_for(room)
+    g.expire_leases()
+    g.cancel_pending(agent_id)
+    request = SpawnRequest(
+        agent_id=str(agent_id),
+        role=str(role or ""),
+        slot_class=slot_class or None,
+        parent_id=str(parent_id or ""),
+        priority=int(priority or 0),
+        context_budget=int(context_budget or 0),
+        workload=str(workload or ""),
+        essential=bool(essential),
+    )
+    result = g.spawn(request)
+    if result.status == STATUS_QUEUED and result.slot_class in (CONTROL, VERIFY, LEAD):
+        report = g.detect_deadlock()
+        if report is not None:
+            repaired = g.resolve_deadlock()
+            if repaired.status == STATUS_RESOLVED:
+                g.cancel_pending(agent_id)
+                retried = g.spawn(request)
+                if retried.status == STATUS_GRANTED:
+                    result = retried
+            if result.status != STATUS_GRANTED:
+                return CapacityResult(
+                    STATUS_DEADLOCK,
+                    agent_id=str(agent_id),
+                    request_id=result.request_id,
+                    slot_class=result.slot_class,
+                    profile=g.profile,
+                    context_budget=int(context_budget or 0),
+                    latency_class=result.latency_class,
+                    latency_factor=result.latency_factor,
+                    reason=str(report.get("kind") or "deadlock"),
+                    fallback=DEADLOCK_FALLBACK,
+                    detail={"report": report, "queued": result.to_dict()},
+                )
+    if session_id:
+        REGISTRY.bind(room, agent_id, session_id)
+    return result
+
+
+def attach_session(
+    room: Any,
+    agent_id: str,
+    *,
+    session_id: str = "",
+    role: str = "",
+    slot_class: str | None = None,
+    context_budget: int = 0,
+) -> CapacityResult:
+    """Bind a host session to its logical slot; awake/nightly park handling."""
+    g = governor_for(room)
+    if session_id:
+        REGISTRY.bind(room, agent_id, session_id)
+    state = g.state_of(agent_id)
+    if state == ACTIVE:
+        g.heartbeat(agent_id)
+        return CapacityResult(
+            STATUS_GRANTED,
+            agent_id=str(agent_id),
+            slot_class=slot_class or "",
+            state=ACTIVE,
+            profile=g.profile,
+            latency_class=g.latency_class(),
+            latency_factor=g.latency_factor(),
+            reason="already_active",
+        )
+    if state == PARKED:
+        return g.unpark(agent_id)
+    return admit(
+        room,
+        agent_id,
+        role=role,
+        slot_class=slot_class or slot_class_for(role),
+        context_budget=context_budget,
+        session_id=session_id,
+    )
+
+
+def release_agent(
+    room: Any,
+    agent_id: str,
+    *,
+    mode: str = "park",
+    session_id: str = "",
+) -> CapacityResult:
+    """Release a slot on lifecycle stop/cancel/retire/crash.
+
+    ``mode="park"`` keeps the logical session for a later wake;
+    ``mode="retire"`` ends it; ``mode="expire"`` treats a crash as lease loss.
+    """
+    g = governor_for(room)
+    how = str(mode or "park").strip().lower()
+    if how in ("retire", "expire", "cancel"):
+        result = g.retire(agent_id)
+    else:
+        result = g.park(agent_id)
+        if result.status == STATUS_CAPACITY_FULL:
+            result = g.retire(agent_id)
+    if how in ("retire", "expire", "cancel") or result.status == STATUS_RETIRED:
+        REGISTRY.forget_agent(room, agent_id)
+    if session_id:
+        REGISTRY.forget_session(session_id)
+    return result
+
+
+def expire_room_leases(room: Any, now: float | None = None) -> list[str]:
+    g = REGISTRY.peek(room)
+    return g.expire_leases(now) if g is not None else []
+
+
+_CAPACITY_BOARD_KEYS: tuple[str, ...] = (
+    "profile",
+    "active",
+    "active_sessions",
+    "decode_slots",
+    "context_limit",
+    "tps_class",
+    "parked",
+    "queued",
+    "queued_by_context",
+    "queued_by_class",
+    "latency_class",
+    "degraded_latency_factor",
+    "used_by_class",
+    "preemptions",
+    "wait_p95",
+    "reservations",
+    "restore_latency_s",
+    "total",
+    "retired",
+    "leases",
+    "deadlocks",
+    "leases_expired",
+    "unparks",
+    "draining",
+    "pending_profile",
+)
+
+
+def board_capacity(room: Any) -> dict[str, Any]:
+    """Board ``capacity`` object; a room with no live governor renders defaults."""
+    g = REGISTRY.peek(room)
+    if g is None:
+        cfg = capacity_config()
+        return {
+            "profile": cfg.profile,
+            "active": 0,
+            "active_sessions": int(cfg.active_sessions),
+            "decode_slots": int(cfg.decode_slots or 0),
+            "context_limit": int(cfg.context_limit or 0),
+            "tps_class": cfg.tps_class,
+            "parked": 0,
+            "queued": 0,
+            "queued_by_context": {"<=200k": 0, ">200k": 0, "unspecified": 0},
+            "queued_by_class": {cls: 0 for cls in SLOT_CLASSES},
+            "latency_class": LATENCY_NOMINAL,
+            "degraded_latency_factor": float(cfg.degraded_latency_factor),
+            "used_by_class": {cls: 0 for cls in SLOT_CLASSES},
+            "preemptions": 0,
+            "wait_p95": 0.0,
+            "reservations": cfg.reserves(),
+            "restore_latency_s": float(cfg.restore_latency_s),
+            "total": 0,
+            "retired": 0,
+            "leases": 0,
+            "deadlocks": 0,
+            "leases_expired": 0,
+            "unparks": 0,
+            "draining": False,
+            "pending_profile": None,
+        }
+    snapshot = g.snapshot()
+    capacity = {key: snapshot[key] for key in _CAPACITY_BOARD_KEYS if key in snapshot}
+    capacity["queued_by_context"] = dict(
+        snapshot.get("queued_by_context")
+        or {"<=200k": 0, ">200k": 0, "unspecified": 0}
+    )
+    capacity["used_by_class"] = {
+        cls: int((snapshot.get("used_by_class") or {}).get(cls, 0)) for cls in SLOT_CLASSES
+    }
+    return capacity
+
+
+def capacity_snapshot(room: Any) -> dict[str, Any]:
+    """Full governor snapshot for a room (Board uses the trimmed object)."""
+    g = REGISTRY.peek(room)
+    return g.snapshot() if g is not None else board_capacity(room)
+
+
+
 __all__ = [
     "CONTROL",
     "VERIFY",
@@ -2046,4 +2635,22 @@ __all__ = [
     "normalise_role",
     "normalise_slot_class",
     "context_bucket",
+    # Integration surface
+    "CAPACITY_ENV_JSON",
+    "DEFAULT_CAPACITY_PROFILE",
+    "CapacityRegistry",
+    "REGISTRY",
+    "capacity_profile",
+    "capacity_config",
+    "capacity_snapshot",
+    "slot_class_for",
+    "agent_key",
+    "governor_for",
+    "configure_room",
+    "reset_capacity",
+    "admit",
+    "attach_session",
+    "release_agent",
+    "expire_room_leases",
+    "board_capacity",
 ]

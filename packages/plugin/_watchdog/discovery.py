@@ -62,6 +62,106 @@ def _is_fresh_activity(entry: Any, now_ts: float, *, ctx: Any = None) -> bool:
     return hb > 0.0 and (now_ts - hb) < limit
 
 
+def _cross_process_stale_s(ctx: Any = None) -> float:
+    """Window for which another *live* process's shard still proves a peer is alive."""
+    hb_long = _state._stall_threshold("heartbeat_long_tool_s", "HEARTBEAT_LONG_TOOL_S", ctx)
+    return max(15.0, float(hb_long or 300.0))
+
+
+def _sidecar_bus_dir(db_path: str = "") -> str:
+    """Directory holding this partition's writer shards (the bus dir beside its DB)."""
+    cand = str(_state.sidecar_dir_get() or "").strip()
+    if cand:
+        return cand
+    b = _state._bus()
+    if db_path:
+        with contextlib.suppress(Exception):
+            return os.path.dirname(os.path.abspath(str(db_path)))
+    if b is not None:
+        fn = getattr(b, "db_path", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                p = str(fn() or "")
+                if p:
+                    return os.path.dirname(os.path.abspath(p))
+        bus_dir = str(getattr(b, "BUS_DIR", "") or "").strip()
+        if bus_dir:
+            return bus_dir
+    return ""
+
+
+def _cross_process_live_map(root_id: str, *, ctx: Any = None) -> dict[str, dict[str, Any]]:
+    """Union of *other* live writers' active turns/streams for ``root_id`` (R-04).
+
+    In-process liveness sources in ``_session_is_live`` are blind to a peer process, so a
+    member owned by another gateway looks dead as soon as its 45s roster stamp ages -- while
+    the system's own heartbeat policy is 120s/300s. The sharded sidecar union already knows
+    the truth (per-writer shards fenced on writer-PID liveness); this returns it, cached per
+    sweep tick because every member of every scope asks the same question.
+    """
+    eh = _state._event_hub()
+    union_fn = getattr(eh, "read_live_state_union", None) if eh is not None else None
+    if not callable(union_fn):
+        return {}
+    bus_dir = _sidecar_bus_dir()
+    if not bus_dir or not os.path.isdir(bus_dir):
+        return {}
+    room = str(root_id or "").strip()
+    cache_key = f"{os.path.normcase(os.path.abspath(bus_dir))}|{room}"
+    hit, cached = _state.cross_proc_cache_get(cache_key)
+    if hit:
+        return dict(cached or {})
+    max_age = _cross_process_stale_s(ctx)
+    payload: dict[str, Any] | None = None
+    with contextlib.suppress(Exception):
+        payload = union_fn(bus_dir, max_age_s=max_age, exclude_pid=os.getpid(), root_swarm_id=room)
+    live: dict[str, dict[str, Any]] = {}
+    if isinstance(payload, dict):
+        for section in ("active_turns", "streams"):
+            entries = payload.get(section)
+            if not isinstance(entries, dict):
+                continue
+            for sid, entry in entries.items():
+                if isinstance(entry, dict) and str(sid or "").strip():
+                    live.setdefault(str(sid), dict(entry))
+        activity = payload.get("activity")
+        if isinstance(activity, dict):
+            for sid, entry in activity.items():
+                if isinstance(entry, dict) and str(sid or "").strip():
+                    live.setdefault(str(sid), dict(entry))
+    _state.cross_proc_cache_put(cache_key, live)
+    return live
+
+
+def _cross_process_session_live(
+    sid: str,
+    live_map: dict[str, dict[str, Any]],
+    now_ts: float,
+    *,
+    ctx: Any = None,
+) -> bool:
+    """True when a peer process's shard proves ``sid`` is inside a live turn/tool."""
+    entry = live_map.get(str(sid or ""))
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("settled"):
+        return False
+    phase = str(entry.get("phase") or "").strip().lower()
+    has_tools = bool(entry.get("has_active_tools"))
+    if phase and phase not in ("thinking", "generating", "streaming", "tool", "tools", "tool_running", "awaiting_tool", "launching") and not has_tools:
+        return False
+    upd = float(entry.get("updated_ts") or entry.get("turn_started_ts") or entry.get("since_ts") or 0.0)
+    if upd <= 0.0:
+        return True  # shard presence with no stamp still means "do not reclaim a peer"
+    hb_def = _state._stall_threshold("heartbeat_default_s", "HEARTBEAT_DEFAULT_S", ctx)
+    hb_long = _state._stall_threshold("heartbeat_long_tool_s", "HEARTBEAT_LONG_TOOL_S", ctx)
+    names = [str(entry.get("active_tool_name") or "")]
+    names.extend(str(t or "") for t in (entry.get("active_tool_names") or ()))
+    is_long = has_tools or any(n.strip().lower() in _state._LONG_RUNNING_TOOLS for n in names)
+    limit = hb_long if is_long else hb_def
+    return (now_ts - upd) < float(limit)
+
+
 def _has_live_stream_activity(sid: str, now_ts: float, *, ctx: Any = None) -> bool:
     if not sid:
         return False
@@ -135,6 +235,7 @@ def _session_is_live(
     now_ts: float,
     *,
     ctx: Any = None,
+    root_swarm_id: str = "",
 ) -> bool:
     cands = [str(session_id or "").strip()]
     if member is not None:
@@ -147,11 +248,13 @@ def _session_is_live(
         return False
     active_sessions = {str(x) for x in (rt.get("active_sessions") or ()) if x}
     sub_reg = {str(x) for x in (rt.get("subagent_registry_active") or ()) if x}
+    launching = {str(x) for x in (rt.get("launching") or ()) if x}
     active_runners = rt.get("active_runners") or ()
     queued = rt.get("queued_wakes") or ()
     cooldown = rt.get("cooldown_timers") or ()
+    cross_map: dict[str, dict[str, Any]] | None = None
     for sid in sids:
-        if sid in active_sessions or sid in sub_reg:
+        if sid in active_sessions or sid in sub_reg or sid in launching:
             return True
         if _is_fresh_activity(act_map.get(sid), now_ts, ctx=ctx):
             return True
@@ -162,6 +265,15 @@ def _session_is_live(
         if (scope_id, sid) in queued or sid in queued:
             return True
         if (scope_id, sid) in cooldown or sid in cooldown:
+            return True
+        # R-04: a member owned by another live gateway is invisible to every source above.
+        # Only the sharded sidecar union (writer-PID fenced) can give the cross-process
+        # negative that must precede a reclaim.
+        if cross_map is None:
+            cross_map = _cross_process_live_map(
+                root_swarm_id or str(scope_id or ""), ctx=ctx
+            )
+        if cross_map and _cross_process_session_live(sid, cross_map, now_ts, ctx=ctx):
             return True
     return False
 
@@ -229,7 +341,12 @@ def _sweep_once_from_disk(
     if not targets:
         _retention._maybe_idle_retention_pass(db_path)
         return None
-    if not _state._SWEEP_LOCK.acquire(blocking=False):
+    stale_after = max(
+        30.0,
+        float(_state.sweep_budget_s()) * 6.0,
+    )
+    lock_token = _state.sweep_lock_acquire(stale_after_s=stale_after)
+    if not lock_token:
         return None
     all_actions: list[dict[str, Any]] = []
     try:
@@ -237,6 +354,7 @@ def _sweep_once_from_disk(
             if _state._STOP_EVENT.is_set() or (local_stop is not None and local_stop.is_set()):
                 break
             conn: sqlite3.Connection | None = None
+            dir_token = _state.sidecar_dir_set(os.path.dirname(os.path.abspath(str(target_db))))
             try:
                 conn = b.connect(target_db, pooled=False)
                 all_actions.extend(_sweep.run_once(conn, ctx=_state._get_ctx()) or [])
@@ -245,6 +363,7 @@ def _sweep_once_from_disk(
                     _state._STATS["last_error"] = str(exc)
                 _state._log.debug("watchdog sweep error (%s): %s", target_db, exc)
             finally:
+                _state.sidecar_dir_reset(dir_token)
                 if conn is not None:
                     try:
                         conn.close()
@@ -252,4 +371,4 @@ def _sweep_once_from_disk(
                         pass
         return all_actions
     finally:
-        _state._SWEEP_LOCK.release()
+        _state.sweep_lock_release(lock_token)

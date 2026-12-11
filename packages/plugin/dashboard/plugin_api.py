@@ -126,6 +126,74 @@ router.post("/fork")(_routes_write.fork_endpoint)
 router.get("/flamegraph")(_routes_read.flamegraph_endpoint)
 router.get("/transcript")(_routes_read.transcript)
 
+# --- unmatched-route envelope -------------------------------------------------------------
+# FastAPI/Starlette answer a wrong method with 405 {"detail": "Method Not Allowed"} and an
+# unknown path with 404 {"detail": "Not Found"}: neither carries ok/error_code, so a client
+# keyed on the plugin's single error shape cannot tell them apart. This catch-all is
+# registered LAST, so it only runs when no real route matched; it re-classifies the request
+# against the real route table to answer 405 (path exists, method does not) vs 404.
+_REAL_ROUTES: tuple[Any, ...] = tuple(router.routes)
+_ALL_HTTP_METHODS: tuple[str, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+
+
+def _known_route_methods(path: str) -> set[str] | None:
+    """Allowed methods for the route template matching ``path`` (mount-prefix tolerant)."""
+    raw = str(path or "")
+    if not raw:
+        return None
+    candidates = [raw]
+    parts = raw.strip("/").split("/")
+    candidates.extend("/" + "/".join(parts[idx:]) for idx in range(1, len(parts)))
+    for cand in candidates:
+        if not cand:
+            continue
+        for route in _REAL_ROUTES:
+            methods = getattr(route, "methods", None)
+            rx = getattr(route, "path_regex", None)
+            if not methods or rx is None:
+                continue
+            if rx.match(cand):
+                return {str(m).upper() for m in methods}
+    return None
+
+
+async def api_unmatched(request: Request) -> Response:
+    """Typed 405/404 envelope for requests no real route accepted."""
+    scope_path = str(request.scope.get("path") or "")
+    url_path = str(getattr(request.url, "path", "") or "")
+    allowed = _known_route_methods(scope_path) or _known_route_methods(url_path)
+    if allowed:
+        allow_list = sorted(allowed)
+        return Response(
+            content=json.dumps(
+                {
+                    "ok": False,
+                    "error": f"method {request.method} is not allowed on {url_path or scope_path}",
+                    "error_code": "method_not_allowed",
+                    "http_status": 405,
+                    "allowed_methods": allow_list,
+                }
+            ),
+            status_code=405,
+            media_type="application/json",
+            headers={"allow": ", ".join(allow_list)},
+        )
+    return Response(
+        content=json.dumps(
+            {
+                "ok": False,
+                "error": f"no route for {request.method} {url_path or scope_path}",
+                "error_code": "not_found",
+                "http_status": 404,
+            }
+        ),
+        status_code=404,
+        media_type="application/json",
+    )
+
+
+router.api_route("/{unmatched_path:path}", methods=list(_ALL_HTTP_METHODS), include_in_schema=False)(api_unmatched)
+
 
 class _FacadeModule(types.ModuleType):
     def __setattr__(self, name: str, value: Any) -> None:

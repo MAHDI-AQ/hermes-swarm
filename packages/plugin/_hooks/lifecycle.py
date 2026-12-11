@@ -24,6 +24,104 @@ from .telemetry_budget import _clear_failure_streak_for_session
 from .post_tool import _flush_pending_evidence, _step_has_open_escalation
 
 
+_capacity_sentinel = object()
+_capacity_cache: Any = _capacity_sentinel
+
+
+def _capacity_module() -> Any:
+    """Import the logical capacity governor (``_bus/capacity.py``) fail-safe."""
+    global _capacity_cache
+    if _capacity_cache is _capacity_sentinel:
+        try:
+            _capacity_cache = _import_plugin_module(__package__, "_bus.capacity")
+        except Exception:
+            _capacity_cache = None
+    return _capacity_cache
+
+
+def _step_packet(step: Any) -> dict[str, Any]:
+    if not isinstance(step, Mapping):
+        return {}
+    raw = step.get("work_packet_json")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    packet = step.get("work_packet")
+    return packet if isinstance(packet, dict) else {}
+
+
+def _capacity_agent_id(step: Any, scope_id: str, session_id: str) -> str:
+    cap = _capacity_module()
+    if cap is None:
+        return ""
+    explicit = str(_step_packet(step).get("capacity_agent_id") or "").strip()
+    if explicit:
+        return explicit
+    # A step can be cleared/marked failed before the stop hook runs; the session
+    # binding created on subagent_start is the durable identity.
+    bound = cap.REGISTRY.agent_for(session_id) if session_id else None
+    if bound and str(bound[0]) == str(scope_id or ""):
+        return str(bound[1])
+    try:
+        step_id = int((step or {}).get("step_id") or 0)
+    except Exception:
+        step_id = 0
+    return str(cap.agent_key(scope_id, step_id, session_id))
+
+
+def _capacity_on_start(
+    *,
+    root_swarm_id: str,
+    scope_id: str,
+    session_id: str,
+    step: Any,
+    role_profile: str,
+) -> None:
+    """Heartbeat an admitted lease or re-admit (unpark) a woken teammate."""
+    cap = _capacity_module()
+    if cap is None or not root_swarm_id or not scope_id:
+        return
+    try:
+        agent_id = _capacity_agent_id(step, scope_id, session_id)
+        if not agent_id:
+            return
+        cap.attach_session(
+            root_swarm_id,
+            agent_id,
+            session_id=session_id,
+            role=str(role_profile or ""),
+            slot_class=cap.slot_class_for(role_profile),
+        )
+    except Exception as exc:
+        logger.debug("capacity attach skipped: %s", exc)
+
+
+def _capacity_on_stop(
+    *,
+    root_swarm_id: str,
+    scope_id: str,
+    session_id: str,
+    step: Any,
+    role_profile: str,
+    mode: str,
+) -> None:
+    """Park / retire / expire the logical session when a teammate stops."""
+    cap = _capacity_module()
+    if cap is None or not root_swarm_id:
+        return
+    try:
+        agent_id = _capacity_agent_id(step, scope_id, session_id)
+        if not agent_id:
+            return
+        cap.release_agent(root_swarm_id, agent_id, mode=mode, session_id=session_id)
+    except Exception as exc:
+        logger.debug("capacity release skipped: %s", exc)
+
+
+
 _GOAL_STEP_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.:-]{2,96})#(\d+)\]\s*")
 _CRASH_DEPART_STATUSES = frozenset(
     {
@@ -319,6 +417,13 @@ def _on_subagent_start(
             _rs._record_session_role_profile(canon_sid, eff_role)
             if child_sid != canon_sid:
                 _rs._record_session_role_profile(child_sid, eff_role)
+        _capacity_on_start(
+            root_swarm_id=root_swarm_id,
+            scope_id=scope_id,
+            session_id=canon_sid,
+            step=step,
+            role_profile=eff_role or str(child_role or ""),
+        )
 
         if step:
             old_holder = f"step:{step['step_id']}"
@@ -714,6 +819,24 @@ def _on_subagent_stop(
         row_after = _rs._roster_row(conn, scope_id, canon_sid) or row
         state_after = str((row_after or {}).get("state") or "")
 
+        if scope_closing_or_closed or cancel_kind in ("cancel", "retire") or is_ephemeral:
+            capacity_mode = "retire"
+        elif depart_low in _CRASH_DEPART_STATUSES:
+            # The session itself died (error/timeout/interrupt): the lease is lost.
+            capacity_mode = "expire"
+        else:
+            # Clean turn end: the session is parked, not destroyed — a wake
+            # re-admits it through subagent_start.
+            capacity_mode = "park"
+        _capacity_on_stop(
+            root_swarm_id=root_swarm_id,
+            scope_id=scope_id,
+            session_id=canon_sid,
+            step=step,
+            role_profile=role_prof_hint,
+            mode=capacity_mode,
+        )
+
         if not cancel_kind and row_after and not is_ephemeral and not is_retired and scope_open and state_after != "retired":
             if crashed and state_after == "error" and not _step_has_open_escalation(step):
                 role_prof = str((row_after or {}).get("role_profile") or child_role or "").strip().lower()
@@ -910,6 +1033,17 @@ def _on_session_end(
         )
         reason = exit_low or ("interrupted" if interrupted else ("failed" if failed else "session_end"))
         _rs._clear_live_activity(canon, sid, reason=reason)
+        cap = _capacity_module()
+        if cap is not None:
+            bound = cap.REGISTRY.agent_for(canon) or cap.REGISTRY.agent_for(sid)
+            if bound:
+                with contextlib.suppress(Exception):
+                    cap.release_agent(
+                        bound[0],
+                        bound[1],
+                        mode="retire" if is_abort_or_fail else "park",
+                        session_id=canon,
+                    )
         has_stream = canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM
         if coords or has_stream:
             r_id = coords[0] if coords else ""
@@ -951,6 +1085,12 @@ def _on_session_reset(*, session_id: str = "", old_session_id: str = "", session
             canon = _rs._tip_alias_get(sid) or sid
             coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
             _rs._clear_live_activity(canon, sid, reason="session_reset")
+            cap = _capacity_module()
+            if cap is not None:
+                bound = cap.REGISTRY.agent_for(canon) or cap.REGISTRY.agent_for(sid)
+                if bound:
+                    with contextlib.suppress(Exception):
+                        cap.release_agent(bound[0], bound[1], mode="retire", session_id=canon)
             _clear_failure_streak_for_session(canon, sid)
             _rs._turn_mut_clear(canon, sid)
             _rs._nudged_turn_clear(canon, sid)

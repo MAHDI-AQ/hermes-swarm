@@ -1011,6 +1011,33 @@ def _roster_names_map(conn: Any, scope_id: str, scope: dict | None = None) -> di
             names.setdefault("owner", root_owner)
     return names
 
+def _authority_names(conn: Any, scope_id: str, session_id: str, names: dict[str, str] | None = None) -> dict[str, str]:
+    """Clamp ``@owner``/``@primary``/``@human`` to the sender's next authority (bus-owned ladder).
+
+    Workers/leads resolve these aliases to their lead, else coordinator — never the root
+    Primary (main chat); the Primary's mentions are dropped (a self-mention is not a wake).
+    Role-name, ``@all`` and ``@#channel`` mentions are untouched.
+    """
+    fn = getattr(_bus, "clamped_roster_names", None)
+    if callable(fn):
+        try:
+            return fn(conn, scope_id, session_id, names)
+        except Exception as exc:
+            logger.debug("bus.clamped_roster_names fallback: %s", exc)
+    return dict(names or {})
+
+
+def _authority_clamp(conn: Any, scope_id: str, sender_session: str, target_session: str | None) -> dict[str, Any]:
+    """Clamp one resolved addressee to the sender's next authority (bus-owned ladder)."""
+    fn = getattr(_bus, "clamp_target", None)
+    if callable(fn):
+        try:
+            return fn(conn, scope_id, sender_session, target_session)
+        except Exception as exc:
+            logger.debug("bus.clamp_target fallback: %s", exc)
+    return {"session": target_session or "", "audience": "", "level": 0, "clamped": False, "authority": False}
+
+
 def _parse_mentions_compat(conn: Any, scope_id: str, body: str, names: dict[str, str]) -> tuple[list[str], bool, str]:
     fn = getattr(_bus, "parse_mentions", None)
     if callable(fn):

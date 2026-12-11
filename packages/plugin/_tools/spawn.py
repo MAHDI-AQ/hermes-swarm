@@ -1,7 +1,7 @@
 """Swarm tools submodule: spawn."""
 from __future__ import annotations
 
-import contextlib, json, os, re, time
+import contextlib, importlib, json, os, re, time
 from typing import Any
 
 from ._ref import tools_ref as _t
@@ -108,6 +108,93 @@ _COORDINATOR_FIRST_MSG = (
     "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
     "— Primary stays Vision-Only and never spawns specialists directly."
 )
+
+_CAPACITY_SENTINEL = object()
+_capacity_module_cache: Any = _CAPACITY_SENTINEL
+
+
+def _capacity_module() -> Any:
+    """Import ``_bus.capacity`` in package or bare import mode (fail-safe)."""
+    global _capacity_module_cache
+    if _capacity_module_cache is _CAPACITY_SENTINEL:
+        try:
+            if __package__:
+                parent = __package__.rsplit(".", 1)[0]
+                _capacity_module_cache = importlib.import_module(f"{parent}._bus.capacity")
+            else:  # pragma: no cover - bare import mode
+                _capacity_module_cache = importlib.import_module("_bus.capacity")
+        except Exception:
+            _capacity_module_cache = None
+    return _capacity_module_cache
+
+
+def _capacity_brief(root_id: str) -> dict[str, Any]:
+    cap = _capacity_module()
+    if cap is None or not root_id:
+        return {}
+    try:
+        snap = cap.board_capacity(root_id)
+    except Exception:
+        return {}
+    return {
+        key: snap.get(key)
+        for key in (
+            "profile",
+            "active",
+            "active_sessions",
+            "decode_slots",
+            "context_limit",
+            "tps_class",
+            "parked",
+            "queued",
+            "latency_class",
+            "wait_p95",
+        )
+    }
+
+
+def _capacity_admit(
+    args: dict[str, Any],
+    *,
+    root_id: str,
+    scope_id: str,
+    step_id: int,
+    profile: Any,
+    depth: int,
+    session_id: str,
+) -> Any:
+    """Acquire one logical active session before a teammate is launched.
+
+    Returns ``None`` when no governor is available (spawn proceeds exactly as
+    before): capacity integration must never block a spawn on its own failure.
+    """
+    cap = _capacity_module()
+    if cap is None or not root_id or int(step_id or 0) <= 0:
+        return None
+    role_name = str(getattr(profile, "name", "") or "")
+    try:
+        slot_class = cap.slot_class_for(
+            role_name,
+            depth=int(depth or 0),
+            can_judge=bool(getattr(profile, "can_judge", False)),
+            is_coordinator=bool(_t._driver.is_coordinator_role(role_name)),
+        )
+        return cap.admit(
+            root_id,
+            cap.agent_key(scope_id, step_id),
+            role=role_name,
+            slot_class=slot_class,
+            context_budget=_t._int(args.get("context_budget"), 0, low=0),
+            workload=_t._text(args.get("workload"), "workload", limit=32).strip(),
+            essential=_t._parse_bool(args.get("essential"), False),
+            priority=_t._int(args.get("priority"), 0),
+            parent_id=session_id,
+            session_id=session_id,
+        )
+    except Exception as exc:
+        _t.logger.warning("capacity admission skipped: %s", exc)
+        return None
+
 
 def _hive_spawn_batch(
     args: dict[str, Any],
@@ -629,11 +716,11 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 created_here = False
                 adopted_step = True
     depth_limit = int(getattr(_t._bus, "DEPTH_LIMIT", 0) or 0)
+    parent_depth = _agent_depth(conn, root_id, canon_caller or session_id)
+    child_depth = parent_depth + 1
     if created_here and depth_limit > 0:
         # hive_spawn must honor the same depth policy as hive_scope: max_spawn_depth=4 allows
         # levels 1..4 below the primary and makes depth-4 teammates leaves.
-        parent_depth = _agent_depth(conn, root_id, canon_caller or session_id)
-        child_depth = parent_depth + 1
         if child_depth > depth_limit:
             return _t._fail(
                 f"spawn depth {child_depth} exceeds max_spawn_depth={depth_limit}; "
@@ -913,6 +1000,96 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             scratch_dir=scratch_dir,
             project_root=lp_proj or lp_cwd,
         )
+    # V25.8 logical capacity governor: acquire one active session before launch.
+    # Spawns queue (with a position) instead of failing when the engine is full;
+    # a helper with no slot, or a context no profile can hold, is a typed
+    # fallback — context is never truncated and roles are never capped.
+    cap_result = _capacity_admit(
+        args,
+        root_id=root_id,
+        scope_id=scope_id,
+        step_id=int(step_id or 0),
+        profile=profile,
+        depth=child_depth,
+        session_id=session_id,
+    )
+    cap_mod = _capacity_module()
+    if cap_result is not None and cap_mod is not None:
+        if cap_result.status == cap_mod.STATUS_QUEUED:
+            marker = {
+                "position": int(cap_result.position or 0),
+                "slot_class": cap_result.slot_class,
+                "context_budget": int(cap_result.context_budget or 0),
+                "reason": cap_result.reason,
+                "profile": cap_result.profile,
+            }
+            with contextlib.suppress(Exception):
+                _t._driver._update_step_packet(conn, scope_id, int(step_id), {"capacity_queued": marker})
+            with contextlib.suppress(Exception):
+                _t._driver.signal_board_event()
+            queued_payload: dict[str, Any] = {
+                "ok": True,
+                "scope_id": scope_id,
+                "step_id": int(step_id),
+                "name": lane_name,
+                "role": profile.name,
+                "status": "queued",
+                "launched": False,
+                "queued": True,
+                "queue": "capacity",
+                "position": int(cap_result.position or 0),
+                "capacity_reason": cap_result.reason,
+                "capacity": _capacity_brief(root_id),
+                "next": (
+                    "No logical capacity slot is free yet. This is a queue, not a failure: keep doing "
+                    "work that needs no new teammate and retry hive_spawn with the same name later. "
+                    "Do not poll in a loop."
+                ),
+            }
+            if cap_result.detail.get("required_profile"):
+                queued_payload["required_profile"] = cap_result.detail["required_profile"]
+            if auto_opened_scope:
+                queued_payload["auto_opened_scope"] = True
+                queued_payload["orchestration_guidance"] = _t._DYNAMIC_ORCHESTRATION_GUIDANCE
+            return json.dumps(queued_payload)
+        if cap_result.status in (
+            cap_mod.STATUS_FALLBACK,
+            cap_mod.STATUS_DEADLOCK,
+            cap_mod.STATUS_CAPACITY_FULL,
+        ):
+            if created_here:
+                with contextlib.suppress(Exception):
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "DELETE FROM steps WHERE scope_id = ? AND step_id = ? AND status = 'pending' "
+                            "AND (child_session IS NULL OR child_session = '')",
+                            (scope_id, int(step_id)),
+                        ),
+                    )
+            capacity_error = cap_result.fallback or (
+                cap_result.detail.get("fallback")
+                or "Capacity is unavailable for this teammate right now."
+            )
+            return _t._fail(
+                capacity_error,
+                error_code=f"capacity_{cap_result.status}",
+                capacity_reason=cap_result.reason,
+                fallback=capacity_error,
+                capacity=_capacity_brief(root_id),
+                next=(
+                    "Do the work in the calling lane, split the task, or retry after a teammate reports. "
+                    "Context is never truncated to fit a profile."
+                ),
+            )
+        if cap_result.status == cap_mod.STATUS_GRANTED:
+            with contextlib.suppress(Exception):
+                _t._driver._update_step_packet(
+                    conn,
+                    scope_id,
+                    int(step_id),
+                    {"capacity_agent_id": cap_mod.agent_key(scope_id, step_id)},
+                )
     res = _t._driver.spawn_step(ctx, conn, scope_id, step_id, **spawn_overrides)
     if isinstance(res, dict) and res.get("ok"):
         wt_cs = str(res.get("child_session") or "").strip()
@@ -953,6 +1130,17 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             with contextlib.suppress(Exception):
                 sup_fn(conn, scope_id, lane_name, int(step_id), child_session=str(res.get("child_session") or ""))
         is_queued = bool(res.get("queued"))
+        if (
+            not bool(res.get("launched"))
+            and not bool(res.get("reused"))
+            and cap_result is not None
+            and cap_mod is not None
+            and cap_result.status == cap_mod.STATUS_GRANTED
+        ):
+            # Planned but not launched (e.g. waiting on dependencies): the slot
+            # must not be held by a lane that is not running yet.
+            with contextlib.suppress(Exception):
+                cap_mod.release_agent(root_id, cap_mod.agent_key(scope_id, step_id), mode="park")
         if bool(res.get("launched")) and not is_queued and not bool(res.get("reused")):
             _record_spawn_dispatch_msg(
                 conn,
@@ -991,6 +1179,16 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         if adopted_step:
             slim["adopted_step"] = True
         return json.dumps(slim)
+    if (
+        isinstance(res, dict)
+        and not res.get("ok")
+        and cap_result is not None
+        and cap_mod is not None
+        and cap_result.status == cap_mod.STATUS_GRANTED
+    ):
+        # The lease was granted for a launch that never happened: give it back.
+        with contextlib.suppress(Exception):
+            cap_mod.release_agent(root_id, cap_mod.agent_key(scope_id, step_id), mode="retire")
     if (
         created_here
         and isinstance(res, dict)

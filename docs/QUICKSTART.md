@@ -94,8 +94,10 @@ Vision-Only Primary rule: the team builds, you judge.
 | `/swarm help` | The same five verbs, on one screen. |
 
 Those five are the whole command surface. Older spellings (`/swarm off`, `/swarm disarm`,
-`/swarm suspend`, `/swarm-status`, `/swarm-goal`, `/swarm-pause`, `/swarm-resume`) still work —
-they are aliases, not extra things to learn.
+`/swarm suspend`, `/swarm-status`) are aliases of those verbs and still work. Separately,
+`/swarm-goal <goal>`, `/swarm-pause`, and `/swarm-resume` are **campaign commands**: they open,
+pause, and resume a multi-round campaign, not the five verbs above. You do not need them for a
+normal swarm.
 
 ## 5:00 — If something goes wrong
 

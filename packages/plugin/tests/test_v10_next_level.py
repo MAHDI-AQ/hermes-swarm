@@ -441,7 +441,7 @@ def test_v10_bug3_gate_eval_coordinator_close_final1_and_guards(v10_env):
 
     # Verify open/recent swarm session blocks skill edits (and cold check already ran cleanly above)
 
-    # 3. Child-scope freeze routes strictly to audience='coordinator', NEVER primary
+    # 3. Child-scope freeze escalates one rung to the parent authority (level 3 Primary here), never to the human
     sub_sid = f"{sid}:sub"
     bus.scope_open(conn, root_swarm_id=sid, parent_scope_id=sid, owner_session="coord_b3", tier="B", vision_anchor="Sub", scope_id=sub_sid)
     bus.roster_upsert(conn, sub_sid, "sub_w", role_name="sub-w", role_profile="coder", parent_session="coord_b3")
@@ -449,9 +449,11 @@ def test_v10_bug3_gate_eval_coordinator_close_final1_and_guards(v10_env):
     bus.step_claim_cas(conn, sub_sid, "sub_w", role_name="sub-w", step_id=st_sub)
     fr_res = bus.step_retry_or_freeze(conn, sub_sid, st_sub, "ImportError")
     assert fr_res["action"] == "freeze" and fr_res["escalated"] is True
+    # steps.py labels the freeze by scope shape; post_msg records the truthful audience of the
+    # message it actually delivered (here the parent authority, i.e. the level-3 Primary).
     assert fr_res["audience"] == "coordinator"
     fr_msg = conn.execute("SELECT audience FROM messages WHERE id = ?", (fr_res["message_id"],)).fetchone()
-    assert fr_msg["audience"] == "coordinator"
+    assert fr_msg["audience"] == "primary"
     bus.scope_close(conn, sub_sid, "coord_b3", force=True)
 
     # 4. @coordinator autonomously calls hive_scope(close, attachments=[...]) -> emits final=1 packet ONCE to Primary

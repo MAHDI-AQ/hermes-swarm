@@ -88,8 +88,40 @@ def _post_escape_board_note(session_id: str, detail: Mapping[str, Any]) -> None:
             _rs._close_conn(conn, force_close=must_close)
 
 
+def _head_change_paths(root: str, head_before: str, head_after: str) -> list[str] | None:
+    """Paths a HEAD move landed (relative to *root*), or None when it cannot be read."""
+    if not root or not head_before or not head_after or head_before == head_after:
+        return []
+    from .pre_tool import _hook_git_env
+
+    cmd = ["git"]
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+    cmd.extend(["-C", root, "diff", "--name-only", "-z", head_before, head_after])
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=8.0, check=False, env=_hook_git_env()
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return [p for p in str(proc.stdout or "").split("\x00") if p.strip()]
+
+
+# Test/build caches a runner legitimately leaves behind in the project root. They are ignored
+# when attributing an unclaimed path, never when attributing an escaped commit.
+_PROJECT_ROOT_EPHEMERAL_RE = re.compile(
+    r"(?:^|/)(?:__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.hypothesis|\.tox|\.nox"
+    r"|node_modules|\.venv|\.eggs|\.coverage(?:\..*)?|\.DS_Store)(?:/|$)|\.pyc$",
+    re.IGNORECASE,
+)
+
+
 def _project_root_integrity_check(session_id: str, tool_call_id: str) -> None:
-    """Compare project_root HEAD + working-tree digest around a mutating lane tool call.
+    """Compare project_root HEAD + working-tree digest around a mutating tool call.
+
+    Called for a lane and for a worktree-less path-clamped caller (a docs-only coordinator).
 
     The static pre-tool guard cannot see every route into the project root (a repo alias, a
     script the lane wrote, `python -c`). This assertion is the detection net: any change not
@@ -120,8 +152,24 @@ def _project_root_integrity_check(session_id: str, tool_call_id: str) -> None:
     changed: list[str] = [rel for rel, sig in after_paths.items() if before_paths.get(rel) != sig]
     changed.extend(rel for rel in before_paths if rel not in after_paths)
     claims = [str(c) for c in (snap.get("claims") or [])]
-    offenders = [rel for rel in dict.fromkeys(changed) if not _claim_covers(root, rel, claims)]
-    if not head_changed and not offenders:
+    offenders = [
+        rel
+        for rel in dict.fromkeys(changed)
+        if not _claim_covers(root, rel, claims) and not _PROJECT_ROOT_EPHEMERAL_RE.search(str(rel).replace("\\", "/"))
+    ]
+    # A worktree-less but path-clamped caller (e.g. a docs-only coordinator) has no lane branch:
+    # a commit of only its own claimed paths is its sanctioned landing, so attribute the HEAD
+    # move instead of latching on it. With a worktree, any root HEAD move is an escape.
+    head_offense = head_changed
+    head_paths: list[str] = []
+    if head_changed:
+        committed = _head_change_paths(root, str(before.get("head") or ""), str(after.get("head") or ""))
+        if committed is not None:
+            head_paths = [rel for rel in committed if not _claim_covers(root, rel, claims)]
+            if not str(snap.get("worktree_root") or "").strip():
+                head_offense = bool(head_paths)
+    offenders = list(dict.fromkeys([*offenders, *head_paths]))
+    if not head_offense and not offenders:
         return
     detail: dict[str, Any] = {
         "project_root": root,

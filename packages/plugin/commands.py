@@ -176,6 +176,107 @@ def _digest_counts(data: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[
     return counts, members
 
 
+def _board_mod() -> Any:
+    """The board-state facade, imported lazily so a bare/package install both work."""
+    if __package__:
+        from . import board_state as _bs
+    else:
+        import board_state as _bs  # type: ignore[no-redef]
+    return _bs
+
+
+def _board_needs_you(session: str, scope_id: str = "") -> dict[str, Any]:
+    """The board's authoritative ``needs_you``: human escalations and Tier-3 approvals.
+
+    Task counts alone cannot tell whether a person is on the hook: an unresolved
+    ``need_decision`` addressed to the human, or a pending Tier-3 approval, leaves every
+    task count untouched. Ask the same builder the Desktop cockpit renders, and keep the
+    result small enough for the digest. Any failure is silent — status still works.
+    """
+    if not session:
+        return {}
+    conn = None
+    must_close = False
+    try:
+        conn, must_close = _rs._open_unpooled(session, scope_id=scope_id)
+        if conn is None:
+            return {}
+        scope = (scope_id or "").strip() or (
+            _rs._resolve_scope_for_session(conn, session, prefer_owned=True) or ""
+        )
+        if not scope:
+            return {}
+        row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id = ?", (scope,)).fetchone()
+        root = str((row[0] if row else "") or scope) or scope
+        board = _board_mod().state_payload(conn, root, scope_id=scope)
+        awaiting = board.get("awaiting") if isinstance(board, Mapping) else None
+        if not isinstance(awaiting, Mapping):
+            return {}
+        return {
+            "needs_you": bool(awaiting.get("needs_you")),
+            "human_escalations": [
+                e for e in (awaiting.get("human_escalations") or []) if isinstance(e, Mapping)
+            ],
+            "pending_approvals": [
+                a for a in (awaiting.get("pending_approvals") or []) if isinstance(a, Mapping)
+            ],
+            "total": _count(awaiting.get("total")),
+        }
+    except Exception as exc:  # noqa: BLE001 - status must never fail on a board read
+        _rs.logger.debug("hermes-swarm status needs_you unavailable: %s", exc)
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                _rs._close_conn(conn, force_close=must_close)
+            except Exception:
+                pass
+
+
+def _digest_awaiting(data: Mapping[str, Any]) -> Mapping[str, Any]:
+    for src in (data, _digest_source(data)):
+        if not isinstance(src, Mapping):
+            continue
+        awaiting = src.get("awaiting")
+        if isinstance(awaiting, Mapping):
+            return awaiting
+    return {}
+
+
+def _awaiting_line(awaiting: Mapping[str, Any]) -> tuple[str, str]:
+    """(what needs the human, one next action) from board-level awaiting data."""
+    escs = [e for e in (awaiting.get("human_escalations") or []) if isinstance(e, Mapping)]
+    apps = [a for a in (awaiting.get("pending_approvals") or []) if isinstance(a, Mapping)]
+    flagged = bool(awaiting.get("needs_you"))
+
+    def _first_summary(entry: Mapping[str, Any]) -> str:
+        preview = entry.get("args_preview")
+        summary = preview.get("summary") if isinstance(preview, Mapping) else ""
+        return _rs._flat(
+            summary or entry.get("summary") or entry.get("reason") or entry.get("question") or "",
+            90,
+        ).rstrip(".")
+
+    if escs:
+        first = _first_summary(escs[0])
+        noun = f"{len(escs)} decision{'s' if len(escs) != 1 else ''}"
+        if apps:
+            noun += f" + {len(apps)} approval{'s' if len(apps) != 1 else ''}"
+        needs = f"{noun} — {first}" if first else noun
+        nxt = "answer it in the Swarm panel (Desktop)"
+        if apps:
+            nxt = "open the Swarm panel (Desktop) and answer them"
+        return needs, nxt
+    if apps:
+        first = _first_summary(apps[0])
+        noun = f"{len(apps)} approval{'s' if len(apps) != 1 else ''}"
+        needs = f"{noun} — {first}" if first else noun
+        return needs, "approve or reject it in the Swarm panel (Desktop)"
+    if flagged:
+        return "a decision is waiting", "open the Swarm panel (Desktop) and answer it"
+    return "", ""
+
+
 def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     """Human digest: goal, phase, workers, what needs the user, and one next action."""
     counts, members = _digest_counts(data)
@@ -200,7 +301,10 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     blocked = _count(counts.get("blocked")) + _count(counts.get("waiting"))
     failed = _count(counts.get("failed"))
     orphans = _count(data.get("orphaned_count"))
-    if blocked:
+    human_needs, human_next = _awaiting_line(_digest_awaiting(data))
+    if human_needs:
+        needs = human_needs
+    elif blocked:
         needs = f"{blocked} task{'s' if blocked != 1 else ''} blocked — approve or reject in the Swarm panel (Desktop)"
     elif failed:
         needs = f"{failed} task{'s' if failed != 1 else ''} failed — /swarm status --verbose shows which"
@@ -209,7 +313,11 @@ def _render_digest(data: dict[str, Any], *, show_ref: bool = False) -> str:
     else:
         needs = "nothing right now"
 
-    if phase == "paused":
+    if human_needs:
+        nxt = human_next
+        if phase == "paused":
+            nxt = f"{human_next}, then /swarm resume"
+    elif phase == "paused":
         nxt = "/swarm resume to carry on, or /swarm stop to end it"
     elif phase == "finished":
         nxt = "/swarm <goal> starts a new one"
@@ -324,6 +432,10 @@ def _status_text(
             return _no_swarm_text(ref)
         return _no_swarm_text()
     payload = dict(data)
+    if not isinstance(payload.get("awaiting"), Mapping):
+        awaiting = _board_needs_you(session, str(payload.get("scope_id") or ref or ""))
+        if awaiting:
+            payload["awaiting"] = awaiting
     if not verbose:
         return _render_digest(payload, show_ref=show_ref)
     detail = _render_detail(payload)
