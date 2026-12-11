@@ -337,8 +337,10 @@ def test_os07_encoded_command_payload_operands_are_resolved(tmp_path):
 )
 def test_os07_long_form_cmdlets_extract_absolute_operands(cmd):
     # The default (write-claim) extraction must see long-form cmdlets and wrapper bodies too.
+    # Compare in a platform-neutral form: POSIX normcase does not lowercase or convert separators.
     targets = {_norm(t) for t in guard._terminal_target_paths({"command": cmd})}
-    assert "c:\\outside\\repo\\src" in targets or any(t.startswith("c:\\outside\\repo") for t in targets), f"{cmd} -> {targets}"
+    folded = {t.replace("\\", "/").lower() for t in targets}
+    assert any(t.startswith("c:/outside/repo") for t in folded), f"{cmd} -> {targets}"
 
 
 @pytest.mark.parametrize(
