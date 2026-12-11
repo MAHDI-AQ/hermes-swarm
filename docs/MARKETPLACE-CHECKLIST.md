@@ -23,7 +23,7 @@ supports it.
 | 4 | Installer dry-run | **PASS** | `python scripts/install.py --dry-run` printed the plugin, desktop, and both skill targets; config was already enabled; exit `0`. |
 | 5 | Installer `--verify` after install | **PASS** | `test_v25_install_matrix.py` installs into a temp `--hermes-home`, then `--verify` exits `0` with matching SHA-256 manifest; the live user home remains older than this branch (expected drift). |
 | 6 | Uninstaller | **PASS** | `test_v25_install_matrix.py` uninstalls from a temp home (including read-only files) and re-runs idempotently; it does not delete `$HERMES_HOME/plugin-data/swarm-bus/`. |
-| 7 | Python test suite | **PASS** | CI run `48803865663` at `6217c3c`: Windows `803 passed, 8 skipped`; macOS/Linux `795 passed, 16 skipped`. Local Windows `807 passed, 4 skipped` (`811 collected`). |
+| 7 | Python test suite | **PASS** | CI run `48878701662` at `a569ae3`: Windows `949 passed, 8 skipped`; macOS/Linux `941 passed, 16 skipped`. Local Windows `953 passed, 4 skipped` (`957 collected`). |
 | 8 | Test suite warnings | **PASS (one third-party warning)** | The final run has one third-party `StarletteDeprecationWarning` from `fastapi.testclient`/`httpx`; no project warning. |
 | 9 | Desktop SSR contract | **PASS** | `node packages/desktop/tests/surface.test.mjs` → `ALL CHECKS PASSED` (121 checks, exit `0`). |
 | 10 | Desktop bundle build | **PASS** | `node packages/desktop/build.mjs` → `v24.0.0`, 23 modules, 23,748 L, 1,017,171 characters (`1,025,775` bytes on disk), `node --check OK` (exit `0`). |
@@ -31,7 +31,7 @@ supports it.
 | 12 | Tool namespace disjointness | **PASS** | `python scripts/check_tool_namespaces.py --ours packages/plugin/plugin.yaml` → 9 `hive_*` + 7 `swarm_*`, `0` collisions. |
 | 13 | Audit gate self-test | **PASS** | `python scripts/audit_score.py --selftest` → `PASS` (`good=0`, `bad=1`, `empty=2`). |
 | 14 | Full 101-question audit | **PASS (complete; blockers tracked)** | `docs/v25/audit-ledger.md` records `101/101` answered across 13 domains at `3857258`, with `76` PASS and `16` open P0/P1 at that SHA; fixes landed on this branch and are being reverified. |
-| 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48803865663` at `6217c3c`: all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
+| 15 | CI matrix (Windows/macOS/Linux) | **PASS** | CI run `48878701662` at `a569ae3`: all five jobs green — Windows, macOS, Linux, host-doctor, docs. |
 | 16 | Security policy | **PASS** | `SECURITY.md` states supported versions, private reporting, scope, exclusions, and handling. |
 | 17 | Private advisory channel reachable | **PASS (disabled, documented)** | `GET /repos/MAHDI-AQ/hermes-swarm/private-vulnerability-reporting` returns `{"enabled":false}`; `SECURITY.md` and `README.md` document the fallback public-issue channel. |
 | 18 | Privacy and telemetry disclosure | **PASS** | `PRIVACY.md` documents local stores, read-only `state.db` use, no plugin-originated network calls, retention, and deletion. Paths match `packages/plugin/path_utils.py` and `docs/architecture/02-storage-bus-dag-claims.md`. |
