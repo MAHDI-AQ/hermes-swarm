@@ -1,0 +1,365 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "desktop-ui: transport degradation, version negotiation, transcript/grid windowing",
+  "title": "Reverify 4 (UI) — first-load error/loading/no-room/offline, API+plugin version banner, 1200-item cap and windowed member grid on 68b43b7",
+  "candidate": {
+    "commit": "68b43b7",
+    "commit_full": "68b43b7cf63397ecfbd13405d3a6a3b6bf02a86d",
+    "branch": "v25-production-readiness",
+    "version": "24.0.0",
+    "clean_tree": false,
+    "tree_note": "HEAD is 68b43b7; packages/desktop/** is unmodified and the bundle was rebuilt from it. The worktree carried three unrelated concurrent-worker edits (.github/workflows/ci.yml, packages/plugin/_runner/proc_tree.py, packages/plugin/tests/test_v25_os_process_registry.py) plus an untracked sibling findings file, none of which touch the desktop surface.",
+    "built_bundle_sha256": "2153afe50a3eab557023014befcd374612d86c1501c6f3f9c9cc0960f7d18ac9",
+    "date_utc": "2026-12-11T13:32:07Z"
+  },
+  "verifier": {
+    "role": "independent read-only verifier (reverify-4, UI)",
+    "constraints": [
+      "no code edits",
+      "no installs",
+      "no git writes",
+      "no swarm tools",
+      "no live model calls"
+    ],
+    "only_write": "docs/v25/findings/reverify4-ui.json",
+    "probe_source": "$TMPDIR/rv4-ui/{build-probe,probe,browser-probe}.mjs — imports the real packages/desktop/plugin.js with a stub @hermes/plugin-sdk, renders the registered composer.top surface through react-dom/server and mounts the same bundle in headless Chromium"
+  },
+  "method": "Ran the repo's own gates (node packages/desktop/build.mjs; node packages/desktop/tests/surface.test.mjs; node packages/desktop/tests/browser_verify.mjs) and, independently, an SSR probe over the built plugin.js (22 assertions) plus a focused Chromium probe that mounts the real bundle with a 200-member RTL fixture and measures scrollWidth/child-rect containment at 340/480/760/1200px. Assertions read rendered DOM/SSR, not source comments.",
+  "status": "FAIL",
+  "clause_results": [
+    {
+      "id": "UI-03.1",
+      "clause": "A first-load /state failure renders a visible error with the server's reason and a Retry.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "node packages/desktop/tests/browser_verify.mjs",
+          "observed": "ok UI-03 first-load 503 renders an error chip with the real reason + Retry (never 0 bytes) — text=\"POLL / حالة السرب غير متاحة / gateway unreachable (503) / إعادة المحاولة\", hasRetry=true, 641 bytes"
+        },
+        {
+          "cmd": "SSR probe: query={data:undefined,isError:true,error:Error('gateway unreachable (503)')}",
+          "observed": "data-hsw-standby=\"error\", title 'Swarm state unavailable', message 'gateway unreachable (503)', button data-band-retry=\"1\" labelled Retry; 657 bytes instead of 0"
+        },
+        {
+          "cmd": "SSR probe: query={data:{ok:false,error:'board store locked'}}",
+          "observed": "error chip keeps the gateway's own string 'board store locked' + Retry (643 bytes); an {ok:false} that does not match the no-room vocabulary is never silently swallowed"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/11-panel.js:1456-1479",
+        "packages/desktop/src/07a-overview-chrome.js:246-310",
+        "packages/desktop/src/13-i18n.js:13-18"
+      ],
+      "residuals": [
+        "The 900ms delay before the client shows the loading chip is timer-driven; SSR renders it immediately. Not exercised as a timing race."
+      ]
+    },
+    {
+      "id": "UI-03.2",
+      "clause": "An in-flight first load shows a loading chip rather than a blank composer band.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: query={data:undefined,isLoading:true}",
+          "observed": "data-hsw-standby=\"loading\", 'Connecting to swarm…' + 'waiting for the first state payload' hint, 653 bytes"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/07a-overview-chrome.js:246-266"
+      ],
+      "residuals": []
+    },
+    {
+      "id": "UI-03.3",
+      "clause": "A resolved 'no room here' payload still renders nothing at all (no chip flash, no false error).",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: {ok:false,error:'no swarm room in this session yet'} / 'swarm room not found' / 'not in a swarm'",
+          "observed": "renderToStaticMarkup returned '' for all three (0 bytes); the no-room vocabulary is matched before the error path"
+        },
+        {
+          "cmd": "node packages/desktop/tests/browser_verify.mjs",
+          "observed": "ok UI-03 a chat with no swarm room still renders nothing (no chip flash, no false error) — html=\"\" chip=false"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:169-186",
+        "packages/desktop/src/11-panel.js:1458-1461"
+      ],
+      "residuals": [
+        "A gateway error string outside the no-room regex (e.g. a genuine 500 'not found' from an unrelated table) now shows the error chip; that is the intended conservative direction but is not separately exercised."
+      ]
+    },
+    {
+      "id": "UI-03.4",
+      "clause": "When only the transport drops after a good first fetch, the last good payload stays on screen.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: query={data: makeState(6 members), isError:true}",
+          "observed": "full panel still mounted (data-swarm-surface, hsw-panel, Overview tab content) + band renders the 'offline' span (hsw-band-offline); 103,245 bytes, no standby chip"
+        },
+        {
+          "cmd": "node packages/desktop/tests/browser_verify.mjs",
+          "observed": "ok UI-03 Retry recovers into the live band and the standby chip disappears ({band:true,standby:false,transport:'ws'}); ok UI-03 the band labels the active transport (ws/sse/poll); ok UI-03 a ws hello frame upgrades the transport badge to ws"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/11-panel.js:1514",
+        "packages/desktop/src/07a-overview-chrome.js:220-226,428-438"
+      ],
+      "residuals": [
+        "SSR models react-query's retained data (data present + isError) rather than a live socket close; the socket-close convergence path is covered by the browser suite only at the transport-badge level."
+      ]
+    },
+    {
+      "id": "UI-07.1",
+      "clause": "A v:99 / contract-version mismatch shows a persistent, non-blocking banner naming both versions.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: {ok:true,v:99,...}",
+          "observed": "exactly one hsw-version-banner with data-version-skew=\"99\", data-version-expected=\"3\", body 'gateway API v99, this cockpit expects v3', remedy 'Restart the Hermes gateway …'; panel and tabs still render (103,758 bytes). Repeated render keeps exactly one banner; the banner block contains no <button> (no dismiss)."
+        },
+        {
+          "cmd": "Chromium probe: v:99 fixture, click Members",
+          "observed": "banner present (skew=99/expected=3) and the Members tab still mounts 120 cells with 0 overflow — non-blocking confirmed in a real browser"
+        },
+        {
+          "cmd": "node packages/desktop/tests/browser_verify.mjs",
+          "observed": "ok UI-07 a v:99 payload shows the API skew banner naming both versions and keeps the band usable ({skew:'99',expected:'3',band:true}) — Arabic: 'واجهة البوابة v99 واللوحة تتوقع v3'"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:145-151",
+        "packages/desktop/src/07a-overview-chrome.js:335-360"
+      ],
+      "residuals": [
+        "Banner is content, not a toast/dialog; persistence is proven by re-render, not by a timed dismiss test."
+      ]
+    },
+    {
+      "id": "UI-07.2",
+      "clause": "A matching v:3 payload shows no version banner.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: makeState with v:3",
+          "observed": "0 occurrences of hsw-version-banner / data-version-skew (103 KB panel renders normally)"
+        },
+        {
+          "cmd": "SSR probe: v:3 + plugin_version '24.0.0' (equal to bundled)",
+          "observed": "0 banners"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:145-151,169-175"
+      ],
+      "residuals": []
+    },
+    {
+      "id": "UI-07.3",
+      "clause": "A plugin_version mismatch (host bundle vs running gateway) shows the same kind of banner.",
+      "verdict": "FAIL",
+      "probes": [
+        {
+          "cmd": "SSR probe: v:3 + plugin_version '23.9.9' (older gateway)",
+          "observed": "0 banners — no notice at all; panel renders as if versions matched"
+        },
+        {
+          "cmd": "SSR probe: v:3 + plugin_version '25.0.0' (newer gateway)",
+          "observed": "0 banners"
+        },
+        {
+          "cmd": "node -e \"grep PLUGIN_VERSION_FALLBACK\" on the built bundle",
+          "observed": "built plugin.js:102 const PLUGIN_VERSION_FALLBACK = '24.0.0'; pluginVersionSkew() computes bundled = PLUGIN_VERSION_FALLBACK and then returns null when bundled === PLUGIN_VERSION_FALLBACK — a condition that is always true, so the function is dead code and VersionBanner can only ever show the API-skew or partial lines"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:169-175",
+        "packages/desktop/src/07a-overview-chrome.js:335-345",
+        "packages/desktop/plugin.js:102,168-175"
+      ],
+      "residuals": [
+        "The gateway does send plugin_version in /state (packages/plugin/_board/projection.py:676,866), so the silent case is reachable: a gateway still running plugin 23.x while the bundle is 24.0.0 reports v:3 + plugin_version 23.x and the cockpit says nothing.",
+        "No test in the suite covers a plugin_version-only skew; surface.test.mjs and browser_verify.mjs only assert v:99."
+      ]
+    },
+    {
+      "id": "UI-07.4",
+      "clause": "A skeletal payload gets a partial-contract notice instead of a silently thin cockpit.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: {ok:true, viewer:{session}} (no v, no counts/roster/status/overview)",
+          "observed": "hsw-version-banner with 'the gateway answered without the v3 state contract (counts, roster, status)' — 4,560 bytes, not blank"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:153-166",
+        "packages/desktop/src/07a-overview-chrome.js:338-340"
+      ],
+      "residuals": [
+        "Partial notice is gated on isUnversionedState: an {ok:true, v:3} payload that still has no counts/roster/status/overview renders silently (4,143 bytes, 0 banners). Claimed-version-but-empty is not flagged."
+      ]
+    },
+    {
+      "id": "UI-07.5",
+      "clause": "A zero-member room shows the members.empty copy, not a blank pane.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: makeState with members:[], tab=members",
+          "observed": "data-members-empty=\"1\" with 'No teammates in this room yet' + '@coordinator spawns a teammate…' hint, 7,805 bytes"
+        },
+        {
+          "cmd": "node packages/desktop/tests/surface.test.mjs",
+          "observed": "ok UI-07 zero-member room renders the members.empty blank state (EN)"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/09c-members-grid.js:933",
+        "packages/desktop/src/13-i18n.js:180-181,690-691"
+      ],
+      "residuals": []
+    },
+    {
+      "id": "UI-06.1",
+      "clause": "'Load older' enforces the 1200-item ceiling instead of growing the lane without bound.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: mergeTranscriptData(..., {isOlderPage:true}) x20 pages of 100 items",
+          "observed": "len=1200, first id 1001, last id 2200, head stays 3000 (oldest window kept, newest side trimmed); no growth past TRANSCRIPT_MAX_ITEMS=1200"
+        },
+        {
+          "cmd": "SSR probe: older page applied AFTER a live merge",
+          "observed": "len stays 1200"
+        },
+        {
+          "cmd": "node packages/desktop/tests/surface.test.mjs",
+          "observed": "ok UI-06 20 older pages of 100 items stay at the 1200-item hard cap; ok UI-06 trimming older pages never rewinds the lane head"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:94,1104-1127"
+      ],
+      "residuals": [
+        "Cap keeps 1200 items but each item still renders as a full Turn card, so a capped lane is still multi-MB; the clause (cap enforcement) is met, windowing of transcript rows was not required."
+      ]
+    },
+    {
+      "id": "UI-06.2",
+      "clause": "Live merges also enforce 1200 items and keep the newest tail.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: 15 incremental pages of 100 items",
+          "observed": "len=1200, last id 1500 (newest preserved)"
+        },
+        {
+          "cmd": "SSR probe: live merge after 20 older pages",
+          "observed": "len=1200, last id 5100, head 5100"
+        },
+        {
+          "cmd": "node packages/desktop/tests/surface.test.mjs",
+          "observed": "ok UI-06 live merges keep the newest 1200 items (tail preserved, head at latest id)"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:1104-1127"
+      ],
+      "residuals": []
+    },
+    {
+      "id": "UI-06.3",
+      "clause": "The member grid mounts a bounded window with 'Showing X of Y' plus Show more.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "SSR probe: 200-member roster, Members tab",
+          "observed": "120 hsw-member-card nodes, 'Showing 120 of 200 members', data-window-more=\"1\" with 'Show 80 more' (3.64 MB markup, vs 6.2 MB for the old unbounded 200-card render)"
+        },
+        {
+          "cmd": "SSR probe: 1000-member roster",
+          "observed": "still 120 nodes, 'Showing 120 of 1000 members', data-window-hidden=\"880\" — markup stays 3.64 MB instead of ~31 MB"
+        },
+        {
+          "cmd": "Chromium probe: click Show more at 340px RTL",
+          "observed": "grid grows to the remaining 200 cells and the Show-more control retires, with 0 overflow"
+        },
+        {
+          "cmd": "node packages/desktop/tests/surface.test.mjs",
+          "observed": "ok UI-06 200-member roster mounts a 120-cell window with an explicit Show more control"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/01-state.js:96",
+        "packages/desktop/src/09c-members-grid.js:538-539,613-660",
+        "packages/desktop/src/13-i18n.js:182-183,692-693"
+      ],
+      "residuals": [
+        "Window is a mount bound (120 cells at a time), not a virtualized scroller; 'Show more' keeps growing the DOM on demand. Pod header totals still report the full group size."
+      ]
+    },
+    {
+      "id": "UI-06.4",
+      "clause": "No horizontal overflow at 340/480/760/1200px, including RTL, with the windowed grid.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "node packages/desktop/tests/browser_verify.mjs",
+          "observed": "123 checks, 0 fail: LTR Overflow [340/480/760/1200px] for Band/Overview/Board/Members/LaneDetail/Graph* all ok; RTL [340/760/1200px] all tabs 0 overflow with LTR diff/code isolation"
+        },
+        {
+          "cmd": "Chromium probe: 200-member windowed Members tab, html dir=rtl lang=ar",
+          "observed": "340/480/760/1200px: cards=120, label 'يُعرض 120 من 200 عضواً', scrollWidth<=clientWidth+1 and child-rect containment for .hsw-root/.hsw-panel/.hsw-head/.hsw-tabs/.hsw-members/.hsw-member-card/.hsw-member-meta/.hsw-window-more/.hsw-triage-bar — 0 issues at every width; 0 console/page errors"
+        }
+      ],
+      "source": [
+        "packages/desktop/src/12-styles.js:40-41,981",
+        "packages/desktop/src/09c-members-grid.js:640-660"
+      ],
+      "residuals": [
+        "480px RTL is not in the repo suite's RTL block (340/760/1200 only); it is covered here by the focused Chromium probe on the 200-member windowed grid."
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "id": "UI-07-PV",
+      "severity": "P2",
+      "verdict": "FAIL",
+      "title": "plugin_version skew detection is dead code, so a stale gateway renders silently",
+      "detail": "pluginVersionSkew() (packages/desktop/src/01-state.js:169-175) sets bundled = PLUGIN_VERSION_FALLBACK and then returns null whenever bundled === PLUGIN_VERSION_FALLBACK. That is always true — in source the constant is the __HERMES_SWARM_PLUGIN_VERSION__ placeholder, and build.mjs rewrites it to '24.0.0' before shipping. SSR on the built bundle with plugin_version 23.9.9 and 25.0.0 both produce 0 banners. Only the API-version line (v:99) can ever appear, and v has stayed 3 across patch releases, so the real 'upgraded bundle, still-running old gateway' scenario has no notice.",
+      "repro": "Render composer.top with {ok:true,v:3,plugin_version:'23.9.9',...} from packages/desktop/plugin.js and search for hsw-version-banner: absent.",
+      "fix": "Compare the announced string with the injected canonical version (e.g. resolvePluginVersion()-style constant captured before the fallback, or drop the `bundled === PLUGIN_VERSION_FALLBACK` guard and normalise a leading 'v'), then add SSR cases for 23.9.9 and 25.0.0."
+    },
+    {
+      "id": "UI-07-PARTIAL",
+      "severity": "P3",
+      "verdict": "FAIL",
+      "title": "Partial-contract notice does not fire when the payload claims v:3 but is structurally empty",
+      "detail": "VersionBanner computes partial = !skew && isUnversionedState(data) && isSkeletalState(data) (07a-overview-chrome.js:338). An {ok:true, v:3} payload with no counts/roster/status/overview — the shape a half-broken projection returns — passes stateVersionSkew (api 3) and isUnversionedState (v present), so no banner renders (4,143-byte thin cockpit).",
+      "repro": "Render composer.top with {ok:true,v:3,viewer:{session:'x'}} and search for hsw-version-banner: absent.",
+      "fix": "Treat skeletal state as partial regardless of the announced v (partial = !skew && isSkeletalState(data))."
+    }
+  ],
+  "residuals_summary": "UI-03 is fully closed: first-load failure now renders a real error chip with the gateway's text and a Retry, loading shows a connecting chip, no-room sessions still render zero bytes, and a post-success transport failure keeps the last payload with an offline marker. The v:3/v:99 contract banner is persistent, non-modal and leaves the tabs usable. UI-06 is closed: 1200-item cap holds for both older pages and live merges (including an older page after a live merge), the member grid mounts 120 cells with 'Showing X of Y' + Show more for 200 and 1000 members, and the windowed grid has 0 overflow at 340/480/760/1200 in RTL. UI-07 remains FAIL on its plugin_version half: the banner's plugin-version branch is unreachable in the shipped bundle, so a stale gateway announces v:3 + an older plugin_version with no notice. A second, smaller gap: a v:3-announced skeletal payload gets no partial-contract notice.",
+  "not_run": [
+    "Live gateway/bundle upgrade (would require a second Hermes profile or VM; read-only verifier made no installs).",
+    "Socket-close convergence to poll and id-keyed message dedupe after reconnect (repo suite has no reconnect test; transport badge level only).",
+    "Transcript row virtualization beyond the 1200-item cap (not part of the clause)."
+  ],
+  "evidence_files": [
+    "docs/v25/findings/reverify4-ui.json"
+  ],
+  "commands": {
+    "build": "node packages/desktop/build.mjs -> Built packages/desktop/plugin.js v24.0.0 from 23 modules (1,017,166 bytes, node --check OK)",
+    "surface": "node packages/desktop/tests/surface.test.mjs -> 119 ok / 0 FAIL, ALL CHECKS PASSED",
+    "browser": "node packages/desktop/tests/browser_verify.mjs -> 123 ok / 0 fail, ALL BROWSER VERIFICATION CHECKS PASSED",
+    "independent_ssr": "node $TMPDIR/rv4-ui/probe.mjs -> 20/22 assertions pass (2 FAIL: plugin_version skew, v:3-skeletal partial)",
+    "independent_browser": "node $TMPDIR/rv4-ui/browser-probe.mjs -> 7/7 assertions pass (120 cells + 0 overflow at 340/480/760/1200 RTL, Show more, v:99 banner while Members stays usable)"
+  }
+}

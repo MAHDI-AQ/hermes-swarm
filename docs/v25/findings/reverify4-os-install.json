@@ -1,0 +1,151 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "OS: lane process registry (OS-05), BOM config merge (OS-04), typed install failures on read-only/mid-copy (OS-03)",
+  "title": "Reverify 4 (OS/install) - lane process registry kills the registered tree, BOM+LF config merges without duplicating plugins, and read-only/mid-copy install failures are typed envelopes",
+  "candidate": {
+    "commit": "68b43b7",
+    "commit_full": "68b43b7cf63397ecfbd13405d3a6a3b6bf02a86d",
+    "branch": "v25-production-readiness",
+    "version": "24.0.0",
+    "date_utc": "2026-12-11T13:27:44Z"
+  },
+  "verifier": {
+    "role": "independent read-only verifier (reverify-4, OS/install lens)",
+    "constraints": [
+      "no code edits",
+      "no installs into any real Hermes home",
+      "no git writes (a detached throwaway worktree at 68b43b7 only)",
+      "no swarm tools",
+      "no live model calls",
+      "no personal data"
+    ],
+    "only_write": "docs/v25/findings/reverify4-os-install.json",
+    "probe_source": "$SCRATCH/reverify4/{probe_os05,probe_install,probe_offthread,probe_shutdown,probe_extra}.py run from the detached worktree"
+  },
+  "method": "Read-only probes, not the fix agent's own tests. A detached git worktree of 68b43b7 was created under the agent scratch dir and every probe imported the plugin modules from that worktree (verified HEAD 68b43b7 and a clean worktree before and after each run). OS-05 drove the production seam the persistent runner uses: begin_lane_run/end_lane_run (the exact calls at _runner/child_turn.py:611 and :708), real python child + grandchild processes, real cancel_scope_runners(kill_tree=True) and real shutdown_runtime(), with subprocess.Popen spawns captured by the installed hook rather than by any explicit register_lane_process call. OS-03/04 drove the real CLI (scripts/install.py --hermes-home) against throwaway HERMES_HOMEs under the scratch dir. No live model turn was involved, so the 'persistent child turn' half is proven at its lease boundary, not at an LLM turn.",
+  "environment": {
+    "host": "Windows 11, CPython 3.11.15 (C:/tmp/venv-swarm/Scripts/python.exe), git-bash",
+    "candidate_checkout": "detached worktree at 68b43b7 under $SCRATCH/reverify4/wt-68b43b7 (clean before and after; removed at end)",
+    "plugin_version": "24.0.0",
+    "throwaway_homes": "$SCRATCH/reverify4/home-os05-probe, $SCRATCH/reverify4/home-install-tests, $SCRATCH/reverify4/probe-tmp/home-* (one per install case)",
+    "repo_suites_on_candidate": "packages/plugin/tests/test_v25_os_process_registry.py -> 6 passed; test_v25_install_matrix.py -k 'bom or duplicate or readonly or permission_error or idempotent' -> 7 passed, 1 skipped (POSIX read-only home)",
+    "probe_cases": 16,
+    "probe_pass": 16,
+    "probe_fail": 0,
+    "worktree_note": "The main checkout at C:/Users/<user>/Projects/MAHDI-AQ/hermes-swarm-native became dirty during the session from a concurrent worker (uncommitted _signal_group guard in _runner/proc_tree.py, an added test, and docs/v25/findings/reverify4-git-os.json). None of that is part of 68b43b7 and none of it was used as evidence; all measurements come from the detached worktree.",
+    "repo_worktree_at_end": "only docs/v25/findings/reverify4-os-install.json added by this verifier; no other repo write"
+  },
+  "status": "PASS_WITH_RESIDUALS",
+  "results": [
+    {
+      "question_id": "OS-05 (lane process registry)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "A lane lease registers every real child it spawns, cancel and shutdown kill the whole tree, safe_to_delete latches on the runner, self-pid is refused, and two lanes never cross-attribute.",
+      "cases": [
+        "P1_lease_registers_real_child",
+        "P2_cancel_kills_child_and_grandchild",
+        "P3_safe_to_delete_latch",
+        "P4_protected_self_pid",
+        "P5_two_lanes_no_cross_attribution",
+        "P6_detached_cmd_start_child",
+        "P7_shutdown_kills_registered_trees",
+        "P8_registry_hygiene_after_leases"
+      ],
+      "observed": {
+        "registration_without_explicit_call": "begin_lane_run('probe-tree','w_tree') armed spawn capture (spawn_capture_active=true); a plain subprocess.Popen launcher appeared in lane_process_pids as {'probe-tree/w_tree': [37156]} with no register_lane_process call anywhere in the probe",
+        "tree_kill": "cancel_scope_runners(kill_tree=True, kill_grace_s=0.3, release_claims=False) -> cancelled=1, enforced=true, kill.attempted=1, kill.killed=1; launcher dead=true and its grandchild (pid 43400, recorded by the launcher) dead=true; lane_pids after kill = {}",
+        "safe_to_delete_latch": "while the process was live and the runner registered -> false (lane_pids non-empty); after the kill with the runner still registered -> false; after unregister_active_child -> true",
+        "protected_self": "register_lane_process(scope, sess, os.getpid()) -> false; kill_process_tree(os.getpid()) -> ok=false, error='refused: protected pid'; the probe process stayed alive and the registry stayed empty",
+        "two_lanes": "two threads each opened their own lease and spawned a sleeper: a_pid in a-bucket=true, in b-bucket=false; b_pid in b-bucket=true, in a-bucket=false. kill_lane_processes(scope, ('w_a',)) attempted=1, a dead=true, b alive=true, b still registered=true, a unregistered=true (killing one lane never touches the other)",
+        "detached_child": "cmd /c start '' /b python inner.py: the launcher exits at once, the child was adopted by parent id after the fact (adopted_after_launcher_exit=true, safe_to_delete=false) and cancel_scope_runners killed it (killed_by_cancel=true) - the 'detached children survive and are reported as success' repro no longer holds",
+        "shutdown": "shutdown_runtime() killed a registered launcher (19632) and its grandchild (47640) and left lane_process_pids empty",
+        "hygiene": "after every lease closed: spawn_capture_active=false, active_lane_runs={}, registry empty, and a spawn made outside any lease was not registered"
+      },
+      "residual": "Windows-proven only. On POSIX, kill_process_tree signals the target's process group unconditionally (_signal_group at 68b43b7 lines 372-376); a lane child that inherited the gateway's group would make killpg signal the gateway itself. Not reachable on this host. Two further P3 gaps: an off-thread spawn with two live lanes is not attributed at all (see R2), and _note_spawn's docstring claims descendants are registered when only the spawned pid is (see R3)."
+    },
+    {
+      "question_id": "OS-04 (BOM config merge)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "A UTF-8 BOM before plugins: no longer creates a second block: one block, the other plugin, comments and the file's BOM/EOL survive, and a reinstall does not drift the config.",
+      "cases": [
+        "B1_bom_lf_merge_preserves_other_plugin",
+        "B2_bom_crlf_eol_preserved",
+        "B3_idempotent_reinstall",
+        "B4_duplicate_top_level_refused"
+      ],
+      "observed": {
+        "bom_lf": "BOM + LF config (comments, other-plugin, gateway.port) -> rc 0; raw bytes start with exactly one BOM; plugins blocks=1; no CRLF introduced; yaml parses to plugins.enabled=['other-plugin','hermes-swarm'], plugins.entries.hermes-swarm.allow_gateway_injection=true, gateway.port=8080; both hand-written comments intact; config.yaml.bak-hermes-swarm byte-identical to the original",
+        "bom_crlf": "BOM + CRLF config -> rc 0; one block; every newline still CRLF (LF count == CRLF count); other-plugin kept; BOM kept exactly once",
+        "idempotent_reinstall": "second run rc 0 and printed 'config: already in the requested state'; config SHA-256 unchanged; all 143 installed plugin files (manifest excluded) byte-identical; --verify rc 0 ('verify: OK ... version=24.0.0, files=153, skills=[swarm, swarm-cooperation]')",
+        "duplicate_refused": "config with two top-level plugins: blocks -> rc 1, stderr 'install: FAILED [DUPLICATE_YAML_KEY]' with what/path/cause/fix, no traceback, single banner; config bytes unchanged; no .bak written; no plugins/ tree created; the identical stderr was reproduced on a second run",
+        "repo_suite": "test_v25_install_matrix.py BOM/duplicate/idempotent/read-only/permission subset: 7 passed, 1 skipped"
+      },
+      "residual": "The BOM merge itself is clean; the reinstall rewrites .install-manifest.json (installed_at_utc), so the installed tree is not byte-identical while the config is (R4)."
+    },
+    {
+      "question_id": "OS-03 (read-only home/config, mid-copy failure)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Read-only config and a real mid-copy permission denial both fail with the stable typed envelope, no raw traceback, and no partial install.",
+      "cases": [
+        "T1_readonly_config_typed",
+        "T2_midcopy_permission_typed",
+        "T3_home_is_a_file_typed"
+      ],
+      "observed": {
+        "readonly_config": "config.yaml with FILE_ATTRIBUTE_READONLY -> rc 1, 'install: FAILED [CONFIG_READ_ONLY]', what/path/cause('write access denied (mode 0444)')/fix present, no 'Traceback (most recent call last)', config bytes unchanged, no plugins/ directory created, no staging dir",
+        "mid_copy": "real ACL denial (icacls /deny <user>:(OI)(CI)(WD,AD)) on home/plugins -> rc 1 with the typed envelope 'HOME_NOT_WRITABLE', cause 'PermissionError: [WinError 5] Access is denied: ...\\plugins\\.hermes-swarm.staging-<pid> (EACCES)', fix present, no traceback; the staging directory was removed, plugins/hermes-swarm was not created, and config.yaml was left untouched (patch_config is reached only after a successful copy)",
+        "home_is_a_file": "a file where the home directory must be -> rc 1 'HOME_NOT_A_DIRECTORY' with cause 'a file exists where a directory is required', no traceback",
+        "envelope_shape": "each failure printed exactly one 'install: FAILED [CODE]' banner with the stable what/path/cause/fix fields"
+      },
+      "residual": "Windows preflight uses os.access, which ignores directory ACLs, so an ACL-read-only home is detected at copy time rather than before any work starts (R5). The POSIX chmod-0555 home path is skipped by the repo test on Windows and was not measured here (R6)."
+    }
+  ],
+  "residual_risks": [
+    {
+      "id": "R1",
+      "severity": "P2",
+      "area": "OS-05 / POSIX tree kill",
+      "statement": "_signal_group (68b43b7, _runner/proc_tree.py:372-376) calls killpg(getpgid(pid)) with no check against our own group. A lane child spawned without its own session inherits the gateway's process group, so the SIGKILL path would signal the gateway (and the verifier/test runner) itself. Unreachable on the Windows host used here; needs a POSIX host to confirm or refute."
+    },
+    {
+      "id": "R2",
+      "severity": "P3",
+      "area": "OS-05 / attribution coverage",
+      "statement": "Attribution is thread-lease based, with a fallback only when exactly one lane is live. Measured: with two live leases, a subprocess.Popen from a thread that owns no lease is not registered at all ('registered_anywhere': false). If the host executes a lane's tools on a shared executor thread instead of the lane's run thread, that lane's processes escape cancel while two lanes are live. The code comment states the trade-off deliberately ('Two live lanes are never guessed at') because guessing would cross-attribute, which is the worse failure."
+    },
+    {
+      "id": "R3",
+      "severity": "P3",
+      "area": "OS-05 / docs accuracy",
+      "statement": "_note_spawn's docstring says it registers 'one freshly spawned OS process (and any descendants it already forked)', but the body only calls register_lane_process for the spawned pid. Grandchildren are handled at kill time (taskkill /T, taskkill on POSIX descendants, or adoption after the parent dies), never as their own registry rows - measured: the launcher was the only registry entry, the grandchild was killed as a descendant."
+    },
+    {
+      "id": "R4",
+      "severity": "P3",
+      "area": "OS-04 / install idempotency",
+      "statement": "An idempotent reinstall leaves config.yaml byte-identical but rewrites .install-manifest.json because it embeds installed_at_utc, so the installed tree hash changes on every run (receipt freshness, not drift: all 143 payload files were identical)."
+    },
+    {
+      "id": "R5",
+      "severity": "P3",
+      "area": "OS-03 / Windows preflight",
+      "statement": "preflight_home relies on os.access(W_OK), which on Windows only reflects the read-only file attribute, so an ACL-read-only directory is not refused before copying. The failure is still typed (HOME_NOT_WRITABLE, EACCES cause), the staging directory is cleaned and the config is untouched, but up to one file-tree copy is attempted first."
+    },
+    {
+      "id": "R6",
+      "severity": "P3",
+      "area": "OS-03 / platform coverage",
+      "statement": "The POSIX read-only-home path (chmod 0555 parent, HOME_NOT_WRITABLE before any copy) was skipped on this Windows host and is unverified here; the same applies to macOS."
+    }
+  ],
+  "not_run": [
+    "POSIX host behaviour: killpg own-group hazard, /proc descendant sweep, chmod-0555 read-only home",
+    "macOS (APFS, TCC)",
+    "a live gateway child turn with a real model (no live model calls permitted); the lease boundary was exercised through the exact calls child_turn.py makes",
+    "the plugin's own runtime writes on a read-only home (only the installer path was in scope)"
+  ],
+  "summary": "On 68b43b7 the three OS findings that were FAIL at 3857258 now hold under independent probes. OS-05: the production lane lease registers real children at spawn time, cancel and shutdown kill the child and its grandchild, safe_to_delete stays false while a runner or process is registered and flips only after unregister, our own pid is refused for both register and kill, a cmd-detached child is adopted and killed, and two lanes never cross-attribute (killing one lane's process leaves the other alive and registered). OS-04: a BOM+LF config with another plugin merges into one plugins block with BOM, EOL, comments and the other plugin intact, a reinstall does not drift the config, and duplicate top-level plugins blocks are refused without writing. OS-03: read-only config, an ACL-denied mid-copy and a non-directory home all produce the stable typed envelope with no traceback and no partial install. Residuals, all P2/P3 and none blocking on Windows: the POSIX killpg own-group hazard is untested and looks real in code, off-thread spawns under two live lanes are unattributed (deliberate), the manifest receipt is rewritten on reinstall, Windows preflight cannot see ACL-read-only directories, and POSIX read-only-home coverage is missing on this host. The candidate worktree was left untouched; only this findings file was added."
+}
