@@ -39,6 +39,12 @@ _GIT_LOCK_DEPTH = threading.local()
 _GIT_LOCK_STALE_S = 60.0
 
 
+# A crashed `git` leaves an empty .git/index.lock behind; git then refuses every
+# mutation for that repository until someone deletes it by hand. A live git
+# index write is short-lived, so a lock older than this is treated as stale.
+_INDEX_LOCK_STALE_S = 5.0
+
+
 _KNOWN_DEP_JUNCTION_DIRS = (
     ".venv",
     "venv",
@@ -228,14 +234,21 @@ def _git_repo_lock(project_root: str | os.PathLike[str], timeout_s: float = 30.0
                                 if raw_meta.get("ts"):
                                     lock_ts = float(raw_meta["ts"])
                         age = max(0.0, time.time() - lock_ts)
-                        if age >= _GIT_LOCK_STALE_S and (owner_pid <= 0 or not _pid_is_alive(owner_pid)):
+                        # A recorded owner that is provably dead frees the lock immediately (a
+                        # crashed holder must not block every later mutation for the full timeout).
+                        # A lock with no readable owner falls back to age-only reaping.
+                        dead_owner = bool(owner_pid > 0 and not _pid_is_alive(owner_pid))
+                        if (dead_owner and age >= 1.0) or (owner_pid <= 0 and age >= _GIT_LOCK_STALE_S):
                             with contextlib.suppress(OSError):
                                 os.unlink(lock_path)
                                 reaped = True
                     if reaped:
                         continue
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out acquiring cross-process git lock {lock_path}")
+                        raise TimeoutError(
+                            f"Timed out acquiring cross-process git lock {lock_path} "
+                            f"(another git mutation holds it; remove the file only if no git process is running)"
+                        )
                     time.sleep(0.05)
         depths[key] = 1
         yield common_dir
@@ -368,8 +381,15 @@ def provision_worker_worktree(
     scope_id: str,
     lane_name: str,
     base_sha: str = "",
+    *,
+    allow_dep_install: bool = False,
 ) -> dict[str, Any]:
-    """Provision an isolated git worktree under `<bus_root>/worktrees/<scope>/<lane>` or `<bus_root>/wt/<hash>`."""
+    """Provision a native git worktree under `<bus_root>/worktrees/<scope>/<lane>` or `<bus_root>/wt/<hash>`.
+
+    Git owns the branch/index/admin bookkeeping; this function only records the returned
+    path/branch/base metadata in the work packet. Submodules are initialised with
+    ``git submodule update --init --recursive``.
+    """
     proj = str(_path_utils.norm_abs_path(project_root)) if str(project_root or "").strip() else ""
     if not proj or not os.path.isdir(proj):
         return {"ok": False, "fallback": "shared_claims", "reason": "project_root directory missing"}
@@ -390,11 +410,22 @@ def provision_worker_worktree(
     branch_name = f"swarm/{sc_slug}/{ln_slug}"
     wt_dir, is_hashed = _worktree_dir_for_lane(bus_root, scope_id, lane_name)
     os.makedirs(os.path.dirname(wt_dir), exist_ok=True)
+    submodule_info: dict[str, Any] = {"ok": True, "submodules": False}
 
     with _git_repo_lock(proj):
-        if os.path.isdir(os.path.join(wt_dir, ".git")) or os.path.isfile(os.path.join(wt_dir, ".git")):
+        if _git_worktree_is_healthy(wt_dir):
             if is_hashed:
                 _write_wt_sidecar(wt_dir, scope_id, lane_name, branch_name)
+            submodule_info = _ensure_submodules(wt_dir)
+            if not submodule_info.get("ok"):
+                return {
+                    "ok": False,
+                    "fallback": "shared_claims",
+                    "worktree_path": wt_dir.replace("\\", "/"),
+                    "branch_name": branch_name,
+                    "reason": f"submodule init failed: {submodule_info.get('error')}",
+                    "submodules": submodule_info,
+                }
             return {
                 "ok": True,
                 "mode": "worktree",
@@ -402,9 +433,16 @@ def provision_worker_worktree(
                 "branch_name": branch_name,
                 "base_sha": resolved_base,
                 "reused": True,
+                **({"submodules": submodule_info} if submodule_info.get("submodules") else {}),
             }
 
-        add_proc = _run_git(proj, ["worktree", "add", "-B", branch_name, wt_dir, resolved_base])
+        # A directory left behind without a live admin entry is stale; git cannot add over it.
+        if os.path.isdir(wt_dir):
+            _run_git(proj, ["worktree", "prune"])
+            if not _git_worktree_is_healthy(wt_dir):
+                _remove_worktree_dir_force(wt_dir)
+
+        add_proc = _add_worktree_native(proj, wt_dir, "-B", branch_name, wt_dir, resolved_base)
         if add_proc.returncode != 0:
             return {
                 "ok": False,
@@ -413,6 +451,17 @@ def provision_worker_worktree(
             }
         if is_hashed:
             _write_wt_sidecar(wt_dir, scope_id, lane_name, branch_name)
+        submodule_info = _ensure_submodules(wt_dir)
+        if not submodule_info.get("ok"):
+            # Refuse a half-provisioned lane instead of handing a worker empty submodule dirs.
+            _run_git(proj, ["worktree", "remove", "--force", wt_dir])
+            _run_git(proj, ["worktree", "prune"])
+            return {
+                "ok": False,
+                "fallback": "shared_claims",
+                "reason": f"submodule init failed: {submodule_info.get('error')}",
+                "submodules": submodule_info,
+            }
 
     # Hydrate heavy deps via safe junction/symlink + .worktreeinclude (never copying secrets).
     for dep_name in ("node_modules", ".venv"):
@@ -549,9 +598,23 @@ def _stage_and_commit_worktree(worktree_path: str, commit_msg: str) -> tuple[boo
         return True, "", False
 
     id_args = _git_identity_fallback_args(wt_abs)
-    c_proc = _run_git(wt_abs, [*id_args, "commit", "--no-verify", "-m", commit_msg])
+    # Repository hooks are part of the repo's policy (secret scanning, lint, commit-msg):
+    # never bypass them. A hook failure surfaces as commit_failed with its stderr.
+    try:
+        c_proc = _run_git(wt_abs, [*id_args, "commit", "-m", commit_msg])
+    except subprocess.TimeoutExpired:
+        return False, "git commit timed out (a pre-commit hook may be hanging)", False
+    except OSError as exc:
+        return False, f"git commit could not start: {exc}"[:300], False
     if c_proc.returncode != 0:
         err = (c_proc.stderr or c_proc.stdout or "git commit failed").strip()
+        if _git_error_is_lock_contention(err):
+            if _reap_stale_index_lock(wt_abs, force=True).get("reaped"):
+                c_proc = _run_git(wt_abs, [*id_args, "commit", "-m", commit_msg])
+                if c_proc.returncode == 0:
+                    sha_proc = _run_git(wt_abs, ["rev-parse", "HEAD"])
+                    return True, (sha_proc.stdout or "").strip(), True
+                err = (c_proc.stderr or c_proc.stdout or "git commit failed").strip()
         return False, err[:300], False
 
     sha_proc = _run_git(wt_abs, ["rev-parse", "HEAD"])
@@ -583,7 +646,32 @@ def enqueue_and_rebase_worktree(
     int_wt, int_hashed = _worktree_dir_for_lane(bus_root, scope_id, "_integrate")
     os.makedirs(os.path.dirname(int_wt), exist_ok=True)
 
-    with _git_repo_lock(proj):
+    _lock_cm = _git_repo_lock(proj)
+    try:
+        _lock_cm.__enter__()
+    except TimeoutError as _lock_exc:
+        # Never let a stale repo lock look like a successful submit: surface it as a state the
+        # caller (hive_submit / hive_scope) can report instead of swallowing the exception.
+        if qid and callable(upd_fn):
+            upd_fn(
+                conn,
+                qid,
+                state="repo_lock_stale",
+                resolution_summary=f"Git repo lock unavailable: {_lock_exc}"[:2000],
+            )
+        return {
+            "ok": False,
+            "state": "repo_lock_stale",
+            "queue_id": qid,
+            "branch_name": branch_name,
+            "integrate_branch": int_branch,
+            "error": str(_lock_exc),
+            "error_code": "repo_lock_stale",
+        }
+    try:
+        registered_int = _registered_worktree_for_branch(proj, int_branch)
+        if registered_int and _git_worktree_is_healthy(registered_int):
+            int_wt = registered_int
         if not os.path.isdir(int_wt):
             chk_int = _run_git(proj, ["rev-parse", "--verify", int_branch])
             if chk_int.returncode != 0:
@@ -591,14 +679,22 @@ def enqueue_and_rebase_worktree(
                 if br_proc.returncode != 0:
                     err = (br_proc.stderr or br_proc.stdout or "git branch integrate failed").strip()[:300]
                     return {"ok": False, "state": "error", "queue_id": qid, "error": err}
-            add_int = _run_git(proj, ["worktree", "add", int_wt, int_branch])
+            add_int = _add_worktree_native(proj, int_wt, int_wt, int_branch)
             if add_int.returncode != 0:
                 err = (add_int.stderr or add_int.stdout or "git worktree add integrate failed").strip()[:300]
                 return {"ok": False, "state": "error", "queue_id": qid, "error": err}
         if int_hashed:
             _write_wt_sidecar(int_wt, scope_id, "_integrate", int_branch)
+        sub_int = _ensure_submodules(int_wt)
+        if not sub_int.get("ok"):
+            return {
+                "ok": False,
+                "state": "error",
+                "queue_id": qid,
+                "error": f"integrate worktree submodule init failed: {sub_int.get('error')}"[:300],
+            }
 
-        # Stage filtered non-junction/non-secret/non-ignored changes & commit (checked returncode).
+        # Stage filtered non-junction/non-secret/non-ignored changes & commit (hooks run).
         if worktree_path and os.path.isdir(worktree_path):
             c_ok, c_info, _did_commit = _stage_and_commit_worktree(
                 worktree_path, f"swarm({lane_name}): submit step #{step_id}"
@@ -608,7 +704,7 @@ def enqueue_and_rebase_worktree(
                     upd_fn(
                         conn,
                         qid,
-                        state="conflict",
+                        state="commit_failed",
                         resolution_summary=f"Failed to commit worktree {lane_name}: {c_info}",
                     )
                 return {
@@ -622,9 +718,14 @@ def enqueue_and_rebase_worktree(
 
         id_args = _git_identity_fallback_args(int_wt)
         m_proc = _run_git(int_wt, [*id_args, "merge", "--no-edit", branch_name])
+        if m_proc.returncode != 0:
+            m_err = (m_proc.stderr or m_proc.stdout or "")
+            if _git_error_is_lock_contention(str(m_err)):
+                if _reap_stale_index_lock(int_wt, force=True).get("reaped") or _reap_stale_index_lock(proj, force=True).get("reaped"):
+                    m_proc = _run_git(int_wt, [*id_args, "merge", "--no-edit", branch_name])
         if m_proc.returncode == 0:
             if qid and callable(upd_fn):
-                upd_fn(conn, qid, state="merged", resolution_summary=f"Fast-path integrated {branch_name} onto {int_branch}")
+                upd_fn(conn, qid, state="merged", resolution_summary=f"Integrated {branch_name} onto {int_branch} (native git merge)")
             return {"ok": True, "state": "merged", "queue_id": qid, "integrate_branch": int_branch}
 
         cf_proc = _run_git(int_wt, ["diff", "--name-only", "--diff-filter=U"])
@@ -638,7 +739,7 @@ def enqueue_and_rebase_worktree(
                 conflict_files=conflict_files,
                 resolution_summary=f"Conflict integrating {branch_name} onto {int_branch}; refinery required",
             )
-        return {
+        out = {
             "ok": False,
             "state": "conflict",
             "queue_id": qid,
@@ -653,29 +754,221 @@ def enqueue_and_rebase_worktree(
                 "queue_id": qid,
             },
         }
+        if not conflict_files:
+            out["error"] = (m_proc.stderr or m_proc.stdout or "git merge failed").strip()[:300]
+        return out
+    finally:
+        _lock_cm.__exit__(None, None, None)
 
 
-def _remove_single_worktree(project_root: str, wt_dir: str, branch_name: str = "") -> None:
+def _git_dir_for(repo_root: str | os.PathLike[str]) -> Path | None:
+    """Resolve the git dir of *repo_root*, following a worktree ``.git`` pointer file."""
+    proj = _path_utils.norm_abs_path(repo_root)
+    dot_git = Path(proj) / ".git"
+    if dot_git.is_dir():
+        return _path_utils.norm_abs_path(dot_git, resolve_symlinks=True)
+    if dot_git.is_file():
+        with contextlib.suppress(OSError):
+            line = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if line.lower().startswith("gitdir:"):
+                raw = line.split(":", 1)[1].strip()
+                cand = Path(raw)
+                if not cand.is_absolute():
+                    cand = Path(proj) / cand
+                if cand.is_dir():
+                    return _path_utils.norm_abs_path(cand, resolve_symlinks=True)
+    with contextlib.suppress(Exception):
+        proc = _run_git(proj, ["rev-parse", "--absolute-git-dir"], timeout=10)
+        if proc.returncode == 0 and str(proc.stdout or "").strip():
+            cand = Path(str(proc.stdout).strip())
+            if cand.is_dir():
+                return _path_utils.norm_abs_path(cand, resolve_symlinks=True)
+    return None
+
+
+def _reap_stale_index_lock(
+    repo_root: str | os.PathLike[str],
+    *,
+    min_age_s: float = _INDEX_LOCK_STALE_S,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Delete ``.git/index.lock`` only when it is old enough to belong to a dead git process.
+
+    Returns ``{reaped, path, age_s, reason}``; never raises. ``force=True`` skips the age
+    check and is only used after git itself reported that the lock exists.
+    """
+    git_dir = _git_dir_for(repo_root)
+    if git_dir is None:
+        return {"reaped": False, "reason": "no_git_dir"}
+    lock_path = Path(git_dir) / "index.lock"
+    if not lock_path.is_file():
+        return {"reaped": False, "path": str(lock_path), "reason": "absent"}
+    try:
+        age = max(0.0, time.time() - float(lock_path.stat().st_mtime))
+    except OSError as exc:
+        return {"reaped": False, "path": str(lock_path), "reason": "stat_failed", "error": str(exc)[:200]}
+    if not force and age < max(0.0, float(min_age_s)):
+        return {"reaped": False, "path": str(lock_path), "age_s": round(age, 3), "reason": "fresh_lock"}
+    try:
+        os.unlink(str(lock_path))
+    except OSError as exc:
+        return {"reaped": False, "path": str(lock_path), "age_s": round(age, 3), "reason": "unlink_failed", "error": str(exc)[:200]}
+    return {"reaped": True, "path": str(lock_path), "age_s": round(age, 3), "reason": "stale_lock_reaped"}
+
+
+def _git_error_is_lock_contention(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return "index.lock" in low or ("unable to create" in low and "file exists" in low)
+
+
+def _git_worktree_is_healthy(wt_dir: str | os.PathLike[str]) -> bool:
+    """True when *wt_dir* still resolves to a usable git work tree (admin entry intact)."""
+    if not os.path.isdir(wt_dir):
+        return False
+    with contextlib.suppress(Exception):
+        proc = _run_git(wt_dir, ["rev-parse", "--is-inside-work-tree"], timeout=10)
+        return proc.returncode == 0 and str(proc.stdout or "").strip().lower() == "true"
+    return False
+
+
+def _registered_worktree_for_branch(repo_root: str, branch_name: str) -> str:
+    """Return the path git has registered for *branch_name*, or "" (git owns this bookkeeping)."""
+    if not (repo_root and branch_name):
+        return ""
+    with contextlib.suppress(Exception):
+        proc = _run_git(repo_root, ["worktree", "list", "--porcelain"], timeout=10)
+        if proc.returncode != 0:
+            return ""
+        cur = ""
+        for line in str(proc.stdout or "").splitlines():
+            if line.startswith("worktree "):
+                cur = line[len("worktree ") :].strip()
+            elif line.strip() == f"branch refs/heads/{branch_name}" and cur:
+                return cur.replace("\\", "/")
+    return ""
+
+
+def _submodule_paths(repo_root: str | os.PathLike[str]) -> tuple[bool, list[str]]:
+    """Return ``(has_gitmodules, uninitialised_paths)`` for *repo_root*."""
+    if not os.path.isfile(os.path.join(str(repo_root), ".gitmodules")):
+        return False, []
+    missing: list[str] = []
+    with contextlib.suppress(Exception):
+        proc = _run_git(repo_root, ["submodule", "status"], timeout=20)
+        if proc.returncode == 0:
+            for line in str(proc.stdout or "").splitlines():
+                if line.startswith("-"):
+                    parts = line[1:].strip().split()
+                    if len(parts) >= 2:
+                        missing.append(parts[1])
+    return True, missing
+
+
+def _ensure_submodules(repo_root: str | os.PathLike[str], *, timeout: int = 180) -> dict[str, Any]:
+    """Initialise submodules with native ``git submodule update --init --recursive``.
+
+    Repos without ``.gitmodules`` are a no-op. Local file-protocol remotes are enabled for
+    this one command so vendored/relative submodules initialise without a global config flip.
+    """
+    has_gitmod, missing = _submodule_paths(repo_root)
+    if not has_gitmod:
+        return {"ok": True, "submodules": False, "initialised": []}
+    proc = _run_git(
+        repo_root,
+        ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"],
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "git submodule update --init failed").strip()
+        return {"ok": False, "submodules": True, "missing_before": missing, "error": err[:300]}
+    _, still_missing = _submodule_paths(repo_root)
+    if still_missing:
+        return {
+            "ok": False,
+            "submodules": True,
+            "missing_before": missing,
+            "missing_after": still_missing,
+            "error": "submodule directories still uninitialised after update",
+        }
+    return {"ok": True, "submodules": True, "initialised": missing}
+
+
+def _remove_worktree_dir_force(wt_dir: str) -> None:
+    _unlink_worktree_junctions(wt_dir)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(wt_dir)
+
+
+def _add_worktree_native(project_root: str, wt_dir: str, *args: str) -> subprocess.CompletedProcess[Any]:
+    """Run ``git worktree add``, repairing a stale index.lock / stale admin entry once."""
+    add_proc = _run_git(project_root, ["worktree", "add", *args])
+    if add_proc.returncode == 0:
+        return add_proc
+    err = add_proc.stderr or add_proc.stdout or ""
+    if _git_error_is_lock_contention(str(err)):
+        if _reap_stale_index_lock(project_root, force=True).get("reaped"):
+            add_proc = _run_git(project_root, ["worktree", "add", *args])
+            if add_proc.returncode == 0:
+                return add_proc
+            err = add_proc.stderr or add_proc.stdout or ""
+    low = str(err).lower()
+    if "already registered" in low or "already exists" in low or "already checked out" in low:
+        _run_git(project_root, ["worktree", "prune"])
+        if os.path.isdir(wt_dir) and not _git_worktree_is_healthy(wt_dir):
+            _remove_worktree_dir_force(wt_dir)
+        add_proc = _run_git(project_root, ["worktree", "add", *args])
+    return add_proc
+
+
+def _remove_single_worktree(project_root: str, wt_dir: str, branch_name: str = "") -> dict[str, Any]:
+    """Remove one worktree with native ``git worktree remove --force`` + ``git worktree prune``.
+
+    Always detaches NTFS junctions / POSIX symlinks BEFORE git or shutil can traverse them so
+    dependency targets (.venv, node_modules, ...) are never deleted. A stale ``index.lock`` in
+    the project repo is repaired rather than left to block every later integration.
+    """
+    result: dict[str, Any] = {"ok": False, "path": str(wt_dir or ""), "removed": False, "pruned": False, "stale_lock_reaped": False}
     if not wt_dir:
-        return
+        return result
     # Always detach NTFS junctions / POSIX symlinks BEFORE git worktree remove AND shutil.rmtree
     # so target dependency directories (.venv, node_modules, etc.) are NEVER traversed or deleted.
     _unlink_worktree_junctions(wt_dir)
-    if project_root and os.path.isdir(project_root):
+    if project_root and os.path.isdir(project_root) and _git_worktree_is_healthy(project_root):
         with _git_repo_lock(project_root):
-            _run_git(project_root, ["worktree", "remove", "--force", wt_dir])
+            rm = _run_git(project_root, ["worktree", "remove", "--force", wt_dir])
+            if rm.returncode != 0 and _git_error_is_lock_contention(str(rm.stderr or rm.stdout or "")):
+                reap = _reap_stale_index_lock(project_root, force=True)
+                result["stale_lock_reaped"] = bool(reap.get("reaped"))
+                if reap.get("reaped"):
+                    rm = _run_git(project_root, ["worktree", "remove", "--force", wt_dir])
             _unlink_worktree_junctions(wt_dir)
-            shutil.rmtree(wt_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                shutil.rmtree(wt_dir, ignore_errors=True)
+            prune = _run_git(project_root, ["worktree", "prune"])
+            result["pruned"] = prune.returncode == 0
+            if os.path.isdir(wt_dir):
+                # Last resort: a locked/corrupt worktree dir must not wedge cleanup forever.
+                _remove_worktree_dir_force(wt_dir)
+                result["fallback_rmtree"] = True
+            result["removed"] = not os.path.isdir(wt_dir)
             sidecar = f"{os.path.abspath(wt_dir)}.meta.json"
             if os.path.isfile(sidecar):
                 with contextlib.suppress(OSError):
                     os.remove(sidecar)
             if branch_name:
-                _run_git(project_root, ["branch", "-D", branch_name])
-        return
+                # Branches are kept on purpose: an unmerged lane branch is the only record of work
+                # that never landed (cleanup reports it instead of deleting it).
+                pass
+            result["ok"] = bool(result["removed"])
+        return result
     _unlink_worktree_junctions(wt_dir)
-    shutil.rmtree(wt_dir, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(wt_dir, ignore_errors=True)
     sidecar = f"{os.path.abspath(wt_dir)}.meta.json"
     if os.path.isfile(sidecar):
         with contextlib.suppress(OSError):
             os.remove(sidecar)
+    result["removed"] = not os.path.isdir(wt_dir)
+    result["ok"] = bool(result["removed"])
+    return result
+

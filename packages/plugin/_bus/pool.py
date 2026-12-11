@@ -138,8 +138,24 @@ _TX_RAW_CONN_REFS: dict[int, int] = {}
 
 _GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), {}
 
+# SCALE-01: fair write admission.
+# SQLite allows exactly one writer per database file. Without an in-process gate every
+# contending thread hits BEGIN IMMEDIATE at once and SQLite's busy handler decides the
+# winner, so a herd of N writers starves arbitrary threads for seconds (measured 200-member
+# p95 5.7s with 0.7s of actual work). One re-entrant admission lock per database file turns
+# that lottery into FIFO queueing: only the head of the queue touches the write lock, and the
+# tail latency becomes queue depth x service time. It is not a worker cap -- every caller
+# still runs, just in arrival order.
+_ADMIT_GUARD, _ADMIT_LOCKS = threading.Lock(), weakref.WeakValueDictionary()
+_CONN_KEYS: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+
+_BACKOFF_BASE_S, _BACKOFF_CAP_S = 0.002, 0.25
+_TX_RETRY_BUDGET_S = 8.0
+
+
 def _now() -> float:
     return time.time()
+
 
 def boot_epoch_id() -> str:
     """Return the process-start boot epoch identifier."""
@@ -149,9 +165,71 @@ def owner_pid() -> int:
     """Return the current process PID for orphan/liveness tracking."""
     return os.getpid()
 
-def _backoff_sleep(attempt: int, base_s: float = 0.01, cap_s: float = 0.5) -> None:
-    delay = min(cap_s, base_s * (2 ** min(max(0, int(attempt)), 6)))
-    time.sleep(delay * (0.75 + 0.5 * random.random()))
+def _backoff_sleep(attempt: int, base_s: float = _BACKOFF_BASE_S, cap_s: float | None = None, *, remaining_s: float | None = None) -> float:
+    """Full-jitter exponential backoff; returns the seconds actually slept.
+
+    Uniform jitter in ``[0, ceiling]`` (AWS "full jitter") instead of a narrow band around
+    the ceiling: with a herd of retrying writers a narrow band makes every loser wake in the
+    same window and collide again, which is what produced the multi-second tail. ``remaining_s``
+    bounds the sleep by the caller's retry budget so retries can never add unbounded latency.
+    """
+    ceiling = float(base_s) * (2.0 ** min(max(0, int(attempt)), 10))
+    ceiling = min(ceiling, _BACKOFF_CAP_S if cap_s is None else float(cap_s))
+    if remaining_s is not None:
+        ceiling = min(ceiling, max(0.0, float(remaining_s)))
+    delay = random.uniform(0.0, ceiling) if ceiling > 0.0 else 0.0
+    if delay > 0.0:
+        time.sleep(delay)
+    return delay
+
+
+def _conn_db_key(conn: sqlite3.Connection) -> str:
+    """Return a stable per-database-file key for write admission (never per connection)."""
+    key = getattr(conn, "_hsw_db_key", "")
+    if key:
+        return str(key)
+    key = ""
+    try:
+        with _ADMIT_GUARD:
+            key = _CONN_KEYS.get(conn, "")
+    except TypeError:
+        key = ""  # plain sqlite3.Connection: not weakref-able
+    if not key:
+        path = ""
+        try:
+            row = conn.execute("PRAGMA database_list").fetchone()
+            if row is not None:
+                path = str(row[2] or "")
+        except sqlite3.Error:
+            path = ""
+        key = os.path.normcase(os.path.abspath(path)) if path else f"conn:{id(conn)}"
+    _tag_conn_key(conn, key)
+    return key
+
+
+def _tag_conn_key(conn: sqlite3.Connection, key: str) -> None:
+    try:
+        conn._hsw_db_key = key
+        return
+    except Exception:
+        pass
+    try:
+        with _ADMIT_GUARD:
+            _CONN_KEYS[conn] = key
+    except TypeError:
+        pass  # plain sqlite3.Connection: fall back to per-call PRAGMA lookups
+    except Exception:
+        pass
+
+
+def _admit_lock(key: str) -> threading.RLock:
+    """Return the process-wide FIFO-ish write admission lock for database `key`."""
+    with _ADMIT_GUARD:
+        lock = _ADMIT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ADMIT_LOCKS[key] = lock
+        return lock
 
 def _pid_is_alive(pid: int) -> bool:
     """Return True if OS process `pid` is currently alive."""
@@ -343,6 +421,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
         conn = sqlite3.connect(target, check_same_thread=False, timeout=15.0, uri=is_uri, factory=_SwarmConnection)
         _configure_conn(conn)
         migrate_v6_to_v7(conn)
+        _tag_conn_key(conn, f"mem:{id(conn)}")
         return conn
     key, pool = _pool_key(target), _pool_map()
     if pooled and (cached := pool.get(key)) is not None:
@@ -357,6 +436,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                 cached.execute("PRAGMA busy_timeout=15000")
                 cached.execute("SELECT 1 FROM scopes LIMIT 1").fetchone()
                 pool.move_to_end(key)
+                _tag_conn_key(cached, key)
                 return cached
             except (sqlite3.ProgrammingError, sqlite3.OperationalError):
                 pass
@@ -366,6 +446,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
     if not is_uri:
         Path(target).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target, check_same_thread=False, timeout=15.0, uri=is_uri, factory=_SwarmConnection)
+    _tag_conn_key(conn, key)
     try:
         _configure_conn(conn)
         cur_sig = _db_schema_sig(conn, target) if not is_uri else None
@@ -508,6 +589,14 @@ def _release_tx_conn_lock_ref(raw_cid: int | None) -> None:
 
 
 def _run_immediate(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMPTS) -> Any:
+    # SCALE-01: queue writers per database file instead of letting SQLite's busy handler
+    # pick a random winner. The lock is re-entrant, so nested cross-connection writes to the
+    # same file from the same thread still work; different database files never share a lock.
+    with _admit_lock(_conn_db_key(conn)):
+        return _run_immediate_locked(conn, fn, attempts)
+
+
+def _run_immediate_locked(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMPTS) -> Any:
     cid = id(conn)
     tx_key = (cid, threading.get_ident())
     conn_lock, raw_cid = _acquire_tx_conn_lock(conn)
@@ -524,6 +613,7 @@ def _run_immediate(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMP
                         pass
                     last_exc: Exception | None = None
                     max_tries = max(1, int(attempts or 1))
+                    deadline = time.monotonic() + _TX_RETRY_BUDGET_S
                     for try_i in range(max_tries):
                         _schema._begin_immediate(conn, attempts=max_tries)
                         try:
@@ -537,9 +627,10 @@ def _run_immediate(conn: sqlite3.Connection, fn: Any, attempts: int = _TX_ATTEMP
                                 except sqlite3.Error:
                                     pass
                             msg = str(exc).lower()
-                            if ("locked" in msg or "busy" in msg) and try_i + 1 < max_tries:
+                            remain = deadline - time.monotonic()
+                            if ("locked" in msg or "busy" in msg) and try_i + 1 < max_tries and remain > 0.0:
                                 last_exc = exc
-                                _backoff_sleep(try_i, base_s=0.01, cap_s=0.5)
+                                _backoff_sleep(try_i, remaining_s=remain)
                                 continue
                             raise
                         except Exception:

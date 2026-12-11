@@ -1,11 +1,119 @@
 """Swarm bus submodule: claims."""
 from __future__ import annotations
 
-import fnmatch, os, re, sqlite3
+import fnmatch, math, os, re, sqlite3, threading, time
+from collections import OrderedDict
 from typing import Any
 
 from ._ref import bus_ref as _b
-from .pool import DEFAULT_CLAIM_TTL
+from .pool import DEFAULT_CLAIM_TTL, MAX_CLAIM_TTL
+
+# --------------------------------------------------------------------------- #
+# SCALE-04: lease liveness is decided by the monotonic clock, never by a wall
+# clock that may have been stepped.
+#
+# ``expires_ts`` stays a wall-clock column because a different process must be
+# able to read a lease's deadline.  Wall stamps are therefore only trusted for
+# cross-process comparison inside a bounded skew window (CLOCK_SKEW_MAX_S), and
+# a lease this process granted or renewed is additionally vetoed against its
+# real monotonic age -- so an NTP/CMOS step (or a VM resume) can neither expire
+# a lease that is still alive in elapsed time, nor let another holder take it.
+# --------------------------------------------------------------------------- #
+CLOCK_SKEW_MAX_S = 300.0
+LEASE_FUTURE_HORIZON_S = float(MAX_CLAIM_TTL) + CLOCK_SKEW_MAX_S
+
+# Fairness (SCALE-02 residual): no holder may own more than half of the live claim
+# leases in its claim group once another holder is competing.  It is a per-holder
+# *share*, not a worker cap: a solo holder may still take every path it needs, and
+# the ceiling grows with the group.
+CLAIM_FAIR_SHARE = 0.5
+CLAIM_FAIR_FLOOR = 32
+
+_MONO_LEASE_LOCK = threading.Lock()
+_MONO_LEASE_MAX = 8192
+# (scope_id, item) -> (grant_monotonic, ttl_s, lease_gen)
+_MONO_LEASE: "OrderedDict[tuple[str, str], tuple[float, float, int]]" = OrderedDict()
+
+_PROJ_MONO_BASE = time.monotonic()
+_PROJ_WALL_BASE = time.time()
+
+
+def _mono_now() -> float:
+    """Monotonic seconds; tests patch this to simulate elapsed time without sleeping."""
+    return time.monotonic()
+
+
+def _projected_wall() -> float:
+    """Wall-clock estimate derived only from the monotonic clock (immune to steps).
+
+    It stops tracking the system clock after a step and keeps advancing at the true
+    rate, so it is the reference that says "a lease stamped before the step cannot have
+    aged this fast".
+    """
+    return _PROJ_WALL_BASE + (time.monotonic() - _PROJ_MONO_BASE)
+
+
+def _sync_projection(wall_ts: float) -> None:
+    """Adopt a detected clock step as the projection's new epoch.
+
+    Called by the lease sweep after it has honoured pre-step deadlines, so subsequent
+    comparisons use the corrected clock instead of carrying a permanent step-sized offset.
+    """
+    global _PROJ_MONO_BASE, _PROJ_WALL_BASE
+    with _MONO_LEASE_LOCK:
+        _PROJ_MONO_BASE = time.monotonic()
+        _PROJ_WALL_BASE = float(wall_ts)
+
+
+def _lease_ref(now: float | None = None) -> float:
+    """Wall reference for lease liveness comparisons, with a bounded skew policy.
+
+    A wall clock that jumped *forward* by more than ``CLOCK_SKEW_MAX_S`` would otherwise
+    mass-expire every lease stamped in the pre-step epoch, so the reference is clamped to
+    the monotonic projection in that window.  Backward steps are left alone: they can only
+    make a lease look younger, which delays expiry (the fail-safe direction).
+    """
+    wall = float(_b._now() if now is None else now)
+    proj = _projected_wall()
+    if wall - proj > CLOCK_SKEW_MAX_S:
+        return proj
+    return wall
+
+
+def _mono_lease_mark(scope_id: str, item: str, ttl_s: float, lease_gen: int) -> None:
+    key = (str(scope_id), str(item))
+    with _MONO_LEASE_LOCK:
+        _MONO_LEASE[key] = (_mono_now(), float(max(1.0, ttl_s)), int(lease_gen or 1))
+        _MONO_LEASE.move_to_end(key)
+        while len(_MONO_LEASE) > _MONO_LEASE_MAX:
+            _MONO_LEASE.popitem(last=False)
+
+
+def _mono_lease_state(scope_id: str, item: str, lease_gen: int) -> tuple[float, float] | None:
+    """Return ``(age_s, ttl_s)`` for a lease this process granted, else ``None``."""
+    key = (str(scope_id), str(item))
+    with _MONO_LEASE_LOCK:
+        rec = _MONO_LEASE.get(key)
+        if rec is None or int(rec[2]) != int(lease_gen or 1):
+            return None
+        _MONO_LEASE.move_to_end(key)
+        grant, ttl, _gen = rec
+    return max(0.0, _mono_now() - grant), ttl
+
+
+def _mono_lease_forget(scope_id: str, item: str) -> None:
+    key = (str(scope_id), str(item))
+    with _MONO_LEASE_LOCK:
+        _MONO_LEASE.pop(key, None)
+
+
+def reset_claim_clock_for_tests() -> None:
+    """Drop per-process lease bookkeeping and re-anchor the clock projection (tests only)."""
+    global _PROJ_MONO_BASE, _PROJ_WALL_BASE
+    with _MONO_LEASE_LOCK:
+        _MONO_LEASE.clear()
+        _PROJ_MONO_BASE = time.monotonic()
+        _PROJ_WALL_BASE = time.time()
 
 def _single_seg_globs_overlap(a: str, b: str) -> bool:
     if a == "*" or b == "*" or a == b:
@@ -176,24 +284,65 @@ def claim_history_list(
     return out
 
 def _sweep_expired_claims(conn: sqlite3.Connection, scope_id: str | None = None, now: float | None = None) -> int:
+    """Release leases that are expired by *elapsed* time, not merely by the wall clock.
+
+    Candidacy uses the caller's wall clock (the stamp a reap must act on) plus stamps
+    parked beyond ``MAX_CLAIM_TTL + CLOCK_SKEW_MAX_S`` in the future, which no live lease
+    can legitimately hold.  The decision then depends on whether that wall clock is
+    consistent with this process's monotonic projection:
+
+    * consistent (the normal case, and any small drift) -> the wall clock decides, so a
+      deliberately back-dated ``expires_ts`` still expires and an injected ``now`` still
+      simulates the future;
+    * stepped (a jump larger than ``CLOCK_SKEW_MAX_S``) -> the wall is untrusted and the
+      monotonic projection decides, so a +1801s step can neither reap a live 1800s lease
+      nor let another holder take the path.  A lease saved this way has its deadline
+      republished in the current wall epoch so other processes agree on the remaining life.
+    """
     ts = _b._now() if now is None else float(now)
-    if scope_id:
-        exp_rows = conn.execute(
-            "SELECT scope_id, item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts<=? AND holder_session!=''",
-            (scope_id, ts),
+    ref = _lease_ref(ts)
+    proj = _projected_wall()
+    wall_trusted = abs(ts - proj) <= CLOCK_SKEW_MAX_S
+    horizon = ref + LEASE_FUTURE_HORIZON_S
+    where = "holder_session!=''" if not scope_id else "scope_id=? AND holder_session!=''"
+    params: tuple[Any, ...] = () if not scope_id else (scope_id,)
+    try:
+        rows = conn.execute(
+            f"SELECT scope_id, item, holder_session, lease_gen, expires_ts FROM claims WHERE {where} AND (expires_ts<=? OR expires_ts>?)",
+            (*params, ts, horizon),
         ).fetchall()
-        cnt = int(conn.execute("UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE scope_id=? AND expires_ts<=? AND holder_session!=''", (scope_id, ts)).rowcount or 0)
-    else:
-        exp_rows = conn.execute(
-            "SELECT scope_id, item, holder_session, lease_gen, expires_ts FROM claims WHERE expires_ts<=? AND holder_session!=''",
-            (ts,),
-        ).fetchall()
-        cnt = int(conn.execute("UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE expires_ts<=? AND holder_session!=''", (ts,)).rowcount or 0)
-    for r in exp_rows:
+    except sqlite3.OperationalError:
+        return 0
+    expired: list[Any] = []
+    reanchor: list[tuple[float, str, str]] = []
+    for r in rows:
+        sid, item = str(r["scope_id"]), str(r["item"])
+        exp = float(r["expires_ts"] or 0.0)
+        if exp > horizon or exp <= (ref if wall_trusted else proj):
+            expired.append(r)
+            continue
+        # The wall clock says the lease died but the step-immune clock disagrees: keep it
+        # and republish the remaining life in the current wall epoch.
+        state = _mono_lease_state(sid, item, int(r["lease_gen"] or 1))
+        remaining = (state[1] - state[0]) if (state is not None and state[0] < state[1]) else (exp - proj)
+        reanchor.append((ts + max(1.0, remaining), sid, item))
+    for new_exp, sid, item in reanchor:
+        conn.execute("UPDATE claims SET expires_ts=? WHERE scope_id=? AND item=? AND holder_session!=''", (new_exp, sid, item))
+    cnt = 0
+    for r in expired:
+        sid, item = str(r["scope_id"]), str(r["item"])
+        cnt += int(
+            conn.execute(
+                "UPDATE claims SET holder_session='', lease_gen=lease_gen+1 WHERE scope_id=? AND item=? AND holder_session!=''",
+                (sid, item),
+            ).rowcount
+            or 0
+        )
+        _mono_lease_forget(sid, item)
         _log_claim_history(
             conn,
-            str(r["scope_id"]),
-            str(r["item"]),
+            sid,
+            item,
             holder_session=str(r["holder_session"] or ""),
             action="expire",
             actor_session="ttl_sweep",
@@ -201,6 +350,10 @@ def _sweep_expired_claims(conn: sqlite3.Connection, scope_id: str | None = None,
             ts=ts,
             expires_ts=float(r["expires_ts"] or 0.0),
         )
+    if not wall_trusted:
+        # Adopt the corrected clock only after every deadline decision above was made
+        # against the step-immune projection.
+        _sync_projection(ts)
     return cnt
 
 def sweep_expired_claims(conn: sqlite3.Connection, scope_id: str | None = None, now: float | None = None) -> int:
@@ -234,7 +387,7 @@ def claim_conflicts_prefix(conn: sqlite3.Connection, scope_id: str, session_id: 
     wanted = [_b.normalize_claim_item(p) for p in (paths or []) if _b.normalize_claim_item(p)]
     if not wanted or not session_id:
         return []
-    now = _b._now()
+    now = _lease_ref()
     rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' AND holder_session!=?", (scope_id, now, session_id)).fetchall()
     if not rows:
         return []
@@ -322,7 +475,7 @@ def _claim_held_items_for_holder(
     h_ids = _claim_holder_ids(conn, scope_id, holder_session)
     if not (scope_id and h_ids):
         return []
-    ts = _b._now() if now is None else float(now)
+    ts = _lease_ref() if now is None else float(now)
     ph = ",".join("?" * len(h_ids))
     rows = conn.execute(
         f"SELECT item FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session IN ({ph}) ORDER BY ts ASC",
@@ -367,6 +520,71 @@ def _scope_project_root_norm(conn: sqlite3.Connection, scope_id: str, explicit_r
     return norm
 
 
+def _claim_group_scopes(conn: sqlite3.Connection, scope_id: str, project_root: str = "") -> list[str]:
+    """Return the scopes whose live leases compete with scope_id (NC-27).
+
+    Open sibling scopes that share ``root_swarm_id`` (and, when known, the same project
+    root) are one claim group; anything else is a different swarm.
+    """
+    scopes: list[str] = [scope_id]
+    cur_sc = _b.scope_get(conn, scope_id)
+    if cur_sc is None:
+        return scopes
+    root_id = str(cur_sc.get("root_swarm_id") or scope_id).strip()
+    cur_proj = _scope_project_root_norm(conn, scope_id, project_root)
+    for srow in conn.execute(
+        "SELECT scope_id, loop_spec_json FROM scopes WHERE root_swarm_id=? AND state='open' AND closed_ts IS NULL",
+        (root_id,),
+    ).fetchall():
+        sid_other = str(srow["scope_id"] or "").strip()
+        if not sid_other or sid_other == scope_id:
+            continue
+        if cur_proj:
+            lp_o = _b._parse_meta(srow["loop_spec_json"])
+            raw_o = str(lp_o.get("project_root") or lp_o.get("repo_root") or lp_o.get("workspace_root") or lp_o.get("cwd") or "").strip()
+            other_proj = os.path.normcase(os.path.abspath(os.path.expanduser(raw_o))).replace("\\", "/").rstrip("/") if raw_o else ""
+            if other_proj and other_proj != cur_proj:
+                continue
+        scopes.append(sid_other)
+    return scopes
+
+
+def _holder_claim_quota_verdict(
+    conn: sqlite3.Connection,
+    check_scopes: list[str],
+    h_ids: set[str],
+    ref: float,
+) -> dict[str, Any] | None:
+    """Return a refusal payload when `holder` is already over its fair share of live leases.
+
+    A holder may own at most ``max(CLAIM_FAIR_FLOOR, ceil(group_live * CLAIM_FAIR_SHARE))``
+    live leases once *another* holder competes in the group.  Solo holders are never
+    capped (there is nobody to starve), and total worker count is untouched -- this is a
+    per-holder share, so the ceiling grows as the group grows.
+    """
+    ph = ",".join("?" * len(check_scopes))
+    rows = conn.execute(
+        f"SELECT holder_session AS h, COUNT(*) AS n FROM claims WHERE scope_id IN ({ph}) AND expires_ts>? AND holder_session!='' GROUP BY holder_session",
+        (*check_scopes, ref),
+    ).fetchall()
+    counts = {str(r["h"]): int(r["n"]) for r in rows}
+    group_live = sum(counts.values())
+    held = sum(n for h, n in counts.items() if h in h_ids)
+    other_live = group_live - held
+    if other_live <= 0:
+        return None
+    quota = max(CLAIM_FAIR_FLOOR, int(math.ceil((group_live + 1) * CLAIM_FAIR_SHARE)))
+    if held < quota:
+        return None
+    return {
+        "held": held,
+        "quota": quota,
+        "group_live": group_live,
+        "other_holders_live": other_live,
+        "error_hint": "release paths you have finished with, or ask @coordinator to reassign them",
+    }
+
+
 def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_session: str, ttl: int = DEFAULT_CLAIM_TTL, *, project_root: str = "") -> dict[str, Any]:
     norm_item = claim_normalize_path(item, project_root) if project_root else _b.normalize_claim_item(item)
     cmp_key = _claim_match_key(item, project_root)
@@ -375,33 +593,15 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
     ttl_clamped = max(1, min(int(ttl), _b.MAX_CLAIM_TTL))
     def _op() -> dict[str, Any]:
         now = _b._now()
+        ref = _lease_ref(now)
         expires = now + ttl_clamped
         _sweep_expired_claims(conn, scope_id, now)
         h_ids = set(_claim_holder_ids(conn, scope_id, holder_session))
-        # NC-27: Check active claims across open scopes sharing root_swarm_id & matching project_root
-        check_scopes: list[str] = [scope_id]
-        cur_sc = _b.scope_get(conn, scope_id)
-        if cur_sc is not None:
-            root_id = str(cur_sc.get("root_swarm_id") or scope_id).strip()
-            cur_proj = _scope_project_root_norm(conn, scope_id, project_root)
-            for srow in conn.execute(
-                "SELECT scope_id, loop_spec_json FROM scopes WHERE root_swarm_id=? AND state='open' AND closed_ts IS NULL",
-                (root_id,),
-            ).fetchall():
-                sid_other = str(srow["scope_id"] or "").strip()
-                if not sid_other or sid_other == scope_id:
-                    continue
-                if cur_proj:
-                    lp_o = _b._parse_meta(srow["loop_spec_json"])
-                    raw_o = str(lp_o.get("project_root") or lp_o.get("repo_root") or lp_o.get("workspace_root") or lp_o.get("cwd") or "").strip()
-                    other_proj = os.path.normcase(os.path.abspath(os.path.expanduser(raw_o))).replace("\\", "/").rstrip("/") if raw_o else ""
-                    if other_proj and other_proj != cur_proj:
-                        continue
-                check_scopes.append(sid_other)
+        check_scopes = _claim_group_scopes(conn, scope_id, project_root)
         ph_sc = ",".join("?" * len(check_scopes))
         for r in conn.execute(
             f"SELECT scope_id, item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id IN ({ph_sc}) AND expires_ts>? AND holder_session!=''",
-            (*check_scopes, now),
+            (*check_scopes, ref),
         ).fetchall():
             if str(r["holder_session"]) in h_ids:
                 continue
@@ -409,7 +609,7 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
             if _paths_overlap(norm_item, str(r["item"])) or (cmp_key and held_cmp and _paths_overlap(cmp_key, held_cmp)):
                 out_c: dict[str, Any] = {
                     "ok": False, "item": norm_item, "held_by": r["holder_session"], "conflict_item": r["item"],
-                    "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now)),
+                    "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - ref)),
                 }
                 if str(r["scope_id"]) != scope_id:
                     out_c["conflict_scope_id"] = str(r["scope_id"])
@@ -421,14 +621,27 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
                     existing = cand
                     break
         if existing is None:
+            quota = _holder_claim_quota_verdict(conn, check_scopes, h_ids, ref)
+            if quota is not None:
+                return {
+                    "ok": False,
+                    "item": norm_item,
+                    "error": f"claim fairness quota reached for {holder_session!r}: {quota['held']} of {quota['quota']} fair-share leases while other holders are live",
+                    "error_code": "claim_quota",
+                    **quota,
+                }
             conn.execute("INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts) VALUES(?, ?, ?, 1, ?, ?, ?)", (scope_id, norm_item, holder_session, expires, now, now))
+            _mono_lease_mark(scope_id, norm_item, ttl_clamped, 1)
             _log_claim_history(conn, scope_id, norm_item, holder_session=holder_session, action="acquire", actor_session=holder_session, lease_gen=1, ts=now, expires_ts=expires)
             return {"ok": True, "item": norm_item, "holder": holder_session, "lease_gen": 1, "expires_in": ttl_clamped}
         old_item = str(existing["item"])
         cur_gen = int(existing["lease_gen"] or 1)
-        same_holder = str(existing["holder_session"]) in h_ids and float(existing["expires_ts"]) > now
-        new_gen = (cur_gen + 1 if float(existing["expires_ts"]) <= now else cur_gen) if str(existing["holder_session"]) in h_ids else (cur_gen if existing["holder_session"] == "" else cur_gen + 1)
+        same_holder = str(existing["holder_session"]) in h_ids and float(existing["expires_ts"]) > ref
+        new_gen = (cur_gen + 1 if float(existing["expires_ts"]) <= ref else cur_gen) if str(existing["holder_session"]) in h_ids else (cur_gen if existing["holder_session"] == "" else cur_gen + 1)
         conn.execute("UPDATE claims SET item=?, holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?", (norm_item, holder_session, new_gen, expires, now, now, scope_id, old_item))
+        if old_item != norm_item:
+            _mono_lease_forget(scope_id, old_item)
+        _mono_lease_mark(scope_id, norm_item, ttl_clamped, new_gen)
         _log_claim_history(conn, scope_id, norm_item, holder_session=holder_session, action="renew" if same_holder else "acquire", actor_session=holder_session, lease_gen=new_gen, ts=now, expires_ts=expires)
         return {"ok": True, "item": norm_item, "holder": holder_session, "lease_gen": new_gen, "expires_in": ttl_clamped}
     return _b._run_immediate(conn, _op)
@@ -446,6 +659,7 @@ def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_sessi
     ttl_clamped = max(1, min(int(ttl), _b.MAX_CLAIM_TTL))
     def _op() -> dict[str, Any]:
         now = _b._now()
+        ref = _lease_ref(now)
         expires = now + ttl_clamped
         _sweep_expired_claims(conn, scope_id, now)
         h_ids = _claim_holder_ids(conn, scope_id, holder_session)
@@ -454,14 +668,14 @@ def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_sessi
             ph = ",".join("?" * len(h_ids))
             rows = conn.execute(
                 f"SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session IN ({ph})",
-                (scope_id, now, *h_ids),
+                (scope_id, ref, *h_ids),
             ).fetchall()
             for r in rows:
                 if str(r["item"]) == disp_item or _claim_match_key(str(r["item"]), project_root) == cmp_key:
                     matched = r
                     break
         if matched is None:
-            held = _claim_held_items_for_holder(conn, scope_id, holder_session, project_root=project_root, now=now)
+            held = _claim_held_items_for_holder(conn, scope_id, holder_session, project_root=project_root, now=ref)
             return {
                 "ok": False,
                 "error": f"{(disp_item or item)!r} is not held by you",
@@ -475,6 +689,7 @@ def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_sessi
             "UPDATE claims SET expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
             (expires, now, now, scope_id, old_item),
         )
+        _mono_lease_mark(scope_id, old_item, ttl_clamped, cur_gen)
         _log_claim_history(conn, scope_id, old_item, holder_session=str(matched["holder_session"]), action="renew", actor_session=holder_session, lease_gen=cur_gen, ts=now, expires_ts=expires)
         return {
             "ok": True,
@@ -509,6 +724,8 @@ def claim_release(conn: sqlite3.Connection, scope_id: str, item: str, holder_ses
                 f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph}) AND item IN ({m_ph})",
                 (scope_id, *h_ids, *matched_items),
             )
+            for _mi in matched_items:
+                _mono_lease_forget(scope_id, _mi)
             now = _b._now()
             for mr in matched_rows:
                 _log_claim_history(conn, scope_id, str(mr["item"]), holder_session=str(mr["holder_session"] or holder_session), action="release", actor_session=holder_session, lease_gen=int(mr["lease_gen"] or 1), ts=now, expires_ts=float(mr["expires_ts"] or 0.0))
@@ -535,6 +752,7 @@ def claim_release_all(conn: sqlite3.Connection, scope_id: str, holder_session: s
         cnt = int(conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph})", (scope_id, *rel_ids)).rowcount or 0)
         now = _b._now()
         for rr in rel_rows:
+            _mono_lease_forget(scope_id, str(rr["item"]))
             _log_claim_history(conn, scope_id, str(rr["item"]), holder_session=str(rr["holder_session"] or holder_session), action="release", actor_session=holder_session, lease_gen=int(rr["lease_gen"] or 1), ts=now, expires_ts=float(rr["expires_ts"] or 0.0))
         return cnt
     return int(_b._run_immediate(conn, _op))
@@ -568,6 +786,7 @@ def claim_release_for_member(conn: sqlite3.Connection, scope_id: str, member_nam
         cnt = int(conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph})", (scope_id, *rel_ids)).rowcount or 0)
         now = _b._now()
         for rr in rel_rows:
+            _mono_lease_forget(scope_id, str(rr["item"]))
             _log_claim_history(conn, scope_id, str(rr["item"]), holder_session=str(rr["holder_session"] or ""), holder_name=clean_name, action="release", actor_session=sess or clean_name, lease_gen=int(rr["lease_gen"] or 1), ts=now, expires_ts=float(rr["expires_ts"] or 0.0))
         return cnt
 
@@ -614,6 +833,7 @@ def claim_transfer(
             rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, eff_from)).fetchall()
             cnt = int(conn.execute("UPDATE claims SET holder_session=?, lease_gen=lease_gen+1, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (eff_to, now, scope_id, eff_from)).rowcount or 0)
             for rr in rows:
+                _mono_lease_forget(scope_id, str(rr["item"]))
                 _log_claim_history(conn, scope_id, str(rr["item"]), holder_session=eff_to, action="transfer", actor_session=actor_session or eff_from, lease_gen=int(rr["lease_gen"] or 1) + 1, ts=now, expires_ts=float(rr["expires_ts"] or 0.0), meta={"from": eff_from, "to": eff_to})
             return cnt
         return int(_b._run_immediate(conn, _whole_op))
@@ -640,18 +860,19 @@ def claim_transfer(
         if bool(from_ids & to_ids):
             return {"ok": False, "error": "Cannot transfer lease to the same holder.", "transferred": [], "conflicts": [], "from": from_canons[0], "to": to_canon, "ttl": ttl_clamped}
         now = _b._now()
+        ref = _lease_ref(now)
         expires = now + ttl_clamped
         _sweep_expired_claims(conn, scope_id, now)
         transferred: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         active_rows = conn.execute(
             "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!=''",
-            (scope_id, now),
+            (scope_id, ref),
         ).fetchall()
         for norm_item in wanted:
             existing = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
             holder_now = str(existing["holder_session"] or "") if existing is not None else ""
-            is_active = bool(existing is not None and holder_now and float(existing["expires_ts"] or 0.0) > now)
+            is_active = bool(existing is not None and holder_now and float(existing["expires_ts"] or 0.0) > ref)
             if not is_active or holder_now not in from_ids:
                 if is_active and holder_now not in from_ids:
                     conflicts.append({
@@ -686,6 +907,7 @@ def claim_transfer(
                         (scope_id, norm_item, to_canon, nxt_gen, expires, now, now),
                     )
                     _log_claim_history(conn, scope_id, norm_item, holder_session=to_canon, action="transfer", actor_session=actor_session or str(covering_sender["holder_session"]), lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": str(covering_sender["holder_session"]), "to": to_canon, "carved_from": str(covering_sender["item"])})
+                    _mono_lease_forget(scope_id, norm_item)
                     transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
                     continue
                 conflicts.append({
@@ -713,6 +935,7 @@ def claim_transfer(
                 (to_canon, nxt_gen, expires, now, now, scope_id, norm_item),
             )
             _log_claim_history(conn, scope_id, norm_item, holder_session=to_canon, action="transfer", actor_session=actor_session or holder_now, lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": holder_now, "to": to_canon})
+            _mono_lease_forget(scope_id, norm_item)
             transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
         ok = len(transferred) > 0 and len(conflicts) == 0
         out: dict[str, Any] = {"ok": ok, "transferred": transferred, "conflicts": conflicts, "from": from_canons[0], "to": to_canon, "ttl": ttl_clamped}
@@ -727,11 +950,12 @@ def claim_transfer(
 
 def open_claims(conn: sqlite3.Connection, scope_id: str, *, sweep: bool = False) -> list[dict[str, Any]]:
     now = _b._now()
+    ref = _lease_ref(now)
     if sweep:
         try:
             _b._run_immediate(conn, lambda: _sweep_expired_claims(conn, scope_id, now))
         except sqlite3.OperationalError as exc:
             _log.debug("open_claims sweep skipped: %s", exc)
-    rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' ORDER BY ts ASC", (scope_id, now)).fetchall()
+    rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!='' ORDER BY ts ASC", (scope_id, ref)).fetchall()
     labels = {m["child_session"]: (m.get("role_name") or m["child_session"][-8:]) for m in _b.roster_list(conn, scope_id)}
-    return [{"item": r["item"], "holder": r["holder_session"], "holder_session": r["holder_session"], "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - now))} for r in rows]
+    return [{"item": r["item"], "holder": r["holder_session"], "holder_session": r["holder_session"], "holder_label": labels.get(r["holder_session"], ""), "lease_gen": int(r["lease_gen"] or 1), "expires_in": max(0, int(float(r["expires_ts"]) - ref))} for r in rows]

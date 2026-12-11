@@ -404,71 +404,10 @@ def scope_rollup_to_parent(conn: sqlite3.Connection, child_scope_id: str, *, sum
     return res
 
 def replay_state_at_seq(conn: sqlite3.Connection, scope_id: str, at_seq: int) -> dict[str, Any]:
-    """Reconstruct messages, steps, facts, events, and git_tree_sha up to seq <= at_seq."""
-    sc = _b.scope_get(conn, scope_id)
-    if sc is None:
-        return {"ok": False, "error": f"no such scope {scope_id!r}"}
-    seq_cap = max(0, int(at_seq or 0))
-    ev_rows = [
-        {**dict(r), "payload": _b._parse_meta(r["payload_json"])}
-        for r in conn.execute("SELECT * FROM events WHERE scope_id=? AND seq<=? ORDER BY seq ASC", (scope_id, seq_cap)).fetchall()
-    ]
-    msg_rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM messages WHERE scope_id=? AND COALESCE(NULLIF(board_seq, 0), id)<=? ORDER BY id ASC",
-            (scope_id, seq_cap),
-        ).fetchall()
-    ]
-    ts_candidates = [float(r["ts"] or 0.0) for r in ev_rows if r.get("ts")] + [float(r["ts"] or 0.0) for r in msg_rows if r.get("ts")]
-    cutoff_ts = max(ts_candidates) if ts_candidates else float(sc.get("created_ts") or _b._now())
+    """Reconstruct the room at ``at_seq`` on one clock (see ``_bus/replay.py``, API-08)."""
+    from .replay import replay_state_at_seq as _replay_room
 
-    step_rows: list[dict[str, Any]] = []
-    for r in conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall():
-        d = dict(r)
-        st_ts = float(d.get("started_ts") or 0.0)
-        if st_ts and st_ts > cutoff_ts:
-            continue
-        if d.get("ended_ts") and float(d["ended_ts"]) > cutoff_ts:
-            d["status"] = "active"
-            d["ended_ts"] = None
-        step_rows.append(d)
-
-    fact_rows: list[dict[str, Any]] = []
-    seen_fkeys: set[str] = set()
-    for r in conn.execute(
-        "SELECT * FROM facts WHERE scope_id=? AND created_ts<=? AND status IN ('active', 'verified', 'superseded') ORDER BY id DESC",
-        (scope_id, cutoff_ts),
-    ).fetchall():
-        fk = str(r["key"] or "").strip().lower()
-        if fk in seen_fkeys:
-            continue
-        seen_fkeys.add(fk)
-        fact_rows.append(_b._format_fact(r))
-    fact_rows.reverse()
-
-    art_row = conn.execute(
-        "SELECT git_tree_sha FROM artifacts WHERE scope_id=? AND created_ts<=? AND git_tree_sha!='' ORDER BY id DESC LIMIT 1",
-        (scope_id, cutoff_ts),
-    ).fetchone()
-    git_sha = str(art_row["git_tree_sha"]) if art_row is not None else ""
-    if not git_sha:
-        for s in reversed(step_rows):
-            if str(s.get("git_base_sha") or "").strip():
-                git_sha = str(s["git_base_sha"]).strip()
-                break
-
-    return {
-        "ok": True,
-        "scope_id": scope_id,
-        "at_seq": seq_cap,
-        "cutoff_ts": cutoff_ts,
-        "git_tree_sha": git_sha,
-        "messages": msg_rows,
-        "steps": step_rows,
-        "facts": fact_rows,
-        "events": ev_rows,
-    }
+    return _replay_room(conn, scope_id, at_seq)
 
 def fork_scope_from_seq(
     conn: sqlite3.Connection,
