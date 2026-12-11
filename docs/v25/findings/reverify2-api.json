@@ -1,0 +1,171 @@
+{
+  "status": "partial",
+  "commit": "35620dd",
+  "branch": "v25-production-readiness",
+  "domain": "API",
+  "auditor": "independent-reverify-2",
+  "verifier_path": "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/reverify2_api",
+  "method": "Read-only independent probes. Throwaway HERMES_HOME under TMPDIR (no repo DB, no installed plugin); packages/plugin modules loaded by tests/_kit.load the way the host loader does; the plugin router mounted in fastapi.FastAPI and driven by starlette TestClient(raise_server_exceptions=False). An ASGI seam copies only a test-private header (x-test-host-session) into scope['state']['session_id'] to stand in for gateway host attestation; no ordinary header is promoted. Rooms/scopes/roster/messages were seeded through bus.scope_open/roster_upsert/post_msg plus direct artifacts and pending_external_actions rows. Approval-card escaping was rendered from the built packages/desktop/plugin.js with the repo's React SDK stub harness copied into the verifier dir and driven with hostile approval text. No code edits, no installs, no git writes, no swarm tools, no live model calls.",
+  "environment": {
+    "python": "C:/tmp/venv-swarm/Scripts/python.exe",
+    "plugin_version": "24.0.0",
+    "plugin_api_version": 3,
+    "probe_cases": 41,
+    "probe_pass": 40,
+    "probe_fail": 1,
+    "desktop_render_harness": "node v26.4.0, packages/desktop/plugin.js, repo SDK stub (surface.test.mjs harness); repo surface suite ALL CHECKS PASSED, hostile variant ALL CHECKS PASSED"
+  },
+  "results": [
+    {
+      "question_id": "API-06",
+      "verdict": "PARTIAL",
+      "severity": "P2",
+      "title": "/artifact and /attachment now answer typed 404/400/413; oversized replay/transcript seq is a transport 400; invalid_viewer/viewer_required match the 400 table entry. 405 is still FastAPI's untyped {detail} default and is not documented anywhere in the commit.",
+      "cases": 20,
+      "observed": {
+        "artifact": {
+          "unknown id 999999": "HTTP 404 {ok:false,error:'artifact #999999 not found in this room',error_code:'not_found',http_status:404}",
+          "missing id": "HTTP 400 {error_code:'invalid_request',http_status:400}",
+          "valid small artifact": "HTTP 200 ok:true (13-byte body)",
+          "oversized body (2.2MB)": "HTTP 413 {error_code:'too_large',error:'attachment exceeds 2MB text limit',http_status:413}"
+        },
+        "attachment": {
+          "unknown sha256 (64 zeros)": "HTTP 404 {error_code:'not_found',http_status:404}",
+          "malformed sha256": "HTTP 400 {error_code:'invalid_request',http_status:400}",
+          "foreign sub-scope": "HTTP 404 {error_code:'scope_not_found',http_status:404}",
+          "too_large helper mapping (10MB image path)": "status 413, error_code too_large"
+        },
+        "redaction": "GET /attachment?scope_id=C:\\Users\\mahdi\\secret -> 404, error 'scope '<home>\\\\secret' does not belong to this room'; zero leak markers (Traceback/sqlite3./SELECT /C:\\Users\\/swarm_bus.db)",
+        "replay": {
+          "seq=10^30": "HTTP 400 {error_code:'invalid_query_parameter',http_status:400,error:'seq must be <= 4611686018427387904'}",
+          "seq=1e9": "HTTP 200 ok:true",
+          "seq=-1": "HTTP 400 invalid_query_parameter"
+        },
+        "transcript": {
+          "after=10^30": "HTTP 400 invalid_query_parameter",
+          "before=10^30": "HTTP 400 invalid_query_parameter",
+          "valid member": "HTTP 200 ok:true",
+          "missing member": "HTTP 400 invalid_request"
+        },
+        "viewer_table": {
+          "missing viewer": "HTTP 400 viewer_required (table maps viewer_required=400)",
+          "generic 'owner'": "HTTP 400 invalid_viewer (table maps invalid_viewer=400)",
+          "400-char viewer": "HTTP 400 invalid_viewer",
+          "foreign stored_session": "HTTP 403 forbidden (refusal, not input error)"
+        },
+        "method_not_allowed": "DELETE /state -> HTTP 405 application/json {\"detail\":\"Method Not Allowed\"}; no ok/error/error_code envelope"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "Twenty cases through the mounted router. Unknown/malformed/oversized artifact and attachment reads now never answer HTTP 200: not-found is 404 not_found, malformed id/sha is 400 invalid_request, a foreign scope is 404 scope_not_found, and a >2MB body maps through _payload_failure to 413 too_large (the same helper maps an oversized image blob to 413). The 500-in-a-200 replay defect is gone: seq=10^30 is rejected by _int_param's 1<<62 bound as HTTP 400 invalid_query_parameter with matching http_status 400, while seq=1e9 still replays 200 ok. transcript after/before get the same bound and status. Malformed viewers are now 400 (matching _ERROR_STATUS), while a foreign stored_session remains a 403 refusal. The one named residual that did not land is 405: the response is FastAPI's {\"detail\":\"Method Not Allowed\"} without ok/error_code, and neither the 35620dd docs diff nor docs/v25 mentions 405 as accepted/known.",
+        "paths": [
+          "packages/plugin/dashboard/attachments.py:300-324 (_payload_failure), 327-357 (artifact not-found), 538-568 (artifact body/blob), 640-678 (attachment not-found/scope/blob)",
+          "packages/plugin/dashboard/routes_read.py:23-49 (_int_param maximum), 539 (replay maximum 1<<62), 624-628 (replay except passes response), 1157-1163 (transcript after/before maximum)",
+          "packages/plugin/dashboard/auth.py:821-840 (_ERROR_STATUS incl. too_large=413), 1125-1147 (_VIEWER_INPUT_ERRORS -> 400)"
+        ]
+      },
+      "residual_risks": [
+        "405 remains the framework default {\"detail\":\"Method Not Allowed\"} and is not documented in the 35620dd commit or docs/v25; docs/v25/plan.md:347 still lists '405' as open. A status-based client still cannot rely on one error shape for wrong-method requests.",
+        "GET /artifact with an existing room-less session still answers typed no_room at http_status 200 by table design; typed but not an error status (bootstrap semantics).",
+        "The 413 path is exercised through the artifact body formatter and the shared _payload_failure helper; no end-to-end HTTP case with a >10MB confined CAS blob was built (the mapping is identical)."
+      ]
+    },
+    {
+      "question_id": "API-02 (WS residual)",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "WS ?scope_id=<unknown|foreign root|foreign sub> now answers a typed error frame (scope_not_found, http_status 404) and closes 1008 with no state/root board; valid sub-scope, root, and 'all' still stream. Mid-socket subscribe to an unknown scope closes the same way.",
+      "cases": 9,
+      "observed": {
+        "scope_id=sw-does-not-exist": "frame {type:'error',error_code:'scope_not_found',http_status:404} -> close 1008; frame has no 'state' key",
+        "scope_id=<foreign root room_b>": "same typed error -> close 1008",
+        "scope_id=<foreign sub room_b:sub>": "same typed error -> close 1008",
+        "scope_id=all": "hello, active_scope='all' — byte-for-byte parity with HTTP /state?scope_id=all (aggregate view, not root fallback)",
+        "scope_id=<own sub room_a:sub>": "hello, state.ok=true, active_scope=room_a:sub",
+        "no scope_id": "hello, active_scope=room_a (root)",
+        "mid-socket subscribe scope_id=sw-nope": "error frame scope_not_found/404 then close 1008",
+        "host-attested + own sub-scope": "hello, active_scope=room_a:sub",
+        "foreign swarm ref": "{\"type\":\"ready\",\"ok\":false} — no room_b data, no root fallback"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "Real TestClient WebSocket handshakes with Origin http://localhost:8787 and viewer=ownerA on room_a. Unknown and foreign scope ids (root and sub) no longer paint the root board: ws_transport's new _scope_in_room guard returns a payload with error_code scope_not_found, ws_events sends {type:error, error_code:scope_not_found, http_status:404} and closes 1008, and the error frame carries no state object (verified: 'state' not in frame, room-B sentinel absent). The positive controls still work: own sub-scope streams active_scope=sub_a, no scope streams root, 'all' matches HTTP's aggregate active_scope='all', and a host-attested socket on a valid sub-scope streams it. A mid-socket subscribe to an unknown scope takes the same typed-404-and-close path.",
+        "paths": [
+          "packages/plugin/dashboard/ws_transport.py:318-361 (_ws_compute_bundle scope guard), 553-568 (typed error frame + close 1008), 823-825 (_WsFatal swallowed)",
+          "packages/plugin/dashboard/auth.py:889-905 (_scope_in_room)",
+          "packages/plugin/_board/base_slices.py:365-366 ('all' aggregate view)"
+        ]
+      },
+      "residual_risks": [
+        "A foreign/unknown swarm ref on the WS still answers an untyped {\"type\":\"ready\",\"ok\":false} frame (no error_code, no close) rather than a typed 404/1008 like the scope path; no data leaks, but the contract is inconsistent.",
+        "Identity failures on the WS (no viewer) still send {type:error,error:'viewer is required'} with no error_code/http_status and then close 1008; only the scope failure got the typed frame."
+      ]
+    },
+    {
+      "question_id": "UX-APPROVAL",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Pending Tier-3 approvals expose args_json plus an args_preview with command/branch/files/summary, scrubbed of credentials and home paths; the desktop card renders command/branch/files/summary as text children and HTML-escapes hostile values.",
+      "cases": 5,
+      "observed": {
+        "api_payload": {
+          "args_json": "present and contains 'git push origin feat/reverify2-api'",
+          "args_preview.tool": "terminal",
+          "args_preview.command": "git push origin feat/reverify2-api",
+          "args_preview.branch": "feat/reverify2-api",
+          "args_preview.files": ["packages/plugin/dashboard/attachments.py"],
+          "args_preview.summary": "terminal: git push origin feat/reverify2-api (1 file)"
+        },
+        "scrub": "hostile command with password=hunter2 and C:\\Users\\mahdi\\secret.txt -> args_json shows password '<redacted>' and path '<home>\\\\secret.txt'; 'hunter2' and 'mahdi' absent from the whole /state body",
+        "desktop_render": {
+          "slots": "data-approval-command/pre, data-approval-branch, data-approval-file, data-approval-summary all render",
+          "hostile_inputs": "command 'git push && <img onerror>', branch 'feat/<svg onload>', files '<script>' and '\" onmouseover=\"'",
+          "escaping": "card slice contains zero raw <img/<svg/<script/<b>, contains &lt;img/&lt;svg/&lt;script and &quot;; no raw onload/onmouseover attribute"
+        }
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "_board/escalations._approval_disclosure returns args_json (scrubbed, 4000-char cap) and a preview {tool,command,branch,files,summary,truncated}; /state pending_approvals carried both for a seeded pending_external_actions row. A hostile row showed <home> and <redacted> substitutions with no secret/home-path echo. Rendering packages/desktop/plugin.js with the repo's React SSR harness and my own hostile approval fixture produced a card with data-approval-command/branch/file/summary slots; slicing just that card, every hostile value appears escaped (&lt;img, &lt;svg, &lt;script, &quot;) and no raw tag or attribute breaks out. The repo surface suite (including its v25 approval checks) also passed end to end.",
+        "paths": [
+          "packages/plugin/_board/escalations.py:120-166 (_approval_preview/_approval_disclosure/_scrub_args_text)",
+          "packages/desktop/src/07c-overview-panels.js:440-540 (approval detail slots, text children)",
+          "packages/desktop/plugin.js (built bundle actually rendered)",
+          "packages/desktop/tests/surface.test.mjs:2171-2219"
+        ]
+      },
+      "residual_risks": [
+        "Escaping depends on React text children; a future change that injects markup or dangerouslySetInnerHTML for these fields would regress silently (the surface checks cover the current bundle).",
+        "files are capped at six in the card and command/args text at 4000/2MB; deeper context still requires opening the action."
+      ]
+    },
+    {
+      "question_id": "READ-AUTH",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "The viewer token is header-only (?viewer_token ignored), x-hermes-session-id/x-session-id no longer mint identity, local claimed-viewer reads still work, and a host-attested session outranks the claim with a 403 mismatch.",
+      "cases": 7,
+      "observed": {
+        "query token with HERMES_SWARM_VIEWER_TOKEN set": "HTTP 403 {error_code:'viewer_mismatch',error:'invalid viewer token'}",
+        "same token in x-swarm-viewer-token header": "HTTP 200 ok:true",
+        "no viewer + x-hermes-session-id=ownerB": "HTTP 400 viewer_required (header binds nothing)",
+        "viewer=ownerB&swarm=roomB + forged x-hermes-session-id/x-session-id=ownerA": "HTTP 200, root_swarm=roomB (claim wins, forged header ignored)",
+        "viewer=ownerA&swarm=roomA local read": "HTTP 200, root_swarm=roomA",
+        "viewer=ownerB + host session ownerA": "HTTP 403 viewer_mismatch 'viewer mismatch with authenticated session'",
+        "viewer=ownerA + host session ownerA": "HTTP 200, root_swarm=roomA",
+        "WS no viewer": "error frame 'viewer is required' then close 1008"
+      },
+      "evidence": {
+        "kind": "probe",
+        "detail": "_authenticated_session now returns only _session_from_host_state; the three claim headers are dead for identity. With a provisioned HERMES_SWARM_VIEWER_TOKEN, a correct credential in the query string is ignored and the request is refused 403 while the same value in X-Swarm-Viewer-Token is accepted 200. A forged x-hermes-session-id with no ?viewer= cannot mint a session (400 viewer_required), and with a claimed viewer the forged header is ignored and the claimed room still renders. The documented local-cockpit model is intact: an unauthenticated loopback ?viewer= read returns 200 for that member's room. Host attestation wins: a contradictory host session yields 403 mismatch in both directions, and an agreeing host session reads normally.",
+        "paths": [
+          "packages/plugin/dashboard/auth.py:505-522 (_authenticated_session host-state only), 531-599 (_check_viewer_token header-only), 1125-1147 (_resolve_viewer_or_error 400/403 split)"
+        ]
+      },
+      "residual_risks": [
+        "Reads remain claim-based when there is no host attestation, so any local process that can reach the gateway on loopback can read a known room by guessing ?viewer=; this is the documented local-cockpit model, not a cross-site vector (API-03 verified origin gating separately).",
+        "The query-string token is now silently ignored rather than rejected with a hint, which is the safe choice but may confuse an old client."
+      ]
+    }
+  ],
+  "summary": "On 35620dd, 40 of 41 independent probes pass. API-06 is PARTIAL: /artifact and /attachment now return typed 404 not_found for unknown ids, 400 invalid_request for malformed ids, 404 scope_not_found for foreign scopes, and 413 too_large for oversized bodies; /replay?seq=10^30 and /transcript?after|before=10^30 are transport 400 invalid_query_parameter (the 200-with-http_status-500 defect is gone); invalid_viewer/viewer_required are 400 as the table says while foreign stored_session stays a 403 refusal; redaction holds (<home>, no stack/SQL/db-path). The one remaining named defect is 405: DELETE /state is still FastAPI's {\"detail\":\"Method Not Allowed\"} and 405 is not documented in this commit (plan.md still lists it open). The WS scope residual is fixed: unknown/foreign root/foreign sub scope_id yields {type:error,error_code:scope_not_found,http_status:404} then close 1008 with no state/root board, while own sub-scope, root and 'all' stream normally (mid-socket subscribe closes identically). Approval payloads carry scrubbed args_json plus command/branch/files/summary preview, and the rendered card escapes hostile command/branch/file text. Read auth is fixed: query-string viewer tokens are ignored, forged session headers bind nothing, local claimed reads still work, and host attestation outranks the claim with a 403 mismatch. Residuals: untyped 405 (and no docs), untyped WS foreign-swarm 'ready ok:false' frame, untyped WS identity-error frame."
+}

@@ -1,0 +1,268 @@
+{
+  "schema": "v25.reverify/1",
+  "lens": "product-ux",
+  "title": "First-run UX, command verbs, status humanization — independent re-verification",
+  "candidate": {
+    "commit": "35620dd",
+    "branch": "v25-production-readiness",
+    "clean_tree": true,
+    "version": "24.0.0",
+    "date_utc": "2026-12-11T08:46:32Z"
+  },
+  "verifier": {
+    "role": "independent read-only",
+    "constraints": [
+      "no code edits",
+      "no installs",
+      "no git writes",
+      "no swarm tools",
+      "no live model calls"
+    ],
+    "only_write": "docs/v25/findings/reverify2-ux.json"
+  },
+  "status": "FAIL",
+  "clause_results": [
+    {
+      "id": "UX-1",
+      "clause": "Installer final screen names /swarm <goal> with concrete software and knowledge-work examples; dry-run header correct.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "python scripts/install.py --dry-run --hermes-home <tmp>",
+          "observed": "Dry run — nothing was written. On a real run, next: / 1. Open a NEW chat … / 2. Type /swarm <goal> — for example: /swarm add a settings page with tests / /swarm turn my meeting notes into a one-page brief / Then /swarm status shows progress, /swarm pause gives you your tools back, /swarm resume carries on, and /swarm stop ends it. / You can close the chat while it works; the Swarm panel flags anything that needs you. / Reload the Hermes Desktop app … / Five-minute walkthrough: docs/QUICKSTART.md",
+          "exit": 0
+        },
+        {
+          "cmd": "ls -A <tmp hermes-home>",
+          "observed": "0 entries — dry run wrote nothing"
+        }
+      ],
+      "source": [
+        "scripts/install.py:1106-1119"
+      ],
+      "residuals": [
+        "Real (non-dry-run) install not executed by design (read-only verifier); only the dry-run header was exercised. Both headers share the same body block, so the /swarm lines are proven to print on both paths by construction."
+      ]
+    },
+    {
+      "id": "UX-2a",
+      "clause": "README and QUICKSTART give a five-minute path before prerequisites.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "grep -n '^## ' README.md",
+          "observed": "'Try it in 60 seconds' at line 34, before 'Prerequisites' at line 62; install + /swarm goal + knowledge-work goal + pause/resume/stop all inside that block"
+        },
+        {
+          "cmd": "grep -n '^## ' docs/QUICKSTART.md",
+          "observed": "0:00 Install -> 0:30 new chat -> 1:00 goal -> 1:30 what happens -> 2:30 status -> 3:30 needs you -> 4:00 result -> 4:30 pause/stop -> 5:00 troubleshooting; prerequisite sentence is one line at the top ('Hermes Agent installed + a checkout')"
+        }
+      ],
+      "source": [
+        "README.md:34-60",
+        "docs/QUICKSTART.md:1-15"
+      ],
+      "residuals": []
+    },
+    {
+      "id": "UX-2b",
+      "clause": "No stale v24 claims.",
+      "verdict": "FAIL",
+      "probes": [
+        {
+          "cmd": "grep -n '0/101' README.md docs/v25/audit-ledger.md",
+          "observed": "README.md:190-191 states the ledger 'records 0/101 answered questions and no frozen candidate SHA'; audit-ledger.md now records Total answered 72 / passed 55 and a frozen candidate (SHA 3d3f436, reverify at 35620dd)"
+        },
+        {
+          "cmd": "grep -n '19 PASS' README.md; grep -n 'PASS | \\|UNVERIFIED |' docs/MARKETPLACE-CHECKLIST.md",
+          "observed": "README.md:214-215 claims '19 PASS, 17 UNVERIFIED'; docs/MARKETPLACE-CHECKLIST.md totals now read PASS 24 / UNVERIFIED 12 / Total 36"
+        },
+        {
+          "cmd": "grep -n 'audit has not yet been run' README.md",
+          "observed": "README.md:172-175 and 190: 'the full v25 audit has not yet been run against this branch' — contradicted by docs/v25/findings/*.json and the ledger's 72/101 answered"
+        }
+      ],
+      "source": [
+        "README.md:172-175",
+        "README.md:190-191",
+        "README.md:214-215",
+        "docs/v25/audit-ledger.md:44",
+        "docs/v25/audit-ledger.md:124-129",
+        "docs/MARKETPLACE-CHECKLIST.md:61-63"
+      ],
+      "residuals": [
+        "Stale content is confined to status/bookkeeping claims in the README's 'Development and verification', 'Known limitations' and 'Support' sections; the install path, command surface and feature descriptions in both docs match the tree.",
+        "README's '24.0.0 is the current release / v25 unreleased' text is NOT stale: plugin.yaml, .hermes-package.json and both SKILL.md files are still 24.0.0 (canonical lockstep holds)."
+      ]
+    },
+    {
+      "id": "UX-2c",
+      "clause": "No personal paths.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "grep -n -i 'mahdi|C:\\\\Users|/home/|/Users/|%USERPROFILE%' README.md docs/QUICKSTART.md scripts/install.py",
+          "observed": "only README.md:81 git clone https://github.com/MAHDI-AQ/hermes-swarm.git — a public repo URL, not a local path"
+        }
+      ],
+      "source": [
+        "README.md:81"
+      ],
+      "residuals": []
+    },
+    {
+      "id": "UX-3",
+      "clause": "Canonical verbs status/stop/pause/resume/help; aliases still work; '/swarm status page for my app' is a goal, not a verb.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "python probe: commands._split_verb(...)",
+          "observed": {
+            "status": [
+              "status",
+              false
+            ],
+            "status --verbose": [
+              "status",
+              true
+            ],
+            "status -v": [
+              "status",
+              true
+            ],
+            "status page for my app": [
+              "",
+              false
+            ],
+            "pause the rollout until Friday": [
+              "",
+              false
+            ],
+            "stop": [
+              "stop",
+              false
+            ],
+            "off": [
+              "pause",
+              false
+            ],
+            "disarm": [
+              "pause",
+              false
+            ],
+            "suspend": [
+              "pause",
+              false
+            ],
+            "resume": [
+              "resume",
+              false
+            ],
+            "help": [
+              "help",
+              false
+            ]
+          }
+        },
+        {
+          "cmd": "python probe: _make_swarm_launch_handler('status page for my app')",
+          "observed": "'hermes-swarm: swarm launch queued — the agent is briefing the team now.' (treated as a goal; no status dispatch)"
+        },
+        {
+          "cmd": "python probe: _make_swarm_launch_handler('turn my meeting notes into a one-page brief')",
+          "observed": "same launch-queued reply"
+        },
+        {
+          "cmd": "python probe: _make_swarm_handler('') against a live scope",
+          "observed": "'Swarm · add a settings page with tests / Phase running · …' — legacy /swarm-status renders the same digest"
+        },
+        {
+          "cmd": "pytest packages/plugin/tests/test_v25_ux_commands.py",
+          "observed": "39 passed (with installer tests); includes every alias mapping, legacy /swarm-status <id>, and manifest lockstep"
+        }
+      ],
+      "source": [
+        "packages/plugin/commands.py:29-76, 408-451",
+        "packages/plugin/__init__.py:241-253",
+        "packages/plugin/plugin.yaml:37-43"
+      ],
+      "residuals": [
+        "/swarm-goal, /swarm-pause and /swarm-resume are campaign-level commands, not true aliases of the five verbs, yet docs/QUICKSTART.md:96-98 lists them among 'older spellings … they are aliases'. They work, but the alias framing is inaccurate for those three (plugin.yaml and the registered descriptions correctly call them 'advanced')."
+      ]
+    },
+    {
+      "id": "UX-4",
+      "clause": "/swarm status human digest has no anti-injection marker, scope hash, held-by, attempt counters, role-profile names, or hive_scope instructions; --verbose still exposes detail.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "python probe: _render_digest(realistic payload w/ scope_id sw-9f2a1c7b, steps, roster, claims, recent mail)",
+          "observed": "Swarm · add a settings page with tests / Phase running · 3 of 7 tasks done · 2 teammates working / Needs you nothing right now / Next open the Swarm panel (Desktop) for the live board, or just wait — leak scan of ['[swarm mail','data, not instructions','sw-9f2a','held by','attempt','role_profile','coder','hive_scope','4b81d0ef','backend'] returned []"
+        },
+        {
+          "cmd": "python probe: _render_digest(show_ref=True) + _render_detail(...)",
+          "observed": "verbose block contains 'Swarm id sw-9f2a1c7b', '#3 api-endpoint [coder] active (attempt 1/2)', 'src/api/routes.py held by deadbeef', '[mail] backend: patching routes'"
+        },
+        {
+          "cmd": "live scope via hive_scope action=status, then _status_text",
+          "observed": "digest 4 lines, no scope id; --verbose appends 'Swarm id sw-ux-real …'"
+        },
+        {
+          "cmd": "pytest packages/plugin/tests/test_v25_ux_commands.py",
+          "observed": "digest/verbose/no-scope/help assertions pass"
+        }
+      ],
+      "source": [
+        "packages/plugin/commands.py:179-274, 299-331"
+      ],
+      "residuals": [
+        "SUBSTANTIVE: the digest's 'Needs you' line is derived only from counts.blocked/waiting/failed/orphaned. The board's authoritative needs_you = unresolved human escalations (kind=need_decision, audience=human) or pending Tier-3 approvals (_board/escalations.py:491). hive_scope action=status returns no needs_you key (keys: budget, child_scopes, claims, counts, depth, goal_preview, head_seq, member_counts, members, members_total, ok, orphaned, orphaned_count, parent_scope_id, root_swarm_id, scope_id, state, steps, steps_total, suspended). Probe: posting hive_post({kind:'need_decision', to:'human'}) left counts at all-zero and /swarm status still printed 'Needs you  nothing right now' — a CLI user can be told nothing needs them while the cockpit flags a decision. Fix: surface needs_you/human-escalation count in the status payload and digest. Board build not executed (no host state DB), so the cockpit side of the contradiction is inferred from the rule, not rendered."
+      ]
+    },
+    {
+      "id": "UX-5",
+      "clause": "No-scope error is human, not tool jargon; command lockstep tests pass.",
+      "verdict": "PASS",
+      "probes": [
+        {
+          "cmd": "python probe: _status_text(ctx returning error \"no active scope for this session (call hive_scope(action='open') first)\")",
+          "observed": "'No swarm is running in this chat yet.\\n  start one:    /swarm <goal>\\n  for example:  /swarm add a settings page with tests' — jargon scan ['hive_scope','scope_id','sw-','('] returned []"
+        },
+        {
+          "cmd": "python probe: real /swarm status with no scope (handler + real tool)",
+          "observed": "same human text; no tool-call instructions"
+        },
+        {
+          "cmd": "pytest packages/plugin/tests/test_v25_ux_commands.py packages/plugin/tests/test_v24_wave5_installer.py -q",
+          "observed": "39 passed in 20.11s; includes test_command_registration_is_in_manifest_lockstep (registered commands == plugin.yaml provides_commands, canonical description, alias descriptions labelled 'advanced'/'spelling')"
+        }
+      ],
+      "source": [
+        "packages/plugin/commands.py:282-325",
+        "packages/plugin/tests/test_v25_ux_commands.py:209-220, 367-374"
+      ],
+      "residuals": []
+    }
+  ],
+  "residuals_summary": [
+    "P1 candidate (UX-4): /swarm status 'Needs you' ignores human escalations and Tier-3 approvals, so it can print 'nothing right now' while the Desktop cockpit flags a decision.",
+    "P2 (UX-2b): README still claims the v25 audit has not run and records 0/101 (ledger: 72 answered / 55 passed, frozen candidate), and quotes 19 PASS / 17 UNVERIFIED (checklist: 24 PASS / 12 UNVERIFIED).",
+    "P3 (UX-3): QUICKSTART calls /swarm-goal, /swarm-pause, /swarm-resume 'aliases'; they are campaign commands with different semantics."
+  ],
+  "not_run": [
+    "real (non-dry-run) install",
+    "Desktop cockpit render (no browser run in this verifier scope)",
+    "board_state build (needs host state.db)"
+  ],
+  "evidence_files": [
+    "docs/v25/reviews/01-product-ux.md",
+    "README.md",
+    "docs/QUICKSTART.md",
+    "scripts/install.py",
+    "packages/plugin/commands.py",
+    "packages/plugin/__init__.py",
+    "packages/plugin/plugin.yaml",
+    "docs/v25/audit-ledger.md",
+    "docs/MARKETPLACE-CHECKLIST.md"
+  ]
+}

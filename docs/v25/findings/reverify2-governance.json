@@ -1,0 +1,130 @@
+{
+  "status": "verified_with_residuals",
+  "commit": "35620dd",
+  "branch": "v25-production-readiness",
+  "domain": "GOVERNANCE / TIER-3",
+  "auditor": "independent-reverify-2",
+  "verifier_path": "docs/v25/findings/reverify2-governance.json",
+  "method": "Read-only independent probes, not the fix agent's tests. Every scenario ran in a fresh throwaway HERMES_HOME (plugin-data/swarm-bus/swarm_bus.db under TMPDIR) with packages/plugin modules loaded through tests/_kit.load the way the host loader does; the repository's own swarm_bus.db was never opened. Scenarios were seeded with bus.scope_open / roster_upsert / step_create / step_claim_cas / artifact_add / evidence_record / step_submit and driven through the real agent-facing tools (hive_scope, hive_spawn, hive_task, hive_submit) with a minimal PluginContext stub whose dispatch_tool fabricates subagent ids. Depth, write-policy, approval and close assertions were read back from the SQLite rows after each call. No code edits, no installs, no git writes, no swarm tools, no live model calls.",
+  "environment": {
+    "python": "C:/tmp/venv-swarm/Scripts/python.exe (3.11.15)",
+    "plugin_version": "24.0.0",
+    "probe_cases": 43,
+    "probe_satisfied": 42,
+    "residual_observations": 1,
+    "repo_worktree_at_end": "clean (only untracked docs/v25/findings/reverify2-*.json from verifiers)"
+  },
+  "results": [
+    {
+      "question_id": "GOV-01 / review P0-1",
+      "clause": "Verifier self-PASS is non-verifying; a writer step needs an independent PASS or evidence and close refuses otherwise",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "A can_judge member's PASS on its own QA step is recorded as self_verdict/verifies=false, is excluded from has_judge_pass, and the agent-facing close refuses the unreviewed writer step.",
+      "cases": 6,
+      "observed": {
+        "bus.verdict_record(standalone=True, judge=step author)": "ok=true, verdict=PASS, self_verdict=true, verifies=false",
+        "scope_verification_summary": "has_writer_steps=true, writer_steps=['api'], has_judge_pass=false, judge_pass_steps=[]",
+        "hive_scope(action=close) as coordinator": "ok=false, error_code=verification_gate, writer_steps=['api']",
+        "hive_submit(outcome=pass) from the verifier on its own QA lane": "ok=true, verdict=PASS; verdict artifact meta {self_verdict:true, verifies:false}; close still ok=false/verification_gate",
+        "sycophancy guard (extra)": "a verifier with zero evidence is refused earlier: error_code=sycophancy_guard",
+        "positive control": "an independent PASS on the writer step sets has_judge_pass=true and close returns ok=true, verified=true",
+        "unchanged writer (no delta/evidence) path": "hive_task(skip) of a done writer still blocks close with verification_gate"
+      },
+      "residual": "Internal bus.scope_close(force=False) is NOT judge-gated: a done writer with only its own exit=0 evidence closes with verified=true (probe: {'ok': true, 'closed': true, 'verified': true}). No agent-callable path reaches it (the only production caller, _tools/scope_lifecycle.py, runs the scope_qa_gate + scope_verification_summary gates first), but any in-process caller of the bus function would publish a false verified flag."
+    },
+    {
+      "question_id": "GOV-02 / review P1-1",
+      "clause": "A skipped/cancelled writer step that produced a delta blocks a non-forced close; force close is verified:false; the payload names skipped_writers",
+      "verdict": "PARTIAL",
+      "severity": "P1",
+      "title": "Skip honesty holds: the skipped writer with a delta is listed, blocks non-forced close, and forces verified=false. The bus payload names skipped_writers; the agent-facing hive_scope payload does not carry the field.",
+      "cases": 10,
+      "observed": {
+        "hive_task(action=skip) of a live writer with delta": "ok=true, step status skipped",
+        "scope_verification_summary": "skipped_writer_steps=['api'], has_writer_steps=true, has_judge_pass=false",
+        "hive_scope(close, force=false)": "ok=false, error_code=verification_gate, blocking_steps=[{step:'api', skipped_writer:true, reasons:['step \\'api\\' was skipped after producing a delta; an independent PASS verdict for attempt 1 is required before close']}]",
+        "bus.scope_close(force=false)": "ok=false, skipped_writers=[{step_id, name:'api', skipped:true, reason:...}], error='scope has non-terminal or unverified steps'",
+        "bus.scope_close(force=true)": "ok=true, closed=true, verified=false, closed_by='forced', skipped_writers=['api']",
+        "hive_scope(close, force=true)": "ok=true, verified=false"
+      },
+      "residual": "Two reporting gaps, neither a governance hole. (a) The agent-facing force-close payload returns only {ok, closed, scope_id, summary, verified} and omits skipped_writers; the machine-readable marker verified:false is present and the bus-level close names the writer. (b) hive_task(action=skip) on a step that is already done is a DB no-op (step_skip returns {already:true}) yet the tool replies status='skipped'; the row stays done, so close is still refused through the normal gate."
+    },
+    {
+      "question_id": "GOV-03 / per-step verification",
+      "clause": "One PASS does not verify another writer step",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Verdicts are keyed by (scope, step): the second writer stays blocking until it gets its own PASS.",
+      "cases": 3,
+      "observed": {
+        "verdict PASS on writer api only": "judge_pass_steps=['api:verdict']; api step gate verdict_ok=true; ui step gate ok=false, verdict_ok=false (delta without evidence or verdict)",
+        "hive_scope(close)": "ok=false, error_code=verification_gate, blocking_steps names step ui",
+        "second PASS on ui": "scope_qa_gate ok=true; close ok=true, verified=true"
+      },
+      "residual": "None observed. A converged review is still credited per scope (review_ok is computed with include_descendants=false for each scope), which matches the per-step design."
+    },
+    {
+      "question_id": "GOV-04 / review P1-2",
+      "clause": "max_spawn_depth=4 allows depth 4 and refuses depth 5; hive_spawn and hive_scope agree; no role-count cap; helpers are leaves",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "The cap is inclusive at 4 and enforced on both the scope and the agent tree; a depth-4 member cannot spawn, and fan-out is not role-count limited.",
+      "cases": 7,
+      "observed": {
+        "bus.scope_open chain": "depths [1,2,3,4] created; depth 5 -> ValueError 'scope depth 5 exceeds max_spawn_depth=4'",
+        "hive_scope(action=open) chain": "same verdict through the tool: depths [1,2,3,4], depth 5 -> ok=false, error 'scope depth 5 exceeds max_spawn_depth=4'",
+        "hive_spawn from a depth-4 coordinator": "ok=false, error_code=depth_limit, error 'spawn depth 5 exceeds max_spawn_depth=4; depth-4 helpers are leaves and cannot spawn further teammates.'; 0 steps created",
+        "hive_spawn from a depth-3 coordinator": "child at depth 4 allowed (ok=true)",
+        "role fan-out": "14 distinct roles spawned from one coordinator with no refusal; a second run spawned 20 sibling coders with none refused",
+        "bus.limits()": "children_max=16, workers_max=15, spawn_depth=4, tree_cap=0, member_cap=0, source=config"
+      },
+      "residual": "Informational: limits() advertises children_max=16 but 20 siblings were accepted without a fan-out refusal, so the reported per-parent child limit is not enforced on hive_spawn. Not a governance bypass (depth is the enforced axis), but the number is misleading if surfaced in the UI."
+    },
+    {
+      "question_id": "GOV-05 / review P1-3",
+      "clause": "A can_judge role is read-only regardless of read_only=false; hive_spawn refuses it",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Judge separation is now a hard bit: no flag, path list or can_write override unlocks a judge role, and the spawn tool rejects the attempt before creating a step.",
+      "cases": 3,
+      "observed": {
+        "resolve_effective_write_policy(role, allowed_paths=['src/'], read_only=False, can_write=True)": "verifier/auditor/critic/breaker/security all -> can_write=false, read_only=true, write_paths=(), review_paths=['src/']",
+        "hive_spawn(role=verifier, read_only=false, paths=['src/'])": "ok=false, error_code=verifier_write_forbidden, error 'role \\'verifier\\' is a judge and stays read-only; hive_spawn(read_only=false) is not permitted for verifier/auditor/breaker/critic/security roles.'; 0 steps created",
+        "positive control": "hive_spawn(role=verifier) default -> ok=true"
+      },
+      "residual": "Does not cover a judge that was grounded before this commit: existing verifier members keep whatever write policy was written into their roster/work packet. No migration was probed."
+    },
+    {
+      "question_id": "GOV-06 / review F1 + F3",
+      "clause": "Tier-3 approval_resolve without a host receipt is refused (including the root owner_session); host_approval_attest by a different actor succeeds once; rejected/consumed cannot be re-approved; room/status checks; audit role is real",
+      "verdict": "PASS",
+      "severity": "P0",
+      "title": "The agent tool path no longer authorizes Tier-3 by session identity: only a host-recorded receipt for a different actor can resolve a pending row, once.",
+      "cases": 14,
+      "observed": {
+        "approval_resolve with no receipt, session=root owner": "ok=false, error_code=unauthorized ('agent sessions (including the root owner_session, which is this agent's own session) cannot approve'); row stays pending",
+        "approval_resolve with a worker session": "ok=false, error_code=unauthorized (row pending)",
+        "approval_resolve with no session": "ok=false, error_code=unauthorized",
+        "bus.pending_action_resolve without host_attested, actor=filer": "ok=false, error_code=self_approval",
+        "receipt that names the filing session": "recorded, but resolve -> ok=false, error_code=self_approval (row pending)",
+        "host_approval_attest(actor='host-human', role='owner') then approval_resolve": "ok=true, status=approved; second call -> ok=false, error_code=already_resolved",
+        "receipt role='operator', actor='host-op'": "audit_chain row {actor_session:'host-op', role:'operator', event_type:'approval.host_resolve'}",
+        "receipt decision=rejected, resolve status=approved": "ok=false, error_code=approval_receipt_mismatch; matching rejected call applies; later flip -> already_resolved",
+        "rejected then approve (bus)": "already_resolved; row stays rejected",
+        "approved then consumed by approval_has_valid": "row=consumed; second consume=false; approval_resolve -> already_resolved",
+        "cross-room row": "tool ok=false error_code=scope_mismatch (with and without a receipt); bus resolve with scope_id=root -> scope_mismatch",
+        "tool surface": "9 hive_* tools; host_approval_attest exists only as a bus function, not an agent-callable tool"
+      },
+      "residual": "The audit 'role' is copied verbatim from the receipt payload supplied by the host channel, so a truthful label depends on the dashboard/CLI caller. The agent cannot mint a receipt (no tool), and a receipt that names the filer is refused, so this is a labelling dependency, not an authorization gap. A stale approved receipt left in runtime_kv cannot resurrect a consumed row (already_resolved)."
+    }
+  ],
+  "residual_risks": [
+    "R1 (defense-in-depth): bus.scope_close is not judge-gated and reports verified=true for a done writer that only produced its own exit=0 evidence; the agent-facing hive_scope close refuses the same state. Move the scope_verification_summary gate into the bus close, or make verified=false when has_writer_steps and no judge pass.",
+    "R2 (reporting): the agent-facing close payload never includes skipped_writers, and forced closes do not echo closed_by; the bus payload and the refusal payload do name the step.",
+    "R3 (reporting): hive_task(action=skip) replies status='skipped' for an already-done step that step_skip left untouched; surface the already/done state instead.",
+    "R4 (informational): limits() advertises children_max=16 but 20 sibling hive_spawn calls were accepted; the advertised fan-out ceiling is not enforced.",
+    "R5 (labelling): audit role for a host-attested approval is whatever the receipt's role field says; the host channel must set it honestly."
+  ],
+  "summary": "Six governance clauses re-verified independently at 35620dd with 43 temp-DB cases and no repo DB, installs or live model calls. All six hold at the agent-facing surface: verifier self-PASS is non-verifying (self_verdict/verifies=false, has_judge_pass=false, close refused) and an independent PASS is still required per writer step; a skipped writer with a delta blocks non-forced close, force close returns verified=false, and skipped_writers is named in the bus payload; one PASS verifies exactly one writer step; max_spawn_depth=4 is inclusive at depth 4, refuses depth 5 on both hive_scope and hive_spawn, makes the depth-4 node a leaf, and does not cap role fan-out; can_judge roles are read-only against read_only=false/can_write=true/paths and hive_spawn refuses them before creating a step; Tier-3 approval is refused without a host receipt even for the root owner_session, a different-actor host attestation succeeds exactly once, rejected and consumed rows are terminal, room and status checks are enforced on both the tool and bus paths, and the audit row carries the real actor and role. Residuals are defense-in-depth and reporting only: the internal bus close is not judge-gated, the agent-facing close payload omits skipped_writers and closed_by, hive_task(skip) mislabels a no-op on a done step, and the advertised children_max is unenforced."
+}

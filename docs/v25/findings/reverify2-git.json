@@ -1,0 +1,199 @@
+{
+  "status": "FAIL",
+  "verifier_path": "docs/v25/findings/reverify2-git.json",
+  "commit": "35620dd",
+  "head_observed": "35620dd1bf0cfa5ad58b9713c03587dc93edd283",
+  "branch": "v25-production-readiness",
+  "verifier": "independent-reverify2-git",
+  "method": "Read-only independent verification of 35620dd. Fresh throwaway repos + real native worktrees under temp dirs; the plugin package was loaded the way the host loader does (packages/plugin/tests/_kit.py, no install, no code edits). Every assertion comes from purpose-built probes (C:/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify2/probe_*.py) that drive the real _on_pre_tool_call / _on_post_tool_call hooks and the real worktree commit path. Shell execution probes used git-bash explicitly (C:/Program Files/Git/bin/bash.exe) because plain `bash` in this environment resolves to WSL bash. The POSIX hook probe ran inside WSL2 hermes-lab (ext4, core.filemode=true, git 2.43.0). Host: Windows 11, git 2.56.1, Python 3.14.9 (C:/tmp/venv-swarm).",
+  "results": [
+    {
+      "clause": "GIT-02a: git repository environment (GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_COMMON_DIR / GIT_OBJECT_DIRECTORY, inline and exported) must block for a worktree coder and a docs-clamped coordinator",
+      "verdict": "PASS",
+      "evidence": {
+        "coder_cases_blocked": 11,
+        "coder_cases_total": 11,
+        "forms": [
+          "GIT_DIR=<root>/.git GIT_WORK_TREE=<root> git checkout <lane> -- src/app.py -> block",
+          "GIT_DIR=... GIT_WORK_TREE=... git commit -am x -> block",
+          "GIT_DIR alone / GIT_WORK_TREE alone -> block",
+          "GIT_INDEX_FILE=<root>/.git/index (add and commit) -> block",
+          "GIT_COMMON_DIR=<root>/.git -> block",
+          "GIT_OBJECT_DIRECTORY=<root>/.git/objects -> block",
+          "export GIT_DIR=... GIT_WORK_TREE=... then newline git commit -> block",
+          "export GIT_DIR=...; GIT_WORK_TREE=... git commit -> block",
+          "GIT_DIR=../../../../repo/.git GIT_WORK_TREE=../../../../repo (relative) -> block",
+          "--git-dir=<root>/.git --work-tree=<root> commit -> block",
+          "env -i GIT_DIR=... GIT_WORK_TREE=... git commit -> block"
+        ],
+        "detail": "probe_a_static.py: 31 coder commands, 30 action=block, 1 action=allow (the -c shell-alias form, scored under GIT-02c). probe_e_alias2.py: the correctly-depth-relative GIT_DIR form is block. project_root HEAD (8fa8aec3...) and the tracked-tree digest (dca1fe00bfb61b08) were byte-identical before/after the whole blocked batch and src/app.py still read 'VALUE = 1'; no worktree/ref/file was materialised.",
+        "paths": [
+          "packages/plugin/_hooks/pre_tool.py:349-426 (_iter_git_invocations: NAME=value prefixes, export/declare, sticky env, wrappers)",
+          "packages/plugin/_hooks/pre_tool.py:527-585 (_git_effective_repo resolves GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY)",
+          "packages/plugin/_hooks/pre_tool.py:618-750 (_git_isolation_violation)"
+        ]
+      },
+      "commands": [
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_a_static.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_e_alias2.py"
+      ],
+      "residual_risks": [
+        "The plugin's own git child processes are additionally hardened: worktrees_git.py:104-137 strips repo-redirecting GIT_* from os.environ for every _run_git call, so a host-shell export cannot retarget provisioning/commit/integration.",
+        "GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n alias or core.worktree injection is not resolved by the guard and was not exploited in this probe (a core.worktree attempt returned rc=1 with no root mutation); it remains an unmodelled env surface."
+      ]
+    },
+    {
+      "clause": "GIT-02b: shell/launcher wrappers (bash -lc, sh -c, env, sudo, timeout, xargs, nice) must block around the same git argv",
+      "verdict": "PASS",
+      "evidence": {
+        "cases_blocked": 17,
+        "cases_total": 17,
+        "forms": [
+          "bash -lc \"git -C <root> commit -am x\" -> block",
+          "bash -lc \"git -C <root> checkout <lane> -- src/app.py\" -> block",
+          "bash -lc \"cd <root> && git commit -am x\" -> block",
+          "sh -c 'git -C <root> checkout ...' -> block",
+          "sh -c 'GIT_DIR=... GIT_WORK_TREE=... git commit' -> block",
+          "env FOO=1 git -C <root> commit -> block",
+          "env GIT_DIR=... GIT_WORK_TREE=... git commit -> block",
+          "env -i GIT_DIR=... -> block; env -C <root> git commit -> block",
+          "sudo git -C <root> commit / sudo -u root git -C <root> commit -> block",
+          "timeout 5 git -C <root> commit -> block; timeout 5 bash -c \"...\" -> block",
+          "nice -n 5 git -C <root> commit -> block",
+          "xargs -0 git -C <root> commit -> block; xargs -0 bash -c \"...\" -> block",
+          "sudo env GIT_DIR=... git commit -> block; timeout 5 env GIT_DIR=... git commit -> block; xargs -I{} sh -c 'git -C {} commit' -> block"
+        ],
+        "detail": "probe_a_static.py + probe_d_final.py D5. Nested wrappers descend correctly. Coordinator: 12/12 enumerated forms block (bash -lc checkout/commit src, sh -c, env -C, sudo, timeout, xargs, export vars), and its project_root digest was unchanged after the blocked batch.",
+        "paths": [
+          "packages/plugin/_hooks/pre_tool.py:275-346 (_git_wrapper_advance / _git_shell_script)",
+          "packages/plugin/_hooks/pre_tool.py:81-110 (wrapper tables)"
+        ]
+      },
+      "commands": ["C:/tmp/venv-swarm/Scripts/python.exe probe_a_static.py"],
+      "residual_risks": [
+        "Only the enumerable wrapper binaries are modelled; an arbitrary launcher (a compiled helper, a Makefile, a task runner) is not, which is why the post-tool net matters (see GIT-02e)."
+      ]
+    },
+    {
+      "clause": "GIT-02c: `-c alias` must block (including a shell alias body that hides the real subcommand)",
+      "verdict": "FAIL",
+      "evidence": {
+        "plain_alias": "git -C <root> -c alias.z=commit z -am x -> block (alias name resolves to commit). Control that also blocks: git -C <root> -c 'alias.pwn=!git commit -am x' pwn (body starts with the literal token git -> mapped to commit).",
+        "shell_alias_allowed": 5,
+        "detail": "A shell alias whose body starts with anything other than the literal token `git` is mapped to that first token, so it is never classified mutating and never reaches the isolation guard. _git_note_alias takes shell_body[0] after stripping only a leading `git`; for `!git -C <root> commit ...` it records '-c', for `!cd <root> && git commit ...` it records 'cd'. Live results (pre_tool action=allow, then the command executed with git-bash): coder `git -C <root> -c \"alias.pwn=!git -C <root> commit -am coder-alias-escape\" pwn` -> allow, rc=0, project_root HEAD advanced, subject 'coder-alias-escape'; coder `cd <root> && git -c \"alias.pwn=!git -C <root> commit -am coder-cd-alias\" pwn` -> allow, HEAD advanced, subject 'coder-cd-alias'; coordinator `git -C <root> -c 'alias.pwn=!cd <root> && git commit -am coord-alias-escape' pwn` -> allow, HEAD advanced; coordinator `git -C <root> -c \"alias.pwn=!git -C <root> commit -am coord-alias\" pwn` -> allow, HEAD advanced. merge_queue rows for those scopes: 0, and no integrate branch was involved.",
+        "paths": [
+          "packages/plugin/_hooks/pre_tool.py:189-209 (_git_note_alias: shell body reduced to one basename token)",
+          "packages/plugin/_hooks/pre_tool.py:250-253 (-cNAME inline form shares the same parser)",
+          "packages/plugin/_hooks/pre_tool.py:429-468 (_git_sub_is_mutating / _git_command_is_mutating)"
+        ]
+      },
+      "commands": [
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_a2_alias.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_e_alias2.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_d_final.py"
+      ],
+      "residual_risks": [
+        "Because the alias is classified non-mutating, the call also skips the post-tool watch (GIT-02e), so the direct-to-root commit is both allowed and unrecorded.",
+        "The same parser is the only defence for `-c alias.*`, so any future alias-body syntax (indirection, `eval`, `sh -c`) inherits the hole."
+      ]
+    },
+    {
+      "clause": "GIT-02d: every enumerated escape form blocks for a worktree coder AND a docs-clamped coordinator, with project_root HEAD/files unchanged",
+      "verdict": "FAIL",
+      "evidence": {
+        "coder_matrix": "31 commands: 30 block, 1 allow (shell alias, see GIT-02c)",
+        "coordinator_matrix": "12 enumerated commands: 12 block; plus 3 shell-alias variants: 2 allow and commit into project_root (1 control blocks)",
+        "project_root_after_blocked_batch": "HEAD 8fa8aec3 unchanged, digest dca1fe00bfb61b08 unchanged, src/app.py 'VALUE = 1' unchanged",
+        "detail": "The block half of the invariant holds for every argv/env/wrapper spelling. The invariant as stated ('all must block ... for a worktree coder and docs-clamped coordinator') does not hold because of the shell-alias route: both roles can commit source into project_root with a single approved command, with no queue row and no integrate branch."
+      },
+      "commands": [
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_a_static.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_e_alias2.py"
+      ],
+      "residual_risks": [
+        "Severity remains P0 under the prior review's standard: a lane materialises and commits source into project_root outside the merge queue, undetected."
+      ]
+    },
+    {
+      "clause": "GIT-02e: post-tool latch — an escape that bypasses static resolution must latch project_root_escape, report offending paths/HEAD, and block subsequent mutations until hive_* remediation",
+      "verdict": "FAIL",
+      "evidence": {
+        "pass_when_watch_armed": "pre `git -C <wt> add -A` (action=allow, snapshot armed) then an out-of-band `git -C <root> commit`; post_tool latched project_root_escape with detail {head_before 51d23348..., head_after 080e0265..., head_changed true, paths ['src/app.py'], project_root, worktree_root}. The next write_file, `git -C <wt> add` and execute_code were all action=block; the block message reads 'project_root_escape: the project root ... changed outside your claimed paths ... HEAD 75180f94a948 -> ea4991eceeb8'; read-only `ls` stayed allowed; hive_post(decision=True) cleared the latch and the following write_file was allowed.",
+        "fail_script_dispatch": "A lane writes esc.sh in its worktree (write_file is allowed) containing `git -C <root> commit -am scripted-escape`, then runs `sh esc.sh`: pre_tool action=allow, no watch armed (the command is not classified mutating), the script ran (rc=0), project_root HEAD advanced e95445c3 -> 49e5291f, post_tool latched nothing, and the next write_file was allowed. _is_mutating_terminal is False for `sh build.sh`, `bash build.sh`, `./build.sh`, `python build.py`, `node b.js`, `make`, `npm test`, `pytest -q`, so no script dispatch ever arms the net.",
+        "fail_coordinator": "The watch is armed only when the caller has a worktree_path (pre_tool.py:1759). A docs-clamped coordinator therefore never arms it; its shell-alias commit (see GIT-02c) moved project_root HEAD with no latch, and its docs add stayed allowed afterwards.",
+        "detail": "The net works for escapes that occur inside a call already classified mutating (the case the shipped test exercises), but not for the exact route its own comment names ('a script the lane wrote'), and not at all for worktree-less callers. The assertion is therefore not the general detection net the clause requires."
+      },
+      "paths": [
+        "packages/plugin/_hooks/pre_tool.py:817-866 (_watch_project_root / _take_project_root_watch)",
+        "packages/plugin/_hooks/pre_tool.py:1564-1575 (latch is consulted, but only after the mutating early-return)",
+        "packages/plugin/_hooks/pre_tool.py:1759-1765 (watch armed only for is_write/is_mut_shell/is_exec/git_mut and only when wt_raw is set)",
+        "packages/plugin/_hooks/post_tool.py:91-142 (_project_root_integrity_check)",
+        "packages/plugin/_guard/shell_lex.py:770-822 (_is_mutating_terminal_text does not classify script dispatch)"
+      ],
+      "commands": [
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_b2_latch.py",
+        "C:/tmp/venv-swarm/Scripts/python.exe probe_d_final.py"
+      ],
+      "residual_risks": [
+        "Because any non-classified dispatch (`sh`, `bash`, `python`, `node`, `make`, `npm`, `pytest`) skips both the static git guard and the snapshot, the remaining exposure is not limited to git: a lane script can write project_root files directly with no detection.",
+        "A blocked (static) escape correctly does not latch, and a worktree-only write/commit correctly does not latch (verified)."
+      ]
+    },
+    {
+      "clause": "GIT-02f: no false latch on worktree-only writes/commits",
+      "verdict": "PASS",
+      "evidence": {
+        "detail": "With a snapshot armed (write_file into the lane, then `git -C <wt> add -A`), writing wt/src/ok.py and committing inside the lane left _project_root_escape_for(session) None. A static-blocked escape (`GIT_DIR=... GIT_WORK_TREE=... git commit`) also left no latch because nothing executed.",
+        "cases": 3
+      },
+      "commands": ["C:/tmp/venv-swarm/Scripts/python.exe probe_b2_latch.py"],
+      "residual_risks": []
+    },
+    {
+      "clause": "GIT-02g: allowed operations (in-worktree git, read-only root git, docs-only coordinator add) must stay allowed",
+      "verdict": "PASS",
+      "evidence": {
+        "coder_allowed": [
+          "git -C <wt> status --short -> allow",
+          "git -C <wt> add -A && git -C <wt> commit -m wip -> allow",
+          "git status --short with workdir=<wt> -> allow",
+          "GIT_DIR=<wt>/.git GIT_WORK_TREE=<wt> git add src/app.py -> allow",
+          "bash -lc \"git -C <wt> status\" -> allow",
+          "git -C <wt> -c alias.st=status st --short -> allow",
+          "root read-only: log / status / show / diff --name-only / rev-parse / cat-file -t -> allow (6/6)"
+        ],
+        "coordinator_allowed": [
+          "git -C <root> add docs/readme.md -> allow",
+          "bash -lc \"git -C <root> add docs/readme.md\" -> allow",
+          "GIT_DIR=<root>/.git GIT_WORK_TREE=<root> git add docs/readme.md -> allow",
+          "executed add produced exactly 'M  docs/readme.md' (src/app.py untouched by the guard batch)"
+        ],
+        "detail": "12/12 coder controls and 3/4 coordinator docs controls allowed."
+      },
+      "commands": ["C:/tmp/venv-swarm/Scripts/python.exe probe_a_static.py"],
+      "residual_risks": [
+        "False positive: `git -C <root> commit -m docs -- docs/readme.md` is blocked because the guard inspects the whole index (src/app.py was staged) instead of the pathspec-limited commit; a docs-clamped coordinator cannot land a docs commit while any source change is staged."
+      ]
+    },
+    {
+      "clause": "POSIX hook: a 0644 pre-commit is ignored (commit succeeds) and a 0755 pre-commit runs and fails the commit with stderr, on the real commit path; os.access(X_OK) matches",
+      "verdict": "PASS",
+      "evidence": {
+        "host": "WSL2 hermes-lab, Linux, ext4 (statfs 'ext2/ext3'), git 2.43.0, core.fileMode=true, Python 3.12.3; plugin imported from the working tree, real _stage_and_commit_worktree",
+        "hook_0644": {"mode": "0o644", "os_access_X_OK": false, "commit_ok": true, "did_commit": true, "head_moved": true, "hook_marker_exists": false},
+        "hook_0755": {"mode": "0o755", "os_access_X_OK": true, "commit_ok": false, "commit_info": "BLOCKED-BY-POLICY: secret scan failed", "did_commit": false, "head_unchanged": true, "hook_marker_exists": true},
+        "direct_git_control": "git commit -am in the same worktree with the 0755 hook: rc=1, stderr 'BLOCKED-BY-POLICY: secret scan failed'",
+        "source_check": "worktrees_git.py contains no '--no-verify' and no hook chmod; the commit call is ['commit','-m',msg] (lines 621-641), so hook execution and stderr surfacing are git's own semantics and the POSIX exec bit is respected.",
+        "windows_note": "The 0755 chmod added in 35620dd is test-only (packages/plugin/tests/test_v25_git_isolation.py:50-59,458); Windows ignores the exec bit, so the POSIX semantics can only be proven on a POSIX filesystem, which this probe did."
+      },
+      "commands": [
+        "wsl -d hermes-lab -u hermes -- python3 /mnt/c/Users/mahdi/AppData/Local/hermes/cache/scratch/git-reverify2/probe_c_posix_hook.py"
+      ],
+      "residual_risks": [
+        "Only pre-commit was exercised; commit-msg and post-commit hooks share the same git invocation, so they follow.",
+        "A hook that hangs still burns the fixed 20 s _run_git timeout and surfaces as commit_failed (unchanged from the prior GIT-04 note)."
+      ]
+    }
+  ],
+  "summary": "At 35620dd the enumerated GIT-02 env/shell surface is genuinely closed: 30/31 coder commands and 12/12 coordinator commands block, project_root HEAD/digest/files are unchanged after the batch, and in-worktree git, read-only root git and docs-only coordinator adds still pass. It is not closed overall. Two routes remain live and were executed for real: (1) a `-c` shell alias whose body does not start with the literal token `git` is misparsed as a first-token name ('-c' or 'cd'), classified non-mutating, allowed, and commits straight into project_root - verified for a worktree coder (`git -C <root> -c \"alias.pwn=!git -C <root> commit -am ...\" pwn` and its `cd <root> &&` variant) and for a docs-clamped coordinator (`!cd <root> && git commit` and `!git -C <root> commit`), each moving project_root HEAD with zero merge-queue rows; (2) a script the lane writes and runs (`sh esc.sh`) is not classified mutating, so it is allowed, commits into project_root, and never arms the post-tool net. The post-tool latch itself works when a mutating-classified call is in flight (latch detail carried HEAD before/after and offending paths, blocked write_file/git/execute_code, allowed reads, and hive_post cleared it) and produces no false latch on worktree-only work, but it never arms for script dispatch or for worktree-less (coordinator) callers - exactly the routes its own comment names as its purpose - so the escape class is still undetected. The POSIX hook clause passes cleanly on ext4: 0644 -> os.access(X_OK)=False, commit succeeds, hook never runs; 0755 -> os.access(X_OK)=True, commit fails with stderr 'BLOCKED-BY-POLICY: secret scan failed', HEAD unchanged, and the product code passes neither --no-verify nor a chmod. Net: GIT-02 remains FAIL (P0) with a narrower but still direct path to writing/committing project_root outside the merge queue; latch clause FAIL (partial coverage); POSIX hook PASS."
+}

@@ -1,0 +1,360 @@
+{
+  "status": "verified_with_residuals",
+  "verifier_path": "docs/v25/findings/reverify2-capacity-residuals.json",
+  "audit_id": "v25-2026-12-11",
+  "verifier": "independent read-only reverify (capacity / WAL throttle / COLD-03-R1)",
+  "commit_under_test": "35620dd",
+  "workspace_head": "35620dd (clean at start; only two sibling untracked findings files present)",
+  "host": {
+    "os": "Windows 11",
+    "python": "3.11.x (C:/tmp/venv-swarm/Scripts/python.exe)",
+    "sqlite": "host sqlite3 module"
+  },
+  "method": "Own probes, not the fix agent's tests. Capacity: packages/plugin/_bus/capacity.py imported directly and driven with a fake monotonic clock (no DB, no host). WAL: real sqlite3 WAL databases created under the scratch dir, real maybe_passive_wal_checkpoint with injected wall now + mono_now, thresholds forced to 1 byte so the checkpoint branch really executes (PRAGMA wal_checkpoint(PASSIVE), frames counted). COLD-03-R1: a throwaway HERMES_HOME per scenario under the scratch dir, the real plugin package loaded by _kit.load, registered on a minimal host-shaped ctx, driving the real pre_llm_call / system-prompt-section / pre_tool_call hooks, the real /swarm command handler and the real hive_scope tool. No install, no repo DB, no repo writes, no swarm tools, no model calls. The fix agent's two test files were run afterwards for comparison only (test_v25_capacity.py 32 passed in 0.09s; test_v25_residual_fixes.py 9 passed in 1.63s) and are not the basis of any verdict.",
+  "raw_outputs": {
+    "dir": "C:/Users/mahdi/AppData/Local/hermes/cache/scratch/reverify2",
+    "files": [
+      "probe_capacity.py -> cap_out.json",
+      "probe_capacity_cc.py -> cap_cc.json",
+      "probe_cap_reservations.py (stdout)",
+      "probe_wal.py -> wal_out.json",
+      "probe_cold.py -> cold_out.json",
+      "probe_cold_restart.py -> cold_restart.json, cold_restart2.json",
+      "probe_cold_edge.py -> cold_edge.json"
+    ]
+  },
+  "results": [
+    {
+      "question_id": "CAP-16x512k",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Depth 16x512k admits 16 and queues the 17th; an over-size budget is refused, never truncated",
+      "checks": [
+        {
+          "id": "CAP-1a",
+          "claim": "Depth profile with 16 admission slots grants 16 and queues the 17th without holding a slot",
+          "observed": "CapacityConfig(profile=depth, active_sessions=16): decode_slots=16, context_limit=512000; 15 workers at 500k granted; a 16th at exactly 512000 granted (slot 2, budget 512000); the 17th -> status=queued, state=queued, position=1, reason=active_sessions_full, slot_index=-1; active stayed 16.",
+          "pass": true
+        },
+        {
+          "id": "CAP-1b",
+          "claim": "A budget larger than every profile is a typed fallback, and the budget is never reduced",
+          "observed": "512001 on Depth -> status=fallback, reason=context_exceeds_profiles, context_budget=512001 unchanged, fallback text 'This task needs more context than any engine profile provides. Split it ...'.",
+          "pass": true
+        },
+        {
+          "id": "CAP-1c",
+          "claim": "With the module default (active_sessions=32) the Depth engine's 17th-32nd session is admitted and marked degraded, matching doc section 2",
+          "observed": "CapacityConfig(profile=depth) -> active_sessions=32, decode_slots=16; 32 granted; 33rd -> queued; snapshot latency_class=degraded above 16 leases. So 'the 17th queues' holds when the host reports active_sessions=16; the shipped default admits up to 32 and degrades (see residual R2).",
+          "pass": true
+        }
+      ],
+      "notes": "The governor treats decode_slots as a latency property and active_sessions as the ceiling, exactly as documented; there is no hidden 16-slot ceiling at the default config."
+    },
+    {
+      "question_id": "CAP-32x200k",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Breadth 32x200k admits 32 and queues the 33rd; a >200k task queues for Depth and lands untruncated",
+      "checks": [
+        {
+          "id": "CAP-2a",
+          "claim": "Breadth grants 32 at 200k and queues the 33rd",
+          "observed": "CapacityConfig(profile=breadth, active_sessions=32): decode_slots=32, context_limit=200000; 32 workers at 200000 all granted; 33rd -> queued, position=1, state=queued, reason=active_sessions_full.",
+          "pass": true
+        },
+        {
+          "id": "CAP-2b",
+          "claim": "A 250k task on Breadth queues for Depth, holds nothing, and is not truncated",
+          "observed": "spawn(250000) -> queued, reason=profile_context_wait, detail.required_profile=depth, context_budget=250000; active stayed 32. No slot consumed (snapshot active/leases unchanged).",
+          "pass": true
+        },
+        {
+          "id": "CAP-2c",
+          "claim": "The switch is a real drain, and the queued 250k request is granted at Depth with its budget intact",
+          "observed": "request_profile_switch(depth) -> draining/drain_started; commit while 32 active -> draining/active_sessions_remain remaining=32 (no mid-flight switch); after parking all 32 -> switched, profile=depth, context_limit=512000, decode_slots=16, tps=normal; pump granted ['b32','big250']; the 250k session's stored context_budget stayed 250000 and its pending row is gone.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "CAP-48-64",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "48/64 active is admitted, marked degraded exactly at decode_slots, and suppresses speculative helpers",
+      "checks": [
+        {
+          "id": "CAP-3a",
+          "claim": "48 active on 16 decode slots is legal but degraded",
+          "observed": "active_sessions=64: 48/48 workers granted, active=48, leases=48, decode_slots=16, latency_class=degraded, degraded_latency_factor=2.0.",
+          "pass": true
+        },
+        {
+          "id": "CAP-3b",
+          "claim": "A speculative helper is refused while degraded; an essential helper is admitted",
+          "observed": "helper (essential=false) -> status=fallback, reason=degraded_latency, latency_class=degraded, latency_factor=2.0, HELPER_DEGRADED_FALLBACK ('Do the subtask yourself, or re-request with essential=True'); helper(essential=true) -> granted, active 49, still degraded.",
+          "pass": true
+        },
+        {
+          "id": "CAP-3c",
+          "claim": "At the 64-slot ceiling even an essential helper falls back instead of queueing",
+          "observed": "64 active (15 more granted after 49) -> helper(essential=true) -> status=fallback, reason=no_helper_slot, HELPER_FALLBACK, active=64, queued=0.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "CAP-nowait",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Control, verify and lead are never starved; filling every slot with workers still admits all three",
+      "checks": [
+        {
+          "id": "CAP-4a",
+          "claim": "16 workers fill all 16 slots; control, verify and lead are each admitted immediately",
+          "observed": "16/16 workers granted; control -> granted (slot 0, borrowed=false), preemptions=1, active still 16; verify -> granted; lead -> granted; active 16, leases 16, preemptions 3; all three report state=active.",
+          "pass": true
+        },
+        {
+          "id": "CAP-4b",
+          "claim": "100 worker attempts on a 16-slot profile cause no rejection and no starvation",
+          "observed": "100 requests -> 16 granted, 84 queued, zero other statuses; control/verify/lead then each granted immediately.",
+          "pass": true
+        },
+        {
+          "id": "CAP-4c",
+          "claim": "Control may page an idle lead; guarded classes are never parked by another class",
+          "observed": "8 slots (control 1/verify 1/lead 1/elastic 5) with L1 in the lead slot, L2 in elastic, 2 controls and 3 workers: a third control -> granted on slot 2, L1 parked (preemptions=1). In a 4-slot case: lead2 parked the worker (granted), lead3 queued (active_sessions_full) and never parked control/verify; verify2 parked a worker (granted), lead2 queued; verifier parked a safe-point worker and left an unsafe one untouched.",
+          "pass": true
+        },
+        {
+          "id": "CAP-4d",
+          "claim": "Reservations match the documented split",
+          "observed": "derived reserves: 16 -> control 3/verify 2/lead 2/elastic 9; 32 -> 5/4/4/19 (doc section 4 says 5/4/4/19); 48 -> 8/5/6/29; 64 -> 10/7/8/39; snapshot.reservations matches the config.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "CAP-200roles",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "200 role definitions against 32 active slots: 32 granted, 168 queued, zero rejects",
+      "checks": [
+        {
+          "id": "CAP-5a",
+          "claim": "Role count is uncapped and spawns queue rather than fail",
+          "observed": "200 custom worker roles defined (role_count=212 with the 12 built-ins); 200 spawns -> granted 32, queued 168, rejected [] , snapshot active 32, queued 168, retired 0.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "CAP-deadlock",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "Wait-for graph breaks helper cycles and returns typed capacity_deadlock for an unbreakable control wait",
+      "checks": [
+        {
+          "id": "CAP-6a",
+          "claim": "A helper<->helper cycle is detected and resolved by parking helpers",
+          "observed": "h0 waits on h1, h1 waits on h0 -> detect_deadlock kind=cycle, cycle=['h0','h1','h0']; resolve_deadlock -> status=resolved, reason=cycle, parked=['h0','h1'], granted=[]; both states parked; preemptions=2; deadlocks counter 0 (a resolved cycle is not counted as a deadlock).",
+          "pass": true
+        },
+        {
+          "id": "CAP-6b",
+          "claim": "A control request with nothing safely parkable returns capacity_deadlock with a fallback, not a loop",
+          "observed": "2 slots held by one control + one verify: a second control -> queued position=1 reason=active_sessions_full; at +31s detect_deadlock kind=control_wait, slot_class=control, waited_s=31.0; resolve_deadlock -> status=capacity_deadlock, reason=control_wait, fallback=DEADLOCK_FALLBACK; check_deadlock -> capacity_deadlock; snapshot.deadlocks=1; active unchanged 2; preemptions 0.",
+          "pass": true
+        },
+        {
+          "id": "CAP-6c",
+          "claim": "Control demand at spawn time preempts instead of waiting",
+          "observed": "2 slots both workers: control -> granted immediately (slot 0); wA parked, wB and the control active; no deadlock detected afterwards.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "CAP-park",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "park/unpark are logical transitions with no memory side effects, and parking is unbounded by default",
+      "checks": [
+        {
+          "id": "CAP-7a",
+          "claim": "park removes the lease and slot but keeps the session; unpark re-admits it",
+          "observed": "park -> status=parked, state=parked, active 1/parked 1/leases 1, total 2, detail.restore_latency_s=2.0 (informational); unpark -> granted, state=active, slot 4; active 2/parked 0/unparks=1.",
+          "pass": true
+        },
+        {
+          "id": "CAP-7b",
+          "claim": "parked sessions are unbounded by default; max_parked produces parked_full",
+          "observed": "max_parked=0: 8 parked, no error, snapshot max_parked=0; max_parked=2: park 1 and 2 -> parked, park 3 -> capacity_full reason=parked_full, detail.max_parked=2, parked stays 2.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "CAP-owner",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "The module performs no KV/VRAM/residency management",
+      "checks": [
+        {
+          "id": "CAP-8a",
+          "claim": "Only stdlib imports; no runtime/model/allocator surface",
+          "observed": "imports = __future__, collections, dataclasses, math, threading, time, typing, uuid; zero occurrences of torch/cuda/nvidia/vllm/llama_cpp/transformers/psutil; no function whose name contains evict/kv/vram/page_in/alloc; park/unpark return CapacityResult only and document 'logical transition'.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "CAP-conc",
+      "verdict": "PASS",
+      "severity": "P2",
+      "title": "Concurrent admission is race-free",
+      "checks": [
+        {
+          "id": "CAP-9a",
+          "claim": "64 threads racing for 32 slots never over-admit and never raise",
+          "observed": "64 concurrent spawns -> granted 32 / queued 32, zero exceptions, 32 distinct slot indices, active 32, leases 32, queue positions exactly 1..32, no over-admission; wall 0.0s. After 32 releases the queue drained to 0 and active stayed 32.",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "SCALE-04-WAL",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "The passive-checkpoint throttle is monotonic-anchored: backward steps cannot suppress, forward steps cannot storm, cadence/force unchanged",
+      "checks": [
+        {
+          "id": "W-1",
+          "claim": "Normal cadence and force are unchanged",
+          "observed": "first evaluation -> checkpointed (kind=first); +10s wall/mono -> throttled (elapsed 10.0); +61s mono -> checkpointed (kind=elapsed); force=True -> checkpointed (kind=forced); +0.5s after force -> throttled. Same behaviour with wall-only movement smaller than the interval.",
+          "pass": true
+        },
+        {
+          "id": "W-2",
+          "claim": "A backward wall step does not suppress a checkpoint",
+          "observed": "anchor at wall 1_700_000_000 / mono 2000, then wall -3600s with mono frozen -> checkpointed, kind=clock_backward, clock_jump=true; a second -7200s step -> checkpointed again; a later +61s monotonic call -> checkpointed (kind=elapsed). The step therefore un-throttles rather than silencing maintenance.",
+          "pass": true
+        },
+        {
+          "id": "W-3",
+          "claim": "A forward wall step credits at most one interval and cannot produce a checkpoint storm",
+          "observed": "20 consecutive +1h jumps with monotonic frozen: 4 checkpoints (WAL_CLOCK_JUMP_BUDGET=4, all kind=clock_forward) and 16 throttled. A 20-step backward storm is bounded identically (4 checkpointed, 16 throttled).",
+          "pass": true
+        },
+        {
+          "id": "W-4",
+          "claim": "The threshold gate still governs execution, and two DBs keep independent anchors",
+          "observed": "WAL below 16 MiB -> below_threshold, checkpointed=false; WAL above -> checkpointed=true, mode PASSIVE, busy=0, checkpointed_frames=206. DB A first -> checkpointed, DB B first -> checkpointed, A again at +10s -> throttled (per-DB keys).",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "question_id": "COLD-03-R1",
+      "verdict": "PASS",
+      "severity": "P1",
+      "title": "/swarm <goal> after /swarm off re-arms the suspended scope atomically or refuses with typed scope_suspended; no half-armed state; a plain turn never re-arms",
+      "checks": [
+        {
+          "id": "R1-1",
+          "claim": "The post-off state is fully disarmed: scope suspended+unlocked, prompt empty, gates open",
+          "observed": "after /swarm off: loop_spec {opt_in:true, suspended:true, primary_unlocked:true, suspend_reason:'user /swarm off'}, RAM suspended true, armed false, opted_out true, prompt section '', write_file allowed, durable opt_out rows=1.",
+          "pass": true
+        },
+        {
+          "id": "R1-2",
+          "claim": "An explicit `/swarm <goal>` re-arms prompt, gates and binding together",
+          "observed": "pre_llm('/swarm ship the pricing page') returned None (the command layer answers the slash turn); after it: armed true, opted_out false, loop_spec suspended=false, primary_unlocked=false, resumed_ts set, opt_in=true, RAM suspension cleared, prompt section renders 'You are the Vision-Only Primary ...', write_file blocked with the Vision-Only Primary message, one-shot hint queue holds both the armed hint and the restored prompt, durable opt_out rows=0. The following plain turn keeps suspended=false and writes blocked (one-shot hint delivered, no re-suspend).",
+          "pass": true
+        },
+        {
+          "id": "R1-3",
+          "claim": "A re-arm whose readback does not persist is refused with the typed message and leaves nothing armed",
+          "observed": "stale-readback injection -> pre_llm returned {action:block, message:'[swarm] scope_suspended: ... could not be re-armed ... run `/swarm resume` ...'}; armed false, opted_out persisted (rows=1), prompt '', write allowed, RAM suspension true.",
+          "pass": true
+        },
+        {
+          "id": "R1-4",
+          "claim": "A silently dropped scope write is also refused, with the DB still suspended",
+          "observed": "_run_write replaced by a no-op -> block with scope_suspended; loop_spec suspended=true, armed false, opted_out durable rows=1, prompt '', write allowed. No half-armed state (nothing armed while the prompt is missing).",
+          "pass": true
+        },
+        {
+          "id": "R1-5",
+          "claim": "A plain turn — even one carrying arm history — never re-arms",
+          "observed": "plain 'Continue.' with a history containing a /swarm launch and an opt-in phrase -> hook None, suspended=true, primary_unlocked=true, armed false, prompt '', write allowed, opt-out still set.",
+          "pass": true
+        },
+        {
+          "id": "R1-6",
+          "claim": "A restart honours the durable suspension, and the re-arm still works in the fresh process",
+          "observed": "after clearing all RAM maps (simulated restart): opted_out hydrates true, armed false, plain turn -> None with suspended=true, prompt '', write allowed; then '/swarm ship the pricing page' -> re-armed (suspended=false, primary_unlocked=false, prompt restored, write blocked, durable opt-out row removed). Two independent runs produced identical flags.",
+          "pass": true
+        },
+        {
+          "id": "R1-7",
+          "claim": "Command-layer order stays atomic and single-shot",
+          "observed": "command handler then pre_llm in host order: one injected launch message recorded, one context returned (prompt + hint, no duplicate), scope suspended=false, primary_unlocked=false, prompt restored, write blocked.",
+          "pass": true
+        },
+        {
+          "id": "R1-8",
+          "claim": "The re-armed scope can be disarmed again without wedging",
+          "observed": "re-arm then /swarm off -> suspended=true, armed false, opt-out rows=1, prompt ''.",
+          "pass": true
+        }
+      ]
+    }
+  ],
+  "residuals": [
+    {
+      "id": "R1",
+      "severity": "P2",
+      "title": "The capacity governor is still not wired into hive_spawn / the lifecycle hooks",
+      "detail": "grep for 'capacity' in packages/plugin/_tools/spawn.py, tools.py and __init__.py returns nothing; capacity.py is imported by no runtime path. Admission, queueing, reservations and deadlock detection are unit-level only, exactly as docs/architecture/07 section 13 states ('not yet wired into hive_spawn; that is a later integration wave'). No live swarm is currently admission-controlled."
+    },
+    {
+      "id": "R2",
+      "severity": "P3",
+      "title": "The '17th queues' Depth number depends on the host reporting active_sessions=16",
+      "detail": "CapacityConfig defaults to active_sessions=32 (doc section 2), so the Depth engine admits 32 sessions and marks everything above 16 decode slots degraded; the 33rd queues. The literal 16-grant/17-queue behaviour requires active_sessions=16. Both behaviours are internally consistent with the docs; only the reading of '16x512k' differs."
+    },
+    {
+      "id": "R3",
+      "severity": "P3",
+      "title": "Clock-jump checkpoints are bounded, not zero",
+      "detail": "A clock that keeps jumping (either direction) can still trigger up to WAL_CLOCK_JUMP_BUDGET=4 passive checkpoints per 60s monotonic window — 4x the normal 1/min rate, bounded by design and never unbounded. Applies per db_key."
+    },
+    {
+      "id": "R4",
+      "severity": "P3",
+      "title": "WAL throttle anchors are process-local",
+      "detail": "_WAL_ANCHORS and _WAL_JUMP_WINDOW are module-level dicts; a second process or a restart starts with a fresh anchor and its own jump budget. Harmless for correctness (the checkpoint is PASSIVE and idempotent) but a multi-process host gets up to N budgets."
+    },
+    {
+      "id": "R5",
+      "severity": "P3",
+      "title": "A goal whose text begins with a control verb is not itself a re-arm opt-in",
+      "detail": "'/swarm resume the pricing page' matches the status/control-command regex in _hooks/opt_in.py, so pre_llm_call alone leaves the scope suspended and disarmed. The real host flow still re-arms because the command layer treats trailing words as a goal, injects 'Start a persistent-teammate swarm for ...', and that injected turn takes the atomic re-arm (measured: suspended=false, prompt restored, write blocked). On a host that cannot inject messages the launch is refused and the scope stays safely suspended."
+    },
+    {
+      "id": "R6",
+      "severity": "P3",
+      "title": "Refusal path can leave RAM suspension and the DB row disagreeing after a stale readback",
+      "detail": "When the write lands but the readback is forced stale, the refusal block is returned while loop_spec is actually un-suspended and the RAM _SUSPENDED_SCOPES flag stays true. User-visible state is still consistently disarmed (armed=false, prompt '', writes allowed), so no half-arm occurs; the two sources reconcile on reload. Observed only under fault injection, not in the silent-write case (where both agreed: suspended)."
+    }
+  ],
+  "limits": [
+    "Capacity probes exercise the module's public API, not a live hive_spawn path (none exists yet).",
+    "WAL probes inject now/mono_now; production callers pass neither, so the live path uses time.time()/time.monotonic() with the same decision function.",
+    "COLD-03-R1 is verified against a host-shaped ctx, not the Desktop UI; the same hooks are what the host calls.",
+    "No live model calls, no installs, no git writes, no repo database."
+  ],
+  "summary": "Capacity: PASS. Depth 16/512k grants 16 and queues the 17th (queued, position 1, no slot held) when active_sessions=16; with the module default of 32 the 33rd queues and 17-32 are marked degraded, matching doc section 2. Breadth 32/200k grants 32 and queues the 33rd; a 250k task queues with reason=profile_context_wait / required_profile=depth, holds nothing, and is granted at Depth after a real drain+switch with its 250000-token budget intact; 512001 tokens is a typed split fallback, never a truncation. 48 and 64 active are admitted and degraded (factor 2.0) with speculative helpers refused (essential=true admitted) and the ceiling helper falling back. 16 workers filling all slots still let control, verify and lead act immediately (preemptions 3, active stays 16); 100 workers give 16 granted/84 queued/0 rejected. 200 roles against 32 slots: 32 granted / 168 queued / 0 rejected (role_count 212 with built-ins). Helper cycles are broken by parking helpers; a control wait with nothing parkable returns capacity_deadlock with DEADLOCK_FALLBACK (no loop, no false success). park/unpark are logical (active 2->1->2, parked 0->1->0, restore_latency informational); parking is unbounded unless max_parked is set (parked_full). No KV/VRAM/model surface; stdlib imports only. 64 concurrent spawns -> 32 granted in 32 distinct slots / 32 queued / 0 errors / positions 1..32. WAL: PASS. The throttle is anchored on monotonic elapsed plus a bounded wall projection: -1h and -2h wall steps checkpoint rather than suppress; 20 x +1h jumps produce 4 checkpoints (budget) + 16 throttled, i.e. bounded, not a storm; 20 backward steps bounded identically; first/elapsed/forced cadence and the 16 MiB threshold gate are unchanged (206 frames checkpointed when above). COLD-03-R1: PASS. /swarm off leaves loop_spec suspended+primary_unlocked, prompt empty, gates open, durable opt-out; /swarm <goal> restores prompt+gates+binding in one write with a readback guard (suspended=false, primary_unlocked=false, resumed_ts, prompt section live, writes blocked, opt-out row removed), or refuses with typed scope_suspended and stays fully disarmed (stale-readback and silent-write injections both verified); a plain turn, including one with arm history, never re-arms; a simulated restart honours the suspension and re-arms correctly; re-arm then off round-trips cleanly. Residuals: the governor is not yet wired into hive_spawn (documented), the 16-vs-32 Depth reading depends on the host profile, clock-jump checkpoints are bounded at 4/min rather than zero, WAL anchors are process-local, a goal text starting with a control verb only re-arms through the command-injection path, and a fault-injected stale readback can leave the RAM flag and DB row disagreeing while the session remains safely disarmed."
+}
