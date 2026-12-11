@@ -234,6 +234,31 @@ def test_uninstall_missing_pyyaml_is_typed_and_changes_nothing(tmp_path):
     assert (home / "config.yaml").read_text(encoding="utf-8") == "plugins:\n  enabled: []\n"
 
 
+def test_install_missing_pyyaml_is_typed_and_changes_nothing(tmp_path):
+    """``python -S scripts/install.py`` must name PyYAML, exit 2, and create nothing."""
+    home = _home(tmp_path, "install_missing")
+    assert not home.exists()
+
+    proc = subprocess.run(
+        [sys.executable, "-S", str(INSTALL), "--dry-run", "--hermes-home", str(home)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**_child_env(), "PYTHONNOUSERSITE": "1"},
+        cwd=str(REPO_ROOT),
+        timeout=120,
+        check=False,
+    )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    assert proc.returncode == 2, f"expected exit 2, got {proc.returncode}:\n{combined}"
+    assert "DEPENDENCY_MISSING" in combined
+    assert "PyYAML" in combined
+    assert "python -m pip install pyyaml" in combined
+    assert "Traceback" not in combined, combined
+    assert not home.exists(), "preflight must not create the home"
+
+
 def test_missing_yaml_override_is_typed_not_silent(tmp_path, monkeypatch, caplog):
     """The plugin surfaces the same condition as a typed warning instead of ignoring it."""
     config = load("_hooks.config")
@@ -417,6 +442,38 @@ def test_uninstall_force_partial_keeps_config_enabled_and_resumes(tmp_path):
 
 
 # ------------------------------------------------------- OPS-04 rollback and drill
+
+
+def test_rollback_falls_back_to_env_for_older_installer(tmp_path):
+    """A tagged release whose installer lacks ``--hermes-home`` still receives the home."""
+    tree = tmp_path / "old-release"
+    (tree / "scripts").mkdir(parents=True)
+    stub = tree / "scripts" / "install.py"
+    stub.write_text(
+        "import os, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('usage: install.py [--verify]')\n"
+        "    sys.exit(0)\n"
+        "if '--hermes-home' in sys.argv:\n"
+        "    print('unexpected --hermes-home')\n"
+        "    sys.exit(9)\n"
+        "home = pathlib.Path(os.environ['HERMES_HOME'])\n"
+        "home.mkdir(parents=True, exist_ok=True)\n"
+        "(home / 'called').write_text('yes', encoding='utf-8')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    home = _home(tmp_path, "old_home")
+    code = (
+        "import importlib.util, pathlib, sys\n"
+        "spec = importlib.util.spec_from_file_location('rb', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "sys.exit(mod._install(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), run_verify=False))\n"
+    )
+    proc = _run_python(code, str(ROLLBACK), str(tree), str(home))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (home / "called").read_text(encoding="utf-8") == "yes"
 
 
 def test_rollback_restores_previous_release_and_keeps_bus_data(tmp_path, candidate_tree):

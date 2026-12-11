@@ -210,23 +210,45 @@ def _win_process_rows() -> list[tuple[int, int]]:
 
 def _posix_process_rows() -> list[tuple[int, int]]:
     rows: list[tuple[int, int]] = []
+    if os.path.isdir("/proc"):
+        try:
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{name}/stat", "rb") as fh:
+                        raw = fh.read()
+                except OSError:
+                    continue
+                try:
+                    tail = raw[raw.rindex(b")") + 2 :].split()
+                    ppid = int(tail[1])
+                except (ValueError, IndexError):
+                    continue
+                rows.append((int(name), ppid))
+        except OSError:
+            rows = []
+        if rows:
+            return rows
+    # macOS has no /proc; `ps -axo pid=,ppid=` is the portable process-table source.
     try:
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                with open(f"/proc/{name}/stat", "rb") as fh:
-                    raw = fh.read()
-            except OSError:
-                continue
-            try:
-                tail = raw[raw.rindex(b")") + 2 :].split()
-                ppid = int(tail[1])
-            except (ValueError, IndexError):
-                continue
-            rows.append((int(name), ppid))
-    except OSError:
-        return []
+        proc = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return rows
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            rows.append((int(parts[0]), int(parts[1])))
+        except ValueError:
+            continue
     return rows
 
 

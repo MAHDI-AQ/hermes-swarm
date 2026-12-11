@@ -334,7 +334,7 @@ function SwarmBandStandby({ t, expanded = false, loading = false, error = '', tr
 function VersionBanner({ t, data }) {
   const skew = stateVersionSkew(data)
   const pSkew = pluginVersionSkew(data)
-  const partial = !skew && isUnversionedState(data) && isSkeletalState(data)
+  const partial = !skew && isSkeletalState(data)
   if (!skew && !pSkew && !partial) return null
   const lines = []
   if (skew) lines.push(t('notice.apiLine', `v${skew.api}`, `v${skew.expected}`))
