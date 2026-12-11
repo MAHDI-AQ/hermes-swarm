@@ -42,7 +42,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from _kit import canonical_version, load
+from _kit import authed_app, canonical_version, load
 
 init = load("__init__")
 bus = load("bus")
@@ -647,7 +647,7 @@ def test_v13_event_hub_ws_security_idle_isolation_instant_coalesce_and_watchdog(
     # 3. /ws CSWSH Origin rejection (1008) & mid-socket viewer / stored_session anti-hijack
     app = FastAPI()
     app.include_router(plugin_api.router)
-    client = TestClient(app)
+    client = TestClient(authed_app(app))
 
     from starlette.websockets import WebSocketDisconnect
 
@@ -780,7 +780,7 @@ def test_v13_wave35_p0_1_stored_session_takeover_and_compaction_continuity(v13_e
 
     app = FastAPI()
     app.include_router(plugin_api.router)
-    client = TestClient(app)
+    client = TestClient(authed_app(app))
 
     def _assert_attacker_blocked(extra_qs: str = "", extra_hdr: dict[str, str] | None = None, body_tok: str = "") -> None:
         hdr = dict(extra_hdr or {})

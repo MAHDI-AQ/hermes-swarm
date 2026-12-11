@@ -102,24 +102,27 @@ def test_hive_inbox_default_8000_clip_and_explicit_compact_false(wave2_env):
     assert short_ibx["ok"] is True
     assert short_ibx["max_chars"] == 8000
     assert short_ibx["compact"] is True
-    assert any(m.get("body") == "Short hello update" for m in short_ibx["messages"])
+    assert any("Short hello update" in m.get("body", "") for m in short_ibx["messages"])
+    assert all(
+        m["body"].startswith(runtime_state.DATA_PREFIX) for m in short_ibx["messages"] if m.get("body")
+    ), "peer-authored bodies must arrive inside the untrusted-data envelope"
 
     # 2. Large 15,000-char body clips at 8000 chars by default, and returns full body with compact=False
     big_body = "A" * 15000
     bus.post_msg(conn, sid, "w_i", "worker", "info", big_body)
     clipped = json.loads(tools.hive_inbox({"scope_id": sid, "since_seq": 0, "advance": False}, session_id="coord_i"))
     assert clipped["ok"] is True
-    big_msgs = [m for m in clipped["messages"] if m.get("body", "").startswith("AAA") or m.get("preview", "").startswith("AAA")]
+    big_msgs = [m for m in clipped["messages"] if "AAAA" in m.get("body", "") or "AAAA" in m.get("preview", "")]
     assert len(big_msgs) == 1
-    assert len(big_msgs[0].get("body", "")) <= 8000
+    assert len(big_msgs[0].get("body", "")) <= 8000 + 512
     assert big_msgs[0].get("truncated") is True
 
     full_ibx = json.loads(tools.hive_inbox({"scope_id": sid, "since_seq": 0, "compact": False, "advance": False}, session_id="coord_i"))
     assert full_ibx["ok"] is True
     assert full_ibx["compact"] is False
-    full_big = [m for m in full_ibx["messages"] if m.get("body", "").startswith("AAA")]
+    full_big = [m for m in full_ibx["messages"] if "AAAA" in m.get("body", "")]
     assert len(full_big) == 1
-    assert len(full_big[0]["body"]) == 15000
+    assert big_body in full_big[0]["body"], "the full 15,000-char payload must survive inside the envelope"
 
     # 3. Explicit compact=True omits raw body cleanly
     strict_ibx = json.loads(tools.hive_inbox({"scope_id": sid, "since_seq": 0, "compact": True, "advance": False}, session_id="coord_i"))
@@ -155,7 +158,8 @@ def test_hive_artifact_fetch_8000_clip_and_annotations_limit_20(wave2_env):
     ft = json.loads(tools.hive_artifact({"action": "fetch", "scope_id": sid, "artifact_id": aid}, session_id="prim_a"))
     assert ft["ok"] is True
     assert ft["truncated"] is True
-    assert len(ft["content"]) <= 8000
+    assert ft["content"].startswith(runtime_state.DATA_PREFIX)
+    assert len(ft["content"]) <= 8000 + 512
     assert "action='slice'" in ft.get("next", "")
     assert len(ft["annotations"]) == 20
     assert ft["annotations_total"] == 25
@@ -265,7 +269,8 @@ def test_tree_wide_authorized_artifact_reads_and_foreign_isolation(wave2_env):
     sib_slice = json.loads(
         tools.hive_artifact({"action": "slice", "scope_id": pod_1, "artifact_id": pub_p1["artifact_id"], "start_line": 2, "end_line": 2}, session_id="w_p2")
     )
-    assert sib_slice["ok"] is True and sib_slice["text"] == "line2"
+    assert sib_slice["ok"] is True and "line2" in sib_slice["text"]
+    assert sib_slice["text"].startswith(runtime_state.DATA_PREFIX)
 
     parent_fetch = json.loads(tools.hive_artifact({"action": "fetch", "scope_id": root_a, "artifact_id": pub_root["artifact_id"]}, session_id="w_p2"))
     assert parent_fetch["ok"] is True and "Root architecture doc" in parent_fetch["content"]

@@ -529,7 +529,14 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         end_line=min(end_line, total_lines) if total_lines else start_line,
                         total_lines=total_lines,
                         truncated=end_line < total_lines,
-                        text="\n".join(sliced),
+                        untrusted=True,
+                        text=_t.frame_untrusted_content(
+                            "\n".join(sliced),
+                            channel="artifact-slice",
+                            sender=str(rd.get("producer_session") or ""),
+                            scope_id=scope_id,
+                            seq=artifact_id,
+                        ),
                     )
 
                 prod = str(rd.get("producer_session") or "")
@@ -546,6 +553,16 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     "producer": labels.get(prod) or (prod[-8:] if len(prod) > 8 else prod),
                     "annotations": annotations,
                 }
+                for _ann in out.get("annotations") or []:
+                    if isinstance(_ann, dict) and str(_ann.get("body") or ""):
+                        _ann["body"] = _t.frame_untrusted_content(
+                            _ann["body"],
+                            channel="artifact-annotation",
+                            sender=str(_ann.get("author_name") or _ann.get("author_session") or ""),
+                            scope_id=scope_id,
+                            seq=_ann.get("id"),
+                        )
+                        _ann["untrusted"] = True
                 if ann_total > len(annotations):
                     out["annotations_total"] = ann_total
                     out["annotations_truncated"] = True
@@ -565,7 +582,14 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     lines = txt.splitlines()
                     out["line_count"] = len(lines)
                     _fetch_clip = 8000
-                    out["content"] = _t._driver._clip(txt, _fetch_clip)
+                    out["content"] = _t.frame_untrusted_content(
+                        _t._driver._clip(txt, _fetch_clip),
+                        channel="artifact",
+                        sender=prod,
+                        scope_id=scope_id,
+                        seq=artifact_id,
+                    )
+                    out["untrusted"] = True
                     out["truncated"] = len(txt) > _fetch_clip
                     if out["truncated"]:
                         out["next"] = (
@@ -658,6 +682,76 @@ def _extract_review_bundle(args: dict[str, Any], scope_id: str, label: str) -> t
             scope_id=scope_id,
         )
     return s_bundle, ""
+
+def _frame_review_read(res: dict[str, Any], scope_id: str) -> dict[str, Any]:
+    """SEC-03: wrap peer-authored review text (vote rationale, change requests) as data.
+
+    Review reads are the third board channel; a reviewer's free text must reach the
+    model inside the same untrusted envelope as an inbox body.
+    """
+    if not isinstance(res, dict):
+        return res
+    items = res.get("reviews") if isinstance(res.get("reviews"), list) else []
+    if not items and ("review_id" in res or "id" in res):
+        items = [res]
+    for rv in items:
+        if not isinstance(rv, dict):
+            continue
+        for vote in rv.get("votes") or []:
+            if isinstance(vote, dict) and str(vote.get("rationale") or ""):
+                vote["rationale"] = _t.frame_untrusted_content(
+                    vote["rationale"],
+                    channel="review-vote",
+                    sender=str(vote.get("reviewer_name") or vote.get("reviewer_session") or ""),
+                    scope_id=scope_id,
+                    seq=vote.get("round"),
+                )
+                vote["untrusted"] = True
+        for cr in rv.get("change_requests") or []:
+            if not isinstance(cr, dict):
+                continue
+            for fld in ("summary", "body", "text", "note", "message", "target", "resolution"):
+                if str(cr.get(fld) or ""):
+                    cr[fld] = _t.frame_untrusted_content(
+                        cr[fld],
+                        channel="review-change-request",
+                        sender=str(cr.get("reviewer_name") or cr.get("reviewer_session") or ""),
+                        scope_id=scope_id,
+                        seq=cr.get("id"),
+                    )
+            if isinstance(cr.get("findings"), list):
+                framed_findings: list[Any] = []
+                for f in cr["findings"]:
+                    if isinstance(f, str) and f.strip():
+                        framed_findings.append(
+                            _t.frame_untrusted_content(
+                                f,
+                                channel="review-finding",
+                                sender=str(cr.get("reviewer_name") or cr.get("reviewer_session") or ""),
+                                scope_id=scope_id,
+                                seq=cr.get("id"),
+                            )
+                        )
+                    elif isinstance(f, dict):
+                        fd = dict(f)
+                        for fld in ("summary", "body", "text", "note", "target"):
+                            if str(fd.get(fld) or ""):
+                                fd[fld] = _t.frame_untrusted_content(
+                                    fd[fld],
+                                    channel="review-finding",
+                                    sender=str(cr.get("reviewer_name") or cr.get("reviewer_session") or ""),
+                                    scope_id=scope_id,
+                                    seq=cr.get("id"),
+                                )
+                        framed_findings.append(fd)
+                    else:
+                        framed_findings.append(f)
+                cr["findings"] = framed_findings
+            cr["untrusted"] = True
+        rv["untrusted_review"] = True
+    res["peer_content_is_untrusted"] = True
+    return res
+
 
 def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
     with _t._open_tool_ctx(args, session_id, require_scope=True, kwargs=kwargs) as tctx:
@@ -864,7 +958,7 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     artifact_ref=art_ref,
                     viewer_session=canon_caller or session_id,
                 )
-                return json.dumps(res)
+                return json.dumps(_frame_review_read(res, scope_id))
 
             return _t._fail("action must be one of: open, critique, vote, resolve, status")
         except ValueError as exc:

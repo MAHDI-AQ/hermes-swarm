@@ -44,7 +44,7 @@ def _cancel_member_runner(
 
 def _write_say(payload: dict[str, Any], request: Any = None, response: Any = None) -> dict[str, Any]:
     stored_sess = str(payload.get("stored_session") or "").strip()
-    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+    eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
         request, str(payload.get("viewer") or ""), stored_sess, response
     )
     if err_payload is not None:
@@ -557,7 +557,7 @@ def say(payload: dict, request: Request = None, response: Response = None) -> di
 def campaign_control(payload: dict, request: Request = None, response: Response = None) -> dict[str, Any]:
     """Pause, resume, or inject backlog into the root owner's campaign."""
     body_in = payload or {}
-    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+    eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
         request, str(body_in.get("viewer") or ""), str(body_in.get("stored_session") or ""), response
     )
     if err_payload is not None:
@@ -682,7 +682,7 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
     except Exception:
         item_id = 0
 
-    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+    eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
         request, viewer, stored_session, response, board=board
     )
     if err_payload is not None:
@@ -726,7 +726,7 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
         if "pending_external_actions" not in tables:
             return {"ok": False, "error": "pending_external_actions table is unavailable in this bus"}
         row = conn.execute(
-            "SELECT p.id, p.scope_id, p.epoch_num, p.tool_name, p.args_sha256, p.status "
+            "SELECT p.id, p.scope_id, p.epoch_num, p.tool_name, p.args_sha256, p.status, p.actor_session "
             "FROM pending_external_actions p JOIN scopes s ON p.scope_id=s.scope_id "
             "WHERE p.id=? AND s.root_swarm_id=?",
             (item_id, root_id),
@@ -735,6 +735,36 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
             if response is not None:
                 response.status_code = 404
             return {"ok": False, "error": f"pending action {item_id} not found for this swarm"}
+
+        row_status = str(row["status"] or "pending").strip().lower()
+        if row_status != "pending":
+            if response is not None:
+                response.status_code = 409
+            return {
+                "ok": False,
+                "error": (
+                    f"pending action {item_id} is already {row_status}; approvals are single-use and "
+                    "cannot be replayed"
+                ),
+                "error_code": "already_resolved",
+                "status": row_status,
+            }
+
+        # SEC-02: a decision must come from an authenticated approver that is not the
+        # action's own actor (no self-approval through any transport).
+        actor_session = str(row["actor_session"] or "").strip()
+        approver_ids = {str(a).strip() for a in (eff_viewer, *aliases) if str(a).strip()}
+        if actor_session and actor_session in approver_ids:
+            if response is not None:
+                response.status_code = 403
+            return {
+                "ok": False,
+                "error": (
+                    "self-approval refused: the pending action was filed by this session; an "
+                    "independent authenticated owner must resolve it"
+                ),
+                "error_code": "self_approval",
+            }
 
         new_status = "approved" if action == "approve" else "rejected"
         now = time.time()
@@ -798,7 +828,7 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
     except Exception:
         at_seq = 0
 
-    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
+    eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
         request, viewer, stored_session, response, board=board
     )
     if err_payload is not None:

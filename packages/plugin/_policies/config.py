@@ -6,6 +6,8 @@ re-exports these names unchanged.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 from typing import Any
 
 
@@ -62,6 +64,55 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "retention_days": 14,
     "swarm_model_tiers": {},
 }
+
+# The Desktop cockpit's `ui_prefs` slice: derived from the config policy above so
+# a new choice or a changed default has exactly one owner (plugin.yaml mirrors it
+# and tests/test_v25_arch_fixes.py enforces lockstep).
+UI_PREF_KEYS: tuple[str, ...] = (
+    "mascot_motion",
+    "default_members_density",
+    "collapse_completed_threshold",
+    "default_topology",
+    "qa_gate_mode",
+    "notify_on_complete",
+)
+UI_PREF_ENUM_KEYS: tuple[str, ...] = (
+    "mascot_motion",
+    "default_members_density",
+    "default_topology",
+    "qa_gate_mode",
+)
+COLLAPSE_THRESHOLD_CAP = 128
+
+
+def ui_pref_defaults() -> dict[str, Any]:
+    """Return the default ``ui_prefs`` payload, derived from ``CONFIG_DEFAULTS``."""
+    return {key: CONFIG_DEFAULTS[key] for key in UI_PREF_KEYS}
+
+
+MANIFEST_VERSION_FALLBACK = "24.0.0"
+# One parser for plugin.yaml: the manifest's top-level ``version:`` scalar.
+MANIFEST_VERSION_RE = re.compile(
+    r"^\s*version\s*:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+
+
+def parse_manifest_version(text: str, fallback: str = MANIFEST_VERSION_FALLBACK) -> str:
+    """Extract the top-level semver from manifest text (or ``fallback``)."""
+    match = MANIFEST_VERSION_RE.search(text or "")
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    return fallback
+
+
+def read_manifest_version(manifest_path: Any, fallback: str = MANIFEST_VERSION_FALLBACK) -> str:
+    """Read the plugin version from a manifest path without a YAML dependency."""
+    try:
+        text = Path(manifest_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return fallback
+    return parse_manifest_version(text, fallback)
 
 
 def _coerce_str_tuple(raw: Any) -> tuple[str, ...]:

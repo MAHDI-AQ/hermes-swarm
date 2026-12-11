@@ -318,7 +318,11 @@ def test_v18_board_state_and_plugin_api_brief_and_control(v18_env):
     from fastapi import FastAPI
     app = FastAPI()
     app.include_router(plugin_api.router)
-    client = TestClient(app)
+    from _kit import authed_app
+
+    # The gateway authenticates the caller and attaches request.state.session; a bare
+    # TestClient has no such seam, so simulate it for authenticated mutations.
+    client = TestClient(authed_app(app))
 
     # GET /brief
     r_brief = client.get("/brief", params={"swarm": "sw-v18-api", "viewer": "sess_v18_pri"})

@@ -298,8 +298,8 @@ def test_v82_stale_notice_preservation_and_inbox_privacy(v82_env):
     inbox_res = json.loads(tools.hive_inbox({"scope_id": sid, "since_seq": 0}, session_id="w_late"))
     assert inbox_res["ok"] is True
     bodies = [m["body"] for m in inbox_res["messages"]]
-    assert "Public architecture summary" in bodies
-    assert "Private DM for engine only" not in bodies
+    assert any("Public architecture summary" in b for b in bodies)
+    assert not any("Private DM for engine only" in b for b in bodies)
 
 
 def test_v82_grant_paths_auth_validation_and_windows_primary_guard(v82_env):
@@ -682,6 +682,7 @@ def test_v822_scope_claim_digest_race_wave2_close_and_stranded_closing(v82_env):
     bus.roster_upsert(conn, sid, "v_d1", role_name="verifier-d", role_profile="verifier", parent_session="coord_d")
     bus.step_claim_cas(conn, sid, "v_d1", role_name="verifier-d", step_id=st_v)
     bus.verdict_record(conn, sid, st1, 1, "v_d1", "PASS", "All waves verified")
+    bus.verdict_record(conn, sid, st2, 1, "v_d1", "PASS", "Wave 2 verified")
     bus.step_submit(conn, sid, st_v, "v_d1", status="done", summary="Verified")
     bus.roster_retire(conn, sid, "v_d1", fail_waiting=False)
     bus.roster_retire(conn, sid, "coord_d", fail_waiting=False)

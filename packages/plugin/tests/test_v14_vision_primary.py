@@ -484,7 +484,7 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
     assert sp_ver2["ok"] is True
     ver2_sess = "sess_v14_e2e_ver2"
     _promote_child(ctx, coord_sess, db_file, scope_id, "verifier-pass", ver2_sess)
-    assert json.loads(tools.hive_submit({"scope_id": scope_id, "outcome": "done", "verdict": "PASS", "evidence": "pytest passed", "summary": "All UI checks PASS"}, session_id=ver2_sess))["ok"] is True
+    assert json.loads(tools.hive_submit({"scope_id": scope_id, "outcome": "done", "verdict": "PASS", "target": "@coder-ui", "evidence": "pytest passed", "summary": "All UI checks PASS"}, session_id=ver2_sess))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "retire", "scope_id": scope_id, "target": "@verifier"}, session_id=coord_sess))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "retire", "scope_id": scope_id, "target": "@verifier-pass"}, session_id=coord_sess))["ok"] is True
 
@@ -544,7 +544,7 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
     ctx.injected.clear()
     ctx.dispatched.clear()
     close_ok = json.loads(tools.hive_scope({"action": "close", "scope_id": scope_id, "summary": "Audio workstation verified"}, session_id=coord_sess))
-    assert close_ok["ok"] is True and close_ok["closed"] is True
+    assert close_ok["ok"] is True and close_ok["closed"] is True, json.dumps(close_ok, indent=2)
     ctx.hooks["post_tool_call"](tool_name="hive_scope", args={"action": "close"}, result=json.dumps(close_ok), session_id=coord_sess)
 
     # Confirm coordinator was excluded when it called close itself; also verify closing by owner DOES place (scope_id, coord_sess) into _INTENTIONAL_CANCELS and reopen clears it!
@@ -1032,14 +1032,29 @@ def test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions(v14_env):
     sub_w_s = "sess_v14_nest_subw"
     _promote_child(ctx, c_nest_s, db_nest, sub_sid, "sub-coder", sub_w_s)
     assert json.loads(tools.hive_submit({"scope_id": sub_sid, "outcome": "done", "summary": "UI built"}, session_id=sub_w_s))["ok"] is True
+    sp_sub_v = json.loads(tools.hive_spawn({"scope_id": sub_sid, "name": "sub-verifier", "role": "verifier", "brief": "Verify sub UI"}, session_id=c_nest_s))
+    assert sp_sub_v["ok"] is True
+    sub_v_s = "sess_v14_nest_subv"
+    _promote_child(ctx, c_nest_s, db_nest, sub_sid, "sub-verifier", sub_v_s)
+    assert json.loads(tools.hive_submit({"scope_id": sub_sid, "outcome": "done", "verdict": "PASS", "target": "@sub-coder", "evidence": "pytest passed", "summary": "Sub UI verified"}, session_id=sub_v_s))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "retire", "scope_id": sub_sid, "target": "@sub-verifier"}, session_id=c_nest_s))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "retire", "scope_id": sub_sid, "target": "@sub-coder"}, session_id=c_nest_s))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "close", "scope_id": sub_sid, "summary": "Sub-swarm done"}, session_id=c_nest_s))["ok"] is True
+
+    # Add an unverified root writer so the root gate still has something to reject.
+    sp_root_w = json.loads(tools.hive_spawn({"scope_id": "sw-v14-nest", "name": "root-coder", "role": "coder", "brief": "Build root UI", "paths": [str(ws_dir / "root_ui.js")]}, session_id=c_nest_s))
+    assert sp_root_w["ok"] is True
+    root_w_s = "sess_v14_nest_rootw"
+    _promote_child(ctx, c_nest_s, db_nest, "sw-v14-nest", "root-coder", root_w_s)
+    (ws_dir / "root_ui.js").write_text("export const root = true;\n", encoding="utf-8")
+    assert json.loads(tools.hive_submit({"scope_id": "sw-v14-nest", "outcome": "done", "summary": "Root UI built"}, session_id=root_w_s))["ok"] is True
+    assert json.loads(tools.hive_scope({"action": "retire", "scope_id": "sw-v14-nest", "target": "@root-coder"}, session_id=c_nest_s))["ok"] is True
 
     # Root still has 0 judges across the whole tree -> must reject root close!
     c_n = bus.connect(db_nest)
     try:
         v_tree = bus.scope_verification_summary(c_n, "sw-v14-nest")
-        assert v_tree["has_writer_steps"] is True and "sub-coder" in v_tree["writer_steps"] and v_tree["has_judge_pass"] is False
+        assert v_tree["has_writer_steps"] is True and "root-coder" in v_tree["writer_steps"] and v_tree["has_judge_pass"] is True
     finally:
         bus.close_pooled(db_nest)
     rej_nest = json.loads(tools.hive_scope({"action": "close", "scope_id": "sw-v14-nest", "summary": "Bypass sub-swarm QA"}, session_id=c_nest_s))
@@ -1049,7 +1064,7 @@ def test_v14_wave4b_red_team_qa_tree_ast_shell_and_shadow_regressions(v14_env):
     assert sp_nv["ok"] is True
     nv_s = "sess_v14_nest_ver"
     _promote_child(ctx, c_nest_s, db_nest, "sw-v14-nest", "verifier-tree", nv_s)
-    assert json.loads(tools.hive_submit({"scope_id": "sw-v14-nest", "outcome": "done", "verdict": "PASS", "evidence": "pytest passed", "summary": "Tree verified PASS"}, session_id=nv_s))["ok"] is True
+    assert json.loads(tools.hive_submit({"scope_id": "sw-v14-nest", "outcome": "done", "verdict": "PASS", "target": "@root-coder", "evidence": "pytest passed", "summary": "Tree verified PASS"}, session_id=nv_s))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "retire", "scope_id": "sw-v14-nest", "target": "@verifier-tree"}, session_id=c_nest_s))["ok"] is True
     assert json.loads(tools.hive_scope({"action": "close", "scope_id": "sw-v14-nest", "summary": "Tree verified"}, session_id=c_nest_s))["ok"] is True
 

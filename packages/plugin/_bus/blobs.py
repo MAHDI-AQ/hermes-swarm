@@ -401,7 +401,7 @@ def retention_pass(
                     except Exception:
                         pass
             if expired:
-                _b._close_pooled_everywhere(part_db)
+                _b._close_pooled_everywhere(part_db, exclude=conn)
                 if _rmtree_best_effort(part_dir):
                     partitions_deleted += 1
                     try:

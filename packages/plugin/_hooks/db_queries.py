@@ -398,7 +398,9 @@ def _resolve_swarm_coords(session_id: str) -> tuple[str, str] | None:
             neg_ts, neg_sig = item
             if (now - neg_ts) < _NON_SWARM_TTL_SECONDS and neg_sig == db_sig:
                 return None
-    conn, must_close = _db_conn._open_hook_conn(sid)
+    # Read-only: coordinate resolution is a pure read and runs on the pre-LLM hot
+    # path, where a write-mode open would run schema DDL and bump data_version.
+    conn, must_close = _db_conn._open_hook_conn(sid, read_only=True)
     if conn is None:
         return None
     try:

@@ -44,7 +44,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from _kit import load
+from _kit import authed_app, load
 
 init = load("__init__")
 bus = load("bus")
@@ -261,7 +261,7 @@ def _mk_step(
 def _make_api_client() -> TestClient:
     app = FastAPI()
     app.include_router(plugin_api.router)
-    return TestClient(app)
+    return TestClient(authed_app(app))
 
 
 # ── 1. Zombie Nudger Elimination ─────────────────────────────────────────────

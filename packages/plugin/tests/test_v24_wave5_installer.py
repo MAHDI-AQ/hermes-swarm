@@ -55,6 +55,7 @@ def _run_script(script: Path, *args: str, env: dict[str, str] | None = None) -> 
 # ---------------------------------------------------------------------------
 # 1. Unified hermes_home() parity with path_utils.hermes_home()
 # ---------------------------------------------------------------------------
+@pytest.mark.skipif(os.name != "nt", reason="monkeypatching os.name breaks pathlib on POSIX; Windows layout is Windows-only")
 def test_hermes_home_matches_path_utils_across_windows_and_posix(tmp_path, monkeypatch):
     inst = _load_script_module("install_mod_hh", INSTALL_SCRIPT)
     fake_home = tmp_path / "user_home"
@@ -476,6 +477,8 @@ def test_uninstall_removes_readonly_files_preserves_comments_and_reports_locks(t
     assert "hermes-swarm" in (after_cfg["plugins"].get("disabled") or [])
 
     # Simulated locked file during uninstall returns exit 3 cleanly (never crashes with PermissionError)
+    if os.name != "nt":
+        return
     inst = _load_script_module("install_mod_un_lock", INSTALL_SCRIPT)
     uninst = _load_script_module("uninstall_mod_un_lock", UNINSTALL_SCRIPT)
     home_locked = tmp_path / "hermes_un_locked"

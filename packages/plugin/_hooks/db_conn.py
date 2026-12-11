@@ -141,23 +141,32 @@ def _db_missing_for_default_open(db_file: str) -> bool:
 
 _CONNECT_POOLED_CACHE_LOCK = threading.Lock()
 _CONNECT_POOLED_CACHE: dict[int, tuple[Any, bool]] = {}
+_CONNECT_READONLY_CACHE: dict[int, tuple[Any, bool]] = {}
 
 
-def _connect_accepts_pooled(connect_fn: Any) -> bool:
+def _connect_accepts_keyword(connect_fn: Any, keyword: str, cache: dict[int, tuple[Any, bool]]) -> bool:
     fn_id = id(connect_fn)
     with _CONNECT_POOLED_CACHE_LOCK:
-        cached = _CONNECT_POOLED_CACHE.get(fn_id)
+        cached = cache.get(fn_id)
         if cached is not None and cached[0] is connect_fn:
             return cached[1]
     try:
-        accepts = "pooled" in inspect.signature(connect_fn).parameters
+        accepts = keyword in inspect.signature(connect_fn).parameters
     except Exception:
         accepts = False
     with _CONNECT_POOLED_CACHE_LOCK:
-        if len(_CONNECT_POOLED_CACHE) >= 16:
-            _CONNECT_POOLED_CACHE.clear()
-        _CONNECT_POOLED_CACHE[fn_id] = (connect_fn, accepts)
+        if len(cache) >= 16:
+            cache.clear()
+        cache[fn_id] = (connect_fn, accepts)
     return accepts
+
+
+def _connect_accepts_pooled(connect_fn: Any) -> bool:
+    return _connect_accepts_keyword(connect_fn, "pooled", _CONNECT_POOLED_CACHE)
+
+
+def _connect_accepts_read_only(connect_fn: Any) -> bool:
+    return _connect_accepts_keyword(connect_fn, "read_only", _CONNECT_READONLY_CACHE)
 
 
 def _open_unpooled_path(db_target: str) -> tuple[Any, bool]:
@@ -198,12 +207,25 @@ def _open_unpooled(
 _DEFAULT_OPEN_UNPOOLED = _open_unpooled
 
 
-def _open_hook_conn_path(db_target: str) -> tuple[Any, bool]:
-    """Open a thread-local pooled SQLite connection for hook hot paths; returns (conn, must_close)."""
+def _open_hook_conn_path(db_target: str, *, read_only: bool = False) -> tuple[Any, bool]:
+    """Open a thread-local pooled SQLite connection for hook hot paths; returns (conn, must_close).
+
+    ``read_only=True`` opens ``mode=ro`` and therefore never runs schema
+    initialization/migrations: a read cannot bump any other connection's
+    ``PRAGMA data_version`` (pre-LLM KV-cache safety). Read-only handles are never
+    pooled, so they always report ``must_close=True``.
+    """
     if not db_target or _db_missing_for_default_open(db_target):
         return None, False
     bus_m = _bus_mod()
     connect_fn = bus_m.connect
+    if read_only:
+        if _connect_accepts_read_only(connect_fn):
+            try:
+                return connect_fn(db_target, read_only=True), True
+            except Exception as exc:
+                logger.debug("hermes-swarm read-only hook open failed: %s", exc)
+        return None, False
     if _connect_accepts_pooled(connect_fn):
         try:
             return connect_fn(db_target, pooled=True), False
@@ -221,19 +243,26 @@ def _open_hook_conn(
     *,
     scope_id: str = "",
     create_for_owner: bool = False,
+    read_only: bool = False,
 ) -> tuple[Any, bool]:
-    """Open a thread-local pooled SQLite connection for hooks (respects test overrides on _open/_open_unpooled)."""
+    """Open a thread-local pooled SQLite connection for hooks (respects test overrides on _open/_open_unpooled).
+
+    ``read_only=True`` is for read-only hook paths (pre-LLM, arming checks): the
+    handle never writes and never initializes the schema.
+    """
     if not _is_default_open():
         conn = _open()
         return conn, False
-    if _open_unpooled is not _DEFAULT_OPEN_UNPOOLED:
+    if read_only:
+        create_for_owner = False
+    elif _open_unpooled is not _DEFAULT_OPEN_UNPOOLED:
         return _open_unpooled(session_id, scope_id=scope_id, create_for_owner=create_for_owner)
     target = _resolve_hook_db_path(session_id, scope_id=scope_id, create_for_owner=create_for_owner)
     if not target:
         return None, False
     if not create_for_owner and _db_missing_for_default_open(target):
         return None, False
-    return _open_hook_conn_path(target)
+    return _open_hook_conn_path(target, read_only=read_only)
 
 
 def _close_conn(conn: Any, *, force_close: bool = False) -> None:

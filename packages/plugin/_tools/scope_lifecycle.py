@@ -559,7 +559,32 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
                     scope_id=scope_id,
                     active_work=active_work,
                 )
-    if not force and not scope.get("parent_scope_id"):
+    if not force:
+        qa_fn = getattr(_t._bus, "scope_qa_gate", None)
+        if callable(qa_fn):
+            qa_kwargs: dict[str, Any] = {"include_descendants": True} if _t._BUS_CAPS.has(qa_fn, "include_descendants") else {}
+            qa_res: dict[str, Any] = {}
+            try:
+                qa_res = qa_fn(conn, scope_id, **qa_kwargs) or {}
+            except Exception as qa_exc:
+                _t.logger.warning("scope_qa_gate failed for %s: %s", scope_id, qa_exc)
+            blockers = list(qa_res.get("blocking_steps") or []) if isinstance(qa_res, dict) else []
+            if isinstance(qa_res, dict) and qa_res.get("ok") is False:
+                labels = ", ".join(
+                    f"#{b.get('step_id')} @{b.get('name')} in {b.get('scope_id')} ({'; '.join(b.get('reasons') or [])})"
+                    for b in blockers[:8]
+                )
+                return _t._fail(
+                    "Independent verification required before closing: every done writer step with a delta needs "
+                    f"its own exit=0 evidence or a PASS verdict from a non-self judge. Unverified steps: {labels or scope_id}. "
+                    "Spawn an independent verifier/breaker/critic lane (or converge a hive_review in that same scope) and "
+                    "record a PASS verdict per step before calling hive_scope(action='close').",
+                    error_code="verification_gate",
+                    scope_id=scope_id,
+                    blocking_steps=blockers,
+                    next="Call hive_submit(outcome='pass', target='@lane') from a verifier lane, or fix and re-run checks.",
+                )
+    if not force:
         vsum_fn = getattr(_t._bus, "scope_verification_summary", None)
         if callable(vsum_fn):
             vsum_kw: dict[str, Any] = {"include_descendants": True} if _t._BUS_CAPS.has(vsum_fn, "include_descendants") else {}
@@ -571,7 +596,11 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             ):
                 return _t._fail(
                     "Independent verification required before closing: spawn an independent verifier/breaker/critic lane "
-                    "(or converge a hive_review) and record a PASS verdict before calling hive_scope(action='close')."
+                    "(or converge a hive_review) and record a PASS verdict before calling hive_scope(action='close').",
+                    error_code="verification_gate",
+                    scope_id=scope_id,
+                    writer_steps=list(vsum.get("writer_steps") or []),
+                    next="Call hive_submit(outcome='pass', target='@lane') from a verifier lane.",
                 )
 
     stored_atts = _t._ingest_attachments(

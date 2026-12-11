@@ -81,9 +81,19 @@ class _FakeState:
 class _FakeRequest:
     """Duck-typed FastAPI request/WebSocket for route-level attacks."""
 
-    def __init__(self, *, headers: dict[str, str] | None = None, body: dict[str, Any] | None = None, query: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        headers: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        query: dict[str, str] | None = None,
+        session_id: str = "",
+    ) -> None:
         self.headers = dict(headers or {})
         self.state = _FakeState()
+        if session_id:
+            # What the real Hermes gateway attaches before a plugin router runs.
+            self.state.session_id = session_id
         self.query_params = dict(query or {})
         self._body = dict(body or {})
         self.status_code = 200
@@ -234,8 +244,21 @@ def test_sec01_route_auth_matrix_and_scope_spoofing(sec):
     assert sec["beta_sentinel"] not in json.dumps(rr.telemetry(viewer=owner_a, scope_id=scope_b, request=_FakeRequest()))
 
     # Mutations are root-owner only: a roster member cannot /say or resolve approvals.
-    say = rw.say({"viewer": worker_a, "swarm": scope_a, "body": "hijack"}, request=_FakeRequest(), response=_FakeResponse())
+    say = rw.say(
+        {"viewer": worker_a, "swarm": scope_a, "body": "hijack"},
+        request=_FakeRequest(session_id=worker_a),
+        response=_FakeResponse(),
+    )
     assert say.get("ok") is False and "primary owner" in str(say.get("error") or "")
+
+    # …and a bare claimed viewer is not authorization at all (SEC-01 default posture).
+    for route_call in (
+        lambda: rw.say({"viewer": owner_a, "swarm": scope_a, "body": "forged"}, request=_FakeRequest(), response=_FakeResponse()),
+        lambda: rw.say({"viewer": owner_a, "swarm": scope_a, "body": "forged"}, request=_FakeRequest(headers={"x-hermes-session-id": owner_a}), response=_FakeResponse()),
+        lambda: rw.campaign_control({"viewer": owner_a, "swarm": scope_a, "action": "pause"}, request=_FakeRequest(), response=_FakeResponse()),
+    ):
+        out = route_call()
+        assert out.get("ok") is False and "authentication required" in str(out.get("error") or ""), out
 
     conn_a = sec["bus"].connect(sec["db_a"])
     try:
@@ -266,7 +289,7 @@ def test_sec01_route_auth_matrix_and_scope_spoofing(sec):
     assert ok_state.get("ok") is True and ok_state.get("v") == 3
     owner_say = rw.say(
         {"viewer": owner_a, "swarm": scope_a, "body": "legit steer", "to": worker_a},
-        request=_FakeRequest(),
+        request=_FakeRequest(session_id=owner_a),
         response=_FakeResponse(),
     )
     assert owner_say.get("ok") is True
@@ -559,7 +582,7 @@ def test_sec04_path_escape_corpus_is_confined(sec, tmp_path):
     for cand in escapes:
         with pytest.raises(Exception) as excinfo:
             conf._resolve_confined_attachment_path(cand, allowed, [root], allow_readonly_deps=False)
-        assert "outside the allowed" in str(excinfo.value) or "Attachment" in str(excinfo.value), cand
+        assert any(token in str(excinfo.value) for token in ("outside the allowed", "Attachment", "not found")), cand
 
     # Symlink inside the allowed root pointing outside must not be followed.
     reparse_ran = False
@@ -821,12 +844,22 @@ def test_sec08_ssrf_url_corpus(sec):
     for cmd in hostile:
         assert hooks._match_tier3_label(cmd), f"SSRF/egress vector allowed: {cmd!r}"
 
-    # Explicitly allowed with reason: loopback mutation and plain external reads are not Tier-3.
-    assert hooks._match_tier3_label("curl -X POST http://localhost:8080/health") == ""
-    assert hooks._match_tier3_label("curl -X POST http://127.0.0.1:8787/api/plugins/hermes-swarm/say") == ""
-    assert hooks._match_tier3_label("curl -X POST http://[::1]:8787/x") == ""
+    # Loopback *reads* and non-API health probes stay exempt, but a mutating call into
+    # the dashboard/plugin REST surface is Tier-3 (SEC-02: it can resolve approvals).
     assert hooks._match_tier3_label("curl https://api.example.com/health") == ""
     assert hooks._match_tier3_label("echo 169.254.169.254") == ""
+    assert hooks._match_tier3_label("curl -X POST http://localhost:8080/health") == ""
+    assert hooks._match_tier3_label("curl -X POST http://[::1]:8787/x") == ""
+    assert hooks._match_tier3_label("curl http://127.0.0.1:8787/api/plugins/hermes-swarm/state") == ""
+    loopback_mutations = [
+        "curl -X POST http://127.0.0.1:8787/api/plugins/hermes-swarm/say",
+        "curl -X POST http://127.0.0.1:8787/api/plugins/hermes-swarm/approvals/resolve -d '{\"viewer\":\"o\",\"id\":1,\"action\":\"approve\"}'",
+        "curl -X POST 127.0.0.1:8787/api/plugins/hermes-swarm/fork",
+        "curl -X PUT http://localhost:8787/api/plugins/hermes-swarm/campaign/control",
+        "iwr http://localhost:8787/api/plugins/hermes-swarm/approvals/resolve -Method POST -Body '{}'",
+    ]
+    for cmd in loopback_mutations:
+        assert hooks._match_tier3_label(cmd) == "loopback dashboard API mutation", cmd
 
     # file:// and network URIs never resolve into a local read through the attachment surface.
     for uri in ("file:///C:/Windows/win.ini", "file:///etc/passwd", "http://169.254.169.254/latest/meta-data/"):

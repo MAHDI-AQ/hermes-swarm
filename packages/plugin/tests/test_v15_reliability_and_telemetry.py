@@ -632,7 +632,9 @@ def test_v15_live_guards_doc_evidence_needs_info_claim_norm_and_scope_reuse(v15_
     sliced = json.loads(
         tools.hive_artifact({"action": "slice", "artifact_id": pub["artifact_id"], "start_line": 10, "end_line": 12}, session_id=coder)
     )
-    assert sliced["ok"] is True and sliced["text"] == "\n".join(f"line {idx}: {'x' * 24}" for idx in (10, 11, 12))
+    assert sliced["ok"] is True
+    assert sliced["text"].startswith(init.DATA_PREFIX)
+    assert "\n".join(f"line {idx}: {'x' * 24}" for idx in (10, 11, 12)) in sliced["text"]
 
 
 def test_v15_telemetry_11_states_coalesce_coord_waiting_and_antistall(v15_env, monkeypatch):

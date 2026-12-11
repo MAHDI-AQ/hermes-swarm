@@ -525,7 +525,7 @@ const Members = memo(function Members({
   onWorkstreamFilter = null
 }) {
   const { uiPrefs } = useContext(PaneContext)
-  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 8) || 8)
+  const collapseThreshold = Math.max(1, Number((uiPrefs && uiPrefs.collapse_completed_threshold) || 12) || 12)
   const defaultDensity = String((uiPrefs && uiPrefs.default_members_density) || 'auto').toLowerCase()
   const [query, setQuery] = useState('')
   const [triageFilter, setTriageFilter] = useState('all')

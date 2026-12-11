@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
-from . import runtime_state as _rs
-try:
-    from . import path_utils as _path_utils
-except ImportError:  # pragma: no cover
-    _path_utils = None  # type: ignore[assignment]
+if __package__:
+    from . import runtime_state as _rs
+    try:
+        from . import path_utils as _path_utils
+    except ImportError:  # pragma: no cover
+        _path_utils = None  # type: ignore[assignment]
+else:
+    # Flat/bare import mode: the plugin directory is a supported sys.path entry
+    # (scripts/install.py --verify and every other top-level facade rely on it).
+    _plugin_dir = str(Path(__file__).resolve().parent)
+    if _plugin_dir not in sys.path:
+        sys.path.insert(0, _plugin_dir)
+    import runtime_state as _rs  # type: ignore[no-redef]
+    try:
+        import path_utils as _path_utils  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        _path_utils = None  # type: ignore[assignment]
 
 _SWARM_USAGE = (
     "hermes-swarm usage:\n"

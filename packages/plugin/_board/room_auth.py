@@ -16,6 +16,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+# The config choices/defaults and the one plugin.yaml version parser live in
+# ``_policies/config.py``.  Import them directly in package mode; the sibling
+# fallback keeps flat/path loading working (``_policy_config_value`` also
+# resolves through the policies facade when this import is unavailable).
+try:
+    from .._policies import config as _policy_config
+except ImportError:  # flat ``_board`` package on sys.path, or loaded by file path
+    try:
+        from _policies import config as _policy_config  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        _policy_config = None  # type: ignore[assignment]
+
 # The store is loaded by path by the dashboard API and as a package module by
 # the plugin; resolve siblings by canonical file path first so both entrypoints
 # share the exact same bus, policies, and event_hub instances.
@@ -161,6 +173,24 @@ def _policies_module():
         return None
 
 
+def _policy_config_value(name: str, default: Any = None) -> Any:
+    """Read a ``_policies/config.py`` symbol through the one policy owner.
+
+    Room auth is loaded both as a package submodule and by file path, so the
+    direct import below can be unavailable; the sibling policies facade then
+    resolves the same module.  There is deliberately no local copy of the
+    config choices/defaults here.
+    """
+    if _policy_config is not None:
+        value = getattr(_policy_config, name, None)
+        if value is not None:
+            return value
+    mod = _policies_module()
+    if mod is not None:
+        return getattr(mod, name, default)
+    return default
+
+
 def _event_hub_module():
     try:
         return _load_sibling_module("event_hub.py", EVENT_HUB_MODULE_KEY)
@@ -217,7 +247,7 @@ def _state_db_path() -> Path:
     return _hermes_home() / "state.db"
 
 
-_VERSION_LINE_RE = re.compile(r"^version:\s*[\"']?([^\"'\r\n#]+)", re.MULTILINE)
+_VERSION_LINE_RE = _policy_config_value("MANIFEST_VERSION_RE")
 
 
 def _resolve_plugin_version() -> str:
@@ -228,13 +258,15 @@ def _resolve_plugin_version() -> str:
             return ver.strip()
     yaml_path = _MODULE_DIR / "plugin.yaml"
     if yaml_path.is_file():
-        try:
-            m = _VERSION_LINE_RE.search(yaml_path.read_text(encoding="utf-8", errors="replace"))
-            if m and m.group(1).strip():
-                return m.group(1).strip()
-        except Exception:
-            pass
-    return "24.0.0"
+        reader = _policy_config_value("read_manifest_version")
+        if callable(reader):
+            try:
+                parsed = reader(yaml_path, "")
+                if isinstance(parsed, str) and parsed.strip():
+                    return parsed.strip()
+            except Exception:
+                pass
+    return str(_policy_config_value("MANIFEST_VERSION_FALLBACK", "24.0.0"))
 
 
 
@@ -287,7 +319,9 @@ def _plugin_modules() -> list[Any]:
     return out
 
 
-_DEFAULT_UI_PREFS: dict[str, Any] = {
+# Only reachable if the policy package itself cannot be imported; normal loads
+# read every key/choice/default from ``_policies/config.py``.
+_UI_PREFS_BOOT_FALLBACK: dict[str, Any] = {
     "mascot_motion": "smooth",
     "default_members_density": "auto",
     "collapse_completed_threshold": 12,
@@ -295,32 +329,44 @@ _DEFAULT_UI_PREFS: dict[str, Any] = {
     "qa_gate_mode": "strict",
     "notify_on_complete": True,
 }
+
+
+def _ui_pref_defaults() -> dict[str, Any]:
+    """Defaults for the ``ui_prefs`` slice, owned by ``_policies/config.py``."""
+    defaults = _policy_config_value("CONFIG_DEFAULTS", {}) or {}
+    keys = _policy_config_value("UI_PREF_KEYS", ()) or ()
+    derived = {key: defaults[key] for key in keys if key in defaults}
+    return derived or dict(_UI_PREFS_BOOT_FALLBACK)
+
+
+_DEFAULT_UI_PREFS: dict[str, Any] = _ui_pref_defaults()
 _UI_PREFS_CACHE_LOCK = threading.RLock()
 _UI_PREFS_CACHE_KEY: tuple[str, float] = ("", -1.0)
 _UI_PREFS_CACHE_VAL: dict[str, Any] = {}
 
 
 def _sanitize_ui_prefs(raw: Any) -> dict[str, Any]:
-    out = dict(_DEFAULT_UI_PREFS)
+    """Project raw prefs onto the canonical schema without inventing enum copies.
+
+    Every accepted value and every default comes from ``_policies/config.py``
+    (``CONFIG_CHOICES`` / ``CONFIG_DEFAULTS``), so a newly added choice is
+    accepted here automatically instead of silently reset to the default.
+    """
+    out = _ui_pref_defaults()
     if not isinstance(raw, dict):
         return out
-    motion = str(raw.get("mascot_motion") or "").strip().lower()
-    if motion in ("smooth", "minimal", "off"):
-        out["mascot_motion"] = motion
-    density = str(raw.get("default_members_density") or "").strip().lower()
-    if density in ("auto", "cards", "matrix"):
-        out["default_members_density"] = density
-    topo = str(raw.get("default_topology") or "").strip().lower()
-    if topo in ("auto", "hub_spoke", "workstream_pods", "pipeline", "adversarial", "research_council"):
-        out["default_topology"] = topo
-    qa_mode = str(raw.get("qa_gate_mode") or "").strip().lower()
-    if qa_mode in ("strict", "adaptive", "advisory"):
-        out["qa_gate_mode"] = qa_mode
+    choices = _policy_config_value("CONFIG_CHOICES", {}) or {}
+    for key in _policy_config_value("UI_PREF_ENUM_KEYS", ()) or ():
+        value = str(raw.get(key) or "").strip().lower()
+        allowed = choices.get(key) or ()
+        if value and value in allowed:
+            out[key] = value
     raw_thresh = raw.get("collapse_completed_threshold")
     if raw_thresh is not None and raw_thresh != "":
         try:
             t_val = int(raw_thresh)
-            out["collapse_completed_threshold"] = max(0, min(128, t_val))
+            cap = int(_policy_config_value("COLLAPSE_THRESHOLD_CAP", 128) or 128)
+            out["collapse_completed_threshold"] = max(0, min(cap, t_val))
         except (TypeError, ValueError):
             pass
     if "notify_on_complete" in raw and raw.get("notify_on_complete") is not None:
@@ -335,14 +381,7 @@ def _sanitize_ui_prefs(raw: Any) -> dict[str, Any]:
 def _resolve_ui_prefs() -> dict[str, Any]:
     """Read ``ui_prefs`` from loaded plugin context/config or ``config.yaml`` with safe defaults."""
     merged: dict[str, Any] = {}
-    _pref_keys = (
-        "mascot_motion",
-        "default_members_density",
-        "collapse_completed_threshold",
-        "default_topology",
-        "qa_gate_mode",
-        "notify_on_complete",
-    )
+    _pref_keys = tuple(_policy_config_value("UI_PREF_KEYS", ()) or ())
     for mod in _plugin_modules():
         fn = getattr(mod, "get_ui_prefs", None)
         if callable(fn):

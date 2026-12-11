@@ -112,13 +112,25 @@ def test_auth_hardening_no_empty_viewer_leak_and_mismatch_refused(board_env):
 def test_root_owner_only_say_and_transcript(board_env):
     _, _, _, root, _ = board_env
 
-    # Worker / sub-manager cannot /say or read /transcript
-    assert plugin_api.say({"viewer": "leaf_1", "swarm": root, "body": "spoof"})["ok"] is False
-    assert plugin_api.say({"viewer": "mgr_1", "swarm": root, "body": "spoof"})["ok"] is False
+    def _host(session_id: str):
+        # The real Hermes gateway attaches request.state.session before the plugin runs.
+        return SimpleNamespace(state=SimpleNamespace(session_id=session_id), headers={})
+
+    # Worker / sub-manager cannot /say or read /transcript, even when host-authenticated.
+    worker_say = plugin_api.say({"viewer": "leaf_1", "swarm": root, "body": "spoof"}, request=_host("leaf_1"))
+    assert worker_say["ok"] is False and "primary owner" in worker_say["error"]
+    mgr_say = plugin_api.say({"viewer": "mgr_1", "swarm": root, "body": "spoof"}, request=_host("mgr_1"))
+    assert mgr_say["ok"] is False and "primary owner" in mgr_say["error"]
     assert plugin_api.transcript(viewer="mgr_1", member="leaf_1")["ok"] is False
 
-    # Root owner succeeds
-    said = plugin_api.say({"viewer": "owner_1", "swarm": root, "to": "leaf_1", "body": "Focus on tests"})
+    # A claimed viewer with no host authentication is never authorization (SEC-01).
+    unauthenticated = plugin_api.say({"viewer": "owner_1", "swarm": root, "body": "forged"})
+    assert unauthenticated["ok"] is False and "authentication required" in unauthenticated["error"]
+
+    # Root owner succeeds when the host authenticated the session
+    said = plugin_api.say(
+        {"viewer": "owner_1", "swarm": root, "to": "leaf_1", "body": "Focus on tests"}, request=_host("owner_1")
+    )
     assert said["ok"] is True
     tr = plugin_api.transcript(viewer="owner_1", member="leaf_1")
     assert tr["ok"] is True
@@ -161,7 +173,10 @@ def test_missing_bus_db_returns_no_room_without_creating_empty_db(tmp_path, monk
     s_out = plugin_api.state(viewer="owner_1", swarm="sw_missing")
     assert s_out["ok"] is False and s_out["error"] == "no_room"
 
-    say_out = plugin_api.say({"viewer": "owner_1", "swarm": "sw_missing", "to": "leaf_1", "body": "hello"})
+    say_out = plugin_api.say(
+        {"viewer": "owner_1", "swarm": "sw_missing", "to": "leaf_1", "body": "hello"},
+        request=SimpleNamespace(state=SimpleNamespace(session_id="owner_1"), headers={}),
+    )
     assert say_out["ok"] is False and say_out["error"] == "no_room"
     assert not missing_db.exists(), "POST /say on missing DB must not create an empty 0-table DB"
 

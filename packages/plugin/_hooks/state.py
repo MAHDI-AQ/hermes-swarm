@@ -29,17 +29,8 @@ _PLUGIN_PKG_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _read_plugin_yaml_version(fallback: str = "24.0.0") -> str:
-    """Read canonical plugin version from plugin.yaml (cached at module import)."""
-    manifest = _PLUGIN_PKG_ROOT / "plugin.yaml"
-    try:
-        raw = manifest.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return fallback
-    for line in raw.splitlines():
-        m = re.match(r"^\s*version\s*:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?\s*(?:#.*)?$", line)
-        if m:
-            return m.group(1).strip()
-    return fallback
+    """Read canonical plugin version from plugin.yaml (one shared parser)."""
+    return _policies.read_manifest_version(_PLUGIN_PKG_ROOT / "plugin.yaml", fallback)
 
 
 VERSION = _read_plugin_yaml_version("24.0.0")

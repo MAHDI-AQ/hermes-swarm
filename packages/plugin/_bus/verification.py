@@ -427,8 +427,13 @@ def _cmd_satisfies(need_cmd: str, ran_cmd: str) -> bool:
     need_nt = _NODE_TEST_DIR_RE.sub(r"\1", need)
     return bool(need_nt != need and need_nt in ran)
 
-def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str, Any]:
-    """Evaluate step gate allowing >= step.attempt evidence/verdicts while enforcing tree SHA and invalidation."""
+def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_delta_evidence: bool = False) -> dict[str, Any]:
+    """Evaluate step gate allowing >= step.attempt evidence/verdicts while enforcing tree SHA and invalidation.
+
+    ``require_delta_evidence`` opts into the strict close-time rule: a step that produced a delta (wrote files)
+    must carry valid exit=0 evidence for its attempt even when it declares no acceptance command. Legacy
+    callers (digest/refinery/submit response) keep the historical lenient default; ``step_qa_gate`` opts in.
+    """
     step = _b.step_get(conn, scope_id, step_id)
     if step is None:
         return {"ok": False, "step_id": int(step_id), "reason": "step not found"}
@@ -441,6 +446,7 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
         (scope_id, int(step_id), attempt),
     ).fetchone()
     expected_sha = (delta["git_tree_sha"] if delta else "") or ""
+    delta_present = delta is not None
     ev_rows = conn.execute(
         "SELECT attempt, producer_session, name, git_tree_sha, meta_json FROM artifacts"
         " WHERE scope_id=? AND step_id=? AND attempt>=? AND type='evidence'"
@@ -450,7 +456,10 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
     need_raw, evidence_ok, ev_reason = (step.get("evidence_cmd") or "").strip(), True, ""
     step_prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or ""))
     is_ro_no_cmd = (not step_prof.allow_write_by_default) and (not need_raw)
-    if need_raw or (ev_rows and not is_ro_no_cmd):
+    # Opt-in fail-closed rule (close gate): a step that produced a delta wrote files, so it always needs
+    # exit=0 evidence even when it declares no acceptance command and no evidence rows were recorded yet.
+    delta_needs_evidence = bool(delta_present and require_delta_evidence and not is_ro_no_cmd)
+    if need_raw or delta_needs_evidence or (ev_rows and not is_ro_no_cmd):
         evidence_ok = False
         latest_by_cmd: dict[tuple[str, str], sqlite3.Row] = {}
         for r in ev_rows:
@@ -474,4 +483,150 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int) -> dict[str
     reasons = [x for x in (ev_reason, verdict_reason) if x]
     return {"ok": evidence_ok and verdict_ok, "step_id": int(step_id), "attempt": attempt, "status": step["status"],
             "evidence_ok": evidence_ok, "verdict_ok": verdict_ok, "expected_tree_sha": expected_sha,
+            "delta_present": delta_present, "evidence_required": bool(need_raw or delta_needs_evidence or (ev_rows and not is_ro_no_cmd)),
+            "evidence_declared": bool(need_raw or (ev_rows and not is_ro_no_cmd)),
             "reason": "; ".join(reasons) if reasons else "verified"}
+
+
+def _scope_alias_set(conn: sqlite3.Connection, scope_ids: list[str], session_id: str) -> set[str]:
+    """Resolve a (possibly tip/child) session into the set of ids it answers to inside scope_ids."""
+    clean = str(session_id or "").strip()
+    if not clean:
+        return set()
+    acc = {clean}
+    for sid in scope_ids:
+        try:
+            acc.update(_b._review_viewer_aliases(conn, sid, clean))
+        except Exception:
+            continue
+    return acc
+
+
+def _step_latest_judge_verdict(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any]) -> tuple[str, str] | None:
+    """Latest verdict for one (scope, step) attributable to a non-self judge; returns (word, judge_session)."""
+    scope = _b.scope_get(conn, scope_id) or {}
+    owner = str(scope.get("owner_session") or "").strip()
+    owner_aliases = _scope_alias_set(conn, [scope_id], owner) if owner else set()
+    author = str(step.get("child_session") or "").strip()
+    author_aliases = _scope_alias_set(conn, [scope_id], author) if author else set()
+    rows = conn.execute(
+        "SELECT producer_session, meta_json, body FROM artifacts"
+        " WHERE scope_id=? AND step_id=? AND type='verdict'"
+        " ORDER BY attempt DESC, version DESC, id DESC",
+        (scope_id, int(step.get("step_id") or 0)),
+    ).fetchall()
+    for r in rows:
+        prod = str(r["producer_session"] or "").strip()
+        if not prod:
+            continue
+        prod_aliases = _scope_alias_set(conn, [scope_id], prod)
+        if prod_aliases & owner_aliases or prod_aliases & author_aliases:
+            continue
+        jm = _b.member_row(conn, scope_id, prod)
+        j_role = str((jm or {}).get("role_profile") or "").strip().lower()
+        if j_role and not _b._policies.resolve_role_profile(j_role).can_judge:
+            continue
+        word = str(_b._parse_meta(r["meta_json"]).get("verdict") or "").strip().upper()
+        if not word:
+            body_up = str(r["body"] or "").strip().upper()
+            if body_up.startswith("PASS"):
+                word = "PASS"
+            elif body_up.startswith("FAIL"):
+                word = "FAIL"
+        if word:
+            return (word, prod)
+    return None
+
+
+def step_qa_gate(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any], *, scope_review_ok: bool = False) -> dict[str, Any]:
+    """Per-step independent-verification gate: done writer step + delta needs its own exit=0 evidence and a non-self PASS verdict."""
+    step_id = int(step.get("step_id") or 0)
+    attempt = max(1, int(step.get("attempt") or 1))
+    name = str(step.get("name") or step.get("lane_key") or f"step-{step_id}")
+    base = {"scope_id": scope_id, "step_id": step_id, "name": name, "attempt": attempt}
+    status = str(step.get("status") or "").strip().lower()
+    if status != "done":
+        return {**base, "ok": True, "applicable": False, "reasons": []}
+    prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or "coder").strip().lower())
+    is_writer = bool(
+        prof.allow_write_by_default
+        and not prof.can_judge
+        and not _b._policies.is_coordinator_role(prof.name)
+        and prof.name not in _NON_WRITER_VERIF_ROLES
+    )
+    if not is_writer:
+        return {**base, "ok": True, "applicable": False, "reasons": []}
+    delta = conn.execute(
+        "SELECT id FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='delta'"
+        " ORDER BY attempt DESC, version DESC, id DESC LIMIT 1",
+        (scope_id, step_id, attempt),
+    ).fetchone()
+    if delta is None:
+        return {**base, "ok": True, "applicable": False, "reasons": []}
+    gate = gate_eval(conn, scope_id, step_id, require_delta_evidence=True)
+    evidence_ok = bool(gate.get("evidence_ok"))
+    verdict = _step_latest_judge_verdict(conn, scope_id, step)
+    judge_session = ""
+    verdict_ok = bool(scope_review_ok)
+    verdict_word = ""
+    if not verdict_ok and verdict is not None:
+        verdict_word = verdict[0]
+        verdict_ok = verdict[0] == "PASS"
+        judge_session = verdict[1]
+    reasons: list[str] = []
+    requires_verdict = int(step.get("requires_verdict") or 0) == 1
+    if not verdict_ok and requires_verdict:
+        reasons.append(f"step requires a PASS verdict for attempt {attempt} and none was recorded")
+    elif not evidence_ok and not verdict_ok:
+        if verdict_word:
+            reasons.append(f"latest independent verdict for attempt {attempt} is {verdict_word} and no exit=0 evidence was recorded")
+        else:
+            reasons.append(f"missing exit=0 evidence and no PASS verdict from an independent judge for attempt {attempt}")
+    return {
+        **base,
+        "ok": bool((evidence_ok or verdict_ok) and (verdict_ok or not requires_verdict)),
+        "applicable": True,
+        "evidence_ok": evidence_ok,
+        "verdict_ok": verdict_ok,
+        "judge_session": judge_session,
+        "reasons": reasons,
+    }
+
+
+def scope_qa_gate(conn: sqlite3.Connection, scope_id: str, *, include_descendants: bool = True) -> dict[str, Any]:
+    """Evaluate the independent-verification gate per (scope, step) across a scope tree.
+
+    A PASS recorded for a step in one scope never verifies a step in another scope; a converged,
+    judge-approved review covers only the writer steps of the scope it belongs to.
+    """
+    out: dict[str, Any] = {"ok": True, "scope_id": scope_id, "blocking_steps": [], "checked_steps": 0, "scope_ids": []}
+    if not scope_id:
+        return out
+    root = _b.scope_get(conn, scope_id)
+    if root is None:
+        return {**out, "ok": False, "error": f"scope {scope_id!r} not found"}
+    scopes = _collect_verification_tree_scopes(conn, scope_id) if include_descendants else [root]
+    out["scope_ids"] = [str(sc.get("scope_id") or scope_id) for sc in scopes]
+    for sc in scopes:
+        sc_sid = str(sc.get("scope_id") or scope_id)
+        try:
+            review_ok = bool(scope_verification_summary(conn, sc_sid, include_descendants=False).get("has_converged_review"))
+        except Exception:
+            review_ok = False
+        for st in _b.step_list(conn, sc_sid):
+            res = step_qa_gate(conn, sc_sid, st, scope_review_ok=review_ok)
+            if not res.get("applicable"):
+                continue
+            out["checked_steps"] = int(out["checked_steps"]) + 1
+            if not res["ok"]:
+                out["blocking_steps"].append({
+                    "scope_id": sc_sid,
+                    "step_id": res["step_id"],
+                    "name": res["name"],
+                    "attempt": res["attempt"],
+                    "evidence_ok": res.get("evidence_ok", False),
+                    "verdict_ok": res.get("verdict_ok", False),
+                    "reasons": list(res.get("reasons") or []),
+                })
+    out["ok"] = not out["blocking_steps"]
+    return out

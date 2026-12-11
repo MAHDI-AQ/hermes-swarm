@@ -669,17 +669,48 @@ def _scope_cost_map(
     return {sid: round(float(res["scope_costs"].get(sid, 0.0)), 4) for sid in scope_ids}
 
 
-def _read_cross_process_sidecar(db_key: str, cur_pid: int) -> dict[str, Any] | None:
-    """Read cross-process ``live_state.json`` sidecar when active roster belongs to another PID."""
+def _read_cross_process_sidecar(
+    db_key: str,
+    cur_pid: int,
+    root_swarm_id: str = "",
+) -> dict[str, Any] | None:
+    """Union every fresh per-writer ``live_state.<pid>.<boot_epoch>.json`` shard.
+
+    Multiple processes can be attached to the same bus dir (CLI + gateway/Desktop),
+    so the reader must merge all shards written by *other* PIDs instead of reading a
+    single last-writer ``live_state.json``. The legacy file is still merged for
+    compatibility, and ``root_swarm_id`` keeps the merge inside this room.
+    """
     if not db_key or db_key == ":memory:":
         return None
     eh = _event_hub_module()
-    read_fn = getattr(eh, "read_live_state_sidecar", None) if eh is not None else None
+    if eh is None:
+        return None
+    bus_dir = Path(db_key).parent
+    cur = int(cur_pid or 0)
+    rid = str(root_swarm_id or "").strip()
+
+    union_fn = getattr(eh, "read_live_state_union", None)
+    if callable(union_fn):
+        try:
+            merged = union_fn(bus_dir, exclude_pid=cur, root_swarm_id=rid)
+        except TypeError:  # older facade without the room/exclude keywords
+            try:
+                merged = union_fn(bus_dir, exclude_pid=cur)
+            except Exception:
+                merged = None
+        except Exception:
+            merged = None
+        if isinstance(merged, dict) and merged:
+            return merged
+
+    # Fallback: legacy single-file read (older installs, or a dir with only a mirror).
+    read_fn = getattr(eh, "read_live_state_sidecar", None)
     if not callable(read_fn):
         return None
     try:
-        sc = read_fn(Path(db_key).parent)
-        if isinstance(sc, dict) and int(sc.get("pid") or 0) != cur_pid:
+        sc = read_fn(bus_dir)
+        if isinstance(sc, dict) and int(sc.get("pid") or 0) != cur:
             return sc
     except Exception:
         pass

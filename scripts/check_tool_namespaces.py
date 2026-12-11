@@ -15,15 +15,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 import yaml
 
-HERMES_PLUGINS = Path.home() / ".hermes" / "plugins"
-if not HERMES_PLUGINS.exists():  # Windows layout
-    import os
-
+HERMES_PLUGINS = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "plugins"
+if not HERMES_PLUGINS.exists() and not os.environ.get("HERMES_HOME"):  # Windows layout
     local = os.environ.get("LOCALAPPDATA")
     if local:
         HERMES_PLUGINS = Path(local) / "hermes" / "plugins"
@@ -54,20 +53,32 @@ def provides_tools(manifest: Path) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ours", type=Path, default=DEFAULT_OURS)
-    ap.add_argument("--theirs", type=Path, default=DEFAULT_THEIRS)
+    ap.add_argument("--theirs", type=Path, default=None)
     args = ap.parse_args(argv)
 
-    for path in (args.ours, args.theirs):
-        if not path.is_file():
-            print(f"FAIL missing manifest: {path}", file=sys.stderr)
+    if not args.ours.is_file():
+        print(f"FAIL missing manifest: {args.ours}", file=sys.stderr)
+        return 2
+    theirs_path = args.theirs or _bridge_manifest()
+    if not theirs_path.is_file():
+        if args.theirs is not None:
+            print(f"FAIL missing manifest: {theirs_path}", file=sys.stderr)
             return 2
+        ours = provides_tools(args.ours)
+        bad = [tool for tool in ours if not tool.startswith("hive_")]
+        print(f"{args.ours}:\n  {ours}")
+        if bad:
+            print(f"FAIL non-hive tool name(s) in ours: {bad}", file=sys.stderr)
+            return 1
+        print(f"SKIP bridge not installed; verified {len(ours)} hive_* tools are namespaced")
+        return 0
 
     ours = provides_tools(args.ours)
-    theirs = provides_tools(args.theirs)
+    theirs = provides_tools(theirs_path)
     overlap = sorted(set(ours) & set(theirs))
 
     print(f"{args.ours}:\n  {ours}")
-    print(f"{args.theirs}:\n  {theirs}")
+    print(f"{theirs_path}:\n  {theirs}")
     print(f"intersection: {overlap}")
     if overlap:
         print(f"FAIL {len(overlap)} colliding tool name(s)", file=sys.stderr)

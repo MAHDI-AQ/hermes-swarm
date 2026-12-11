@@ -195,7 +195,11 @@ def test_v20_replay_fork_flamegraph_pod_steering_affinity_and_morph(v20_env):
 
     app = FastAPI()
     app.include_router(plugin_api.router)
-    client = TestClient(app)
+    from _kit import authed_app
+
+    # The gateway authenticates the caller and attaches request.state.session; a bare
+    # TestClient has no such seam, so simulate it for authenticated mutations.
+    client = TestClient(authed_app(app))
 
     # GET /replay (+ 404 cross-swarm IDOR)
     assert client.get("/replay", params={"swarm": "sw-v20-ade", "scope_id": "sw-v20-ade", "seq": m2 - 1, "viewer": "sess_v20_pri"}).status_code == 200

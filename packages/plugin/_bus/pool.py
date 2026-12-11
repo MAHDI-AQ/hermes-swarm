@@ -42,14 +42,8 @@ EVENT_HUB = _hub.EVENT_HUB
 resolve_role_profile = _policies.resolve_role_profile
 
 def _read_manifest_version(fallback: str = "24.0.0") -> str:
-    try:
-        raw = (Path(__file__).resolve().parent.parent / "plugin.yaml").read_text(encoding="utf-8", errors="replace")
-        m = re.search(r"^\s*version\s*:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9._-]+)?)['\"]?", raw, re.MULTILINE)
-        if m:
-            return m.group(1).strip()
-    except OSError:
-        pass
-    return fallback
+    """Read the plugin version through the single ``_policies`` manifest parser."""
+    return _policies.read_manifest_version(Path(__file__).resolve().parent.parent / "plugin.yaml", fallback)
 
 version = VERSION = _read_manifest_version("24.0.0")
 
@@ -367,10 +361,8 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
             except (sqlite3.ProgrammingError, sqlite3.OperationalError):
                 pass
         pool.pop(key, None)
-        try:
-            cached.close()
-        except Exception:
-            pass
+        # Do not close the evicted connection: another caller may still hold it.
+        # Dropping the pool reference is enough; GC closes it when the last user releases it.
     if not is_uri:
         Path(target).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target, check_same_thread=False, timeout=15.0, uri=is_uri, factory=_SwarmConnection)
@@ -403,22 +395,31 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                 pass
     return conn
 
-def close_pooled(path: str | os.PathLike[str] | None = None) -> None:
-    """Close thread-local pooled connection(s)."""
+def close_pooled(path: str | os.PathLike[str] | None = None, *, exclude: Any = None) -> None:
+    """Close thread-local pooled connection(s), optionally leaving one active connection open."""
     pool = _pool_map()
     keys = list(pool.keys()) if path is None else [_pool_key(path)]
     for key in keys:
-        conn = pool.pop(key, None)
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        conn = pool.get(key)
+        if conn is None or conn is exclude:
+            continue
+        pool.pop(key, None)
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
-def _close_pooled_everywhere(path: str | os.PathLike[str] | None = None) -> None:
-    """Close pooled connections across all threads for path (or all paths)."""
-    close_pooled(path)
+def _close_pooled_everywhere(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    exclude: Any = None,
+    include_current_thread: bool = False,
+) -> None:
+    """Close pooled connections across threads for path, leaving the caller's thread and one active conn alone."""
+    current_ids = {id(c) for c in _pool_map().values()}
+    if include_current_thread:
+        close_pooled(path, exclude=exclude)
     with _GLOBAL_POOL_LOCK:
         if path is None:
             targets = list(_GLOBAL_POOL_REGISTRY.items())
@@ -431,6 +432,8 @@ def _close_pooled_everywhere(path: str | os.PathLike[str] | None = None) -> None
         if ws is None:
             continue
         for c in list(ws):
+            if c is exclude or id(c) in current_ids:
+                continue
             try:
                 c.close()
             except Exception:
@@ -439,7 +442,7 @@ def _close_pooled_everywhere(path: str | os.PathLike[str] | None = None) -> None
 
 def close_all() -> None:
     """Close all pooled DB connections across threads and the pooled session_lineage writer."""
-    _close_pooled_everywhere(None)
+    _close_pooled_everywhere(None, include_current_thread=True)
     _b.close_lineage_writer()
 
 
